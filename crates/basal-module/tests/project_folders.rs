@@ -6,6 +6,7 @@ use std::path::Path;
 
 use basal_core::RunState;
 use basal_host::transport::WireError;
+use basal_module::caller::Caller;
 use basal_proto::JsonText;
 use common::{Fixture, Options, agent, canonical, events_manifest, fixture};
 use serde_json::{Value, json};
@@ -255,12 +256,43 @@ fn an_unreadable_project_list_refuses_creation_and_dry_run_as_retryable() {
     assert_eq!(instance["new"], true);
     // A dry run reads the list once, for the values and for all its runs.
     let of_copy = json!({"flow_id":instance["flow_id"],"trigger":{}});
-    for params in [of_template, of_copy.clone()] {
+    for params in [of_template.clone(), of_copy.clone()] {
         let reads = f.catalog.project_folder_reads();
         let reply = dry(params).unwrap();
         assert_eq!(f.catalog.project_folder_reads(), reads + 1);
         assert_eq!(reply["summary"]["runs"][0]["result"]["code"], "captured");
     }
+    let reads = f.catalog.project_folder_reads();
+    let stranger = agent("agent_d1e7002e2c9b9f43");
+    for (caller, request, code) in [
+        (&stranger, of_copy.clone(), "not_permitted"),
+        (&stranger, of_template.clone(), "agent_unknown"),
+    ] {
+        let error = f
+            .module
+            .handle(caller, "flow.dry_run", request)
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(f.catalog.project_folder_reads(), reads);
+    }
+    f.catalog
+        .fail_agent_registry(Some(WireError::NeverSent("offline".into())));
+    assert_eq!(
+        dry(of_template).unwrap_err().code,
+        "agent_registry_unavailable"
+    );
+    assert_eq!(f.catalog.project_folder_reads(), reads);
+    // A selected copy trusts its stored owner, not the agent registry.
+    for caller in [agent(OWNER), Caller::Operator] {
+        let reads = f.catalog.project_folder_reads();
+        let reply = f
+            .module
+            .handle(&caller, "flow.dry_run", of_copy.clone())
+            .unwrap();
+        assert_eq!(reply["summary"]["runs"][0]["result"]["code"], "captured");
+        assert_eq!(f.catalog.project_folder_reads(), reads + 1);
+    }
+    f.catalog.fail_agent_registry(None);
     f.catalog.set_project_folders(&[]);
     let reply = dry(of_copy.clone()).unwrap();
     assert_eq!(reply["summary"]["runs"][0]["result"]["code"], "denied");

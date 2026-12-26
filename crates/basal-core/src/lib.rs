@@ -152,6 +152,7 @@ pub use run_readers::{RunSummary, UnfinishedRun};
 pub use runtime::RunLimits;
 pub use runtime::{ActivationEnd, Config, Runtime};
 pub use schedule::{ScheduleSpec, Scheduler, SchedulerConfig};
+pub use standing::preview::{PackagePreview, PreviewCopy, PreviewSelection};
 pub use store::{Durability, Pragmas, Store, Synchronous};
 
 #[cfg(test)]

@@ -59,7 +59,7 @@ use basal_core::packages::{
     PackageRegistrar,
 };
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
-use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
+use basal_core::{Actor, CoreError, InstallError, InstallRequest, PreviewSelection, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
 use basal_host::core_consent::{
     FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE, SECRET_CARD_UNSUPPORTED,
@@ -2661,59 +2661,43 @@ impl Module {
             Some("live") => Mode::Live,
             Some(other) => return Err(invalid_params(format!("unknown mode {other:?}"))),
         };
-        let instance = self
+        let package = match self
             .rt
-            .store()
-            .read(|conn| {
-                Ok(conn.query_row(
-                "SELECT f.package,f.owner,f.approved_version,COALESCE(t.params,c.params,f.params),
-                        COALESCE(t.grant_guards,'[]'),t.flow_id IS NULL,c.flow_id IS NOT NULL
-                 FROM flows f LEFT JOIN template_instances t USING(flow_id)
-                 LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package
-                   AND c.agent_id=f.owner AND c.version=f.approved_version
-                 WHERE f.flow_id=?1 AND f.approved_version IS NOT NULL
-                   AND f.package IS NOT NULL AND f.owner IS NOT NULL",
-                [&p.flow_id],
-                |r| Ok(PackageCopy {
-                    package: r.get(0)?, owner: r.get(1)?, version: r.get(2)?, values: r.get(3)?,
-                    guards: r.get(4)?, untimed: r.get(5)?, catalog: r.get(6)?,
-                }),
-            ).optional()?)
-            })
-            .map_err(|e| self.core_error(e))?;
-        let settings = instance.as_ref().is_some_and(|i| i.values.is_some());
-        if settings && params_present {
-            return Err(OpError::new(
-                "params_not_allowed",
-                "an instance's parameters are fixed",
-            ));
-        }
-        if let Some(copy) = &instance
-            && settings
-            && copy.untimed
-            && p.version.is_some_and(|version| version != copy.version)
+            .select_package_preview(&p.flow_id, p.version, params_present)
+            .map_err(|e| self.core_error(e))?
         {
-            return Err(OpError::new(
-                "not_found",
-                "the copy has no bound settings for that version",
-            ));
-        }
-        let package_version = self
-            .rt
-            .store()
-            .read(|conn| dry_run_version(conn, &p.flow_id, p.version, instance.as_ref()))
-            .map_err(|e| self.core_error(e))?;
+            PreviewSelection::Package(package) => Some(package),
+            PreviewSelection::NoPackageCandidate => None,
+            PreviewSelection::FixedParams => {
+                return Err(OpError::new(
+                    "params_not_allowed",
+                    "an instance's parameters are fixed",
+                ));
+            }
+            PreviewSelection::SettingsVersionMismatch => {
+                return Err(OpError::new(
+                    "not_found",
+                    "the copy has no bound settings for that version",
+                ));
+            }
+        };
         // A copy without settings still runs as its owner, so it takes the same
         // path as a template instance.
-        let template_manifest = package_version
-            .as_ref()
-            .map(|(_, _, text)| {
-                basal_core::Manifest::parse_stored(text)
+        let package = package
+            .map(|package| {
+                Manifest::parse_stored(&package.manifest)
+                    .map(|manifest| (package, manifest))
                     .map_err(|e| OpError::new("internal", e.to_string()))
             })
             .transpose()?
-            .filter(|m| m.params.is_some() || (instance.is_some() && !params_present));
-        let template = if let Some(manifest) = template_manifest {
+            .filter(|(package, manifest)| {
+                manifest.params.is_some() || (package.copy.is_some() && !params_present)
+            });
+        let (version, template, standalone_template) = if let Some((package, manifest)) = package {
+            let settings = package
+                .copy
+                .as_ref()
+                .is_some_and(|copy| copy.values.is_some());
             if manifest.params.is_some() && !settings && !params_present {
                 return Err(OpError::new(
                     "template_values_required",
@@ -2738,7 +2722,7 @@ impl Module {
                         )
                     })
             };
-            let (agent_id, values, guards, projects) = match &instance {
+            let (agent_id, values, guards, projects) = match &package.copy {
                 Some(copy) => {
                     if !matches!(caller, Caller::Operator)
                         && !matches!(caller,Caller::Agent {agent_id,..} if *agent_id==copy.owner)
@@ -2784,17 +2768,21 @@ impl Module {
                     (agent_id.clone(), values, guards, projects)
                 }
             };
-            Some(crate::dryrun::TemplateDryRun {
-                manifest: package_version
-                    .as_ref()
-                    .expect("selected template")
-                    .2
-                    .clone(),
+            let template = crate::dryrun::TemplateDryRun {
+                manifest: package.manifest.clone(),
                 params: values,
                 guards,
                 projects,
-                agent_id,
-            })
+                agent_id: agent_id.clone(),
+            };
+            let version = InstalledVersion {
+                version: package.version,
+                script: package.script,
+                manifest: package.manifest,
+                author: agent_id,
+                loop_override: false,
+            };
+            (version, Some(template), package.copy.is_none())
         } else {
             if params_present {
                 return Err(OpError::new(
@@ -2803,38 +2791,24 @@ impl Module {
                 )
                 .with_detail(Some(json!({"field":"params"}))));
             }
-            None
-        };
-        // Template callers were checked above. For ordinary flows, capture is
-        // for the operator and owner; live is operator-only because it runs ops
-        // with basal's authority.
-        match (caller, mode) {
-            _ if template.is_some() => {}
-            (Caller::Operator, _) => {}
-            (
-                Caller::Agent {
-                    agent_id: agent, ..
-                },
-                Mode::Capture,
-            ) if self.owns(agent, &p.flow_id)? => {}
-            _ => {
-                return Err(OpError::not_permitted(
-                    &format!("flow.dry_run in {} mode", mode.as_str()),
-                    caller,
-                ));
+            // In the ordinary path capture is for the operator and owner;
+            // live is operator-only because it runs ops with basal's authority.
+            match (caller, mode) {
+                (Caller::Operator, _) => {}
+                (
+                    Caller::Agent {
+                        agent_id: agent, ..
+                    },
+                    Mode::Capture,
+                ) if self.owns(agent, &p.flow_id)? => {}
+                _ => {
+                    return Err(OpError::not_permitted(
+                        &format!("flow.dry_run in {} mode", mode.as_str()),
+                        caller,
+                    ));
+                }
             }
-        }
-        let version = if let Some(template) = &template {
-            let (version, script, manifest) = package_version.expect("selected template");
-            InstalledVersion {
-                version,
-                script,
-                manifest,
-                author: template.agent_id.clone(),
-                loop_override: false,
-            }
-        } else {
-            self.pick_version(&p.flow_id, p.version)?
+            (self.pick_version(&p.flow_id, p.version)?, None, false)
         };
         let trigger = match p.trigger {
             Some(payload) => DryTrigger::Synthetic(payload),
@@ -2877,12 +2851,7 @@ impl Module {
             .rt
             .store()
             .read(|c| {
-                basal_core::state_epoch::would_reset(
-                    c,
-                    &p.flow_id,
-                    epoch,
-                    template.is_some() && instance.is_none(),
-                )
+                basal_core::state_epoch::would_reset(c, &p.flow_id, epoch, standalone_template)
             })
             .map_err(|e| self.core_error(e))?;
         Ok(json!({
@@ -3643,55 +3612,6 @@ fn agent_moving(agent: &str) -> OpError {
         format!("agent {agent} is moving to another computer; retry after the move finishes"),
     )
     .with_detail(Some(json!({"agent_id": agent, "retryable": true})))
-}
-
-/// An instance or copy of a package, as a dry run needs it.
-struct PackageCopy {
-    package: String,
-    owner: String,
-    version: u32,
-    /// Its settings, if the package takes any.
-    values: Option<String>,
-    guards: String,
-    /// Made by a persona or from the catalog, not started with an expiry.
-    untimed: bool,
-    /// Its approval is kept with the catalog's copies.
-    catalog: bool,
-}
-
-/// The version, script and manifest a dry run of a package or of its copy
-/// uses. A package can have registered versions, catalog versions or both, so
-/// look where the flow itself would: a catalog copy runs the catalog's version,
-/// and any other instance prefers the registered one. A template named by
-/// itself is the one the catalog has installed, if any.
-fn dry_run_version(
-    conn: &rusqlite::Connection,
-    name: &str,
-    version: Option<u32>,
-    copy: Option<&PackageCopy>,
-) -> basal_core::Result<Option<(u32, String, String)>> {
-    const REGISTERED: &str = "SELECT version,script,manifest FROM package_versions
-         WHERE package=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1";
-    const CATALOG: &str = "SELECT version,script,manifest FROM catalog_installs
-         WHERE package=?1 AND (version=?2 OR (?2 IS NULL AND installed=1))";
-    let package = copy.map_or(name, |copy| &copy.package);
-    let version = version.or_else(|| copy.map(|copy| copy.version));
-    let sources = if copy.is_some_and(|copy| !copy.catalog) {
-        [REGISTERED, CATALOG]
-    } else {
-        [CATALOG, REGISTERED]
-    };
-    for source in sources {
-        let found = conn
-            .query_row(source, rusqlite::params![package, version], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .optional()?;
-        if found.is_some() {
-            return Ok(found);
-        }
-    }
-    Ok(None)
 }
 
 /// A SQL condition on the flow `f`: `flow.list` lists it. It takes the JSON array
