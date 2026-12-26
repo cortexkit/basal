@@ -358,9 +358,25 @@ Basal hasn't read Cingulate's answers once since it started, because the person
 may have answered the card already. A grant accepted on time still approves the matched version
 if its answer arrives late. A definitely unsent, expired or refused attempt
 ends, and so does an unconfirmed one whose statements have ended; the next flow
-attempt uses a new `install_id`. Basal does not retry
-interactive filing in the background. Secret cleanup is pinned to the old id,
+attempt uses a new `install_id`. Secret cleanup is pinned to the old id,
 so it cannot affect a later attempt.
+
+Basal does not retry a failed interactive filing in the background, but it asks
+again by itself for an install with `secrets` whose card expired, or whose
+unconfirmed card's statements have ended. In the same transaction it reserves the
+next attempt, so the version stays `pending`, and then files a new card with fresh
+statements and the author, warnings and trial of the install. It does so as long
+as the version is wanted: not approved, declined or revoked, no newer version
+installed, not uninstalled since, and the author not retired. While the author is
+archived or moving, the new card waits for the end of that. If the vault or
+Cingulate can't be reached, Basal tries again with growing delays of up to 5
+minutes. A final refusal of the vault, for example because the key no longer
+exists, ends the attempt as `refused`; `diagnostics.findings` shows the code, and
+only another install asks again. An install of the same version while a new card
+is reserved files that card. At its start, Basal also asks once for each wanted
+version whose card expired in the last 7 days without a successor. Cingulate
+keeps an answer for a day. If Basal reads it later, it can't tell an expired card
+from an answered one and asks again as well.
 
 An approved install whose keys are still missing waits until the vault reports
 them granted. Only an answer of the vault can end that wait: `ended`, or
@@ -455,7 +471,8 @@ The result contains `state` and `code_hash`. A missing version returns
 that have not been revoked return `active`, or `held` while a catalog pin is
 held, with `approval: {kind, rule?}`. A persona approval reports
 `{kind:"persona"}`. Pending versions return `pending`,
-`declined` or `expired` according to the card. A legacy rejection with a
+`declined` or `expired` according to the card. A version whose expired card Basal
+replaces by itself stays `pending`. A legacy rejection with a
 provider refusal reason stays `pending`; one without a reason is `declined`.
 Revoked versions return `revoked` without approval provenance.
 
@@ -1730,7 +1747,8 @@ names on each item.
   hasn't started yet, `reconcile_open`
   for an unsettled call outcome or open decision card, and `approval_open` for
   an install card still waiting for an answer (a version's approval can't
-  follow the move). The operator settles these on this computer first. A planned
+  follow the move). A card with `secrets` that expires is replaced and keeps
+  waiting, so it has to be answered. The operator settles these on this computer first. A planned
   run starts by itself within moments, unless basal is being drained: then the
   move waits until the drain ends. A planned run left behind by a flow that is
   disabled, removed, expired or unapproved doesn't count.
@@ -1814,7 +1832,8 @@ names on each item.
   reopens the retained flows exactly as they were before the archive, with
   approvals intact and nothing waiting for approval, and clears the archived
   mark. A Catalog copy whose card expired or was answered in the meantime gets
-  one new card, unless the person declined it. If they changed since the archive, it refuses `local_advanced`. A
+  one new card, unless the person declined it. So does an install with `secrets`
+  whose card expired. If they changed since the archive, it refuses `local_advanced`. A
   Catalog copy whose package was uninstalled during the archive ends at that
   point with its `kv` state, even if the package was installed again. The import
   reply counts it as `"catalog_copy": n`, or basal logs the warning if the
@@ -1877,7 +1896,7 @@ It also sends every approval and decision card that is open in the restored stor
 to Approvals once more, because the person can have answered it since the backup:
 a card that is still open there stays the same card, and any other is asked again.
 The vault prepares the card of an automation with saved secrets for 24 hours
-only. If they are over, the next install files a new card instead.
+only. If they are over, Basal files a new card with fresh statements instead.
 A repeated boot must not advance the epoch again. A corrupt retained segment or
 broken link chain is a startup failure, not permission to discard evidence:
 preserve the files and investigate the operator diagnostic. `ck doctor` reports
