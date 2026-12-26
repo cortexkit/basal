@@ -395,6 +395,9 @@ struct Entries {
     events: BTreeMap<(String, String, u32), EventDecl>,
     ops: BTreeMap<(String, String), OpDecl>,
     op_lookup_failure: Option<crate::transport::WireError>,
+    /// Modules that the daemon doesn't list, whatever they would declare.
+    missing_modules: BTreeSet<String>,
+    module_names: BTreeMap<String, String>,
     /// What each tool declares for `emits_events`, or the error reading it
     /// returns. A tool without an entry declares nothing.
     emits_events: BTreeMap<(String, String), Result<Option<bool>, crate::transport::WireError>>,
@@ -429,6 +432,20 @@ impl MockCatalog {
     /// Simulates a catalog read that cannot currently classify operations.
     pub fn fail_op_lookup(&self, error: Option<crate::transport::WireError>) {
         self.write().op_lookup_failure = error;
+    }
+    /// Takes `module` out of the catalog, as when it isn't installed or is still
+    /// starting, or puts it back with everything it declared.
+    pub fn set_module_missing(&self, module: &str, missing: bool) {
+        let mut entries = self.write();
+        if missing {
+            entries.missing_modules.insert(module.into());
+        } else {
+            entries.missing_modules.remove(module);
+        }
+    }
+    /// Sets the product name of `module`.
+    pub fn name_module(&self, module: &str, name: &str) {
+        self.write().module_names.insert(module.into(), name.into());
     }
     pub fn remove_op(&self, module: &str, op: &str) {
         self.write().ops.remove(&(module.into(), op.into()));
@@ -651,7 +668,26 @@ impl MockCatalog {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+impl Entries {
+    /// What the daemon's catalog answers for a module that it doesn't list.
+    fn listed(&self, module: &str, action: &str) -> Result<(), crate::transport::WireError> {
+        use crate::flow_refusal::{FlowRefusal, RefusalReason};
+        if self.missing_modules.contains(module) {
+            return Err(crate::transport::WireError::Typed(FlowRefusal::new(
+                RefusalReason::ProviderNotCatalogued,
+                module,
+                action,
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 impl Catalog for MockCatalog {
+    fn module_display_name(&self, module: &str) -> Option<String> {
+        self.read().module_names.get(module).cloned()
+    }
     fn project_folders(&self) -> Result<Vec<String>, crate::transport::WireError> {
         let mut entries = self.write();
         entries.project_folder_reads += 1;
@@ -718,10 +754,21 @@ impl Catalog for MockCatalog {
             .unwrap_or(!crate::core_identity::is_core_module(module))
     }
     fn event(&self, module: &str, name: &str, version: u32) -> Option<EventDecl> {
-        self.read()
+        self.lookup_event(module, name, version).ok().flatten()
+    }
+
+    fn lookup_event(
+        &self,
+        module: &str,
+        name: &str,
+        version: u32,
+    ) -> Result<Option<EventDecl>, crate::transport::WireError> {
+        let entries = self.read();
+        entries.listed(module, name)?;
+        Ok(entries
             .events
             .get(&(module.to_owned(), name.to_owned(), version))
-            .cloned()
+            .cloned())
     }
 
     fn op(&self, module: &str, op: &str) -> Option<OpDecl> {
@@ -737,6 +784,7 @@ impl Catalog for MockCatalog {
         if let Some(error) = &entries.op_lookup_failure {
             return Err(error.clone());
         }
+        entries.listed(module, op)?;
         Ok(entries.ops.get(&(module.into(), op.into())).cloned())
     }
 

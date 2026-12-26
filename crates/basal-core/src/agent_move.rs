@@ -21,12 +21,13 @@
 //!   catalog template, until the catalog has installed it here), and is
 //!   then put back in the source's own enable state ([`lift_move`]). Basal
 //!   asks for that approval itself, and lets a template instance go on with
-//!   another version that this computer has (see [`waiting`]). An
-//!   instance also stops waiting when it is ensured or instantiated again
-//!   here at any version this computer approved ([`lift_reissued`]), because
-//!   it then runs that version, not the source's. Catalog copies instead
-//!   arrive turned off, waiting for a fresh ensure and a first-use card for
-//!   the locally installed version.
+//!   another version that this computer has. An instance with a file, folder
+//!   or repository among its settings goes on once these settings fit here
+//!   (see [`waiting`]). An instance also stops waiting when it is ensured or
+//!   instantiated again here at any version this computer approved
+//!   ([`lift_reissued`]), because it then runs that version, not the source's.
+//!   Catalog copies instead arrive turned off, waiting for a fresh ensure and a
+//!   first-use card for the locally installed version.
 //!
 //! The per-cut checkpoint, the first reply to each state-changing request
 //! and the holds are store rows, so every step survives a restart and a
@@ -1222,6 +1223,7 @@ pub fn release(
         )?;
         tx.execute("DELETE FROM agent_move_pending WHERE flow_id=?1", [flow])?;
     }
+    crate::owner_cards::drop_unsent(tx, agent, now_ms)?;
     tx.execute(
         "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES (?1,'moved',?2,?3,?4)
          ON CONFLICT(agent_id) DO UPDATE SET kind='moved',cut_id=excluded.cut_id,holder=excluded.holder,at=excluded.at",
@@ -1243,7 +1245,9 @@ pub fn release(
 /// hold keeps them frozen, and a restore on this computer reopens them as
 /// they were ([`reopen`]). Backlogged events are discarded as on a move:
 /// they wait on this computer's event providers, and a restore elsewhere
-/// can't carry them.
+/// can't carry them. The open card of a flow that came with a move is
+/// withdrawn, because answering it would do nothing now. The flow still waits,
+/// so Basal asks again after a reopen.
 pub fn archive(
     tx: &Transaction,
     agent: &str,
@@ -1262,6 +1266,27 @@ pub fn archive(
             "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
             [flow],
         )?;
+    }
+    let cards: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT c.card_id FROM agent_move_pending p
+             JOIN install_cards c ON c.flow_id=p.flow_id AND c.version=p.version
+             WHERE p.agent_id=?1 AND c.state='pending' ORDER BY c.card_id",
+        )?;
+        stmt.query_map([agent], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for id in cards {
+        if let Some(card) = crate::cards::load(tx, &id)? {
+            crate::cards::finish_attempt(
+                tx,
+                basal_host::consent::InstallKind::Flow,
+                &card,
+                "withdrawn",
+                None,
+                now_ms,
+            )?;
+        }
     }
     tx.execute(
         "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES (?1,'archived',?2,?3,?4)
@@ -2009,7 +2034,7 @@ pub fn pending(conn: &Connection, flow_id: Option<&str>) -> Result<Vec<Pending>>
 /// Whether this computer's catalog serves the exact template version that a
 /// moved instance waits for. As for an instance created here, the version may
 /// have been replaced by a newer one, while some version is still installed.
-fn catalog_version_serves(
+pub(crate) fn catalog_version_serves(
     conn: &Connection,
     flow_id: &str,
     version: u32,
@@ -2030,6 +2055,43 @@ fn catalog_version_serves(
         ],
         |r| r.get(0),
     )?)
+}
+
+/// Whether `flow_id` is an instance of a template whose `version` has a file,
+/// folder or repository among its settings. That place can be missing here, or
+/// belong to no project yet, although the code is approved. An instance that ran
+/// then would find nothing and end for good.
+fn has_place_setting(
+    conn: &Connection,
+    flow_id: &str,
+    package: &str,
+    version: u32,
+    from_catalog: bool,
+) -> Result<bool> {
+    use crate::templates::{Parameter, declarations};
+    let table = if from_catalog {
+        "catalog_installs"
+    } else {
+        "package_versions"
+    };
+    let manifest: Option<String> = conn
+        .query_row(
+            &format!(
+                "SELECT p.manifest FROM {table} p JOIN template_instances t ON t.flow_id=?1
+                 WHERE p.package=?2 AND p.version=?3"
+            ),
+            params![flow_id, package, version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(manifest
+        .and_then(|text| crate::manifest::Manifest::parse_stored(&text).ok())
+        .and_then(|manifest| declarations(&manifest).ok())
+        .is_some_and(|settings| {
+            settings
+                .values()
+                .any(|setting| matches!(setting, Parameter::Path { .. } | Parameter::Repo { .. }))
+        }))
 }
 
 /// Makes pending moved flows due for a check now: all of them (`None`), one
@@ -2304,6 +2366,15 @@ impl crate::Runtime {
                         |row| Ok((p.version, row.get(0)?)),
                     )?,
                 };
+                // The values that name a place need another module's answer, so
+                // the worker checks them and lets the instance go on.
+                let approved = approved
+                    && !match &p.package {
+                        Some(package) => {
+                            has_place_setting(tx, &p.flow_id, package, version, from_catalog)?
+                        }
+                        None => false,
+                    };
                 if approved {
                     if p.package.is_some() {
                         crate::packages::materialize_version(tx, &p.flow_id, version, now)?;
@@ -2408,6 +2479,8 @@ impl crate::Runtime {
             queued_events = archived.queued_events,
             "archived the agent's flows; they stay here frozen and its backlogged events were discarded"
         );
+        // The engine sends the withdrawals of the cards.
+        self.shared.signal.bump();
         Ok(archived)
     }
 }

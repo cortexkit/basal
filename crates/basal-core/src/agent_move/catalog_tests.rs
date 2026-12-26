@@ -1158,30 +1158,38 @@ fn install_reminder(rt: &Runtime, version: u32) {
 
 /// [`install_reminder`] with a version that takes other settings.
 fn install_reminder_taking(rt: &Runtime, version: u32, params: Value) {
+    install_template(
+        rt,
+        REMINDER,
+        version,
+        json!({
+            "id":REMINDER,"version":version,"purpose":"Remind once.",
+            "explanation":"Runs once at the requested time.","changes":"Another version.",
+            "trigger":{"schedule":{"at":"$params.at"}},
+            "params":params,
+            "template":{"max_per_agent":10,"max_lifetime":"30d"}
+        }),
+    );
+}
+
+fn install_template(rt: &Runtime, package: &str, version: u32, manifest: Value) {
     let prepared = rt
         .prepare_catalog_root(Root {
-            item_id: "@example/moving-reminder".into(),
+            item_id: format!("@example/{package}"),
             incarnation: "fixture".into(),
             catalog_semver: format!("{version}.0.0"),
             archive_sha256: "00".repeat(32),
-            package: REMINDER.into(),
+            package: package.into(),
             version,
             script: format!("return {version};"),
-            manifest: json!({
-                "id":REMINDER,"version":version,"purpose":"Remind once.",
-                "explanation":"Runs once at the requested time.","changes":"Another version.",
-                "trigger":{"schedule":{"at":"$params.at"}},
-                "params":params,
-                "template":{"max_per_agent":10,"max_lifetime":"30d"}
-            })
-            .to_string(),
+            manifest: manifest.to_string(),
         })
         .unwrap();
     let committed = rt.catalog_progress().unwrap().committed;
     assert!(matches!(
         rt.commit_catalog_generation(
             committed,
-            &format!("reminder-{version}-{committed}"),
+            &format!("{package}-{version}-{committed}"),
             &[prepared],
             &[]
         )
@@ -1369,7 +1377,7 @@ fn a_moved_catalog_reminder_whose_settings_no_longer_fit_waits_and_says_so() {
         rt.store()
             .read(|conn| waiting::sentences(conn, None, NOW))
             .unwrap()[&id],
-        "It came along when its Fonso moved here and doesn't run yet, because its settings don't fit on this computer: required parameter `note` is missing for moving-reminder. Put that right, and Automations tries again by itself within an hour; or start it again with other settings."
+        "It came along when its Fonso moved here and doesn't run yet, because its settings don't fit on this computer: required parameter `note` is missing for moving-reminder. Once that is put right, Automations tries again by itself within an hour; or its Fonso starts it again with other settings."
     );
 
     // A default gives the instance a setting that its id doesn't stand for.
@@ -1383,6 +1391,88 @@ fn a_moved_catalog_reminder_whose_settings_no_longer_fit_waits_and_says_so() {
     assert!(look(rt).is_empty());
     assert_eq!(settled(rt), LIVE);
     assert_eq!(runs_at(rt, DUE_MS), 1);
+}
+
+const WATCH: &str = "moving-watch";
+
+/// Installs one version of a template that looks at a file in a project.
+fn install_watch(rt: &Runtime, version: u32) {
+    install_template(
+        rt,
+        WATCH,
+        version,
+        json!({
+            "id":WATCH,"version":version,"purpose":"Watch one file.",
+            "explanation":"Looks at one file in one of the projects.","changes":"Another version.",
+            "trigger":{"schedule":{"interval":"1h"}},
+            "fs":{"read":["$params.path"]},
+            "params":{"path":{"type":"path","under":["$projects"]}},
+            "template":{"max_per_agent":10,"max_lifetime":"30d"}
+        }),
+    );
+}
+
+/// The project often arrives after the Fonso. A watch that ran before would find
+/// its file out of reach and end for good.
+#[test]
+fn a_moved_file_watch_waits_until_its_project_is_registered_here() {
+    let project = crate::test_support::timestamp_scratch("agent-move", "watched-project");
+    let source = clocked();
+    source.catalog.set_project_folders(&[&project]);
+    install_watch(&source.rt, 1);
+    let file = project.join("notes.txt");
+    let values = json!({"path":file.to_str().unwrap()});
+    let id = source
+        .rt
+        .instantiate(WATCH, 1, AGENT, &values, "1d")
+        .unwrap()["flow_id"]
+        .clone();
+    let staged = cut(&source.rt, CUT);
+    let ends = NOW + 24 * 3_600_000;
+
+    for newer in [false, true] {
+        let destination = clocked();
+        let rt = &destination.rt;
+        install_watch(rt, 1);
+        if newer {
+            install_watch(rt, 2);
+        }
+        destination.catalog.set_project_folders(&[]);
+        receive(rt, &staged);
+        assert_eq!(
+            settled(rt),
+            HELD,
+            "the engine leaves the values to the worker"
+        );
+        assert_eq!(look(rt), [waiting::SETTINGS_DONT_FIT]);
+        assert_eq!(
+            rt.waiting_after_move().unwrap()[0].due,
+            waiting::Due::Later,
+            "it is tried again"
+        );
+        assert_eq!(runs_at(rt, NOW + 2 * 3_600_000), 0);
+
+        destination.catalog.set_project_folders(&[&project]);
+        assert!(look(rt).is_empty());
+        assert_eq!(settled(rt), LIVE);
+        assert_eq!(
+            text(rt, "SELECT flow_id FROM flows"),
+            [id.as_str().unwrap()]
+        );
+        // The version that it ran comes first, also where a newer one is installed.
+        assert_eq!(text(rt, VERSION), [format!("1:1:{ends}")]);
+        assert_eq!(runs_at(rt, NOW + 2 * 3_600_000), 1);
+    }
+
+    // A computer that has only the newer version checks the values against that.
+    let destination = clocked();
+    let rt = &destination.rt;
+    install_watch(rt, 2);
+    destination.catalog.set_project_folders(&[&project]);
+    receive(rt, &staged);
+    assert!(look(rt).is_empty());
+    assert_eq!(text(rt, VERSION), [format!("2:2:{ends}")]);
+    std::fs::remove_dir_all(project).unwrap();
 }
 
 /// A look can end after the instance did. It must not begin a new lifetime.

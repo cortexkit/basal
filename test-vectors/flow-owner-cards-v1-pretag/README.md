@@ -12,7 +12,7 @@ It is sent only if Agent Coordination provides the capability
 
 | File | What it shows |
 | --- | --- |
-| `waiting-after-move.json` | Three automations that wait for different reasons: a card that the person hasn't answered, something missing on this computer, a package that isn't installed. |
+| `waiting-after-move.json` | Three automations that wait for different reasons: a file watch from the Catalog whose package isn't installed here, a card that the person hasn't answered, something missing on this computer. |
 | `waiting-after-move-more.json` | 22 automations. The message names 20, and `more` counts the other two. They have no title of their own, so `title` is the id. |
 | `failing-repeats.json` | The existing notice `failing` on `flow_owner_notice.v1`, with the new member `repeats`. The automation runs again by itself. |
 | `failing-used-up.json` | The same for an automation that doesn't run again by itself, such as a reminder. |
@@ -25,6 +25,9 @@ What a reader has to know:
 - `reason` is one of `waits_for_card`, `waits_for_key`, `key_missing`, `declined`,
   `card_ended`, `not_ready`, `cant_run_here`, `settings_dont_fit`, `other_code`
   and `package_missing`. More can be added.
+- `package` is only in an automation with `package_missing` or `other_code`: the name
+  in the Catalog of the package that has to be installed or updated on this
+  computer. It is left out if the package isn't from the Catalog.
 - `repeats` is only in `failing`, and only if the capability above is there. It is
   left out when Automations can't tell. `recovered`, `auto_disabled` and
   `undecided` stay as they are.

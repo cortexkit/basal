@@ -3,8 +3,8 @@
 //!
 //! A flow that the agent wrote needs an approval here. Basal submits its stored
 //! code once, as if the agent had installed it, and the approval settings or a
-//! card decide. An instance of a template goes on with the version of the
-//! template that this computer has, if the instance's settings fit it.
+//! card decide. An instance of a template goes on with the version that it ran,
+//! or else with the one that this computer has, if the instance's settings fit.
 //!
 //! [`list`] is the only place that works out the reason. `flow.list`, the apps'
 //! reads and the refusal of `flow.enable` all take it from here. Its words call
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use super::{MOVE_ACTOR, UNKNOWN_HASH, held};
 use crate::cards::{WAITING_ON_KEYS, key_decline_reason};
 use crate::templates::{Refusal, TemplateError};
-use crate::{CoreError, Result};
+use crate::{CoreError, Result, catalog_templates};
 
 // The codes that a `Reason` can have. More can be added, so a reader has to
 // accept one that it doesn't know.
@@ -37,7 +37,9 @@ pub const KEY_MISSING: &str = "key_missing";
 pub const DECLINED: &str = "declined";
 /// Its card is over, and the person answered neither yes nor no.
 pub const CARD_ENDED: &str = "card_ended";
-/// Something that Basal has to ask first gave no answer. The detail names it.
+/// Something that Basal has to ask first gave no answer. The detail names it. If
+/// it is a module that isn't on this computer, or is still starting, `module` has
+/// its name.
 pub const NOT_READY: &str = "not_ready";
 /// The code can't be installed here. The detail says why.
 pub const CANT_RUN_HERE: &str = "cant_run_here";
@@ -54,6 +56,9 @@ pub struct Reason {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// The name of the missing module, as the apps show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
 }
 
 impl Reason {
@@ -61,18 +66,26 @@ impl Reason {
         Self {
             code: code.to_owned(),
             detail,
+            module: None,
+        }
+    }
+
+    /// The flow uses `module`, which isn't there (yet).
+    pub fn without_module(module: String) -> Self {
+        Self {
+            module: Some(module),
+            ..Self::new(NOT_READY, None)
         }
     }
 
     /// Why the flow waits, to complete "because …", and what to do about it, a
-    /// sentence without its full stop. Both are for the flow's own agent and
-    /// for the person.
+    /// sentence without its full stop. The flow's own Fonso reads both, and so
+    /// does the person, so neither can be addressed.
     pub(crate) fn words(&self) -> (String, &'static str) {
         let with = |text: &str| match self.detail.as_deref() {
             Some(detail) => format!("{text}: {}", detail.trim_end_matches('.')),
             None => text.to_owned(),
         };
-        let package = self.detail.as_deref().unwrap_or("that it was made from");
         match self.code.as_str() {
             WAITS_FOR_CARD => (
                 "its approval card has no answer yet".into(),
@@ -84,36 +97,55 @@ impl Reason {
             ),
             KEY_MISSING => (
                 "a key that it needs was not granted".into(),
-                "Add the key, then install a new version of it",
+                "The key has to be added, and then its Fonso has to install a new version of it",
             ),
             DECLINED => (
                 "the person declined its approval card".into(),
-                "If they want it after all, install a new version of it",
+                "If they want it after all, its Fonso has to install a new version of it",
             ),
             CARD_ENDED => (
                 "its approval card ended without an answer".into(),
-                "Install it again to ask the person once more",
+                "If its Fonso installs it again, a new card appears",
             ),
-            NOT_READY => (
-                "Automations can't ask everything that it has to know yet".into(),
-                "It tries again by itself",
-            ),
+            NOT_READY => match &self.module {
+                Some(module) => (
+                    format!("the module {module} isn't running on this computer"),
+                    "If it isn't installed here, it has to be; then this automation starts by itself",
+                ),
+                None => (
+                    "Automations can't ask everything that it has to know yet".into(),
+                    "It tries again by itself",
+                ),
+            },
             CANT_RUN_HERE => (
                 with("it can't be installed on this computer"),
-                "Put that right, and Automations tries again by itself within an hour; or install a new version of it",
+                "Once that is put right, Automations tries again by itself within an hour; or its Fonso installs a new version of it",
             ),
             SETTINGS_DONT_FIT => (
                 with("its settings don't fit on this computer"),
-                "Put that right, and Automations tries again by itself within an hour; or start it again with other settings",
+                "Once that is put right, Automations tries again by itself within an hour; or its Fonso starts it again with other settings",
             ),
             OTHER_CODE => (
                 "its package has other code under the same version here".into(),
-                "Ask the person to update that package in the Catalog",
+                "The package has to be updated from the Catalog here",
             ),
-            PACKAGE_MISSING => (
-                format!("no approved version of the package {package} is installed here"),
-                "Ask the person to install it; then this automation starts by itself",
-            ),
+            PACKAGE_MISSING => {
+                let package = self.detail.as_deref();
+                let (package, advice) = match package.and_then(catalog_templates::catalog_name) {
+                    Some(name) => (
+                        name,
+                        "It has to be installed from the Catalog here; then this automation starts by itself",
+                    ),
+                    None => (
+                        package.unwrap_or("that it was made from").to_owned(),
+                        "It has to be installed here; then this automation starts by itself",
+                    ),
+                };
+                (
+                    format!("no approved version of the package {package} is installed here"),
+                    advice,
+                )
+            }
             _ => (
                 "Automations hasn't looked at it yet".into(),
                 "Look again in a moment",
@@ -138,6 +170,8 @@ struct LastCheck {
     code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    module: Option<String>,
     /// The flow's agent was told what waits since this arrival, or can't be told
     /// (see [`crate::Runtime::tell_of_arrival`]). Every flow that still waits then
     /// carries this, so it is known until the last of them goes on.
@@ -185,12 +219,15 @@ pub struct Waiting {
     pub arrival: String,
     pub version: u32,
     pub code_hash: [u8; 32],
+    pub since_ms: i64,
     /// The flow's template or package, for an instance.
     pub package: Option<String>,
     /// Whether it is an instance of a template, not a copy that core keeps.
     from_template: bool,
     pub reason: Reason,
     pub due: Due,
+    /// Its agent is moving or archived.
+    pub held: bool,
     /// Whether the reason is what a finished look found, and nothing has asked
     /// for another look since.
     looked_at: bool,
@@ -251,7 +288,7 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
                 c.state,c.disposition,c.rejected_reason,COALESCE(c.sending=0 AND c.send_result='filed',0),
                 EXISTS(SELECT 1 FROM install_cards n WHERE n.flow_id=p.flow_id AND n.version>p.version
                          AND n.state='pending' AND n.send_result='filed'),
-                c.retry_at IS NOT NULL
+                c.retry_at IS NOT NULL,p.since
          FROM agent_move_pending p JOIN flows f ON f.flow_id=p.flow_id
          LEFT JOIN template_instances t ON t.flow_id=p.flow_id
          LEFT JOIN install_cards c ON c.flow_id=p.flow_id AND c.version=p.version
@@ -280,13 +317,20 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
             )
         };
         let last = LastCheck::read(r.get::<_, Option<String>>(7)?.as_deref());
-        let found = last.code.map(|code| Reason::new(&code, last.detail));
+        let found = last.code.map(|code| Reason {
+            code,
+            detail: last.detail,
+            module: last.module,
+        });
         let (fresh, checking, held): (bool, bool, bool) = (r.get(8)?, r.get(9)?, r.get(10)?);
         // A card says how things stand, also while the engine checks the flow.
         let looked_at = !held && (card.is_some() || (found.is_some() && !fresh && !checking));
         let reason = match card {
             Some(code) => Reason::new(code, None),
-            None => found.unwrap_or_else(|| Reason::new(NOT_CHECKED, None)),
+            // Somebody has begun to look at it, so "hasn't looked at it yet"
+            // would be wrong.
+            None => found
+                .unwrap_or_else(|| Reason::new(if fresh { NOT_CHECKED } else { NOT_READY }, None)),
         };
         let due = if card.is_some() || held || checking {
             Due::Never
@@ -304,10 +348,12 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
             arrival: r.get(2)?,
             version: r.get(3)?,
             code_hash: crate::model::digest(r.get(4)?)?,
+            since_ms: r.get(17)?,
             package,
             from_template: r.get(6)?,
             reason,
             due,
+            held,
             looked_at,
             told: last.told,
         });
@@ -363,12 +409,17 @@ pub struct Arrival {
 }
 
 impl Arrival {
-    /// Whether a flow waits only for something that usually passes by itself
-    /// within minutes.
+    /// Whether a flow waits for something that can pass by itself within minutes.
+    /// Right after a move, that is everything except what a card decides: modules
+    /// are still starting, the Catalog is still installing its packages, and
+    /// projects are still being registered.
     pub fn may_go_on_soon(&self) -> bool {
-        self.waiting
-            .iter()
-            .any(|flow| flow.reason.code == NOT_READY)
+        self.waiting.iter().any(|flow| {
+            !matches!(
+                flow.reason.code.as_str(),
+                WAITS_FOR_CARD | WAITS_FOR_KEY | KEY_MISSING | DECLINED | CARD_ENDED
+            )
+        })
     }
 }
 
@@ -527,12 +578,32 @@ impl crate::Runtime {
                 LastCheck {
                     code: Some(reason.code.clone()),
                     detail: reason.detail.clone(),
+                    module: reason.module.clone(),
                     told: LastCheck::read(text.as_deref()).told,
                 }
                 .write(tx, &moved.flow_id)?;
             }
             Ok(())
         })
+    }
+
+    /// A look at `moved` ended without a result. Usually it doesn't wait any
+    /// more, or a card decides. If neither is so, this stores that it waits:
+    /// without a reason it would keep back the message about all the flows that
+    /// came with it (see [`untold`]). Returns whether it stored that.
+    pub fn end_look_without_result(&self, moved: &Waiting) -> Result<bool> {
+        let now = self.config().clock.now_ms();
+        let flow = json!([moved.flow_id]).to_string();
+        let waits = self.store().read(|conn| {
+            Ok(moved.still(conn)?
+                && list(conn, Some(&flow), now)?
+                    .iter()
+                    .any(|flow| flow.due == Due::Later))
+        })?;
+        if waits {
+            self.end_look(moved, &Reason::new(NOT_READY, None))?;
+        }
+        Ok(waits)
     }
 
     /// The stored script and manifest of the version that `moved` waits for.
@@ -548,10 +619,11 @@ impl crate::Runtime {
         })
     }
 
-    /// Lets a moved instance go on with the version of its template that this
-    /// computer has, as `flow.instantiate` with the same settings would. It keeps
-    /// its end, and times that passed during the move are owed under `missed`.
-    /// Returns why it still waits, or `None` if it doesn't.
+    /// Lets a moved instance go on with the version of its template that it ran,
+    /// or else with the one that this computer uses for new instances, as
+    /// `flow.instantiate` with the same settings would. It keeps its end, and
+    /// times that passed during the move are owed under `missed`. Returns why it
+    /// still waits, or `None` if it doesn't.
     pub fn resume_moved_instance(&self, moved: &Waiting) -> Result<Option<Reason>> {
         let Some(package) = &moved.package else {
             return Ok(None);
@@ -575,10 +647,22 @@ impl crate::Runtime {
         let values: Value = serde_json::from_str(&values).map_err(|error| {
             CoreError::Corrupt(format!("settings of {}: {error}", moved.flow_id))
         })?;
-        match self.instantiate_moved(package, &values, moved) {
+        let go_on = |version| match self.instantiate_moved(package, version, &values, moved) {
             Ok(()) => Ok(None),
             Err(TemplateError::Refused(refusal)) => Ok(refused(package, refusal)),
             Err(TemplateError::Store(error)) => Err(error),
+        };
+        match go_on(Some(moved.version))? {
+            // Another version can't help with any other reason.
+            Some(reason)
+                if matches!(
+                    reason.code.as_str(),
+                    PACKAGE_MISSING | OTHER_CODE | SETTINGS_DONT_FIT
+                ) =>
+            {
+                go_on(None)
+            }
+            other => Ok(other),
         }
     }
 }

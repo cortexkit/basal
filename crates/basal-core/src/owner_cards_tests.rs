@@ -3,7 +3,10 @@ use rusqlite::params;
 use super::{owner_notices::restart, *};
 use crate::agent_move::{
     self,
-    waiting::{CANT_RUN_HERE, CARD_ENDED, NOT_READY, PACKAGE_MISSING, Reason, SETTINGS_DONT_FIT},
+    waiting::{
+        CANT_RUN_HERE, CARD_ENDED, NOT_READY, OTHER_CODE, PACKAGE_MISSING, Reason,
+        SETTINGS_DONT_FIT,
+    },
 };
 
 const AGENT: &str = "agent_0123456789abcdef";
@@ -51,6 +54,42 @@ fn arrived(f: &Fixture, flow: &str, title: Option<&str>) {
             Ok(())
         })
         .unwrap();
+}
+
+/// A file watch from the Catalog came with the same move. It ran on the other
+/// computer, and its package isn't installed here. Returns its id.
+fn watch_arrived(f: &Fixture) -> String {
+    const PACKAGE: &str = "cortexkit--flow-watch-file";
+    let values = json!({"note":"The build is ready.","path":"/work/site/build.log",
+        "condition":"contains","text":"READY","every":"10m"});
+    let id = crate::templates::instance_id(PACKAGE, AGENT, &values);
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO flows(flow_id,owner,package,approved_version,created_at,state,disabled_by,
+                                   disabled_reason,disabled_at)
+                 VALUES (?1,?2,?3,7,1,'disabled','move','moved_pending_approval',1)",
+                params![id, AGENT, PACKAGE],
+            )?;
+            tx.execute(
+                "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version)
+                 VALUES (?1,?2,'[]',1000000000,7)",
+                params![id, crate::templates::canonical_params(&values)],
+            )?;
+            tx.execute(
+                "INSERT INTO run_snapshots(flow_id,flow_version,code_hash,script,manifest)
+                 VALUES (?1,7,zeroblob(32),'',?2)",
+                params![id, include_str!("../../../templates/watch-file/manifest.json")],
+            )?;
+            tx.execute(
+                r#"INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
+                 VALUES (?1,?2,?3,7,zeroblob(32),'{"state":"enabled"}',1000)"#,
+                params![id, AGENT, CUT],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    id
 }
 
 fn looked(f: &Fixture, flow: &str, code: &str) {
@@ -117,9 +156,9 @@ fn one_message_says_why_each_automation_still_waits_after_a_move() {
     let f = computer();
     arrived(&f, "deploy-notes", Some("Deploy notes"));
     arrived(&f, "disk-watch", Some("Disk watch"));
-    arrived(&f, "inbox-digest", Some("Inbox digest"));
+    let watch = watch_arrived(&f);
     looked(&f, "disk-watch", CANT_RUN_HERE);
-    looked(&f, "inbox-digest", PACKAGE_MISSING);
+    looked(&f, &watch, PACKAGE_MISSING);
     tell(&f);
     assert!(sent(&f).is_empty(), "one automation wasn't looked at yet");
 
@@ -135,7 +174,7 @@ fn one_message_says_why_each_automation_still_waits_after_a_move() {
     crate::owner_cards::samples::check("waiting-after-move.json", &bodies[0]);
 
     // Whatever changes now, nothing more is said about this arrival.
-    looked(&f, "inbox-digest", SETTINGS_DONT_FIT);
+    looked(&f, &watch, SETTINGS_DONT_FIT);
     goes_on(&f, "disk-watch");
     exec(
         &f,
@@ -143,6 +182,48 @@ fn one_message_says_why_each_automation_still_waits_after_a_move() {
     );
     tell(&f);
     assert!(sent(&f).is_empty());
+}
+
+/// Right after a move, modules, packages and projects appear one after another.
+#[test]
+fn only_what_a_card_decides_is_told_at_once() {
+    for (code, soon) in [
+        (CARD_ENDED, false),
+        (NOT_READY, true),
+        (CANT_RUN_HERE, true),
+        (SETTINGS_DONT_FIT, true),
+        (OTHER_CODE, true),
+        (PACKAGE_MISSING, true),
+    ] {
+        let f = computer();
+        arrived(&f, "first", None);
+        arrived(&f, "second", None);
+        looked(&f, "first", CARD_ENDED);
+        looked(&f, "second", code);
+        let arrival = f.rt.untold_arrivals().unwrap().remove(0);
+        assert_eq!(arrival.may_go_on_soon(), soon, "{code}");
+    }
+}
+
+/// The message says what waits here, so it is out of date once the agent leaves.
+#[test]
+fn a_message_that_the_bus_does_not_have_yet_is_not_sent_after_the_agent_left() {
+    let f = computer();
+    arrived(&f, "first", None);
+    looked(&f, "first", CARD_ENDED);
+    tell(&f);
+    let event = f.rt.pending_bus_events(64).unwrap().remove(0);
+    f.rt.release_agent(AGENT, "next", "away", |_, _| Ok(()))
+        .unwrap();
+    // The publisher had taken it already, and the bus didn't answer.
+    f.rt.bus_event_retry(&event).unwrap();
+    f.rt.config().clock.advance(60_000);
+    assert!(
+        f.rt.pending_bus_events(64)
+            .unwrap()
+            .iter()
+            .all(|event| event.name != "flow_owner_cards")
+    );
 }
 
 #[test]

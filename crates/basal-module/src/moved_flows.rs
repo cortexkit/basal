@@ -32,9 +32,10 @@ const RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 /// on without them, which asks the person, as an install by the agent does.
 const SETTINGS_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long the message about an arrival is held back while an automation of it
-/// may still go on by itself, or prefrontal, which may be starting too, can't
-/// read the message. It is longer than the wait for the approval settings and
-/// the pause between two tries that can follow it.
+/// waits for something other than a card, which often appears within minutes, or
+/// while prefrontal, which may be starting too, can't read the message. It is
+/// longer than the wait for the approval settings and the pause between two tries
+/// that can follow it.
 const TELL_WAIT: Duration = Duration::from_secs(10 * 60);
 
 struct Retry {
@@ -235,7 +236,15 @@ impl InstallFiler {
             self.submit_moved_flow(moved, wait_for_settings)
         };
         let reason = match outcome {
-            Ok(None) => return false,
+            Ok(None) => {
+                return self
+                    .rt
+                    .end_look_without_result(moved)
+                    .unwrap_or_else(|error| {
+                        self.core_error(error);
+                        true
+                    });
+            }
             Ok(Some(reason)) => reason,
             Err(error) => refusal_reason(error),
         };
@@ -318,6 +327,15 @@ impl InstallFiler {
     }
 
     fn not_installed(&self, error: InstallError) -> Result<Option<Reason>, OpError> {
+        if let InstallError::OpCatalogUnavailable {
+            module,
+            module_missing: true,
+            ..
+        } = error
+        {
+            let name = self.catalog.module_display_name(&module).unwrap_or(module);
+            return Ok(Some(Reason::without_module(name)));
+        }
         let unread = matches!(
             error,
             InstallError::OpCatalogUnavailable { .. }

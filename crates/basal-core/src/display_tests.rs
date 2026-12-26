@@ -622,11 +622,13 @@ fn a_stored_flow_has_the_name_that_the_apps_show() {
          CREATE TABLE package_approvals(package,version,state,code_hash);
          CREATE TABLE catalog_installs(package,version,manifest);
          CREATE TABLE installs(flow_id,version,manifest);
+         CREATE TABLE run_snapshots(snapshot_id,flow_id,flow_version,manifest);
          INSERT INTO flows VALUES ('copy_1','pack',NULL,1),('own',NULL,NULL,1),('bare',NULL,NULL,1),
              ('draft',NULL,NULL,NULL),('ensured','zoned','{\"zone\":\"Madrid\"}',1),
-             ('catalog','zoned',NULL,1),('direct','zoned',NULL,1);
+             ('catalog','zoned',NULL,1),('direct','zoned',NULL,1),('moved','elsewhere',NULL,2);
          INSERT INTO catalog_copies VALUES ('catalog','zoned','{\"zone\":\"Paris\"}',1);
-         INSERT INTO template_instances VALUES ('direct','{\"zone\":\"Rome\"}');",
+         INSERT INTO template_instances VALUES ('direct','{\"zone\":\"Rome\"}'),
+             ('moved','{\"zone\":\"Oslo\"}');",
     )
     .unwrap();
     let mut package = template();
@@ -647,6 +649,16 @@ fn a_stored_flow_has_the_name_that_the_apps_show() {
         [zoned.to_string()],
     )
     .unwrap();
+    // Its package isn't installed here, but it ran on another computer.
+    let mut older = zoned.clone();
+    older["display"] = json!({"name":["Old report for {zone}"]});
+    for (version, manifest) in [(1, &older), (2, &zoned)] {
+        conn.execute(
+            "INSERT INTO run_snapshots VALUES (?1,'moved',?1,?2)",
+            rusqlite::params![version, manifest.to_string()],
+        )
+        .unwrap();
+    }
     // A second version waits for approval.
     let mut waiting = template();
     waiting["title"] = json!("Monthly report");
@@ -672,6 +684,7 @@ fn a_stored_flow_has_the_name_that_the_apps_show() {
         ("ensured", None, Some("Report for Madrid")),
         ("catalog", None, Some("Report for Paris")),
         ("direct", None, Some("Report for Rome")),
+        ("moved", None, Some("Report for Oslo")),
         ("gone", None, None),
     ] {
         assert_eq!(
