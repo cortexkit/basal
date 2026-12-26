@@ -346,11 +346,12 @@ const DECISION_FACT_LABEL_MAX_BYTES: usize = 32;
 const DECISION_FACT_VALUE_MAX_BYTES: usize = 200;
 // A card about a removed automation shows every setting in full, so it has
 // limits of its own and is refused, never cut, when a value doesn't fit. A
-// template has at most 16 settings, whose names have at most 32 bytes. The value
-// limit is the one that the consent service has for a fact of an install card.
+// template has at most 16 settings, whose names have at most 32 bytes. A text
+// setting has at most 4096 bytes, and `visible_text` turns one byte into at most
+// six. The consent service sets no limit for a fact.
 const RESUME_FACTS_MAX_COUNT: usize = 24;
 const RESUME_FACT_LABEL_MAX_BYTES: usize = 64;
-const RESUME_FACT_VALUE_MAX_BYTES: usize = 8192;
+const RESUME_FACT_VALUE_MAX_BYTES: usize = 6 * 4096;
 const CONSENT_REQUEST_ENVELOPE_MAX_BYTES: usize = 1_310_720;
 
 /// Builds the consent request for a basal decision card shown to the operator.
@@ -497,8 +498,8 @@ pub(crate) fn decision_request_for_provider(
 /// more dot-separated segments of lowercase letters, digits, `_` and `-`,
 /// at most 128 bytes; on a re-enable card a zero limit, window or
 /// saturated-window count; on a card about a removed automation a blank or
-/// overlong agent or template id, a code hash that isn't lowercase hex, or a
-/// removal time that no calendar has; on a grant-loss card a blank provider or
+/// overlong agent or template id, or a code hash that isn't lowercase hex; on a
+/// grant-loss card a blank provider or
 /// label, or an empty or over-4-KiB opaque grant.
 pub fn body_problem(card: &DecisionCard) -> Option<&'static str> {
     let id_ok = |id: &str| !id.trim().is_empty() && id.len() <= 256;
@@ -556,7 +557,6 @@ pub fn body_problem(card: &DecisionCard) -> Option<&'static str> {
         } => (*limit == 0 || *window_ms == 0 || *saturated_windows == 0)
             .then_some("a re-enable card's limit, window and saturated windows are above 0"),
         DecisionContext::ResumeRemoved {
-            disabled_at_ms,
             agent_id,
             template,
             code_hash,
@@ -566,8 +566,6 @@ pub fn body_problem(card: &DecisionCard) -> Option<&'static str> {
                 Some("a card about a removed automation names its agent and template")
             } else if !crate::core_host::is_code_hash(code_hash) {
                 Some("a card about a removed automation has a lowercase hex code hash")
-            } else if crate::consent::card_time(*disabled_at_ms, &card.time_zone).is_none() {
-                Some("a card about a removed automation says when it was removed")
             } else {
                 None
             }
@@ -727,34 +725,52 @@ fn decision_facts(body: &Value, zone: &jiff::tz::TimeZone) -> Vec<Value> {
     facts
 }
 
-/// The settings that templates commonly have, with their labels, in the order in
-/// which a card shows them. Any other setting comes after these, under its name.
-const SETTING_LABELS: [(&str, &str); 17] = [
-    ("repo", "Repository"),
-    ("path", "File"),
-    ("file", "File"),
-    ("kind", "Kind of item"),
-    ("number", "Number"),
-    ("ref", "Branch or tag"),
-    ("branch", "Branch"),
-    ("main_branch", "Main branch"),
-    ("condition", "Condition"),
-    ("state", "State"),
-    ("text", "Text to look for"),
-    ("pattern", "Commit subject contains"),
-    ("at", "When"),
-    ("every", "Check every"),
-    ("interval", "Interval"),
-    ("zone", "Time zone"),
-    ("project_id", "Project"),
-];
-/// The setting that holds what the owner is told when the automation acts. It
-/// can be long, so it is the last row.
-const NOTE_SETTING: &str = "note";
+/// The settings of one of basal's own templates with the titles that its manifest
+/// gives them, in the order in which a card shows them. Another template's
+/// settings can mean something else even under the same names, so it has none.
+fn setting_titles(template: &str) -> &'static [(&'static str, &'static str)] {
+    match crate::consent::local_template(template) {
+        "watch-file" => &[
+            ("path", "File"),
+            ("condition", "Wake when the file"),
+            ("text", "Text"),
+            ("every", "Check every"),
+            NOTE,
+        ],
+        "watch-git" => &[
+            ("repo", "Repository"),
+            ("ref", "Ref"),
+            ("condition", "Wake when"),
+            ("pattern", "Commit subject contains"),
+            ("every", "Check every"),
+            NOTE,
+        ],
+        "watch-github" => &[
+            ("repo", "Repository"),
+            ("kind", "Kind"),
+            ("number", "Number"),
+            ("state", "Wake when"),
+            NOTE,
+        ],
+        "github-ci-watch" => &[
+            ("repo", "Repositories"),
+            ("branch", "Branches"),
+            ("main_branch", "Main branch"),
+            NOTE,
+        ],
+        "github-repo-events" | "review-findings" => &[("repo", "Repository")],
+        "remind-at" => &[("at", "When"), NOTE],
+        "daily-check-in" => &[("at", "Daily time and days"), ("zone", "Time zone")],
+        _ => &[],
+    }
+}
+/// What the owner is told when the automation acts. It can be long, so it is the
+/// last row.
+const NOTE: (&str, &str) = ("note", "Note for the Fonso");
 /// The value shown for an empty text.
 const NOT_SET: &str = "Not set";
 
-/// What an automation that would start again is and does: which kind it is, each
+/// What the automation that would start is and does: which kind it is, each
 /// of its settings, and when it ends. Nothing is cut or left out; a value that
 /// can't be shown in full is an error.
 fn resume_facts(
@@ -766,38 +782,43 @@ fn resume_facts(
     let params = params
         .as_object()
         .ok_or("a card about a removed automation has settings")?;
-    let mut names: Vec<&str> = SETTING_LABELS
-        .iter()
-        .map(|(name, _)| *name)
-        .filter(|name| params.contains_key(*name))
-        .collect();
-    let mut others: Vec<&str> = params
-        .keys()
-        .map(String::as_str)
-        .filter(|name| *name != NOTE_SETTING && !names.contains(name))
-        .collect();
-    others.sort_unstable();
-    names.extend(others);
-
-    let automation = match crate::consent::automation_noun(template) {
+    let titles = setting_titles(template);
+    let mut rows = vec![match crate::consent::automation_noun(template) {
         Some(noun) => {
             let (first, rest) = noun.split_at(1);
-            format!("{}{rest}", first.to_ascii_uppercase())
+            let noun = format!("{}{rest}", first.to_ascii_uppercase());
+            ("Automation".to_owned(), noun)
         }
-        None => crate::consent::visible_text(template),
-    };
-    let mut rows = vec![("Automation".to_owned(), automation)];
-    for name in names {
-        let label = SETTING_LABELS
-            .iter()
-            .find(|(known, _)| *known == name)
-            .map(|(_, label)| (*label).to_owned())
-            .filter(|label| rows.iter().all(|(used, _)| used != label));
-        let label = match label {
-            Some(label) => label,
-            None => setting_name(name)?,
+        None => (
+            "Template".to_owned(),
+            crate::consent::visible_text(template),
+        ),
+    }];
+    let mut note = None;
+    for (name, title) in titles {
+        let Some(value) = params.get(*name) else {
+            continue;
         };
-        rows.push((label, setting_value(template, name, &params[name], zone)?));
+        let row = (
+            (*title).to_owned(),
+            setting_value(template, name, value, zone)?,
+        );
+        if *name == NOTE.0 {
+            note = Some(row);
+        } else {
+            rows.push(row);
+        }
+    }
+    let mut others: Vec<(&String, &Value)> = params
+        .iter()
+        .filter(|(name, _)| titles.iter().all(|(known, _)| known != name))
+        .collect();
+    others.sort_unstable_by_key(|(name, _)| *name);
+    for (name, value) in others {
+        rows.push((
+            neutral_label(name, value)?,
+            setting_value(template, name, value, zone)?,
+        ));
     }
     let ends = match expires_at {
         Some(at) => format_fact_time(Some(at), zone)
@@ -805,12 +826,7 @@ fn resume_facts(
         None => "Until stopped".into(),
     };
     rows.push(("Ends".into(), ends));
-    if let Some(note) = params.get(NOTE_SETTING) {
-        rows.push((
-            "Note for the Fonso".into(),
-            setting_value(template, NOTE_SETTING, note, zone)?,
-        ));
-    }
+    rows.extend(note);
     if rows.len() > RESUME_FACTS_MAX_COUNT {
         return Err("a card about a removed automation has too many settings to show");
     }
@@ -825,9 +841,10 @@ fn resume_facts(
         .collect())
 }
 
-/// The label of a setting without one of its own. The prefix keeps a template
-/// from giving its setting the label of another row.
-fn setting_name(name: &str) -> Result<String, &'static str> {
+/// The label of a setting whose meaning isn't known: its type and its name. The
+/// type in front keeps a template from giving its setting the label of another
+/// row.
+fn neutral_label(name: &str, value: &Value) -> Result<String, &'static str> {
     if name.is_empty()
         || !name
             .bytes()
@@ -835,11 +852,12 @@ fn setting_name(name: &str) -> Result<String, &'static str> {
     {
         return Err("a setting of a removed automation has a plain name");
     }
-    Ok(format!("Setting: {}", name.replace('_', " ")))
+    let kind = if value.is_number() { "Number" } else { "Text" };
+    Ok(format!("{kind} setting: {name}"))
 }
 
-/// One setting in words. Where this doesn't know what a value means, it shows the
-/// value as it is stored.
+/// One setting in words: an enum value as the template's manifest labels it, a
+/// duration, or a time. Any other value is shown as it is stored.
 fn setting_value(
     template: &str,
     name: &str,
@@ -860,26 +878,19 @@ fn setting_value(
     if text.eq_ignore_ascii_case(NOT_SET) {
         return Ok(format!("“{text}”"));
     }
-    let words = match (template, name, text.as_str()) {
-        ("watch-file", "condition", "exists") => Some("The file exists"),
-        ("watch-file", "condition", "contains") => Some("The file contains the text"),
-        ("watch-file", "condition", "lacks") => Some("The file doesn't contain the text"),
-        ("watch-git", "condition", "ref_exists") => Some("The branch or tag exists"),
-        ("watch-git", "condition", "commit_matching") => Some("A new commit matches"),
-        ("watch-github", "kind", "pr") => Some("Pull request"),
-        ("watch-github", "kind", "issue") => Some("Issue"),
-        ("watch-github", "kind", "release") => Some("Release"),
-        ("watch-github", "state", "merged") => Some("Merged"),
-        ("watch-github", "state", "closed") => Some("Closed"),
-        ("watch-github", "state", "any_change") => Some("Any change"),
+    let words = match (
+        crate::consent::local_template(template),
+        name,
+        text.as_str(),
+    ) {
+        ("watch-git", "condition", "ref_exists") => Some("ref exists".into()),
+        ("watch-git", "condition", "commit_matching") => Some("new commit".into()),
+        ("watch-github", "kind", "pr") => Some("PR".into()),
+        ("watch-github", "state", "any_change") => Some("changed".into()),
+        ("watch-file" | "watch-git", "every", text) => duration_words(text),
+        ("remind-at", "at", text) => exact_time(text, zone),
         _ => None,
-    }
-    .map(str::to_owned)
-    .or_else(|| match name {
-        "every" | "interval" => duration_words(text),
-        "at" => exact_time(text, zone),
-        _ => None,
-    });
+    };
     Ok(words.unwrap_or_else(|| crate::consent::visible_text(text)))
 }
 

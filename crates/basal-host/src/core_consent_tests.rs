@@ -992,8 +992,8 @@ fn a_removed_automation_card_shows_every_setting_in_plain_words() {
         rows(&[
             ("Automation", "File watch"),
             ("File", "/work/basal/build.log"),
-            ("Condition", "The file doesn't contain the text"),
-            ("Text to look for", "FAILED"),
+            ("Wake when the file", "lacks"),
+            ("Text", "FAILED"),
             ("Check every", "15 minutes"),
             ("Ends", "Until stopped"),
             ("Note for the Fonso", "Look at it"),
@@ -1008,8 +1008,8 @@ fn a_removed_automation_card_shows_every_setting_in_plain_words() {
         rows(&[
             ("Automation", "Git watch"),
             ("Repository", "/work/basal"),
-            ("Branch or tag", "Not set"),
-            ("Condition", "A new commit matches"),
+            ("Ref", "Not set"),
+            ("Wake when", "new commit"),
             ("Commit subject contains", "release"),
             ("Check every", "1 hour"),
             ("Ends", "Until stopped"),
@@ -1018,42 +1018,97 @@ fn a_removed_automation_card_shows_every_setting_in_plain_words() {
     );
     assert_eq!(
         resume_rows(
-            "watch-github",
+            "cortexkit--flow-watch-github",
             json!({"repo":"cortexkit/basal","kind":"pr","number":412,"state":"any_change"})
         ),
         rows(&[
             ("Automation", "GitHub watch"),
             ("Repository", "cortexkit/basal"),
-            ("Kind of item", "Pull request"),
+            ("Kind", "PR"),
             ("Number", "412"),
-            ("State", "Any change"),
+            ("Wake when", "changed"),
             ("Ends", "Until stopped"),
         ])
     );
-    // Without knowing the template, a value isn't put into words that could be
-    // wrong, and an own setting can't take the label of another row.
+    // In an unknown template a familiar name can mean something else, so each
+    // setting has only its type and name, and its value is shown as stored.
     assert_eq!(
         resume_rows(
             "lab-watch",
-            json!({"state":"merged","branch":"main","interval":"1d","mail_box":"none",
-                "at":"2026-05-01T07:00:00Z","file":"a","path":"b","ends":"never"})
+            json!({"repo":"a/b","every":"1d","mail_box":"none","note":"Hi","number":3,
+                "at":"2026-05-01T07:00:00Z"})
         ),
         rows(&[
-            ("Automation", "lab-watch"),
-            ("File", "b"),
-            ("Setting: file", "a"),
-            ("Branch", "main"),
-            ("State", "merged"),
-            ("When", "2026-05-01 07:00 UTC"),
-            ("Interval", "1 day"),
-            ("Setting: ends", "never"),
-            ("Setting: mail box", "none"),
+            ("Template", "lab-watch"),
+            ("Text setting: at", "2026-05-01T07:00:00Z"),
+            ("Text setting: every", "1d"),
+            ("Text setting: mail_box", "none"),
+            ("Text setting: note", "Hi"),
+            ("Number setting: number", "3"),
+            ("Text setting: repo", "a/b"),
             ("Ends", "Until stopped"),
         ])
     );
+    assert_eq!(
+        resume_rows("watch-file", json!({"path":"/a","mode":"x"})),
+        rows(&[
+            ("Automation", "File watch"),
+            ("File", "/a"),
+            ("Text setting: mode", "x"),
+            ("Ends", "Until stopped"),
+        ])
+    );
+    assert_eq!(
+        resume_rows("daily-check-in", json!({"at":"0 9 * * 1-5","zone":"UTC"}))[1..3],
+        rows(&[("Daily time and days", "0 9 * * 1-5"), ("Time zone", "UTC")])
+    );
     let at = |at: &str| resume_rows("remind-at", json!({"at":at}))[1].1.clone();
+    assert_eq!(at("2026-05-01T07:00:00Z"), "2026-05-01 07:00 UTC");
     assert_eq!(at("2026-05-01T07:00:30.250Z"), "2026-05-01 07:00:30.25 UTC");
-    assert_eq!(at("0 9 * * 1-5"), "0 9 * * 1-5");
+}
+
+/// The card's labels and enum values are the titles and labels in the manifests of
+/// the templates, under their names here and in the Catalog.
+#[test]
+fn a_removed_automation_card_uses_the_words_of_the_templates_manifests() {
+    for template in [
+        "watch-file",
+        "watch-git",
+        "watch-github",
+        "github-ci-watch",
+        "github-repo-events",
+        "review-findings",
+        "remind-at",
+        "daily-check-in",
+    ] {
+        let path = format!(
+            "{}/../../templates/{template}/manifest.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let manifest: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for (name, setting) in manifest["params"].as_object().unwrap() {
+            let title = match name.as_str() {
+                "note" => "Note for the Fonso",
+                _ => setting["title"].as_str().unwrap(),
+            };
+            let values: Vec<&str> = match setting["values"].as_array() {
+                Some(values) => values.iter().map(|value| value.as_str().unwrap()).collect(),
+                None => vec!["x"],
+            };
+            for value in values {
+                let shown = setting["labels"][value].as_str().unwrap_or(value);
+                for id in [template.to_owned(), format!("cortexkit--flow-{template}")] {
+                    let rows = resume_rows(&id, json!({name:value}));
+                    assert_eq!(rows.len(), 3, "{id} {name}");
+                    assert_eq!(rows[0].0, "Automation");
+                    assert!(
+                        rows.contains(&(title.into(), shown.into())),
+                        "{id} {rows:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1069,19 +1124,23 @@ fn a_removed_automation_card_says_when_it_ends_in_the_given_zone() {
 
 #[test]
 fn a_removed_automation_card_never_cuts_a_value() {
-    let long = "界".repeat(8192 / 3);
-    let full = resume_rows("watch-file", json!({"text":long,"note":"n".repeat(8192)}));
-    assert_eq!(full[1].1, long);
-    assert_eq!(full[3].1, "n".repeat(8192));
+    // The longest note a template takes is shown even if every byte of it has to
+    // be written out.
+    for (note, shown) in [
+        ("n".repeat(4096), "n".repeat(4096)),
+        (" ".repeat(4096), "\\u{20}".repeat(4096)),
+        ("\u{200b}".repeat(1365), "\\u{200b}".repeat(1365)),
+    ] {
+        let rows = resume_rows("watch-file", json!({"note":note}));
+        assert_eq!(rows.last().unwrap().1, shown);
+    }
 
     let refused = |template: &str, params: Value| {
         crate::core_consent::decision_request(&resume_card(template, params, None)).is_err()
     };
-    assert!(refused("watch-file", json!({"text":"x".repeat(8193)})));
-    // It fits as stored, but not with its hidden characters written out.
     assert!(refused(
         "watch-file",
-        json!({"note":"\u{200b}".repeat(1365)})
+        json!({"text":"x".repeat(6 * 4096 + 1)})
     ));
     let many = |count: usize| {
         let settings = (0..count).map(|n| (format!("s{n}"), json!("v")));
@@ -1115,10 +1174,9 @@ fn a_removed_automation_card_that_cannot_be_shown_is_refused() {
     )));
     let good = resume_card("watch-file", json!({}), None);
     assert!(!refused(&good));
-    let changed = |change: &dyn Fn(&mut i64, &mut String, &mut String)| {
+    let changed = |change: &dyn Fn(&mut String, &mut String)| {
         let mut card = good.clone();
         let crate::DecisionContext::ResumeRemoved {
-            disabled_at_ms,
             agent_id,
             code_hash,
             ..
@@ -1126,13 +1184,12 @@ fn a_removed_automation_card_that_cannot_be_shown_is_refused() {
         else {
             unreachable!()
         };
-        change(disabled_at_ms, agent_id, code_hash);
+        change(agent_id, code_hash);
         card
     };
-    assert!(refused(&changed(&|at, _, _| *at = i64::MAX)));
-    assert!(refused(&changed(&|_, agent, _| *agent = " ".into())));
-    assert!(refused(&changed(&|_, _, hash| *hash = "AB".repeat(32))));
-    assert!(refused(&changed(&|_, _, hash| *hash = "ab".repeat(31))));
+    assert!(refused(&changed(&|agent, _| *agent = " ".into())));
+    assert!(refused(&changed(&|_, hash| *hash = "AB".repeat(32))));
+    assert!(refused(&changed(&|_, hash| *hash = "ab".repeat(31))));
 }
 
 #[test]
@@ -1155,10 +1212,7 @@ fn hidden_and_directional_characters_are_written_out() {
     }
     assert_eq!(
         resume_rows("watch-file", json!({"text":"ERROR ","path":"/a\u{202e}b"}))[1..3],
-        rows(&[
-            ("File", "/a\\u{202e}b"),
-            ("Text to look for", "ERROR\\u{20}")
-        ])
+        rows(&[("File", "/a\\u{202e}b"), ("Text", "ERROR\\u{20}")])
     );
     // A text that says "not set" isn't an empty one.
     assert_eq!(

@@ -47,8 +47,8 @@ pub struct DecisionEvent {
 pub enum DecisionKind {
     /// What happened to a call whose outcome basal could not prove.
     Reconcile,
-    /// Whether a flow that was stopped runs again: one that the runtime
-    /// disabled for sustained saturation, or one that a person removed.
+    /// Whether a flow that is held back runs: one that the runtime disabled for
+    /// sustained saturation, or a new copy of one that a person removed.
     Reenable,
     /// Re-check a lost grant or stop polling; neither choice grants access.
     GrantLost,
@@ -83,8 +83,8 @@ pub struct DecisionOption {
     pub decline: bool,
 }
 
-/// The `disabled_reason` of a re-enable card for an automation that a person
-/// removed. It tells that card apart from one about a saturated limit, whose
+/// The `disabled_reason` of a re-enable card for a new copy of an automation,
+/// held back because a person removed an earlier one. It tells that card apart from one about a saturated limit, whose
 /// reasons are those of [`DisabledReason`].
 pub const REMOVED_BY_PERSON: &str = "removed_by_person";
 
@@ -128,16 +128,17 @@ pub enum DecisionContext {
         /// How many saturated windows in a row tripped the rule.
         saturated_windows: u32,
     },
-    /// An automation that a person removed and that would start again with
-    /// exactly these settings.
+    /// A copy of a template that an agent wants to start with exactly these
+    /// settings, although a person removed an earlier one like it.
     ResumeRemoved {
-        /// When the person removed it.
+        /// When the new copy was held back. When the person removed the earlier
+        /// one isn't known.
         disabled_at_ms: i64,
         /// The agent the automation works for.
         agent_id: String,
         /// The template it is a copy of.
         template: String,
-        /// Which incarnation of the copy was removed.
+        /// Tells the new copy from earlier ones that had the same flow id.
         incarnation: u64,
         /// The copy's validated settings: an object of texts and whole numbers.
         params: serde_json::Value,
@@ -213,14 +214,24 @@ impl DecisionContext {
     }
 }
 
-/// What a card calls a copy of one of basal's own templates, to follow words
-/// such as "this". `None` for any other template.
+/// The name in `templates/` of a template, which the Catalog installs under a
+/// longer one.
+pub(crate) fn local_template(template: &str) -> &str {
+    template
+        .strip_prefix("cortexkit--flow-")
+        .unwrap_or(template)
+}
+
+/// What a card calls a copy of one of basal's own templates. `None` for any
+/// other template.
 pub fn automation_noun(template: &str) -> Option<&'static str> {
-    Some(match template {
+    Some(match local_template(template) {
         "watch-file" => "file watch",
         "watch-git" => "Git watch",
         "watch-github" => "GitHub watch",
         "github-ci-watch" => "CI failure watch",
+        "github-repo-events" => "GitHub activity watch",
+        "review-findings" => "review feedback watch",
         "remind-at" => "reminder",
         "daily-check-in" => "daily check-in",
         _ => return None,

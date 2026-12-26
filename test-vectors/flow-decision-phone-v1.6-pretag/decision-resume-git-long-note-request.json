@@ -12,12 +12,12 @@
       "value": "/work/basal"
     },
     {
-      "label": "Branch or tag",
+      "label": "Ref",
       "value": "main"
     },
     {
-      "label": "Condition",
-      "value": "A new commit matches"
+      "label": "Wake when",
+      "value": "new commit"
     },
     {
       "label": "Commit subject contains",
@@ -72,7 +72,7 @@
       "label": "Keep it off"
     }
   ],
-  "prompt": "You removed this Git watch for Athena at 2026-05-01 02:00 CEST. Start it again with the settings below?",
+  "prompt": "You removed a watch for this target. Athena wants to start one with the settings below.",
   "require_presence": true,
   "scope": {
     "flow_id": "watch-git_0123456789abcdef"
@@ -81,6 +81,6 @@
     "kind": "flow",
     "label": "watch-git_0123456789abcdef"
   },
-  "title": "Start this Git watch again?",
+  "title": "Start a Git watch again?",
   "urgency": "normal"
 }

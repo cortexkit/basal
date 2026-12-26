@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::runtime_authorization_regressions::{TestRuntime, connection};
 
-const REMOVED_AT: i64 = 1_777_593_600_000;
-const FLOW: &str = "watch-file_0123456789abcdef";
+const HELD_AT: i64 = 1_777_593_600_000;
+const FLOW: &str = "cortexkit--flow-watch-file_0123456789abcdef";
 
 fn context(template: &str, params: Value, expires_at: Option<i64>) -> DecisionContext {
     DecisionContext::ResumeRemoved {
-        disabled_at_ms: REMOVED_AT,
+        disabled_at_ms: HELD_AT,
         agent_id: "agent-athena".into(),
         template: template.into(),
         incarnation: 2,
@@ -61,7 +61,7 @@ fn the_stored_context_has_exactly_its_own_fields() {
     let good = context_json(&context);
     assert_eq!(
         good,
-        json!({"disabled_reason":"removed_by_person","disabled_at_ms":REMOVED_AT,
+        json!({"disabled_reason":"removed_by_person","disabled_at_ms":HELD_AT,
             "agent_id":"agent-athena","template":"watch-file","incarnation":2,
             "params":{"path":"/a"},"expires_at":null,"code_hash":"ab".repeat(32)})
     );
@@ -88,17 +88,16 @@ fn the_stored_context_has_exactly_its_own_fields() {
 fn the_question_names_the_fonso_and_holds_no_text_of_the_settings() {
     let params = json!({"path":"/work/a.log","condition":"contains","text":"SECRET-TEXT",
         "every":"5m","note":"SECRET-NOTE"});
-    let zone = crate::schedule::spec::zone("Europe/Madrid").unwrap();
     let record = stored(FLOW, &context("watch-file", params, None));
     // A flow's shown name can hold its note and its other settings.
     let flow_name = "a.log contains “SECRET-TEXT”: SECRET-NOTE";
     let card = record
-        .to_card_for(flow_name, Some("Athena"), false, &zone, |_| None)
+        .to_card_for(flow_name, Some("Athena"), false, &TimeZone::UTC, |_| None)
         .unwrap();
-    assert_eq!(card.title, "Start this file watch again?");
+    assert_eq!(card.title, "Start a file watch again?");
     assert_eq!(
         card.prompt,
-        "You removed this file watch for Athena at 2026-05-01 02:00 CEST. Start it again with the settings below?"
+        "You removed a watch for this target. Athena wants to start one with the settings below."
     );
     assert_eq!(card.no_answer, None);
     assert_eq!(
@@ -111,7 +110,7 @@ fn the_question_names_the_fonso_and_holds_no_text_of_the_settings() {
     let unnamed = record
         .to_card(flow_name, false, &TimeZone::UTC, |_| None)
         .unwrap();
-    assert!(unnamed.prompt.contains(" for agent-athena at "));
+    assert!(unnamed.prompt.contains(". agent-athena wants to start "));
 
     // The words of a card about a saturated limit stay as they were.
     let ordinary = stored("flow-x", &saturated())
@@ -123,32 +122,29 @@ fn the_question_names_the_fonso_and_holds_no_text_of_the_settings() {
 }
 
 #[test]
-fn the_longest_question_fits_the_phone_and_shows_hidden_characters() {
-    for template in [
-        "watch-file",
-        "watch-git",
-        "watch-github",
-        "github-ci-watch",
-        "remind-at",
-        "daily-check-in",
-        "a-template-of-someone-else",
+fn the_question_fits_each_kind_of_automation_and_the_phone() {
+    const WATCH: &str = "a watch for this target";
+    for (template, title, removed) in [
+        ("watch-git", "a Git watch", WATCH),
+        ("watch-github", "a GitHub watch", WATCH),
+        ("github-ci-watch", "a CI failure watch", WATCH),
+        ("github-repo-events", "a GitHub activity watch", WATCH),
+        ("review-findings", "a review feedback watch", WATCH),
+        ("remind-at", "a reminder", "this reminder"),
+        ("daily-check-in", "a daily check-in", "this automation"),
+        ("someone-elses-watch", "an automation", "this automation"),
     ] {
-        let question = prompt_for(
-            "flow",
-            Some(&"界".repeat(300)),
-            &context(template, json!({}), None),
-            &crate::schedule::spec::zone("Europe/Madrid").unwrap(),
-            |_| None,
-        );
-        assert!(question.chars().count() <= 200, "{question}");
-        assert!(resume_title(template).chars().count() <= 80);
-        assert!(!question.contains("someone"));
+        for id in [template.to_owned(), format!("cortexkit--flow-{template}")] {
+            assert_eq!(resume_title(&id), format!("Start {title} again?"));
+            assert_eq!(
+                resume_prompt(&id, "A\u{202e}B"),
+                format!(
+                    "You removed {removed}. A\\u{{202e}}B wants to start one with the settings below."
+                )
+            );
+            assert!(resume_prompt(&id, &"界".repeat(300)).chars().count() <= 200);
+        }
     }
-    let question = resume_prompt("other", "A\u{202e}B\n", 0, &TimeZone::UTC);
-    assert_eq!(
-        question,
-        "You removed this automation for A\\u{202e}B\\u{a} at 1970-01-01 00:00 UTC. Start it again with the settings below?"
-    );
 }
 
 #[test]
@@ -262,13 +258,35 @@ fn no_answer_about_a_removed_automation_enables_a_flow() {
         let mut wrong_version = answer(same(), Some(REENABLE), key);
         wrong_version.version = 2;
         assert_eq!(settle(&card, &wrong_version), superseded);
-        // A stored card that can't be read takes no approval either.
-        let broken = r#"{"disabled_reason":"removed_by_person"}"#;
-        assert_eq!(
-            settle(broken, &answer(same(), Some(REENABLE), key)),
-            superseded
-        );
+        // A stored card that can't be read is never one about a saturated limit,
+        // whatever the answer repeats.
+        for broken in [
+            "",
+            "{}",
+            r#"{"disabled_reason":"removed_by_person"}"#,
+            r#"{"disabled_reason":"something_new","disabled_at_ms":0,"limit":1,"window_ms":1,"saturated_windows":1}"#,
+            r#"{"disabled_reason":"run_limit_saturated","disabled_at_ms":0}"#,
+        ] {
+            for context in [None, same()] {
+                assert_eq!(
+                    settle(broken, &answer(context, Some(REENABLE), key)),
+                    now(CardState::Stale),
+                    "{broken}"
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn an_unreadable_card_doesnt_keep_its_flow_from_being_switched() {
+    let mut conn = connection();
+    let tx = conn.transaction().unwrap();
+    insert(&tx, FLOW, 1, "{}");
+    let card = all(&tx).unwrap().remove(0);
+    assert!(matches!(stands(&tx, &card), Err(CoreError::Corrupt(_))));
+    close_stale_reenable(&tx, FLOW, 1).unwrap();
+    assert_eq!(all(&tx).unwrap()[0].state, CardState::Stale);
 }
 
 #[test]
@@ -331,7 +349,7 @@ fn the_phone_fixture_vectors_for_a_removed_automation_are_what_the_provider_gets
     let consent = CingulateConsent::new(provider.clone());
     let path = consent.decision_path().unwrap();
     let zone = crate::schedule::spec::zone("Europe/Madrid").unwrap();
-    let ends = Some(REMOVED_AT + 30 * 86_400_000);
+    let ends = Some(HELD_AT + 30 * 86_400_000);
     let file = |condition: &str, text: &str| {
         json!({"path":"/work/basal/build.log","condition":condition,"text":text,"every":"15m",
             "note":"Check the build."})
@@ -342,14 +360,22 @@ fn the_phone_fixture_vectors_for_a_removed_automation_are_what_the_provider_gets
         (
             "decision-resume-file-request.json",
             FLOW,
-            context("watch-file", file("contains", "BUILD FAILED"), ends),
-            "The file contains the text",
+            context(
+                "cortexkit--flow-watch-file",
+                file("contains", "BUILD FAILED"),
+                ends,
+            ),
+            "contains",
         ),
         (
             "decision-resume-file-changed-condition-request.json",
             FLOW,
-            context("watch-file", file("lacks", "BUILD RUNNING"), ends),
-            "The file doesn't contain the text",
+            context(
+                "cortexkit--flow-watch-file",
+                file("lacks", "BUILD RUNNING"),
+                ends,
+            ),
+            "lacks",
         ),
         (
             "decision-resume-git-long-note-request.json",
@@ -360,18 +386,18 @@ fn the_phone_fixture_vectors_for_a_removed_automation_are_what_the_provider_gets
                     "pattern":"Release","every":"1h","note":long_note()}),
                 None,
             ),
-            "A new commit matches",
+            "new commit",
         ),
         (
             "decision-resume-github-request.json",
-            "watch-github_0123456789abcdef",
+            "cortexkit--flow-watch-github_0123456789abcdef",
             context(
-                "watch-github",
+                "cortexkit--flow-watch-github",
                 json!({"repo":"cortexkit/basal","kind":"pr","number":412,"state":"merged",
                     "note":"Tag the release."}),
                 None,
             ),
-            "Merged",
+            "merged",
         ),
     ] {
         let mut record = stored(flow, &context);

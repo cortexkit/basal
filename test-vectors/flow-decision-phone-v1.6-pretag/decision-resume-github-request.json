@@ -1,5 +1,5 @@
 {
-  "dedup_key": "resume-test:watch-github_0123456789abcdef:1",
+  "dedup_key": "resume-test:cortexkit--flow-watch-github_0123456789abcdef:1",
   "default": "keep",
   "expires_in_ms": 86400000,
   "facts": [
@@ -12,16 +12,16 @@
       "value": "cortexkit/basal"
     },
     {
-      "label": "Kind of item",
-      "value": "Pull request"
+      "label": "Kind",
+      "value": "PR"
     },
     {
       "label": "Number",
       "value": "412"
     },
     {
-      "label": "State",
-      "value": "Merged"
+      "label": "Wake when",
+      "value": "merged"
     },
     {
       "label": "Ends",
@@ -39,7 +39,7 @@
     "disabled_at_ms": 1777593600000,
     "disabled_reason": "removed_by_person",
     "expires_at": null,
-    "flow_id": "watch-github_0123456789abcdef",
+    "flow_id": "cortexkit--flow-watch-github_0123456789abcdef",
     "incarnation": 2,
     "params": {
       "kind": "pr",
@@ -48,7 +48,7 @@
       "repo": "cortexkit/basal",
       "state": "merged"
     },
-    "template": "watch-github",
+    "template": "cortexkit--flow-watch-github",
     "version": 1
   },
   "kind": "flow_decision",
@@ -67,15 +67,15 @@
       "label": "Keep it off"
     }
   ],
-  "prompt": "You removed this GitHub watch for Athena at 2026-05-01 02:00 CEST. Start it again with the settings below?",
+  "prompt": "You removed a watch for this target. Athena wants to start one with the settings below.",
   "require_presence": true,
   "scope": {
-    "flow_id": "watch-github_0123456789abcdef"
+    "flow_id": "cortexkit--flow-watch-github_0123456789abcdef"
   },
   "target": {
     "kind": "flow",
-    "label": "watch-github_0123456789abcdef"
+    "label": "cortexkit--flow-watch-github_0123456789abcdef"
   },
-  "title": "Start this GitHub watch again?",
+  "title": "Start a GitHub watch again?",
   "urgency": "normal"
 }

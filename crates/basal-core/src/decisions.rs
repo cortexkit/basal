@@ -11,9 +11,10 @@
 //!   run. Without a decision, basal ends the run after a day.
 //! - **Re-enable.** A flow the runtime disabled for sustained saturation
 //!   gets one card per auto-disable episode: keep it disabled (the default)
-//!   or re-enable it. The same kind of card can ask whether an automation that
-//!   a person removed starts again ([`DecisionContext::ResumeRemoved`]). Such a
-//!   card can be read and shown, but approving it starts nothing yet.
+//!   or re-enable it. The same kind of card can ask whether an agent may start
+//!   an automation like one that a person removed
+//!   ([`DecisionContext::ResumeRemoved`]). Such a card can be read and shown, but
+//!   approving it starts nothing yet.
 //!
 //! Every card is a row in `decision_cards` before core is asked to show
 //! it: the row is the intent to raise. The raiser sends every open row
@@ -282,11 +283,11 @@ impl DecisionRecord {
     }
 
     /// Whether this is a re-enable card about a saturated limit, the only kind
-    /// whose approval enables a flow. A card that can't be read isn't one.
-    fn asks_about_saturation(&self) -> bool {
-        self.kind == DecisionKind::Reenable
-            && serde_json::from_str::<Value>(&self.card)
-                .is_ok_and(|v| v["disabled_reason"] != REMOVED_BY_PERSON)
+    /// whose approval enables a flow. Any other card isn't, and one that can't be
+    /// read is an error.
+    fn asks_about_saturation(&self) -> Result<bool> {
+        Ok(self.kind == DecisionKind::Reenable
+            && matches!(self.context()?, DecisionContext::Reenable { .. }))
     }
 
     /// The context that an answer to this card has to repeat, if any (see
@@ -294,9 +295,14 @@ impl DecisionRecord {
     fn answered_context(&self) -> Result<Option<DecisionContext>> {
         Ok(match self.kind {
             DecisionKind::GrantLost => Some(self.context()?),
-            // One that can't be read matches no answer and stays open.
-            DecisionKind::Reenable if !self.asks_about_saturation() => self.context().ok(),
-            DecisionKind::Reconcile | DecisionKind::Reenable => None,
+            DecisionKind::Reenable => match self.context() {
+                Ok(context @ DecisionContext::ResumeRemoved { .. }) => Some(context),
+                // `answer_on` closes an unreadable card whatever the answer
+                // repeats, so this must not keep it open.
+                Ok(_) | Err(CoreError::Corrupt(_)) => None,
+                Err(error) => return Err(error),
+            },
+            DecisionKind::Reconcile => None,
         })
     }
 
@@ -504,26 +510,30 @@ fn title(flow_name: &str, kind: DecisionKind) -> String {
 }
 
 fn resume_title(template: &str) -> String {
-    let noun = automation_noun(template).unwrap_or("automation");
-    format!("Start this {noun} again?")
+    match automation_noun(template) {
+        Some(noun) => format!("Start a {noun} again?"),
+        None => "Start an automation again?".into(),
+    }
 }
 
-/// The question about a removed automation. It holds no text from the
-/// automation's settings, because an agent wrote those; the card shows them as
-/// facts.
-fn resume_prompt(template: &str, agent: &str, removed_at_ms: i64, zone: &TimeZone) -> String {
+/// The question about a removed automation. It holds no text from the new copy's
+/// settings, because an agent wrote those; the card shows them as facts. It
+/// doesn't say when the person removed the earlier one, because that isn't known,
+/// nor that the settings are the same.
+fn resume_prompt(template: &str, agent: &str) -> String {
     /// Keeps the whole question within 200 characters.
     const MAX_AGENT_CHARS: usize = 64;
-    let noun = automation_noun(template).unwrap_or("automation");
+    let removed = match automation_noun(template) {
+        Some(noun) if noun.ends_with("watch") => "a watch for this target",
+        Some("reminder") => "this reminder",
+        _ => "this automation",
+    };
     let mut agent = visible_text(agent);
     if agent.chars().count() > MAX_AGENT_CHARS {
         agent = agent.chars().take(MAX_AGENT_CHARS - 1).collect();
         agent.push('…');
     }
-    format!(
-        "You removed this {noun} for {agent} at {}. Start it again with the settings below?",
-        clock(removed_at_ms, zone)
-    )
+    format!("You removed {removed}. {agent} wants to start one with the settings below.")
 }
 
 /// The card's prompt as one plain paragraph. `module_name` resolves daemon
@@ -546,16 +556,8 @@ fn prompt_for(
 ) -> String {
     match context {
         DecisionContext::ResumeRemoved {
-            disabled_at_ms,
-            agent_id,
-            template,
-            ..
-        } => resume_prompt(
-            template,
-            agent_name.unwrap_or(agent_id),
-            *disabled_at_ms,
-            zone,
-        ),
+            agent_id, template, ..
+        } => resume_prompt(template, agent_name.unwrap_or(agent_id)),
         DecisionContext::GrantLost {
             provider,
             refused_at_ms,
@@ -743,8 +745,8 @@ pub fn record_auto_disable(
 /// for a reconcile card, its run is in `needs_reconcile` and this send of
 /// the call is still unknown; for a re-enable card, the flow is still
 /// disabled by the runtime in this card's episode. A card about a removed
-/// automation never stands, because nothing can start the automation again yet:
-/// such a card isn't raised, and approving it changes nothing.
+/// automation never stands, because nothing can start the new copy yet: such a
+/// card isn't raised, and approving it changes nothing.
 pub fn stands(conn: &Connection, card: &DecisionRecord) -> Result<bool> {
     match (card.kind, &card.run_id, card.position) {
         (DecisionKind::GrantLost, _, None) => {
@@ -769,7 +771,7 @@ pub fn stands(conn: &Connection, card: &DecisionRecord) -> Result<bool> {
             "reconciliation requires the recovered run registry".into(),
         )),
         (DecisionKind::Reenable, None, None) => {
-            if !card.asks_about_saturation() {
+            if !card.asks_about_saturation()? {
                 return Ok(false);
             }
             let disabled_by_runtime: bool = conn.query_row(
@@ -898,23 +900,6 @@ pub fn answer_on(
     {
         return Ok((Answered::Superseded, None));
     }
-    // An answer about a removed automation settles only the card with exactly the
-    // same context, and that card takes no other answer. Otherwise an approval
-    // without a known id could reach the flow's card about a saturated limit and
-    // enable the flow.
-    let resumes = card.kind == DecisionKind::Reenable && !card.asks_about_saturation();
-    let answers_resume = matches!(
-        answer.grant_context,
-        Some(DecisionContext::ResumeRemoved { .. })
-    );
-    if (resumes || answers_resume)
-        && !(card.version == answer.version
-            && card
-                .context()
-                .is_ok_and(|context| Some(&context) == answer.grant_context.as_ref()))
-    {
-        return Ok((Answered::Superseded, None));
-    }
     let audit = |action: &str, detail: &str| {
         reconcile::audit_answer(
             tx,
@@ -945,7 +930,6 @@ pub fn answer_on(
         }
         mark_raised(tx, card.seq, card.revision, &answer.elicitation_id)?;
     }
-    card.check_choice_presence(answer)?;
     let options = options(card.kind);
     let declined = options
         .iter()
@@ -966,6 +950,30 @@ pub fn answer_on(
             ],
         )
     };
+    if card.kind == DecisionKind::Reenable {
+        let context = match card.context() {
+            Ok(context) => context,
+            // Nobody can tell what this card asked, so no answer to it changes the
+            // flow. An error would hold back the provider's other answers.
+            Err(CoreError::Corrupt(_)) => {
+                audit("decision.unreadable", &card.dedup_key)?;
+                settle(CardState::Stale)?;
+                return Ok((Answered::Now(CardState::Stale), woke));
+            }
+            Err(error) => return Err(error),
+        };
+        // An answer about a removed automation settles only the card with exactly
+        // the same context, and that card takes no other answer. Otherwise an
+        // approval without a known id could reach the flow's card about a
+        // saturated limit and enable the flow.
+        let is_resume = |c: &DecisionContext| matches!(c, DecisionContext::ResumeRemoved { .. });
+        if (is_resume(&context) || answer.grant_context.as_ref().is_some_and(is_resume))
+            && (card.version != answer.version || answer.grant_context.as_ref() != Some(&context))
+        {
+            return Ok((Answered::Superseded, None));
+        }
+    }
+    card.check_choice_presence(answer)?;
     let state = match answer.choice.as_deref() {
         None => {
             audit("decision.expired", &card.dedup_key)?;
@@ -1011,9 +1019,7 @@ pub fn answer_on(
                 card.dedup_key
             )));
         }
-        // The branch after this one enables a flow that a saturated limit
-        // stopped, so an approval to start a removed automation must not reach it.
-        Some(_) if resumes || !stands(tx, &card)? => {
+        Some(_) if !stands(tx, &card)? => {
             audit("decision.stale", &card.dedup_key)?;
             CardState::Stale
         }
@@ -1035,6 +1041,14 @@ pub fn answer_on(
                     ));
                 }
                 _ => {
+                    // Only a card about a saturated limit may enable a flow here,
+                    // whatever other cards stand.
+                    if !card.asks_about_saturation()? {
+                        return Err(CoreError::Invalid(format!(
+                            "decision card {} can't enable a flow",
+                            card.dedup_key
+                        )));
+                    }
                     // Enabling closes the flow's open re-enable card as stale.
                     // This one was answered, so record that first.
                     settle(CardState::Applied)?;
@@ -1460,8 +1474,13 @@ fn close_stale(tx: &Transaction, kind: DecisionKind, flow_id: &str, now_ms: i64)
         "WHERE kind=?1 AND flow_id=?2 AND state='open'",
         params![kind.as_str(), flow_id],
     )? {
-        if stands(tx, &card)? {
-            continue;
+        match stands(tx, &card) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            // An unreadable question can't be asked, and must not keep the flow
+            // from being switched.
+            Err(CoreError::Corrupt(_)) if kind == DecisionKind::Reenable => {}
+            Err(error) => return Err(error),
         }
         withdraw(tx, &card, now_ms)?;
     }

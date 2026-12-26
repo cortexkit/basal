@@ -1779,16 +1779,20 @@ next run may do the same step again. For a run that comes only once it says only
 that the run ends: a run at one set time, and one of a template instance that
 starts on events alone, because it may wait for a single event such as a merge.
 
-A `reenable` card can also ask whether an automation that the person removed starts
-again. Its body then has `disabled_reason: "removed_by_person"` with
+A `reenable` card can also ask whether an agent may start an automation like one that
+the person removed. The new copy is held back until then. Its body then has `disabled_reason: "removed_by_person"` with
 `disabled_at_ms`, `agent_id`, `template`, `incarnation`, `params`, `expires_at`
 (`null` if it runs until someone stops it) and `code_hash`, and no limit or window
 fields. Its options are `reenable` ("Resume") and `keep` ("Keep it off", the
-default). The question names the Fonso and the kind of automation, never the note
+default). `disabled_at_ms` is when the new copy was held back, not when the person
+removed the earlier one, so the card shows no such time. The question names the Fonso and the kind of automation, never the note
 or another setting, because an agent wrote those. The facts show every setting in
-full, then the end, and the note last. They may be 8,192 bytes each instead of 200,
-and a card may have 24 of them instead of 4. Basal refuses to send a card with a
-value that doesn't fit or can't be shown, rather than cutting it. Hidden and
+full, then the end, and the note last, with the titles from the manifests of Basal's
+own templates. A setting of another template has only its type and name as its label.
+A card may have 24 facts of 24,576 bytes each instead of 4 of 200, which is enough for
+the longest text setting with every byte escaped. These are Basal's own limits. It
+refuses to send a card with a value that doesn't fit or can't be shown, rather than
+cutting it. Hidden and
 directional characters appear as `\u{…}`. An answer counts only if it repeats the
 card's version and whole context. For now Basal only reads and builds these cards:
 it doesn't send any, and an approval is recorded as stale and starts nothing. The

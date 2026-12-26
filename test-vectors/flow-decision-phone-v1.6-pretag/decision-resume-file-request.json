@@ -1,5 +1,5 @@
 {
-  "dedup_key": "resume-test:watch-file_0123456789abcdef:1",
+  "dedup_key": "resume-test:cortexkit--flow-watch-file_0123456789abcdef:1",
   "default": "keep",
   "expires_in_ms": 86400000,
   "facts": [
@@ -12,11 +12,11 @@
       "value": "/work/basal/build.log"
     },
     {
-      "label": "Condition",
-      "value": "The file contains the text"
+      "label": "Wake when the file",
+      "value": "contains"
     },
     {
-      "label": "Text to look for",
+      "label": "Text",
       "value": "BUILD FAILED"
     },
     {
@@ -39,7 +39,7 @@
     "disabled_at_ms": 1777593600000,
     "disabled_reason": "removed_by_person",
     "expires_at": 1780185600000,
-    "flow_id": "watch-file_0123456789abcdef",
+    "flow_id": "cortexkit--flow-watch-file_0123456789abcdef",
     "incarnation": 2,
     "params": {
       "condition": "contains",
@@ -48,7 +48,7 @@
       "path": "/work/basal/build.log",
       "text": "BUILD FAILED"
     },
-    "template": "watch-file",
+    "template": "cortexkit--flow-watch-file",
     "version": 1
   },
   "kind": "flow_decision",
@@ -67,15 +67,15 @@
       "label": "Keep it off"
     }
   ],
-  "prompt": "You removed this file watch for Athena at 2026-05-01 02:00 CEST. Start it again with the settings below?",
+  "prompt": "You removed a watch for this target. Athena wants to start one with the settings below.",
   "require_presence": true,
   "scope": {
-    "flow_id": "watch-file_0123456789abcdef"
+    "flow_id": "cortexkit--flow-watch-file_0123456789abcdef"
   },
   "target": {
     "kind": "flow",
-    "label": "watch-file_0123456789abcdef"
+    "label": "cortexkit--flow-watch-file_0123456789abcdef"
   },
-  "title": "Start this file watch again?",
+  "title": "Start a file watch again?",
   "urgency": "normal"
 }
