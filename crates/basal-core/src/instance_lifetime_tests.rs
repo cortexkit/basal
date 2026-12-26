@@ -4,8 +4,10 @@
 use std::sync::Arc;
 
 use rusqlite::params;
+use serde_json::{Value, json};
 
-use super::{InstanceEnds, NO_INSTANCE_END};
+use super::{InstanceEnds, InstanceLifetimeRequest, InstanceNotes, NO_INSTANCE_END, TemplateError};
+use crate::packages::InstanceMaker;
 use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{Clock, InstallGate};
 
@@ -1001,6 +1003,7 @@ fn a_one_time_run_that_never_started_is_told_when_the_lifetime_is_over() {
 }
 
 const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * 24 * HOUR;
 
 fn repeating_template(version: u32, max_lifetime: &str) -> String {
@@ -1017,6 +1020,600 @@ fn repeating_template(version: u32, max_lifetime: &str) -> String {
 fn store_ongoing_template(f: &TestRuntime) {
     f.rt.register_approved_package_fixture("return true;", &repeating_template(1, "until_stopped"))
         .unwrap();
+}
+
+fn register_repeating(f: &TestRuntime, version: u32, limit: &str) {
+    f.rt.register_approved_package_fixture("return true;", &repeating_template(version, limit))
+        .unwrap();
+}
+
+fn request_lifetime(
+    f: &TestRuntime,
+    version: Option<u32>,
+    duration: Option<&str>,
+    capability: Option<bool>,
+) -> Result<(Value, InstanceNotes), TemplateError> {
+    f.rt.instantiate_selected_with_lifetime(
+        "repeating",
+        version,
+        "BASAL",
+        &json!({}),
+        duration.map_or(
+            InstanceLifetimeRequest::Omitted {
+                without_end_capability: capability,
+            },
+            InstanceLifetimeRequest::Dated,
+        ),
+        InstanceMaker::Agent { agent_id: "BASAL" },
+    )
+}
+
+/// Compare every column of the rows a refused instantiation might change.
+fn instance_rows(f: &TestRuntime) -> Vec<Vec<rusqlite::types::Value>> {
+    f.rt.store()
+        .read(|c| {
+            let mut rows = Vec::new();
+            for query in [
+                "SELECT * FROM flows ORDER BY flow_id",
+                "SELECT * FROM template_instances ORDER BY flow_id",
+                "SELECT * FROM schedules ORDER BY flow_id",
+                "SELECT * FROM template_event_outbox ORDER BY flow_id,seq",
+            ] {
+                rows.extend(
+                    c.prepare(query)?
+                        .query_map([], |row| {
+                            (0..row.as_ref().column_count())
+                                .map(|i| row.get(i))
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
+            }
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+#[derive(Debug, PartialEq)]
+struct LifetimeRow {
+    end: i64,
+    version: u32,
+    incarnation: i64,
+    seq: i64,
+    expiry_notified: bool,
+}
+
+fn lifetime_row(f: &TestRuntime) -> LifetimeRow {
+    f.rt.store().read(|c| Ok(c.query_row(
+        "SELECT expires_at,current_version,incarnation,seq,expiry_notified FROM template_instances",
+        [],
+        |r| Ok(LifetimeRow { end: r.get(0)?, version: r.get(1)?, incarnation: r.get(2)?, seq: r.get(3)?, expiry_notified: r.get(4)? }),
+    )?)).unwrap()
+}
+
+const CREATED: &str = "flow_instance_created";
+const EXTENDED: &str = "flow_instance_extended";
+const EXPIRED: &str = "flow_instance_expired";
+const ENDED: &str = "flow_instance_ended";
+
+fn lifecycle(f: &TestRuntime) -> Vec<(String, Value)> {
+    texts(
+        f,
+        "SELECT json_array(event_name, json(body)) FROM template_event_outbox ORDER BY seq",
+    )
+    .into_iter()
+    .map(|line| serde_json::from_str(&line).unwrap())
+    .collect()
+}
+
+fn expiry_timer(f: &TestRuntime) -> Option<i64> {
+    f.rt.store()
+        .read(|c| InstanceEnds::next_expiry(f.rt.store(), c))
+        .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum LifetimeRefusal {
+    InvalidDuration,
+    TooLong,
+    EndFirst,
+    EndFirstForDated,
+    UpdateAgentCoordination,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Before {
+    Missing,
+    Ended(Option<&'static str>),
+    Expired,
+    Live(Option<&'static str>),
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Applied(Option<i64>, &'static [&'static str]),
+    Refused(LifetimeRefusal),
+}
+
+/// Prior state, selected limit, whether the version is unchanged, and the request.
+struct LifetimeCase(Before, &'static str, bool, Option<&'static str>, Outcome);
+
+fn check_lifetime_cases(cases: &[LifetimeCase]) {
+    for &LifetimeCase(before, limit, same_version, duration, outcome) in cases {
+        for explicit in [false, true] {
+            let context = format!(
+                "{before:?}, {limit}, same_version={same_version}, {duration:?}, explicit={explicit}"
+            );
+            let f = runtime();
+            let version = if same_version { 1 } else { 2 };
+            if same_version {
+                register_repeating(&f, 1, limit);
+            } else if !matches!(before, Before::Missing) {
+                let old_limit =
+                    if matches!(before, Before::Live(Some(_))) && limit == "until_stopped" {
+                        "30d"
+                    } else {
+                        "until_stopped"
+                    };
+                register_repeating(&f, 1, old_limit);
+            }
+            let flow = super::instance_id("repeating", "BASAL", &json!({}));
+            if !matches!(before, Before::Missing) {
+                let old_duration = match before {
+                    Before::Missing => unreachable!(),
+                    Before::Expired => Some("1h"),
+                    Before::Ended(duration) | Before::Live(duration) => duration,
+                };
+                let (reply, _) = request_lifetime(&f, Some(1), old_duration, Some(true)).unwrap();
+                assert_eq!(reply["flow_id"], flow);
+                match before {
+                    Before::Ended(_) => {
+                        assert_eq!(f.rt.end_instance(&flow).unwrap()["ended"], true)
+                    }
+                    Before::Expired => f.rt.config().clock.set(NOW + HOUR),
+                    _ => {}
+                }
+            }
+            if !same_version {
+                register_repeating(&f, version, limit);
+            }
+            if explicit {
+                // There is a newer approved choice, but the request names its version.
+                register_repeating(&f, version + 1, "30d");
+            }
+            let old_events = lifecycle(&f);
+            let old_seq = old_events
+                .last()
+                .map_or(0, |(_, body)| body["seq"].as_i64().unwrap());
+            let old_rows = instance_rows(&f);
+            let result = request_lifetime(&f, explicit.then_some(version), duration, Some(true));
+            let (deadline, names) = match outcome {
+                Outcome::Applied(deadline, names) => (deadline, names),
+                Outcome::Refused(expected) => {
+                    expected.check(
+                        result
+                            .err()
+                            .unwrap_or_else(|| panic!("expected a refusal: {context}")),
+                    );
+                    assert_eq!(instance_rows(&f), old_rows, "{context}");
+                    continue;
+                }
+            };
+            let (reply, notes) = result.unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            assert_eq!(reply["flow_id"], flow, "{context}");
+            assert_eq!(reply["version"], version, "{context}");
+            assert_eq!(reply["new"], matches!(before, Before::Missing), "{context}");
+            assert_eq!(reply.get("expires_at"), Some(&json!(deadline)), "{context}");
+            assert!(!notes.persona_managed, "{context}");
+            assert_eq!(expiry_timer(&f), deadline, "{context}");
+
+            let events = lifecycle(&f);
+            assert_eq!(
+                &events[..old_events.len()],
+                old_events.as_slice(),
+                "{context}"
+            );
+            let added = &events[old_events.len()..];
+            assert_eq!(
+                added
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                names,
+                "{context}"
+            );
+            let mut seq = old_seq;
+            for (name, body) in added {
+                seq = (seq + 1).max(f.rt.config().clock.now_ms());
+                assert_eq!(body["seq"], seq, "{context}");
+                assert_eq!(body["flow_id"], flow, "{context}");
+                let (event_deadline, event_version) = if name == EXPIRED {
+                    (Some(NOW + HOUR), 1)
+                } else {
+                    (deadline, version)
+                };
+                assert_eq!(
+                    body.get("expires_at"),
+                    Some(&json!(event_deadline)),
+                    "{context}"
+                );
+                assert_eq!(body["version"], event_version, "{context}");
+            }
+            assert_eq!(
+                lifetime_row(&f),
+                LifetimeRow {
+                    end: deadline.unwrap_or(NO_INSTANCE_END),
+                    version,
+                    seq,
+                    expiry_notified: false,
+                    incarnation: if matches!(before, Before::Ended(_) | Before::Expired) {
+                        2
+                    } else {
+                        1
+                    },
+                },
+                "{context}"
+            );
+        }
+    }
+}
+
+#[test]
+fn instantiate_lifetime_for_a_copy_that_is_not_live() {
+    use Before::{Ended, Expired, Missing};
+    use LifetimeRefusal::InvalidDuration;
+    use Outcome::{Applied, Refused};
+    check_lifetime_cases(&[
+        LifetimeCase(
+            Missing,
+            "until_stopped",
+            false,
+            None,
+            Applied(None, &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(Some("365d")),
+            "until_stopped",
+            false,
+            None,
+            Applied(None, &[CREATED]),
+        ),
+        LifetimeCase(
+            Expired,
+            "until_stopped",
+            false,
+            None,
+            Applied(None, &[EXPIRED, EXTENDED]),
+        ),
+        LifetimeCase(
+            Missing,
+            "until_stopped",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(Some("365d")),
+            "until_stopped",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(None),
+            "until_stopped",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Expired,
+            "until_stopped",
+            true,
+            Some("1d"),
+            Applied(Some(NOW + HOUR + DAY), &[EXPIRED, EXTENDED]),
+        ),
+        LifetimeCase(Missing, "30d", false, None, Refused(InvalidDuration)),
+        LifetimeCase(Ended(None), "30d", false, None, Refused(InvalidDuration)),
+        LifetimeCase(Expired, "30d", false, None, Refused(InvalidDuration)),
+        LifetimeCase(
+            Missing,
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(None),
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(Some("365d")),
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(Some("10d")),
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + 10 * DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Expired,
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + HOUR + DAY), &[EXPIRED, EXTENDED]),
+        ),
+    ]);
+}
+
+#[test]
+fn instantiate_lifetime_for_a_live_copy() {
+    use Before::Live;
+    use LifetimeRefusal::{EndFirst, EndFirstForDated, InvalidDuration, TooLong};
+    use Outcome::{Applied, Refused};
+    let finite = Live(Some("2d"));
+    let ongoing = Live(None);
+    let kept = Some(NOW + 2 * DAY);
+    let later = Some(NOW + 3 * DAY);
+    check_lifetime_cases(&[
+        LifetimeCase(finite, "until_stopped", true, None, Applied(kept, &[])),
+        LifetimeCase(
+            finite,
+            "until_stopped",
+            false,
+            None,
+            Applied(kept, &[EXTENDED]),
+        ),
+        LifetimeCase(
+            finite,
+            "until_stopped",
+            true,
+            Some("1d"),
+            Applied(kept, &[]),
+        ),
+        LifetimeCase(
+            finite,
+            "until_stopped",
+            true,
+            Some("3d"),
+            Applied(later, &[EXTENDED]),
+        ),
+        LifetimeCase(
+            finite,
+            "until_stopped",
+            false,
+            Some("3d"),
+            Applied(later, &[EXTENDED]),
+        ),
+        LifetimeCase(finite, "30d", true, None, Refused(InvalidDuration)),
+        LifetimeCase(finite, "30d", false, None, Refused(InvalidDuration)),
+        LifetimeCase(finite, "30d", true, Some("1d"), Applied(kept, &[])),
+        LifetimeCase(finite, "30d", true, Some("3d"), Applied(later, &[EXTENDED])),
+        LifetimeCase(finite, "30d", false, Some("1d"), Applied(kept, &[EXTENDED])),
+        LifetimeCase(finite, "1d", false, Some("1d"), Refused(TooLong)),
+        LifetimeCase(finite, "30d", true, Some("31d"), Refused(TooLong)),
+        LifetimeCase(ongoing, "until_stopped", true, None, Applied(None, &[])),
+        LifetimeCase(
+            ongoing,
+            "until_stopped",
+            false,
+            None,
+            Applied(None, &[EXTENDED]),
+        ),
+        LifetimeCase(
+            ongoing,
+            "until_stopped",
+            true,
+            Some("1d"),
+            Refused(EndFirst),
+        ),
+        LifetimeCase(ongoing, "30d", false, None, Refused(EndFirstForDated)),
+        LifetimeCase(ongoing, "30d", false, Some("1d"), Refused(EndFirstForDated)),
+    ]);
+}
+
+impl LifetimeRefusal {
+    fn check(self, error: TemplateError) {
+        let TemplateError::Refused(refusal) = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        let (code, detail, message) = match self {
+            Self::InvalidDuration => ("invalid_params", json!({"field":"expires_in"}), None),
+            Self::TooLong => ("lifetime_too_long", Value::Null, None),
+            Self::EndFirst => (
+                "invalid_params",
+                json!({"field":"expires_in"}),
+                Some("End the copy first"),
+            ),
+            Self::EndFirstForDated => {
+                ("lifetime_too_long", Value::Null, Some("End the copy first"))
+            }
+            Self::UpdateAgentCoordination => (
+                "version_not_approved",
+                Value::Null,
+                Some("Update Agent Coordination"),
+            ),
+        };
+        assert_eq!(refusal.code, code);
+        assert_eq!(refusal.detail, detail);
+        if let Some(message) = message {
+            assert!(
+                refusal
+                    .message
+                    .as_deref()
+                    .is_some_and(|text| text.contains(message)),
+                "{refusal:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn instantiate_lifetime_requires_a_confirmed_reader_only_for_a_new_ongoing_copy() {
+    for capability in [None, Some(false)] {
+        for explicit in [None, Some(1)] {
+            let f = runtime();
+            store_ongoing_template(&f);
+            let ask = |duration| request_lifetime(&f, explicit, duration, capability);
+            LifetimeRefusal::UpdateAgentCoordination.check(ask(None).err().unwrap());
+            assert!(instance_rows(&f).is_empty());
+            assert_eq!(expiry_timer(&f), None);
+
+            let (dated, _) = ask(Some("1d")).unwrap();
+            assert_eq!(dated["expires_at"], NOW + DAY);
+            assert_eq!(ask(None).unwrap().0["expires_at"], NOW + DAY);
+            let flow = dated["flow_id"].as_str().unwrap();
+            f.rt.end_instance(flow).unwrap();
+            let ended = instance_rows(&f);
+            LifetimeRefusal::UpdateAgentCoordination.check(ask(None).err().unwrap());
+            assert_eq!(instance_rows(&f), ended);
+
+            let (ongoing, _) = request_lifetime(&f, explicit, None, Some(true)).unwrap();
+            assert_eq!(ongoing.get("expires_at"), Some(&Value::Null));
+            let live = instance_rows(&f);
+            assert_eq!(ask(None).unwrap().0.get("expires_at"), Some(&Value::Null));
+            assert_eq!(instance_rows(&f), live);
+
+            register_repeating(&f, 2, "30d");
+            f.rt.end_instance(flow).unwrap();
+            let (dated, _) =
+                request_lifetime(&f, explicit.map(|_| 2), Some("1d"), capability).unwrap();
+            assert_eq!(dated["expires_at"], NOW + DAY);
+            assert_eq!(dated["version"], 2);
+        }
+    }
+}
+
+#[test]
+fn instantiate_lifetime_refusal_rolls_back_a_wrong_clock_expiry_repair() {
+    for version in [None, Some(2)] {
+        let f = runtime();
+        register_repeating(&f, 1, "1d");
+        let (reply, _) = request_lifetime(&f, Some(1), Some("10h"), None).unwrap();
+        let end = NOW + 10 * HOUR;
+        f.rt.config().clock.set(end);
+        tick(&f);
+        assert!(lifetime_row(&f).expiry_notified);
+        assert_eq!(texts(&f, "SELECT state FROM schedules"), ["disabled"]);
+        register_repeating(&f, 2, "1h");
+        f.rt.config().clock.set(NOW + 120_000);
+
+        let before = instance_rows(&f);
+        LifetimeRefusal::TooLong.check(
+            request_lifetime(&f, version, Some("1h"), None)
+                .err()
+                .unwrap(),
+        );
+        assert_eq!(
+            instance_rows(&f),
+            before,
+            "a refusal committed the clock repair"
+        );
+        assert!(lifetime_row(&f).expiry_notified);
+        assert_eq!(
+            announced(&f),
+            [format!("{} {end}", reply["flow_id"].as_str().unwrap())]
+        );
+
+        tick(&f);
+        let repaired = lifetime_row(&f);
+        assert_eq!(repaired.end, end);
+        assert_eq!(repaired.version, 1);
+        assert_eq!(repaired.incarnation, 1);
+        assert!(!repaired.expiry_notified);
+        assert_eq!(texts(&f, "SELECT state FROM schedules"), ["active"]);
+        let events = lifecycle(&f);
+        assert_eq!(
+            events
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [CREATED, EXPIRED, EXTENDED]
+        );
+        assert_eq!(events[2].1["expires_at"], end);
+        assert_eq!(events[2].1["seq"], repaired.seq);
+        tick(&f);
+        assert_eq!(lifecycle(&f), events);
+    }
+}
+
+#[test]
+fn instantiate_lifetime_after_ending_an_ongoing_copy_expires_once() {
+    let f = runtime();
+    store_ongoing_template(&f);
+    let (ongoing, _) = request_lifetime(&f, None, None, Some(true)).unwrap();
+    let flow = ongoing["flow_id"].as_str().unwrap();
+    let before = instance_rows(&f);
+    LifetimeRefusal::EndFirst.check(request_lifetime(&f, None, Some("1d"), None).err().unwrap());
+    assert_eq!(instance_rows(&f), before);
+    assert_eq!(f.rt.end_instance(flow).unwrap()["ended"], true);
+    let (dated, _) = request_lifetime(&f, None, Some("1d"), None).unwrap();
+    assert_eq!(dated["flow_id"], flow);
+    assert_eq!(dated["new"], false);
+    let end = NOW + DAY;
+    assert_eq!(dated["expires_at"], end);
+    let row = lifetime_row(&f);
+    assert_eq!(row.incarnation, 2);
+    assert_eq!(row.end, end);
+    assert_eq!(expiry_timer(&f), Some(end));
+    let events = lifecycle(&f);
+    assert_eq!(events[1].0, ENDED);
+    assert_eq!(events[1].1.get("expires_at"), Some(&Value::Null));
+    assert_eq!(events[2].0, CREATED);
+    assert_eq!(events[2].1["expires_at"], end);
+
+    f.rt.config().clock.set(end);
+    tick(&f);
+    tick(&f);
+    assert_eq!(announced(&f), [format!("{flow} {end}")]);
+    assert_eq!(expiry_timer(&f), None);
+}
+
+#[test]
+fn instantiate_lifetime_events_and_live_snapshot_use_present_null() {
+    for by_operator in [false, true] {
+        let f = runtime();
+        let mut manifest: Value =
+            serde_json::from_str(&repeating_template(1, "until_stopped")).unwrap();
+        manifest["sinks"] = json!([{"kind":"wait"}]);
+        f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+            .unwrap();
+        let (reply, _) = request_lifetime(&f, None, None, Some(true)).unwrap();
+        let flow = reply["flow_id"].as_str().unwrap();
+        let creation_body =
+            "SELECT body FROM template_event_outbox WHERE event_name='flow_instance_created'";
+        let first = texts(&f, creation_body);
+        let live = f.rt.live_instances().unwrap();
+        assert_eq!(live["instances"][0].get("expires_at"), Some(&Value::Null));
+
+        f.rt.config().clock.advance(HOUR);
+        tick(&f);
+        if by_operator {
+            assert!(f.rt.uninstall_flow(flow).unwrap());
+        } else {
+            assert_eq!(f.rt.end_instance(flow).unwrap()["ended"], true);
+        }
+        let events = lifecycle(&f);
+        assert_eq!(
+            events
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [CREATED, "flow_instance_rescheduled", ENDED]
+        );
+        assert_eq!(texts(&f, creation_body), first);
+        for (name, body) in events {
+            assert_eq!(body.get("expires_at"), Some(&Value::Null), "{name}");
+        }
+    }
 }
 
 fn seed_no_end(f: &TestRuntime, flow: &str) {
@@ -1270,6 +1867,25 @@ fn persona_copy_is_marked_in_notes_without_an_instance_row() {
     assert_eq!(reply.get("expires_at"), Some(&serde_json::Value::Null));
     assert!(reply.get("persona_managed").is_none());
     assert!(notes.persona_managed);
+
+    for (label, capability) in [("missing", Some(false)), ("unknown", None)] {
+        let (reply, notes) =
+            f.rt.instantiate_selected_with_lifetime(
+                "repeating",
+                None,
+                "BASAL",
+                &json!({"label":label}),
+                InstanceLifetimeRequest::Omitted {
+                    without_end_capability: capability,
+                },
+                InstanceMaker::Agent { agent_id: "BASAL" },
+            )
+            .unwrap();
+        assert_eq!(reply["flow_id"], flow);
+        assert_eq!(reply["params"]["label"], label);
+        assert_eq!(reply.get("expires_at"), Some(&Value::Null));
+        assert!(notes.persona_managed);
+    }
 
     let facts =
         f.rt.store()

@@ -169,7 +169,7 @@ fn snapshot(
     };
     Ok(
         json!({"flow_id":flow_id,"template":package,"version":version,"agent_id":agent,
-        "expires_at":expires_at,"seq":seq,"next_fire_at_ms":next_fire,"fire_is_due":fire_is_due}),
+        "expires_at":crate::templates::instance_deadline(expires_at),"seq":seq,"next_fire_at_ms":next_fire,"fire_is_due":fire_is_due}),
     )
 }
 
