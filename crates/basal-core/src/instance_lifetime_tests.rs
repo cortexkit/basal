@@ -1,0 +1,454 @@
+//! How template instances end, and what a new lifetime takes over from the old
+//! one.
+
+use std::sync::Arc;
+
+use rusqlite::params;
+
+use crate::runtime_authorization_regressions::TestRuntime;
+use crate::{Clock, InstallGate};
+
+const NOW: i64 = 1_000_000;
+
+fn runtime() -> TestRuntime {
+    let mut f = TestRuntime::new();
+    let config = Arc::make_mut(&mut f.rt.config);
+    config.clock = Clock::manual(NOW);
+    config.install_gate = InstallGate::Off;
+    *f.rt.shared.retention_next.lock().unwrap() = Some(NOW + 3_600_000);
+    f
+}
+
+fn sql(f: &TestRuntime, statements: &str) {
+    f.rt.store()
+        .write(|tx| {
+            tx.execute_batch(statements)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// One text column of `query`, in its order.
+fn texts(f: &TestRuntime, query: &str) -> Vec<String> {
+    f.rt.store()
+        .read(|c| {
+            Ok(c.prepare(query)?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+}
+
+/// An instance of a template that this computer doesn't have, with a schedule
+/// that runs and isn't due.
+fn instance(f: &TestRuntime, flow: &str, owner: &str, expires_at: i64) {
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO flows(flow_id,owner,package,approved_version,created_at) VALUES(?1,?2,'watch',1,0)",
+                [flow, owner],
+            )?;
+            tx.execute(
+                "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version)
+                 VALUES(?1,'{}','[]',?2,1)",
+                params![flow, expires_at],
+            )?;
+            tx.execute(
+                "INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
+                 VALUES(?1,1,'{\"interval\":\"1h\"}','active',0,?2,0)",
+                params![flow, NOW + 3_600_000],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn tick(f: &TestRuntime) {
+    f.rt.scheduler().unwrap().tick().unwrap();
+}
+
+/// The instances whose end is announced, with the end that the event names.
+fn announced(f: &TestRuntime) -> Vec<String> {
+    texts(
+        f,
+        "SELECT flow_id||' '||json_extract(body,'$.expires_at') FROM template_event_outbox
+         WHERE event_name='flow_instance_expired' ORDER BY flow_id,seq",
+    )
+}
+
+#[test]
+fn an_unreadable_instance_ends_by_itself_and_stops_nothing_else() {
+    let f = runtime();
+    for flow in ["garbled", "healthy", "lost", "ownerless", "taken"] {
+        instance(&f, flow, "agent_a", NOW);
+    }
+    instance(&f, "open", "agent_a", NOW + 50_000);
+    sql(
+        &f,
+        &format!(
+            "UPDATE flows SET approved_version=NULL WHERE flow_id IN ('lost','open');
+             UPDATE template_instances SET current_version=NULL WHERE flow_id IN ('lost','open');
+             UPDATE flows SET owner=NULL WHERE flow_id='ownerless';
+             UPDATE flows SET package='garbled' WHERE flow_id='garbled';
+             INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+                 VALUES('garbled',1,'return 1','not a manifest',zeroblob(32),0);
+             INSERT INTO template_event_outbox(flow_id,seq,event_name,body,published_at,retry_at)
+                 VALUES('taken',1,'flow_instance_created','{{}}',{NOW},0);
+             INSERT INTO flows(flow_id,created_at) VALUES('plain',0);
+             INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
+                 VALUES('plain',1,'{{\"interval\":\"1h\"}}','active',0,{NOW},0);"
+        ),
+    );
+    let audits = "SELECT json_extract(detail,'$.flow_id') FROM audit WHERE action='instance.corrupt' ORDER BY 1";
+    let unreadable = ["garbled", "lost", "ownerless", "taken"];
+
+    tick(&f);
+    assert_eq!(announced(&f), [format!("healthy {NOW}")]);
+    assert_eq!(texts(&f, audits), unreadable);
+    assert_eq!(
+        texts(
+            &f,
+            "SELECT flow_id FROM template_instances WHERE expiry_notified=0"
+        ),
+        ["open"]
+    );
+    assert_eq!(
+        texts(&f, "SELECT flow_id FROM schedules WHERE state='active' ORDER BY flow_id"),
+        ["open", "plain"]
+    );
+    assert_eq!(
+        texts(
+            &f,
+            &format!("SELECT flow_id FROM schedules WHERE flow_id='plain' AND next_due_ms>{NOW}")
+        ),
+        ["plain"],
+        "a due schedule goes on"
+    );
+
+    // Handled once: the next pass finds nothing to do.
+    let writes = f.rt.store().write_transactions_for_test();
+    tick(&f);
+    assert_eq!(f.rt.store().write_transactions_for_test(), writes);
+    assert_eq!(texts(&f, audits), unreadable);
+
+    // The others stay listed, and an unreadable one can be ended by hand.
+    let live = f.rt.live_instances().unwrap();
+    let listed: Vec<_> = live["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["flow_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["healthy", "taken"]);
+    assert_eq!(f.rt.end_instance("open").unwrap()["ended"], true);
+}
+
+/// Stores a template with a creation run, which [`create`] starts.
+fn store_template(f: &TestRuntime) {
+    let manifest = serde_json::json!({
+        "id":"on-create","version":1,"purpose":"Exercise a renewal.",
+        "trigger":{"on_create":true,"schedule":{"interval":"1h"}},
+        "params":{},"template":{"max_per_agent":10,"max_lifetime":"1d"}
+    })
+    .to_string();
+    crate::test_support::seed_stored_version(&f.rt, "return true;", &manifest, true).unwrap();
+}
+
+fn create(f: &TestRuntime) -> serde_json::Value {
+    f.rt.instantiate("on-create", 1, "BASAL", &serde_json::json!({}), "1h")
+        .unwrap()
+}
+
+#[test]
+fn a_renewed_instance_starts_although_a_run_of_the_old_lifetime_is_left() {
+    for under_way in [false, true] {
+        let f = runtime();
+        store_template(&f);
+        let startable = || -> Vec<String> {
+            f.rt.startable()
+                .unwrap()
+                .into_iter()
+                .map(|(run, _)| run)
+                .collect()
+        };
+        let first = create(&f);
+        let old = startable();
+        assert_eq!(old.len(), 1);
+        if under_way {
+            assert!(f.rt.staged_claim(&old[0]).unwrap().is_ok());
+        }
+
+        f.rt.config()
+            .clock
+            .set(first["expires_at"].as_i64().unwrap());
+        assert_eq!(create(&f)["flow_id"], first["flow_id"]);
+        let new = startable();
+        assert_eq!(new.len(), 1, "under_way={under_way}");
+        assert_ne!(new, old);
+        let ended = f.rt.run(&old[0]).unwrap();
+        assert_eq!(ended.state, crate::RunState::Cancelled);
+        assert_eq!(ended.error_kind.as_deref(), Some("removed"));
+    }
+}
+
+/// The rows of an agent that is being moved or is archived must stay unchanged.
+/// The clock goes on for them, but nothing may write to them here.
+#[test]
+fn an_end_that_passes_during_a_hold_is_handled_once_the_agent_is_back() {
+    use crate::agent_move;
+    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ARCHIVE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const LATER: i64 = NOW + 3_600_000;
+    for archived in [false, true] {
+        let f = runtime();
+        store_template(&f);
+        instance(&f, "held", "agent_a", NOW + 10_000);
+        instance(&f, "other", "agent_b", NOW + 20_000);
+        instance(&f, "third", "agent_b", NOW + 90_000);
+        let wake = || f.rt.next_flow_wake_at(None).unwrap();
+        tick(&f);
+        assert_eq!(wake(), Some(NOW + 10_000));
+
+        f.rt.store()
+            .write(|tx| {
+                agent_move::freeze(tx, "agent_a", CUT, NOW)?.unwrap();
+                if archived {
+                    agent_move::archive(tx, "agent_a", CUT, ARCHIVE, NOW)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(wake(), Some(NOW + 20_000), "the hold ends the wait");
+        let held = || {
+            texts(
+                &f,
+                "SELECT json_array(t.seq,t.expiry_notified,t.expires_at,s.state,s.updated_at)
+                 FROM template_instances t JOIN schedules s USING(flow_id) WHERE t.flow_id='held'",
+            )
+        };
+        let before = held();
+        f.rt.config().clock.set(NOW + 10_000);
+        let writes = f.rt.store().write_transactions_for_test();
+        tick(&f);
+        assert_eq!(f.rt.store().write_transactions_for_test(), writes);
+        assert_eq!(wake(), Some(NOW + 20_000), "no timer that is always due");
+
+        // Neither another end nor another agent's own changes touch it.
+        f.rt.config().clock.set(NOW + 20_000);
+        tick(&f);
+        f.rt.end_instance("third").unwrap();
+        create(&f);
+        assert_eq!(announced(&f), [format!("other {}", NOW + 20_000)]);
+        assert_eq!(held(), before);
+        assert_eq!(wake(), Some(LATER));
+
+        f.rt.store()
+            .write(|tx| {
+                if archived {
+                    assert!(agent_move::reopen(tx, "agent_a", CUT, NOW + 20_000)?);
+                    Ok(())
+                } else {
+                    agent_move::lift(tx, "agent_a", CUT, NOW + 20_000)
+                }
+            })
+            .unwrap();
+        assert_eq!(wake(), Some(NOW + 10_000), "the wait goes on after the hold");
+        for _ in 0..2 {
+            tick(&f);
+            assert_eq!(
+                announced(&f),
+                [
+                    format!("held {}", NOW + 10_000),
+                    format!("other {}", NOW + 20_000)
+                ]
+            );
+        }
+        assert_eq!(wake(), Some(LATER));
+        assert_eq!(
+            texts(&f, "SELECT state FROM schedules WHERE flow_id='held'"),
+            ["disabled"]
+        );
+    }
+}
+
+/// Nobody can resume an instance that stays removed or over, so it comes back
+/// paused, and its creation run waits for the person.
+#[test]
+fn a_persons_stop_holds_the_creation_run_back_until_they_resume() {
+    let operator = crate::Actor::Operator("operator".into());
+    for removed in [true, false] {
+        let f = runtime();
+        store_template(&f);
+        let first = create(&f);
+        let flow = first["flow_id"].as_str().unwrap();
+        if removed {
+            f.rt.uninstall_flow(flow).unwrap();
+        } else {
+            f.rt.disable_flow(flow, &operator, "manual stop").unwrap();
+            f.rt.config()
+                .clock
+                .set(first["expires_at"].as_i64().unwrap());
+        }
+        let creations = || {
+            texts(
+                &f,
+                "SELECT trigger_id FROM trigger_inbox WHERE trigger_id LIKE 'created:%' ORDER BY 1",
+            )
+        };
+        assert_eq!(creations(), ["created:1"]);
+
+        for _ in 0..2 {
+            let paused = create(&f);
+            assert_eq!(paused["flow_id"], flow);
+            assert_eq!(paused["paused"], true);
+            assert_eq!(creations(), ["created:1"], "removed={removed}");
+        }
+        assert!(f.rt.paused_words(flow).unwrap().contains(
+            "Ask them to press Resume under Flows, then start it again with the same values"
+        ));
+
+        assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_eq!(creations(), ["created:1"], "the next call starts it");
+        for _ in 0..2 {
+            assert!(create(&f).get("paused").is_none());
+            assert_eq!(creations(), ["created:1", "created:2"]);
+        }
+        assert_eq!(
+            texts(&f, "SELECT key FROM meta WHERE key LIKE 'creation_missing:%'"),
+            Vec::<String>::new()
+        );
+    }
+}
+
+#[test]
+fn a_creation_run_refused_for_another_stop_reopens_nothing_and_says_why() {
+    let f = runtime();
+    store_template(&f);
+    let first = create(&f);
+    let flow = first["flow_id"].as_str().unwrap();
+    f.rt.disable_flow(flow, &crate::Actor::Agent("BASAL".into()), "own stop")
+        .unwrap();
+    f.rt.end_instance(flow).unwrap();
+    let Err(crate::templates::TemplateError::Refused(refusal)) =
+        f.rt.instantiate("on-create", 1, "BASAL", &serde_json::json!({}), "1h")
+    else {
+        panic!("expected a creation refusal");
+    };
+    assert_eq!(refusal.code, "on_create_not_admitted");
+    assert_eq!(refusal.detail, serde_json::json!({"reason":"disabled"}));
+    let message = refusal.message.unwrap();
+    assert!(
+        message.contains("because its own Fonso switched it off. Switch it on again"),
+        "{message}"
+    );
+    assert_eq!(
+        texts(&f, "SELECT flow_id FROM flows WHERE package='on-create' AND removed=1"),
+        [flow]
+    );
+}
+
+/// Beside `schedules_go_on_after_the_clock_was_put_back`, which is about
+/// schedules that a wrong clock didn't stop.
+#[test]
+fn an_instance_that_a_wrong_clock_ended_goes_on_until_its_end() {
+    const HOUR: i64 = 3_600_000;
+    let f = runtime();
+    store_template(&f);
+    let watch = f
+        .rt
+        .instantiate("on-create", 1, "BASAL", &serde_json::json!({}), "10h")
+        .unwrap();
+    let watch = watch["flow_id"].as_str().unwrap();
+    instance(&f, "paused", "agent_a", NOW + 10 * HOUR);
+    f.rt.disable_flow("paused", &crate::Actor::Operator("operator".into()), "manual stop")
+        .unwrap();
+    let active = || {
+        texts(
+            &f,
+            "SELECT flow_id FROM schedules WHERE state='active' ORDER BY flow_id",
+        )
+    };
+    let runs = || f.rt.scheduler().unwrap().tick().unwrap().new_runs().len();
+    let ends = [
+        format!("{watch} {}", NOW + 10 * HOUR),
+        format!("paused {}", NOW + 10 * HOUR),
+    ];
+
+    f.rt.config().clock.set(NOW + 11 * HOUR);
+    assert_eq!(runs(), 0);
+    assert_eq!(announced(&f), ends);
+    assert!(active().is_empty());
+
+    f.rt.config().clock.set(NOW + 120_000);
+    assert_eq!(runs(), 0);
+    assert_eq!(active(), [watch], "a person's stop stays");
+    let writes = f.rt.store().write_transactions_for_test();
+    assert_eq!(runs(), 0);
+    assert_eq!(f.rt.store().write_transactions_for_test(), writes);
+
+    f.rt.config().clock.set(NOW + HOUR);
+    assert_eq!(runs(), 1);
+    f.rt.config().clock.set(NOW + 10 * HOUR);
+    assert_eq!(runs(), 0);
+    assert!(active().is_empty());
+    assert_eq!(announced(&f), ends, "the end is announced once");
+}
+
+/// A move back can bring no instance of a template that ran here before. Only
+/// the row of its flow stays, and it must not keep the template from starting.
+#[test]
+fn an_instance_that_a_move_back_replaced_starts_again() {
+    use crate::agent_move::{self, stream::Staged};
+    const AWAY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BACK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let operator = crate::Actor::Operator("operator".into());
+    for stopped in [false, true] {
+        let f = runtime();
+        store_template(&f);
+        let first = create(&f);
+        let flow = first["flow_id"].as_str().unwrap();
+        let run = f.rt.startable().unwrap().remove(0).0;
+        f.rt.staged_cancel(&run, "operator").unwrap();
+        if stopped {
+            f.rt.disable_flow(flow, &operator, "manual stop").unwrap();
+        }
+        let nothing = Staged {
+            agent: "BASAL".into(),
+            cut_id: BACK.into(),
+            counts: Default::default(),
+            records: Vec::new(),
+        };
+        f.rt.store()
+            .write(|tx| {
+                agent_move::freeze(tx, "BASAL", AWAY, NOW)?.unwrap();
+                agent_move::release(tx, "BASAL", AWAY, "elsewhere", NOW)?;
+                agent_move::activate(tx, "BASAL", BACK, &nothing, NOW)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(texts(&f, "SELECT flow_id FROM template_instances").is_empty());
+
+        let again = create(&f);
+        assert_eq!(again["flow_id"], flow);
+        assert_eq!(again.get("paused").is_some(), stopped);
+        if stopped {
+            assert!(f.rt.startable().unwrap().is_empty());
+            assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+            create(&f);
+        }
+        let startable = f.rt.startable().unwrap();
+        assert_eq!(startable.len(), 1, "stopped={stopped}: its own creation run");
+        assert_ne!(startable[0].0, run);
+        assert_eq!(
+            texts(
+                &f,
+                "SELECT f.flow_id FROM flows f JOIN template_instances t USING(flow_id)
+                 JOIN schedules s USING(flow_id)
+                 WHERE f.state='enabled' AND f.removed=0 AND f.removed_by IS NULL
+                   AND s.state='active' AND t.seq>1"
+            ),
+            [flow],
+            "it runs, a later move carries it, and readers take its events"
+        );
+    }
+}

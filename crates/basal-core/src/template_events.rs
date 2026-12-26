@@ -89,8 +89,31 @@ pub(crate) fn next_fire_at_ms(
         params![flow_id, now],
         |r| r.get(0),
     )
-    .optional()?
+    .optional()
+    .map_err(|error| instance_error(flow_id, error))?
     .flatten())
+}
+
+/// What a failed query on one instance's rows means. A stored value that this
+/// build can't use is a fault of that instance alone, so it becomes
+/// [`crate::CoreError::Corrupt`]. Anything else is a failure of the store.
+fn instance_error(flow_id: &str, error: rusqlite::Error) -> crate::CoreError {
+    use rusqlite::Error;
+    let of_this_instance = match &error {
+        Error::FromSqlConversionFailure(..)
+        | Error::IntegralValueOutOfRange(..)
+        | Error::InvalidColumnType(..) => true,
+        // An event with the instance's next number is stored already.
+        Error::SqliteFailure(code, _) => {
+            code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+        }
+        _ => false,
+    };
+    if of_this_instance {
+        crate::CoreError::Corrupt(format!("template instance {flow_id}: {error}"))
+    } else {
+        error.into()
+    }
 }
 
 fn snapshot(
@@ -113,7 +136,8 @@ fn snapshot(
                 r.get::<_, i64>(4)?,
             ))
         },
-    )?;
+    )
+    .map_err(|error| instance_error(flow_id, error))?;
     let version = version.ok_or_else(|| {
         crate::CoreError::Corrupt(format!(
             "template instance {flow_id} has no materialized version"
@@ -130,7 +154,8 @@ fn snapshot(
                     params![package, version],
                     |r| r.get(0),
                 )
-                .optional()?;
+                .optional()
+                .map_err(|error| instance_error(flow_id, error))?;
             match text {
                 Some(text) => crate::manifest::Manifest::parse_stored(&text)
                     .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?
@@ -153,6 +178,27 @@ pub(crate) fn enqueue(tx: &Transaction<'_>, flow_id: &str, event: &str, now: i64
     enqueue_with_manifest(tx, flow_id, event, now, None)
 }
 
+/// [`enqueue`] for an instance that is over whether or not its event can be
+/// worded. If one of its stored values can't be used, the event is left out,
+/// and the log and the audit say why. Otherwise that one instance would fail
+/// the pass that ends all the others, now and after every restart. A failure of
+/// the store is still an error.
+pub(crate) fn enqueue_end(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    event: &str,
+    now: i64,
+) -> Result<()> {
+    use crate::run_admission::{fire, fire_audit, fire_error};
+    match fire(tx, || enqueue(tx, flow_id, event, now)) {
+        Err(error) if fire_error(&error) => {
+            tracing::warn!(target: "events", flow_id, event, %error, "an automation started from a template has unreadable data; it ends without its event");
+            fire_audit(tx, "instance.corrupt", flow_id, "", &error, now)
+        }
+        outcome => outcome,
+    }
+}
+
 pub(crate) fn enqueue_with_manifest(
     tx: &Transaction<'_>,
     flow_id: &str,
@@ -165,18 +211,21 @@ pub(crate) fn enqueue_with_manifest(
             "UPDATE template_instances SET seq=seq+1 WHERE flow_id=?1",
             [flow_id],
         )
-    })?;
+    })
+    .map_err(|error| instance_error(flow_id, error))?;
     let mut body = snapshot(tx, flow_id, now, approved_manifest)?;
     if event == "flow_instance_expired" {
         let text: String = tx.query_row(
             "SELECT params FROM template_instances WHERE flow_id=?1",
             [flow_id],
             |r| r.get(0),
-        )?;
+        )
+        .map_err(|error| instance_error(flow_id, error))?;
         body["params"] =
             serde_json::from_str(&text).map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
     }
-    tx.execute("INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at) VALUES (?1,?2,?3,?4,?5)", params![flow_id, body["seq"].as_i64(), event, body.to_string(), now])?;
+    tx.execute("INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at) VALUES (?1,?2,?3,?4,?5)", params![flow_id, body["seq"].as_i64(), event, body.to_string(), now])
+        .map_err(|error| instance_error(flow_id, error))?;
     Ok(())
 }
 
@@ -239,14 +288,25 @@ impl Runtime {
         self.store().read(|c| {
             let mut stmt = c.prepare("SELECT t.flow_id,t.params FROM template_instances t JOIN flows f USING(flow_id) WHERE f.removed=0 AND t.current_version IS NOT NULL ORDER BY t.flow_id")?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let instances = rows.iter().map(|(id, params)| {
-                let mut instance = snapshot(c, id, now, None)?;
-                // Bound values are needed to rebuild parameterized scopes, but
-                // only expiry events include them in their immutable bodies.
-                instance["params"] = serde_json::from_str(params)
-                    .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
-                Ok(instance)
-            }).collect::<Result<Vec<_>>>()?;
+            let mut instances = Vec::with_capacity(rows.len());
+            for (id, params) in &rows {
+                let instance = snapshot(c, id, now, None).and_then(|mut instance| {
+                    // Bound values are needed to rebuild parameterized scopes, but
+                    // only expiry events include them in their immutable bodies.
+                    instance["params"] = serde_json::from_str(params)
+                        .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+                    Ok(instance)
+                });
+                match instance {
+                    Ok(instance) => instances.push(instance),
+                    // An instance whose version can't be read can't run, so the
+                    // reader misses nothing. An error would hide all the others.
+                    Err(error) if crate::run_admission::fire_error(&error) => {
+                        tracing::warn!(target: "events", flow_id = %id, %error, "leaving an unreadable automation out of the list of live instances");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             Ok(json!({"instances":instances}))
         })
     }

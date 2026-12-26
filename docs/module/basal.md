@@ -54,7 +54,7 @@ In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu b
 
 - **Pause:** press **Pause**. It stops at once, even in the middle of a run, and stays off until you press **Resume**. Its Fonso can't turn it on again. You can also ask the Fonso that owns it, "Pause the automation that watches my releases." Then the Fonso can turn it on again too.
 - **Resume:** press **Resume**. It runs again from its next time on. It doesn't make up for what it missed while it was paused.
-- **Remove:** press **Uninstall** in its details, and once more to confirm. It stops for good, and its history stays for a while. A Fonso can bring it back only with your approval. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
+- **Remove:** press **Uninstall** in its details, and once more to confirm. It stops for good, and its history stays for a while. If a Fonso sets it up again, it runs only after you approve it, or, for one that needed no approval, after you press **Resume**. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
 
 ## Features
 
@@ -99,7 +99,7 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 
 ## Troubleshooting
 
-**An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. If the card has expired, tell the Fonso: "Please set up that automation again." An automation from the Catalog that uses a key gets a new card by itself when the old one ends after a day.
+**An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. If the card has expired, tell the Fonso: "Please set up that automation again." An automation from the Catalog that uses a key gets a new card by itself after a day. If you removed that automation before, there may be no card: it can come back paused under **Flows**. Press **Resume** there to start it.
 
 **An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
 
@@ -127,7 +127,7 @@ If you don't answer within a day, the run ends, its Fonso gets a message, and th
 2. Move the folder `run-log` to another place, and keep it.
 3. Run `ck module start basal`.
 
-An automation that was in the middle of a run doesn't run again by itself. Check what it had already changed. Then uninstall it under **Flows** and ask the Fonso to set it up again. If it has no **Uninstall**, turn it off where you turned it on, and on again.
+An automation that was in the middle of a run doesn't run again by itself. Check what it had already changed. Then uninstall it under **Flows** and ask the Fonso to set it up again. Approve it, or press **Resume** if it comes back paused. If it has no **Uninstall**, turn it off where you turned it on, and on again.
 
 **Automations itself has a problem.** `ck doctor` and the list of modules in the Alfonso app show one of these lines:
 

@@ -1,5 +1,5 @@
 use super::*;
-use basal_core::display::{Name, approved_source, render_name};
+use basal_core::display::{Name, agent_name, approved_source, render_name};
 use basal_host::catalog::AgentProfile;
 
 /// Cache the display source for each package, and version approved for a copy
@@ -36,6 +36,9 @@ impl Module {
     }
 }
 
+/// The name of one copy. `params` are the values it runs with
+/// ([`basal_core::display::BOUND_PARAMS`]), which an entry's public `params`
+/// don't show for an ensured copy.
 pub(super) fn copy_name(
     manifest: &Manifest,
     params: &Value,
@@ -44,22 +47,13 @@ pub(super) fn copy_name(
     profile: impl FnOnce(&str) -> Option<AgentProfile>,
 ) -> Option<Name> {
     let patterns = manifest.display.as_ref()?.name.as_ref()?;
-    let agent_name = owner
+    let agent = owner
         .filter(|_| patterns.iter().any(|pattern| pattern.contains("{agent}")))
         .and_then(|id| {
             names
                 .entry(id.to_owned())
-                .or_insert_with(|| {
-                    // A known agent always has an id worth showing. An unknown
-                    // agent or failed lookup should not put a guessed name in the copy.
-                    profile(id).map(|profile| {
-                        profile
-                            .name
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or_else(|| id.to_owned())
-                    })
-                })
+                .or_insert_with(|| agent_name(id, profile(id)))
                 .as_deref()
         });
-    render_name(manifest, params, agent_name)
+    render_name(manifest, params, agent)
 }

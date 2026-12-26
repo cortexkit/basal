@@ -51,6 +51,7 @@ use std::{
 
 use basal_core::card_render;
 use basal_core::cards::{Filing, FilingAttempt};
+use basal_core::display::BOUND_PARAMS;
 use basal_core::install_policy::PersonaIntake;
 use basal_core::manifest::{Audience, Manifest, ManifestError, duration_ms};
 use basal_core::packages::{
@@ -629,6 +630,12 @@ impl InstallFiler {
 }
 
 impl Module {
+    pub(crate) fn paused_words(&self, flow_id: &str) -> Result<String, OpError> {
+        self.rt
+            .paused_words(flow_id)
+            .map_err(|e| self.core_error(e))
+    }
+
     fn core_error(&self, e: CoreError) -> OpError {
         self.install_filer.core_error(e)
     }
@@ -2797,7 +2804,7 @@ impl Module {
                 "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
                     r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,{FLOW_OVER},
-                    f.package,t.params,t.expires_at,f.owner,a.approval_kind,a.approval_rule
+                    f.package,t.params,t.expires_at,f.owner,a.approval_kind,a.approval_rule,{BOUND_PARAMS}
                     FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
                     LEFT JOIN template_instances t ON t.flow_id=f.flow_id
                     LEFT JOIN installs a ON a.flow_id=f.flow_id AND a.version=f.approved_version
@@ -2839,7 +2846,7 @@ impl Module {
                     "over": r.get::<_, Option<String>>(14)?,
                 });
                 let instance = r.get::<_, Option<String>>(15)?.map(|package| Ok::<_, rusqlite::Error>((
-                    package,r.get::<_,Option<String>>(16)?,r.get::<_,Option<i64>>(17)?,r.get::<_,Option<String>>(18)?,
+                    package,r.get::<_,Option<String>>(16)?,r.get::<_,Option<i64>>(17)?,r.get::<_,Option<String>>(18)?,r.get::<_,Option<String>>(21)?,
                 ))).transpose()?;
                 let approval = approved.map(|_| Ok::<_, rusqlite::Error>(
                     basal_core::install_policy::approval_view(r.get(19)?, r.get(20)?),
@@ -2858,12 +2865,17 @@ impl Module {
             let mut entries = Vec::with_capacity(rows.len());
             for (mut row, instance, approval) in rows {
                 let flow_id = row["flow_id"].as_str().expect("flow id from store").to_owned();
-                if let Some((package, params, expires_at, owner)) = instance {
+                if let Some((package, params, expires_at, owner, bound)) = instance {
                     let version = row["approved_version"].as_u64().map(|version| version as u32);
                     if tool_text
                         && let Some(manifest) = display_cache.get(c, &package, version)?
                     {
-                        displays.insert(flow_id.clone(), (manifest, owner));
+                        let bound: Value = bound
+                            .map(|bound| serde_json::from_str(&bound))
+                            .transpose()
+                            .map_err(|e| CoreError::Corrupt(e.to_string()))?
+                            .unwrap_or_default();
+                        displays.insert(flow_id.clone(), (manifest, owner, bound));
                     }
                     if let Some(params) = params {
                         row["template"] = json!(package);
@@ -2901,10 +2913,10 @@ impl Module {
         let mut agent_names = BTreeMap::new();
         for entry in &entries {
             let flow_id = entry["flow_id"].as_str().expect("flow id from store");
-            if let Some((manifest, owner)) = displays.get(flow_id)
+            if let Some((manifest, owner, bound)) = displays.get(flow_id)
                 && let Some(name) = copy_display::copy_name(
                     manifest,
-                    &entry["params"],
+                    bound,
                     owner.as_deref(),
                     &mut agent_names,
                     |id| self.agent_display_profile(id),

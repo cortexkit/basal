@@ -833,6 +833,21 @@ pub fn answer_on(
                 unreachable!()
             };
             crate::grant_loss::stop_polling(tx, &card.flow_id, &provider, &grant)?;
+            // Record that the operator switched the flow off. An update, an
+            // ensure and a move all keep that. The record of the lost
+            // permission isn't enough, because it stays on this computer and
+            // ends with the version.
+            install::disable(
+                tx,
+                &card.flow_id,
+                &install::Actor::Operator("operator".into()),
+                "grant_lost",
+                now_ms,
+            )
+            .map_err(|e| match e {
+                install::InstallError::Store(e) => e,
+                other => CoreError::Invalid(other.to_string()),
+            })?;
             audit("grant.keep_disabled", &card.dedup_key)?;
             CardState::Declined
         }
@@ -1135,9 +1150,10 @@ impl Runtime {
                 .flatten())
         })?;
         // A registry that can't be read costs the card the owner's name only.
-        let agent = owner
-            .and_then(|owner| self.catalog().agent_profile(&owner).ok().flatten())
-            .and_then(|profile| profile.name);
+        let agent = owner.and_then(|owner| {
+            let profile = self.catalog().agent_profile(&owner).ok().flatten();
+            crate::display::agent_name(&owner, profile)
+        });
         let name = self
             .store()
             .read(|conn| crate::display::stored_name(conn, flow_id, agent.as_deref()))?;

@@ -1062,8 +1062,10 @@ impl run_driver::Services for Services {
                     rt.store()
                         .write(|tx| crate::flow_scope::health(tx, &live.flow_id, &refusal))?;
                 }
-                if refusal.grant_absent() {
-                    rt.store().write(|tx| {
+                // A replaced version's call doesn't wait for the permission. Its
+                // script gets the refusal like any other.
+                if refusal.grant_absent()
+                    && rt.store().write(|tx| {
                         crate::grant_loss::record_staged(
                             tx,
                             &live.flow_id,
@@ -1071,7 +1073,8 @@ impl run_driver::Services for Services {
                             &refusal,
                             self.now_ms(),
                         )
-                    })?;
+                    })?
+                {
                     return Ok(Reply::Deferred(crate::run_records::Deferred {
                         position: intent.call.position,
                         retry_not_before: i64::MAX,

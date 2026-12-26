@@ -167,6 +167,97 @@ fn catalog_template_name_creates_the_same_instance_as_the_basal_id() {
 }
 
 #[test]
+fn the_tool_says_why_an_instance_is_paused_and_who_can_resume_it() {
+    let f = Fixture::new();
+    install(&f, 1);
+    let instantiate = || {
+        flow_tool(
+            &f,
+            json!({"action":"instantiate","template":ITEM,"params":{"count":1},"expires_in":"30m"}),
+        )
+        .unwrap()
+    };
+    let started = instantiate();
+    let flow = started["structuredContent"]["flow_id"].clone();
+    for (caller, method, words) in [
+        (
+            Caller::Operator,
+            "flow.uninstall",
+            "It is paused, because the person switched it off or removed it. Ask them to press Resume under Flows; until then it never runs.",
+        ),
+        (
+            Caller::Agent {
+                agent_id: AGENT.into(),
+                scope_ref: "head/fixture".into(),
+                scope_kind: subc_protocol::scope::ScopeKind::Head,
+            },
+            "flow.disable",
+            "It is paused, because its own Fonso switched it off. Switch it on again with the flow tool's enable action; until then it never runs.",
+        ),
+    ] {
+        f.module
+            .handle(&caller, method, json!({"flow_id":flow}))
+            .unwrap();
+        let paused = instantiate();
+        assert_eq!(paused["structuredContent"]["flow_id"], flow);
+        assert_eq!(paused["structuredContent"]["paused"], true);
+        let text = paused["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with(words), "{text}");
+        f.module
+            .handle(&Caller::Operator, "flow.enable", json!({"flow_id":flow}))
+            .unwrap();
+        let text = instantiate()["content"][0]["text"].to_string();
+        assert!(!text.contains("paused"), "{text}");
+    }
+}
+
+/// An ensured copy keeps its settings with the flow or the Catalog's record of
+/// the copy, and lists don't show these settings. The copy's name is worded from
+/// them all the same, and from the id of an owner without a name.
+#[test]
+fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
+    const PACKAGE: &str = "zoned-report";
+    for registered in [false, true] {
+        let f = Fixture::new();
+        let mut m = manifest(1);
+        m["audience"] = json!({"kind":"agent","id":"$self"});
+        m["sinks"] = json!([{"agent":"$audience","digest_max":"wake"}]);
+        m["params"] = json!({"zone":{"type":"tz","default":"Europe/Madrid"}});
+        m["template"] = json!({"max_per_agent":1,"max_lifetime":"1d"});
+        m["display"] = json!({"name":["{agent} in {zone}"]});
+        let request = if registered {
+            m["id"] = json!(PACKAGE);
+            f.module
+                .rt
+                .register_approved_package_fixture(SCRIPT, &m.to_string())
+                .unwrap();
+            json!({"package":PACKAGE,"version":1,"agent_id":AGENT,"generation":1})
+        } else {
+            f.generation(1, vec![f.version(NAME, "1.0.0", m, SCRIPT)]);
+            f.apply().unwrap();
+            ensure_params(1)
+        };
+        let ensured = ensure(&f.module, request).unwrap();
+        let flow = ensured["flow_id"].as_str().unwrap();
+        let name = format!("{AGENT} in Europe/Madrid");
+
+        assert_eq!(f.module.rt.shown_flow_name(flow).unwrap(), name);
+        let overview = f
+            .module
+            .handle(&Caller::OperatorApp, "flow.overview", json!({}))
+            .unwrap();
+        let row = &overview["flows"][0];
+        assert_eq!(row["flow_id"], flow);
+        assert_eq!(row["name"]["text"], name);
+        assert_eq!(row["params"], json!({}), "no public field changes");
+        assert!(row.get("expires_at_ms").is_none());
+        let listed = flow_tool(&f, json!({"action":"list"})).unwrap();
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&name), "registered={registered}: {text}");
+    }
+}
+
+#[test]
 fn cron_template_catalog_instantiate_uses_canonical_values() {
     let f = Fixture::new();
     let mut m = template_manifest(TEMPLATE, 1);

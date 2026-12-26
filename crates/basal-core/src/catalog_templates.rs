@@ -181,7 +181,7 @@ pub(crate) fn clear_last_use(tx: &Transaction<'_>, flow: &str) -> Result<()> {
         .query_row(
             "SELECT f.package,f.owner FROM flows f JOIN template_instances t USING(flow_id)
          JOIN catalog_installs i ON i.package=f.package AND i.version=t.current_version
-         WHERE f.flow_id=?1 AND json_type(i.manifest,'$.params')='object'",
+         WHERE f.flow_id=?1 AND f.owner IS NOT NULL AND json_type(i.manifest,'$.params')='object'",
             [flow],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

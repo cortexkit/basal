@@ -1186,20 +1186,93 @@ fn none_approved(conn: &rusqlite::Connection, template: &str) -> crate::Result<T
     .into())
 }
 
+/// Why `flow` is stopped and what starts it again, both for the agent that owns
+/// it. The first completes "because …", the second is a sentence without its
+/// full stop.
+fn stopped_words(
+    conn: &rusqlite::Connection,
+    flow: &str,
+) -> crate::Result<(&'static str, &'static str)> {
+    use crate::install;
+    let record = install::flow(conn, flow)?;
+    let record = record.as_ref();
+    let by = record.and_then(|flow| flow.disabled_by.as_deref());
+    let reason = record.and_then(|flow| flow.disabled_reason.as_deref());
+    Ok(match by {
+        Some(by) if install::is_operator(by) => (
+            "the person switched it off or removed it",
+            "Ask them to press Resume under Flows",
+        ),
+        Some(by) if by.starts_with("agent:") => (
+            "its own Fonso switched it off",
+            "Switch it on again with the flow tool's enable action",
+        ),
+        Some(install::RUNTIME_ACTOR) => (
+            "it ran far too often",
+            "Find out why, and ask the person to press Resume under Flows",
+        ),
+        Some(by) if install::basal_disable(by) && reason == Some("grant_lost") => (
+            "it lost a permission that it needs",
+            "Ask the person to give the permission back",
+        ),
+        _ if crate::persona_off::instance_is_off(conn, flow)? => (
+            "the persona it belongs to is switched off",
+            "Ask the person to switch that persona on",
+        ),
+        _ => (
+            "Automations stopped it",
+            "Ask the person to look at it under Flows",
+        ),
+    })
+}
+
+/// Where the lifetime of `flow` is noted for which the creation run is still to
+/// be started, because the instance came back stopped by a person.
+fn missing_creation_key(flow: &str) -> String {
+    format!("creation_missing:{flow}")
+}
+
+/// Whether the instance's current lifetime still lacks its creation run.
+fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta m JOIN template_instances t ON t.flow_id=?2
+             WHERE m.key=?1 AND m.value=CAST(t.incarnation AS TEXT))",
+        [missing_creation_key(flow).as_str(), flow],
+        |r| r.get(0),
+    )?)
+}
+
 fn creation_refused(
     tx: &rusqlite::Transaction<'_>,
     flow: &str,
     admission: &crate::admission::Admission,
 ) -> crate::Result<Option<TemplateError>> {
     use crate::admission::Admission;
+    let refused = |reason: &str, message: String| {
+        Ok(Some(TemplateError::Refused(Refusal {
+            code: "on_create_not_admitted",
+            message: Some(message),
+            detail: json!({"reason":reason}),
+        })))
+    };
     let (reason, words) = match admission {
         Admission::Admitted { .. } | Admission::Duplicate { .. } | Admission::Tombstoned { .. } => {
             return Ok(None);
         }
-        Admission::Disabled if crate::persona_off::instance_is_off(tx, flow)? => {
-            ("persona_off", "the instance's persona is off")
+        Admission::Disabled => {
+            let (because, advice) = stopped_words(tx, flow)?;
+            let reason = if crate::persona_off::instance_is_off(tx, flow)? {
+                "persona_off"
+            } else {
+                "disabled"
+            };
+            return refused(
+                reason,
+                format!(
+                    "Could not start the instance because {because}. {advice}, then start it again."
+                ),
+            );
         }
-        Admission::Disabled => ("disabled", "the instance is disabled"),
         Admission::Draining => ("draining", "Basal is draining runs"),
         Admission::NotApproved => ("not_approved", "the version is not approved"),
         Admission::RateLimited => ("rate_limited", "the instance reached its run rate limit"),
@@ -1209,13 +1282,10 @@ fn creation_refused(
         ),
         Admission::Frozen => ("frozen", "the instance is held for an agent move"),
     };
-    Ok(Some(TemplateError::Refused(Refusal {
-        code: "on_create_not_admitted",
-        message: Some(format!(
-            "Could not start the instance because {words}. Try again when that changes."
-        )),
-        detail: json!({"reason":reason}),
-    })))
+    refused(
+        reason,
+        format!("Could not start the instance because {words}. Try again when that changes."),
+    )
 }
 
 impl crate::Runtime {
@@ -1362,6 +1432,7 @@ impl crate::Runtime {
         })();
         let mut refusal = None;
         let mut creation = None;
+        let mut left_over = Vec::new();
         let mut reply = identity::write(
             self,
             agent,
@@ -1415,11 +1486,18 @@ impl crate::Runtime {
                         }
                     };
                 let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
+                // A move back replaces an instance that the incoming copy
+                // doesn't carry. Only its flow's row stays, without its values.
+                // The id is made from the template, the agent and the values,
+                // so it still proves that the row is this instance's.
+                let replaced = existing
+                    .as_ref()
+                    .is_some_and(|(_, _, _, removed, values, _)| *removed && values.is_none());
                 if packages::is_registered(tx, &id)?
                     || existing.as_ref().is_some_and(|(p, o, _, _, values, _)| {
                         p.as_deref() != Some(template)
                             || o.as_deref() != Some(agent)
-                            || values.as_deref() != Some(&stored)
+                            || (!replaced && values.as_deref() != Some(&stored))
                     })
                 {
                     refusal = Some(refused("instance_id_conflict", Value::Null));
@@ -1459,11 +1537,30 @@ impl crate::Runtime {
                 let created = existing.is_none() || existing.as_ref().is_some_and(|e| e.3);
                 // An expired instance starts over too: whatever its setup
                 // arranged elsewhere may have ended with the old lifetime.
-                let on_create =
-                    (created || reopen) && effective_manifest.trigger.on_create == Some(true);
+                let has_creation = effective_manifest.trigger.on_create == Some(true);
+                // Nobody can resume an instance that is removed or over. If a
+                // person stopped it, it therefore comes back stopped, without
+                // the run, and the first call after they resumed it starts
+                // the run. Any other refusal of the run leaves things as they
+                // were.
+                let stopped_by_person = existing.is_some()
+                    && crate::install::flow(tx, &id)?
+                        .and_then(|flow| flow.disabled_by)
+                        .is_some_and(|by| crate::install::is_operator(&by));
+                let starting = created || reopen;
+                let on_create = has_creation
+                    && !stopped_by_person
+                    && (starting || creation_missing(tx, &id)?);
                 if on_create {
                     // A refused run must leave neither a new instance nor a reopened one.
                     tx.execute_batch("SAVEPOINT template_creation")?;
+                }
+                if reopen {
+                    crate::events::refuse_waiting(tx, &id)?;
+                    // Only one run of a flow is under way at a time. An
+                    // expiry stops none, so a run that is left from the old
+                    // lifetime would keep every new one waiting.
+                    left_over = crate::run_removal::capture(tx, &id, now)?;
                 }
                 let expiry = existing
                     .as_ref()
@@ -1475,9 +1572,22 @@ impl crate::Runtime {
                 expire_schedules(tx, now)?;
                 let first_catalog_use =
                     from_catalog && !catalog_templates::live_for(tx, template, agent)?;
-                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by) VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template,made_by])?;
+                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by) VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,removed_by=NULL,removed_at=NULL,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template,made_by])?;
                 packages::materialize_version(tx, &id, version, now)?;
-                tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version) VALUES (?1,?2,?3,?5,?6) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version])?;
+                // A lifetime's creation run and an event are known by their
+                // number, here and by readers elsewhere, so none may come
+                // again. How far a replaced instance had counted is lost. The
+                // time in milliseconds is above any count.
+                let (incarnation, seq) = if replaced { (now.max(1), now.max(0)) } else { (1, 0) };
+                tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version,incarnation,seq) VALUES (?1,?2,?3,?5,?6,?7,?8) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version,incarnation,seq])?;
+                if replaced
+                    && crate::install::flow(tx, &id)?
+                        .and_then(|flow| flow.disabled_by)
+                        .as_deref()
+                        == Some(crate::agent_move::MOVE_ACTOR)
+                {
+                    crate::install::restore_enable_flag(tx, &id)?;
+                }
                 crate::attribution::flow_approved(tx, &id, false, now)?;
                 crate::agent_move::lift_reissued(tx, &id, reopen, now)?;
                 tx.execute("UPDATE template_instances SET expiry_notified=0 WHERE flow_id=?1 AND expires_at>?2", params![id,now])?;
@@ -1549,12 +1659,23 @@ impl crate::Runtime {
                         return Ok(Value::Null);
                     }
                     tx.execute_batch("RELEASE template_creation")?;
+                    tx.execute("DELETE FROM meta WHERE key=?1", [missing_creation_key(&id)])?;
                     creation = Some(admission);
+                } else if has_creation && starting {
+                    tx.execute(
+                        "INSERT INTO meta(key,value)
+                         SELECT ?1,incarnation FROM template_instances WHERE flow_id=?2
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        params![missing_creation_key(&id), id],
+                    )?;
                 }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
                 let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
                 if !warnings.is_empty() {
                     reply["warnings"] = json!(warnings);
+                }
+                if crate::install::is_disabled(tx, &id)? {
+                    reply["paused"] = json!(true);
                 }
                 Ok(reply)
             },
@@ -1567,10 +1688,30 @@ impl crate::Runtime {
             self.register_admission(admission)?;
         }
         self.shared.signal.bump();
+        if !left_over.is_empty() {
+            self.removal_captured(&left_over)?;
+            self.settle_run_removals()?;
+            self.flush_refusals()?;
+        }
         if moved_to.is_some() {
             reply["moved_from"] = json!(requested_template);
         }
         Ok(reply)
+    }
+
+    /// What the owner of a paused instance is told: why it is paused and what
+    /// starts it again.
+    pub fn paused_words(&self, flow_id: &str) -> crate::Result<String> {
+        self.store().read(|conn| {
+            let (because, advice) = stopped_words(conn, flow_id)?;
+            Ok(if creation_missing(conn, flow_id)? {
+                format!(
+                    "It is paused, because {because}. {advice}, then start it again with the same values; until then it does nothing."
+                )
+            } else {
+                format!("It is paused, because {because}. {advice}; until then it never runs.")
+            })
+        })
     }
 
     pub fn end_instance(&self, flow_id: &str) -> Result<Value, TemplateError> {
@@ -1616,7 +1757,7 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
     let changed = tx.execute("UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND removed=0 AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)", rusqlite::params![flow_id, now])?;
     if changed > 0 {
         crate::run_removal::capture(tx, flow_id, now)?;
-        crate::template_events::enqueue(tx, flow_id, "flow_instance_ended", now)?;
+        crate::template_events::enqueue_end(tx, flow_id, "flow_instance_ended", now)?;
         if !expired(tx, flow_id, now)? {
             crate::catalog_templates::clear_last_use(tx, flow_id)?;
         }
@@ -1634,33 +1775,75 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
 #[derive(Default)]
 pub(crate) struct InstanceEnds(std::sync::Mutex<Option<KnownEnds>>);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct KnownEnds {
     /// The approvals revision, which moves with each write to `flows` and
-    /// `template_instances`, and the number of schedules started in this store.
-    read_at: (u64, u64),
+    /// `template_instances`, the number of schedules started in this store and
+    /// the agents that are held.
+    read_at: (u64, u64, String),
     /// The first expiry that is still to be announced.
     unannounced: Option<i64>,
     /// The first expiry of an instance whose schedule runs.
     scheduled: Option<i64>,
+    /// The latest time that the clock must have shown when it stopped an
+    /// instance's schedule at its end. A clock that shows less was put back.
+    stopped_at: Option<i64>,
 }
 
-const UNANNOUNCED: &str = "FROM template_instances t JOIN flows f USING(flow_id)
-    WHERE t.expiry_notified=0 AND f.removed=0";
-/// Starts from the running schedules, because the stopped ones of ended
-/// instances pile up.
-const SCHEDULED: &str = "FROM schedules s CROSS JOIN template_instances t USING(flow_id)
-    WHERE s.state='active'";
+/// A SQL condition on the instance `t`: its end may be handled here now.
+///
+/// An agent that is being moved, lives on another computer or is archived is
+/// held, and its rows stay unchanged. Its instances still can't run
+/// after their end, because admission checks the time itself. An end that
+/// passes meanwhile is handled once the agent is active here again.
+fn may_end() -> String {
+    crate::agent_move::not_held("t.flow_id")
+}
+
+/// The instances whose end is still to be announced.
+fn unannounced() -> String {
+    format!(
+        "FROM template_instances t JOIN flows f USING(flow_id)
+         WHERE t.expiry_notified=0 AND f.removed=0 AND {}",
+        may_end()
+    )
+}
+
+/// The instances whose schedule runs. Starts from the running schedules,
+/// because the stopped ones of ended instances pile up.
+fn scheduled() -> String {
+    format!(
+        "FROM schedules s CROSS JOIN template_instances t USING(flow_id)
+         WHERE s.state='active' AND {}",
+        may_end()
+    )
+}
+
+/// The instances whose schedule stopped at their end, and whose flow nobody
+/// switched off.
+fn stopped_at_end() -> String {
+    format!(
+        "FROM schedules s CROSS JOIN template_instances t USING(flow_id) JOIN flows f USING(flow_id)
+         WHERE s.state='disabled' AND t.expiry_notified=1 AND f.removed=0 AND f.state='enabled' AND {}",
+        may_end()
+    )
+}
 
 impl InstanceEnds {
     fn known(store: &crate::Store, conn: &rusqlite::Connection) -> crate::Result<KnownEnds> {
+        // SQLite's update hook is silent for the table of holds, so the holds
+        // themselves are compared. There are hardly ever any.
+        let held: String = conn
+            .prepare_cached("SELECT json_group_array(agent_id) FROM agent_move_holds")?
+            .query_row([], |r| r.get(0))?;
         let read_at = (
             store.overview_changes().approvals_revision(),
             store.schedule_starts.count(),
+            held,
         );
         let mut known = basal_proto::util::lock(&store.instance_ends.0);
-        if let Some(known) = known.filter(|known| known.read_at == read_at) {
-            return Ok(known);
+        if let Some(known) = known.as_ref().filter(|known| known.read_at == read_at) {
+            return Ok(known.clone());
         }
         let first = |from: &str| -> crate::Result<Option<i64>> {
             Ok(
@@ -1671,10 +1854,15 @@ impl InstanceEnds {
         };
         let read = KnownEnds {
             read_at,
-            unannounced: first(UNANNOUNCED)?,
-            scheduled: first(SCHEDULED)?,
+            unannounced: first(&unannounced())?,
+            scheduled: first(&scheduled())?,
+            stopped_at: conn.query_row(
+                &format!("SELECT MAX(MIN(s.updated_at,t.expires_at)) {}", stopped_at_end()),
+                [],
+                |r| r.get(0),
+            )?,
         };
-        *known = Some(read);
+        *known = Some(read.clone());
         Ok(read)
     }
 
@@ -1685,6 +1873,34 @@ impl InstanceEnds {
         conn: &rusqlite::Connection,
     ) -> crate::Result<Option<i64>> {
         Ok(Self::known(store, conn)?.unannounced)
+    }
+
+    /// The flows whose schedule stopped at an end that lies ahead again. The
+    /// clock ran ahead when it stopped them, and was put back since.
+    pub(crate) fn stopped_too_early(
+        store: &crate::Store,
+        conn: &rusqlite::Connection,
+        now: i64,
+    ) -> crate::Result<Vec<String>> {
+        if !Self::known(store, conn)?
+            .stopped_at
+            .is_some_and(|at| crate::clock::put_back_since(at, now))
+        {
+            return Ok(Vec::new());
+        }
+        let flows: Vec<String> = conn
+            .prepare(&format!(
+                "SELECT s.flow_id {} AND MIN(s.updated_at,t.expires_at)>?1 ORDER BY s.flow_id",
+                stopped_at_end()
+            ))?
+            .query_map([now.saturating_add(crate::clock::PUT_BACK_MS)], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if flows.is_empty() {
+            *basal_proto::util::lock(&store.instance_ends.0) = None;
+        }
+        Ok(flows)
     }
 
     /// Whether [`expire_schedules`] has an instance to end at `now`.
@@ -1704,8 +1920,10 @@ impl InstanceEnds {
         // A schedule can also have stopped since, which nothing reports.
         let due: bool = conn.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 {UNANNOUNCED} AND t.expires_at<=?1)
-                     OR EXISTS(SELECT 1 {SCHEDULED} AND t.expires_at<=?1)"
+                "SELECT EXISTS(SELECT 1 {} AND t.expires_at<=?1)
+                     OR EXISTS(SELECT 1 {} AND t.expires_at<=?1)",
+                unannounced(),
+                scheduled()
             ),
             [now],
             |r| r.get(0),
@@ -1720,12 +1938,15 @@ impl InstanceEnds {
 pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crate::Result<()> {
     crate::template_events::prune(tx, now)?;
     let ids = {
-        let mut stmt = tx.prepare("SELECT t.flow_id FROM template_instances t JOIN flows f USING(flow_id) WHERE t.expires_at<=?1 AND t.expiry_notified=0 AND f.removed=0 ORDER BY t.flow_id")?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT t.flow_id {} AND t.expires_at<=?1 ORDER BY t.flow_id",
+            unannounced()
+        ))?;
         stmt.query_map([now], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {
-        crate::template_events::enqueue(tx, &id, "flow_instance_expired", now)?;
+        crate::template_events::enqueue_end(tx, &id, "flow_instance_expired", now)?;
         tx.execute(
             "UPDATE template_instances SET expiry_notified=1 WHERE flow_id=?1",
             [&id],
@@ -1734,10 +1955,11 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
     }
     // Scheduler batches for other due work must leave already-disabled schedules alone.
     tx.execute(
-        "UPDATE schedules SET state='disabled',updated_at=?1
-         WHERE state<>'disabled' AND flow_id IN (
-             SELECT flow_id FROM template_instances WHERE expires_at<=?1
-         )",
+        &format!(
+            "UPDATE schedules SET state='disabled',updated_at=?1
+             WHERE flow_id IN (SELECT s.flow_id {} AND t.expires_at<=?1)",
+            scheduled()
+        ),
         [now],
     )?;
     Ok(())
@@ -1848,3 +2070,7 @@ pub(crate) fn effective_instance(
     }
     effective(manifest, values);
 }
+
+#[cfg(test)]
+#[path = "instance_lifetime_tests.rs"]
+mod lifetime_tests;

@@ -510,6 +510,14 @@ impl Module {
             body
         })?;
         let mut summary = text::summary(action, &result, &list_text);
+        if action == "instantiate" && result["paused"] == true {
+            let flow = result["flow_id"].as_str().unwrap_or_default();
+            let words = self
+                .paused_words(flow)
+                .map_err(|error| ErrorBody::new(error.code, error.message))?;
+            summary.push(' ');
+            summary.push_str(&words);
+        }
         if let Some(note) = note {
             summary.push('\n');
             summary.push_str(&note);

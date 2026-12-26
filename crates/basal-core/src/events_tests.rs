@@ -1223,13 +1223,98 @@ fn an_expired_instance_keeps_no_waiting_event_and_takes_no_new_one() {
         f.rt.store()
             .read(|c| {
                 Ok(c.query_row(
-                    "SELECT COUNT(*) FROM live_runs r JOIN flows f USING(flow_id) WHERE f.package='watch'",
+                    "SELECT COUNT(*) FROM trigger_inbox i JOIN flows f USING(flow_id) WHERE f.package='watch'",
                     [],
                     |r| r.get(0),
                 )?)
             })
             .unwrap();
     assert_eq!(runs, 1, "the renewed instance runs no event from before");
+}
+
+/// A computer that slept past the end can get the renewal before the engine
+/// looks at the queue again. More events wait here than one drain settles.
+#[test]
+fn a_renewed_instance_takes_over_no_waiting_event() {
+    let owner = "agent_47120287c700722b";
+    for ended_by_hand in [false, true] {
+        let f = Fixture::new(1);
+        f.catalog.add_named_agent(owner, "Owner");
+        let request = f.request("watch");
+        let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+        manifest["trigger"]["on_create"] = json!(true);
+        manifest["params"] = json!({});
+        manifest["template"] = json!({"max_per_agent":10,"max_lifetime":"1d"});
+        f.rt.register_approved_package_fixture(&request.script, &manifest.to_string())
+            .unwrap();
+        let ask = || f.rt.instantiate("watch", 1, owner, &json!({}), "1h");
+        let first = ask().unwrap();
+        let id = first["flow_id"].as_str().unwrap();
+        f.approve("other");
+        let report = f.rt.admit_events(&[notice(0), notice(1)]).unwrap();
+        assert_eq!((report.admitted, report.queued), (1, 3));
+        f.rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO event_receipts(flow_id,subject,event_key,notice,state,received_at)
+                     WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<200)
+                     SELECT e.flow_id,e.subject,'copy-'||n.x,e.notice,e.state,e.received_at
+                     FROM event_receipts e CROSS JOIN n WHERE e.flow_id=?1 AND e.event_key=?2",
+                    params![id, notice(0).event_key],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let waiting = |flow: &str| -> i64 {
+            f.rt.store()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM event_receipts WHERE state='backlog' AND flow_id=?1",
+                        [flow],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        assert_eq!((waiting(id), waiting("other")), (202, 1));
+
+        let now = if ended_by_hand {
+            f.rt.end_instance(id).unwrap();
+            61_000
+        } else {
+            first["expires_at"].as_i64().unwrap()
+        };
+        f.rt.config.clock.set(now);
+        // A renewal that fails leaves the queue as it was.
+        let draining = |on| {
+            f.rt.store()
+                .write(|tx| admission::set_draining(tx, on))
+                .unwrap()
+        };
+        draining(true);
+        assert!(ask().is_err());
+        assert_eq!((waiting(id), waiting("other")), (202, 1));
+        draining(false);
+        assert_eq!(ask().unwrap()["flow_id"], id);
+        assert_eq!((waiting(id), waiting("other")), (0, 1));
+
+        // The creation run took this minute's only run, so a new event waits.
+        assert_eq!(f.rt.admit_events(&[notice(5)]).unwrap().queued, 2);
+        f.rt.config.clock.set(now + 60_000);
+        assert_eq!(f.rt.drain_event_backlog().unwrap(), 2);
+        let events: Vec<String> =
+            f.rt.store()
+                .read(|c| {
+                    Ok(c.prepare(
+                        "SELECT trigger_id FROM trigger_inbox
+                         WHERE flow_id=?1 AND trigger_id NOT LIKE 'created:%'",
+                    )?
+                    .query_map([id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+        assert_eq!(events, [notice(5).trigger_id()]);
+    }
 }
 
 /// A laptop that was off for some days gets all its events at once.

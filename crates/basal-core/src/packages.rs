@@ -1156,6 +1156,9 @@ impl Runtime {
                           AND p.persona_id=flows.persona_id))",
                 params![id, agent, version, now, package, persona.map(|persona| persona.id.as_str()), made_by, stored_values],
             )?;
+            if was_removed {
+                crate::events::refuse_waiting(tx, &id)?;
+            }
             materialize_version(tx, &id, version, now)?;
             crate::attribution::flow_approved(tx, &id, false, now)?;
             crate::agent_move::lift_reissued(tx, &id, was_removed, now)?;

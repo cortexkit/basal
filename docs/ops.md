@@ -141,7 +141,7 @@ Creates or extends a bounded [template instance](templates.md) of an approved ve
 ```json
 {"template":"string","version?":"integer","params":"object","expires_in":"string","agent_id?":"string"}
 ```
-Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
+Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. `paused: true` is added while the instance is switched off, for example because a person paused it or uninstalled it before: it has its new end, but it runs only once it is switched on again. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
 
 After `package.supersede`, `flow.instantiate` accepts both the old name (for
 example, `remind-at`) and the catalog id (`cortexkit--flow-remind-at`). It
@@ -151,7 +151,7 @@ the old name.
 
 Both explicit-version `flow.instantiate` and `flow.instance.ensure` refuse `not_found` for an unknown version, `version_revoked` for a revoked version, and `version_not_approved` for a declined or expired version. A pending version refuses `version_pending` with `{"retryable":true}` before any agent registry call. No instance, generation or schedule changes until the named version is approved.
 
-If a template's `on_create` run cannot be admitted, `flow.instantiate` refuses with `on_create_not_admitted` and `detail.reason` (for example `persona_off`, `disabled`, `draining`, or `rate_limited`). The instance is not created or reopened. Try again after the condition clears.
+If a template's `on_create` run cannot be admitted, `flow.instantiate` refuses with `on_create_not_admitted` and `detail.reason` (for example `persona_off`, `disabled`, `draining`, or `rate_limited`). The instance is not created or reopened, except after a stop by a person: see [Creation runs](templates.md#creation-runs). Try again after the condition clears.
 
 ## catalog_consumer.check
 
@@ -647,7 +647,7 @@ Params:
 ```json
 {"flow_id":"string"}
 ```
-The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause after restoration polling was stopped; it cannot undo an operator or automatic disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
+The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause that Basal made and no longer checks; it cannot undo an operator or automatic disable. The answer `keep_disabled` on a `grant_lost` card is an operator disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
 If the flow's named persona pair is off, enabling is refused with
 `persona_off`, even for the operator and even if the flow has a different
 disable cause. A flow without a named persona is held only when its version
@@ -786,8 +786,9 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
 - Copies also have `icon` when declared and `name: {text, parts}` when a
   display pattern fits. Both come from the newest approved template or package
   version, even if the copy runs an older version. A copy from the Catalog
-  takes them from the version approved for it. The patterns use the copy's
-  stored `params`. `{agent}` uses the owner's display name, or the stable id
+  takes them from the version approved for it. The patterns use the values
+  the copy runs with, also for an ensured copy, whose `params` here are empty.
+  A card and the `flow` tool's list use the same name. `{agent}` uses the owner's display name, or the stable id
   for a known agent with no display name. If the owner can't be looked up,
   patterns needing `{agent}` are skipped; the read still succeeds. The `text`
   writes times in UTC. The `parts` array contains `{"text": ...}` and
@@ -1597,7 +1598,9 @@ They retain this evidence even when an operator or owner takes over the disable,
 so automatic restoration cannot hide a manual stop.
 
 A `module_grant_absent` or `agent_grant_absent` refusal records `grant_lost` and
-pauses the flow. Each `(flow_id, provider, grant)` has one durable subject:
+pauses the flow, if the refused run's version is the one now serving. A run that an
+update left on a replaced version gets the refusal as its call's result instead: it
+doesn't wait for the permission, and the flow stays as it is. Each `(flow_id, provider, grant)` has one durable subject:
 `flow_id`, `provider`, `grant`, `grant_label`, `echoable`, `run_id`, `version`,
 `revision`, `state`, `failures`, `next_poll_at_ms`, and `lost_at_ms`. Repeated loss
 updates the subject and revision. `state` in visible evidence is `polling` or
@@ -1624,7 +1627,9 @@ refused_at_ms}`; the run and version remain in basal's durable record, not in
 this body's closed schema. The `grant_lost` card prompt includes the refusal's
 full UTC date and time, so refusals on different days are distinguishable.
 `check_now` schedules an immediate scoped diagnostic; `keep_disabled` stops
-polling for that grant. Expiry or silence applies neither choice and keeps
+polling for that grant, and the flow counts as switched off by the operator from then
+on: the stop moves with the agent, an update or an ensure keeps it, and only the
+operator's `flow.enable` lifts it. Expiry or silence applies neither choice and keeps
 background polling. Once the grant returns, basal marks the card stale and
 durably queues withdrawal on the card's raising provider (`consent.withdraw`),
 retrying while that provider is unavailable. An
@@ -1711,7 +1716,10 @@ names on each item.
   `local_advanced`, naming the flow and its owner: rename or remove one and
   move again. A cut with no basal item is an empty set: `import` replies
   `items: []` and stages nothing, and `activate` writes no flow, only
-  replacing a tombstone of the agent here. Against live flows of the agent
+  replacing a tombstone of the agent here. A template instance that was
+  replaced and isn't in the cut can be started again with the same values. It
+  then begins a new lifetime at once, or paused if a person had switched it
+  off. Against live flows of the agent
   here, such a cut is a fork: `diverged` answers `advanced` (it reads the
   cut only in that case, and answers `cut_not_ready` while it can't), and
   `import` refuses `local_advanced`. `activate` writes the flows in one transaction. A flow that was
@@ -1772,7 +1780,10 @@ While an agent is frozen, changes to its flows are refused `agent_moving`
 (detail `{agent_id, retryable: true}`): `flow.install`, `flow.instantiate`,
 `flow.enable`, `flow.disable`, `flow.uninstall`, `flow.instance.end`,
 `flow.instance.ensure`, and `flow.instance.remove`. Retry after the move is
-released or aborted; a frozen flow admits nothing meanwhile. A flow belongs to
+released or aborted; a frozen flow admits nothing meanwhile. If the end of a template
+instance passes while its agent is frozen or archived, the instance runs nothing more, but
+its stored rows stay as they are: `flow_instance_expired` is sent once the agent is
+active again, with the original `expires_at`. A flow belongs to
 an agent by the rule a move uses: its owner, or before any approval the single
 author of its versions. Once the agent has moved away the same ops are refused
 `agent_moved` (detail `{agent_id, holder_box}`, where `holder_box` is the

@@ -623,7 +623,10 @@ fn a_stored_flow_has_the_name_that_the_apps_show() {
          CREATE TABLE catalog_installs(package,version,manifest);
          CREATE TABLE installs(flow_id,version,manifest);
          INSERT INTO flows VALUES ('copy_1','pack',NULL,1),('own',NULL,NULL,1),('bare',NULL,NULL,1),
-             ('draft',NULL,NULL,NULL);",
+             ('draft',NULL,NULL,NULL),('ensured','zoned','{\"zone\":\"Madrid\"}',1),
+             ('catalog','zoned',NULL,1),('direct','zoned',NULL,1);
+         INSERT INTO catalog_copies VALUES ('catalog','zoned','{\"zone\":\"Paris\"}',1);
+         INSERT INTO template_instances VALUES ('direct','{\"zone\":\"Rome\"}');",
     )
     .unwrap();
     let mut package = template();
@@ -634,6 +637,14 @@ fn a_stored_flow_has_the_name_that_the_apps_show() {
     conn.execute(
         "INSERT INTO package_versions VALUES ('pack',1,?1,x'01')",
         [package.to_string()],
+    )
+    .unwrap();
+    let mut zoned = template();
+    zoned["params"]["zone"] = json!({"type":"string","max_bytes":20});
+    zoned["display"] = json!({"name":["Report for {zone}"]});
+    conn.execute(
+        "INSERT INTO package_versions VALUES ('zoned',1,?1,x'02')",
+        [zoned.to_string()],
     )
     .unwrap();
     // A second version waits for approval.
@@ -658,6 +669,9 @@ fn a_stored_flow_has_the_name_that_the_apps_show() {
         ("own", Some("Sami"), Some("Weekly report")),
         ("bare", None, None),
         ("draft", None, Some("Monthly report")),
+        ("ensured", None, Some("Report for Madrid")),
+        ("catalog", None, Some("Report for Paris")),
+        ("direct", None, Some("Report for Rome")),
         ("gone", None, None),
     ] {
         assert_eq!(

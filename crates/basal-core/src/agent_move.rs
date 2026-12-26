@@ -51,6 +51,12 @@ const MOVED_PREFIX: &str = "moved:";
 /// away.
 pub const REPLACED: &str = "moved:replaced";
 
+/// A SQL condition on a row of `flows`: a person switched the flow off. A move
+/// keeps that when it stops the flow itself, because the agent can start the
+/// same template here again, and the person's stop then still holds.
+const STOPPED_BY_PERSON: &str =
+    "(state='disabled' AND COALESCE(disabled_by,'') LIKE 'operator:%')";
+
 /// What `agent_move_pending.code_hash` holds for a template instance whose
 /// sender named no code hash. Earlier builds sent none for a template from the
 /// catalog, because they looked only among registered packages.
@@ -1188,8 +1194,13 @@ pub fn release(
             crate::install::supersede_pending_card(tx, flow, version, now_ms)?;
         }
         tx.execute(
-            "UPDATE flows SET state='disabled', disabled_by=?2, disabled_reason='moved', disabled_at=?3, \
-             removed=1, removed_by=?4, removed_at=?3 WHERE flow_id=?1",
+            &format!(
+                "UPDATE flows SET state='disabled', \
+                 disabled_by=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_by ELSE ?2 END, \
+                 disabled_reason=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_reason ELSE 'moved' END, \
+                 disabled_at=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_at ELSE ?3 END, \
+                 removed=1, removed_by=?4, removed_at=?3 WHERE flow_id=?1"
+            ),
             params![flow, MOVE_ACTOR, now_ms, format!("{MOVED_PREFIX}{holder}")],
         )?;
         crate::schedule::table::disable(tx, flow, at)?;
@@ -1553,9 +1564,14 @@ fn write_staged(
             // its versions are gone with the old copy, so it ends removed
             // rather than enabled with nothing to run.
             tx.execute(
-                "UPDATE flows SET owner=?2, state='disabled', disabled_by=?3, disabled_reason='replaced_by_move', \
-                 disabled_at=?4, approved_version=NULL, removed=1, removed_by=?5, removed_at=?4
-                 WHERE flow_id=?1 AND removed_by IS NOT 'catalog'",
+                &format!(
+                    "UPDATE flows SET owner=?2, state='disabled', \
+                     disabled_by=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_by ELSE ?3 END, \
+                     disabled_reason=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_reason ELSE 'replaced_by_move' END, \
+                     disabled_at=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_at ELSE ?4 END, \
+                     approved_version=NULL, removed=1, removed_by=?5, removed_at=?4
+                     WHERE flow_id=?1 AND removed_by IS NOT 'catalog'"
+                ),
                 params![flow, agent, MOVE_ACTOR, now_ms, REPLACED],
             )?;
         }
