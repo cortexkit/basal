@@ -7,6 +7,8 @@
 
 use serde_json::Value;
 
+use crate::manifest::TemplateLifetime;
+
 /// Names the agent a grant points at, in words the operator recognises.
 pub(super) fn agent(raw: &str) -> String {
     match raw {
@@ -514,10 +516,80 @@ pub(super) fn parameter(declaration: &Value) -> String {
     rendered
 }
 
-/// A template limit such as `max_lifetime`, as `At most 3` or `Up to 7 days`.
+/// A template limit such as `At most 3`, `Up to 7 days` or `Until stopped`.
 pub(super) fn template_limit(value: &Value) -> String {
     match value {
+        Value::String(text)
+            if TemplateLifetime::parse(text) == Some(TemplateLifetime::UntilStopped) =>
+        {
+            "Until stopped".into()
+        }
         Value::String(text) => format!("Up to {}", span(text)),
         other => format!("At most {}", words(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::card_render::{
+        CardInput, History, Version, catalog_install_compact_review, package,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn ongoing_template_lifetime_is_worded_on_install_and_update_reviews() {
+        let mut manifest = json!({
+            "id":"repeating","version":1,"purpose":"Run every hour.",
+            "explanation":"Checks for changes every hour.",
+            "trigger":{"schedule":{"interval":"1h"}},
+            "params":{},"template":{"max_per_agent":2,"max_lifetime":"7d"},
+        });
+        let script = "return true;";
+        let before = manifest.to_string();
+        manifest["version"] = json!(2);
+        manifest["changes"] = json!("Allows copies to run until stopped.");
+        manifest["template"]["max_lifetime"] = json!("until_stopped");
+        let after = manifest.to_string();
+        let previous = Version {
+            manifest_json: &before,
+            script,
+        };
+        let ongoing = Version {
+            manifest_json: &after,
+            script,
+        };
+        for (version, approved, words) in [
+            (previous, None, "Up to 7 days"),
+            (ongoing, None, "Until stopped"),
+            (ongoing, Some(previous), "Until stopped"),
+        ] {
+            let history = || History {
+                approved,
+                has_earlier_version: approved.is_some(),
+            };
+            let card = package(&CardInput {
+                version,
+                history: history(),
+                attempt: 1,
+                install_id: "0123456789abcdef0123456789abcdef",
+                provider: "cingulate",
+                catalog: &[],
+            })
+            .unwrap();
+            let expected = json!({"label":"How long a copy lives","value":words});
+            assert!(
+                card["facts"].as_array().unwrap().contains(&expected),
+                "{card}"
+            );
+
+            let (review, update) = catalog_install_compact_review(version, history(), &[]).unwrap();
+            assert!(
+                review
+                    .lines()
+                    .any(|line| line == format!("How long a copy lives: {words}")),
+                "{review}"
+            );
+            assert_eq!(update.is_some(), approved.is_some());
+        }
     }
 }

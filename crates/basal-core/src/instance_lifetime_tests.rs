@@ -1002,6 +1002,126 @@ fn a_one_time_run_that_never_started_is_told_when_the_lifetime_is_over() {
 const HOUR: i64 = 3_600_000;
 const WEEK: i64 = 7 * 24 * HOUR;
 
+fn repeating_template(version: u32, max_lifetime: &str) -> String {
+    serde_json::json!({
+        "id":"repeating","version":version,"purpose":"Test ongoing copies.",
+        "explanation":"Runs once an hour for the assigned Fonso.",
+        "changes":"Changes the limit on how long copies can run.",
+        "trigger":{"schedule":{"interval":"1h"}},
+        "params":{},"template":{"max_per_agent":10,"max_lifetime":max_lifetime},
+    })
+    .to_string()
+}
+
+fn store_ongoing_template(f: &TestRuntime) {
+    f.rt.register_approved_package_fixture("return true;", &repeating_template(1, "until_stopped"))
+        .unwrap();
+}
+
+#[test]
+fn ongoing_template_accepts_an_explicit_finite_end() {
+    let f = runtime();
+    store_ongoing_template(&f);
+    let reply =
+        f.rt.instantiate("repeating", 1, "BASAL", &serde_json::json!({}), "365d")
+            .unwrap();
+    let expiry = NOW + 365 * 24 * HOUR;
+    assert_eq!(reply["expires_at"], expiry);
+    let end = format!("{} {expiry}", reply["flow_id"].as_str().unwrap());
+    assert_eq!(ends(&f), [end.as_str()]);
+    assert_eq!(told(&f, "flow_instance_created"), [end.as_str()]);
+}
+
+#[test]
+fn ongoing_template_refuses_an_explicit_end_outside_jiff_range() {
+    let f = runtime();
+    store_ongoing_template(&f);
+    let error =
+        f.rt.instantiate(
+            "repeating",
+            1,
+            "BASAL",
+            &serde_json::json!({}),
+            "999999999d",
+        )
+        .unwrap_err();
+    let crate::templates::TemplateError::Refused(refusal) = error else {
+        panic!("expected an expires_in refusal, got {error:?}");
+    };
+    assert_eq!(refusal.code, "invalid_params");
+    assert_eq!(refusal.detail, serde_json::json!({"field":"expires_in"}));
+    assert!(ends(&f).is_empty());
+    assert!(texts(&f, "SELECT flow_id FROM flows").is_empty());
+    assert!(texts(&f, "SELECT flow_id FROM template_event_outbox").is_empty());
+}
+
+#[test]
+fn ongoing_template_update_needs_approval_and_does_not_change_the_running_copy() {
+    use crate::grant_growth::{GrantVersion, Growth, compare};
+    use crate::templates::TemplateError;
+    use serde_json::json;
+
+    let f = runtime();
+    let dated = repeating_template(1, "30d");
+    let opt_in = repeating_template(2, "until_stopped");
+    let (old, new) = (
+        crate::Manifest::parse(&dated).unwrap(),
+        crate::Manifest::parse(&opt_in).unwrap(),
+    );
+    let policies = Default::default();
+    let grants = |manifest| GrantVersion {
+        manifest,
+        kinds: None,
+        policies: &policies,
+    };
+    assert_eq!(
+        compare(grants(&old), grants(&new)),
+        [Growth {
+            kind: "template_changed".into(),
+            item: "template".into(),
+        }]
+    );
+
+    f.rt.register_approved_package_fixture("return true;", &dated)
+        .unwrap();
+    let reply =
+        f.rt.instantiate("repeating", 1, "BASAL", &json!({}), "1h")
+            .unwrap();
+    let approval = || {
+        texts(
+            &f,
+            "SELECT json_array(install_id, state, hex(code_hash)) FROM package_approvals WHERE package='repeating' AND version=1",
+        )
+    };
+    let old_approval = approval();
+    let copy = || {
+        texts(
+            &f,
+            "SELECT json_array(approved_version,current_version,expires_at) FROM flows JOIN template_instances USING(flow_id)",
+        )
+    };
+    let old_copy = [json!([1, 1, NOW + HOUR]).to_string()];
+    assert_eq!(copy(), old_copy);
+
+    f.rt.register_package("return true;", &opt_in).unwrap();
+    let error =
+        f.rt.instantiate("repeating", 2, "BASAL", &json!({}), "1h")
+            .unwrap_err();
+    assert!(
+        matches!(&error, TemplateError::Refused(refusal) if refusal.code == "version_pending"),
+        "{error:?}"
+    );
+    assert_eq!(approval(), old_approval);
+    assert_eq!(copy(), old_copy);
+
+    f.rt.approve_package_fixture("repeating", 2).unwrap();
+    assert_eq!(approval(), old_approval);
+    assert_eq!(copy(), old_copy);
+    let end = format!("{} {}", reply["flow_id"].as_str().unwrap(), NOW + HOUR);
+    assert_eq!(told(&f, "flow_instance_created"), [end.as_str()]);
+    assert!(told(&f, "flow_instance_extended").is_empty());
+}
+
 /// Stores a version of the template that runs once, at the time it is given.
 fn store_reminder(f: &TestRuntime, version: u32, max_lifetime: &str) {
     let other = serde_json::json!({

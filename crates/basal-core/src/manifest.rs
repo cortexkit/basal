@@ -714,6 +714,22 @@ pub fn duration_ms(text: &str) -> Option<i64> {
     (ms > 0).then_some(ms)
 }
 
+/// Interprets the signed `template.max_lifetime` string without changing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemplateLifetime {
+    Dated(i64),
+    UntilStopped,
+}
+
+impl TemplateLifetime {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text {
+            "until_stopped" => Some(Self::UntilStopped),
+            _ => duration_ms(text).map(Self::Dated),
+        }
+    }
+}
+
 fn invalid(field: impl Into<String>, reason: impl Into<String>) -> ManifestError {
     ManifestError::Invalid {
         field: field.into(),
@@ -1895,6 +1911,75 @@ mod tests {
             "id":"health", "version":1, "explanation":"Exercises the declared trigger and grants for a test, without additional effects.","purpose":"Check the build server's health",
             "trigger":{"events":[{"module":"broca","name":"run.started","version":1}]}
         })
+    }
+
+    #[test]
+    fn template_lifetime_requires_a_duration_or_explicit_opt_in() {
+        use serde_json::{Value, json};
+
+        let mut manifest = title_manifest();
+        manifest["params"] = json!({});
+        manifest["template"] = json!({"max_per_agent":2});
+        assert!(Manifest::parse(&manifest.to_string()).is_err());
+        for invalid in [Value::Null, json!(1), json!("0d"), json!("Until stopped")] {
+            manifest["template"]["max_lifetime"] = invalid;
+            assert!(
+                Manifest::parse(&manifest.to_string()).is_err(),
+                "{manifest}"
+            );
+        }
+        for lifetime in ["007d", "until_stopped"] {
+            manifest["template"]["max_lifetime"] = json!(lifetime);
+            let parsed = Manifest::parse(&manifest.to_string()).unwrap();
+            assert_eq!(parsed.template.as_ref(), manifest.get("template"));
+        }
+    }
+
+    #[test]
+    fn template_lifetime_opt_in_refuses_deadline_dependent_triggers() {
+        use serde_json::json;
+
+        let mut manifest = title_manifest();
+        manifest["params"] = json!({"at":{"type":"timestamp","max_ahead":"7d"}});
+        manifest["template"] = json!({"max_per_agent":2,"max_lifetime":"until_stopped"});
+        for (trigger, fire_is_due, accepts_opt_in) in [
+            (
+                json!({"schedule":{"at":"$params.at","missed":"once"}}),
+                None,
+                false,
+            ),
+            (json!({"schedule":{"interval":"1h"}}), Some(true), false),
+            (
+                json!({"on_create":true,"schedule":{"interval":"1h"}}),
+                None,
+                false,
+            ),
+            (
+                json!({"on_create":false,"schedule":{"interval":"1h"}}),
+                Some(false),
+                true,
+            ),
+        ] {
+            manifest["trigger"] = trigger;
+            let template = manifest["template"].as_object_mut().unwrap();
+            if let Some(flag) = fire_is_due {
+                template.insert("fire_is_due".into(), json!(flag));
+            } else {
+                template.remove("fire_is_due");
+            }
+            manifest["template"]["max_lifetime"] = json!("until_stopped");
+            let parsed = Manifest::parse(&manifest.to_string());
+            if accepts_opt_in {
+                assert!(parsed.is_ok(), "{parsed:?}");
+            } else {
+                assert!(
+                    matches!(parsed, Err(ManifestError::TemplateBoundInvalid { ref field, .. }) if field == "template.max_lifetime"),
+                    "{parsed:?}"
+                );
+            }
+            manifest["template"]["max_lifetime"] = json!("30d");
+            assert!(Manifest::parse(&manifest.to_string()).is_ok(), "{manifest}");
+        }
     }
 
     #[test]

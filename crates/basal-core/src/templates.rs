@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use basal_host::project_folders::ProjectFolders;
 
-use crate::manifest::{Manifest, ManifestError, duration_ms};
+use crate::manifest::{Manifest, ManifestError, TemplateLifetime, duration_ms};
 use crate::project_folders::{PROJECTS, uses_projects};
 use crate::schedule::{ScheduleSpec, spec as schedule_spec};
 
@@ -71,6 +71,17 @@ pub struct Template {
     pub max_lifetime: String,
     #[serde(default)]
     pub fire_is_due: bool,
+}
+
+impl Template {
+    pub(crate) fn lifetime(&self) -> Result<TemplateLifetime, ManifestError> {
+        TemplateLifetime::parse(&self.max_lifetime).ok_or_else(|| {
+            bound(
+                "template.max_lifetime",
+                "must be a positive duration or until_stopped",
+            )
+        })
+    }
 }
 
 fn bound(field: impl Into<String>, reason: impl Into<String>) -> ManifestError {
@@ -163,10 +174,20 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
         if limits.max_live.is_some_and(|n| !(1..=10_000).contains(&n)) {
             return Err(bound("template.max_live", "must be 1 to 10000"));
         }
-        if duration_ms(&limits.max_lifetime).is_none() {
+        // These templates use a deadline for catch-up, a due-time promise, or
+        // setup that receives the expiry in its creation trigger.
+        if limits.lifetime()? == TemplateLifetime::UntilStopped
+            && (manifest
+                .trigger
+                .schedule
+                .as_ref()
+                .is_some_and(|s| s.at.is_some())
+                || limits.fire_is_due
+                || manifest.trigger.on_create == Some(true))
+        {
             return Err(bound(
                 "template.max_lifetime",
-                "must be a positive duration",
+                "until_stopped cannot be used with a one-shot schedule, fire_is_due, or on_create",
             ));
         }
         if decls.len() > 16 {
@@ -1636,6 +1657,9 @@ impl crate::Runtime {
             .check_package_notice_eligibility()
             .map_err(|e| refused("notice_grant_invalid", Value::String(e.to_string())))?;
         let limits = policy(&manifest).map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+        let lifetime_limit = limits
+            .lifetime()
+            .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
         // Only the agent itself may change its ensured copy this way. For
         // anybody else the copy counts towards the limit, as below.
         let own =
@@ -1681,12 +1705,18 @@ impl crate::Runtime {
                 // The later of two ends counts, so this keeps the instance's own.
                 None => 0,
             };
-            let max_lifetime = duration_ms(&limits.max_lifetime).unwrap();
-            if lifetime > max_lifetime {
+            if let TemplateLifetime::Dated(max_ms) = lifetime_limit
+                && lifetime > max_ms
+            {
                 return Err(refused("lifetime_too_long", Value::Null));
             }
             let expires_at = now
                 .checked_add(lifetime)
+                .filter(|&end| {
+                    lifetime_limit != TemplateLifetime::UntilStopped
+                        || expires_in.is_none()
+                        || jiff::Timestamp::from_millisecond(end).is_ok()
+                })
                 .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
             let id = instance_id(template, agent, &values);
             if waiting.is_some_and(|waiting| waiting.flow_id != id) {
@@ -1710,11 +1740,14 @@ impl crate::Runtime {
                 .and_then(|schedule| timestamp(schedule.at.as_deref()?));
             // A shorter lifetime is raised instead of refused. The reply and the
             // event name the real end.
-            let expires_at = once_at.map_or(expires_at, |at| {
-                let minimum = earliest_end(at.as_millisecond(), now, max_lifetime);
-                notes.extended_for_catch_up = expires_in.is_some() && expires_at < minimum;
-                expires_at.max(minimum)
-            });
+            let expires_at =
+                if let (Some(at), TemplateLifetime::Dated(max_ms)) = (once_at, lifetime_limit) {
+                    let minimum = earliest_end(at.as_millisecond(), now, max_ms);
+                    notes.extended_for_catch_up = expires_in.is_some() && expires_at < minimum;
+                    expires_at.max(minimum)
+                } else {
+                    expires_at
+                };
             let stored = canonical_params(&values);
             Ok((
                 values,
@@ -2390,11 +2423,11 @@ fn early_ends(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<(Strin
         let (expires_at, created_at): (i64, i64) = (r.get(1)?, r.get(2)?);
         let at = r.get::<_, Option<String>>(3)?;
         let max_lifetime = r.get::<_, Option<String>>(4)?;
-        if let (Some(at), Some(max_lifetime)) = (
+        if let (Some(at), Some(TemplateLifetime::Dated(max_ms))) = (
             at.as_deref().and_then(timestamp),
-            max_lifetime.as_deref().and_then(duration_ms),
+            max_lifetime.as_deref().and_then(TemplateLifetime::parse),
         ) {
-            let end = earliest_end(at.as_millisecond(), created_at, max_lifetime);
+            let end = earliest_end(at.as_millisecond(), created_at, max_ms);
             if end > expires_at {
                 early.push((r.get(0)?, end));
             }
