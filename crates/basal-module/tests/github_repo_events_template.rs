@@ -457,20 +457,44 @@ fn creation_cleans_and_shortens_an_unknown_reason() {
 }
 
 #[test]
+fn creation_stays_quiet_when_several_projects_are_covered() {
+    let vector = sample(include_str!(
+        "../../../test-vectors/plexus-github-repository-coverage-v1-pretag/several-projects.json"
+    ));
+    let arguments = &vector["request"]["arguments"];
+    let repo = arguments["repository"].as_str().unwrap();
+    let t = Test::with_coverage(repo, false, recorded(vector["reply"].clone()));
+    assert_eq!(
+        t.host.coverage_requests.lock().unwrap().as_slice(),
+        std::slice::from_ref(arguments)
+    );
+    assert!(
+        t.writes().is_empty(),
+        "a covered repository needs no warning"
+    );
+    let mut issue = opened(ISSUE_SAMPLE);
+    issue["repo"] = json!(repo);
+    t.run(ISSUE, repo, issue);
+    assert_eq!(t.writes().len(), 1);
+}
+
+#[test]
 fn creation_tells_of_a_renamed_repository_whether_or_not_it_is_covered() {
+    let vector = sample(include_str!(
+        "../../../test-vectors/plexus-github-repository-coverage-v1-pretag/renamed.json"
+    ));
+    let arguments = &vector["request"]["arguments"];
+    let repo = arguments["repository"].as_str().unwrap();
     let named = format!(
-        "No notices will come for \"{REPO}\", because the repository is called \"fixture-org/lamps\" on GitHub now. End this automation and start it with that name."
+        "No notices will come for \"{repo}\", because the repository is called \"example-org/omega\" on GitHub now. End this automation and start it with that name."
     );
     let unnamed = format!(
-        "No notices will come for \"{REPO}\", because the repository has another name on GitHub now. End this automation and start it with the new name."
+        "No notices will come for \"{repo}\", because the repository has another name on GitHub now. End this automation and start it with the new name."
     );
     for (result, text) in [
+        (vector["reply"]["result"].clone(), &named),
         (
-            json!({"covered":true,"current_name":"fixture-org/lamps"}),
-            &named,
-        ),
-        (
-            json!({"covered":false,"reason":"not_watched_yet","current_name":"fixture-org/lamps"}),
+            json!({"covered":false,"reason":"not_watched_yet","current_name":"example-org/omega"}),
             &named,
         ),
         (json!({"covered":true,"current_name":7}), &unnamed),
@@ -484,11 +508,15 @@ fn creation_tells_of_a_renamed_repository_whether_or_not_it_is_covered() {
             &unnamed,
         ),
     ] {
-        let t = Test::with_coverage(REPO, false, recorded(json!({"result":result})));
+        let t = Test::with_coverage(repo, false, recorded(json!({"result":result})));
+        assert_eq!(
+            t.host.coverage_requests.lock().unwrap().as_slice(),
+            std::slice::from_ref(arguments)
+        );
         let writes = t.writes();
         assert_eq!(writes.len(), 1, "{result}: {writes:?}");
         assert_eq!(writes[0]["action"], "wake", "{result}");
-        assert_eq!(writes[0]["item"]["title"], format!("No notices for {REPO}"));
+        assert_eq!(writes[0]["item"]["title"], format!("No notices for {repo}"));
         assert_eq!(writes[0]["item"]["body"], *text, "{result}");
     }
 }

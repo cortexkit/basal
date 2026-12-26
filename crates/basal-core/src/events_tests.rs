@@ -1852,6 +1852,43 @@ fn event_not_yet_available_retries_then_delivers_the_body() {
 }
 
 #[test]
+fn plexus_public_check_pending_retries_the_event_read() {
+    let f = Fixture::new(60);
+    let run = f.run();
+    let manifest = Manifest::parse(&run.manifest).unwrap();
+    let pending = serde_json::from_str(include_str!(
+        "../../../test-vectors/plexus-events-get-v1-pretag/public-check-pending.json"
+    ))
+    .unwrap();
+    f.reply(pending, Settlement::Rejected);
+    assert!(matches!(
+        f.rt.event_preamble(&run, &manifest).unwrap(),
+        Preamble::Retry
+    ));
+    let retry_at =
+        f.rt.saved_event_body(&run.run_id)
+            .unwrap()
+            .unwrap()
+            .2
+            .unwrap();
+    f.reply(reply(), Settlement::Fulfilled);
+    assert!(matches!(
+        f.rt.event_preamble(&run, &manifest).unwrap(),
+        Preamble::Retry
+    ));
+    assert_eq!(f.source.calls.lock().unwrap().len(), 1);
+    f.rt.config.clock.set(retry_at);
+    let Preamble::Ready(trigger) = f.rt.event_preamble(&run, &manifest).unwrap() else {
+        panic!("the event body was not delivered after the public check succeeded")
+    };
+    let trigger: serde_json::Value = serde_json::from_str(trigger.as_str()).unwrap();
+    assert_eq!(trigger["event"]["body"], json!({"changed":true}));
+    let calls = f.source.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].attempt, 2);
+}
+
+#[test]
 fn event_not_yet_available_until_the_deadline_fails_the_run_and_warns_once() {
     let f = Fixture::new(60);
     let run = f.run();

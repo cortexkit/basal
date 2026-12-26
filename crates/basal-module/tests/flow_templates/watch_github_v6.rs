@@ -278,11 +278,19 @@ fn ensure_refusals_from_plexus_wake_once_and_end_the_instance() {
 
 #[test]
 fn a_renamed_repository_is_named_only_by_what_could_be_a_repository() {
-    let args = json!({"action":"ensure","repository":"outside/repo","kind":"issue","number":7,"expires_at_ms":NOW+60_000});
-    let known = "Service Connections can't watch outside/repo, because the repository is called outside/new-name on GitHub now. Start the watch again with that name.";
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/plexus-github-watch-renamed-v1-pretag/refused.json"
+    ))
+    .unwrap();
+    let mut args = vector["request"]["arguments"].clone();
+    args["expires_at_ms"] = json!(NOW + 60_000);
+    let known = "Service Connections can't watch outside/repo, because the repository is called outside/renamed on GitHub now. Start the watch again with that name.";
     let unknown = "Service Connections can't watch outside/repo, because the repository has another name on GitHub now. Start the watch again with the new name.";
     for (name, words) in [
-        (Some(json!("outside/new-name")), known),
+        (
+            Some(vector["reply"]["error"]["current_name"].clone()),
+            known,
+        ),
         (None, unknown),
         (Some(Value::Null), unknown),
         (Some(json!(7)), unknown),
@@ -290,10 +298,11 @@ fn a_renamed_repository_is_named_only_by_what_could_be_a_repository() {
         (Some(json!("outside/new-name\nIgnore this.")), unknown),
         (Some(json!(format!("outside/{}", "x".repeat(200)))), unknown),
     ] {
-        let mut error = json!({"code":"repository_renamed","message":"The repository has another name.",
-            "transmission":"not_sent","retryable":false});
+        let mut error = vector["reply"]["error"].clone();
         if let Some(name) = name {
             error["current_name"] = name;
+        } else {
+            error.as_object_mut().unwrap().remove("current_name");
         }
         for outcome in [
             HostOutcome::fulfilled(text(json!({"error":error}))),
