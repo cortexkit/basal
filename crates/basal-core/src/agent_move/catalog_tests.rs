@@ -743,18 +743,7 @@ fn ending_a_hold_does_not_refile_a_declined_update_but_reserves_a_missed_one() {
     .unwrap();
     answer(rt, &filed(rt, &card, InstallChoice::Declined, false));
     cut(rt, CUT);
-    rt.store()
-        .write(|tx| {
-            assert!(!lift_with_schedule(
-                tx,
-                AGENT,
-                CUT,
-                2000,
-                &rt.config().schedule
-            )?);
-            Ok(())
-        })
-        .unwrap();
+    end_hold(rt);
     assert_eq!(
         count(
             rt,
@@ -774,10 +763,7 @@ fn ending_a_hold_does_not_refile_a_declined_update_but_reserves_a_missed_one() {
     rt.store()
         .write(|tx| {
             archive(tx, AGENT, BACK, "archive", 2000)?;
-            assert_eq!(
-                reopen_with_schedule(tx, AGENT, BACK, 3000, &rt.config().schedule)?,
-                (true, true)
-            );
+            assert!(reopen(tx, AGENT, BACK, 3000)?);
             Ok(())
         })
         .unwrap();
@@ -788,6 +774,137 @@ fn ending_a_hold_does_not_refile_a_declined_update_but_reserves_a_missed_one() {
         ),
         1
     );
+}
+
+const ATTEMPTS: &str = "SELECT count(*) FROM catalog_copy_cards";
+const OPEN: &str = "SELECT count(*) FROM catalog_copy_cards WHERE state='pending'";
+
+fn end_hold(rt: &Runtime) {
+    rt.store().write(|tx| lift(tx, AGENT, CUT, 2000)).unwrap();
+}
+
+#[test]
+fn a_card_that_ended_during_a_hold_is_asked_again_once_unless_it_was_declined() {
+    for update in [false, true] {
+        for (choice, state, renewed) in [
+            (InstallChoice::Expired, "expired", 1),
+            (InstallChoice::Approved, "stale", 1),
+            (InstallChoice::Declined, "declined", 0),
+        ] {
+            let f = runtime();
+            let rt = &f.rt;
+            roots(rt, 1, Some((1, 1, false)));
+            let card = if update {
+                approve(rt, 1, false);
+                roots(rt, 2, Some((2, 1, true)));
+                text(
+                    rt,
+                    "SELECT card_id FROM catalog_copy_cards WHERE state='pending'",
+                )
+                .remove(0)
+            } else {
+                pending(rt, 1)
+            };
+            let decision = filed(rt, &card, choice, true);
+            cut(rt, CUT);
+            answer(rt, &decision);
+            let ended = format!("SELECT state FROM catalog_copy_cards WHERE card_id='{card}'");
+            assert_eq!(text(rt, &ended), [state]);
+            let attempts = count(rt, ATTEMPTS);
+            // A start during the hold leaves the copy alone too.
+            rt.recover_unprepared_install_attempts().unwrap();
+            assert_eq!(count(rt, ATTEMPTS), attempts);
+
+            end_hold(rt);
+            assert_eq!(count(rt, OPEN), renewed, "{state}, update: {update}");
+            rt.recover_unprepared_install_attempts().unwrap();
+            assert_eq!(count(rt, ATTEMPTS), attempts + renewed);
+            let target = "SELECT version FROM catalog_copy_cards ORDER BY rowid DESC LIMIT 1";
+            assert_eq!(count(rt, target), if update { 2 } else { 1 });
+        }
+    }
+}
+
+#[test]
+fn a_version_installed_during_a_hold_is_asked_for_when_the_hold_ends() {
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    let card = pending(rt, 1);
+    filed(rt, &card, InstallChoice::Approved, false);
+    cut(rt, CUT);
+    roots(rt, 2, Some((2, 1, false)));
+    assert_eq!(
+        text(rt, "SELECT state FROM catalog_copy_cards"),
+        ["superseded"]
+    );
+    end_hold(rt);
+    assert_eq!(
+        count(
+            rt,
+            "SELECT version FROM catalog_copy_cards WHERE state='pending'"
+        ),
+        2
+    );
+}
+
+/// Earlier versions ended cards like this without asking again.
+#[test]
+fn the_start_asks_again_for_each_copy_that_still_wants_its_lapsed_card() {
+    for (wanted, change) in [
+        (true, None),
+        (true, Some("UPDATE catalog_copy_cards SET state='stale'")),
+        (
+            false,
+            Some("UPDATE catalog_copy_cards SET state='superseded'"),
+        ),
+        (false, Some("UPDATE catalog_installs SET revoked_at=1")),
+        (false, Some("UPDATE catalog_copies SET detach_generation=1")),
+        (
+            false,
+            Some(
+                "UPDATE catalog_copies SET intent='off',intent_seq=intent_seq+1,removed_by='catalog'",
+            ),
+        ),
+        (
+            false,
+            Some("UPDATE catalog_copy_cards SET state='declined'"),
+        ),
+        (false, Some("UPDATE catalog_copy_cards SET state='refused'")),
+    ] {
+        let f = runtime();
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        pending(rt, 1);
+        rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE catalog_copy_cards SET state='expired',had_statements=1",
+                    [],
+                )?;
+                if let Some(change) = change {
+                    tx.execute(change, [])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        for _ in 0..2 {
+            rt.recover_unprepared_install_attempts().unwrap();
+            assert_eq!(count(rt, OPEN), i64::from(wanted), "{change:?}");
+            assert_eq!(count(rt, ATTEMPTS), 1 + i64::from(wanted));
+        }
+        if wanted {
+            // The person declines the new card, and that counts for good.
+            let card = text(
+                rt,
+                "SELECT card_id FROM catalog_copy_cards WHERE state='pending'",
+            )
+            .remove(0);
+            answer(rt, &filed(rt, &card, InstallChoice::Declined, true));
+            rt.recover_unprepared_install_attempts().unwrap();
+            assert_eq!(count(rt, OPEN), 0);
+        }
+    }
 }
 
 const REMINDER: &str = "moving-reminder";

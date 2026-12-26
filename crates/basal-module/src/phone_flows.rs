@@ -949,6 +949,9 @@ fn entries(
     let action_facts = basal_core::flow_actions::columns();
     // An agent can also instantiate its own copies of the package. Only the
     // flow id in the current ensure reply identifies the reconciled copy.
+    // `first_use` holds the copies whose approved card still waits for keys, or
+    // ended that way, before they serve. Such a copy has no flow row yet, or only
+    // the removed one that a move left as a placeholder.
     let mut statement = c.prepare(&format!(
         "WITH first_use AS (
             SELECT cc.flow_id,cc.agent_id,cc.package,a.version,ci.manifest
@@ -958,7 +961,8 @@ fn entries(
                 ORDER BY n.created_at DESC,n.version DESC,n.attempt DESC LIMIT 1)
             JOIN catalog_installs ci ON ci.package=cc.package AND ci.version=a.version AND ci.code_hash=a.code_hash
             WHERE ?1 IS NULL AND cc.intent='on' AND cc.version IS NULL AND a.author=cc.agent_id
-              AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.flow_id=cc.flow_id)
+              AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.flow_id=cc.flow_id
+                  AND (f.removed=0 OR f.package IS NOT cc.package OR f.owner IS NOT cc.agent_id))
               AND ((a.state='pending' AND a.disposition=?2) OR
                    (a.state='declined' AND a.rejected_reason IN ('keys_ended','keys_deadline_elapsed')))
          ), flow_rows AS (
@@ -1035,7 +1039,7 @@ fn entries(
         });
         if r.get::<_, bool>(38)? {
             value["projected"] = json!(true);
-            // Nothing is stored under this id until its first approval.
+            // Nothing under this id can be acted on until its first approval.
             value["allowed_actions"] = json!([]);
         } else {
             value["allowed_actions"] = json!(FlowFacts::read(r, 44)?.allowed(now));

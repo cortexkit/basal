@@ -311,9 +311,11 @@ impl AgentData {
         self
     }
 
-    fn hold_ended(&self, rt: &Runtime, reserved: bool) {
+    /// Also wakes the worker that files Catalog cards. It leaves out the cards of
+    /// a held agent, and once it has nothing else to send, no timer starts it.
+    fn hold_ended(&self, rt: &Runtime) {
         rt.agent_move_changed();
-        if reserved && let Some(sender) = &self.catalog_filer {
+        if let Some(sender) = &self.catalog_filer {
             let _ = sender.try_send(());
         }
     }
@@ -943,8 +945,7 @@ impl AgentData {
             Ok((bytes, false)) => bytes,
             Err(message) => {
                 // The agent can't move: give its flows back before refusing.
-                let reserved = rt
-                    .store()
+                rt.store()
                     .write(|tx| {
                         agent_move::lift_with_schedule(
                             tx,
@@ -955,7 +956,7 @@ impl AgentData {
                         )
                     })
                     .map_err(store_error)?;
-                self.hold_ended(rt, reserved);
+                self.hold_ended(rt);
                 return Err(refuse(
                     RefusalCode::NotExportable,
                     format!("agent {agent}: {message}"),
@@ -1297,11 +1298,11 @@ impl AgentData {
         let agent = cut.agent.clone().unwrap_or_default();
         let dir = self.staging(cut_id);
         if let Some(source) = source_cut_id
-            && let Some((reply, reserved, lost)) = self.reopen(rt, cut_id, &cut, source, params)?
+            && let Some((reply, lost)) = self.reopen(rt, cut_id, &cut, source, params)?
         {
             warn_unreported(&cut, &lost);
             let _ = std::fs::remove_dir_all(&dir);
-            self.hold_ended(rt, reserved);
+            self.hold_ended(rt);
             return Ok(reply);
         }
         if cut.session_ref.is_none() {
@@ -1430,8 +1431,8 @@ impl AgentData {
     /// deferred during the hold are applied. Writing the incoming copy
     /// instead would send approved flows back through approval. `None`
     /// means there is no retained copy, so the caller activates the staged
-    /// copy as on a move. Otherwise the reply, whether a card was reserved,
-    /// and the flow ids of the catalog copies that ended with their data.
+    /// copy as on a move. Otherwise the reply and the flow ids of the catalog
+    /// copies that ended with their data.
     fn reopen(
         &self,
         rt: &Runtime,
@@ -1439,7 +1440,7 @@ impl AgentData {
         cut: &Cut,
         source: &str,
         params: &Value,
-    ) -> Result<Option<(Value, bool, Vec<String>)>, Refusal> {
+    ) -> Result<Option<(Value, Vec<String>)>, Refusal> {
         let agent = cut.agent.clone().unwrap_or_default();
         let reply = to_value(EmptyReply::new());
         let now = rt.config().clock.now_ms();
@@ -1456,13 +1457,7 @@ impl AgentData {
                     return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
                 }
                 let lost = agent_move::copies_to_detach(tx, &agent)?;
-                let (_, reserved) = agent_move::reopen_with_schedule(
-                    tx,
-                    &agent,
-                    source,
-                    now,
-                    &rt.config().schedule,
-                )?;
+                agent_move::reopen_with_schedule(tx, &agent, source, now, &rt.config().schedule)?;
                 let cut = Cut {
                     step: "activated".into(),
                     fingerprint: Some(agent_move::fingerprint(tx, &agent)?),
@@ -1470,7 +1465,7 @@ impl AgentData {
                 };
                 agent_move::save_cut(tx, &cut, now)?;
                 agent_move::record_reply(tx, cut_id, name, params, &reply)?;
-                Ok(Ok(Some((reply.clone(), reserved, lost))))
+                Ok(Ok(Some((reply.clone(), lost))))
             })
             .map_err(store_error)?
     }
@@ -1501,19 +1496,16 @@ impl AgentData {
             fingerprint: None,
             dropped: None,
         });
-        let reserved = rt
-            .store()
+        rt.store()
             .write(|tx| {
                 // A prepare whose freeze committed before its checkpoint left
                 // no source row, so lift whatever freeze this cut holds; `lift`
                 // touches only a freeze taken under this cut's id.
-                let reserved = if cut.side != "receiver"
+                if cut.side != "receiver"
                     && let Some(agent) = &cut.agent
                 {
-                    agent_move::lift_with_schedule(tx, agent, cut_id, now, &rt.config().schedule)?
-                } else {
-                    false
-                };
+                    agent_move::lift_with_schedule(tx, agent, cut_id, now, &rt.config().schedule)?;
+                }
                 agent_move::save_cut(
                     tx,
                     &Cut {
@@ -1522,12 +1514,11 @@ impl AgentData {
                     },
                     now,
                 )?;
-                agent_move::record_reply(tx, cut_id, name, params, &reply)?;
-                Ok(reserved)
+                agent_move::record_reply(tx, cut_id, name, params, &reply)
             })
             .map_err(store_error)?;
         let _ = std::fs::remove_dir_all(self.staging(cut_id));
-        self.hold_ended(rt, reserved);
+        self.hold_ended(rt);
         Ok(reply)
     }
 

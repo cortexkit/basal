@@ -1227,9 +1227,7 @@ fn poll_consent_pages(
 ) -> Result<(), ConsentError> {
     let mut since = sink.answer_cursor(path).map_err(sink_error)?;
     let mut ack_owed = since > 0 && sink.ack_pending(path).map_err(sink_error)?;
-    let mut reread = false;
-    // The stored position, until a page read again from the start replaces it.
-    let mut put_back_from = None;
+    let mut went_back = false;
     loop {
         let reply = state
             .transport
@@ -1240,16 +1238,18 @@ fn poll_consent_pages(
             .ok_or_else(|| ConsentError::Unavailable("answer page has no records".into()))?;
         let cursor = reply["cursor"]
             .as_i64()
-            .filter(|c| *c >= since || !reread)
+            .filter(|c| *c >= since || (*c >= 0 && !went_back))
             .ok_or_else(|| ConsentError::Unavailable("answer cursor is invalid".into()))?;
         if cursor < since {
             // The provider's store went back, and it counts its answers from
-            // there again. Read them once from the start. Answers applied
-            // before change nothing, because an answer counts only for the
-            // exact attempt it names. If this read fails, the stored position
-            // stays, so that the next poll notices the same and starts again.
-            reread = true;
-            put_back_from = Some(since);
+            // there again. Store the start as the position before reading from
+            // there: until this read succeeds, the provider can count past the
+            // old position, and then nothing would show any more that it went
+            // back. Answers applied before change nothing, because an answer
+            // counts only for the exact card it names. A provider that goes back
+            // twice in one poll would keep this loop going, so that is an error.
+            went_back = true;
+            sink.answers_went_back(path, since).map_err(sink_error)?;
             ack_owed = false;
             since = 0;
             continue;
@@ -1291,12 +1291,9 @@ fn poll_consent_pages(
         }
         // An unchanged empty page must not open a write transaction just
         // because a duplicate pointer or a periodic poll woke the reader.
-        if cursor != since || put_back_from.is_some() {
-            match put_back_from.take() {
-                Some(from) => sink.put_back_answer_page(path, from, cursor, finding),
-                None => sink.save_answer_page(path, cursor, finding),
-            }
-            .map_err(sink_error)?;
+        if cursor != since {
+            sink.save_answer_page(path, cursor, finding)
+                .map_err(sink_error)?;
             // The provider's cursor can also cover withdrawals and other owners.
             ack_consent(state, provider, cursor)?;
             sink.answer_acked(path, cursor).map_err(sink_error)?;

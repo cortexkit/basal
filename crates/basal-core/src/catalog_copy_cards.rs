@@ -345,13 +345,18 @@ pub(crate) fn expire_retained(
     Ok(true)
 }
 
-pub(crate) fn recover(tx: &Transaction<'_>, now: i64) -> Result<()> {
+/// Replace the attempts whose preparation at the vault was interrupted: by a stop
+/// of basal, or by a hold on their agent. The start looks at every agent, the end
+/// of a hold only at that one. If the preparation is still running then, its
+/// result finds the attempt ended and is revoked.
+pub(crate) fn recover(tx: &Transaction<'_>, only_agent: Option<&str>, now: i64) -> Result<()> {
     let ids = tx
         .prepare(
             "SELECT card_id FROM catalog_copy_cards
-        WHERE state='pending' AND statements_requested=1 AND request IS NULL",
+        WHERE state='pending' AND statements_requested=1 AND request IS NULL
+          AND (?1 IS NULL OR author=?1)",
         )?
-        .query_map([], |r| r.get::<_, String>(0))?
+        .query_map([only_agent], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
         replace_attempt(tx, &id, now)?;
@@ -436,6 +441,8 @@ fn finish_and_renew(
     Ok(())
 }
 
+/// The card an answer names, by the same rule as `cards::matched_card`: once
+/// Approvals has confirmed the card, only an answer with its id there counts.
 fn matched(
     conn: &Connection,
     provider: &str,
@@ -445,7 +452,7 @@ fn matched(
     let binding: Option<String> = conn.query_row("SELECT binding FROM catalog_copy_cards
         WHERE card_id=?1 AND provider=?2 AND binding IS NOT NULL AND
             (sending=1 OR send_result IN ('filed','unknown')) AND
-            (request_id=?3 OR dedup_key=?4 OR (?4 IS NULL AND (sending=1 OR send_result='unknown')))",
+            (request_id=?3 OR (send_result IS NOT 'filed' AND (?4 IS NULL OR dedup_key=?4)))",
         params![id,provider,answer.elicitation_id,answer.dedup_key], |r| r.get(0),
     ).optional()?;
     let Some(binding) = binding else {
@@ -540,17 +547,33 @@ impl Runtime {
             if refusal == Some("agent_retired") {
                 return finish(tx, &card, "refused", refusal, now);
             }
+            let choice = match phase.decline_reason() {
+                Some(reason) => {
+                    crate::secret_install_wait::set_reason(
+                        tx,
+                        InstallKind::CatalogCopy,
+                        &card,
+                        reason,
+                    )?;
+                    InstallChoice::Declined
+                }
+                None => answer.choice,
+            };
             let Some(copy) = target(tx, &card)? else {
-                return finish(tx, &card, "stale", None, now);
+                // The rows of a copy stay as they are while its agent is
+                // archived or moving, so an approval has no effect then. When
+                // that ends, `ask_again` files a new card unless the person has
+                // declined this one.
+                let state = match choice {
+                    InstallChoice::Approved => "stale",
+                    InstallChoice::Declined => "declined",
+                    InstallChoice::Expired => "expired",
+                };
+                return finish(tx, &card, state, None, now);
             };
             if refusal.is_some() {
                 return finish(tx, &card, "refused", refusal, now);
             }
-            let choice = if phase.decline_reason().is_some() {
-                InstallChoice::Declined
-            } else {
-                answer.choice
-            };
             match choice {
                 InstallChoice::Approved => {
                     // A card filed with require_presence is approved only by an
@@ -580,14 +603,6 @@ impl Runtime {
                     materialize(tx, &card, &copy, answer, now, &self.config().schedule)
                 }
                 InstallChoice::Declined => {
-                    if let Some(reason) = phase.decline_reason() {
-                        crate::secret_install_wait::set_reason(
-                            tx,
-                            InstallKind::CatalogCopy,
-                            &card,
-                            reason,
-                        )?;
-                    }
                     if copy.origin == "update" {
                         tx.execute("UPDATE catalog_copies SET update_version=NULL,update_code=NULL WHERE flow_id=?1", [&card.flow_id])?;
                     } else {
@@ -718,9 +733,20 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
     let Some(copy) = copy else {
         return Ok(None);
     };
-    match crate::packages::check_instance_id(tx, &card.flow_id, &copy.package, &card.author) {
-        Ok(_) => Ok(Some(copy)),
-        Err(crate::packages::PackageError::Refused { .. }) => Ok(None),
+    let owned = owns_flow_id(tx, &card.flow_id, &copy.package, &card.author)?;
+    Ok(owned.then_some(copy))
+}
+
+/// Whether the copy's flow id is free or already belongs to it.
+pub(crate) fn owns_flow_id(
+    tx: &Transaction<'_>,
+    flow: &str,
+    package: &str,
+    agent: &str,
+) -> Result<bool> {
+    match crate::packages::check_instance_id(tx, flow, package, agent) {
+        Ok(_) => Ok(true),
+        Err(crate::packages::PackageError::Refused { .. }) => Ok(false),
         Err(crate::packages::PackageError::Store(error)) => Err(error),
         Err(error) => Err(CoreError::Corrupt(format!("{error:?}"))),
     }

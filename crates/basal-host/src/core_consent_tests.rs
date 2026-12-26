@@ -372,7 +372,7 @@ fn failed_ack_is_retried_after_the_last_card_closes() {
 
 /// A provider with its own answer feed, and basal's position in it.
 struct Feed {
-    highest: i64,
+    highest: std::sync::atomic::AtomicI64,
     /// The one answer that isn't acknowledged yet.
     answer: (i64, Value),
     reads: Mutex<Vec<i64>>,
@@ -400,7 +400,7 @@ impl Transport for Feed {
                     .then(|| answer.clone())
                     .into_iter()
                     .collect();
-                Ok(json!({"cursor":self.highest,"records":records}))
+                Ok(json!({"cursor":self.highest.load(Ordering::Acquire),"records":records}))
             }
             "consent.ack" => {
                 let cursor = params["cursor"].as_i64().unwrap();
@@ -424,19 +424,16 @@ impl DecisionSink for Position {
     fn answer_cursor(&self, _: &DecisionPath) -> Result<i64, crate::SinkError> {
         Ok(*self.0.stored.lock().unwrap())
     }
-    fn save_answer_cursor(&self, _: &DecisionPath, _: i64) -> Result<(), crate::SinkError> {
-        panic!("this write can't lower the position")
+    fn save_answer_cursor(&self, _: &DecisionPath, cursor: i64) -> Result<(), crate::SinkError> {
+        let mut stored = self.0.stored.lock().unwrap();
+        assert!(cursor > *stored, "this write can't lower the position");
+        *stored = cursor;
+        Ok(())
     }
-    fn put_back_answer_page(
-        &self,
-        _: &DecisionPath,
-        from: i64,
-        cursor: i64,
-        _: Option<&str>,
-    ) -> Result<(), crate::SinkError> {
+    fn answers_went_back(&self, _: &DecisionPath, from: i64) -> Result<(), crate::SinkError> {
         let mut stored = self.0.stored.lock().unwrap();
         assert_eq!(*stored, from);
-        *stored = cursor;
+        *stored = 0;
         Ok(())
     }
     fn decide(&self, _: &crate::DecisionEvent) -> Result<(), crate::SinkError> {
@@ -454,9 +451,9 @@ impl DecisionSink for Position {
 #[test]
 fn a_feed_that_went_back_is_read_once_from_its_start() {
     let feed = Arc::new(Feed {
-        highest: 3,
+        highest: 39.into(),
         answer: (
-            2,
+            39,
             json!({"elicitation_id":"el", "state":"answered", "answered_choice_id":"reenable",
                 "flow_decision":{"decision":"reenable","flow_id":"flow","version":1}}),
         ),
@@ -469,20 +466,63 @@ fn a_feed_that_went_back_is_read_once_from_its_start() {
     let consent = CoreConsent::new(feed.clone());
     consent.attach(Arc::new(Position(feed.clone())));
 
-    // An answer of the page can't be applied. The old position stays, and its
-    // owed ack isn't sent: Approvals would take 40 as an ack of answer 2.
+    // An answer of the page can't be applied. The owed ack of the old position
+    // isn't sent: the provider would take 40 as an ack of answer 39.
     assert!(consent.poll_once().is_err());
-    assert_eq!(*feed.stored.lock().unwrap(), 40);
+    assert_eq!(*feed.stored.lock().unwrap(), 0);
     assert!(feed.acks.lock().unwrap().is_empty());
 
+    // By the next poll the provider counts as far as before it went back.
+    feed.highest.store(40, Ordering::Release);
     consent.poll_once().unwrap();
     assert_eq!(*feed.applied.lock().unwrap(), ["el"]);
-    assert_eq!(*feed.stored.lock().unwrap(), 3);
-    assert_eq!(*feed.reads.lock().unwrap(), [40, 0, 40, 0]);
-    assert_eq!(*feed.acks.lock().unwrap(), [3]);
+    assert_eq!(*feed.stored.lock().unwrap(), 40);
+    assert_eq!(*feed.reads.lock().unwrap(), [40, 0, 0]);
+    assert_eq!(*feed.acks.lock().unwrap(), [40]);
 
     consent.poll_once().unwrap();
-    assert_eq!(feed.reads.lock().unwrap()[4..], [3]);
+    assert_eq!(feed.reads.lock().unwrap()[3..], [40]);
+}
+
+/// Goes back again on the page after its first one.
+struct Sinking(Arc<Feed>);
+
+impl Transport for Sinking {
+    fn catalog(&self) -> Result<Value, WireError> {
+        panic!("unexpected catalog")
+    }
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("unexpected tool")
+    }
+    fn management(&self, _: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        if op == "consent.ack" {
+            return Ok(json!({"ok":true}));
+        }
+        let since = params["since"].as_i64().unwrap();
+        self.0.reads.lock().unwrap().push(since);
+        Ok(if since == 0 {
+            json!({"cursor":5,"continuation":5,"records":[{}]})
+        } else {
+            json!({"cursor":3,"records":[]})
+        })
+    }
+}
+
+#[test]
+fn a_feed_that_goes_back_again_ends_the_poll() {
+    let feed = Arc::new(Feed {
+        highest: 0.into(),
+        answer: (0, Value::Null),
+        reads: Mutex::default(),
+        acks: Mutex::default(),
+        stored: Mutex::new(40),
+        store_fails: AtomicBool::default(),
+        applied: Mutex::default(),
+    });
+    let consent = CoreConsent::new(Arc::new(Sinking(feed.clone())));
+    consent.attach(Arc::new(Position(feed.clone())));
+    assert!(consent.poll_once().is_err());
+    assert_eq!(*feed.reads.lock().unwrap(), [40, 0, 5]);
 }
 
 #[test]

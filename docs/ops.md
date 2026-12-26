@@ -757,6 +757,11 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   The list is empty for an archived agent's flows, whose changes are all
   refused with `agent_archived`. A move in progress doesn't shorten the list:
   the operations then refuse with the retryable `agent_moving`.
+- `projected`: true for a Catalog copy that doesn't run yet although its card was
+  approved, because it waits for a key (`waiting_on: "keys"`) or because the key
+  was declined (`install_decline_reason`). This includes a copy that moved here
+  from another computer. `allowed_actions` is empty then, and `flow.details`
+  answers `not_found`.
 - `trigger`: one plain line. Intervals render as `every 5 minutes`, cron as
   `cron */5 * * * *, Europe/Madrid` (UTC when no zone is given), one-shot
   template times as `at 2026-10-24 09:00:00 UTC`, and events as
@@ -1529,7 +1534,9 @@ endpoint to fall back to. Install cards use the same provider directly.
 
 The selected path is committed before sending, including requests whose replies
 may be lost. A card never changes paths. Updates use its original provider and
-`dedup_key`. Withdrawals use the original provider and current card id. Cingulate refreshes identical content in place,
+`dedup_key`. Withdrawals use the original provider and current card id. If a slow reply
+brings an install card's id only after Basal has ended that attempt, Basal
+withdraws the card then. Cingulate refreshes identical content in place,
 but changed content replaces the pending card with a new id. Basal records that
 replacement id and rejects answers to older bodies or known superseded ids. If a
 replacement request reply is lost, an answer can supply the new id only for an
@@ -1553,7 +1560,9 @@ to 5 seconds. Each pointer wakes an
 immediate reread from basal's own cursor; pointers in a batch coalesce into one
 wake. The pointer carries no answer and does not advance the saved cursor.
 Basal applies each answer durably and idempotently before
-acknowledging it on its own provider. The feed uses `consent.answers`
+acknowledging it on its own provider. An answer to an install card counts only
+if it names the card's id at the provider. While that id isn't known here, because
+the reply to the last send got lost, the card's `dedup_key` is enough. The feed uses `consent.answers`
 continuations and a durable cursor, then `consent.ack` through the fully
 processed page, including empty final pages that cover withdrawals. A failed
 apply keeps the page unacknowledged; a failed ack is retried even after the
@@ -1561,10 +1570,10 @@ last card closes. After a restart, a failed ack is sent again from the durable
 cursor before the next page is applied on that provider, which happens once a
 card is open there again. If a provider answers with a lower cursor than the
 one stored here, its store has gone back, for example after an update was
-undone. Basal then reads its feed once from the start, applies the answers it
-hasn't applied before, stores the lower cursor and logs one warning. An ack of
-the higher cursor is not sent, because the provider would take it for answers
-that Basal hasn't read. Retention tombstones close only their matching owned card
+undone. Basal then stores the start of the feed as its cursor, logs one warning
+and reads from there, so an answer it hasn't applied before isn't missed even if
+that read fails or Basal stops. An ack of the higher cursor is not sent, because
+the provider would take it for answers that Basal hasn't read. Retention tombstones close only their matching owned card
 and never apply a choice.
 
 Adding or removing a `consent/v1` provider does not require changing the daemon
@@ -1713,7 +1722,9 @@ names on each item.
   backlogged events, including any queued during the freeze, which the
   receiver's `dropped` count can't include: basal logs the number at INFO and
   records it in the cut's checkpoint (`discarded_at_release`, beside the
-  `queued_event` count the cut carried). `abort` lifts the freeze.
+  `queued_event` count the cut carried). `abort` lifts the freeze. A Catalog
+  copy whose card ended meanwhile then gets a new one, as after a restore on
+  this computer.
 - **Receiver.** `import` reads the sealed cut through the door, checks its
   digest and every carried code hash, and stages it without writing a live
   row. A flow id that belongs to another owner here is refused
@@ -1771,7 +1782,8 @@ names on each item.
   `import` stages as on a move. `activate` with the matching `sourceCutId`
   reopens the retained flows exactly as they were before the archive, with
   approvals intact and nothing waiting for approval, and clears the archived
-  mark. If they changed since the archive, it refuses `local_advanced`. A
+  mark. A Catalog copy whose card expired or was answered in the meantime gets
+  one new card, unless the person declined it. If they changed since the archive, it refuses `local_advanced`. A
   Catalog copy whose package was uninstalled during the archive ends at that
   point with its `kv` state, even if the package was installed again. The import
   reply counts it as `"catalog_copy": n`, or basal logs the warning if the

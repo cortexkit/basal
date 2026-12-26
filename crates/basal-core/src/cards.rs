@@ -862,7 +862,12 @@ impl Runtime {
         };
         let ended = self.store().write(|tx| {
             // A send marked before the persona was switched off still settles.
-            if !current_card_attempt(tx, attempt)? { return Ok(false); }
+            if !current_card_attempt(tx, attempt)? {
+                if let Some(id) = request_id {
+                    note_late_receipt(tx, attempt, id)?;
+                }
+                return Ok(false);
+            }
             // A resend's refusal (for example, when its vault statements have
             // expired) cannot disprove a card already accepted on an earlier send.
             // The id of that card stays while the resend has no answer, so that
@@ -885,6 +890,41 @@ impl Runtime {
         self.shared.signal.bump();
         Ok(ended)
     }
+}
+
+/// Approvals has confirmed a card whose attempt ended here while it was being
+/// sent. Ending it could queue no withdrawal without the card's id, so do that
+/// now, or the person would see this card beside its successor. The attempt
+/// stays ended. An attempt that is only held back, because its agent is archived
+/// or moving, stays open and keeps the id, so that it isn't sent again.
+fn note_late_receipt(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str) -> Result<()> {
+    let (table, key) = table(attempt.kind);
+    let exact = format!("{key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4");
+    let card = &attempt.card;
+    tx.execute(
+        &format!(
+            "UPDATE {table} SET sending=0,send_result='filed',request_id=?5
+             WHERE {exact} AND state IN ('pending','superseded','stale','withdrawn')"
+        ),
+        params![
+            card.flow_id,
+            card.version,
+            attempt.attempt,
+            attempt.install_id,
+            id
+        ],
+    )?;
+    enqueue_filed_withdrawals(
+        tx,
+        attempt.kind,
+        &format!("{exact} AND state IN ('superseded','stale','withdrawn')"),
+        params![
+            card.flow_id,
+            card.version,
+            attempt.attempt,
+            attempt.install_id
+        ],
+    )
 }
 
 pub(crate) fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {
@@ -979,6 +1019,11 @@ pub fn approve_package(
     Ok(changed)
 }
 
+/// Find the card that an answer names by its id at Approvals. The dedup key is
+/// enough only while the reply to the last send is missing, because the card can
+/// have an id then that isn't known here. A known id decides alone: the attempts
+/// of a version are counted from 1 again after its agent moved back or an older
+/// store was put back, so an old answer can carry the key of a new card.
 fn matched_card(
     conn: &Connection,
     provider: &str,
@@ -990,7 +1035,8 @@ fn matched_card(
         .query_row(
             &format!(
                 "SELECT {columns} FROM {table} WHERE provider=?1 AND \
-        (request_id=?2 OR dedup_key=?3) ORDER BY request_id IS ?2 DESC LIMIT 1"
+        (request_id=?2 OR (dedup_key=?3 AND send_result IS NOT 'filed')) \
+        ORDER BY request_id IS ?2 DESC LIMIT 1"
             ),
             params![provider, answer.elicitation_id, answer.dedup_key],
             from_row,
@@ -1005,16 +1051,22 @@ fn matched_card(
     // identify an older answer to ignore, never authorize the current attempt.
     let found = conn
         .query_row(
-            &format!("SELECT {columns} FROM {table} WHERE provider=?1 AND {key}=?2 AND version=?3"),
-            params![provider, answer.subject, answer.version],
+            &format!(
+                "SELECT {columns} FROM {table} WHERE provider=?1 AND {key}=?2 AND version=?3 \
+        AND (attempt>?4 OR (?5 IS NULL AND send_result IS NOT 'filed'))"
+            ),
+            params![
+                provider,
+                answer.subject,
+                answer.version,
+                answer.attempt,
+                answer.dedup_key
+            ],
             from_row,
         )
         .optional()?
         .transpose()?;
-    Ok(found.filter(|card| {
-        crate::ids::hex(&card.code_hash) == answer.code_hash
-            && (answer.dedup_key.is_none() || card.attempt > Some(i64::from(answer.attempt)))
-    }))
+    Ok(found.filter(|card| crate::ids::hex(&card.code_hash) == answer.code_hash))
 }
 
 fn matched_open_attempt(
@@ -1079,7 +1131,8 @@ impl Runtime {
                     finish_attempt(tx, kind, &card, "withdrawn", None, now)?;
                 }
             }
-            crate::catalog_copy_cards::recover(tx, now)?;
+            crate::catalog_copy_cards::recover(tx, None, now)?;
+            crate::packages::catalog_copies::ask_again(tx, None, now)?;
             // Pick up cards ended before withdrawals were queued. Restarts within the
             // window can enqueue the same id again; a settled card is a no-op on the provider.
             const BACKFILL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
