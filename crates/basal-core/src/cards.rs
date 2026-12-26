@@ -673,7 +673,14 @@ fn filing_at(
 /// Approvals' answers are read from their start again after its store went back,
 /// and an old answer can carry the key of a newer card (see [`matched_card`]).
 /// So such a card gives up its key until it is sent, and only its known id counts.
-pub(crate) fn ask_again_after_restore(tx: &Transaction<'_>, went_back: Option<&str>) -> Result<()> {
+///
+/// `gone` limits this to the card with that id at Approvals, which has said
+/// that it doesn't have it any more.
+pub(crate) fn ask_again_after_restore(
+    tx: &Transaction<'_>,
+    went_back: Option<&str>,
+    gone: Option<&str>,
+) -> Result<()> {
     for kind in [
         InstallKind::Flow,
         InstallKind::Package,
@@ -685,19 +692,58 @@ pub(crate) fn ask_again_after_restore(tx: &Transaction<'_>, went_back: Option<&s
                 "UPDATE {table} SET send_result='unknown',
                      dedup_key=CASE WHEN ?2 IS NULL THEN dedup_key END
                  WHERE state='pending' AND send_result='filed' AND request IS NOT NULL
-                 AND disposition IS NOT ?1 AND (?2 IS NULL OR provider=?2)"
+                 AND disposition IS NOT ?1 AND (?2 IS NULL OR provider=?2)
+                 AND (?3 IS NULL OR request_id=?3)"
             ),
-            params![crate::secret_install_wait::WAITING, went_back],
+            params![crate::secret_install_wait::WAITING, went_back, gone],
         )?;
     }
     // A decision card counts as due while Approvals has only an older revision.
     tx.execute(
         "UPDATE decision_cards SET raised_revision=revision-1
          WHERE state='open' AND raised_revision>=revision
-         AND (?1 IS NULL OR consent_path='consent:' || ?1)",
-        [went_back],
+         AND (?1 IS NULL OR consent_path='consent:' || ?1)
+         AND (?2 IS NULL OR elicitation_id=?2)",
+        params![went_back, gone],
     )?;
     Ok(())
+}
+
+/// The ids at `provider` of the open cards that it has confirmed: exactly those
+/// that [`ask_again_after_restore`] would mark.
+pub(crate) fn confirmed(conn: &Connection, provider: &str) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for kind in [
+        InstallKind::Flow,
+        InstallKind::Package,
+        InstallKind::CatalogCopy,
+    ] {
+        let (table, _) = table(kind);
+        let mut statement = conn.prepare(&format!(
+            "SELECT request_id FROM {table}
+             WHERE state='pending' AND send_result='filed' AND request IS NOT NULL
+               AND disposition IS NOT ?1 AND provider=?2 AND request_id IS NOT NULL
+             ORDER BY created_at,card_id"
+        ))?;
+        let rows = statement.query_map(
+            params![crate::secret_install_wait::WAITING, provider],
+            |row| row.get::<_, String>(0),
+        )?;
+        for id in rows {
+            ids.push(id?);
+        }
+    }
+    let mut statement = conn.prepare(
+        "SELECT elicitation_id FROM decision_cards
+         WHERE state='open' AND raised_revision>=revision AND consent_path='consent:' || ?1
+           AND elicitation_id IS NOT NULL
+         ORDER BY seq",
+    )?;
+    let rows = statement.query_map([provider], |row| row.get::<_, String>(0))?;
+    for id in rows {
+        ids.push(id?);
+    }
+    Ok(ids)
 }
 
 /// A card that may be with Approvals although nothing here confirms it: the

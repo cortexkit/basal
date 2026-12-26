@@ -48,7 +48,10 @@ struct State {
     wrong_statement_install: bool,
     prepared: BTreeMap<String, String>,
     fail_ack: bool,
+    fail_get: Option<WireError>,
     page_size: usize,
+    /// How often Approvals has been started again.
+    starts: u64,
 }
 
 #[derive(Default)]
@@ -74,6 +77,23 @@ impl Wire {
             .filter(|(p, _)| p == provider)
             .map(|(_, v)| v)
             .collect()
+    }
+    fn starts_again(&self) {
+        self.0.lock().unwrap().starts += 1;
+    }
+    /// The cards that basal has looked up since the last call of this.
+    fn looked_up(&self) -> Vec<String> {
+        let mut state = self.0.lock().unwrap();
+        let mut ids = Vec::new();
+        state.calls.retain(|(_, method, params)| {
+            let get = method == "consent.get";
+            if get {
+                ids.push(params["elicitation_id"].as_str().unwrap().to_owned());
+            }
+            !get
+        });
+        ids.sort();
+        ids
     }
     fn acked(&self, provider: &str) -> i64 {
         self.0.lock().unwrap().planes[provider].ack
@@ -126,14 +146,16 @@ impl Transport for Wire {
     fn cached_catalog_snapshot(
         &self,
     ) -> Option<Arc<basal_host::catalog_snapshot::CatalogSnapshot>> {
-        let capabilities = if self.0.lock().unwrap().card_presence {
+        let state = self.0.lock().unwrap();
+        let capabilities = if state.card_presence {
             vec!["consent/v1", "card-presence/v1"]
         } else {
             vec!["consent/v1"]
         };
         Some(
             basal_host::catalog_snapshot::CatalogSnapshot::from_value(json!({"modules":[{
-                "module_id":"cingulate", "capabilities":{"provides":capabilities}
+                "module_id":"cingulate", "capabilities":{"provides":capabilities},
+                "state":"running", "incarnation":"daemon", "spawn":state.starts
             }]}))
             .unwrap(),
         )
@@ -206,6 +228,11 @@ impl Transport for Wire {
         }
         if method == "consent.withdraw"
             && let Some(error) = state.fail_withdraw.take()
+        {
+            return Err(error);
+        }
+        if method == "consent.get"
+            && let Some(error) = state.fail_get.take()
         {
             return Err(error);
         }
@@ -289,6 +316,14 @@ impl Transport for Wire {
                     .max(params["cursor"].as_i64().unwrap().min(plane.cursor));
                 Ok(json!({"ok":true}))
             }
+            "consent.get" => plane
+                .cards
+                .get(params["elicitation_id"].as_str().unwrap())
+                .cloned()
+                .ok_or_else(|| WireError::Refused {
+                    code: "elicitation_not_owner".into(),
+                    message: "this requester has no such card".into(),
+                }),
             "consent.withdraw" => {
                 let card = plane
                     .cards
@@ -2271,6 +2306,223 @@ fn open_cards_are_sent_again_after_the_providers_store_went_back() {
     rig.wire.settle("cingulate", "el_6", Some("approve"));
     rig.consent.poll_once().unwrap();
     assert_eq!(approved("lost"), Some(1));
+}
+
+impl Rig {
+    /// Approvals starts with an older copy of its store, in which `ids` are
+    /// missing. Its answer feed stands where it stood.
+    fn approvals_lose(&self, ids: &[&str]) {
+        let mut state = self.wire.0.lock().unwrap();
+        state.starts += 1;
+        let plane = state.planes.get_mut("cingulate").unwrap();
+        for id in ids {
+            plane.cards.remove(*id).unwrap();
+        }
+    }
+
+    /// Waits until `count` card requests have gone out and each install card is
+    /// confirmed again.
+    fn wait_for_requests(&self, count: usize) {
+        let began = std::time::Instant::now();
+        let unconfirmed = || -> i64 {
+            self.m()
+                .rt
+                .store()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT (SELECT count(*) FROM install_cards WHERE send_result<>'filed')
+                              + (SELECT count(*) FROM package_cards WHERE send_result<>'filed')",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        while self.wire.calls("consent.request").len() < count || unconfirmed() > 0 {
+            assert!(
+                began.elapsed().as_secs() < 30,
+                "the cards were not sent again"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(self.wire.calls("consent.request").len(), count);
+    }
+}
+
+/// Nobody answered anything between the copy of Approvals' store and its
+/// return, so the feed doesn't show that some cards are missing.
+#[test]
+fn cards_that_approvals_lost_are_sent_again_although_its_feed_stands_where_it_stood() {
+    let rig = Rig::with_install(true);
+    rig.m()
+        .handle(
+            &Caller::Core,
+            "package.register",
+            json!({"script":"return 1;","manifest":json!({"id":"package","version":1,"purpose":"File a package card","explanation":"A lost package card is asked again.","trigger":{"schedule":{"interval":"1h"}}}).to_string()}),
+        )
+        .unwrap();
+    direct_install(&rig, "kept", false).unwrap();
+    direct_install(&rig, "lost", false).unwrap();
+    rig.reenable("paused");
+    rig.pass();
+    let before = rig.wire.calls("consent.request");
+    assert_eq!(before.len(), 4);
+    rig.consent.poll_once().unwrap();
+    assert!(rig.wire.looked_up().is_empty(), "nothing was started again");
+
+    rig.approvals_lose(&["el_1", "el_3", "el_4"]);
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.wire.looked_up(), ["el_1", "el_2", "el_3", "el_4"]);
+    rig.wait_for_requests(6);
+    rig.pass();
+    let mut again = rig.wire.calls("consent.request").split_off(4);
+    again.sort_by_key(|(_, request)| request["dedup_key"].to_string());
+    let mut lost = vec![before[0].clone(), before[2].clone(), before[3].clone()];
+    lost.sort_by_key(|(_, request)| request["dedup_key"].to_string());
+    assert_eq!(again, lost);
+
+    // Each was asked for once, and the next start finds the new cards there.
+    rig.consent.poll_once().unwrap();
+    assert!(rig.wire.looked_up().is_empty());
+    rig.approvals_lose(&[]);
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.wire.looked_up(), ["el_2", "el_5", "el_6", "el_7"]);
+    rig.pass();
+    assert_eq!(rig.wire.calls("consent.request").len(), 7);
+    let id: String = rig
+        .m()
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT request_id FROM install_cards WHERE flow_id='lost'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    rig.wire.settle("cingulate", &id, Some("approve"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        rig.m().rt.flow("lost").unwrap().unwrap().approved_version,
+        Some(1)
+    );
+}
+
+#[test]
+fn a_start_of_basal_looks_up_each_open_card_once() {
+    let mut rig = Rig::with_install(true);
+    direct_install(&rig, "kept", false).unwrap();
+    rig.restart();
+    for _ in 0..2 {
+        rig.consent.poll_once().unwrap();
+    }
+    assert_eq!(rig.wire.looked_up(), ["el_1"]);
+    assert_eq!(rig.wire.calls("consent.request").len(), 1);
+
+    // Approvals knows that this card is over, but has deleted its answer.
+    rig.restart();
+    rig.wire.0.lock().unwrap().fail_get = Some(WireError::Refused {
+        code: "elicitation_not_found".into(),
+        message: "the card is over and its content deleted".into(),
+    });
+    rig.wire
+        .0
+        .lock()
+        .unwrap()
+        .planes
+        .get_mut("cingulate")
+        .unwrap()
+        .cards
+        .clear();
+    rig.consent.poll_once().unwrap();
+    rig.wait_for_requests(2);
+    let requests = rig.wire.calls("consent.request");
+    assert_eq!(requests[0], requests[1]);
+}
+
+#[test]
+fn an_answer_that_comes_before_the_look_up_settles_the_card_by_the_feed_alone() {
+    let mut rig = Rig::with_install(true);
+    direct_install(&rig, "answered", false).unwrap();
+    direct_install(&rig, "open", false).unwrap();
+    rig.restart();
+    rig.wire.settle("cingulate", "el_1", Some("approve"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        rig.m()
+            .rt
+            .flow("answered")
+            .unwrap()
+            .unwrap()
+            .approved_version,
+        Some(1)
+    );
+    assert_eq!(rig.wire.looked_up(), ["el_2"]);
+    assert_eq!(rig.wire.calls("consent.request").len(), 2);
+}
+
+#[test]
+fn cards_wait_for_the_next_return_when_approvals_does_not_answer_the_look_up() {
+    for error in [
+        WireError::TimedOut("no reply".into()),
+        WireError::Refused {
+            code: "internal".into(),
+            message: "try again".into(),
+        },
+    ] {
+        let rig = Rig::with_install(true);
+        direct_install(&rig, "lost", false).unwrap();
+        rig.consent.poll_once().unwrap();
+        rig.approvals_lose(&["el_1"]);
+        rig.wire.0.lock().unwrap().fail_get = Some(error);
+        for _ in 0..3 {
+            rig.consent.poll_once().unwrap();
+        }
+        assert_eq!(rig.wire.looked_up(), ["el_1"], "asked again in a loop");
+        assert_eq!(rig.wire.calls("consent.request").len(), 1);
+
+        rig.wire.starts_again();
+        rig.consent.poll_once().unwrap();
+        assert_eq!(rig.wire.looked_up(), ["el_1"]);
+        rig.wait_for_requests(2);
+    }
+}
+
+#[test]
+fn an_approved_card_that_only_waits_for_keys_is_not_looked_up() {
+    let rig = Rig::with_install(true);
+    direct_install(&rig, "keys", false).unwrap();
+    direct_install(&rig, "open", false).unwrap();
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE install_cards SET disposition=?1 WHERE flow_id='keys'",
+                [basal_core::cards::WAITING_ON_KEYS],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rig.consent.poll_once().unwrap();
+    rig.approvals_lose(&["el_1"]);
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.wire.looked_up(), ["el_2"]);
+    let sent: String = rig
+        .m()
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT send_result||' '||request_id FROM install_cards WHERE flow_id='keys'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(sent, "filed el_1");
+    assert_eq!(rig.wire.calls("consent.request").len(), 2);
 }
 
 #[test]

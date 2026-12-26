@@ -1026,10 +1026,41 @@ impl Runtime {
                 params![path.key(), from],
             )? == 1;
             if restarted {
-                crate::cards::ask_again_after_restore(tx, Some(provider.as_str()))?;
+                crate::cards::ask_again_after_restore(tx, Some(provider.as_str()), None)?;
             }
             Ok(restarted)
         })
+    }
+
+    /// The ids at the provider of `path` of the cards that it has confirmed and
+    /// that are still open here. A card that waits only for keys isn't among them.
+    pub fn confirmed_cards_on(&self, path: &basal_host::DecisionPath) -> Result<Vec<String>> {
+        let basal_host::DecisionPath::Consent(provider) = path;
+        self.store()
+            .read(|conn| crate::cards::confirmed(conn, provider))
+    }
+
+    /// Mark the cards with these `ids` to be sent again, because the provider of
+    /// `path` doesn't have them any more. A card that has been settled or sent
+    /// anew since the provider was asked stays as it is.
+    pub fn ask_again_for_gone_cards(
+        &self,
+        path: &basal_host::DecisionPath,
+        ids: &[String],
+    ) -> Result<()> {
+        let basal_host::DecisionPath::Consent(provider) = path;
+        self.store().write(|tx| {
+            for id in ids {
+                crate::cards::ask_again_after_restore(
+                    tx,
+                    Some(provider.as_str()),
+                    Some(id.as_str()),
+                )?;
+            }
+            Ok(())
+        })?;
+        self.shared.signal.bump();
+        Ok(())
     }
 
     /// Wake the engine for the decision cards that waited until a provider's

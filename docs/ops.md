@@ -2073,6 +2073,17 @@ it as `run_log.damaged` and names the folder and the file. With basal stopped
 (`ck module stop basal`), move `run-log/` aside and keep it; the next start
 treats the log as missing.
 
+**Approvals can go back to an older store too**, by `ck upgrade --undo` or a
+restore. It then lacks the cards that were filed since its copy was made. If
+somebody had answered a card in between, basal sees from the position of the
+answers that the store went back, and sends every open card again. If nobody had,
+the position doesn't show it. So basal also looks up each open card at Approvals
+by its id, after it has read the answers there: once when basal starts, and once
+each time Approvals is started again. It sends only the cards again that Approvals
+no longer has. If Approvals doesn't answer that question, basal asks again when
+Approvals is next started. A card that the person has approved and that waits
+only for saved keys is left alone in every case.
+
 **After a restore, automations may do again what they did since the backup.** The
 restored store doesn't know which scheduled times and events were already handled
 after the backup was made, and basal can't work it out from the log. Such a run

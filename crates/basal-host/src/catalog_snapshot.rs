@@ -6,6 +6,13 @@ use std::sync::Arc;
 use subc_client_rs::consumer::CatalogList;
 use subc_protocol::manifest::{EventDeclaration, ProviderRole};
 
+/// The process with which a module registered. Older daemons omit both fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    incarnation: Option<String>,
+    spawn: Option<u64>,
+}
+
 #[derive(Debug)]
 pub struct Module {
     /// The product name operators see, rather than the routing id.
@@ -23,10 +30,21 @@ pub struct Module {
     pub provides: Vec<String>,
     pub events: Option<Vec<EventDeclaration>>,
     pub flow_operations: Option<Vec<String>>,
+    registration: Registration,
     tools: BTreeMap<String, Option<(usize, usize)>>,
 }
 
 impl Module {
+    /// The module's present registration, or `None` while it isn't connected.
+    /// Another value than before means that the module was started again.
+    pub fn registration(&self) -> Option<&Registration> {
+        let connected = matches!(
+            self.state,
+            None | Some(subc_client_rs::CatalogState::Running)
+        );
+        (self.registered && connected).then_some(&self.registration)
+    }
+
     pub fn provides(&self, capability: &str) -> bool {
         self.provides.iter().any(|c| c == capability)
     }
@@ -122,6 +140,10 @@ impl CatalogSnapshot {
                             provides: m.capabilities.map(|c| c.provides).unwrap_or_default(),
                             events: m.events,
                             flow_operations: m.flow_operations,
+                            registration: Registration {
+                                incarnation: m.incarnation,
+                                spawn: m.spawn,
+                            },
                             tools,
                         },
                     )

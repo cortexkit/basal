@@ -56,6 +56,8 @@ struct CardPeer {
     never_sent: AtomicUsize,
     lose_reply: AtomicUsize,
     refuse_card: AtomicUsize,
+    /// Cards that Approvals doesn't have any more.
+    gone: Mutex<Vec<&'static str>>,
     /// Runs once after a card has arrived and before its reply.
     before_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     refuse: bool,
@@ -98,6 +100,7 @@ impl CardPeer {
             never_sent: 0.into(),
             lose_reply: 0.into(),
             refuse_card: 0.into(),
+            gone: Mutex::default(),
             before_reply: Mutex::default(),
             refuse: false,
             refuse_version: None,
@@ -389,6 +392,17 @@ impl Transport for CardPeer {
                 Ok(json!({"records":unread,"cursor":answers.len()}))
             }
             ("cingulate", "consent.ack") => Ok(json!({"ok":true})),
+            ("cingulate", "consent.get") => {
+                assert_not_in_store_write();
+                let id = params["elicitation_id"].as_str().unwrap();
+                if self.gone.lock().unwrap().contains(&id) {
+                    return Err(WireError::Refused {
+                        code: "elicitation_not_owner".into(),
+                        message: "this requester has no such card".into(),
+                    });
+                }
+                Ok(json!({"elicitation_id":id,"state":"pending"}))
+            }
             _ => panic!("unexpected call {module}/{method}"),
         }
     }
@@ -2921,6 +2935,35 @@ fn a_second_card_is_withdrawn_when_the_first_is_answered_while_it_is_sent_again(
         })
         .unwrap();
     assert_eq!(answered, "card-1");
+}
+
+#[test]
+fn a_catalog_card_that_approvals_lost_is_sent_again_after_a_restart() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let mut f = reopen(f, consent, Arc::new(MockHost::new()), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = filed(&f.module, &pending);
+    peer.gone.lock().unwrap().push("card-1");
+    // The second restart finds the new card there and sends nothing.
+    for _ in 0..2 {
+        let consent = Arc::new(CoreConsent::new(peer.clone()));
+        f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+        consent.poll_once().unwrap();
+        wait_for(|| peer.requests.lock().unwrap().len() == 2 && read_state(&f.module, card).2);
+    }
+    {
+        let requests = peer.requests.lock().unwrap();
+        assert_eq!(requests[0], requests[1]);
+    }
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    peer.answer(2, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, card).0, "approved");
+    assert_eq!(peer.requests.lock().unwrap().len(), 2);
 }
 
 /// After Approvals' store went back, its answers are read from their start. One

@@ -1,4 +1,5 @@
 //! Consent providers retain answers until basal has durably applied the page.
+use crate::catalog_snapshot::Registration;
 use crate::consent::{
     CarriedApproval, InstallAnswer, InstallChoice, InstallKind, PreparedStatement,
 };
@@ -9,7 +10,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -845,6 +846,19 @@ struct State {
     /// Paths whose answers have been read to their end since the sink was
     /// attached, and since their provider's store last went back.
     read: Mutex<BTreeSet<DecisionPath>>,
+    /// Paths whose open cards have to be looked up at their provider once the
+    /// answers there have been read: at the start of basal, and after the
+    /// provider was started again. Its store can then be an older copy that
+    /// lacks a card, and nobody would answer that one any more. The answer feed
+    /// shows this only if an answer was given since the copy was made.
+    unchecked: Mutex<BTreeSet<DecisionPath>>,
+    /// The registration of each consent provider at the last look at the
+    /// daemon's list of modules, `None` for one that wasn't connected then.
+    registrations: Mutex<BTreeMap<String, Option<Registration>>>,
+    /// Set while the poller sleeps because no card is open. Changes only under
+    /// the `wake` lock.
+    idle: AtomicBool,
+    watching: AtomicBool,
     poll_lock: Mutex<()>,
     #[cfg(test)]
     waiting: Mutex<polling_tests::Waiting>,
@@ -933,6 +947,53 @@ impl State {
 
     fn raised(&self) {
         let mut wake = self.wake.lock().unwrap_or_else(|p| p.into_inner());
+        self.idle.store(false, Ordering::Release);
+        wake.0 = wake.0.wrapping_add(1);
+        self.cond.notify_all();
+    }
+
+    /// The consent providers that have been started again since the last look at
+    /// the daemon's list of modules. It reads only the copy that the transport
+    /// holds and asks nobody.
+    fn returned_providers(&self) -> Vec<DecisionPath> {
+        let mut known = self.registrations.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(catalog) = self.transport.cached_catalog_snapshot() else {
+            return Vec::new();
+        };
+        let mut now: BTreeMap<_, _> = known.keys().map(|id| (id.clone(), None)).collect();
+        now.extend(
+            catalog
+                .modules()
+                .filter(|(_, module)| module.provides("consent/v1"))
+                .map(|(id, module)| (id.to_owned(), module.registration().cloned())),
+        );
+        let returned = now
+            .iter()
+            .filter(|(id, registration)| {
+                registration.is_some()
+                    && known.get(*id).is_some_and(|before| before != *registration)
+            })
+            .map(|(id, _)| DecisionPath::Consent(id.clone()))
+            .collect();
+        *known = now;
+        returned
+    }
+
+    /// Called at each change of the daemon's list of modules. It wakes the poller
+    /// only if a provider is back and a card is open.
+    fn modules_changed(&self) {
+        let returned = self.returned_providers();
+        if returned.is_empty() {
+            return;
+        }
+        let mut wake = self.wake.lock().unwrap_or_else(|p| p.into_inner());
+        if self.idle.load(Ordering::Acquire) {
+            return;
+        }
+        self.unchecked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(returned);
         wake.0 = wake.0.wrapping_add(1);
         self.cond.notify_all();
     }
@@ -965,6 +1026,10 @@ impl CoreConsent {
                 retries: Mutex::new(BTreeSet::new()),
                 settled_paths: Mutex::new(BTreeSet::new()),
                 read: Mutex::new(BTreeSet::new()),
+                unchecked: Mutex::new(BTreeSet::new()),
+                registrations: Mutex::new(BTreeMap::new()),
+                idle: AtomicBool::new(false),
+                watching: AtomicBool::new(false),
                 poll_lock: Mutex::new(()),
                 #[cfg(test)]
                 waiting: Mutex::default(),
@@ -1053,6 +1118,14 @@ fn poll_allowed(state: &State, paths: &[DecisionPath]) -> Result<bool, ConsentEr
 fn poll(state: &State, paths: &[DecisionPath]) -> Result<(), ConsentError> {
     let _guard = state.poll_lock.lock().unwrap_or_else(|p| p.into_inner());
     let sink = attached_sink(state)?;
+    // The notice of a change can come before the copy of the list is renewed, so
+    // look here as well.
+    let returned = state.returned_providers();
+    state
+        .unchecked
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .extend(returned);
     let mut paths: BTreeSet<_> = paths.iter().cloned().collect();
     // Take the pointers before reading any pages. A pointer arriving during
     // the read must survive that read, even when it names the same provider.
@@ -1112,6 +1185,9 @@ fn poll(state: &State, paths: &[DecisionPath]) -> Result<(), ConsentError> {
                 if first {
                     sink.answers_read(&path);
                 }
+                if let Err(error) = look_up_open_cards(state, sink.as_ref(), &path, provider) {
+                    problem.get_or_insert(error);
+                }
             }
             Err(error) => {
                 problem.get_or_insert(error);
@@ -1119,6 +1195,47 @@ fn poll(state: &State, paths: &[DecisionPath]) -> Result<(), ConsentError> {
         }
     }
     problem.map_or(Ok(()), Err)
+}
+
+/// Asks the provider once for each open card on `path` that it has confirmed, if
+/// the path is in [`State::unchecked`]. A card that the provider no longer has is
+/// marked to be sent again. A card that it has is left to the answer feed. Any
+/// other failure leaves the cards as they are until the provider is started again.
+fn look_up_open_cards(
+    state: &State,
+    sink: &dyn DecisionSink,
+    path: &DecisionPath,
+    provider: &str,
+) -> Result<(), ConsentError> {
+    let due = state
+        .unchecked
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(path);
+    if !due {
+        return Ok(());
+    }
+    let mut gone = Vec::new();
+    for id in sink.confirmed_cards_on(path).map_err(sink_error)? {
+        let reply =
+            state
+                .transport
+                .management(provider, "consent.get", json!({"elicitation_id":id}));
+        let Err(error) = reply else { continue };
+        match error.refusal_code() {
+            // The provider refuses a card that isn't in its store as one of
+            // another owner, and one whose content it has deleted as not found.
+            // The answers have been read, so the latter has none that still counts.
+            Some("elicitation_not_owner" | "elicitation_not_found") => gone.push(id),
+            Some(_) => {}
+            // Without a reply the other cards would only wait in vain too.
+            None => break,
+        }
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    sink.cards_gone(path, &gone).map_err(sink_error)
 }
 
 fn install_answer(record: &Value) -> Option<InstallAnswer> {
@@ -1701,12 +1818,17 @@ impl Consent for CoreConsent {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        self.watch_modules();
         // With no open card nothing is started: no thread, no timer and no
         // page read. The first raised card starts the poller. A store error
         // starts it too, so the inventory is read again later.
-        let idle = decision_paths(&self.state)
-            .and_then(|paths| poll_allowed(&self.state, &paths))
-            .is_ok_and(|allowed| !allowed);
+        let open = decision_paths(&self.state).and_then(|paths| open_paths(&self.state, &paths));
+        let idle = open.as_ref().is_ok_and(Vec::is_empty) && !page_owed(&self.state);
+        *self
+            .state
+            .unchecked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = open.unwrap_or_default().into_iter().collect();
         if !idle {
             self.start_polling();
         }
@@ -1741,6 +1863,22 @@ impl Consent for CoreConsent {
 }
 
 impl CoreConsent {
+    fn watch_modules(&self) {
+        if self.state.watching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let state = Arc::downgrade(&self.state);
+        let polling = self.polling;
+        self.state.transport.on_catalog_change(Arc::new(move || {
+            // The poller starts with the first open card.
+            if let Some(state) = state.upgrade()
+                && (!polling || state.poll_started.load(Ordering::Acquire))
+            {
+                state.modules_changed();
+            }
+        }));
+    }
+
     fn start_polling(&self) {
         // Without a sink there is no inventory to read; attaching one starts
         // the poller when it has cards.
@@ -1783,7 +1921,20 @@ impl CoreConsent {
                     // raised between the inventory read and this wait changes
                     // the epoch.
                     let wake = state.wake.lock().unwrap_or_else(|p| p.into_inner());
-                    drop(state.cond.wait_while(wake, |w| w.0 == seen && !w.1));
+                    if wake.0 == seen {
+                        state.idle.store(true, Ordering::Release);
+                        state
+                            .unchecked
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clear();
+                    }
+                    let wake = state
+                        .cond
+                        .wait_while(wake, |w| w.0 == seen && !w.1)
+                        .unwrap_or_else(|p| p.into_inner());
+                    state.idle.store(false, Ordering::Release);
+                    drop(wake);
                     delays = PollDelays::default();
                     continue;
                 }
