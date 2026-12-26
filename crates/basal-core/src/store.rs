@@ -76,16 +76,20 @@ pub enum Synchronous {
     Off,
 }
 
+/// No disk syncs and no power-loss safety, for a store that is deleted when its
+/// work is done. Outside tests only [`Store::open_dry_run`] uses it.
+const THROWAWAY: Durability = Durability {
+    synchronous: Synchronous::Off,
+    fullfsync: false,
+};
+
 impl Durability {
     /// For disposable test stores only: no disk syncs and no power-loss safety.
     /// Process kills leave the OS page cache intact, so WAL recovery still
     /// exercises committed writes in the crash harnesses without disk flushes.
     #[cfg(any(test, feature = "test-support"))]
     pub fn throwaway() -> Self {
-        Self {
-            synchronous: Synchronous::Off,
-            fullfsync: false,
-        }
+        THROWAWAY
     }
 }
 
@@ -124,6 +128,8 @@ pub struct Store {
     store_id: String,
     clock: Mutex<crate::clock::Clock>,
     fresh: bool,
+    /// Set for the scratch store of a dry run.
+    disposable: bool,
     #[cfg(any(test, feature = "test-support"))]
     write_transactions: std::sync::atomic::AtomicU64,
     #[cfg(feature = "test-support")]
@@ -156,12 +162,16 @@ impl Store {
         Self::open_with_bootstrap_hook(path.as_ref(), STORE_OWNER_NAMESPACE, durability, || Ok(()))
     }
 
+    /// Opens the store of a dry run, which nothing reads after it. Nothing in it
+    /// has to survive a power loss, so neither its commits nor its run log wait
+    /// for the disk. A live store can't be opened this way: its file names
+    /// another owner, and the ownership check refuses it.
     pub(crate) fn open_dry_run(directory: &Path) -> Result<Self> {
         // A scratch database must not pass the ownership check for a live store.
         Self::open_with_bootstrap_hook(
             &directory.join("scratch.db"),
             DRY_RUN_OWNER_NAMESPACE,
-            Durability::default(),
+            THROWAWAY,
             || Ok(()),
         )
     }
@@ -204,6 +214,7 @@ impl Store {
             store_id: String::new(),
             clock: Mutex::new(crate::clock::Clock::system()),
             fresh: false,
+            disposable: storage_namespace == DRY_RUN_OWNER_NAMESPACE,
             #[cfg(any(test, feature = "test-support"))]
             write_transactions: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "test-support")]
@@ -334,6 +345,12 @@ impl Store {
             .with_conn_mut(|c| c.progress_handler(0, None::<fn() -> bool>))
             .unwrap();
         (value, steps.load(Ordering::Relaxed))
+    }
+
+    /// Whether this is the scratch store of a dry run, whose files need not
+    /// survive a power loss.
+    pub(crate) fn is_disposable(&self) -> bool {
+        self.disposable
     }
 
     pub(crate) fn is_fresh(&self) -> bool {

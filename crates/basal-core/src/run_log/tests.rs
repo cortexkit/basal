@@ -43,6 +43,68 @@ fn measured_log_counts_headers_appends_rotation_and_successful_syncs() {
     assert!(stats.write_bytes > 0);
 }
 
+/// A dry run's store and its log are deleted with it, so neither waits for the
+/// disk. That comes with the kind of store: a live one always waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_scratch_store_of_a_dry_run_skips_disk_syncs() {
+    use crate::{Durability, Runtime, Store};
+    use basal_host::{catalog::MockCatalog, mock::MockHost};
+    // What opening the store and one rotation of its log cost.
+    let measured = |open: &dyn Fn(&Path) -> Box<dyn std::ops::Deref<Target = Runtime>>| {
+        let scratch = Scratch::new();
+        let measurement = measurement::Measurement::default();
+        let _scope = measurement.enter();
+        let rt = open(&scratch.0);
+        let hosts = rt.shared.staged_hosts.as_ref().unwrap();
+        hosts.log.file_log().unwrap().rotate().unwrap();
+        let pragmas = rt.store().pragmas().unwrap();
+        drop(rt);
+        (measurement.stats(), pragmas)
+    };
+    let config = || crate::Config {
+        install_gate: crate::InstallGate::Off,
+        ..Default::default()
+    };
+    let (live, pragmas) = measured(&|dir| {
+        let store = Store::open(dir.join("store.db"), Durability::default()).unwrap();
+        Box::new(Box::new(
+            Runtime::new(
+                Arc::new(store),
+                Arc::new(MockHost::new()),
+                Arc::new(MockCatalog::new()),
+                Arc::new(NoHooks),
+                None,
+                config(),
+            )
+            .unwrap(),
+        ))
+    });
+    assert_eq!((pragmas.synchronous, pragmas.fullfsync), (2, true));
+    assert!(live.file_syncs > 0 && live.directory_syncs > 0, "{live:?}");
+    let (scratch, pragmas) = measured(&|dir| {
+        Box::new(
+            Runtime::scratch_for_dry_run(
+                dir,
+                Arc::new(MockHost::new()),
+                Arc::new(MockCatalog::new()),
+                Arc::new(NoHooks),
+                None,
+                config(),
+            )
+            .unwrap(),
+        )
+    });
+    assert_eq!((pragmas.synchronous, pragmas.fullfsync), (0, false));
+    assert_eq!(
+        (scratch.file_syncs, scratch.directory_syncs),
+        (0, 0),
+        "{scratch:?}"
+    );
+    assert_eq!(scratch.segment_creates, live.segment_creates);
+    assert!(scratch.append_bytes > 0);
+}
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {

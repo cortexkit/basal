@@ -249,6 +249,12 @@ impl Module {
                 config.dry_run.scratch_root.display()
             )
         })?;
+        // No dry run of this process has begun yet, and the lease on the store
+        // keeps every other process out, so any folder there was abandoned.
+        basal_core::remove_abandoned_scratch(
+            &config.dry_run.scratch_root,
+            crate::dryrun::is_scratch_name,
+        );
         initialize(store.clone(), recovered.clone())?;
         let codemode = crate::codemode::Codemode::new(
             store.clone(),

@@ -21,6 +21,57 @@ fn dry_run(f: &Fixture, caller: &Caller, params: Value) -> Result<Value, String>
         .map_err(|e| format!("{}: {}", e.code, e.message))
 }
 
+/// A flow that only events start has no fires to replay. Its preview makes the
+/// same checks and gives the same reply as ever, but no scratch store.
+#[test]
+fn an_events_only_flow_is_previewed_without_a_scratch_store() {
+    use basal_module::dryrun::{DryRunRequest, DryTrigger, Mode};
+    let f = fixture("dry-events-only", Options::default());
+    // A file in its place keeps every scratch store from being made.
+    let scratch = f.dir.join("dry-run");
+    std::fs::remove_dir_all(&scratch).unwrap();
+    std::fs::write(&scratch, "not a directory").unwrap();
+    let preview = |manifest: &Value| {
+        f.module
+            .dry
+            .run(&DryRunRequest {
+                script: "return 1;".into(),
+                manifest: manifest.to_string(),
+                author: "SYNAPSE".into(),
+                loop_override: false,
+                mode: Mode::Capture,
+                trigger: DryTrigger::Schedule { window: None },
+                now_ms: common::T0,
+            })
+            .map_err(|error| error.to_string())
+    };
+    let hourly = |id: &str| schedule_manifest(id, json!({"interval":"1h"}));
+
+    let summary = preview(&events_manifest("flow-events")).expect("preview");
+    assert_eq!(summary["mode"], "capture");
+    assert_eq!(summary["window"]["kind"], "events");
+    assert_eq!(summary["partial"], false);
+    assert_eq!(summary["runs"], json!([]));
+    // An install files its card with the same preview.
+    let installed = install(
+        &f,
+        &agent("SYNAPSE"),
+        "return 1;",
+        &events_manifest("flow-events"),
+    );
+    assert_eq!(summary["warnings"], installed["warnings"]);
+    let blocked = preview(&hourly("flow-hourly")).unwrap_err();
+    assert!(blocked.contains("dry run failed"), "{blocked}");
+
+    let unknown_op = |mut manifest: Value| {
+        manifest["ops"] = json!([{"module":"mock","op":"no_such_op"}]);
+        preview(&manifest).unwrap_err()
+    };
+    let refused = unknown_op(events_manifest("flow-unknown"));
+    assert!(refused.contains("no_such_op"), "{refused}");
+    assert_eq!(refused, unknown_op(hourly("flow-unknown")));
+}
+
 fn audience_op_manifest(id: &str, audience: Value, op: &str, delegated: bool) -> Value {
     let mut manifest = events_manifest(id);
     manifest["audience"] = audience;

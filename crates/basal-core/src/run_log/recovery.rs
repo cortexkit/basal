@@ -39,9 +39,9 @@ fn new_file(
     let mut file = platform::create(&segment_path(directory, seq))?;
     let header = Header::write(&mut file, config.identity, config.lease_epoch, seq)?;
     registry.check_lease(config.lease_epoch)?;
-    platform::sync(&file)?;
+    sync_file(registry, &file)?;
     registry.check_lease(config.lease_epoch)?;
-    platform::sync_dir(directory)?;
+    sync_dir(registry, directory)?;
     at(config, Boundary::RunLogCreated)?;
     Ok((file, header))
 }
@@ -81,7 +81,7 @@ impl Engine {
             platform::mkdir(&config.directory)?;
             if let Some(parent) = config.directory.parent() {
                 registry.check_lease(config.lease_epoch)?;
-                platform::sync_dir(parent)?;
+                sync_dir(registry.as_ref(), parent)?;
             }
         } else if !config.directory.is_dir() {
             return Err(Error::RestoreRequired("log directory absent"));
@@ -98,7 +98,7 @@ impl Engine {
         if initialize {
             platform::mkdir(&directory)?;
             registry.check_lease(config.lease_epoch)?;
-            platform::sync_dir(&config.directory)?;
+            sync_dir(registry.as_ref(), &config.directory)?;
         } else if !directory.is_dir() {
             return Err(Error::RestoreRequired("epoch directory absent"));
         }
@@ -359,7 +359,7 @@ impl Engine {
                 // Make the repaired prefix durable before promoting.
                 // Repeating this sync and transaction after a restart is safe.
                 registry.check_lease(config.lease_epoch)?;
-                platform::sync(&file)?;
+                sync_file(registry.as_ref(), &file)?;
                 registry.check_lease(config.lease_epoch)?;
                 registry.promote(config.lease_epoch, seq, end.lsn)?;
                 at(&config, Boundary::RunLogPromoted)?;
@@ -376,7 +376,7 @@ impl Engine {
         }
         // The valid recovered prefix is synced before a caller can depend on it.
         registry.check_lease(config.lease_epoch)?;
-        platform::sync(&file)?;
+        sync_file(registry.as_ref(), &file)?;
         let recovered = Recovered {
             records,
             end: end.lsn,

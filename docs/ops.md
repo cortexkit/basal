@@ -527,7 +527,7 @@ a template with no instances. This preview reads real state on one snapshot,
 but never clears it. The optional manifest `state_epoch` is an integer from
 1 to 2147483647, default 1, and is covered by the version's hash and approval.
 
-The summary is the dry-run trace, including calls and sink writes. Its journal uses an isolated scratch store; live mode dispatches eligible query ops to real hosts and is not a guarantee of no external effects. Its fields are:
+The summary is the dry-run trace, including calls and sink writes. A flow that only events start replays nothing, so it is only checked. Any other dry run's journal uses an isolated scratch store; live mode dispatches eligible query ops to real hosts and is not a guarantee of no external effects. Its fields are:
 ```json
 {"mode":"capture|live","window":"window shape below","partial":"boolean","runs":[{"run_id":"string","trigger_id":"string","trigger":"any","state":"string","result":"any|null","error":{"kind":"string","detail":"string|null"},"ending":"string|null","partial":"boolean","calls":[{"position":"integer","kind":"string","module":"string|null","op":"string|null","args":"any","outcome":"outcome shape below|null","action":"live|captured|local|refused","partial":"boolean","sink?":{"agent":"string","requested":"string|null","cap":"string|null","effective":"string|null","policy":"string"}}],"calls_total":"integer"}]}
 ```

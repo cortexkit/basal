@@ -5,7 +5,8 @@
 //! A dry run never touches the flow's real state. It installs the version
 //! into a scratch store of its own, created for the dry run and deleted
 //! after it, so the runs, the journal and `kv` it writes are the scratch
-//! store's. Its host is a capture host:
+//! store's. A flow that only events start has nothing to replay, so it is only
+//! checked, without a scratch store. The host is a capture host:
 //! - in capture mode (the default, and the only mode before approval) no
 //!   host call is executed. Each one is answered with a journaled rejection
 //!   with code `captured`, so the script sees an error rather than an
@@ -183,6 +184,46 @@ fn failed(e: impl std::fmt::Display) -> DryRunError {
     DryRunError::Failed(e.to_string())
 }
 
+/// The error of a dry run whose install was refused. A refusal that its author
+/// can act on keeps the code that an install gives it.
+fn install_error(e: basal_core::InstallError) -> DryRunError {
+    match e {
+        e @ (basal_core::InstallError::ForeignAgentTarget { .. }
+        | basal_core::InstallError::Manifest(basal_core::manifest::ManifestError::Notice {
+            ..
+        })
+        | basal_core::InstallError::FlowOpNotServed { .. }
+        | basal_core::InstallError::PluginNeedsFonso { .. }
+        | basal_core::InstallError::FlowScopeUnsupported { .. }
+        | basal_core::InstallError::ToolContractUnreadable { .. }
+        | basal_core::InstallError::AudienceIdNotStable { .. }
+        | basal_core::InstallError::UnknownEventHeader { .. }
+        | basal_core::InstallError::UnknownWorkspace(_)
+        | basal_core::InstallError::WorkspaceRegistryUnavailable(_)
+        | basal_core::InstallError::AgentRegistryUnavailable(_)
+        | basal_core::InstallError::UnknownAgent {
+            field: "audience.id",
+            ..
+        }) => DryRunError::InstallRefused(e),
+        other => DryRunError::Invalid(format!("install into the scratch store: {other}")),
+    }
+}
+
+/// The name of the folder of one dry run of this process.
+fn scratch_name(pid: u32, now_ms: i64, n: u64) -> String {
+    format!("dry-{pid}-{now_ms}-{n}")
+}
+
+/// Whether [`scratch_name`] can have made this name.
+pub(crate) fn is_scratch_name(name: &str) -> bool {
+    let parts: Option<(u32, i64, u64)> = name.strip_prefix("dry-").and_then(|rest| {
+        let (pid, rest) = rest.split_once('-')?;
+        let (now_ms, n) = rest.rsplit_once('-')?;
+        Some((pid.parse().ok()?, now_ms.parse().ok()?, n.parse().ok()?))
+    });
+    parts.is_some_and(|(pid, now_ms, n)| scratch_name(pid, now_ms, n) == name)
+}
+
 /// Runs dry runs.
 pub struct DryRunner {
     intake_runtime: Runtime,
@@ -332,17 +373,32 @@ impl DryRunner {
         let (fires, window) = self.fires(&manifest, &request)?;
         Metrics::bump(&self.metrics.dry_runs);
 
-        let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let dir = self.config.scratch_root.join(format!(
-            "dry-{}-{}-{n}",
-            std::process::id(),
-            request.now_ms
-        ));
-        std::fs::create_dir_all(&dir).map_err(failed)?;
-        let outcome = self.run_in(&dir, &manifest, &request, &fires);
-        // The scratch store is the dry run's alone; nothing outlives it.
-        let _ = std::fs::remove_dir_all(&dir);
-        let (runs, warnings) = outcome?;
+        let validation = self.validate(&manifest, &request)?;
+        let warnings = if request.template.is_some() {
+            let mut warnings =
+                basal_core::install::agentless_audience_warnings(&manifest, self.catalog.as_ref());
+            warnings.extend(basal_core::install::protected_root_warnings(&manifest));
+            warnings
+        } else {
+            validation.warnings.clone()
+        };
+        // A flow that only events start has no fires to replay. Everything that
+        // can be wrong with it was checked above, so it needs neither a scratch
+        // store nor a worker.
+        let runs = if fires.is_empty() && manifest.trigger.schedule.is_none() {
+            Vec::new()
+        } else {
+            let dir = self.config.scratch_root.join(scratch_name(
+                std::process::id(),
+                request.now_ms,
+                self.counter.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir_all(&dir).map_err(failed)?;
+            let outcome = self.run_in(&dir, &manifest, &request, &fires, validation);
+            // The scratch store is the dry run's alone; nothing outlives it.
+            let _ = std::fs::remove_dir_all(&dir);
+            outcome?
+        };
         let partial = runs
             .iter()
             .any(|r| r.get("partial").and_then(Value::as_bool) == Some(true));
@@ -512,7 +568,8 @@ impl DryRunner {
         manifest: &Manifest,
         request: &BorrowedRequest<'_>,
         fires: &[(String, Value)],
-    ) -> Result<(Vec<Value>, Vec<basal_core::Warning>), DryRunError> {
+        validation: basal_core::install::Validation,
+    ) -> Result<Vec<Value>, DryRunError> {
         let clock = basal_core::Clock::manual(request.now_ms);
         let host = Arc::new(CaptureHost {
             mode: request.mode,
@@ -549,106 +606,45 @@ impl DryRunner {
         if let Some(projects) = request.template.and_then(|t| t.projects.clone()) {
             rt.pin_project_folders(projects);
         }
-        let install_result = if request.template.is_some() {
-            let validation = basal_core::install::Validation {
-                warnings: Vec::new(),
-                tool_policies: basal_core::classify_cost::snapshot(manifest, self.catalog.as_ref())
-                    .map_err(DryRunError::InstallRefused)?,
-            };
-            // Registration already validated the immutable template. Ordinary
-            // installation rejects `at` schedules and grants for paths that do not
-            // exist yet, but both are valid after binding template parameters.
+        let recorded = if request.template.is_some() {
             // Approve only scratch code: the replay loop supplies each trigger
             // directly, so it needs neither an instance nor a stored schedule.
-            rt.store()
-                .write(|tx| {
-                    let installed = basal_core::install::record(
-                        tx,
-                        manifest,
-                        request.install,
-                        validation,
-                        request.now_ms,
-                    )
-                    .map_err(|e| basal_core::CoreError::Invalid(e.to_string()))?;
-                    tx.execute(
-                        "UPDATE flows SET approved_version=?2,owner=?3 WHERE flow_id=?1",
-                        rusqlite::params![
-                            installed.flow_id,
-                            installed.version,
-                            request.install.author
-                        ],
-                    )?;
-                    tx.execute(
-                        "UPDATE installs SET state='approved',approval_ref='dry-run',approved_at=?3,approval_kind='card' WHERE flow_id=?1 AND version=?2",
-                        rusqlite::params![installed.flow_id, installed.version, request.now_ms],
-                    )?;
-                    Ok(installed)
-                })
-                .map_err(basal_core::InstallError::from)
+            rt.store().write(|tx| {
+                let installed = basal_core::install::record(
+                    tx,
+                    manifest,
+                    request.install,
+                    validation,
+                    request.now_ms,
+                )
+                .map_err(|e| basal_core::CoreError::Invalid(e.to_string()))?;
+                tx.execute(
+                    "UPDATE flows SET approved_version=?2,owner=?3 WHERE flow_id=?1",
+                    rusqlite::params![
+                        installed.flow_id,
+                        installed.version,
+                        request.install.author
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE installs SET state='approved',approval_ref='dry-run',approved_at=?3,approval_kind='card' WHERE flow_id=?1 AND version=?2",
+                    rusqlite::params![installed.flow_id, installed.version, request.now_ms],
+                )?;
+                Ok(installed)
+            })
         } else {
-            // Replay still checks current catalog authority. New manifest
-            // intake and real version history were checked before creating
-            // the scratch store; stored bytes skip current intake policy.
-            let cap = basal_proto::MAX_SCRIPT_BYTES;
-            if request.install.script.len() > cap {
-                return Err(DryRunError::Invalid(format!(
-                    "install into the scratch store: {}",
-                    basal_core::InstallError::ScriptTooLarge {
-                        bytes: request.install.script.len(),
-                        cap,
-                    }
-                )));
-            }
-            basal_core::install::validate_with_policies(
-                manifest,
-                &request.install.author,
-                self.catalog.as_ref(),
-                &self.base.shell_denylist,
-                request.install.loop_override,
-            )
-            .and_then(|validation| {
-                rt.store()
-                    .write(|tx| {
-                        basal_core::install::record(
-                            tx,
-                            manifest,
-                            request.install,
-                            validation,
-                            request.now_ms,
-                        )
-                        .map_err(|e| basal_core::CoreError::Invalid(e.to_string()))
-                    })
-                    .map_err(basal_core::InstallError::from)
+            rt.store().write(|tx| {
+                basal_core::install::record(
+                    tx,
+                    manifest,
+                    request.install,
+                    validation,
+                    request.now_ms,
+                )
+                .map_err(|e| basal_core::CoreError::Invalid(e.to_string()))
             })
         };
-        let installed = install_result.map_err(|e| match e {
-            e @ (basal_core::InstallError::ForeignAgentTarget { .. }
-            | basal_core::InstallError::Manifest(
-                basal_core::manifest::ManifestError::Notice { .. },
-            )
-            | basal_core::InstallError::FlowOpNotServed { .. }
-            | basal_core::InstallError::PluginNeedsFonso { .. }
-            | basal_core::InstallError::FlowScopeUnsupported { .. }
-            | basal_core::InstallError::ToolContractUnreadable { .. }
-            | basal_core::InstallError::AudienceIdNotStable { .. }
-            | basal_core::InstallError::UnknownEventHeader { .. }
-            | basal_core::InstallError::UnknownWorkspace(_)
-            | basal_core::InstallError::WorkspaceRegistryUnavailable(_)
-            | basal_core::InstallError::AgentRegistryUnavailable(_)
-            | basal_core::InstallError::UnknownAgent {
-                field: "audience.id",
-                ..
-            }) => DryRunError::InstallRefused(e),
-            other => DryRunError::Invalid(format!("install into the scratch store: {other}")),
-        })?;
-        let warnings = if request.template.is_some() {
-            let mut warnings =
-                basal_core::install::agentless_audience_warnings(manifest, self.catalog.as_ref());
-            warnings.extend(basal_core::install::protected_root_warnings(manifest));
-            warnings
-        } else {
-            installed.warnings.clone()
-        };
+        let installed = recorded.map_err(|e| install_error(e.into()))?;
         if request.template.is_none() {
             scratch
                 .approve_for_preview(&installed.flow_id, installed.version, &installed.code_hash)
@@ -730,7 +726,47 @@ impl DryRunner {
                 &host,
             ));
         }
-        Ok((runs, warnings))
+        Ok(runs)
+    }
+
+    /// Checks the manifest as an install would, and reads the prices of its
+    /// tools. It needs no store.
+    fn validate(
+        &self,
+        manifest: &Manifest,
+        request: &BorrowedRequest<'_>,
+    ) -> Result<basal_core::install::Validation, DryRunError> {
+        if request.template.is_some() {
+            // Registration already validated the immutable template. Ordinary
+            // installation rejects `at` schedules and grants for paths that do not
+            // exist yet, but both are valid after binding template parameters.
+            return Ok(basal_core::install::Validation {
+                warnings: Vec::new(),
+                tool_policies: basal_core::classify_cost::snapshot(manifest, self.catalog.as_ref())
+                    .map_err(DryRunError::InstallRefused)?,
+            });
+        }
+        // Replay still checks current catalog authority. New manifest intake and
+        // real version history were checked before; stored bytes skip current
+        // intake policy.
+        let cap = basal_proto::MAX_SCRIPT_BYTES;
+        if request.install.script.len() > cap {
+            return Err(DryRunError::Invalid(format!(
+                "install into the scratch store: {}",
+                basal_core::InstallError::ScriptTooLarge {
+                    bytes: request.install.script.len(),
+                    cap,
+                }
+            )));
+        }
+        basal_core::install::validate_with_policies(
+            manifest,
+            &request.install.author,
+            self.catalog.as_ref(),
+            &self.base.shell_denylist,
+            request.install.loop_override,
+        )
+        .map_err(install_error)
     }
 
     fn describe_run(

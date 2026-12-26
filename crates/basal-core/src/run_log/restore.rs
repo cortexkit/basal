@@ -73,7 +73,9 @@ impl<R: LogRecord> RunLog<R> {
     pub fn open_restoring(mut config: Config, store: Arc<Store>) -> Result<(Self, Recovered<R>)> {
         let absent = !config.directory.is_dir();
         platform::mkdir(&config.directory)?;
-        if let Some(parent) = config.directory.parent() {
+        if let Some(parent) = config.directory.parent()
+            && !store.is_disposable()
+        {
             platform::sync_dir(parent)?;
         }
         let lock = Arc::new(platform::DirectoryLock::acquire(

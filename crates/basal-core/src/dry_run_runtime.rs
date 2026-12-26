@@ -43,6 +43,30 @@ impl Drop for ScratchRuntime {
         }
     }
 }
+/// Deletes what a killed process left of its dry runs: the folders directly in
+/// `root` whose name `is_scratch` accepts. Call it at startup, while the lease
+/// on the live store beside `root` proves that no other Basal works there.
+/// Links are never followed: a linked root is left alone, and so is a link in
+/// it, whatever its name.
+pub fn remove_abandoned_scratch(root: &Path, is_scratch: impl Fn(&str) -> bool) {
+    let real = std::fs::symlink_metadata(root).is_ok_and(|root| root.is_dir());
+    let Some(entries) = real.then(|| std::fs::read_dir(root).ok()).flatten() else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // The type of the entry itself, not of what a link points to.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || !entry.file_name().to_str().is_some_and(&is_scratch)
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(error) = std::fs::remove_dir_all(&path) {
+            tracing::warn!(path=%path.display(),%error,"removing an abandoned dry-run scratch directory");
+        }
+    }
+}
+
 impl Runtime {
     /// Creates its own child directory and store. An existing Store is never
     /// accepted, so scratch detail retention cannot be enabled on production.
