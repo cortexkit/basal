@@ -74,10 +74,7 @@ impl Late {
     ) -> Mapped {
         match self {
             Self::NotStarted { reason, detail } => {
-                let message = reason.map_or_else(
-                    || DID_NOT_START.to_owned(),
-                    |reason| format!("{DID_NOT_START}: {reason}"),
-                );
+                let message = why_not_started(reason.as_deref(), detail.as_ref());
                 let mut mapped = Mapped::never_ran(NOT_STARTED, &message);
                 mapped.detail = detail;
                 mapped
@@ -93,7 +90,7 @@ impl Late {
             Self::Reduced(outcome) => Mapped::rejected(
                 Outcome::OutcomeUnknown,
                 "result_reduced",
-                outcome.as_deref().unwrap_or("provider retained no result"),
+                &without_result(outcome.as_deref()),
             ),
             Self::Expired => Mapped::rejected(
                 Outcome::OutcomeUnknown,
@@ -101,6 +98,31 @@ impl Late {
                 "provider result expired before intake",
             ),
         }
+    }
+}
+
+/// The program reads this in its caught error. A reason that isn't known here
+/// is passed on as the provider sent it.
+fn why_not_started(reason: Option<&str>, detail: Option<&Value>) -> String {
+    let consent = detail.and_then(|detail| detail["consent"].as_str());
+    match (reason, consent) {
+        (Some("denied"), _) => "the person said no, so nothing was done".into(),
+        (Some("expired"), _) => "the person didn't answer in time, so nothing was done".into(),
+        (Some("withdrawn"), Some("outdated")) => {
+            "the approval card was out of date, so nothing was done; call again, and the person is asked anew".into()
+        }
+        (Some(reason), _) => format!("{DID_NOT_START}: {reason}"),
+        (None, _) => DID_NOT_START.into(),
+    }
+}
+
+/// How a call ended whose result the provider didn't keep.
+fn without_result(outcome: Option<&str>) -> String {
+    match outcome {
+        Some("ok") => "the call was done, but its result is lost; don't repeat it".into(),
+        Some("error") => "the call was made and failed, and what it said is lost; look before you call again".into(),
+        None | Some("outcome_unknown") => "the result is lost, and the provider can't say whether the call was done; look before you call again".into(),
+        Some(other) => format!("the result is lost, and the provider says only \"{other}\"; look before you call again"),
     }
 }
 

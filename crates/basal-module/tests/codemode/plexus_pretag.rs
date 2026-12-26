@@ -213,12 +213,32 @@ fn not_started_settles_without_resending_and_says_why() {
         .unwrap()
         .remove("detail");
 
-    for (page, reason, consent) in [
-        (no, "denied", Some("denied")),
-        (expiry, "expired", Some("expired")),
-        (outdated, "withdrawn", Some("outdated")),
-        (scope_ended, "scope_ended", Some("scope_ended")),
-        (future, "future_reason", None),
+    for (page, message, consent) in [
+        (
+            no,
+            "the person said no, so nothing was done",
+            Some("denied"),
+        ),
+        (
+            expiry,
+            "the person didn't answer in time, so nothing was done",
+            Some("expired"),
+        ),
+        (
+            outdated,
+            "the approval card was out of date, so nothing was done; call again, and the person is asked anew",
+            Some("outdated"),
+        ),
+        (
+            scope_ended,
+            "provider did not start the call: scope_ended",
+            Some("scope_ended"),
+        ),
+        (
+            future,
+            "provider did not start the call: future_reason",
+            None,
+        ),
     ] {
         let rig = rig("plexus-not-started", false);
         *rig.core.plexus_replay.lock().unwrap() = Some(Provider::new(held_sample!("hold")));
@@ -235,10 +255,7 @@ fn not_started_settles_without_resending_and_says_why() {
         assert_eq!(caught["code"], "not_started");
         assert_eq!(caught["outcome"], "withdrawn");
         assert_eq!(caught["detail"]["consent"].as_str(), consent);
-        assert_eq!(
-            caught["message"],
-            format!("provider did not start the call: {reason}")
-        );
+        assert_eq!(caught["message"], message);
         replay(&rig, |provider| {
             assert_eq!(provider.calls.len(), 1);
             assert!(provider.withdrawals.is_empty());
@@ -266,6 +283,10 @@ fn reduced_result_is_not_a_guarantee_the_call_never_ran() {
     assert_eq!(caught["continued"], true);
     assert_eq!(caught["outcome"], "outcome_unknown");
     assert_eq!(caught["code"], "result_reduced");
+    assert_eq!(
+        caught["message"],
+        "the call was done, but its result is lost; don't repeat it"
+    );
     replay(&rig, |provider| {
         assert_eq!(provider.calls.len(), 1);
         assert_eq!(provider.acks.len(), 1);
