@@ -1528,6 +1528,31 @@ struct ExistingInstance {
     current_version: Option<u32>,
 }
 
+/// A moved copy carries its deadline. Only a finite copy staying at the
+/// version it ran can keep a deadline beyond that version's current limit.
+pub(crate) fn check_moved_lifetime(
+    stored_end: i64,
+    limit: TemplateLifetime,
+    now: i64,
+    same_version: bool,
+) -> Result<(), Refusal> {
+    let TemplateLifetime::Dated(max_ms) = limit else {
+        return Ok(());
+    };
+    let message = match instance_deadline(stored_end) {
+        None => "the instance has no end, but this version requires a finite lifetime",
+        Some(end) if !same_version && end > now.saturating_add(max_ms) => {
+            "the instance's remaining lifetime is longer than this version allows"
+        }
+        Some(_) => return Ok(()),
+    };
+    Err(Refusal {
+        code: "lifetime_too_long",
+        message: Some(message.into()),
+        detail: Value::Null,
+    })
+}
+
 fn requested_end(
     start: InstanceStart<'_>,
     limit: TemplateLifetime,
@@ -1996,10 +2021,18 @@ impl crate::Runtime {
                         || e.end.is_some_and(|at| at <= now)
                         || e.expiry_notified == Some(true)
                 });
-                if let Some(waiting) = waiting
-                    && (existing.is_none() || reopen || !waiting.still(tx)?)
-                {
-                    return reject(refused("not_waiting", Value::Null));
+                if let Some(waiting) = waiting {
+                    let Some(end) = existing.as_ref().and_then(|e| e.end) else {
+                        return reject(refused("not_waiting", Value::Null));
+                    };
+                    if reopen || !waiting.still(tx)? {
+                        return reject(refused("not_waiting", Value::Null));
+                    }
+                    if let Err(error) =
+                        check_moved_lifetime(end, lifetime_limit, now, version == waiting.version)
+                    {
+                        return reject(error.into());
+                    }
                 }
                 let (expiry, extended_for_catch_up) = match requested_end(
                     start,

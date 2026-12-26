@@ -2067,41 +2067,60 @@ pub(crate) fn catalog_version_serves(
     )?)
 }
 
-/// Whether `flow_id` is an instance of a template whose `version` has a file,
-/// folder or repository among its settings. That place can be missing here, or
-/// belong to no project yet, although the code is approved. An instance that ran
-/// then would find nothing and end for good.
-fn has_place_setting(
+enum TemplateMoveBlock {
+    NeedsCheck,
+    Lifetime(waiting::Reason),
+}
+
+/// Reads the lifetime from the locally approved manifest, even if the source
+/// didn't send a hash. Place settings still need the worker's checks: the place
+/// could be missing or belong to no project yet.
+fn template_move_block(
     conn: &Connection,
-    flow_id: &str,
+    pending: &Pending,
     package: &str,
     version: u32,
     from_catalog: bool,
-) -> Result<bool> {
-    use crate::templates::{Parameter, declarations};
+    now: i64,
+) -> Result<Option<TemplateMoveBlock>> {
+    use crate::templates::{Parameter, check_moved_lifetime, declarations, policy};
     let table = if from_catalog {
         "catalog_installs"
     } else {
         "package_versions"
     };
-    let manifest: Option<String> = conn
+    let instance: Option<(i64, Option<String>)> = conn
         .query_row(
             &format!(
-                "SELECT p.manifest FROM {table} p JOIN template_instances t ON t.flow_id=?1
-                 WHERE p.package=?2 AND p.version=?3"
+                "SELECT t.expires_at,p.manifest FROM template_instances t
+                 LEFT JOIN {table} p ON p.package=?2 AND p.version=?3 WHERE t.flow_id=?1"
             ),
-            params![flow_id, package, version],
-            |r| r.get(0),
+            params![pending.flow_id, package, version],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(manifest
-        .and_then(|text| crate::manifest::Manifest::parse_stored(&text).ok())
-        .and_then(|manifest| declarations(&manifest).ok())
-        .is_some_and(|settings| {
-            settings
-                .values()
-                .any(|setting| matches!(setting, Parameter::Path { .. } | Parameter::Repo { .. }))
-        }))
+    let Some((end, manifest)) = instance else {
+        return Ok(None); // A persona-managed copy doesn't have a template lifetime.
+    };
+    let Some(manifest) =
+        manifest.and_then(|text| crate::manifest::Manifest::parse_stored(&text).ok())
+    else {
+        return Ok(Some(TemplateMoveBlock::NeedsCheck));
+    };
+    let Ok(limit) = policy(&manifest).and_then(|policy| policy.lifetime()) else {
+        return Ok(Some(TemplateMoveBlock::NeedsCheck));
+    };
+    if let Err(refusal) = check_moved_lifetime(end, limit, now, version == pending.version) {
+        return Ok(Some(TemplateMoveBlock::Lifetime(waiting::lifetime_reason(
+            refusal,
+        ))));
+    }
+    let requires_check = declarations(&manifest).map_or(true, |settings| {
+        settings
+            .values()
+            .any(|setting| matches!(setting, Parameter::Path { .. } | Parameter::Repo { .. }))
+    });
+    Ok(requires_check.then_some(TemplateMoveBlock::NeedsCheck))
 }
 
 /// Makes pending moved flows due for a check now: all of them (`None`), one
@@ -2439,15 +2458,19 @@ impl crate::Runtime {
                 // A template from the catalog is approved by its installation.
                 let from_catalog = p.package.is_some()
                     && catalog_version_serves(tx, &p.flow_id, p.version, &p.code_hash)?;
+                // A missing source hash says nothing about local approval. A
+                // template still needs the matching local version and approval.
                 let (version, approved) = match &p.package {
                     Some(_) if from_catalog => (p.version, true),
                     Some(package) => tx.query_row(
                         "SELECT f.approved_version,EXISTS(SELECT 1 FROM package_approvals a JOIN package_versions v USING(package,version)
                            WHERE a.package=?1 AND a.version=f.approved_version AND a.state='approved'
-                             AND (a.version<>?2 OR a.code_hash=?3) AND v.code_hash=a.code_hash
+                              AND (a.version<>?2 OR a.code_hash=?3 OR (?5 AND EXISTS(
+                                  SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id)))
+                              AND v.code_hash=a.code_hash
                              AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version))
                          FROM flows f WHERE f.flow_id=?4",
-                        params![package, p.version, p.code_hash.as_slice(), p.flow_id],
+                        params![package, p.version, p.code_hash.as_slice(), p.flow_id, p.code_hash == UNKNOWN_HASH],
                         |row| Ok((row.get::<_, Option<u32>>(0)?.unwrap_or(p.version), row.get::<_, bool>(1)?)),
                     )?,
                     None => tx.query_row(
@@ -2458,16 +2481,13 @@ impl crate::Runtime {
                         |row| Ok((p.version, row.get(0)?)),
                     )?,
                 };
-                // The values that name a place need another module's answer, so
-                // the worker checks them and lets the instance go on.
-                let approved = approved
-                    && !match &p.package {
-                        Some(package) => {
-                            has_place_setting(tx, &p.flow_id, package, version, from_catalog)?
-                        }
-                        None => false,
-                    };
-                if approved {
+                let blocked = match &p.package {
+                    Some(package) if approved => {
+                        template_move_block(tx, &p, package, version, from_catalog, now)?
+                    }
+                    _ => None,
+                };
+                if approved && blocked.is_none() {
                     if p.package.is_some() {
                         crate::packages::materialize_version(tx, &p.flow_id, version, now)?;
                     }
@@ -2482,7 +2502,11 @@ impl crate::Runtime {
                     }
                     report.approved.push(p.flow_id);
                 } else {
-                    end_if_too_late(tx, &p.flow_id, p.since_ms, now)?;
+                    if let Some(TemplateMoveBlock::Lifetime(reason)) = blocked {
+                        waiting::save_reason(tx, &p.flow_id, &reason)?;
+                    } else {
+                        end_if_too_late(tx, &p.flow_id, p.since_ms, now)?;
+                    }
                     // Without `checked_at`, the flow is due for a look by the
                     // worker that asks for approvals. What the last look
                     // found stays the answer until then.

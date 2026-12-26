@@ -238,3 +238,242 @@ fn moved_template_instance_goes_on_with_the_version_that_is_approved_here() {
     b.module.rt.config().clock.advance(60_000);
     assert_eq!(tick(&b), ["2"]);
 }
+
+const DAY: i64 = 24 * HOUR;
+const NO_END: i64 = i64::MAX;
+const MOVED_TEMPLATE: &str = "move-lifetime";
+
+fn approve_lifetime(on: &Computer, version: u32, limit: &str) {
+    let manifest = json!({
+        "id":MOVED_TEMPLATE,"version":version,"purpose":"Test a moved instance's lifetime",
+        "explanation":"It runs on a schedule without other effects.","changes":"Lifetime limit.",
+        "trigger":{"schedule":{"interval":"1h"}},
+        "params":{"item":{"type":"string","max_bytes":100}},
+        "template":{"max_per_agent":1,"max_lifetime":limit}
+    });
+    on.module
+        .rt
+        .register_approved_package_fixture("return 1;", &manifest.to_string())
+        .unwrap();
+}
+
+fn moved_with_lifetime(
+    tag: &str,
+    source_limit: &str,
+    remaining: Option<i64>,
+    paused: bool,
+) -> (Computer, String, i64) {
+    let door = FakeDoor::new();
+    let a = Computer::new(&format!("{tag}-a"), &door);
+    let b = Computer::new(&format!("{tag}-b"), &door);
+    approve_lifetime(&a, 1, source_limit);
+    let id = a
+        .module
+        .rt
+        .instantiate(MOVED_TEMPLATE, 1, AGENT, &json!({"item":"carried"}), "30d")
+        .unwrap()["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    if paused {
+        a.module
+            .handle(
+                &Caller::Operator,
+                "flow.disable",
+                json!({"flow_id":id,"reason":"paused"}),
+            )
+            .unwrap();
+    }
+    move_agent(&door, &a, &b, CUT);
+    assert_eq!(state(&b), HELD);
+    // Seed the carried deadline at the storage boundary so these checks don't
+    // depend on the stream format or on which lifetimes a source can create.
+    let end = remaining.map_or(NO_END, |ms| b.module.rt.config().clock.now_ms() + ms);
+    b.exec(&format!("UPDATE template_instances SET expires_at={end}"));
+    assert_eq!(
+        b.sql("SELECT CAST(code_hash=zeroblob(32) AS TEXT) FROM agent_move_pending"),
+        ["0"]
+    );
+    (b, id, end)
+}
+
+fn assert_lifetime_wait(reason: &agent_move::waiting::Reason, words: &str) {
+    assert_eq!(reason.code, agent_move::waiting::SETTINGS_DONT_FIT);
+    assert!(
+        reason.detail.as_deref().unwrap().contains(words),
+        "{reason:?}"
+    );
+}
+
+fn check_moved_lifetime_table(direct: bool) {
+    let cases = [
+        (None, 1, "until_stopped", None),
+        (None, 1, "30d", Some("finite lifetime")),
+        (Some(90 * DAY), 1, "30d", None),
+        (Some(90 * DAY), 2, "90d", None),
+        (Some(90 * DAY), 2, "30d", Some("remaining lifetime")),
+        (Some(90 * DAY), 2, "until_stopped", None),
+    ];
+    for (row, (remaining, version, limit, refusal)) in cases.into_iter().enumerate() {
+        for unknown_hash in [false, true] {
+            let tag = format!("lifetime-{direct}-{row}-{unknown_hash}");
+            let source_limit = if version == 1 { limit } else { "365d" };
+            let (b, id, end) = moved_with_lifetime(&tag, source_limit, remaining, false);
+            if unknown_hash {
+                b.exec("UPDATE agent_move_pending SET code_hash=zeroblob(32)");
+            }
+            approve_lifetime(&b, version, limit);
+            let rt = &b.module.rt;
+            if direct {
+                if version != 1 {
+                    // Earlier builds could reissue a version but leave the wait in place.
+                    b.exec(
+                        "UPDATE flows SET approved_version=2;
+                            UPDATE template_instances SET current_version=2;
+                            UPDATE schedules SET version=2;",
+                    );
+                }
+                let report = rt.check_moved_flows(Some(&id)).unwrap();
+                if let Some(words) = refusal {
+                    assert_eq!(report.waiting, [&*id], "{tag}");
+                    assert!(report.approved.is_empty(), "{tag}");
+                    assert_lifetime_wait(&rt.waiting_after_move().unwrap()[0].reason, words);
+                } else {
+                    assert_eq!(report.approved, [&*id], "{tag}");
+                    assert!(report.waiting.is_empty(), "{tag}");
+                }
+            } else {
+                let waiting = rt.waiting_after_move().unwrap().remove(0);
+                let reason = rt.resume_moved_instance(&waiting).unwrap();
+                if let Some(words) = refusal {
+                    assert_lifetime_wait(
+                        &reason.unwrap_or_else(|| panic!("started: {tag}")),
+                        words,
+                    );
+                } else {
+                    assert_eq!(reason, None, "{tag}");
+                }
+            }
+            assert_eq!(
+                state(&b),
+                if refusal.is_some() { HELD } else { RUNNING },
+                "{tag}"
+            );
+            assert_eq!(
+                b.sql("SELECT CAST(expires_at AS TEXT) FROM template_instances"),
+                [end.to_string()],
+                "{tag}"
+            );
+            rt.config().clock.advance(HOUR);
+            if refusal.is_some() {
+                assert!(tick(&b).is_empty(), "{tag}");
+                approve_lifetime(
+                    &b,
+                    3,
+                    if remaining.is_none() {
+                        "until_stopped"
+                    } else {
+                        "90d"
+                    },
+                );
+                rt.recheck_moved_flows(None, Some(MOVED_TEMPLATE)).unwrap();
+                assert_eq!(rt.check_due_moved_flows().unwrap().waiting, [&*id]);
+                let waiting = rt.waiting_after_move().unwrap().remove(0);
+                assert_eq!(waiting.due, agent_move::waiting::Due::Now);
+                assert_eq!(rt.resume_moved_instance(&waiting).unwrap(), None, "{tag}");
+                assert_eq!(state(&b), RUNNING, "{tag}");
+                assert_eq!(
+                    b.sql("SELECT CAST(expires_at AS TEXT) FROM template_instances"),
+                    [end.to_string()],
+                    "{tag}"
+                );
+                assert_eq!(tick(&b), ["3"], "{tag}");
+            } else {
+                assert_eq!(tick(&b), [version.to_string()], "{tag}");
+            }
+        }
+    }
+}
+
+#[test]
+fn moved_template_lifetime_is_checked_before_direct_lift() {
+    check_moved_lifetime_table(true);
+}
+
+#[test]
+fn moved_template_lifetime_is_checked_before_reinstantiation() {
+    check_moved_lifetime_table(false);
+}
+
+#[test]
+fn moved_template_without_an_end_stays_listed_and_holds_its_slot_while_waiting() {
+    let (b, id, _) = moved_with_lifetime("no-template", "until_stopped", None, false);
+    let rt = &b.module.rt;
+    b.exec("UPDATE agent_move_pending SET code_hash=zeroblob(32)");
+    let report = rt.check_moved_flows(Some(&id)).unwrap();
+    assert_eq!(report.waiting, [&*id]);
+    assert!(report.approved.is_empty());
+    let waiting = rt.waiting_after_move().unwrap().remove(0);
+    assert_eq!(
+        rt.resume_moved_instance(&waiting).unwrap().unwrap().code,
+        agent_move::waiting::PACKAGE_MISSING
+    );
+    let listed = b
+        .module
+        .handle(&b.agent(), "flow.list", json!({"flow_ids":[id]}))
+        .unwrap();
+    assert_eq!(listed["flows"][0]["flow_id"], id);
+    rt.config().clock.advance(HOUR);
+    assert!(tick(&b).is_empty());
+
+    approve_lifetime(&b, 2, "30d");
+    let reason = rt.resume_moved_instance(&waiting).unwrap().unwrap();
+    assert_lifetime_wait(&reason, "finite lifetime");
+    let other = || rt.instantiate(MOVED_TEMPLATE, 2, AGENT, &json!({"item":"other"}), "1d");
+    let Err(basal_core::templates::TemplateError::Refused(refusal)) = other() else {
+        panic!("the waiting instance must hold its slot");
+    };
+    assert_eq!(refusal.code, "instance_limit_reached");
+    assert_eq!(state(&b), HELD);
+    assert_eq!(rt.end_instance(&id).unwrap()["ended"], true);
+    assert!(rt.waiting_after_move().unwrap().is_empty());
+    assert!(
+        other().is_ok(),
+        "ending the waiting instance releases its slot"
+    );
+}
+
+#[test]
+fn moved_template_without_an_end_can_be_ended_before_its_template_is_installed() {
+    let (b, id, _) = moved_with_lifetime("end-no-template", "until_stopped", None, false);
+    let rt = &b.module.rt;
+    assert_eq!(rt.end_instance(&id).unwrap()["ended"], true);
+    assert!(rt.waiting_after_move().unwrap().is_empty());
+}
+
+#[test]
+fn moved_template_without_an_end_stays_paused_after_a_lifetime_recheck() {
+    for direct in [true, false] {
+        let tag = format!("lifetime-paused-{direct}");
+        let (b, id, end) = moved_with_lifetime(&tag, "until_stopped", None, true);
+        let version = if direct { 1 } else { 2 };
+        approve_lifetime(&b, version, "until_stopped");
+        let rt = &b.module.rt;
+        rt.recheck_moved_flows(None, Some(MOVED_TEMPLATE)).unwrap();
+        let report = rt.check_due_moved_flows().unwrap();
+        if direct {
+            assert_eq!(report.approved, [&*id]);
+        } else {
+            assert_eq!(report.waiting, [&*id]);
+            let waiting = rt.waiting_after_move().unwrap().remove(0);
+            assert_eq!(rt.resume_moved_instance(&waiting).unwrap(), None);
+        }
+        assert_eq!(state(&b), "disabled:operator:operator:paused:disabled:0");
+        assert_eq!(
+            b.sql("SELECT CAST(expires_at AS TEXT) FROM template_instances"),
+            [end.to_string()]
+        );
+        rt.config().clock.advance(HOUR);
+        assert!(tick(&b).is_empty());
+    }
+}

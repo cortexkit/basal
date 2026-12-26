@@ -242,6 +242,22 @@ impl LastCheck {
     }
 }
 
+/// Records the reason without forgetting whether the agent was already told.
+pub(super) fn save_reason(conn: &Connection, flow_id: &str, reason: &Reason) -> Result<()> {
+    let text: Option<String> = conn.query_row(
+        "SELECT last_check FROM agent_move_pending WHERE flow_id=?1",
+        [flow_id],
+        |r| r.get(0),
+    )?;
+    LastCheck {
+        code: Some(reason.code.clone()),
+        detail: reason.detail.clone(),
+        module: reason.module.clone(),
+        told: LastCheck::read(text.as_deref()).told,
+    }
+    .write(conn, flow_id)
+}
+
 /// What Basal can do for a waiting flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Due {
@@ -558,6 +574,10 @@ pub(crate) fn unasked(
         .optional()?)
 }
 
+pub(super) fn lifetime_reason(refusal: Refusal) -> Reason {
+    Reason::new(SETTINGS_DONT_FIT, refusal.message)
+}
+
 /// What a refused `flow.instantiate` says about an instance of `package`.
 fn refused(package: &str, refusal: Refusal) -> Option<Reason> {
     let missing = || Reason::new(PACKAGE_MISSING, Some(package.to_owned()));
@@ -573,6 +593,7 @@ fn refused(package: &str, refusal: Refusal) -> Option<Reason> {
         | "version_revoked"
         | "secrets_require_flow_install"
         | "notice_grant_invalid" => missing(),
+        "lifetime_too_long" => lifetime_reason(refusal),
         "param_unknown"
         | "param_missing"
         | "param_out_of_bounds"
@@ -634,18 +655,7 @@ impl crate::Runtime {
     pub fn end_look(&self, moved: &Waiting, reason: &Reason) -> Result<()> {
         self.store().write(|tx| {
             if moved.still(tx)? {
-                let text: Option<String> = tx.query_row(
-                    "SELECT last_check FROM agent_move_pending WHERE flow_id=?1",
-                    [&moved.flow_id],
-                    |r| r.get(0),
-                )?;
-                LastCheck {
-                    code: Some(reason.code.clone()),
-                    detail: reason.detail.clone(),
-                    module: reason.module.clone(),
-                    told: LastCheck::read(text.as_deref()).told,
-                }
-                .write(tx, &moved.flow_id)?;
+                save_reason(tx, &moved.flow_id, reason)?;
             }
             Ok(())
         })
