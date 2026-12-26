@@ -387,6 +387,11 @@ pub(crate) fn offer_with(
         report.duplicate += 1;
         return Ok(());
     }
+    // Queued behind a waiting notice, this one would run after all if the
+    // expired instance is renewed.
+    if crate::templates::expired(tx, flow, ctx.now_ms)? {
+        return Ok(());
+    }
     // Existing waiting notices must not be overtaken by a newer arrival.
     let queued: usize = tx
         .prepare_cached("SELECT COUNT(*) FROM event_receipts WHERE flow_id=?1 AND state='backlog'")?

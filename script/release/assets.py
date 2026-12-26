@@ -454,7 +454,11 @@ def tested_run(args):
     """
     validate_revision(args.revision)
     actions = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions"
-    artifacts = github(f"{actions}/artifacts?name=release-assets&per_page=100")["artifacts"]
+    artifacts, page = [], 0
+    # A page that isn't full is the last one.
+    while len(artifacts) == page * 100:
+        page += 1
+        artifacts += github(f"{actions}/artifacts?name=release-assets&per_page=100&page={page}")["artifacts"]
     ids = {
         artifact["workflow_run"]["id"]
         for artifact in artifacts

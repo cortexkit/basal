@@ -646,6 +646,110 @@ fn describe_names_one_agent_ref_and_one_agent_store() {
     );
 }
 
+/// A provider can send an event again after the move, long after its run.
+#[test]
+fn a_trigger_that_ran_before_the_move_does_not_run_again_after_it() {
+    use basal_core::Admission;
+    use basal_proto::JsonText;
+
+    let door = FakeDoor::new();
+    let a = Computer::new("trigger-a", &door);
+    let b = Computer::new("trigger-b", &door);
+    let (alpha, _) = a.seed();
+    move_agent(&door, &a, &b, CUT);
+    let rt = &b.module.rt;
+    rt.approve("f-alpha", 1, &alpha, "receiver-card").unwrap();
+    assert_eq!(
+        rt.admit_trigger("f-alpha", "t1", JsonText::null()).unwrap(),
+        Admission::Tombstoned {
+            run_id: "run-a-1".into()
+        }
+    );
+    assert!(matches!(
+        rt.admit_trigger("f-alpha", "t2", JsonText::null()).unwrap(),
+        Admission::Admitted { .. }
+    ));
+}
+
+/// Gives the agent a copy of a Catalog flow that has stored a value.
+fn catalog_copy(a: &Computer) -> String {
+    let id = basal_core::packages::instance_id("counter", AGENT);
+    a.exec(&format!(
+        "INSERT INTO flows(flow_id,owner,package,created_at) VALUES ('{id}','{AGENT}','counter',1);
+         INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,event_seq,kv_epoch)
+           VALUES ('{id}','counter','{AGENT}','on',1,1,1);
+         INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES ('{id}','count','42',2,1);"
+    ));
+    id
+}
+
+#[test]
+fn a_catalog_copy_whose_package_is_missing_here_is_counted_as_lost() {
+    use basal_host::test_support::logs::CapturedLogs;
+
+    const LOST: &str = "a moved catalog copy was dropped";
+    for (tag, installed_at_import, removed_later) in [
+        ("missing", false, false),
+        ("installed", true, false),
+        ("removed", true, true),
+    ] {
+        let door = FakeDoor::new();
+        let a = Computer::new(&format!("copy-{tag}-a"), &door);
+        let b = Computer::new(&format!("copy-{tag}-b"), &door);
+        a.flow("f-alpha");
+        let id = catalog_copy(&a);
+        if installed_at_import {
+            b.exec(
+                "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+                 VALUES ('counter',1,'counter','fixture',zeroblob(32),'return 1;','{}',1,'{}',1,1)",
+            );
+        }
+        let prepared = a.sample("source", "agent_data.prepare", CUT).unwrap();
+        a.sample("source", "agent_data.export", CUT).unwrap();
+        seal(&door, CUT, &prepared);
+        let imported = b.sample("receiver", "agent_data.import", CUT).unwrap();
+        assert_eq!(
+            imported["items"][0].get("dropped"),
+            (!installed_at_import)
+                .then(|| json!({"catalog_copy": 1}))
+                .as_ref(),
+            "{tag}"
+        );
+        if removed_later {
+            b.exec("UPDATE catalog_installs SET installed=0");
+        }
+        let logs = CapturedLogs::new();
+        assert_eq!(
+            b.sample("receiver", "agent_data.activate", CUT).unwrap(),
+            json!({}),
+            "{tag}"
+        );
+        let warned: Vec<_> = logs
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, fields)| fields.contains(LOST))
+            .cloned()
+            .collect();
+        drop(logs);
+        assert_eq!(
+            warned.len(),
+            usize::from(removed_later),
+            "{tag}: {warned:?}"
+        );
+        if let [(level, fields)] = warned.as_slice() {
+            assert_eq!(*level, tracing::Level::WARN);
+            assert!(fields.contains(&id), "{fields}");
+        }
+        assert_eq!(
+            b.sql("SELECT value FROM kv").is_empty(),
+            !installed_at_import || removed_later,
+            "{tag}"
+        );
+    }
+}
+
 #[test]
 fn a_two_flow_agent_moves_with_kv_history_and_its_queued_events_counted() {
     let door = FakeDoor::new();

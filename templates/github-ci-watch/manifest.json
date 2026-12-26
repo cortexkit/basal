@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "github-ci-watch",
-  "version": 4,
+  "version": 5,
   "title": "GitHub CI failures",
   "purpose": "Watch GitHub CI failures for one Fonso, updating one digest item per run attempt.",
   "explanation": "Tells a Fonso about failed GitHub CI jobs in the repositories and branches it chose. Each failed job is reported at once, gathered into one digest item per run attempt with the Fonso's note and links to the jobs and the run. A failure on the main branch wakes the Fonso; failures on other branches wait for its next wake. When a reported run later turns green, the item says so without waking it. It reads GitHub CI events from Service Connections and keeps a short record of reported jobs so none is reported twice. It writes nothing to GitHub or to any board, and runs until it expires or the Fonso ends it.",
-  "changes": "A clearer name and description. How it runs doesn't change.",
+  "changes": "When a failed job's notice arrives after its run has finished, the job is added to the run's item without waking the Fonso, and the item still says how the run ended. Before, the item went back to looking unfinished.",
   "display": {
     "icon": "circle-check",
     "name": ["CI failures in {repo} on {branch}", "CI failures in {repo}"]

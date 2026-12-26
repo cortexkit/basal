@@ -438,11 +438,17 @@ impl Staged {
             .collect()
     }
 
-    /// Queued events left behind on the source, as the import reply's
-    /// `dropped` map: absent when nothing was left behind.
-    pub fn dropped(&self) -> Option<BTreeMap<String, u64>> {
+    /// What the move loses, as the import reply's `dropped` map: queued events
+    /// left behind on the source, and `lost_copies` catalog copies whose
+    /// package isn't installed on the receiver. Absent when nothing is lost.
+    pub fn dropped(&self, lost_copies: usize) -> Option<BTreeMap<String, u64>> {
         let queued = self.counts.get("queued_event").copied().unwrap_or(0);
-        (queued > 0).then(|| BTreeMap::from([("queued_event".to_owned(), queued)]))
+        let mut dropped = BTreeMap::from([
+            ("queued_event".to_owned(), queued),
+            ("catalog_copy".to_owned(), lost_copies as u64),
+        ]);
+        dropped.retain(|_, n| *n > 0);
+        (!dropped.is_empty()).then_some(dropped)
     }
 }
 

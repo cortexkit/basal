@@ -578,10 +578,10 @@ impl RunAdmission {
     /// flow's arrival order, using the same new-path admission transaction.
     pub fn drain_event_backlog(&self, ctx: &AdmitContext) -> Result<usize> {
         let pending = self.store.read(|c| {
-            Ok(c.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))",
-            )?.query_row(
-                [],
+            Ok(c.prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND (f.state='enabled' OR {ENDED}) AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))",
+            ))?.query_row(
+                [ctx.now_ms],
                 |r| r.get::<_, bool>(0),
             )?)
         })?;
@@ -589,6 +589,19 @@ impl RunAdmission {
             return Ok(0);
         }
         self.batch(|tx| {
+            // An event that waits for an ended instance can never run. Left in
+            // the queue it would hold back later ones, and run after all if
+            // the instance is renewed.
+            tx.execute(
+                &format!(
+                    "UPDATE event_receipts SET state='refused' WHERE rowid IN (
+                         SELECT e.rowid FROM event_receipts e JOIN flows f USING(flow_id)
+                         WHERE e.state='backlog' AND {ENDED}
+                           AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows)
+                         LIMIT ?2)"
+                ),
+                params![ctx.now_ms, crate::store::sqlite_integer(DRAIN_ROWS)?],
+            )?;
             let mut blocked = BTreeSet::new();
             let mut admitted = 0;
             let mut settled = 0;
@@ -597,8 +610,12 @@ impl RunAdmission {
             // other flow. Both limits keep this transaction short.
             for _ in 0..DRAIN_ROUNDS {
                 let known = blocked.len();
+                // Rows are numbered as they arrive. `received_at` can't order
+                // them, because the clock can be put back between two events.
+                // The `+` keeps SQLite on the index of waiting rows instead of
+                // a walk through every receipt in rowid order.
                 let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(
-                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows) AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY e.received_at,e.rowid LIMIT ?2"
+                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows) AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY +e.rowid LIMIT ?2"
                 )?.query_map(params![serde_json::json!(blocked).to_string(), crate::store::sqlite_integer(DRAIN_ROWS)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
                 let more = pending.len() == DRAIN_ROWS;
                 for (rowid, flow, encoded, first) in pending {
@@ -637,6 +654,10 @@ impl RunAdmission {
         })
     }
 }
+
+/// A SQL condition on the flow `f`: it is an instance that was removed or has
+/// expired at `?1`.
+const ENDED: &str = "(f.removed=1 OR EXISTS(SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id AND t.expires_at<=?1))";
 
 /// Waiting events read at a time by [`RunAdmission::drain_event_backlog`], and
 /// about the most one pass settles.

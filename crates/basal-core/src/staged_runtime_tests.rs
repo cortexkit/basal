@@ -1466,6 +1466,126 @@ fn consecutive_runs_each_keep_their_own_dollar_cap() {
 }
 
 #[test]
+fn a_model_call_may_spend_exactly_what_is_left_of_the_budget() {
+    // The run's own cap leaves one cent, then the rolling cap of the flow.
+    for (id, cap, runs) in [
+        (
+            "per-run",
+            json!({"per_run":0.1,"usd":100.0,"window":"1d"}),
+            1,
+        ),
+        ("window", json!({"per_run":0.1,"usd":0.1,"window":"1d"}), 2),
+    ] {
+        let f = Fixture::new(false);
+        f.install(
+            id,
+            1,
+            json!({"ops":[{"module":"test","op":"classify"}],"model_cost_usd":cap}),
+        );
+        for cost in ["0.09", "0.01"] {
+            f.host
+                .replies
+                .lock()
+                .unwrap()
+                .push_back(HostOutcome::fulfilled(
+                    JsonText::new(format!("{{\"cost_usd\":{cost}}}")).unwrap(),
+                ));
+        }
+        let ask = |position| {
+            [
+                op(position, "classify", json!({})),
+                WorkerMessage::Blocked {
+                    awaiting: vec![position],
+                },
+            ]
+        };
+        // The last call finds nothing left.
+        let scripts = if runs == 1 {
+            vec![[ask(0), ask(1), ask(2)].concat()]
+        } else {
+            vec![ask(0).to_vec(), [ask(0), ask(1)].concat()]
+        };
+        for (n, mut script) in scripts.into_iter().enumerate() {
+            let run = f.admit(id, &format!("run-{n}"));
+            script.push(finished());
+            assert!(matches!(
+                f.rt.activate(&run, &mut ScriptedWorker::new(script))
+                    .unwrap(),
+                ActivationEnd::Succeeded { .. }
+            ));
+        }
+        let ceilings: Vec<Value> = f
+            .host
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|sent| {
+                serde_json::from_str::<Value>(sent.args.as_str()).unwrap()["max_cost_usd"].clone()
+            })
+            .collect();
+        assert_eq!(ceilings, [json!(0.1), json!(0.01)], "{id}");
+    }
+}
+
+#[test]
+fn a_settled_model_call_keeps_its_cost_and_not_its_input() {
+    const INPUT: &str = "text a flow sent to a model";
+    let f = Fixture::new(false);
+    f.install("private",1,json!({"ops":[{"module":"test","op":"classify"}],"model_cost_usd":{"per_run":1.0,"usd":100.0,"window":"1d"}}));
+    let id = f.admit("private", "first");
+    let mut worker = ScriptedWorker::new(vec![
+        op(0, "classify", json!({"prompt":INPUT})),
+        WorkerMessage::Blocked { awaiting: vec![0] },
+        finished(),
+    ]);
+    f.rt.activate(&id, &mut worker).unwrap();
+    assert!(
+        f.host.sent.lock().unwrap()[0].args.as_str().contains(INPUT),
+        "the model got the text"
+    );
+    let ledger = |f: &Fixture| -> Vec<(f64, String)> {
+        f.rt.store()
+            .read(|c| {
+                Ok(c.prepare(
+                    "SELECT COALESCE(charged,-1.0),args FROM classify_costs ORDER BY position",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    };
+    assert_eq!(ledger(&f), [(0.9, "{}".to_owned())]);
+
+    // Rows of an earlier build: a settled call, and one whose outcome is open.
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO classify_costs(kind,run_id,position,flow_id,created_at,reserved,charged,args)
+                 VALUES ('flow','old',1,'private',1,0.5,0.4,?1),('flow','old',2,'private',1,0.5,NULL,?1)",
+                [json!({"prompt":INPUT}).to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let f = f.restart();
+    let open = json!({"prompt":INPUT}).to_string();
+    assert_eq!(
+        ledger(&f),
+        [(0.9, "{}".to_owned()), (0.4, "{}".to_owned()), (-1.0, open)]
+    );
+    f.rt.store()
+        .write(|tx| {
+            crate::classify_cost::settle(tx, "flow", "old", 2, Some(&json!({"cost_usd":0.3})), None)
+        })
+        .unwrap();
+    assert_eq!(ledger(&f)[2], (0.3, "{}".to_owned()));
+    let end = f.clock.now_ms();
+    assert_eq!(f.rt.prune(end + 1, 0).unwrap().pruned, [id]);
+    assert_eq!(ledger(&f)[0], (0.9, "{}".to_owned()));
+}
+
+#[test]
 fn second_close_returns_while_the_first_is_parked_in_the_committer() {
     use std::sync::mpsc;
 

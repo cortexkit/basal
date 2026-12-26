@@ -1457,7 +1457,10 @@ impl crate::Runtime {
                     }
                 }
                 let created = existing.is_none() || existing.as_ref().is_some_and(|e| e.3);
-                let on_create = created && effective_manifest.trigger.on_create == Some(true);
+                // An expired instance starts over too: whatever its setup
+                // arranged elsewhere may have ended with the old lifetime.
+                let on_create =
+                    (created || reopen) && effective_manifest.trigger.on_create == Some(true);
                 if on_create {
                     // A refused run must leave neither a new instance nor a reopened one.
                     tx.execute_batch("SAVEPOINT template_creation")?;

@@ -1798,11 +1798,15 @@ impl Driver {
             };
             let call = tool.call.clone();
             let mapped = match answer {
-                held::Withdrawal::NotRun => Mapped::rejected(
-                    Outcome::Withdrawn,
-                    PERSON_NOT_ANSWERED,
-                    "the person hasn't answered yet, and nothing was done; go on without it, or call again later",
-                ),
+                held::Withdrawal::NotRun => Mapped {
+                    // Nothing ran, so a model call gives its reservation back.
+                    unsent: true,
+                    ..Mapped::rejected(
+                        Outcome::Withdrawn,
+                        PERSON_NOT_ANSWERED,
+                        "the person hasn't answered yet, and nothing was done; go on without it, or call again later",
+                    )
+                },
                 held::Withdrawal::Completed(result) => {
                     let format = self.result_format(&call);
                     let late = held::Late::Reply(held::decode(result, format.as_ref()));

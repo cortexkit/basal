@@ -27,12 +27,16 @@ fn segment(root: &std::path::Path, epoch: u64, sequence: u64) -> PathBuf {
 
 fn finish(f: &Fixture, trigger: &str) -> String {
     let id = f.admit("finished", trigger);
+    succeed(f, &id);
+    id
+}
+
+fn succeed(f: &Fixture, id: &str) {
     let mut worker = ScriptedWorker::new(vec![finished()]);
     assert!(matches!(
-        f.rt.activate(&id, &mut worker).unwrap(),
+        f.rt.activate(id, &mut worker).unwrap(),
         ActivationEnd::Succeeded { .. }
     ));
-    id
 }
 
 fn seal(rt: &Runtime) -> u64 {
@@ -234,8 +238,9 @@ fn retention_checkpoints_a_live_run_before_reclaiming_the_finished_prefix() {
 
 /// An agent that left this computer and comes back without its flows, or with
 /// flows from an older archive, takes the histories of its runs here away while
-/// the run log may still hold those runs. The trigger tombstone written when a
-/// run ended is then the only proof that it did, so the log can be reclaimed.
+/// the run log may still hold those runs. The tombstone written when a run ended
+/// is then the only proof that it did, so the log can be reclaimed. A second run
+/// of the same trigger needs one too, although it made no call.
 #[test]
 fn a_move_that_drops_finished_histories_does_not_stop_log_reclaim() {
     const AGENT: &str = "agent_mover";
@@ -249,7 +254,12 @@ fn a_move_that_drops_finished_histories_does_not_stop_log_reclaim() {
         })
         .unwrap();
     let id = finish(&f, "before-the-move");
-    let sequence = seal(&f.rt);
+    let mut sealed = vec![seal(&f.rt)];
+    let retry = f.rt.retrigger(&id).unwrap();
+    succeed(&f, retry.run_id().unwrap());
+    sealed.push(seal(&f.rt));
+    finish(&f, "after-the-retry");
+    sealed.push(seal(&f.rt));
     let active = log(&f.rt).synced_lsn().sequence;
     let now = f.clock.now_ms();
     store
@@ -270,5 +280,7 @@ fn a_move_that_drops_finished_histories_does_not_stop_log_reclaim() {
     f.rt.enforce_deadlines().unwrap();
     let after = floor(&f.rt);
     assert_eq!(after.first_retained, active);
-    assert!(!segment(&f.root, after.log_epoch, sequence).exists());
+    for sequence in sealed {
+        assert!(!segment(&f.root, after.log_epoch, sequence).exists());
+    }
 }

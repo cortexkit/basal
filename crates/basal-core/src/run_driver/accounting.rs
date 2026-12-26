@@ -34,6 +34,15 @@ fn add(a: u64, b: u64) -> Result<u64> {
         .ok_or_else(|| CoreError::Invalid("accounting overflow".into()))
 }
 
+/// A summed dollar amount of the ledger in microdollars, rounded up.
+pub(crate) fn micros(dollars: f64) -> Result<u64> {
+    let micros = dollars * 1_000_000.0;
+    if !micros.is_finite() || micros < 0.0 || micros > u64::MAX as f64 {
+        return Err(CoreError::Corrupt("invalid dollar accounting".into()));
+    }
+    Ok(micros.ceil() as u64)
+}
+
 pub(crate) fn rows(state: &State, budgets: &Budgets) -> Result<Vec<Reservation>> {
     if budgets.dispatch_window_ms <= 0 {
         return Err(CoreError::Invalid(
@@ -95,10 +104,7 @@ pub(super) fn check(
 ) -> Result<()> {
     let dollars = |run: &str| -> Result<u64> {
         let n: f64 = conn.query_row("SELECT COALESCE(SUM(COALESCE(charged,reserved)),0) FROM classify_costs WHERE kind='flow' AND run_id=?1", [run], |r| r.get(0))?;
-        if !n.is_finite() || n < 0.0 || n * 1_000_000.0 > u64::MAX as f64 {
-            return Err(CoreError::Corrupt("invalid dollar accounting".into()));
-        }
-        Ok((n * 1_000_000.0).ceil() as u64)
+        micros(n)
     };
     let cost = proposed
         .iter()
@@ -116,10 +122,7 @@ pub(super) fn check(
             .chain(proposed)
             .filter(|r| r.window.0.starts_with("cost:") && r.audit_at > floor)
             .try_fold(0, |n, r| add(n, r.amount))?;
-        if !committed.is_finite() || committed < 0.0 || committed * 1_000_000.0 > u64::MAX as f64 {
-            return Err(CoreError::Corrupt("invalid dollar accounting".into()));
-        }
-        if add((committed * 1_000_000.0).ceil() as u64, pending)? > cap {
+        if add(micros(committed)?, pending)? > cap {
             return Err(CoreError::Invalid("cost window budget exhausted".into()));
         }
     }
@@ -256,7 +259,14 @@ fn fold_cost(
     {
         return Ok(());
     }
+    // Only an unsettled call may still need its input. Kept with a settled one,
+    // the text a flow sent to a model would outlive the run's history.
+    let args = if settled {
+        "{}"
+    } else {
+        intent.frozen_request.as_str()
+    };
     tx.execute("INSERT INTO classify_costs(kind,flow_id,run_id,position,created_at,reserved,charged,args) VALUES('flow',?1,?2,?3,?4,?5,?6,?7)",
-        params![flow, id, integer(intent.call.position)?, created_at, reservation.cost_micros as f64 / 1_000_000.0, if settled { Some(cost.unwrap_or(reservation.cost_micros) as f64 / 1_000_000.0) } else { None }, intent.frozen_request.as_str()])?;
+        params![flow, id, integer(intent.call.position)?, created_at, reservation.cost_micros as f64 / 1_000_000.0, if settled { Some(cost.unwrap_or(reservation.cost_micros) as f64 / 1_000_000.0) } else { None }, args])?;
     Ok(())
 }

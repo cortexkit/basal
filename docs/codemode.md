@@ -485,7 +485,8 @@ what the program reads:
 | The call was done after all | Its result |
 | It can't say | An error with `code: "outcome_unknown"`: look before calling again |
 
-A program can catch the error and go on with the rest. A later call that needs a
+A model call that never ran costs nothing; one the provider can't speak for keeps
+its reserved cost. A program can catch the error and go on with the rest. A later call that needs a
 person ends the same way at once. The provider may leave the question open for the
 person; a yes then counts for the next call, if the provider keeps it. Runs before
 this rule ended with the status `budget_exhausted:person_wait`.

@@ -541,6 +541,16 @@ impl Pool {
         let (id, process, activations, source) = taken;
         {
             let mut state = self.lock();
+            // The lock was free while the worker started. A stop in between
+            // did not see this one, so it must not be handed out.
+            if state.stopped {
+                state.live = state.live.saturating_sub(1);
+                drop(state);
+                drop(process);
+                self.shared.cond.notify_all();
+                self.shared.changed();
+                return Err(PoolError::Stopped);
+            }
             state.busy.insert(
                 id,
                 Busy {

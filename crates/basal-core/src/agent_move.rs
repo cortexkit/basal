@@ -1168,11 +1168,7 @@ fn write_catalog_copy(
 ) -> rusqlite::Result<bool> {
     let id = copy["flow_id"].as_str();
     let package = copy["package"].as_str();
-    let active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND installed=1)",
-        [package],
-        |r| r.get(0),
-    )?;
+    let active = package_installed(tx, package)?;
     let removed_by = (!active).then_some("catalog");
     let kv_epoch = copy["kv_epoch"].as_i64().filter(|_| active);
     tx.execute(
@@ -1227,6 +1223,28 @@ fn write_catalog_copy(
             disabled_at, made_by, now, removed_by],
     )?;
     Ok(active)
+}
+
+/// Whether the catalog has `package` installed here, so that a copy of it can
+/// be taken over by a later ensure.
+fn package_installed(conn: &Connection, package: Option<&str>) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND installed=1)",
+        [package],
+        |r| r.get(0),
+    )
+}
+
+/// The flow ids of the carried catalog copies whose package isn't installed on
+/// this computer. [`activate`] ends each of them and doesn't keep its values.
+pub fn copies_without_package(conn: &Connection, staged: &Staged) -> Result<Vec<String>> {
+    let mut lost = Vec::new();
+    for copy in staged.of_kind("catalog_copy") {
+        if !package_installed(conn, copy["package"].as_str())? {
+            lost.extend(copy["flow_id"].as_str().map(str::to_owned));
+        }
+    }
+    Ok(lost)
 }
 
 /// Writes a decoded stream as the agent's flows on this computer, in the
@@ -1602,6 +1620,16 @@ fn write_staged(
         };
         let run_id = record["run_id"].as_str().unwrap_or_default().to_owned();
         highest_admit_seq = highest_admit_seq.max(record["admit_seq"].as_i64().unwrap_or(0));
+        // Admission looks for a trigger's tombstone, not for its history. A
+        // provider can send an event again after the move, and without the
+        // tombstone this computer would run it a second time.
+        crate::run_retention::tombstone_trigger(
+            tx,
+            record["flow_id"].as_str().unwrap_or_default(),
+            record["trigger_id"].as_str().unwrap_or_default(),
+            &run_id,
+            record["ended_at"].as_i64().unwrap_or(now_ms),
+        )?;
         // A run id embeds the store that admitted it, so one already here
         // is the same run: keep the copy this computer has. Any other row
         // the store refuses is a fault in the moved data, never skipped.

@@ -12,7 +12,9 @@ use std::sync::{atomic::AtomicBool, mpsc};
 use std::time::{Duration, Instant};
 
 use basal_core::{Boundary, Hooks, RunState, Step};
-use basal_module::pool::{Binding, EndReason, Pool, PoolConfig, ProcessSpawner, Source, Spawn};
+use basal_module::pool::{
+    Binding, EndReason, Pool, PoolConfig, PoolError, ProcessSpawner, Source, Spawn,
+};
 use basal_module::process::{SpawnError, WorkerProcess};
 use basal_testkit::harness::wait_until;
 use common::{
@@ -560,6 +562,46 @@ fn one_flow_worker_splits_and_takes_back_its_writer_twice() {
     assert_eq!(workers.len(), 2);
     assert_eq!(workers[0], workers[1]);
     pool.stop();
+}
+
+/// A slow launch belongs to neither the idle nor the busy workers, so a stop
+/// can't see it. The worker must end once it has started.
+#[test]
+fn a_worker_that_starts_while_the_pool_stops_is_not_handed_out() {
+    let mut config = pool_config(&Options::with_worker());
+    config.warm_spares = 0;
+    let (gate, requested) = GatedSpawner::new(&config);
+    let spawner = Arc::new(RecordedSpawner {
+        inner: gate.clone(),
+        pids: Mutex::new(Vec::new()),
+    });
+    let pool = Pool::new(
+        config,
+        spawner.clone(),
+        basal_core::Clock::manual(T0),
+        Arc::default(),
+    );
+    std::thread::scope(|scope| {
+        let acquired = scope.spawn(|| pool.acquire(Binding::Flow("late".into())));
+        requested.recv_timeout(WAIT).expect("a spawn was asked for");
+        pool.stop();
+        gate.release(1);
+        let acquired = acquired.join().unwrap();
+        assert!(matches!(acquired, Err(PoolError::Stopped)));
+    });
+    assert!(pool.handouts().is_empty());
+    let stats = pool.stats();
+    assert_eq!((stats.live, stats.busy), (0, 0));
+    let pids = spawner.pids.lock().unwrap().clone();
+    assert_eq!(pids.len(), 1, "the worker did start");
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pids[0]).unwrap();
+        // SAFETY: the pid was a direct child of this test, which either still
+        // waits to be reaped here or is gone.
+        let left = unsafe { libc::waitpid(pid, &mut 0, libc::WNOHANG) };
+        assert_eq!(left, -1, "the worker is already killed and reaped");
+    }
 }
 
 #[test]

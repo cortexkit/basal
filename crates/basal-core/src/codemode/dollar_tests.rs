@@ -372,6 +372,10 @@ fn program_classify_refusal_charges_by_the_spend_marker_in_its_detail() {
 }
 
 fn complete_fixture() -> Fixture {
+    complete_fixture_until(100_000)
+}
+
+fn complete_fixture_until(deadline: i64) -> Fixture {
     let f = Fixture::new();
     let catalog = parse(include_str!(
         "../../../../test-vectors/llm-complete-v1/tool-result-v1/catalog.ok.json"
@@ -407,7 +411,7 @@ fn complete_fixture() -> Fixture {
             model_cost_usd: 0.25,
             ..Limits::default()
         },
-        100_000,
+        deadline,
     );
     assert!(matches!(
         f.parent.recv_timeout(TIMEOUT).unwrap(),
@@ -438,6 +442,63 @@ fn program_complete_caps_dispatch_and_charges_the_reported_cost() {
     f.finish("null");
     assert_eq!(f.terminal()["budgets"]["model_cost_usd"]["spent"], 0.0105);
     f.cleanup(false);
+}
+
+/// A model call can wait for a person. If nobody answers and the provider says
+/// it never ran, its money is there for the next call; if the provider can't
+/// say, the money stays spent.
+#[test]
+fn a_model_call_nobody_answered_costs_nothing_only_if_it_never_ran() {
+    for (answer, code, charged) in [
+        (json!({"answer":"withdrawn"}), "person_not_answered", 0.0),
+        (
+            json!({"answer":"already_started","outcome":"unknown"}),
+            "outcome_unknown",
+            0.10,
+        ),
+    ] {
+        let near = |value: &Value, expected: f64| {
+            assert!(
+                (value.as_f64().unwrap() - expected).abs() < 1e-9,
+                "{code}: {value}"
+            );
+        };
+        let f = complete_fixture_until(FAR_DEADLINE);
+        f.host.custody_controlled.store(true, Ordering::SeqCst);
+        f.issue(0, "llm_complete", complete_input(0.10));
+        let held = f.attempt();
+        let handled = f.block_handled();
+        f.worker
+            .send(WorkerMessage::Blocked { awaiting: vec![0] })
+            .unwrap();
+        handled.recv_timeout(TIMEOUT).unwrap();
+        held.reply.send(Ok(held_reply())).unwrap();
+        let pull = f.custody_attempt("late_results");
+        f.clock.set(600_100);
+        f.custody_attempt("tool.withdraw")
+            .reply
+            .send(Ok(answer))
+            .unwrap();
+        let error = parse(f.delivery().value.as_str()).unwrap();
+        assert_eq!(error["code"], code);
+
+        f.issue(1, "llm_complete", complete_input(1.0));
+        let next = f.attempt();
+        near(&next.input["max_cost_usd"], 0.25 - charged);
+        next.reply
+            .send(Ok(parse(include_str!(
+                "../../../../test-vectors/llm-complete-v1/tool-result-v1/text-answer.ok.json"
+            ))
+            .unwrap()))
+            .unwrap();
+        assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+        drop(pull);
+        f.finish("null");
+        near(
+            &f.terminal()["budgets"]["model_cost_usd"]["spent"],
+            charged + 0.0105,
+        );
+    }
 }
 
 #[test]

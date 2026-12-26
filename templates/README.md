@@ -218,6 +218,9 @@ A `failure`, `cancelled`, or `startup_failure` run completion updates the item
 to say the run finished red. Without reported jobs, it creates a “run failed
 with no failed job reported” item. A `success` completion updates an already
 reported attempt to “now green” with `silent`; an unreported green is ignored.
+Notices can arrive out of order: a failed job that arrives after its attempt's
+completion is added to the item, which keeps its conclusion and never wakes for
+it.
 Null conclusions and branches are displayed as `unknown`, never green. An
 unknown conclusion on a run completion reports uncertainty rather than success.
 

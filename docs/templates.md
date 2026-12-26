@@ -260,7 +260,7 @@ spaces before values are stored and used to identify the instance.
 
 Add `"on_create": true` to a template's `trigger` alongside its events or schedule. The creation run has the instance's own `self`, `params`, flow scope and approved grants. Its script sees `trigger` as `{ "kind": "created", "expires_at_ms": 1795883081502 }`: the expiry recorded when this creation was admitted, in Unix milliseconds.
 
-Basal admits this run in the same transaction as the new or reopened instance and its `flow_instance_created` event. If an admission gate refuses it, the instance is not created or reopened and `flow.instantiate` returns `on_create_not_admitted` with the reason. Repeating or extending a live instance does not start another creation run. A creation run does not consume a one-shot schedule or end its instance by itself.
+Basal admits this run in the same transaction as the new or reopened instance and its lifecycle event. Instantiating an expired instance again reopens it, so it starts a creation run with the new expiry; its event is `flow_instance_extended`. If an admission gate refuses it, the instance is not created or reopened and `flow.instantiate` returns `on_create_not_admitted` with the reason. Repeating or extending a live instance does not start another creation run. A creation run does not consume a one-shot schedule or end its instance by itself.
 
 For example, `watch-github` v8 uses the creation run to ask Plexus to watch one public GitHub item outside the fleet. A successful registration is silent; a failed registration wakes the creating agent, resolves the wait as failed, and ends the instance. Outside watches can start with at most 30 days to expiry. Extending a live template instance does not extend its existing watch in Plexus. The operator must [approve the v8 package version](packages.md#packageregister) separately before agents can create v8 instances.
 
@@ -280,7 +280,7 @@ An instance:
 - **runs as its creator:** every `$self` is the creator's `agent_id`;
 - **gets its grants with placeholders replaced** by the validated values, and is authorized against that effective manifest, so a file-watch instance reads its own path and nothing else under the template's roots;
 - **receives its values** as the activation input `params`, recorded with the run;
-- **expires** at `expires_at`: after that, no run is admitted and its schedule stops; core refuses its writes after `expires_at` too; an expired instance is kept, not deleted;
+- **expires** at `expires_at`: after that, no run is admitted, its schedule stops and events still waiting for it are discarded; core refuses its writes after `expires_at` too; an expired instance is kept, not deleted;
 - **stays on the version it was created from.** If core revokes that version, the instance stops. Creating it again with the same values on a newer approved version moves it there and keeps its state, as long as the values fit the newer version's bounds. If they don't, the call is refused with `param_out_of_bounds` and the instance stays as it was.
 
 A persona supplies no values. `flow.instance.ensure` can turn on a template

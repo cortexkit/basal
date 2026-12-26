@@ -1,5 +1,5 @@
-// BEGIN boundedDigest: this copy is kept in step with the other templates by
-// the template_digest_helpers_are_identical test.
+// BEGIN boundedDigest: the published templates carry copies of this helper, and
+// one test measures the block up to its END line in each of them.
 function boundedDigest(title, observed, links = []) {
   // Native regexp scanning skips ASCII without running JavaScript per character.
   const utf8Bytes = text => text.replace(/[\u0080-\u07ff]|[\ud800-\udbff][\udc00-\udfff]|[\u0800-\uffff]/g,
@@ -68,16 +68,6 @@ function boundedDigest(title, observed, links = []) {
   return item;
 }
 
-async function finishWatch(title, observed, links = []) {
-  const item = boundedDigest(title, observed, links);
-  for (const call of [() => sink.digest(self.agent_id, item, 'wake'), () => instance.end()]) {
-    try {
-      await call();
-    } catch (error) {
-      if (error.data?.code !== 'captured') throw error;
-    }
-  }
-}
 // END boundedDigest
 
 function bytes(text) {
@@ -159,10 +149,12 @@ if (jobEvent && !['failure', 'timed_out', null].includes(body.conclusion)) retur
 run.completed = Math.max(run.completed, Number.isFinite(completed) ? completed : memory.newest);
 run.branch = body.head_branch ?? 'unknown';
 run.sha = typeof body.head_sha === 'string' ? body.head_sha.slice(0, 12) : 'unknown';
-run.conclusion = body.conclusion ?? 'unknown';
+// Notices can arrive out of order. The run's completion says how the attempt
+// ended, and a failed job that arrives after it can't change that.
+const late = jobEvent && run.finished != null;
+if (!late) run.conclusion = body.conclusion ?? 'unknown';
 const validUrl = url => typeof url === 'string' && bytes(url) <= 1024 && /^https:\/\/[A-Za-z0-9.-]+(?:[/?#]|$)/.test(url);
 if (jobEvent) {
-  delete run.finished;
   run.jobs[String(body.id ?? event.event_key)] = short(body.name, 256);
   if (validUrl(body.url) && run.links.length < 8 && !run.links.includes(body.url)) run.links.push(body.url);
 } else {
@@ -170,12 +162,13 @@ if (jobEvent) {
   run.finished = green ? 'now green' : run.conclusion === 'unknown' ? 'run finished (unknown)' :
     `run finished red (${run.conclusion})`;
 }
+const endedGreen = run.finished === 'now green';
 const names = Object.values(run.jobs);
-const result = green ? 'now green' : names.length ? `failed jobs ${names.join(', ')}` :
+const result = endedGreen ? 'now green' : names.length ? `failed jobs ${names.join(', ')}` :
   run.conclusion === 'unknown' ? 'run conclusion unknown; no failed job reported' :
     `run failed with no failed job reported (${run.conclusion})`;
 const summary = `${repo} run ${runId ?? 'unknown'} (attempt ${attempt ?? 'unknown'}) on ${run.branch}: ${result}`;
-const status = run.finished && !green ? `; ${run.finished}` : '';
+const status = run.finished && !endedGreen ? `; ${run.finished}` : '';
 const links = [...run.links];
 if (run.url && !links.includes(run.url)) {
   if (links.length === 8) links.pop();
@@ -189,7 +182,7 @@ const item = boundedDigest(summary + status, {
 // job list remains in observed metadata, where boundedDigest marks truncation.
 item.body = `${params.note}\n\n${short(summary + status, 1400)}\nHead sha: ${run.sha}\nConclusion: ${run.conclusion}\ntest names unavailable`;
 while (item.links.length && bytes(JSON.stringify(item)) > 16384) item.links.pop();
-const action = green ? 'silent' : body.head_branch === params.main_branch ? 'wake' : 'piggyback';
+const action = endedGreen ? 'silent' : body.head_branch === params.main_branch && !late ? 'wake' : 'piggyback';
 try {
   try {
     await sink.digest(self.agent_id, item, action, identified && bytes(key) <= 200 ? { replace_key: key } : undefined);

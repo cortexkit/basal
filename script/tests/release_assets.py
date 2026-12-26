@@ -634,9 +634,11 @@ exec cat -- "$4"
     def test_a_tag_takes_the_one_manual_run_of_its_commit(self):
         def tested(*runs):
             """Each run is (id, commit, expired, event, conclusion, workflow)."""
-            answers = {"repos/o/r/actions/artifacts?name=release-assets&per_page=100": {"artifacts": [
-                {"expired": expired, "workflow_run": {"id": run, "head_sha": sha}}
-                for run, sha, expired, *_ in runs]}}
+            artifacts = [{"expired": expired, "workflow_run": {"id": run, "head_sha": sha}}
+                         for run, sha, expired, *_ in runs]
+            answers = {f"repos/o/r/actions/artifacts?name=release-assets&per_page=100&page={page + 1}":
+                       {"artifacts": artifacts[page * 100:(page + 1) * 100]}
+                       for page in range(len(artifacts) // 100 + 1)}
             for run, _, _, event, conclusion, workflow in runs:
                 answers[f"repos/o/r/actions/runs/{run}"] = {
                     "event": event, "conclusion": conclusion, "path": f".github/workflows/{workflow}@refs/heads/main"}
@@ -660,6 +662,13 @@ exec cat -- "$4"
                 tested(other)
         with self.assertRaisesRegex(ValueError, r"runs \[1, 7\] all made packages"):
             tested(good, (7, *good[1:]))
+        # GitHub answers at most 100 artifacts at a time.
+        page = [(100 + n, "b" * 40, False, "push", "success", "release.yml") for n in range(100)]
+        self.assertEqual(tested(*page, good), 1)
+        with self.assertRaisesRegex(ValueError, r"runs \[1, 7\] all made packages"):
+            tested(good, *page, (7, *good[1:]))
+        with self.assertRaisesRegex(ValueError, "no finished run made packages"):
+            tested(*page)
 
     def test_the_store_version_is_the_newest_migration(self):
         schema = self.root / "schema.rs"
