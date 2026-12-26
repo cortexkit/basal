@@ -74,8 +74,7 @@ pub struct CardRecord {
     pub flow_id: String,
     pub version: u32,
     pub code_hash: [u8; 32],
-    /// The agent (or the operator) that installed the version; it is told
-    /// the decision.
+    /// The agent (or the operator) that installed the version.
     pub author: String,
     /// The card's fields as JSON, exactly as raised.
     pub card: String,
@@ -246,7 +245,9 @@ pub(crate) fn mint_install_id() -> Result<String> {
 /// Applies a decision to a pending card. Approval approves the card's
 /// version, bound to its code hash, in the same transaction, so a crash can
 /// never leave a card approved without its version approved or the reverse.
-/// The author is told either way, through the owner outbox.
+/// An approval also publishes an event for the version. Nobody is told of a
+/// rejection: the author sees it only in the state of the card, in `flow.list` or
+/// in the reply to another install of the version.
 pub fn decide(
     tx: &Transaction,
     card_id: &str,
@@ -597,6 +598,8 @@ pub(crate) fn filing(
         return Ok(defer(Filing::New));
     };
     let (table, key) = table(kind);
+    let renewal =
+        kind == InstallKind::Flow && crate::flow_card_renewal::is_renewal(conn, id, version)?;
     let (provider, request, sending, sent): (Option<String>, Option<String>, bool, Option<String>) = conn.query_row(
         &format!("SELECT provider,request,sending,send_result FROM {table} WHERE {key}=?1 AND version=?2"),
         params![id, version], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -606,7 +609,9 @@ pub(crate) fn filing(
     else {
         return Ok(defer(Filing::New));
     };
-    if request.is_none() && (off.is_none() || sending || sent.is_some()) {
+    // A reserved renewal keeps its attempt: whoever files it first, the worker
+    // or another install of this version, prepares its request.
+    if request.is_none() && !renewal && (off.is_none() || sending || sent.is_some()) {
         return Ok(defer(Filing::New));
     }
     let attempt = FilingAttempt {
@@ -622,6 +627,7 @@ pub(crate) fn filing(
     };
     Ok(defer(match (sending, sent.as_deref()) {
         (false, Some("filed")) => Filing::Filed(attempt),
+        (false, Some("never_sent")) if renewal => Filing::Send(attempt),
         (false, Some("never_sent" | "refused")) => Filing::New,
         _ => Filing::Send(attempt),
     }))
@@ -728,7 +734,8 @@ impl Runtime {
     /// Flow and package cards to send again since an older store was put back:
     /// their arrival is unknown, but they have an id at Approvals. A card that
     /// never got one waits for the next install, as before. Approvals refuses
-    /// a card whose vault statements have ended; that needs a new attempt.
+    /// a card whose vault statements have ended; that needs a new attempt, which
+    /// `replace_expired_flow_attempts` reserves.
     pub fn restored_cards_to_send(&self) -> Result<Vec<(InstallKind, String, u32, String)>> {
         let now = self.config().clock.now_ms();
         self.store().read(|conn| {
@@ -922,8 +929,16 @@ impl Runtime {
                 params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id,sent,request_id],
                 |row| row.get::<_,String>(0)).optional()?;
             if let Some("never_sent" | "refused") = actual.as_deref() {
-                if attempt.kind == InstallKind::CatalogCopy && actual.as_deref() == Some("never_sent") {
-                    // This precise request can still be sent under its reserved id.
+                if actual.as_deref() == Some("never_sent")
+                    && (attempt.kind == InstallKind::CatalogCopy
+                        || (attempt.kind == InstallKind::Flow
+                            && crate::flow_card_renewal::is_renewal(
+                                tx,
+                                &attempt.card.flow_id,
+                                attempt.card.version,
+                            )?))
+                {
+                    // The worker can still send this precise request under its reserved id.
                     return Ok(false);
                 }
                 let state = if sent == "refused" { "refused" } else { "withdrawn" };
@@ -1012,6 +1027,11 @@ pub(crate) fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Res
     {
         return Ok(false);
     }
+    if attempt.kind == InstallKind::Flow
+        && !crate::flow_card_renewal::may_go_out(conn, &attempt.card.flow_id, attempt.card.version)?
+    {
+        return Ok(false);
+    }
     current_card_attempt(conn, attempt)
 }
 
@@ -1030,6 +1050,8 @@ fn current_card_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bo
         params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id], |row| row.get(0))?)
 }
 
+/// End an open attempt without an approval: declined, expired, refused,
+/// withdrawn or superseded. The author isn't told; `flow.list` shows the state.
 pub(crate) fn finish_attempt(
     tx: &Transaction<'_>,
     kind: InstallKind,
@@ -1206,11 +1228,17 @@ impl Runtime {
                         // can resume the reservation without minting a new attempt.
                         continue;
                     }
+                    if kind == InstallKind::Flow
+                        && crate::flow_card_renewal::recover(tx, &card, now)?
+                    {
+                        continue;
+                    }
                     finish_attempt(tx, kind, &card, "withdrawn", None, now)?;
                 }
             }
             crate::catalog_copy_cards::recover(tx, None, now)?;
             crate::packages::catalog_copies::ask_again(tx, None, now)?;
+            crate::flow_card_renewal::ask_again(tx, None, now)?;
             crate::packages::catalog_copies::announce_missed_declines(tx, None, now)?;
             // Pick up cards ended before withdrawals were queued. Restarts within the
             // window can enqueue the same id again; a settled card is a no-op on the provider.
@@ -1235,6 +1263,9 @@ impl Runtime {
         let basal_host::DecisionPath::Consent(provider) = path;
         let now = self.config().clock.now_ms();
         let matched = self.store().write(|tx| {
+            if crate::flow_card_renewal::lapse_forgotten(tx, provider, elicitation_id, now)? {
+                return Ok(true);
+            }
             for table in ["install_cards", "package_cards"] {
                 if tx.execute(&format!("UPDATE {table} SET answer_error=COALESCE(answer_error,'retained_answer_has_no_binding'), \
                     answer_error_at=COALESCE(answer_error_at,?3) WHERE provider=?1 AND request_id=?2"), params![provider,elicitation_id,now])? != 0 {
@@ -1330,6 +1361,10 @@ impl Runtime {
                 return Ok((true, true, false));
             }
             if answer.choice != InstallChoice::Approved {
+                if answer.kind == InstallKind::Flow && answer.choice == InstallChoice::Expired {
+                    crate::flow_card_renewal::lapse(tx, &card, now)?;
+                    return Ok((true, true, false));
+                }
                 let state = if answer.choice == InstallChoice::Declined { "declined" } else { "expired" };
                 finish_attempt(tx, answer.kind, &card, state, None, now)?;
                 return Ok((true, true, false));

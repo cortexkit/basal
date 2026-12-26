@@ -244,6 +244,26 @@ fn consent_refusal(error: ConsentError) -> OpError {
     }
 }
 
+/// What a failed vault request means for a card that Basal files by itself.
+enum VaultFailure<'a> {
+    /// Asking again can't succeed, for example because the key is gone.
+    Final(&'a str),
+    /// The vault holds nothing from this request, and asking again can succeed.
+    NothingPrepared,
+    /// Nobody knows whether the vault prepared something.
+    Unclear,
+}
+
+fn vault_failure(error: &ConsentError) -> VaultFailure<'_> {
+    match error {
+        ConsentError::Secret {
+            code, retryable, ..
+        } if !*retryable || code == "secret_vault_choice_required" => VaultFailure::Final(code),
+        ConsentError::Secret { .. } | ConsentError::NeverSent(_) => VaultFailure::NothingPrepared,
+        _ => VaultFailure::Unclear,
+    }
+}
+
 /// Tells the installing agent why a flow that a setting could have approved
 /// waits for a card, so that it doesn't try again under another id.
 pub(crate) const REMOVED_BEFORE_NOTE: &str = "The operator removed this automation before, so it runs again only if they approve this card. Don't install it under another id.";
@@ -1483,14 +1503,20 @@ impl Module {
         let _filing = basal_proto::util::lock(&filer.serial);
         let filing =
             filer.prepare_flow_filing(author, manifest, request, &installed, policy_facts)?;
-        filer.finish_filing(
+        let reply = filer.finish_filing(
             InstallKind::Flow,
             &installed.flow_id,
             installed.version,
             &installed.code_hash,
             installed.new,
             filing,
-        )
+        );
+        if reply.is_err() {
+            // The card may have reached Approvals anyway. The filing worker has
+            // to know when its statements end, so that it can ask again.
+            self.wake_catalog_filer();
+        }
+        reply
     }
 
     /// Files or resumes the card of a package version already recorded by registration.
@@ -1634,6 +1660,8 @@ impl InstallFiler {
             .rt
             .install_filing(kind, id, version)
             .map_err(|e| self.install_error(e))?;
+        // Only a renewal that Basal has reserved is returned without its request.
+        let mut renewal = matches!(&filing, Filing::Send(attempt) if attempt.request.is_none());
         if matches!(filing, Filing::New) {
             self.check_may_send(kind, id, version)?;
             let (provider, mut catalog) =
@@ -1664,8 +1692,17 @@ impl InstallFiler {
                 fields["policy_facts"] = json!(policy_facts);
             }
             filing = self.begin_filing(kind, id, version, &provider, &fields)?;
+            if let Filing::Send(attempt) = &filing {
+                // The old card can have ended during the trial run.
+                renewal = attempt.request.is_none()
+                    && self
+                        .rt
+                        .flow_card_is_renewal(attempt)
+                        .map_err(|e| self.core_error(e))?;
+            }
             if let Filing::Send(attempt) = &filing
                 && attempt.request.is_none()
+                && !renewal
             {
                 let prepared = self.prepare_flow_card(author, manifest, attempt, &catalog);
                 let (params, statements) = match prepared {
@@ -1684,7 +1721,103 @@ impl InstallFiler {
                 }
             }
         }
+        if renewal && let Filing::Send(attempt) = &filing {
+            filing = Filing::Send(self.prepare_flow_renewal(attempt)?);
+        }
         Ok(filing)
+    }
+
+    /// Prepares the card of a renewal that Basal has reserved, from the texts
+    /// that the install stored. If the vault or Approvals can't be asked now, the
+    /// reservation stays and the filing worker tries again.
+    fn prepare_flow_renewal(&self, attempt: &FilingAttempt) -> Result<FilingAttempt, OpError> {
+        let card = &attempt.card;
+        let fields: Value = serde_json::from_str(&card.card)
+            .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
+        let wire = &fields["wire_author"];
+        let name;
+        let author = if wire["operator"] == true {
+            card_render::Author::Operator
+        } else if wire["local"] == true {
+            card_render::Author::Local
+        } else if let Some(reference) = wire["scope"].as_str() {
+            name = self.agent_name(&card.author)?;
+            card_render::Author::Scope {
+                reference,
+                agent_id: &card.author,
+                verified_name: &name,
+            }
+        } else {
+            let code = "card_author_missing";
+            self.rt
+                .end_flow_card_renewal(attempt, code)
+                .map_err(|e| self.core_error(e))?;
+            return Err(OpError::new(
+                code,
+                "the stored install card names no author",
+            ));
+        };
+        let (provider, mut catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+        let stored = self.card_versions(attempt.kind, &card.flow_id, card.version)?;
+        card_render::add_dynamic_tools(&mut catalog, &stored.manifest, self.catalog.as_ref());
+        let manifest = Manifest::parse_stored(&stored.manifest)
+            .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
+        let Some(claimed) = self
+            .rt
+            .claim_flow_card_renewal(attempt, &provider)
+            .map_err(|e| self.core_error(e))?
+        else {
+            return Ok(attempt.clone());
+        };
+        let mut statements = Vec::new();
+        if let Err(error) = self.prepare_statements(&claimed, &stored, &mut statements) {
+            match vault_failure(&error) {
+                VaultFailure::Final(code) => self.rt.end_flow_card_renewal(&claimed, code),
+                VaultFailure::NothingPrepared => self
+                    .rt
+                    .retry_flow_card_renewal(&claimed, !statements.is_empty()),
+                VaultFailure::Unclear => self.rt.retry_flow_card_renewal(&claimed, true),
+            }
+            .map_err(|e| self.core_error(e))?;
+            return Err(consent_refusal(error));
+        }
+        let params = match self.render_flow_card(
+            &stored.render(&claimed, &catalog),
+            author,
+            &manifest,
+            &claimed,
+            &statements,
+            None,
+        ) {
+            Ok(params) => params,
+            Err(error) => {
+                self.rt
+                    .end_flow_card_renewal(&claimed, &error.code)
+                    .map_err(|e| self.core_error(e))?;
+                return Err(error);
+            }
+        };
+        if !self
+            .rt
+            .store_install_request(&claimed, &params, &statements)
+            .map_err(|e| self.core_error(e))?
+        {
+            self.abandon_flow_preparation(&claimed)?;
+        }
+        Ok(claimed)
+    }
+
+    /// The name of an agent for a card that Basal files by itself. The agent's
+    /// id stands in for a missing name. If the registry can't be read, the card
+    /// is tried again later.
+    fn agent_name(&self, agent: &str) -> Result<String, OpError> {
+        Ok(self
+            .catalog
+            .agent_profile(agent)
+            .map_err(|error| agent_registry_unavailable(&error))?
+            .and_then(|profile| profile.name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| agent.to_owned()))
     }
 
     fn abandon_flow_preparation(&self, attempt: &FilingAttempt) -> Result<(), OpError> {
@@ -1899,6 +2032,12 @@ impl InstallFiler {
         let mut cards = self.rt.restored_cards_to_send()?;
         cards.extend(
             self.rt
+                .flow_card_renewals_to_file()?
+                .into_iter()
+                .map(|(id, version, card)| (InstallKind::Flow, id, version, card)),
+        );
+        cards.extend(
+            self.rt
                 .catalog_cards_to_file()?
                 .into_iter()
                 .map(|(id, version, card)| (InstallKind::CatalogCopy, id, version, card)),
@@ -1956,6 +2095,11 @@ impl InstallFiler {
             Ok(Filing::Send(attempt)) if attempt.request.is_some() => {
                 self.send_filing(Filing::Send(attempt)).map(drop)
             }
+            // An automation's card without a request is a reserved renewal.
+            Ok(Filing::Send(attempt)) if kind == InstallKind::Flow => {
+                let attempt = self.prepare_flow_renewal(&attempt)?;
+                self.send_filing(Filing::Send(attempt)).map(drop)
+            }
             Err(error @ InstallError::Store(_)) => Err(self.filing_error(kind, error)),
             // The version was approved, replaced or revoked by now.
             Ok(_) | Err(_) => Ok(()),
@@ -1980,13 +2124,7 @@ impl InstallFiler {
         if let Filing::Send(attempt) = &filing
             && attempt.request.is_none()
         {
-            let name = self
-                .catalog
-                .agent_profile(&attempt.card.author)
-                .map_err(|error| agent_registry_unavailable(&error))?
-                .and_then(|profile| profile.name)
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| attempt.card.author.clone());
+            let name = self.agent_name(&attempt.card.author)?;
             let (provider, mut catalog) =
                 self.consent.install_catalog().map_err(consent_refusal)?;
             let stored = self.card_versions(kind, id, version)?;
@@ -2040,27 +2178,24 @@ impl InstallFiler {
                         return Ok(());
                     }
                     if let Err(error) = self.prepare_statements(attempt, &stored, &mut statements) {
-                        match &error {
-                            ConsentError::Secret {
-                                code, retryable, ..
-                            } => {
-                                let retry = *retryable && code != "secret_vault_choice_required";
-                                self.rt.fail_catalog_preparation(
-                                    attempt,
-                                    code,
-                                    !retry,
-                                    retry,
-                                    !statements.is_empty() || code == "secret_statement_mismatch",
-                                )
-                            }
-                            ConsentError::NeverSent(_) => self.rt.fail_catalog_preparation(
+                        match vault_failure(&error) {
+                            VaultFailure::Final(code) => self.rt.fail_catalog_preparation(
+                                attempt,
+                                code,
+                                true,
+                                false,
+                                !statements.is_empty() || code == "secret_statement_mismatch",
+                            ),
+                            VaultFailure::NothingPrepared => self.rt.fail_catalog_preparation(
                                 attempt,
                                 "vault_unavailable",
                                 false,
                                 true,
                                 !statements.is_empty(),
                             ),
-                            _ => self.rt.note_uncertain_catalog_preparation(attempt),
+                            VaultFailure::Unclear => {
+                                self.rt.note_uncertain_catalog_preparation(attempt)
+                            }
                         }
                         .map_err(|e| self.core_error(e))?;
                         return Err(consent_refusal(error));

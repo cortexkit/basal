@@ -99,7 +99,7 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 
 ## Troubleshooting
 
-**An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. If the card has expired, tell the Fonso: "Please set up that automation again." An automation from the Catalog that uses a key gets a new card by itself after a day. While its Fonso is archived, it gets one when you bring the Fonso back. If you removed that automation before, there may be no card: it can come back paused under **Flows**. Press **Resume** there to start it.
+**An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. The card of an automation that uses a key expires after a day. If you haven't answered it by then, a new one appears by itself, unless you have uninstalled the automation or the Fonso has changed it since. While its Fonso is archived, the new card appears when you bring the Fonso back. If you find no card, for example because the key has been deleted, tell the Fonso: "Please set up that automation again." If you removed that automation before, there may be no card: it can come back paused under **Flows**. Press **Resume** there to start it.
 
 **An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
 
