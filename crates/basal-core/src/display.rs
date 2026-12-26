@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use basal_host::catalog::AgentProfile;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -345,6 +346,25 @@ pub fn render_name(
     })
 }
 
+/// What `{agent}` stands for in the name of a copy that the agent `id` owns:
+/// the agent's name, or its id if it is known and has no name. `None` for an
+/// agent that is unknown or can't be looked up, so that no guess ends up in a
+/// name. `profile` is what the catalog answered for `id`.
+pub fn agent_name(id: &str, profile: Option<AgentProfile>) -> Option<String> {
+    profile.map(|profile| {
+        profile
+            .name
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| id.to_owned())
+    })
+}
+
+/// SQL for the parameter values that the flow `f` runs with, where `t` is its
+/// row in `template_instances`, if it has one. An ensured copy has none and
+/// keeps its values with the flow, or with the copy if it is from the Catalog.
+pub const BOUND_PARAMS: &str = "COALESCE(t.params,
+    (SELECT copy.params FROM catalog_copies copy WHERE copy.flow_id=f.flow_id),f.params)";
+
 /// The manifest whose `display` block words a copy of `package`: the package's
 /// newest approved version, even if the copy runs an older one. A version
 /// waiting for approval, or declined, gives no words. A Catalog package is
@@ -384,10 +404,12 @@ pub(crate) fn stored_name(
 ) -> crate::Result<Option<String>> {
     let row: Option<(Option<String>, Option<String>, Option<u32>)> = conn
         .query_row(
-            "SELECT f.package,COALESCE(t.params,f.params),f.approved_version FROM flows f \
-             LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1 \
-             UNION ALL SELECT package,params,version FROM catalog_copies WHERE flow_id=?1 \
-             LIMIT 1",
+            &format!(
+                "SELECT f.package,{BOUND_PARAMS},f.approved_version FROM flows f \
+                 LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1 \
+                 UNION ALL SELECT package,params,version FROM catalog_copies WHERE flow_id=?1 \
+                 LIMIT 1"
+            ),
             [flow_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

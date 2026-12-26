@@ -2,7 +2,7 @@
 //! registry decoration and reach filtering happen after the snapshot is released.
 
 use super::*;
-use basal_core::display::{Name, Part};
+use basal_core::display::{BOUND_PARAMS, Name, Part};
 use basal_core::flow_actions::FlowFacts;
 use basal_core::manifest::{Audience, Trigger};
 use basal_host::catalog::AgentProfile;
@@ -50,6 +50,8 @@ fn log_slow_flow_read(
 
 struct Entry {
     value: Value,
+    /// The values the flow runs with, which word its name.
+    bound_params: Value,
     manifest: Option<Manifest>,
     copy_display: Option<Arc<Manifest>>,
     family_title: Option<String>,
@@ -585,7 +587,7 @@ impl Module {
             }
             if let Some(name) = copy_display::copy_name(
                 manifest,
-                &entry.value["params"],
+                &entry.bound_params,
                 entry.value["owner"].as_str(),
                 agent_names,
                 agent_profile,
@@ -960,10 +962,10 @@ fn entries(
               AND ((a.state='pending' AND a.disposition=?2) OR
                    (a.state='declined' AND a.rejected_reason IN ('keys_ended','keys_deadline_elapsed')))
          ), flow_rows AS (
-            SELECT flow_id,approved_version,state,removed,owner,disabled_by,disabled_reason,package,made_by,removed_at,persona_id,removed_by,agent_retirement FROM flows
+            SELECT flow_id,approved_version,state,removed,owner,disabled_by,disabled_reason,package,made_by,removed_at,persona_id,removed_by,agent_retirement,params FROM flows
             WHERE {scope}
             UNION ALL SELECT flow_id,NULL,'enabled',0,agent_id,NULL,NULL,package,
-                json_object('kind','module','module',?3),NULL,NULL,NULL,NULL FROM first_use
+                json_object('kind','module','module',?3),NULL,NULL,NULL,NULL,NULL FROM first_use
          )
          SELECT f.flow_id,f.approved_version,f.state,f.removed,f.owner,f.disabled_by,f.disabled_reason,
             COALESCE(ci.manifest,i.manifest,p.manifest,ct.manifest,fu.manifest),i.author,COALESCE(cc.version,i.version,f.approved_version,fu.version),f.package,t.params,t.expires_at,
@@ -978,7 +980,7 @@ fn entries(
                 CASE WHEN cc.flow_id IS NULL AND local_card.state='declined' THEN local_card.rejected_reason
                      WHEN latest.state='declined' THEN latest.rejected_reason END,
                   fu.flow_id IS NOT NULL, local_card.install_id, latest.card_id, latest.install_id, a.install_id,
-                  p.version IS NOT NULL,{action_facts}
+                  p.version IS NOT NULL,{action_facts},{BOUND_PARAMS} AS bound_params
           FROM flow_rows f
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
@@ -1094,7 +1096,7 @@ fn entries(
         } else {
             None
         };
-        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?))
+        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?,r.get::<_,Option<String>>("bound_params")?))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
@@ -1113,6 +1115,7 @@ fn entries(
         removed,
         waiting_attempt,
         registered,
+        bound,
     ) in rows
     {
         let flow_id = value["flow_id"].as_str().expect("flow id").to_owned();
@@ -1207,6 +1210,11 @@ fn entries(
         }
         entries.push(Entry {
             value,
+            bound_params: bound
+                .as_deref()
+                .map(parse_json)
+                .transpose()?
+                .unwrap_or_default(),
             manifest,
             copy_display,
             family_title,

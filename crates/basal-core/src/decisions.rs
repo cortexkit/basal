@@ -1127,9 +1127,10 @@ impl Runtime {
                 .flatten())
         })?;
         // A registry that can't be read costs the card the owner's name only.
-        let agent = owner
-            .and_then(|owner| self.catalog().agent_profile(&owner).ok().flatten())
-            .and_then(|profile| profile.name);
+        let agent = owner.and_then(|owner| {
+            let profile = self.catalog().agent_profile(&owner).ok().flatten();
+            crate::display::agent_name(&owner, profile)
+        });
         let name = self
             .store()
             .read(|conn| crate::display::stored_name(conn, flow_id, agent.as_deref()))?;

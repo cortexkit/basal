@@ -778,8 +778,9 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
 - Copies also have `icon` when declared and `name: {text, parts}` when a
   display pattern fits. Both come from the newest approved template or package
   version, even if the copy runs an older version. A copy from the Catalog
-  takes them from the version approved for it. The patterns use the copy's
-  stored `params`. `{agent}` uses the owner's display name, or the stable id
+  takes them from the version approved for it. The patterns use the values
+  the copy runs with, also for an ensured copy, whose `params` here are empty.
+  A card and the `flow` tool's list use the same name. `{agent}` uses the owner's display name, or the stable id
   for a known agent with no display name. If the owner can't be looked up,
   patterns needing `{agent}` are skipped; the read still succeeds. The `text`
   writes times in UTC. The `parts` array contains `{"text": ...}` and

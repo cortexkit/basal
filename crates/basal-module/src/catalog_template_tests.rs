@@ -166,6 +166,52 @@ fn catalog_template_name_creates_the_same_instance_as_the_basal_id() {
     );
 }
 
+/// An ensured copy keeps its settings with the flow or the Catalog's record of
+/// the copy, and isn't listed with them. Its name is worded from them all the
+/// same, and from the id of an owner without a name.
+#[test]
+fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
+    const PACKAGE: &str = "zoned-report";
+    for registered in [false, true] {
+        let f = Fixture::new();
+        let mut m = manifest(1);
+        m["audience"] = json!({"kind":"agent","id":"$self"});
+        m["sinks"] = json!([{"agent":"$audience","digest_max":"wake"}]);
+        m["params"] = json!({"zone":{"type":"tz","default":"Europe/Madrid"}});
+        m["template"] = json!({"max_per_agent":1,"max_lifetime":"1d"});
+        m["display"] = json!({"name":["{agent} in {zone}"]});
+        let request = if registered {
+            m["id"] = json!(PACKAGE);
+            f.module
+                .rt
+                .register_approved_package_fixture(SCRIPT, &m.to_string())
+                .unwrap();
+            json!({"package":PACKAGE,"version":1,"agent_id":AGENT,"generation":1})
+        } else {
+            f.generation(1, vec![f.version(NAME, "1.0.0", m, SCRIPT)]);
+            f.apply().unwrap();
+            ensure_params(1)
+        };
+        let ensured = ensure(&f.module, request).unwrap();
+        let flow = ensured["flow_id"].as_str().unwrap();
+        let name = format!("{AGENT} in Europe/Madrid");
+
+        assert_eq!(f.module.rt.shown_flow_name(flow).unwrap(), name);
+        let overview = f
+            .module
+            .handle(&Caller::OperatorApp, "flow.overview", json!({}))
+            .unwrap();
+        let row = &overview["flows"][0];
+        assert_eq!(row["flow_id"], flow);
+        assert_eq!(row["name"]["text"], name);
+        assert_eq!(row["params"], json!({}), "no public field changes");
+        assert!(row.get("expires_at_ms").is_none());
+        let listed = flow_tool(&f, json!({"action":"list"})).unwrap();
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&name), "registered={registered}: {text}");
+    }
+}
+
 #[test]
 fn cron_template_catalog_instantiate_uses_canonical_values() {
     let f = Fixture::new();
