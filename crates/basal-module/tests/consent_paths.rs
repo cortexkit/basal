@@ -419,6 +419,9 @@ impl Rig {
             self.m().rt.select_decision_path(seq, &path, false).unwrap(),
             (path, false)
         );
+        // A card that names its provider may be there already, so it goes out
+        // only after the answers of that provider have been read.
+        self.consent.poll_once().unwrap();
     }
     fn install(&self, flow: &str) {
         let installed = self.m().rt.install(&basal_core::InstallRequest {
@@ -694,7 +697,7 @@ fn answers_on_two_providers_apply_once_and_ack_their_own_owner() {
     assert_eq!(rig.audit("decision.stale"), 0);
     assert_eq!(
         rig.wire.calls_to(OTHER, "consent.ack"),
-        [json!({"cursor":1})]
+        [json!({"cursor":0}), json!({"cursor":1})]
     );
     assert!(
         rig.wire
@@ -722,6 +725,7 @@ fn updates_and_withdrawals_use_the_raising_path_and_replacement_id() {
         let path = DecisionPath::Consent(owner.into());
         assert_eq!(original.consent_path, Some(path.clone()));
         rig.wire.listed(!listed);
+        rig.consent.poll_once().unwrap();
         rig.repeat_grant("grant-flow");
         rig.pass();
         let updated = rig.record("grant-flow");
@@ -783,6 +787,13 @@ fn lost_request_reply_cannot_move_a_card_after_restart() {
     );
     rig.wire.listed(false);
     rig.restart();
+    rig.pass();
+    assert_eq!(
+        rig.wire.calls("consent.request").len(),
+        1,
+        "the person may have answered it already"
+    );
+    rig.consent.poll_once().unwrap();
     rig.pass();
     assert_eq!(rig.wire.calls("consent.request").len(), 2);
     assert_eq!(rig.wire.0.lock().unwrap().planes[PROVIDER].cards.len(), 1);
@@ -953,6 +964,7 @@ fn lost_replacement_reply_recovers_only_the_current_cingulate_grant_answer() {
     rig.wire.listed(true);
     rig.grant("grant-flow");
     rig.pass();
+    rig.consent.poll_once().unwrap();
     rig.repeat_grant("grant-flow");
     rig.wire.0.lock().unwrap().fail_request = true;
     rig.pass();
@@ -992,6 +1004,7 @@ fn old_context_and_recorded_superseded_ids_cannot_answer_an_outstanding_revision
     rig.grant("grant-flow");
     rig.pass();
     let original = rig.record("grant-flow");
+    rig.consent.poll_once().unwrap();
     rig.repeat_grant("grant-flow");
     rig.pass();
     let accepted = rig.record("grant-flow");
@@ -1317,7 +1330,14 @@ fn first_install_never_sent_cleans_vault_but_timeout_keeps_exact_attempt() {
     let new_id = &request["flow_install"]["flow_identity"]["install_id"];
     assert_ne!(*new_id, old_id);
     assert_eq!(request["binding"]["attempt"], 2);
-    rig.m().rt.config().clock.advance(120_000);
+    // The card may have arrived. It isn't sent again before the answers of its
+    // provider have been read.
+    assert_eq!(
+        direct_install(&rig, "vault", true).unwrap_err().code,
+        "consent_unavailable"
+    );
+    assert_eq!(rig.wire.calls("consent.request").len(), 2);
+    rig.consent.poll_once().unwrap();
     rig.wire.0.lock().unwrap().fail_install =
         Some(WireError::NeverSent("resend did not leave".into()));
     assert_eq!(
@@ -1392,6 +1412,7 @@ fn card_stored_without_the_agent_id_is_sent_again_unchanged_after_restart() {
         })
         .unwrap();
     rig.restart();
+    rig.consent.poll_once().unwrap();
 
     let reply = install(&rig, "scope-second").unwrap();
     assert_eq!(reply["outcome"], "card_raised");
@@ -1464,6 +1485,7 @@ fn card_stored_with_token_members_is_sent_again_unchanged_after_restart() {
         })
         .unwrap();
     rig.restart();
+    rig.consent.poll_once().unwrap();
 
     let reply = install(&rig, "scope-second").unwrap();
     assert_eq!(reply["outcome"], "card_raised");
@@ -1571,6 +1593,7 @@ fn decision_presence_approval_requires_the_verified_mark_after_restart() {
 
     rig.wire.0.lock().unwrap().card_presence = false;
     rig.restart();
+    rig.consent.poll_once().unwrap();
     rig.pass();
     let requests = rig.wire.calls("consent.request");
     assert_eq!(requests.len(), 2);
@@ -1659,6 +1682,7 @@ fn package_gate_timeout_resends_the_exact_registration_attempt() {
             |row| row.get(0),
         )?)
     }).unwrap();
+    rig.consent.poll_once().unwrap();
     let registered = register().unwrap();
     assert_eq!(registered["outcome"], "card_raised");
     assert_eq!(registered["attempt"], 1);
@@ -2008,9 +2032,6 @@ fn install_accepts_a_delayed_grant_after_the_vault_statement_expires() {
         rig.m().rt.flow("vault").unwrap().unwrap().approved_version,
         None
     );
-    // Simulate Cingulate delivering an approval after the vault accepted the batch.
-    rig.wire.settle("cingulate", "el_1", Some("approve"));
-    rig.m().rt.config().clock.advance(120_000);
     rig.wire.0.lock().unwrap().fail_install = Some(WireError::Refused {
         code: "elicitation_expired".into(),
         message: "the resend's vault statement expired".into(),
@@ -2023,6 +2044,9 @@ fn install_accepts_a_delayed_grant_after_the_vault_statement_expires() {
     assert_eq!(requests[0], requests[1]);
     assert_eq!(rig.wire.calls("secret.request_flow_approval").len(), 1);
     assert!(rig.wire.calls("secret.revoke_flow_grants").is_empty());
+    // Simulate Cingulate delivering an approval after the vault accepted the batch.
+    rig.wire.settle("cingulate", "el_1", Some("approve"));
+    rig.m().rt.config().clock.advance(120_000);
     rig.consent.poll_once().unwrap();
     assert_eq!(
         direct_install(&rig, "vault", true).unwrap()["outcome"],
@@ -2037,6 +2061,7 @@ fn an_open_install_card_is_sent_again_after_an_older_store_was_put_back() {
     assert_eq!(raised["outcome"], "card_raised");
     rig.wire.0.lock().unwrap().fail_install = Some(WireError::NeverSent("not up yet".into()));
     rig.restart_with_an_older_store("cingulate", "el_1");
+    rig.consent.poll_once().unwrap();
     // The first try fails, because Approvals isn't up yet.
     let began = std::time::Instant::now();
     while rig.wire.calls("consent.request").len() < 3 {
@@ -2154,6 +2179,7 @@ fn an_open_decision_card_is_sent_again_after_an_older_store_was_put_back() {
     rig.pass();
     assert_eq!(rig.wire.calls("consent.request").len(), 1);
     rig.restart_with_an_older_store(PROVIDER, "el_1");
+    rig.consent.poll_once().unwrap();
     rig.pass();
     let requests = rig.wire.calls("consent.request");
     assert_eq!(requests.len(), 2);
@@ -2161,6 +2187,84 @@ fn an_open_decision_card_is_sent_again_after_an_older_store_was_put_back() {
     assert_eq!(rig.record("open").elicitation_id.as_deref(), Some("el_2"));
     rig.pass();
     assert_eq!(rig.wire.calls("consent.request").len(), 2);
+}
+
+/// An older store of Approvals lacks the cards that were filed after its copy
+/// was made. Basal asks again for each open one, once it has read the answers.
+#[test]
+fn open_cards_are_sent_again_after_the_providers_store_went_back() {
+    let rig = Rig::with_install(true);
+    for flow in ["done", "answered", "kept", "lost"] {
+        direct_install(&rig, flow, false).unwrap();
+    }
+    rig.reenable("paused");
+    rig.pass();
+    let before = rig.wire.calls("consent.request");
+    assert_eq!(before.len(), 5);
+    let plane = |change: &dyn Fn(&mut Plane)| {
+        change(
+            rig.wire
+                .0
+                .lock()
+                .unwrap()
+                .planes
+                .get_mut("cingulate")
+                .unwrap(),
+        );
+    };
+    plane(&|plane| plane.cursor = 39);
+    rig.wire.settle("cingulate", "el_1", Some("approve"));
+    rig.consent.poll_once().unwrap();
+
+    plane(&|plane| {
+        plane.cursor = 1;
+        plane.ack = 0;
+        plane.answers[0].0 = 1;
+        plane.cards.remove("el_4").unwrap();
+        plane.cards.remove("el_5").unwrap();
+    });
+    rig.wire.settle("cingulate", "el_2", Some("approve"));
+    rig.consent.poll_once().unwrap();
+    let approved = |flow: &str| rig.m().rt.flow(flow).unwrap().unwrap().approved_version;
+    assert_eq!(approved("answered"), Some(1));
+    let ids = || -> Vec<String> {
+        rig.m()
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.prepare(
+                    "SELECT flow_id||' '||request_id FROM install_cards
+                     WHERE state='pending' AND send_result='filed' ORDER BY flow_id",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    };
+    let began = std::time::Instant::now();
+    while ids().len() < 2 {
+        assert!(
+            began.elapsed().as_secs() < 30,
+            "the cards were not sent again"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(ids(), ["kept el_3", "lost el_6"]);
+    rig.pass();
+    assert_eq!(rig.record("paused").elicitation_id.as_deref(), Some("el_7"));
+
+    // Each open card went out once more, and the answered one didn't.
+    let mut again = rig.wire.calls("consent.request").split_off(5);
+    again.sort_by_key(|(_, request)| request["dedup_key"].to_string());
+    let mut open = before[2..].to_vec();
+    open.sort_by_key(|(_, request)| request["dedup_key"].to_string());
+    assert_eq!(again, open);
+    rig.consent.poll_once().unwrap();
+    rig.pass();
+    assert_eq!(rig.wire.calls("consent.request").len(), 8);
+    rig.wire.settle("cingulate", "el_6", Some("approve"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(approved("lost"), Some(1));
 }
 
 #[test]
@@ -2183,6 +2287,7 @@ fn install_resends_a_sending_mark_found_after_restart() {
         })
         .unwrap();
     rig.restart();
+    rig.consent.poll_once().unwrap();
     rig.wire.0.lock().unwrap().fail_install = Some(WireError::NeverSent("consent down".into()));
     assert_eq!(
         direct_install(&rig, "vault", true).unwrap_err().code,

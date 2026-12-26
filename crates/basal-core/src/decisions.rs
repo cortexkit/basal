@@ -1006,18 +1006,31 @@ impl Runtime {
     /// Read the provider's answers from the start again, because its store went
     /// back behind `from`. This is the only write that lowers the position. It
     /// replaces only the position the read began with. Returns whether it did.
+    /// Then the provider may lack cards that were filed since its older copy was
+    /// made, so the same write marks its open cards to be sent again.
     pub fn restart_decision_answers(
         &self,
         path: &basal_host::DecisionPath,
         from: i64,
     ) -> Result<bool> {
+        let basal_host::DecisionPath::Consent(provider) = path;
         self.store().write(|tx| {
-            Ok(tx.execute(
+            let restarted = tx.execute(
                 "UPDATE decision_answer_cursors SET cursor=0,ack_pending=0
                  WHERE consent_path=?1 AND cursor=?2",
                 params![path.key(), from],
-            )? == 1)
+            )? == 1;
+            if restarted {
+                crate::cards::ask_again_after_restore(tx, Some(provider.as_str()))?;
+            }
+            Ok(restarted)
         })
+    }
+
+    /// Wake the engine for the decision cards that waited until a provider's
+    /// answers had been read (see [`basal_host::Consent::answers_read`]).
+    pub fn decision_answers_read(&self) {
+        self.shared.signal.bump();
     }
 
     pub fn decision_ack_pending(&self, path: &basal_host::DecisionPath) -> Result<bool> {

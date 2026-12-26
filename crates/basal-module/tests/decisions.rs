@@ -1061,6 +1061,7 @@ fn a_crash_between_the_intent_and_core_accepting_still_shows_exactly_one_card() 
     assert_eq!(intent.raised_revision, None, "the intent is durable");
     rig.crash();
     rig.start(Arc::new(NoHooks));
+    rig.poll();
     rig.pass();
     let cards = rig.fake.decision_cards(&key);
     assert_eq!(cards.len(), 1);
@@ -1077,6 +1078,7 @@ fn a_crash_between_the_intent_and_core_accepting_still_shows_exactly_one_card() 
     assert_eq!(rig.card(&key).raised_revision, None);
     rig.crash();
     rig.start(Arc::new(NoHooks));
+    rig.poll();
     rig.pass();
     let cards = rig.fake.decision_cards(&key);
     assert_eq!(cards.len(), 1, "the provider's dedup key shows one card");

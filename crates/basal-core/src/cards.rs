@@ -650,13 +650,23 @@ fn filing_at(
     Ok(filing)
 }
 
-/// Called when an older copy of this store was put back. A card that was open
-/// in that copy can have been answered since. Approvals doesn't send an answer
-/// again that a newer store confirmed, so every open card has to be sent once
-/// more: Approvals finds a card that is still open by its `dedup_key` and asks
-/// anew for one that isn't. A card is left alone if the person has approved it
-/// and only the saved secrets it needs are still missing.
-pub(crate) fn ask_again_after_restore(tx: &Transaction<'_>) -> Result<()> {
+/// Called when an older copy of a store was put back: of this one, or of
+/// Approvals' own (`went_back` is its provider then). A card that was open in an
+/// older copy of this store can have been answered since, and Approvals doesn't
+/// send an answer again that a newer store confirmed. An older store of
+/// Approvals doesn't have the cards that were filed after its copy was made. So
+/// every open card has to be sent once more: Approvals finds a card that is
+/// still open by its `dedup_key` and asks anew for one that isn't. A card is left
+/// alone if the person has approved it and only the saved secrets it needs are
+/// still missing.
+///
+/// Approvals' answers are read from their start again after its store went back,
+/// and an old answer can carry the key of a newer card (see [`matched_card`]).
+/// So such a card gives up its key until it is sent, and only its known id counts.
+pub(crate) fn ask_again_after_restore(
+    tx: &Transaction<'_>,
+    went_back: Option<&str>,
+) -> Result<()> {
     for kind in [
         InstallKind::Flow,
         InstallKind::Package,
@@ -665,22 +675,55 @@ pub(crate) fn ask_again_after_restore(tx: &Transaction<'_>) -> Result<()> {
         let (table, _) = table(kind);
         tx.execute(
             &format!(
-                "UPDATE {table} SET send_result='unknown' WHERE state='pending'
-                 AND send_result='filed' AND request IS NOT NULL AND disposition IS NOT ?1"
+                "UPDATE {table} SET send_result='unknown',
+                     dedup_key=CASE WHEN ?2 IS NULL THEN dedup_key END
+                 WHERE state='pending' AND send_result='filed' AND request IS NOT NULL
+                 AND disposition IS NOT ?1 AND (?2 IS NULL OR provider=?2)"
             ),
-            [crate::secret_install_wait::WAITING],
+            params![crate::secret_install_wait::WAITING, went_back],
         )?;
     }
     // A decision card counts as due while Approvals has only an older revision.
     tx.execute(
         "UPDATE decision_cards SET raised_revision=revision-1
-         WHERE state='open' AND raised_revision>=revision",
-        [],
+         WHERE state='open' AND raised_revision>=revision
+         AND (?1 IS NULL OR consent_path='consent:' || ?1)",
+        [went_back],
     )?;
     Ok(())
 }
 
+/// A card that may be with Approvals although nothing here confirms it: the
+/// reply to a send got lost, Basal stopped while it was sending, or an older
+/// store was put back.
+pub(crate) const ARRIVAL_UNKNOWN: &str = "(sending=1 OR send_result='unknown')";
+
 impl Runtime {
+    /// The provider that may already have the open card of this version (see
+    /// [`ARRIVAL_UNKNOWN`]). Its answers have to be read before the card is sent
+    /// again or replaced.
+    pub fn provider_with_unconfirmed_card(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+    ) -> Result<Option<String>> {
+        let (table, key) = table(kind);
+        self.store().read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT provider FROM {table} WHERE {key}=?1 AND version=?2
+                         AND state='pending' AND provider IS NOT NULL AND {ARRIVAL_UNKNOWN}
+                         ORDER BY attempt DESC LIMIT 1"
+                    ),
+                    params![id, version],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// Flow and package cards to send again since an older store was put back:
     /// their arrival is unknown, but they have an id at Approvals. A card that
     /// never got one waits for the next install, as before. Approvals refuses
@@ -840,7 +883,8 @@ impl Runtime {
             if !current_attempt(tx, attempt)? {
                 return Ok(None);
             }
-            tx.query_row(&format!("UPDATE {table} SET send_result=CASE WHEN sending=1 THEN 'unknown' ELSE send_result END,sending=1 \
+            tx.query_row(&format!("UPDATE {table} SET send_result=CASE WHEN sending=1 THEN 'unknown' ELSE send_result END,sending=1,\
+                dedup_key=COALESCE(json_extract(request,'$.dedup_key'),dedup_key) \
                 WHERE {key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4 AND request IS NOT NULL AND send_result IS NOT 'filed' RETURNING request"),
                 params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id], |row| row.get::<_,String>(0))
                 .optional()?.map(|raw| serde_json::from_str(&raw).map_err(|error| CoreError::Corrupt(error.to_string()))).transpose()
@@ -885,6 +929,12 @@ impl Runtime {
                 finish_attempt(tx, attempt.kind, &attempt.card, state, None, now)?;
                 return Ok(true);
             }
+            if actual.is_none()
+                && let Some(id) = request_id
+            {
+                // An answer that came during the send has ended it already.
+                withdraw_second_card(tx, attempt, id)?;
+            }
             Ok(false)
         })?;
         self.shared.signal.bump();
@@ -896,7 +946,8 @@ impl Runtime {
 /// sent. Ending it could queue no withdrawal without the card's id, so do that
 /// now, or the person would see this card beside its successor. The attempt
 /// stays ended. An attempt that is only held back, because its agent is archived
-/// or moving, stays open and keeps the id, so that it isn't sent again.
+/// or moving, stays open and keeps the id, so that it isn't sent again. An
+/// attempt that got its answer meanwhile keeps that answer and its id.
 fn note_late_receipt(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str) -> Result<()> {
     let (table, key) = table(attempt.kind);
     let exact = format!("{key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4");
@@ -924,7 +975,33 @@ fn note_late_receipt(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str) ->
             attempt.attempt,
             attempt.install_id
         ],
-    )
+    )?;
+    withdraw_second_card(tx, attempt, id)
+}
+
+/// Withdraw the card `id` if this attempt was settled by an answer to another
+/// one. Approvals makes a second card when an attempt is sent again after the
+/// person has answered the first. The attempt itself stays as it is. If it has no
+/// id, `id` can be the very card that was answered; withdrawing that one has no
+/// effect.
+fn withdraw_second_card(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str) -> Result<()> {
+    let (table, key) = table(attempt.kind);
+    tx.execute(
+        &format!(
+            "INSERT OR IGNORE INTO decision_withdrawals(consent_path,elicitation_id)
+             SELECT 'consent:' || provider,?5 FROM {table}
+             WHERE {key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4
+               AND provider IS NOT NULL AND request_id IS NOT ?5"
+        ),
+        params![
+            attempt.card.flow_id,
+            attempt.card.version,
+            attempt.attempt,
+            attempt.install_id,
+            id
+        ],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {

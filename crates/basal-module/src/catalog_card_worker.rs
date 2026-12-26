@@ -47,7 +47,8 @@ impl Worker {
         let thread = guarded::spawn("catalog-cards", panicked, move || {
             let mut scheduled = BTreeMap::<(InstallKind, String, u32), Retry>::new();
             while !stopped.load(Ordering::Acquire) {
-                if let Err(error) = filer.rt.replace_expired_catalog_attempts() {
+                let answers_read = |provider: &str| filer.answers_read(provider);
+                if let Err(error) = filer.rt.replace_expired_catalog_attempts(answers_read) {
                     tracing::warn!(%error, "replacing catalog cards whose vault statements expired");
                 }
                 let retry = match filer.cards_to_send() {

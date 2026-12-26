@@ -151,7 +151,7 @@ impl<R: LogRecord> RunLog<R> {
                 let current: Option<String> = tx.query_row("SELECT value FROM meta WHERE key='next_run'", [], |r| r.get(0)).optional()?;
                 let current = current.unwrap_or_else(|| "1".into()).parse::<u64>().map_err(|_| crate::CoreError::Corrupt("invalid next_run".into()))?;
                 tx.execute("INSERT INTO meta(key,value) VALUES('next_run',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [current.max(next_run).to_string()])?;
-                crate::cards::ask_again_after_restore(tx)?;
+                crate::cards::ask_again_after_restore(tx, None)?;
                 sql::set_restore_pending(tx, true)
             }).map_err(db)?;
             at(&config, Boundary::RestoreMarked)?;

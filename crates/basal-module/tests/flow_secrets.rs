@@ -1452,6 +1452,7 @@ fn uncertain_reply_then_failed_resend_preserves_the_cingulate_card() {
         let card = f.module.rt.cards(FLOW).unwrap().remove(0);
         let id = card.install_id.unwrap();
         assert_eq!(card.attempt, Some(1));
+        f.reader.poll_once().unwrap();
         fake.enqueue("consent.request", vec![Err(error)]);
         assert_eq!(
             second_review_agent_install(&f, &caller).unwrap_err().code,
@@ -1490,6 +1491,10 @@ fn a_card_that_got_lost_until_its_statements_ended_is_filed_anew() {
     assert_eq!(lost.attempt, Some(1));
 
     f.clock.set(STATEMENTS_END);
+    // The card may have been answered in time, so its answers come first.
+    assert_eq!(install(&f, 1).unwrap_err().code, "consent_unavailable");
+    assert_eq!(f.module.rt.cards(FLOW).unwrap()[0].attempt, Some(1));
+    f.reader.poll_once().unwrap();
     let again = install(&f, 1).unwrap();
     assert_eq!(again["outcome"], "card_raised");
     assert_eq!(again["attempt"], 2);

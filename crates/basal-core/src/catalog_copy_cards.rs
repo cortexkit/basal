@@ -100,29 +100,44 @@ impl Runtime {
 
     /// The vault honours a prepared statement only until its expiry, so a
     /// request that has not reached Approvals by then can no longer be
-    /// approved. End such attempts and reserve new ones in their place.
-    pub fn replace_expired_catalog_attempts(&self) -> Result<()> {
-        const EXPIRED: &str = "SELECT card_id FROM catalog_copy_cards
+    /// approved. End such attempts and reserve new ones in their place. If the
+    /// request may have arrived, the person can have answered it in time, so it
+    /// is replaced only once `answers_read` says that the answers of its provider
+    /// have been read.
+    pub fn replace_expired_catalog_attempts(
+        &self,
+        answers_read: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        const EXPIRED: &str = "FROM catalog_copy_cards
              WHERE state='pending' AND request IS NOT NULL AND send_result IS NOT 'filed'
                AND statements_expires_at_ms<=?1";
         let now = self.config().clock.now_ms();
-        let any = self.store().read(|conn| {
-            Ok(
-                conn.query_row(&format!("SELECT EXISTS({EXPIRED})"), [now], |r| {
-                    r.get::<_, bool>(0)
-                })?,
-            )
+        let mut expired = self.store().read(|conn| {
+            Ok(conn
+                .prepare(&format!(
+                    "SELECT card_id,CASE WHEN {} THEN provider END {EXPIRED}",
+                    cards::ARRIVAL_UNKNOWN
+                ))?
+                .query_map([now], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        if !any {
+        expired.retain(|(_, provider)| provider.as_deref().is_none_or(&answers_read));
+        if expired.is_empty() {
             return Ok(());
         }
         self.store().write(|tx| {
-            let ids = tx
-                .prepare(EXPIRED)?
-                .query_map([now], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for id in ids {
-                replace_attempt(tx, &id, now)?;
+            for (id, _) in &expired {
+                // An answer can have settled it since.
+                let open: bool = tx.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 {EXPIRED} AND card_id=?2)"),
+                    params![now, id],
+                    |r| r.get(0),
+                )?;
+                if open {
+                    replace_attempt(tx, id, now)?;
+                }
             }
             Ok(())
         })?;
@@ -319,8 +334,7 @@ pub(crate) fn expire_retained(
 ) -> Result<bool> {
     let id: Option<String> = tx
         .query_row(
-            "SELECT card_id FROM catalog_copy_cards WHERE provider=?1
-        AND request_id=?2 AND send_result='filed'",
+            "SELECT card_id FROM catalog_copy_cards WHERE provider=?1 AND request_id=?2",
             params![provider, elicitation_id],
             |r| r.get(0),
         )

@@ -1635,6 +1635,7 @@ impl InstallFiler {
             .install_filing(kind, id, version)
             .map_err(|e| self.install_error(e))?;
         if matches!(filing, Filing::New) {
+            self.check_may_send(kind, id, version)?;
             let (provider, mut catalog) =
                 self.consent.install_catalog().map_err(consent_refusal)?;
             card_render::add_dynamic_tools(&mut catalog, &request.manifest, self.catalog.as_ref());
@@ -1889,7 +1890,9 @@ impl InstallFiler {
         Ok(params)
     }
 
-    /// The cards that the filing worker sends by itself.
+    /// The cards that the filing worker sends by itself. A card that may already
+    /// be with its provider is left out until the provider's answers have been
+    /// read; the worker is woken then.
     pub(crate) fn cards_to_send(
         &self,
     ) -> basal_core::Result<Vec<(InstallKind, String, u32, String)>> {
@@ -1900,7 +1903,41 @@ impl InstallFiler {
                 .into_iter()
                 .map(|(id, version, card)| (InstallKind::CatalogCopy, id, version, card)),
         );
-        Ok(cards)
+        let mut ready = Vec::with_capacity(cards.len());
+        for (kind, id, version, card) in cards {
+            if self.may_send(kind, &id, version)? {
+                ready.push((kind, id, version, card));
+            }
+        }
+        Ok(ready)
+    }
+
+    pub(crate) fn answers_read(&self, provider: &str) -> bool {
+        self.consent
+            .answers_read(&basal_host::DecisionPath::Consent(provider.into()))
+    }
+
+    /// Whether the open card of this version can be sent, or replaced by a new
+    /// one. If it may already be with its provider, the person may have answered
+    /// it, and that answer has to be read first (see
+    /// [`basal_host::Consent::answers_read`]).
+    fn may_send(&self, kind: InstallKind, id: &str, version: u32) -> basal_core::Result<bool> {
+        Ok(self
+            .rt
+            .provider_with_unconfirmed_card(kind, id, version)?
+            .is_none_or(|provider| self.answers_read(&provider)))
+    }
+
+    fn check_may_send(&self, kind: InstallKind, id: &str, version: u32) -> Result<(), OpError> {
+        if self
+            .may_send(kind, id, version)
+            .map_err(|e| self.core_error(e))?
+        {
+            return Ok(());
+        }
+        Err(consent_unavailable(
+            "Cingulate may already have the install card, and its answers have not been read yet",
+        ))
     }
 
     pub(crate) fn send_card(
@@ -2177,6 +2214,7 @@ impl InstallFiler {
             let kind = attempt.kind;
             let id = &attempt.card.flow_id;
             let version = attempt.card.version;
+            self.check_may_send(kind, id, version)?;
             let request = self
                 .rt
                 .mark_install_sending(attempt)

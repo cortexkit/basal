@@ -725,6 +725,12 @@ impl Engine {
             if retries.provider_waits(&path) {
                 continue;
             }
+            // The path is stored before the first send. So this card may already
+            // be with its provider, and an answer there has to be read first. The
+            // engine is woken when that is done.
+            if record.consent_path.is_some() && !inner.consent.answers_read(&path) {
+                continue;
+            }
             let name = inner.rt.shown_flow_name(&record.flow_id)?;
             let card = match record.to_card(&name, |module| {
                 catalog

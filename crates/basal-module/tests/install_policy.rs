@@ -466,6 +466,7 @@ fn install_id_is_persisted_and_reused_after_a_lost_reply() {
         "consent_unavailable"
     );
     let first = stored_install_id(&f, 1);
+    consent.poll_once().unwrap();
     assert_eq!(install_version(&f, 1).unwrap()["install_id"], first);
     assert_eq!(install_version(&f, 1).unwrap()["install_id"], first);
     let calls = fake.install_requests();
@@ -594,6 +595,7 @@ fn lost_reply_survives_restart_without_status_query_or_new_attempt() {
         "startup does not refile an interactive attempt"
     );
     assert_eq!(m.rt.cards(FLOW).unwrap()[0], saved);
+    consent.poll_once().unwrap();
     let replay = call(&m).unwrap();
     assert_eq!(replay["install_id"], saved.install_id.unwrap());
     assert_eq!(replay["attempt"], 1);

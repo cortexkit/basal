@@ -410,6 +410,15 @@ impl DecisionSink for DecisionApplier {
         Ok(())
     }
 
+    fn answers_read(&self, _: &basal_host::DecisionPath) {
+        // A stopped module has nothing to send.
+        let _ = self.with_runtime(|rt| {
+            rt.decision_answers_read();
+            Ok(())
+        });
+        self.wake_filer();
+    }
+
     fn answer_install_on(
         &self,
         path: &basal_host::DecisionPath,
@@ -417,7 +426,7 @@ impl DecisionSink for DecisionApplier {
     ) -> Result<bool, SinkError> {
         let matched = self.with_runtime(|rt| rt.answer_install_on(path, answer))?;
         if matched && answer.choice == basal_host::consent::InstallChoice::Expired {
-            self.file_renewed_card();
+            self.wake_filer();
         }
         Ok(matched)
     }
@@ -429,7 +438,7 @@ impl DecisionSink for DecisionApplier {
     ) -> Result<bool, SinkError> {
         let matched = self.with_runtime(|rt| rt.expire_install_on(path, id))?;
         if matched {
-            self.file_renewed_card();
+            self.wake_filer();
         }
         Ok(matched)
     }
@@ -589,8 +598,9 @@ impl DecisionSink for DecisionApplier {
 }
 
 impl DecisionApplier {
-    /// A Catalog card that lapsed may have reserved the one that follows it.
-    fn file_renewed_card(&self) {
+    /// The filer may have a card to send now: a Catalog card that lapsed can have
+    /// reserved the one that follows it, or a card has waited for the answers.
+    fn wake_filer(&self) {
         if let Some(filer) = &self.catalog_filer {
             let _ = filer.try_send(());
         }
