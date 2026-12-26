@@ -445,17 +445,8 @@ impl Runtime {
         hooks: Arc<dyn Hooks>,
         config: &Config,
     ) -> Result<Arc<crate::run_host::RecoveredHosts>> {
-        let path: String = store.read(|c| {
-            Ok(c.query_row(
-                "SELECT file FROM pragma_database_list WHERE name='main'",
-                [],
-                |r| r.get(0),
-            )?)
-        })?;
-        let directory = std::path::Path::new(&path)
-            .parent()
-            .ok_or_else(|| CoreError::Invalid("store needs a directory".into()))?
-            .join("run-log");
+        store.require_unheld()?;
+        let directory = store.read(crate::store::run_log_path)?;
         crate::run_cutover::Migration::new(store.clone(), &directory, hooks.clone()).run()?;
         // Existing run-log stores may predate these indexes. They are additive,
         // so no version bump is needed and older builds can still open the store.
@@ -544,6 +535,7 @@ impl Runtime {
         source: Option<Arc<dyn WorkerSource>>,
         config: Config,
     ) -> Result<Self> {
+        hosts.store.require_unheld()?;
         let rt = Self::new_inner(
             hosts.store.clone(),
             host,
@@ -677,8 +669,9 @@ impl Runtime {
         catalog: Arc<dyn Catalog>,
         source: Arc<dyn WorkerSource>,
         config: Config,
-    ) -> Self {
-        Self::new_inner(
+    ) -> Result<Self> {
+        store.require_unheld()?;
+        Ok(Self::new_inner(
             store,
             host,
             catalog,
@@ -686,7 +679,7 @@ impl Runtime {
             Some(source),
             config,
             recovered,
-        )
+        ))
     }
 
     /// Another handle on the same store and process state with a different
@@ -867,6 +860,7 @@ impl Runtime {
     /// Moves every `running` run back to `pending`. Called once when the
     /// process starts: the store's lease proves their owners are gone.
     pub fn recover(&self) -> Result<Vec<String>> {
+        self.store().require_unheld()?;
         self.staged_recover()
     }
 

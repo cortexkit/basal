@@ -6,7 +6,7 @@ use super::{
     interrupted::tests::{Fixture, dump, rich_fixture},
     prepare,
 };
-use crate::{Clock, Config, InstallGate, NoHooks, Runtime, Store};
+use crate::{Clock, Config, CoreError, Durability, InstallGate, NoHooks, Runtime, Store};
 use basal_host::{
     CallClass, CallRequest, CompletionSink, Dispatched, Host, MockCatalog, TransportError,
     transport::{Transport, WireError},
@@ -268,6 +268,29 @@ fn runtime(store: Arc<Store>, with_log: bool) -> Runtime {
         Arc::new(NoIo::default()),
         config,
     )
+    .unwrap()
+}
+
+fn assert_recovery_refused(store: &Arc<Store>) {
+    let assert_held = |result: crate::Result<()>| {
+        assert!(
+            matches!(result, Err(CoreError::Unavailable(message)) if message.contains("restore is holding flow recovery"))
+        );
+    };
+    let writes = store.write_transactions_for_test();
+    assert_held(Runtime::recover_hosts(store.clone(), Arc::new(NoHooks), &config()).map(|_| ()));
+    assert_held(
+        Runtime::new(
+            store.clone(),
+            Arc::new(NoIo::default()),
+            Arc::new(MockCatalog::standard()),
+            Arc::new(NoHooks),
+            None,
+            config(),
+        )
+        .map(|_| ()),
+    );
+    assert_eq!(store.write_transactions_for_test(), writes);
 }
 
 fn add_cards(tx: &Transaction<'_>) -> crate::Result<()> {
@@ -390,7 +413,7 @@ fn assert_untouched_outbox_coverage(store: &Store, summary: &Summary) {
 }
 
 #[test]
-fn pending_deliveries_survive_and_remain_selectable_by_the_real_readers() {
+fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
     let mut f = Fixture::new("sender-inventory");
     f.store()
         .write(|tx| {
@@ -426,7 +449,18 @@ fn pending_deliveries_survive_and_remain_selectable_by_the_real_readers() {
         [("tpl-a".into(), 7), ("tpl-b".into(), 2)].into()
     );
     assert_untouched_outbox_coverage(&store, &summary);
+    assert_recovery_refused(&store);
+    assert_eq!(snapshot(&store), before);
 
+    let mut control = Fixture::new("sender-inventory-unmarked");
+    control
+        .store()
+        .write(|tx| {
+            add_cards(tx)?;
+            add_outboxes(tx)
+        })
+        .unwrap();
+    let store = control.take_reopened();
     let rt = runtime(store.clone(), false);
     let bus = || {
         rt.pending_bus_events(30)
@@ -516,13 +550,23 @@ fn cards(c: &Connection) -> crate::Result<[Rows; 4]> {
 }
 
 #[test]
-fn a_missing_log_starts_a_new_epoch_and_only_rearms_the_expected_cards() {
+fn only_unmarked_recovery_with_a_missing_log_starts_a_new_epoch_and_rearms_cards() {
     for transformed in [true, false] {
         let mut f = rich_fixture("log-open-probe");
         f.store().write(add_cards).unwrap();
         let meta = f.store().read(crate::run_store_sql::meta).unwrap();
         if transformed {
             prepare(f.store(), INPUTS).unwrap();
+            let before = f.store().read(cards).unwrap();
+            let store = f.take_reopened();
+            assert_recovery_refused(&store);
+            assert_eq!(store.read(cards).unwrap(), before);
+            assert_eq!(
+                store.read(crate::run_store_sql::meta).unwrap().log_epoch,
+                meta.log_epoch
+            );
+            assert!(!f.root().join("run-log").exists());
+            continue;
         }
         // Build expected rows separately: recovery marks the filed requests
         // unknown and backs up the open decision's last-sent revision. The
@@ -543,7 +587,11 @@ fn a_missing_log_starts_a_new_epoch_and_only_rearms_the_expected_cards() {
             .unwrap();
         let before_outbox = f.store().read(|c| Ok(dump(c, "outbox"))).unwrap();
         assert!(!f.root().join("run-log").exists());
-        let store = f.take_reopened();
+        drop(f.take_reopened());
+        // Live rows, enabled flows and pending work are normal here.
+        let store = Arc::new(
+            Store::open_serving(f.root().join("core.db"), Durability::throwaway()).unwrap(),
+        );
         let rt = runtime(store.clone(), true);
         let reopened_meta = store.read(crate::run_store_sql::meta).unwrap();
         assert_eq!(reopened_meta.log_epoch, meta.log_epoch + 1);
@@ -558,7 +606,7 @@ fn a_missing_log_starts_a_new_epoch_and_only_rearms_the_expected_cards() {
                 )?)
             })
             .unwrap();
-        assert_eq!(lost, if transformed { (0, 0) } else { (4, 4) });
+        assert_eq!(lost, (4, 4));
         assert_eq!(
             store.read(cards).unwrap(),
             expected.store().read(cards).unwrap()
@@ -627,15 +675,12 @@ fn scheduler_on_reopened_copies_plans_and_admits_nothing_after_restore() {
             prepare(f.store(), INPUTS).unwrap();
         }
         let store = f.take_reopened();
-        let rt = runtime(store.clone(), true);
-        let tick = rt.scheduler().unwrap().tick().unwrap();
         if transformed {
-            assert!(
-                tick.planned.is_empty() && tick.admitted.is_empty(),
-                "{tick:?}"
-            );
+            assert_recovery_refused(&store);
             assert_eq!(store.read(|c| count(c, "live_runs")).unwrap(), 0);
         } else {
+            let rt = runtime(store.clone(), true);
+            let tick = rt.scheduler().unwrap().tick().unwrap();
             assert_eq!(tick.planned.len(), 1, "{tick:?}");
             assert_eq!(tick.new_runs().len(), 1, "{tick:?}");
         }
@@ -643,7 +688,7 @@ fn scheduler_on_reopened_copies_plans_and_admits_nothing_after_restore() {
 }
 
 #[test]
-fn backlog_on_reopened_copies_cannot_admit_the_retired_receipt_even_if_resumed() {
+fn startup_cannot_drain_a_prepared_receipt_but_drains_ordinary_backlog() {
     for transformed in [true, false] {
         let mut f = Fixture::new("event-probe");
         let notice = crate::events::Notice {
@@ -678,11 +723,14 @@ fn backlog_on_reopened_copies_cannot_admit_the_retired_receipt_even_if_resumed()
             prepare(f.store(), INPUTS).unwrap();
         }
         let store = f.take_reopened();
-        let rt = runtime(store.clone(), true);
         if transformed {
-            assert!(rt.enable_flow("events").unwrap());
+            assert_recovery_refused(&store);
+        } else {
+            assert_eq!(
+                runtime(store.clone(), true).drain_event_backlog().unwrap(),
+                1
+            );
         }
-        assert_eq!(rt.drain_event_backlog().unwrap(), usize::from(!transformed));
         let receipt: (String, i64) = store
             .read(|c| {
                 Ok(
@@ -703,7 +751,7 @@ fn backlog_on_reopened_copies_cannot_admit_the_retired_receipt_even_if_resumed()
 }
 
 #[test]
-fn resumed_flow_refuses_the_original_trigger_but_admits_a_fresh_one() {
+fn held_startup_refuses_admission_and_preserves_the_original_trigger_tombstone() {
     use crate::admission::Admission;
 
     let mut f = Fixture::new("dedup-probe");
@@ -723,20 +771,31 @@ fn resumed_flow_refuses_the_original_trigger_but_admits_a_fresh_one() {
     f.reopen(NOW);
     assert_eq!(prepare(f.store(), INPUTS).unwrap().counts.runs_closed, 1);
     let store = f.take_reopened();
-    let rt = runtime(store.clone(), true);
-    assert!(rt.enable_flow("manual").unwrap());
-    let repeated = rt.admit_trigger("manual", "old", payload.clone()).unwrap();
-    assert_eq!(
-        repeated,
-        Admission::Tombstoned {
-            run_id: run_id.clone()
-        }
-    );
+    assert_recovery_refused(&store);
+    let tombstoned: String = store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT run_id FROM tombstones WHERE kind='trigger' AND run_id=?1",
+                [&run_id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(tombstoned, run_id);
     assert_eq!(store.read(|c| count(c, "live_runs")).unwrap(), 0);
     assert_eq!(store.read(|c| count(c, "run_history")).unwrap(), 1);
-    assert!(
-        matches!(rt.admit_trigger("manual", "new", payload).unwrap(), Admission::Admitted { run_id: id } if id != run_id)
-    );
+
+    let mut control = Fixture::new("dedup-probe-unmarked");
+    control
+        .store()
+        .write(|tx| approved_flow(tx, "manual", 1, json!({"schedule":{"interval":"1m"}})))
+        .unwrap();
+    let store = control.take_reopened();
+    let rt = runtime(store.clone(), true);
+    assert!(matches!(
+        rt.admit_trigger("manual", "new", payload).unwrap(),
+        Admission::Admitted { .. }
+    ));
     assert_eq!(store.read(|c| count(c, "live_runs")).unwrap(), 1);
 }
 
@@ -804,12 +863,26 @@ fn program_recovery_writes_no_end_but_finds_owed_scopes_on_the_prepared_copy() {
 }
 
 #[test]
-fn expiry_can_produce_a_new_event_for_a_held_template_after_the_boundary() {
+fn only_unmarked_startup_can_reach_template_expiry() {
     let mut f = Fixture::new("expiry-probe");
     f.store().write(add_outboxes).unwrap();
     let summary = prepare(f.store(), INPUTS).unwrap();
     assert!(summary.held_flow_ids.contains(&"tpl-a".to_owned()));
     let store = f.take_reopened();
+    let before = store
+        .read(|c| Ok(dump(c, "template_event_outbox")))
+        .unwrap();
+    assert_recovery_refused(&store);
+    assert_eq!(
+        store
+            .read(|c| Ok(dump(c, "template_event_outbox")))
+            .unwrap(),
+        before
+    );
+
+    let mut control = Fixture::new("expiry-probe-unmarked");
+    control.store().write(add_outboxes).unwrap();
+    let store = control.take_reopened();
     store
         .write(|tx| crate::templates::expire_schedules(tx, NOW))
         .unwrap();
@@ -826,7 +899,7 @@ fn expiry_can_produce_a_new_event_for_a_held_template_after_the_boundary() {
 }
 
 #[test]
-fn the_durable_drains_can_still_take_old_rows_on_a_throwaway_copy() {
+fn ordinary_startup_reaches_durable_drains_only_on_unmarked_stores() {
     let mut f = Fixture::new("drain-probe");
     f.store()
         .write(|tx| {
@@ -836,6 +909,17 @@ fn the_durable_drains_can_still_take_old_rows_on_a_throwaway_copy() {
         .unwrap();
     prepare(f.store(), INPUTS).unwrap();
     let store = f.take_reopened();
+    assert_recovery_refused(&store);
+
+    let mut control = Fixture::new("drain-probe-unmarked");
+    control
+        .store()
+        .write(|tx| {
+            add_cards(tx)?;
+            add_outboxes(tx)
+        })
+        .unwrap();
+    let store = control.take_reopened();
     let host = Arc::new(NoIo {
         revocations: Some(Default::default()),
     });
@@ -846,7 +930,8 @@ fn the_durable_drains_can_still_take_old_rows_on_a_throwaway_copy() {
         Arc::new(MockCatalog::standard()),
         Arc::new(NoIo::default()),
         config(),
-    );
+    )
+    .unwrap();
     let delivered = |seq| {
         store
             .read(|c| {
@@ -989,26 +1074,30 @@ fn staged_restore_does_not_open_an_old_location_named_in_saved_code() {
 }
 
 #[test]
-fn lost_permission_recovery_can_enable_a_pause_not_owned_by_restore() {
+fn held_startup_cannot_recover_permissions_even_for_other_pauses() {
     let mut f = Fixture::new("grant-resume-probe");
-    f.store()
-        .write(|tx| {
-            let trigger = json!({"schedule":{"interval":"1m"}});
-            approved_flow(tx, "eligible", 2, trigger.clone())?;
-            approved_flow(tx, "stopped", 2, trigger)?;
-            tx.execute_batch(
+    let seed = |tx: &Transaction<'_>| {
+        let trigger = json!({"schedule":{"interval":"1m"}});
+        approved_flow(tx, "eligible", 2, trigger.clone())?;
+        approved_flow(tx, "stopped", 2, trigger)?;
+        tx.execute_batch(
                 "UPDATE flows SET state='disabled',disabled_by='basal',disabled_reason='grant_lost';
                  INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at)
                  VALUES('eligible','provider','a','test',1,'old-1',1,'cleared',5,4),
                        ('stopped','provider','b','test',1,'old-2',1,'stopped',5,4);",
             )?;
-            Ok(())
-        })
-        .unwrap();
+        Ok(())
+    };
+    f.store().write(seed).unwrap();
     let summary = prepare(f.store(), INPUTS).unwrap();
     assert!(summary.held_flow_ids.is_empty());
     assert_eq!(summary.counts.flows_already_paused, 2);
     let store = f.take_reopened();
+    assert_recovery_refused(&store);
+
+    let mut control = Fixture::new("grant-resume-probe-unmarked");
+    control.store().write(seed).unwrap();
+    let store = control.take_reopened();
     assert!(
         store
             .write(|tx| crate::grant_loss::resume_replaced_versions(tx, None, None, NOW))

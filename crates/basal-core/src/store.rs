@@ -2,9 +2,9 @@
 //! ways to touch it (a read, and a write transaction that commits or rolls
 //! back as a whole).
 
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use cortexkit_store::{SqliteStore, StoreError, open_sqlite};
@@ -12,6 +12,7 @@ use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::error::{CoreError, Result};
+use crate::restore_at_rest::{self, binding::InitializationState};
 use crate::schema::{FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
 
 const STORE_OWNER_NAMESPACE: &str = "core";
@@ -117,6 +118,14 @@ pub struct Pragmas {
     pub journal_mode_wal: bool,
 }
 
+/// Restore evidence loaded from this store's SQLite snapshot.
+#[derive(Debug, Clone)]
+pub enum RestoreHold {
+    Absent,
+    Held(Arc<restore_at_rest::Summary>),
+    Invalid(Arc<str>),
+}
+
 pub struct Store {
     inner: SqliteStore,
     overview_changes: std::sync::Arc<crate::overview_changes::OverviewChanges>,
@@ -127,6 +136,8 @@ pub struct Store {
     cut: AtomicBool,
     pub(crate) catalog_use_sender: AtomicBool,
     store_id: String,
+    restore_hold: Mutex<RestoreHold>,
+    pub(crate) restore_preparation: Mutex<()>,
     clock: Mutex<crate::clock::Clock>,
     fresh: bool,
     /// Set for the scratch store of a dry run.
@@ -160,7 +171,25 @@ impl Store {
     /// single-writer lease, sets the durability pragmas and applies the
     /// schema.
     pub fn open(path: impl AsRef<Path>, durability: Durability) -> Result<Self> {
-        Self::open_with_bootstrap_hook(path.as_ref(), STORE_OWNER_NAMESPACE, durability, || Ok(()))
+        Self::open_with_bootstrap_hook(
+            path.as_ref(),
+            STORE_OWNER_NAMESPACE,
+            durability,
+            false,
+            || Ok(()),
+        )
+    }
+
+    /// Validates a placed restore before serving and initializes its local
+    /// identity exactly once. An inspection open never rotates that identity.
+    pub fn open_serving(path: impl AsRef<Path>, durability: Durability) -> Result<Self> {
+        Self::open_with_bootstrap_hook(
+            path.as_ref(),
+            STORE_OWNER_NAMESPACE,
+            durability,
+            true,
+            || Ok(()),
+        )
     }
 
     /// Opens the store of a dry run, which nothing reads after it. Nothing in it
@@ -173,6 +202,7 @@ impl Store {
             &directory.join("scratch.db"),
             DRY_RUN_OWNER_NAMESPACE,
             THROWAWAY,
+            false,
             || Ok(()),
         )
     }
@@ -181,6 +211,7 @@ impl Store {
         path: &Path,
         storage_namespace: &str,
         durability: Durability,
+        serving: bool,
         after_bootstrap: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         crate::sqlite::initialize()?;
@@ -215,6 +246,8 @@ impl Store {
             cut: AtomicBool::new(false),
             catalog_use_sender: AtomicBool::new(false),
             store_id: String::new(),
+            restore_hold: Mutex::new(RestoreHold::Absent),
+            restore_preparation: Mutex::new(()),
             clock: Mutex::new(crate::clock::Clock::system()),
             fresh: false,
             disposable: storage_namespace == DRY_RUN_OWNER_NAMESPACE,
@@ -284,37 +317,36 @@ impl Store {
                 outcome.recorded, program_version
             )));
         }
-        store.store_id = store.write(|tx| {
-            tx.execute_batch(crate::schema::CODEMODE_CATALOGS)?;
-            let existing: Option<String> = tx
-                .query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if let Some(id) = existing {
-                return Ok(id);
-            }
-            // A per-store identity mixed into every run id, so run ids (and
-            // the idempotency keys derived from them) are never reused even
-            // if the store is recreated from scratch.
-            let seed = format!(
-                "{}:{}:{:?}",
-                std::process::id(),
-                now_ms(),
-                SystemTime::now()
-            );
-            let id = blake3::hash(seed.as_bytes()).to_hex()[..16].to_owned();
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('store_id', ?1)",
-                [&id],
-            )?;
-            Ok(id)
-        })?;
+        let (id, hold) = store.write(|tx| load_identity(tx, serving))?;
+        store.store_id = id;
+        *store.restore_hold.get_mut().unwrap() = hold;
         Ok(store)
     }
 
     pub fn store_id(&self) -> &str {
         &self.store_id
+    }
+
+    /// The validated restore binding, without reading the database again.
+    /// Only a serving open also checks the held rows and the run-log path.
+    pub fn restore_hold(&self) -> RestoreHold {
+        self.restore_hold.lock().unwrap().clone()
+    }
+
+    pub(crate) fn require_unheld(&self) -> Result<()> {
+        match self.restore_hold() {
+            RestoreHold::Absent => Ok(()),
+            RestoreHold::Held(_) => Err(CoreError::Unavailable(
+                "restore is holding flow recovery".into(),
+            )),
+            RestoreHold::Invalid(reason) => Err(CoreError::Corrupt(format!(
+                "invalid restore evidence: {reason}"
+            ))),
+        }
+    }
+
+    pub(crate) fn cache_restore_summary(&self, summary: &restore_at_rest::Summary) {
+        *self.restore_hold.lock().unwrap() = RestoreHold::Held(Arc::new(summary.clone()));
     }
 
     pub fn overview_changes(&self) -> &std::sync::Arc<crate::overview_changes::OverviewChanges> {
@@ -471,6 +503,16 @@ impl Store {
     /// Runs `f` in one immediate write transaction, fenced by the store
     /// lease's epoch. Any error from `f` rolls the whole transaction back.
     pub fn write<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+        self.write_after_commit(f, |_| {})
+    }
+
+    // Keep an in-memory projection of a committed write current even if a
+    // post-commit cut prevents the caller from acting on the result.
+    pub(crate) fn write_after_commit<T>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<T>,
+        committed: impl FnOnce(&T),
+    ) -> Result<T> {
         let _order =
             crate::run_store::lock_order::enter(crate::run_store::lock_order::Lock::Sqlite);
         self.check_cut()?;
@@ -522,6 +564,7 @@ impl Store {
             self.overview_changes.approvals_rolled_back();
             backend(error)
         })?;
+        committed(&value);
         // A cut that landed while the transaction ran happened "after" the
         // commit: the caller must not act on it, exactly as a process that
         // died right after committing would not.
@@ -558,6 +601,116 @@ impl Store {
                 .replace(Box::new(hook))
                 .is_none()
         );
+    }
+}
+
+fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, RestoreHold)> {
+    let binding = restore_at_rest::load_binding(tx);
+    let existing: Option<String> = tx
+        .query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let (id, hold) = match binding {
+        Ok(None) => {
+            let id = match existing {
+                Some(id) => id,
+                None => save_fresh_store_id(tx, None)?,
+            };
+            (id, RestoreHold::Absent)
+        }
+        Ok(Some(mut binding)) => {
+            let mut id = match existing {
+                Some(id) if id.len() == 16 => id,
+                invalid => {
+                    return invalid_restore_open(
+                        serving,
+                        invalid,
+                        CoreError::Corrupt("invalid restored store_id".into()),
+                    );
+                }
+            };
+            if serving {
+                restore_at_rest::validate_serving(tx, &binding)?;
+                require_no_run_log(tx)?;
+                if matches!(
+                    binding.initialization.state,
+                    InitializationState::NotInitialized
+                ) {
+                    id = save_fresh_store_id(tx, Some(&id))?;
+                    binding.initialization.state = InitializationState::Initialized {
+                        store_id: id.clone(),
+                    };
+                    binding.initialization.save(tx)?;
+                }
+            }
+            (id, RestoreHold::Held(Arc::new(binding.summary)))
+        }
+        Err(error) => return invalid_restore_open(serving, existing, error),
+    };
+    tx.execute_batch(crate::schema::CODEMODE_CATALOGS)?;
+    Ok((id, hold))
+}
+
+fn invalid_restore_open(
+    serving: bool,
+    existing: Option<String>,
+    error: CoreError,
+) -> Result<(String, RestoreHold)> {
+    if serving {
+        return Err(error);
+    }
+    // Keep an invalid store inspectable without creating or replacing its identity.
+    Ok((
+        existing.unwrap_or_default(),
+        RestoreHold::Invalid(error.to_string().into()),
+    ))
+}
+
+fn save_fresh_store_id(tx: &Transaction<'_>, prior: Option<&str>) -> Result<String> {
+    // A per-store identity mixed into each run id and its idempotency keys.
+    let seed = format!(
+        "{}:{}:{:?}",
+        std::process::id(),
+        now_ms(),
+        SystemTime::now()
+    );
+    let id = blake3::hash(seed.as_bytes()).to_hex()[..16].to_owned();
+    if prior == Some(id.as_str()) {
+        return Err(CoreError::Store("generated the same store identity".into()));
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('store_id', ?1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [&id],
+    )?;
+    Ok(id)
+}
+
+pub(crate) fn run_log_path(conn: &Connection) -> Result<PathBuf> {
+    let path: String = conn.query_row(
+        "SELECT file FROM pragma_database_list WHERE name='main'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(Path::new(&path)
+        .parent()
+        .ok_or_else(|| CoreError::Invalid("store needs a directory".into()))?
+        .join("run-log"))
+}
+
+fn require_no_run_log(conn: &Connection) -> Result<()> {
+    let path = run_log_path(conn)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Err(CoreError::Unavailable(format!(
+            "restore requires no run log at {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::Store(format!(
+            "checking the run log at {}: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -691,6 +844,7 @@ mod approval_migrations {
                 &db,
                 STORE_OWNER_NAMESPACE,
                 Durability::default(),
+                false,
                 || Err(CoreError::Cut)
             ),
             Err(CoreError::Cut)

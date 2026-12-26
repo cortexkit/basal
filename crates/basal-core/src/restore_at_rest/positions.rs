@@ -12,26 +12,9 @@ pub(super) fn reserve(
 ) -> Result<OldRowsThrough> {
     let outbox = high_water(tx, OUTBOX)?;
     let late_results = high_water(tx, LATE_RESULTS)?;
-    let mut floors = OldRowsThrough {
-        outbox: outbox.max(max_position(tx, "SELECT max(seq) FROM outbox")?),
-        codemode_late_results: late_results
-            .max(max_position(
-                tx,
-                "SELECT max(seq) FROM codemode_late_results",
-            )?)
-            .max(max_position(
-                tx,
-                "SELECT max(through_seq) FROM codemode_late_acks",
-            )?),
-        flow_version_event_outbox: max_position(
-            tx,
-            "SELECT max(position) FROM flow_version_event_outbox",
-        )?,
-        template_event_outbox: tx
-            .prepare("SELECT flow_id,max(seq) FROM template_event_outbox GROUP BY flow_id")?
-            .query_map([], |r| Ok((r.get(0)?, read_unsigned(r, 1)?)))?
-            .collect::<rusqlite::Result<_>>()?,
-    };
+    let mut floors = copied_positions(tx)?;
+    floors.outbox = floors.outbox.max(outbox);
+    floors.codemode_late_results = floors.codemode_late_results.max(late_results);
     if let Some(earlier) = earlier {
         floors.outbox = floors.outbox.max(earlier.outbox);
         floors.codemode_late_results = floors
@@ -51,6 +34,60 @@ pub(super) fn reserve(
     reserve_floor(tx, OUTBOX, outbox, floors.outbox)?;
     reserve_floor(tx, LATE_RESULTS, late_results, floors.codemode_late_results)?;
     Ok(floors)
+}
+
+pub(super) fn check_copied(conn: &Connection, floors: &OldRowsThrough) -> Result<()> {
+    let copied = copied_positions(conn)?;
+    for (queue, position, floor) in [
+        (OUTBOX, copied.outbox, floors.outbox),
+        (
+            LATE_RESULTS,
+            copied.codemode_late_results,
+            floors.codemode_late_results,
+        ),
+        (
+            "flow_version_event_outbox",
+            copied.flow_version_event_outbox,
+            floors.flow_version_event_outbox,
+        ),
+    ] {
+        if position > floor {
+            return Err(CoreError::Corrupt(format!(
+                "{queue}: copied position above restore floor"
+            )));
+        }
+    }
+    for (id, position) in copied.template_event_outbox {
+        if floors
+            .template_event_outbox
+            .get(&id)
+            .is_none_or(|floor| position > *floor)
+        {
+            return Err(CoreError::Corrupt(format!(
+                "template_event_outbox: copied position above restore floor for {id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn copied_positions(conn: &Connection) -> Result<OldRowsThrough> {
+    Ok(OldRowsThrough {
+        outbox: max_position(conn, "SELECT max(seq) FROM outbox")?,
+        codemode_late_results: max_position(conn, "SELECT max(seq) FROM codemode_late_results")?
+            .max(max_position(
+                conn,
+                "SELECT max(through_seq) FROM codemode_late_acks",
+            )?),
+        flow_version_event_outbox: max_position(
+            conn,
+            "SELECT max(position) FROM flow_version_event_outbox",
+        )?,
+        template_event_outbox: conn
+            .prepare("SELECT flow_id,max(seq) FROM template_event_outbox GROUP BY flow_id")?
+            .query_map([], |r| Ok((r.get(0)?, read_unsigned(r, 1)?)))?
+            .collect::<rusqlite::Result<_>>()?,
+    })
 }
 
 pub(super) fn check(conn: &Connection, floors: &OldRowsThrough) -> Result<()> {

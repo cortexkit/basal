@@ -9,34 +9,31 @@
 //!
 //! **Precondition for the caller before placement:** before the first normal
 //! open of the placed copy, the run-log directory for that store must be absent
-//! or moved aside. This applies both when the copy returns to the computer
-//! that wrote it (`this_computer` true) and when it moves to a replacement
-//! computer (`this_computer` false). The copy keeps its store id and log epoch,
-//! so with an old run-log directory beside it, startup can take the ordinary
-//! recovery path and read that log (`crates/basal-core/src/run_log/restore.rs`).
-//! Leaving the log high-water mark and other run-log metadata untouched during
-//! the offline pass is safe only under this precondition: the first open
-//! without a log directory starts a new epoch above the stored mark and drops
-//! the old segments.
+//! or moved aside. This applies on either the original or a replacement
+//! computer. Preparation keeps the store id and log epoch. The first held
+//! serving open refuses an existing run log and assigns a new store id;
+//! ordinary flow recovery cannot open a prepared copy.
 //!
 //! **After any error, do not place the copy.** An error before commit rolls
 //! back the entire pass, but the store can report an error after commit. Either
 //! discard the copy or reopen it and call [`prepare`] with the same inputs. If
 //! the pass committed, the retry returns the saved summary without writing.
 //!
-//! The marker is intended for future startup checks; it does not stop senders.
-//! This pass leaves pending deliveries in place. Startup and senders must check
-//! the marker before the prepared copy can be put into service.
+//! This pass leaves pending deliveries in place. Serving a held store requires
+//! the held startup and delivery paths, not ordinary recovery or senders.
 
 pub(crate) mod binding;
 mod interrupted;
 mod positions;
+mod serving;
 mod stopped;
 
 #[cfg(test)]
 mod barriers;
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+mod serving_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CoreError, Result, Store};
 
 pub(crate) use binding::load_binding;
+pub(crate) use serving::validate_serving;
 pub use stopped::{Reminder, ReminderOutcome};
 
 const MARKER_KEY: &str = "restore.at_rest";
@@ -114,6 +112,9 @@ pub struct OldRowsThrough {
 /// documentation](self) for placement and error recovery preconditions.
 pub fn prepare(store: &Store, inputs: Inputs<'_>) -> Result<Summary> {
     validate(inputs)?;
+    // A repeat must not publish an older cached hold after a newer preparation
+    // has committed on the same handle.
+    let _preparation = store.restore_preparation.lock().unwrap();
     // A repeat needs only a read, not even an empty write transaction.
     if let Some(summary) = store.read(|conn| {
         let tx = conn.unchecked_transaction()?;
@@ -122,15 +123,19 @@ pub fn prepare(store: &Store, inputs: Inputs<'_>) -> Result<Summary> {
         Ok(summary)
     })? && is_repeat(&summary, inputs)?
     {
+        store.cache_restore_summary(&summary);
         return Ok(summary);
     }
-    store.write(|tx| {
-        // Check the binding again in the snapshot used for carry-forward.
-        match load_binding(tx)?.map(|binding| binding.summary) {
-            Some(summary) if is_repeat(&summary, inputs)? => Ok(summary),
-            earlier => prepare_in_tx(tx, inputs, earlier),
-        }
-    })
+    store.write_after_commit(
+        |tx| {
+            // Check the binding again in the snapshot used for carry-forward.
+            match load_binding(tx)?.map(|binding| binding.summary) {
+                Some(summary) if is_repeat(&summary, inputs)? => Ok(summary),
+                earlier => prepare_in_tx(tx, inputs, earlier),
+            }
+        },
+        |summary| store.cache_restore_summary(summary),
+    )
 }
 
 fn validate(inputs: Inputs<'_>) -> Result<()> {
@@ -675,6 +680,10 @@ mod tests {
             "{failure:?}"
         );
         assert_eq!(dump_entire_store(f.store()), before);
+        assert!(matches!(
+            f.store().restore_hold(),
+            crate::RestoreHold::Absent
+        ));
     }
 
     #[test]
@@ -722,6 +731,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(prepare(&store, INPUTS), Err(CoreError::Cut));
+        assert!(
+            matches!(store.restore_hold(), crate::RestoreHold::Held(summary) if summary.run_id == INPUTS.run_id)
+        );
         drop(store);
         f.reopen(99_000);
         let saved: Summary = serde_json::from_value(marker(f.store())).unwrap();

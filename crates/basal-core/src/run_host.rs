@@ -79,6 +79,7 @@ impl RecoveredHosts {
         hooks: Arc<dyn Hooks>,
         clock: Clock,
     ) -> Result<Self> {
+        store.require_unheld()?;
         let live = store.read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT run_id FROM live_runs WHERE history_lost=0 ORDER BY admit_seq,run_id",

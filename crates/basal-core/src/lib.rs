@@ -153,7 +153,7 @@ pub use run_readers::{RunSummary, UnfinishedRun};
 pub use runtime::RunLimits;
 pub use runtime::{ActivationEnd, Config, Runtime};
 pub use schedule::{ScheduleSpec, Scheduler, SchedulerConfig};
-pub use store::{Durability, Pragmas, Store, Synchronous};
+pub use store::{Durability, Pragmas, RestoreHold, Store, Synchronous};
 
 #[cfg(test)]
 mod runtime_authorization_regressions;

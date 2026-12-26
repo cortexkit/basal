@@ -36,7 +36,7 @@ pub struct ModuleConfig {
 }
 
 impl ModuleConfig {
-    /// Opens the configured store, before recovery or worker startup.
+    /// Opens the configured store for inspection without initializing a restore.
     pub fn open_store(&self) -> Result<Store, String> {
         Store::open(&self.store_path, self.durability)
             .map_err(|e| format!("opening the store at {}: {e}", self.store_path.display()))
@@ -184,7 +184,11 @@ impl Module {
         config: &ModuleConfig,
         hooks: Arc<dyn basal_core::Hooks>,
     ) -> Result<PreparedStore, String> {
-        let store = Arc::new(config.open_store()?);
+        let store = Arc::new(
+            Store::open_serving(&config.store_path, config.durability).map_err(|e| {
+                format!("opening the store at {}: {e}", config.store_path.display())
+            })?,
+        );
         let recovered = Runtime::recover_hosts(store.clone(), hooks.clone(), &config.runtime)
             .map_err(|e| format!("migrating/recovering flow runs: {e}"))?;
         Ok(PreparedStore {
