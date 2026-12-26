@@ -3175,9 +3175,10 @@ fn a_run_waiting_on_a_held_tool_sleeps_until_the_answer_wakes_it() {
     // event and counted its wake. Nothing else is due before the answer.
     f.console_handshake("idle\n");
     let idle = f.wakes();
-    // The driver reports how long it will block before every wait. The wait
-    // that follows the `idle`-th wake must run all the way to the wall
-    // deadline: a driver polling on a timer would block for less.
+    // The driver reports how long it will block before every wait. In the wait
+    // that follows the `idle`-th wake it must look at nothing but the wall
+    // clock, and at that only now and then: a driver polling on a timer would
+    // block for less.
     let wait = loop {
         let report = parked
             .recv_timeout(TIMEOUT)
@@ -3188,8 +3189,8 @@ fn a_run_waiting_on_a_held_tool_sleeps_until_the_answer_wakes_it() {
     };
     assert_eq!(
         wait,
-        Duration::from_millis((FAR_DEADLINE - 100) as u64),
-        "the driver must sleep until its deadline while the provider is held"
+        Duration::from_secs(30),
+        "the driver must sleep between two looks at the clock while the provider is held"
     );
     held.reply.send(Ok(json!(1))).unwrap();
     assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
@@ -3213,6 +3214,46 @@ fn a_manual_clock_jump_past_the_deadline_ends_a_sleeping_run() {
     assert_eq!(f.calls()[0].code.as_deref(), Some("no_outcome"));
     drop(held);
     f.assert_order();
+}
+
+/// The computer slept past the deadline: the clock shows it, but no event says
+/// so and the driver's wait has not run out.
+#[test]
+fn a_quiet_program_past_its_deadline_ends_at_the_next_look_at_the_clock() {
+    let f = Fixture::new();
+    *f.supervisor.0.look_again.lock().unwrap() = Some(Duration::from_millis(10));
+    let held = f.held_far_from_its_deadline();
+    f.console_handshake("idle\n");
+    let before = (f.wakes(), f.host.events.lock().unwrap().len());
+    let writes = f.writes_of(|| wait_until("three more looks", || f.wakes() >= before.0 + 3));
+    assert_eq!(writes, 0, "a look at the clock stores nothing");
+    assert_eq!(f.host.events.lock().unwrap().len(), before.1);
+    assert_eq!(
+        f.supervisor.result("r").unwrap().unwrap()["status"],
+        "running"
+    );
+
+    f.clock.set_unnoticed(FAR_DEADLINE);
+    assert_eq!(f.terminal()["status"], "budget_exhausted:wall");
+    drop(held);
+}
+
+/// The same for a program that waits for a person.
+#[test]
+fn a_persons_time_that_ran_out_unnoticed_ends_the_call_at_the_next_look() {
+    let f = Fixture::new();
+    *f.supervisor.0.look_again.lock().unwrap() = Some(Duration::from_millis(10));
+    let (_, pull) = f.provider_held();
+    f.clock.set_unnoticed(600_100);
+    f.custody_attempt("tool.withdraw")
+        .reply
+        .send(Ok(json!({"answer":"withdrawn"})))
+        .unwrap();
+    let delivery = f.delivery();
+    assert_eq!(delivery.settlement, Settlement::Rejected);
+    let error: Value = serde_json::from_str(delivery.value.as_str()).unwrap();
+    assert_eq!(error["code"], "person_not_answered");
+    drop(pull);
 }
 
 /// A worker that writes faster than it reads: its next frame stays unread

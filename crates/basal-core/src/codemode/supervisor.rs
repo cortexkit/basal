@@ -8,8 +8,8 @@
 //! Each run's driver sleeps on one event channel until something happens:
 //! a worker frame (forwarded by the run's reader thread), a provider answer,
 //! a cancel, or a move of a manual clock. Without held replies or reconnect waits,
-//! its only timeout is the run's wall deadline, so an ordinary slow RPC costs no
-//! polling CPU.
+//! its only timeout is the run's wall deadline, looked at every [`LOOK_AGAIN`],
+//! so an ordinary slow RPC costs next to no CPU.
 //! Frames to the worker go out through the run's writer thread, so neither
 //! a worker that has stopped reading its input nor a full pipe can keep the
 //! driver from handling events or ending the run at its deadline.
@@ -84,6 +84,12 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a call that is ready to go waits for others when the program goes
 /// on computing instead of waiting for it.
 const START_DELAY: Duration = Duration::from_millis(5);
+
+/// The longest a driver waits before it looks at the wall clock again. On macOS
+/// and Linux a timed wait stands still while the computer sleeps, but a
+/// program's deadlines don't. Without this, a program whose time ran out during
+/// the sleep would keep its slot for as long as it had left before it.
+const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
 /// Everything that can wake a run's driver, in the order it happened.
 enum Event {
@@ -195,6 +201,9 @@ struct Shared {
     /// Replaces [`START_DELAY`] in the same way.
     #[cfg(test)]
     start_delay: Mutex<Option<Duration>>,
+    /// Replaces [`LOOK_AGAIN`], so a test need not wait that long.
+    #[cfg(test)]
+    look_again: Mutex<Option<Duration>>,
     #[cfg(test)]
     before_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -358,6 +367,8 @@ impl Supervisor {
             save_interval: Mutex::new(None),
             #[cfg(test)]
             start_delay: Mutex::new(None),
+            #[cfg(test)]
+            look_again: Mutex::new(None),
             #[cfg(test)]
             before_exit: Mutex::new(None),
             #[cfg(test)]
@@ -652,6 +663,10 @@ impl Supervisor {
 
     /// Sleep on terminal commits, not a polling loop. A caller may leave a
     /// keyed run alive after its foreground wait and collect the late result.
+    /// `timeout` counts only the time the computer is awake. That is enough: a
+    /// short one ends soon after the computer wakes, and one that outlasts
+    /// every program is only a backstop. The program's own driver looks at the
+    /// wall clock, and what it stores ends the wait.
     pub fn wait(&self, id: &str, timeout: Duration) -> Result<Option<Value>> {
         let (generation, changed) = &self.0.terminal_changed;
         let deadline = std::time::Instant::now() + timeout;
@@ -1350,8 +1365,9 @@ impl Driver {
     /// Sleeps until an event, the applicable deadline (the injected wall
     /// deadline, or the person-wait budget while only people are awaited),
     /// the earliest program sleep or provider retry falling due, or the time
-    /// to start a ready call or to store what waits in memory. Separate intake
-    /// workers poll for final replies to calls already held by a provider.
+    /// to start a ready call or to store what waits in memory, but never longer
+    /// than [`LOOK_AGAIN`]. Separate intake workers poll for final replies to
+    /// calls already held by a provider.
     fn next_event(&mut self) -> Option<Event> {
         let deadline = if self.person_only() {
             basal_host::run_scope::PERSON_WAIT_MS.saturating_sub(self.person_wait_ms)
@@ -1380,7 +1396,7 @@ impl Driver {
         // person-wait allowance back, so nothing may actually be due. A
         // zero-length receive returns at once without blocking on the events,
         // so the driver needs this floor to keep waiting either way.
-        let wait = Duration::from_millis(remaining.max(1) as u64);
+        let wait = Duration::from_millis(remaining.max(1) as u64).min(self.look_again());
         let wait = match self.save_wait() {
             Some(save) => wait.min(save.max(Duration::from_millis(1))),
             None => wait,
@@ -1404,6 +1420,14 @@ impl Driver {
         #[cfg(test)]
         self.shared.wakes.fetch_add(1, Ordering::SeqCst);
         event
+    }
+
+    fn look_again(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(replaced) = *self.shared.look_again.lock().unwrap() {
+            return replaced;
+        }
+        LOOK_AGAIN
     }
 
     /// A manual clock does not move with real time, so a driver sleeping
