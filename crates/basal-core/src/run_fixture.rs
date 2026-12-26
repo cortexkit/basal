@@ -364,7 +364,10 @@ impl Runtime {
             .read(|c| sql::live(c, id))?
             .ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
         let view = self
-            .staged_read(id, |state| crate::run_driver::PrepareView::of(state, call))
+            .staged_read(id, |state| {
+                let summary = crate::run_records::Summary::of(state);
+                crate::run_driver::PrepareView::of(state, &summary, call)
+            })
             .ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
         let services = super::Services {
             shared: Arc::downgrade(&self.shared),

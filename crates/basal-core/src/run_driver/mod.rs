@@ -22,16 +22,21 @@ mod terminal;
 pub(crate) mod tests;
 mod worker;
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
-use basal_proto::{HostCall, JsonText, Outcome, Settlement};
+use basal_proto::{CallKind, HostCall, JsonText, Outcome, Settlement};
 
 use crate::{
     CoreError, Result, Store,
     hooks::{Boundary, Hooks, Step},
     model::StoredClass,
     run_records::{
-        Arrival, ArrivalDurability, Body, CallIdentity, CallState, Intent, KvEffect, Records, State,
+        Arrival, ArrivalDurability, Body, CallIdentity, CallState, Intent, KvEffect, Records,
+        State, Summary, visited,
     },
     run_store::{CloseDriver, Entrant, Run, RunRecords, RunStore},
     run_store_sql::LiveRun,
@@ -110,45 +115,25 @@ pub struct PrepareView {
     /// The recorded state of the call being prepared, if it was issued before.
     pub current: Option<crate::run_records::CallState>,
     /// The run's pending KV writes, which reads see before SQLite.
-    pub overlay: std::collections::BTreeMap<String, Option<String>>,
+    pub overlay: BTreeMap<String, Option<String>>,
     /// Target agents of earlier `OpFor` calls; filled only when preparing one.
     pub op_for_targets: BTreeSet<String>,
     pub(crate) reader: crate::run_readers::LiveFields,
 }
 
 impl PrepareView {
-    pub fn of(state: &State, call: &HostCall) -> Self {
-        let journal_bytes = state
-            .calls
-            .values()
-            .map(|c| {
-                (c.identity.args.len()
-                    + c.intent.as_ref().map_or(0, |i| i.frozen_request.len())
-                    + c.arrival.as_ref().map_or(0, |a| a.value.len())
-                    + c.sync.as_ref().map_or(0, |s| s.value.len())) as u64
-            })
-            .sum();
-        let op_for_targets = if matches!(call.kind, basal_proto::CallKind::OpFor { .. }) {
-            state
-                .calls
-                .values()
-                .filter(|c| matches!(c.identity.kind, basal_proto::CallKind::OpFor { .. }))
-                .filter_map(|c| {
-                    let value: serde_json::Value =
-                        serde_json::from_str(c.intent.as_ref()?.frozen_request.as_str()).ok()?;
-                    value["agent"].as_str().map(str::to_owned)
-                })
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+    pub fn of(state: &State, summary: &Summary, call: &HostCall) -> Self {
         Self {
             generation: state.generation,
             call_count: state.calls.len() as u64,
-            journal_bytes,
-            current: state.calls.get(&call.position).cloned(),
+            journal_bytes: summary.journal_bytes(),
+            current: state.calls.get(&call.position).map(visited).cloned(),
             overlay: state.overlay.clone(),
-            op_for_targets,
+            op_for_targets: if matches!(call.kind, CallKind::OpFor { .. }) {
+                summary.op_for_targets()
+            } else {
+                BTreeSet::new()
+            },
             reader: crate::run_readers::LiveFields::of(state, true),
         }
     }
@@ -308,37 +293,14 @@ fn record_revoked(
     Ok(())
 }
 
+/// The answer of [`Records::control_failure`] for a copied state, found by
+/// looking at every call.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn control_failure(state: &State) -> Option<(&'static str, String)> {
-    for call in state.calls.values() {
-        if !call
-            .arrival
-            .as_ref()
-            .is_some_and(|a| a.settlement == Settlement::Rejected)
-        {
-            continue;
-        }
-        let Some(deferred) = &call.deferred else {
-            continue;
-        };
-        if let Ok(refusal) =
-            serde_json::from_str::<basal_host::flow_refusal::FlowRefusal>(&deferred.cause)
-            && refusal.reason == basal_host::flow_refusal::RefusalReason::AgentRetired
-        {
-            return Some(("agent_retired", refusal.message().to_owned()));
-        }
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&deferred.cause)
-            && value["code"] == "version_revoked"
-        {
-            return Some((
-                "version_revoked",
-                value["message"]
-                    .as_str()
-                    .unwrap_or("version revoked")
-                    .into(),
-            ));
-        }
-    }
-    None
+    state
+        .calls
+        .values()
+        .find_map(crate::run_records::control_refusal)
 }
 
 impl Driver {
@@ -562,8 +524,13 @@ impl Activation {
     /// Reads the state in place under the run actor. `read` must not block or
     /// do I/O: it runs with the actor held.
     pub(crate) fn with_state<T>(&self, read: impl FnOnce(&State) -> T) -> Result<T> {
+        self.with_records(|records| read(records.state()))
+    }
+
+    /// [`Self::with_state`] for a read that also uses the summary of the calls.
+    fn with_records<T>(&self, read: impl FnOnce(&Records) -> T) -> Result<T> {
         self.run
-            .activate(self.generation, |a| Ok(read(a.records().state())))
+            .activate(self.generation, |a| Ok(read(a.records())))
     }
 
     pub fn deadline_passed(&self) -> Result<bool> {
@@ -623,15 +590,16 @@ impl Activation {
         }
         // Read what this call needs under the actor; preparation then runs
         // without it on the copied view.
-        let view = self.with_state(|state| {
-            if let Some((kind, detail)) = control_failure(state) {
+        let view = self.with_records(|records| {
+            let state = records.state();
+            if let Some((kind, detail)) = records.control_failure() {
                 return Err(CoreError::Worker(format!("{kind}:{detail}")));
             }
             if state.calls.contains_key(&call.position) {
                 state.check_issued(&call)?;
                 return Err(CoreError::Worker("worker reissued a recorded call".into()));
             }
-            Ok(PrepareView::of(state, &call))
+            Ok(PrepareView::of(state, records.summary(), &call))
         })??;
         let prepared = self.driver.services.prepare(&self.live, &call, &view)?;
         let prepared = match prepared {
@@ -697,14 +665,11 @@ impl Activation {
                 let position = call.position;
                 let reply = self.run.activate(self.generation, |a| {
                     let clock_ms = clock_ms.map(|sample| {
+                        // Script time never goes back, even if the clock does.
                         a.records()
-                            .state()
-                            .calls
-                            .values()
-                            .filter_map(|c| c.sync.as_ref().and_then(|s| s.clock_ms))
-                            .max()
-                            .unwrap_or(sample)
-                            .max(sample)
+                            .summary()
+                            .last_clock_ms()
+                            .map_or(sample, |last| last.max(sample))
                     });
                     let value = clock_ms.map_or(value, |ms| {
                         JsonText::new(ms.to_string()).expect("integer JSON")
@@ -1034,19 +999,18 @@ impl Activation {
         after_snapshot: impl FnOnce(),
     ) -> Result<Vec<Dispatch>> {
         let mut dispatches = Vec::new();
-        // Copy only the calls the loop below can act on. Settled, accepted and
-        // already reported calls are skipped there, and copying the whole
-        // history on every pass made each new call cost the run's full size.
-        let snapshot: Vec<CallState> = self.with_state(|state| {
-            state
-                .calls
-                .values()
-                .filter(|call| {
-                    !reported.contains(&call.identity.position)
-                        && call.arrival.is_none()
-                        && call.sync.is_none()
-                        && call.accepted.is_none()
-                })
+        // Look at and copy only the calls the loop below can act on. Settled,
+        // accepted and already reported calls are skipped there, and walking
+        // the whole history on every pass made each new call cost the run's
+        // full size.
+        let snapshot: Vec<CallState> = self.with_records(|records| {
+            records
+                .summary()
+                .unsettled()
+                .iter()
+                .filter(|position| !reported.contains(position))
+                .filter_map(|position| records.state().calls.get(position))
+                .map(visited)
                 .cloned()
                 .collect()
         })?;
@@ -1095,7 +1059,9 @@ impl Activation {
                     kind: call.identity.kind.clone(),
                     args: call.identity.args.clone(),
                 };
-                let view = self.with_state(|state| PrepareView::of(state, &call))?;
+                let view = self.with_records(|records| {
+                    PrepareView::of(records.state(), records.summary(), &call)
+                })?;
                 let prepared = match self.driver.services.prepare(&self.live, &call, &view)? {
                     Prepared::Kv(limits) => {
                         local::prepare(&self.driver.store, &self.live, &view, &call, limits)?
@@ -1251,7 +1217,7 @@ impl Activation {
             // A dispatch can record a control refusal after the worker loop's
             // check. Once recorded, it seals all further deliveries, including
             // the refusal itself. Check under the same actor lock as release.
-            if control_failure(records.state()).is_some() {
+            if records.control_failure().is_some() {
                 return Ok(None);
             }
             let outcome = records.release_next(self.generation, awaited)?;

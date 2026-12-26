@@ -1143,6 +1143,42 @@ fn worker_loop_and_preparation_never_copy_the_whole_run_state() {
     );
 }
 
+/// The driver's work for one more call must not depend on how many calls the
+/// run has made before.
+#[test]
+fn the_calls_looked_at_per_new_call_do_not_grow_with_the_run() {
+    use crate::run_records::CALLS_VISITED;
+    let visits = |calls: u64| {
+        let f = Fixture::new();
+        // Only frames and recorded replies wake the loop, so that a slow
+        // machine makes no extra passes.
+        *f.service.poll.lock().unwrap() = Duration::from_secs(600);
+        let a = f.claim(0);
+        let mut worker = SplitWorker::new(&f, a.generation, calls);
+        CALLS_VISITED.with(|visited| visited.set(0));
+        let end = a
+            .drive(
+                &mut worker,
+                request(),
+                Arc::new(Effects),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_eq!(end, crate::ActivationEnd::Succeeded { value: "1".into() });
+        CALLS_VISITED.with(std::cell::Cell::get)
+    };
+    // A sequential script has one open call. Each pass looks at it for a
+    // recovery and for a release, and a call takes a few passes: one for its
+    // frame, one for the wait and one for the reply.
+    for calls in [8, 80] {
+        let visited = visits(calls);
+        assert!(
+            visited <= 8 * calls as usize,
+            "{visited} looks for {calls} calls"
+        );
+    }
+}
+
 struct Effects;
 impl TerminalEffects for Effects {
     fn capture(&self, _: &LiveRun, _: &State, _: RunState) -> Result<Box<dyn TerminalWrite>> {
@@ -1614,7 +1650,7 @@ fn a_kv_call_reads_only_what_it_needs() {
             max_flow_bytes,
             ..Default::default()
         };
-        let view = PrepareView::of(&state, &call);
+        let view = PrepareView::of(&state, &Summary::of(&state), &call);
         match local::prepare(&f.store, &f.live, &view, &call, limits).unwrap() {
             Prepared::Local { value, .. } => value.as_str().to_owned(),
             Prepared::Refused { value, .. } => {

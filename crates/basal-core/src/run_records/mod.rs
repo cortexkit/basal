@@ -4,6 +4,7 @@
 
 mod codec;
 mod state;
+mod summary;
 #[cfg(test)]
 pub(crate) mod tests;
 mod types;
@@ -12,6 +13,12 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub use state::{CallState, Claim, State};
 pub(crate) use state::{parse_unknown_reason, stored_unknown_reason};
+#[cfg(test)]
+pub(crate) use summary::CALLS_VISITED;
+pub use summary::Summary;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use summary::control_refusal;
+pub(crate) use summary::visited;
 pub use types::*;
 mod call_state_codec;
 
@@ -117,12 +124,12 @@ impl RecordLog for RunLog<Record> {
 
 pub struct Records {
     overview_changes: Option<Arc<crate::overview_changes::OverviewChanges>>,
-    unresolved_calls: usize,
     #[cfg(any(test, feature = "test-support"))]
     detail_store: Option<Arc<crate::Store>>,
     run_id: String,
     log: Arc<dyn RecordLog>,
     state: State,
+    summary: Summary,
     last_lsn: Lsn,
     required_start: Option<Lsn>,
     warned_oversized_snapshot: bool,
@@ -144,12 +151,12 @@ impl Records {
     pub fn new(run_id: String, admitted_ms: i64, log: Arc<dyn RecordLog>) -> Self {
         Self {
             overview_changes: None,
-            unresolved_calls: 0,
             #[cfg(any(test, feature = "test-support"))]
             detail_store: None,
             run_id,
             log,
             state: State::new(admitted_ms),
+            summary: Summary::default(),
             last_lsn: Lsn::default(),
             required_start: None,
             warned_oversized_snapshot: false,
@@ -162,6 +169,21 @@ impl Records {
     }
     pub fn state(&self) -> &State {
         &self.state
+    }
+    pub fn summary(&self) -> &Summary {
+        &self.summary
+    }
+    /// The error of the first call whose refusal ends the whole run.
+    pub(crate) fn control_failure(&self) -> Option<(&'static str, String)> {
+        self.summary.control_failure(&self.state)
+    }
+    #[cfg(test)]
+    fn check_summary(&self) {
+        assert_eq!(
+            self.summary,
+            summary::recomputed(&self.state),
+            "the summary of the calls differs from the calls"
+        );
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn retain_detail(&mut self, store: Arc<crate::Store>) -> Result<()> {
@@ -219,7 +241,10 @@ impl Records {
             .map(|()| read(&self.state));
         self.state.restore(undo);
         #[cfg(test)]
-        assert_eq!(self.state, before, "a preview changed the run state");
+        {
+            assert_eq!(self.state, before, "a preview changed the run state");
+            self.check_summary();
+        }
         result
     }
 
@@ -230,13 +255,13 @@ impl Records {
         generation: u64,
         awaited: &[u64],
     ) -> Result<Option<basal_proto::Outcome>> {
-        let next = self
-            .state
-            .calls
-            .values()
-            .filter(|call| {
-                call.delivery_order.is_none() && awaited.contains(&call.identity.position)
-            })
+        // Look up the positions the worker waits for, which are usually few,
+        // rather than testing every recorded call against them.
+        let next = awaited
+            .iter()
+            .filter_map(|position| self.state.calls.get(position))
+            .map(visited)
+            .filter(|call| call.delivery_order.is_none())
             .filter_map(|call| call.arrival.as_ref())
             .min_by_key(|arrival| arrival.arrival_seq)
             .cloned();
@@ -323,22 +348,14 @@ impl Records {
         // Validate before writing; failed appends must not change the overlay.
         // The record is applied in place and reverted on failure, so an append
         // costs the record's size rather than a copy of the whole history.
-        let unresolved = |state: &State, position: u64| {
-            state
-                .calls
-                .get(&position)
-                .is_some_and(|call| call.unknown.is_some() && call.arrival.is_none())
-        };
-        // Only these records can change the reader's reconciliation predicate.
-        // Count the affected call, not every call on every ordinary append.
-        let reconcile_position = match &body {
-            Body::Unknown { position, .. } | Body::CallScopeCut { position } => Some(*position),
-            Body::Arrived(arrival) => Some(arrival.position),
-            Body::Resolution(resolution) => Some(resolution.position),
-            _ => None,
-        }
-        .filter(|_| self.overview_changes.is_some());
-        let was_unresolved = reconcile_position.map(|p| unresolved(&self.state, p));
+        #[cfg(any(test, feature = "test-support"))]
+        let reconciles = matches!(
+            body,
+            Body::Unknown { .. }
+                | Body::CallScopeCut { .. }
+                | Body::Arrived(_)
+                | Body::Resolution(_)
+        );
         let undo = self.state.undo_for(&body);
         #[cfg(test)]
         let before = self.state.clone();
@@ -349,15 +366,14 @@ impl Records {
         };
         if let Err(error) = self.state.apply(generation, &body) {
             revert(&mut self.state, undo);
+            #[cfg(test)]
+            self.check_summary();
             return Err(error);
         }
         let intent_position = match &body {
             Body::Intent(intent) => Some(intent.call.position),
             _ => None,
         };
-        let reconcile_delta = reconcile_position
-            .zip(was_unresolved)
-            .map(|(position, before)| (before, unresolved(&self.state, position)));
         let lsn = match self.log.append(Record {
             run_id: self.run_id.clone(),
             generation,
@@ -366,27 +382,31 @@ impl Records {
             Ok(lsn) => lsn,
             Err(error) => {
                 revert(&mut self.state, undo);
+                #[cfg(test)]
+                self.check_summary();
                 return Err(error);
             }
         };
-        if let Some((before, after)) = reconcile_delta {
-            let previous = self.unresolved_calls;
-            self.unresolved_calls =
-                self.unresolved_calls + usize::from(after) - usize::from(before);
-            #[cfg(any(test, feature = "test-support"))]
-            debug_assert_eq!(
-                self.unresolved_calls,
-                self.state
-                    .calls
-                    .values()
-                    .filter(|call| call.unknown.is_some() && call.arrival.is_none())
-                    .count()
-            );
-            if (previous == 0) != (self.unresolved_calls == 0)
-                && let Some(changes) = &self.overview_changes
-            {
-                changes.publish();
-            }
+        let had_unresolved = !self.summary.unresolved().is_empty();
+        self.summary.update(&undo.calls, &self.state);
+        #[cfg(test)]
+        self.check_summary();
+        #[cfg(any(test, feature = "test-support"))]
+        debug_assert!(
+            !reconciles
+                || self.summary.unresolved().len()
+                    == self
+                        .state
+                        .calls
+                        .values()
+                        .filter(|call| call.unknown.is_some() && call.arrival.is_none())
+                        .count()
+        );
+        // The overview shows whether a run waits for a decision, not how many.
+        if had_unresolved == self.summary.unresolved().is_empty()
+            && let Some(changes) = &self.overview_changes
+        {
+            changes.publish();
         }
         if let Some(position) = intent_position {
             self.intent_cuts.entry(position).or_insert(lsn);
@@ -454,6 +474,7 @@ impl Records {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn fixture_update_state(&mut self, edit: impl FnOnce(&mut State)) -> Result<()> {
         edit(&mut self.state);
+        self.summary = Summary::of(&self.state);
         let (log, lsn) = self.append_snapshot(self.state.generation)?;
         log.sync_through(lsn)?;
         self.snapshot_synced(lsn);
@@ -544,6 +565,9 @@ impl Records {
             .map(|(position, _)| (*position, Lsn::default()))
             .collect();
         result.confirmed_sync = result.last_lsn;
+        result.summary = Summary::of(&result.state);
+        #[cfg(test)]
+        result.check_summary();
         Ok(result)
     }
 }
@@ -552,12 +576,6 @@ impl RunRecords for Records {
     type Identity = Record;
     type Refusal = Record;
     fn observe_overview(&mut self, changes: Arc<crate::overview_changes::OverviewChanges>) {
-        self.unresolved_calls = self
-            .state
-            .calls
-            .values()
-            .filter(|call| call.unknown.is_some() && call.arrival.is_none())
-            .count();
         self.overview_changes = Some(changes);
     }
     fn append_identity(&mut self, identity: &Record) -> Result<Lsn> {
