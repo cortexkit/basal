@@ -320,6 +320,19 @@ pub trait DecisionSink: Send + Sync {
         self.save_answer_cursor(path, cursor)
     }
 
+    /// Saves a page like `save_answer_page`, but may lower the position. The
+    /// provider's store went back behind `from`, the position stored here, so
+    /// its feed was read again from the start.
+    fn put_back_answer_page(
+        &self,
+        path: &DecisionPath,
+        _from: i64,
+        cursor: i64,
+        finding: Option<&str>,
+    ) -> Result<(), SinkError> {
+        self.save_answer_page(path, cursor, finding)
+    }
+
     /// Returns false when no stored attempt recognizes this answer.
     fn answer_install_on(
         &self,

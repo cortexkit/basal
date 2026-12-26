@@ -1010,6 +1010,63 @@ fn old_context_and_recorded_superseded_ids_cannot_answer_an_outstanding_revision
 }
 
 #[test]
+fn answers_count_again_after_the_providers_store_went_back() {
+    let logs = basal_host::test_support::logs::CapturedLogs::new();
+    let warnings = || {
+        let events = logs.0.lock().unwrap();
+        events
+            .iter()
+            .filter(|(level, fields)| {
+                *level == tracing::Level::WARN && fields.contains("went back")
+            })
+            .count()
+    };
+    let position = |rig: &Rig| {
+        rig.m()
+            .rt
+            .decision_answer_cursor(&DecisionPath::Consent(PROVIDER.into()))
+            .unwrap()
+    };
+    let rig = Rig::new();
+    rig.wire.listed(true);
+    for flow in ["one", "two", "three"] {
+        rig.reenable(flow);
+        rig.pass();
+    }
+    let plane = |change: &dyn Fn(&mut Plane)| {
+        change(rig.wire.0.lock().unwrap().planes.get_mut(PROVIDER).unwrap());
+    };
+    plane(&|plane| plane.cursor = 39);
+    rig.wire.settle(PROVIDER, "el_1", Some("reenable"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.record("one").state, CardState::Applied);
+    assert_eq!(position(&rig), 40);
+
+    // In the older store the first card's answer isn't acknowledged, so it
+    // arrives a second time, together with a new one.
+    plane(&|plane| {
+        plane.cursor = 1;
+        plane.ack = 0;
+        for answer in &mut plane.answers {
+            answer.0 = 1;
+        }
+    });
+    rig.wire.settle(PROVIDER, "el_2", Some("reenable"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.record("two").state, CardState::Applied);
+    assert_eq!(rig.audit("flow.reenable"), 2, "each answer counted once");
+    assert_eq!(position(&rig), 2);
+    assert_eq!(rig.wire.acked(PROVIDER), 2);
+    assert_eq!(warnings(), 1);
+
+    rig.wire.settle(PROVIDER, "el_3", Some("reenable"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(rig.record("three").state, CardState::Applied);
+    assert_eq!(position(&rig), 3);
+    assert_eq!(warnings(), 1);
+}
+
+#[test]
 fn failed_final_ack_is_retried_before_another_card_opens() {
     let mut rig = Rig::new();
     rig.wire.listed(true);

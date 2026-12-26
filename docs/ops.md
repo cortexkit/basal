@@ -1551,8 +1551,13 @@ continuations and a durable cursor, then `consent.ack` through the fully
 processed page, including empty final pages that cover withdrawals. A failed
 apply keeps the page unacknowledged; a failed ack is retried even after the
 last card closes. After a restart, a failed ack is sent again from the durable
-cursor before the next page is read on that provider, which happens once a card
-is open there again. Retention tombstones close only their matching owned card
+cursor before the next page is applied on that provider, which happens once a
+card is open there again. If a provider answers with a lower cursor than the
+one stored here, its store has gone back, for example after an update was
+undone. Basal then reads its feed once from the start, applies the answers it
+hasn't applied before, stores the lower cursor and logs one warning. An ack of
+the higher cursor is not sent, because the provider would take it for answers
+that Basal hasn't read. Retention tombstones close only their matching owned card
 and never apply a choice.
 
 Adding or removing a `consent/v1` provider does not require changing the daemon
