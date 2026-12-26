@@ -389,20 +389,7 @@ pub fn approved_source(
     package: &str,
     version: Option<u32>,
 ) -> crate::Result<Option<String>> {
-    // A stale status or a later revocation of a Catalog version stops its
-    // copies, but they keep the name they were approved with.
-    Ok(conn
-        .prepare_cached(
-            "SELECT manifest FROM (
-                SELECT 1 AS registered,a.version AS version,v.manifest AS manifest
-                FROM package_versions v JOIN package_approvals a USING(package,version)
-                WHERE a.package=?1 AND a.state='approved' AND a.code_hash=v.code_hash
-                UNION ALL
-                SELECT 0,version,manifest FROM catalog_installs WHERE package=?1 AND version=?2
-             ) ORDER BY registered DESC,version DESC LIMIT 1",
-        )?
-        .query_row(rusqlite::params![package, version], |r| r.get(0))
-        .optional()?)
+    crate::standing::approved_display_manifest(conn, package, version)
 }
 
 /// The name the apps show for a flow: a template instance or catalog copy

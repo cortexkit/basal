@@ -254,6 +254,8 @@ mod status;
 pub(crate) use status::{
     History, VersionStatus, instance_version, own_status, package_status, visit_holds,
 };
+mod display;
+pub(crate) use display::approved_display_manifest;
 
 const SCOPE_ALL: &str = concat!(
     scope_facts!(all, scope_columns!(), every flow),
