@@ -1053,7 +1053,7 @@ impl Activation {
                 .summary()
                 .unsettled()
                 .iter()
-                .filter(|position| !reported.contains(position))
+                .filter(|position| !reported.contains(*position))
                 .filter_map(|position| records.state().calls.get(position))
                 .map(visited)
                 .cloned()

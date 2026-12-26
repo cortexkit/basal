@@ -600,7 +600,10 @@ fn an_instance_that_a_wrong_clock_ended_goes_on_until_its_end() {
         f.rt.config().clock.set(end);
         assert_eq!(runs(), 0);
         assert!(active().is_empty());
-        let twice: Vec<_> = ends.iter().flat_map(|end| [end, end]).collect();
+        let twice: Vec<_> = ends
+            .iter()
+            .flat_map(|end| [end.clone(), end.clone()])
+            .collect();
         assert_eq!(announced(&f), twice, "the true end is announced too");
     }
 }

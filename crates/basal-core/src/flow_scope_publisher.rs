@@ -12,6 +12,7 @@ use subc_protocol::error_codes::SCOPE_EPOCH_REGRESSED;
 use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordOutcome, ScopeRecordResult};
 
 use super::source::{self, Candidate, ScopeAgent};
+use crate::change_bell::Rung;
 use crate::{CoreError, Result, Runtime};
 
 const BASELINE_ATTEMPTS: u8 = 3;
