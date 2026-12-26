@@ -16,9 +16,33 @@ struct Wire {
     calls: Arc<Mutex<Vec<&'static str>>>,
     page: Mutex<Value>,
     fail_ack: AtomicBool,
+    modules: Mutex<Option<Value>>,
+    changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Wire {
+    /// The daemon lists Approvals as its `spawn`th process and tells of it.
+    fn lists(&self, spawn: u64, state: &str) {
+        *self.modules.lock().unwrap() = Some(json!([{"module_id":"cingulate","state":state,
+            "incarnation":"daemon","spawn":spawn,"capabilities":{"provides":["consent/v1"]}}]));
+        let changed = self.changed.lock().unwrap().clone();
+        if let Some(changed) = changed {
+            changed();
+        }
+    }
 }
 
 impl Transport for Wire {
+    fn cached_catalog_snapshot(&self) -> Option<Arc<crate::catalog_snapshot::CatalogSnapshot>> {
+        let modules = self.modules.lock().unwrap().clone()?;
+        Some(
+            crate::catalog_snapshot::CatalogSnapshot::from_value(json!({"modules":modules}))
+                .unwrap(),
+        )
+    }
+    fn on_catalog_change(&self, notify: Arc<dyn Fn() + Send + Sync>) {
+        *self.changed.lock().unwrap() = Some(notify);
+    }
     fn catalog(&self) -> Result<Value, WireError> {
         panic!("unexpected catalog")
     }
@@ -39,12 +63,17 @@ impl Transport for Wire {
                 self.calls.lock().unwrap().push("ack");
                 Ok(json!({"ok": !self.fail_ack.swap(false, Ordering::AcqRel)}))
             }
+            "consent.get" => {
+                self.calls.lock().unwrap().push("get");
+                Ok(json!({"state":"pending"}))
+            }
             _ => panic!("unexpected management call {op}"),
         }
     }
 }
 
 struct Sink {
+    confirmed: Mutex<Vec<String>>,
     path_reads: std::sync::atomic::AtomicUsize,
     open: AtomicBool,
     saved_cursors: std::sync::atomic::AtomicUsize,
@@ -57,6 +86,10 @@ fn cingulate() -> DecisionPath {
 }
 
 impl DecisionSink for Sink {
+    fn confirmed_cards_on(&self, _: &DecisionPath) -> Result<Vec<String>, crate::SinkError> {
+        Ok(self.confirmed.lock().unwrap().clone())
+    }
+
     fn save_answer_cursor(&self, _: &DecisionPath, _: i64) -> Result<(), crate::SinkError> {
         self.saved_cursors.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -93,6 +126,7 @@ fn setup(open: bool, answered: bool) -> (Arc<Wire>, Arc<Sink>, mpsc::Receiver<()
     };
     let (tx, rx) = mpsc::channel();
     let sink = Arc::new(Sink {
+        confirmed: Mutex::default(),
         path_reads: Default::default(),
         open: AtomicBool::new(open),
         saved_cursors: std::sync::atomic::AtomicUsize::new(0),
@@ -353,6 +387,50 @@ fn no_poller_runs_while_no_card_is_open_and_a_raise_starts_it() {
     assert!(consent.state.poll_started.load(Ordering::Acquire));
     inventory.recv_timeout(Duration::from_secs(60)).unwrap();
     assert_eq!(*wire.calls.lock().unwrap(), ["answers", "apply", "ack"]);
+}
+
+#[test]
+fn a_provider_that_was_started_again_wakes_the_poller_only_while_a_card_is_open() {
+    let (wire, sink, _) = setup(true, false);
+    sink.confirmed.lock().unwrap().push("el_1".into());
+    wire.lists(1, "running");
+    let consent = CoreConsent::new(wire.clone()).with_polling();
+    consent.state.waiting.lock().unwrap().stopped = Some(Instant::now());
+    consent.attach(sink.clone());
+    let looked_up = || {
+        let calls = wire.calls.lock().unwrap();
+        calls.iter().filter(|call| **call == "get").count()
+    };
+    left_after(&consent, &wire, 1);
+    assert_eq!(looked_up(), 1, "a start looks the card up");
+
+    // Other changes of the list, and the end of the process, wake nobody.
+    let epoch = consent.raised_epoch();
+    wire.lists(1, "running");
+    wire.lists(1, "restarting");
+    assert_eq!(consent.raised_epoch(), epoch);
+    wire.lists(2, "running");
+    left_after(&consent, &wire, 2);
+    assert_eq!(looked_up(), 2);
+
+    // The last card closes, and the poller sleeps without a timer.
+    sink.open.store(false, Ordering::Release);
+    consent.raised();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !consent.state.idle.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the poller never went to sleep");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let epoch = consent.raised_epoch();
+    wire.lists(3, "running");
+    assert_eq!(consent.raised_epoch(), epoch);
+    assert_eq!(questions(&wire), 2);
+
+    // A card that is raised after the return was filed with the present store.
+    sink.open.store(true, Ordering::Release);
+    consent.raised();
+    left_after(&consent, &wire, 3);
+    assert_eq!(looked_up(), 2);
 }
 
 #[test]

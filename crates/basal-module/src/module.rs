@@ -425,6 +425,19 @@ impl DecisionSink for DecisionApplier {
         Ok(())
     }
 
+    fn confirmed_cards_on(
+        &self,
+        path: &basal_host::DecisionPath,
+    ) -> Result<Vec<String>, SinkError> {
+        self.with_runtime(|rt| rt.confirmed_cards_on(path))
+    }
+
+    fn cards_gone(&self, path: &basal_host::DecisionPath, ids: &[String]) -> Result<(), SinkError> {
+        self.with_runtime(|rt| rt.ask_again_for_gone_cards(path, ids))?;
+        self.wake_filer();
+        Ok(())
+    }
+
     fn answers_read(&self, _: &basal_host::DecisionPath) {
         // A stopped module has nothing to send.
         let _ = self.with_runtime(|rt| {

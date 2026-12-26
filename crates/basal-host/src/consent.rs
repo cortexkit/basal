@@ -345,6 +345,20 @@ pub trait DecisionSink: Send + Sync {
         Ok(())
     }
 
+    /// The provider's ids of the cards on `path` that count as open here and
+    /// that the provider has confirmed. A card that is about to be sent again
+    /// isn't one of them, nor is an approved one that only waits for keys.
+    fn confirmed_cards_on(&self, _path: &DecisionPath) -> Result<Vec<String>, SinkError> {
+        Ok(Vec::new())
+    }
+
+    /// The provider has no record of these cards any more, although its answers
+    /// are read to their end. Marks each one that is still open to be sent again,
+    /// as [`DecisionSink::answers_went_back`] does with all of them.
+    fn cards_gone(&self, _path: &DecisionPath, _ids: &[String]) -> Result<(), SinkError> {
+        Ok(())
+    }
+
     /// The answers of `path` have been read to their end for the first time
     /// since this sink was attached, or since the provider's store went back.
     /// Cards that waited for that can be sent now (see [`Consent::answers_read`]).
