@@ -3,7 +3,7 @@ use super::*;
 
 /// One flow for each way to hold or to lose a route. Every table that the
 /// candidate query reads decides at least one of them. The clock stands at 10.
-const EVERY_KIND: &str = r#"
+pub(super) const EVERY_KIND: &str = r#"
 PRAGMA foreign_keys=OFF;
 
 -- Flows with their own versions.
@@ -72,7 +72,7 @@ INSERT INTO obligations(run_id,position,state,audit_at,detail,receipt_unknown,se
 "#;
 
 /// 200 more flows of their own, instances and Catalog copies, all with a run.
-const OTHER_FLOWS: &str = r#"
+pub(super) const OTHER_FLOWS: &str = r#"
 CREATE TEMP TABLE more AS
     WITH RECURSIVE more(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM more WHERE n<200) SELECT n FROM more;
 INSERT INTO flows(flow_id,owner,approved_version,created_at,package)
