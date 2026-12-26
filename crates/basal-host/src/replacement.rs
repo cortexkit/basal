@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::transport::{Transport, WireError};
@@ -35,7 +35,7 @@ pub fn read(
     transport: &dyn Transport,
     timeout: Duration,
 ) -> Result<Option<Replacement>, WireError> {
-    let reply = transport.management_with_timeout(MODULE, READ, json!({}), timeout)?;
+    let reply = transport.replacement_read(timeout)?;
     decode_body(&reply)
 }
 

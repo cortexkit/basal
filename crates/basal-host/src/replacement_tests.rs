@@ -1,5 +1,6 @@
 use std::sync::mpsc;
 
+use serde_json::json;
 use subc_protocol::{FrameType, RouteTarget};
 
 use super::*;
@@ -35,16 +36,7 @@ impl Transport for ReadReply {
         panic!("the read must have a deadline")
     }
 
-    fn management_with_timeout(
-        &self,
-        module: &str,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, WireError> {
-        assert_eq!(module, "callosum");
-        assert_eq!(method, "callosum.replacement_read");
-        assert_eq!(params, json!({}));
+    fn replacement_read(&self, timeout: Duration) -> Result<Value, WireError> {
         assert_eq!(timeout, BUDGET);
         self.0.clone()
     }
@@ -55,7 +47,7 @@ impl Transport for ReadReply {
 }
 
 #[test]
-fn replays_each_read_case_as_a_standalone_answer() {
+fn replays_each_bare_read_response_as_a_standalone_answer() {
     let vectors = cases();
     let reads: Vec<_> = vectors["cases"]
         .as_array()
@@ -81,13 +73,117 @@ fn replays_each_read_case_as_a_standalone_answer() {
     assert_eq!(reads.len(), expected.len());
     for (case, (name, expected)) in reads.into_iter().zip(expected) {
         assert_eq!(case["name"], name);
-        assert_eq!(case["request"], json!({"method": READ, "params": {}}));
-        assert_eq!(
-            read(&ReadReply(Ok(case["reply"].clone())), BUDGET),
-            Ok(expected),
-            "{name}"
-        );
+        with_read_reply(&case["request"], response_frame(&case["reply"]), |result| {
+            assert_eq!(result, Ok(expected), "{name}")
+        });
     }
+}
+
+fn response_frame(body: &Value) -> (FrameType, Vec<u8>) {
+    (FrameType::Response, serde_json::to_vec(body).unwrap())
+}
+
+fn with_read_reply(
+    request: &Value,
+    frame: (FrameType, Vec<u8>),
+    check: impl FnOnce(Result<Option<Replacement>, WireError>),
+) {
+    with_reply_frames(
+        None,
+        BUDGET,
+        |_, _| {},
+        move |body| (body["method"] == "callosum.replacement_read").then(|| vec![frame.clone()]),
+        |transport, opens, calls, _| {
+            check(read(transport.as_ref(), BUDGET));
+            let opens = opens.lock().unwrap();
+            assert_eq!(opens.len(), 1, "{opens:?}");
+            assert_eq!(
+                opens[0]["target"],
+                serde_json::to_value(RouteTarget::ManagementSurface {
+                    module_id: "callosum".into(),
+                })
+                .unwrap()
+            );
+            assert!(opens[0].get("scope").is_none_or(Value::is_null));
+            let calls = calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(channel, _)| *channel != 0)
+                    .map(|(_, body)| body)
+                    .collect::<Vec<_>>(),
+                [request]
+            );
+        },
+    );
+}
+
+#[test]
+fn read_preserves_the_daemons_not_ready_error_frame() {
+    with_read_reply(
+        &json!({"method": "callosum.replacement_read", "params": {}}),
+        not_ready_frame(),
+        |result| assert_eq!(result, Err(not_ready())),
+    );
+}
+
+#[test]
+fn read_rejects_a_management_result_envelope() {
+    with_read_reply(
+        &json!({"method": "callosum.replacement_read", "params": {}}),
+        response_frame(&json!({"result": {"replacement": null}})),
+        |result| {
+            assert!(
+                matches!(result, Err(WireError::Unreadable(_))),
+                "{result:?}"
+            )
+        },
+    );
+}
+
+#[test]
+fn read_budget_includes_route_open() {
+    let (entered, opening) = mpsc::sync_channel(1);
+    let (release, paused) = tokio::sync::oneshot::channel();
+    with_reply_frames(
+        Some((entered, paused)),
+        BUDGET,
+        |_, _| {},
+        |_| None,
+        |transport, _, calls, _| {
+            let (finished, done) = mpsc::sync_channel(1);
+            let reader = transport.clone();
+            let thread = std::thread::spawn(move || {
+                let result = read(reader.as_ref(), Duration::from_millis(500));
+                finished.send(result).unwrap();
+            });
+            let opened = opening.recv_timeout(Duration::from_secs(2));
+            let result = done.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            thread.join().unwrap();
+            opened.expect("the replacement read started opening its route");
+            assert!(
+                matches!(
+                    result,
+                    Ok(Err(WireError::TimedOut(_) | WireError::NeverSent(_)))
+                ),
+                "the read must fail before the daemon answers the route open: {result:?}"
+            );
+            // A complete call after release proves the connection is still usable
+            // and the ordinary bounded helper still unwraps management results.
+            assert_eq!(
+                transport.management_with_timeout("callosum", "echo", json!({"ok": true}), BUDGET),
+                Ok(json!({"ok": true}))
+            );
+            assert!(
+                !calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, body)| body["method"] == READ)
+            );
+        },
+    );
 }
 
 fn not_ready() -> WireError {

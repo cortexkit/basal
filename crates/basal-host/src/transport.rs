@@ -285,6 +285,10 @@ pub trait Transport: Send + Sync {
             "bounded management unavailable".into(),
         ))
     }
+    /// Bounded local replacement read, whose response body is bare JSON.
+    fn replacement_read(&self, _timeout: Duration) -> Result<Value, WireError> {
+        Err(WireError::NeverSent("replacement read unavailable".into()))
+    }
     fn supports_identity_watch(&self) -> bool {
         false
     }
@@ -768,6 +772,11 @@ impl Drop for SubcTransport {
         }
     }
 }
+enum ManagementReply {
+    Envelope,
+    Bare,
+}
+
 impl SubcTransport {
     fn scoped_handle(
         &self,
@@ -1237,6 +1246,45 @@ impl SubcTransport {
             ))
             .map_err(map_error)?;
         decode_response(&response, management)
+    }
+
+    fn bounded_management(
+        &self,
+        module: &str,
+        op: &str,
+        params: Value,
+        timeout: Duration,
+        reply: ManagementReply,
+    ) -> Result<Value, WireError> {
+        let deadline = Instant::now() + timeout.min(self.timeout);
+        let timed_out = || WireError::TimedOut(format!("{module}.{op} deadline passed"));
+        let bytes = serde_json::to_vec(&management_body(op, params))
+            .map_err(|e| WireError::NeverSent(e.to_string()))?;
+        let consumer = self.consumer_until(deadline)?;
+        let response = self.handle.block_on(async {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timed_out());
+            }
+            tokio::time::timeout_at(
+                deadline.into(),
+                consumer.call(
+                    RouteTarget::ManagementSurface {
+                        module_id: module.into(),
+                    },
+                    self.identity.clone(),
+                    bytes,
+                    CallOptions {
+                        timeout: remaining,
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(map_error)
+        })?;
+        decode_response(&response, matches!(reply, ManagementReply::Envelope))
     }
 }
 
@@ -1963,35 +2011,19 @@ impl Transport for SubcTransport {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, WireError> {
-        let deadline = Instant::now() + timeout.min(self.timeout);
-        let timed_out = || WireError::TimedOut(format!("{module}.{op} deadline passed"));
-        let bytes = serde_json::to_vec(&management_body(op, params))
-            .map_err(|e| WireError::NeverSent(e.to_string()))?;
-        let consumer = self.consumer_until(deadline)?;
-        let response = self.handle.block_on(async {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(timed_out());
-            }
-            tokio::time::timeout_at(
-                deadline.into(),
-                consumer.call(
-                    RouteTarget::ManagementSurface {
-                        module_id: module.into(),
-                    },
-                    self.identity.clone(),
-                    bytes,
-                    CallOptions {
-                        timeout: remaining,
-                        ..Default::default()
-                    },
-                ),
-            )
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(map_error)
-        })?;
-        decode_response(&response, true)
+        self.bounded_management(module, op, params, timeout, ManagementReply::Envelope)
+    }
+
+    fn replacement_read(&self, timeout: Duration) -> Result<Value, WireError> {
+        use crate::replacement;
+
+        self.bounded_management(
+            replacement::MODULE,
+            replacement::READ,
+            json!({}),
+            timeout,
+            ManagementReply::Bare,
+        )
     }
 
     fn supports_identity_watch(&self) -> bool {
