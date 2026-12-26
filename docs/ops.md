@@ -812,8 +812,9 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
 - `last_run`: `{at_ms, outcome}` for the latest finished run by finish time,
   or null. No run output appears here.
 - Template instances additionally have `template` and `expires_at_ms`.
-- Template and package instances have `params`, the stored bound parameter
-  object (`{}` for a package without parameters). They also have `made_by`
+- Template and package instances have `params`, the values they run with, also
+  the defaults of an ensured copy (`{}` for a package without parameters).
+  `trigger` and `when` have these values filled in. They also have `made_by`
   when the recorded maker differs from `owner`: `{kind:"agent", agent_id}`,
   `{kind:"module", module}`, or `{kind:"operator"}` for a copy the operator
   created through Connected Devices on a daemon-attested `reserved:callosum`
@@ -833,7 +834,7 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   display pattern fits. Both come from the newest approved template or package
   version, even if the copy runs an older version. A copy from the Catalog
   takes them from the version approved for it. The patterns use the values
-  the copy runs with, also for an ensured copy, whose `params` here are empty.
+  the copy runs with.
   A card and the `flow` tool's list use the same name. `{agent}` uses the owner's display name, or the stable id
   for a known agent with no display name. If the owner can't be looked up,
   patterns needing `{agent}` are skipped; the read still succeeds. The `text`

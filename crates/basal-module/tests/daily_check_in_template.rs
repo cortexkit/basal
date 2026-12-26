@@ -21,6 +21,7 @@ const SAMPLE: &str =
     include_str!("../../../test-vectors/board-reports-check-in-v1/reports-check-in.json");
 const SAMPLE_SHA256: &str = "6ffd6ac7960f45f08d10326af2b754f4287caabcf278e62269e8cee543d76f17";
 const OWNER: &str = "agent_supervisor";
+const OTHER: &str = "agent_operations";
 const NOW: u64 = 1_800_000_000_000;
 const DUE: &str = "2027-01-15T08:00:00Z";
 
@@ -183,6 +184,7 @@ impl Test {
         });
         let catalog = MockCatalog::standard();
         catalog.add_named_agent(OWNER, "Supervisor");
+        catalog.add_named_agent(OTHER, "Operations");
         catalog.set_flow_capable("prefrontal", true);
         for op in ["board.read", "board.reports_check_in"] {
             catalog.set_op(
@@ -276,6 +278,53 @@ impl Test {
 
     fn check(&mut self) -> Run {
         self.run(NOW, DUE, RunState::Succeeded)
+    }
+}
+
+/// A persona brings the check-in with the template's own values. Core keeps such a
+/// copy, so it has no instance row.
+#[test]
+fn a_check_in_from_a_persona_shows_when_it_comes() {
+    let t = Test::new();
+    let copy = basal_core::schedule::spec::with_system_zone_for_test(Some("Europe/Berlin"), || {
+        t.f.module
+            .handle(
+                &Caller::Core,
+                "flow.instance.ensure",
+                json!({"package":"daily-check-in","version":4,"agent_id":OTHER,"generation":1}),
+            )
+            .unwrap()
+    });
+    let details =
+        t.f.module
+            .handle(
+                &Caller::Operator,
+                "flow.details",
+                json!({"flow_id":copy["flow_id"]}),
+            )
+            .unwrap();
+    let overview =
+        t.f.module
+            .handle(&Caller::Operator, "flow.overview", json!({}))
+            .unwrap();
+    let row = overview["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["flow_id"] == copy["flow_id"])
+        .unwrap();
+    for row in [row, &details] {
+        assert_eq!(
+            row["params"],
+            json!({"at":"0 9 * * 1-5","zone":"Europe/Berlin"}),
+            "{row}"
+        );
+        assert_eq!(row["trigger"], "cron 0 9 * * 1-5, Europe/Berlin", "{row}");
+        assert_eq!(
+            row["when"]["schedule"],
+            json!({"cron":"0 9 * * 1-5","tz":"Europe/Berlin"}),
+            "{row}"
+        );
     }
 }
 

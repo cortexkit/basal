@@ -1189,9 +1189,10 @@ fn entries(
             .transpose()
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
         let params = params.as_deref().map(parse_json).transpose()?;
+        let bound = bound.as_deref().map(parse_json).transpose()?;
         let maker = maker.as_deref().map(parse_json).transpose()?;
         let copy_display = if let Some(package) = &package {
-            value["params"] = params.clone().unwrap_or_else(|| json!({}));
+            value["params"] = bound.clone().unwrap_or_else(|| json!({}));
             if let Some((persona_id, title, package_owner)) = manager {
                 value["managed_by"] =
                     copy_manager(persona_id, title, maker.as_ref(), package_owner.as_deref());
@@ -1207,8 +1208,18 @@ fn entries(
         }
         let mut family_title = None;
         if let Some(m) = &mut manifest {
-            if let Some(params) = &params {
-                basal_core::templates::effective(m, params);
+            // A copy that core keeps has its values too, but no instance row. The
+            // row can also show a newer version that waits for its approval, with a
+            // setting that the copy has no value for yet.
+            if let Some(bound) = bound.as_ref().filter(|bound| {
+                m.params
+                    .iter()
+                    .flat_map(BTreeMap::keys)
+                    .all(|name| !bound[name].is_null())
+            }) {
+                basal_core::templates::effective(m, bound);
+            }
+            if params.is_some() {
                 value["template"] = json!(package);
                 value["expires_at_ms"] = json!(expires_at);
                 if registered
@@ -1257,11 +1268,7 @@ fn entries(
         }
         entries.push(Entry {
             value,
-            bound_params: bound
-                .as_deref()
-                .map(parse_json)
-                .transpose()?
-                .unwrap_or_default(),
+            bound_params: bound.unwrap_or_default(),
             manifest,
             copy_display,
             family_title,
