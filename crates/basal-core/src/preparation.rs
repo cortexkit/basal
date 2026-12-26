@@ -647,7 +647,10 @@ impl CallPreparation<'_> {
                         .host
                         .supports_core_capability(basal_host::core_host::FLOW_DIGEST_TITLE_V1)
                 {
-                    value["flow_title"] = Value::String(title.clone());
+                    value["flow_title"] = Value::String(
+                        self.digest_instance_title(manifest, &args)
+                            .unwrap_or_else(|| title.clone()),
+                    );
                 }
                 let request = JsonText::new(value.to_string())
                     .map_err(|e| Refusal::new(codes::INVALID_ARGUMENTS, e.to_string()))?;
@@ -682,5 +685,21 @@ impl CallPreparation<'_> {
             args: Some(args),
             ..prepared?
         })
+    }
+
+    fn digest_instance_title(&self, manifest: &Manifest, args: &Value) -> Option<String> {
+        // Admission freezes the instance owner and bindings. A broadcast (or
+        // a digest for another agent) must not disclose those bindings.
+        let owner = self.live.self_input["agent_id"].as_str()?;
+        let private_audience = match &manifest.audience {
+            None => true,
+            Some(Audience::Agent { id }) => id == owner,
+            _ => false,
+        };
+        if private_audience && args["agent"].as_str() == Some(owner) {
+            crate::display::instance_title(&manifest.id, &self.live.params_input)
+        } else {
+            None
+        }
     }
 }

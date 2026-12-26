@@ -266,7 +266,7 @@ impl RecoveredHosts {
                     due.push(card);
                 }
             } else {
-                match self.store.read(|c| decisions::stands(c, &card)) {
+                match self.store.read(|c| decisions::stands_at(c, &card, now)) {
                     Ok(true) => due.push(card),
                     Ok(false) => {}
                     // One unreadable card must not hold back the others. This

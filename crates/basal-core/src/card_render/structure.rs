@@ -1,5 +1,5 @@
 use super::words;
-use super::{Capabilities, Comparison, ComparisonRow, Fact, Presentation, Preview};
+use super::{AgentNames, Capabilities, Comparison, ComparisonRow, Fact, Presentation, Preview};
 use crate::manifest::MAX_CHANGES_BYTES;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -492,7 +492,7 @@ enum Member {
 }
 
 impl Member {
-    fn words(&self, facts: &FlowCardFacts, catalog: &[Value]) -> Vec<String> {
+    fn words(&self, facts: &FlowCardFacts, catalog: &[Value], names: &AgentNames) -> Vec<String> {
         vec![match self {
             Self::Op(op) | Self::UnclassifiedOp(op) => {
                 return words::operation_lines(facts, catalog, [op]);
@@ -502,8 +502,8 @@ impl Member {
             Self::Fetch(fetch) => words::fetch(fetch),
             Self::WebChange(fetch) => words::web_change(fetch),
             Self::Secret(secret) => words::secret(secret),
-            Self::Sink(sink) => words::sink(sink),
-            Self::Mention(mention) => words::mention(mention),
+            Self::Sink(sink) => words::sink(sink, names),
+            Self::Mention(mention) => words::mention(mention, names),
         }]
     }
 }
@@ -673,9 +673,10 @@ fn compare(
     prior: &FlowCardFacts,
     current: &FlowCardFacts,
     catalog: &[Value],
+    names: &AgentNames,
 ) -> Vec<ComparisonRow> {
-    let before_words = |member: &Member| member.words(prior, catalog);
-    let after_words = |member: &Member| member.words(current, catalog);
+    let before_words = |member: &Member| member.words(prior, catalog, names);
+    let after_words = |member: &Member| member.words(current, catalog, names);
     let before_scalar = |scalar: &Scalar| scalar.words(prior, catalog);
     let after_scalar = |scalar: &Scalar| scalar.words(current, catalog);
     let prior = prior.content();
@@ -747,14 +748,16 @@ fn compare(
     rows
 }
 
+/// Adds what the flow may do, or what an update changes in that. Both come from
+/// the manifests' own ids; `names` only words the finished rows.
 pub(super) fn attach(
     card: &mut Presentation,
     manifest: &Value,
     script: &str,
     update: bool,
-    prior: Option<&Value>,
-    prior_script: Option<&str>,
+    prior: Option<(&Value, &str)>,
     catalog: &[Value],
+    names: &AgentNames,
 ) {
     let facts = FlowCardFacts::extract(manifest, Some(script), catalog);
     let mut warnings: Vec<_> = facts
@@ -781,11 +784,12 @@ pub(super) fn attach(
                 && note.chars().all(|c| !c.is_control() || c == '\n')
         })
         .map(str::to_owned);
-    if let Some(prior) = prior {
+    if let Some((prior, prior_script)) = prior {
         let rows = compare(
-            &FlowCardFacts::extract(prior, prior_script, catalog),
+            &FlowCardFacts::extract(prior, Some(prior_script), catalog),
             &facts,
             catalog,
+            names,
         );
         if !rows.is_empty() {
             card.comparison = Some(Comparison {
@@ -807,7 +811,7 @@ pub(super) fn attach(
                     Content::Scalar(value) => value.words(&facts, catalog),
                     Content::Set(items) => items
                         .iter()
-                        .flat_map(|member| member.words(&facts, catalog))
+                        .flat_map(|member| member.words(&facts, catalog, names))
                         .collect(),
                     Content::Script(_) => return None,
                 };

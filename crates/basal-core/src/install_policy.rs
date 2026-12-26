@@ -14,6 +14,8 @@ use crate::{Result, install};
 /// Operator choices carried over from prefrontal with its version approvals.
 pub const IMPORTED_INSTALL_SETTINGS_KEY: &str = "flow_install_policy";
 
+const SETTINGS_UNREAD: &str = "Automations couldn't read your approval settings.";
+
 pub struct PolicyIntake {
     installer: String,
     daemon: Option<InstallSettings>,
@@ -54,20 +56,29 @@ impl Rule {
 #[derive(Default)]
 pub(crate) struct PolicyDecision {
     pub(crate) rule: Option<Rule>,
+    /// What the card tells the person about why the settings didn't waive it.
     pub(crate) facts: Vec<Value>,
+    /// Something in the automation or the settings requires the card. Some of
+    /// that has no line in `facts`, so an empty list doesn't mean approval.
+    needs_card: bool,
 }
 
 impl PolicyDecision {
     /// The automation can do more than report to the Fonso that installs it, so
     /// the settings can't waive its card. `reason` is for the person.
     fn reaches_further(&mut self, reason: &str) {
-        self.facts
-            .push(json!({"label":"Why you're asked", "value":reason}));
+        self.check_failed(true, reason);
     }
 
-    fn fail(&mut self, guard: &str, reason: &str) {
-        self.facts
-            .push(json!({"label":format!("Failed guard: {guard}"), "value":reason}));
+    /// A check on the way to waiving the card failed. The person gets the
+    /// reason only if their choice for this kind of automation would otherwise
+    /// waive the card (`waivable`); if not, the check isn't why they're asked.
+    fn check_failed(&mut self, waivable: bool, reason: &str) {
+        self.needs_card = true;
+        if waivable {
+            self.facts
+                .push(json!({"label":"Why you're asked", "value":reason}));
+        }
     }
 }
 
@@ -113,7 +124,27 @@ impl PolicyIntake {
         if self.installer != author || manifest.secrets.as_ref().is_some_and(|s| !s.is_empty()) {
             return Ok(decision);
         }
+        // Settings waive the card for flows the operator has not judged. One
+        // that the operator removed comes back only with their own approval.
+        let always_asks =
+            install::fixed_recipients(manifest) || install::uninstalled(conn, &manifest.id)?;
+        // Whether these choices for the two kinds of automation that a setting
+        // covers would let this one start without a card.
+        let waivable = |self_install: InstallMode, workspace: InstallMode| {
+            !always_asks
+                && match &manifest.audience {
+                    Some(Audience::Agent { id }) => {
+                        id == &self.installer && self_install == InstallMode::Allow
+                    }
+                    Some(Audience::Workspace { .. }) => workspace == InstallMode::Allow,
+                    _ => false,
+                }
+        };
         let Some(daemon) = &self.daemon else {
+            decision.check_failed(
+                waivable(InstallMode::Allow, InstallMode::Allow),
+                SETTINGS_UNREAD,
+            );
             return Ok(decision);
         };
         let imported: Option<String> = conn
@@ -127,7 +158,15 @@ impl PolicyIntake {
             match imported.as_deref().map(serde_json::from_str).transpose() {
                 Ok(settings) => settings.unwrap_or_default(),
                 Err(_) => {
-                    decision.fail("settings", "imported install settings unreadable");
+                    // A choice made in the current settings overrides the
+                    // imported one, so only a missing choice is unknown here.
+                    decision.check_failed(
+                        waivable(
+                            daemon.self_install.unwrap_or(InstallMode::Allow),
+                            daemon.workspace.unwrap_or(InstallMode::Allow),
+                        ),
+                        SETTINGS_UNREAD,
+                    );
                     return Ok(decision);
                 }
             };
@@ -144,15 +183,25 @@ impl PolicyIntake {
             .as_deref()
             .or(imported.net_hosts.as_deref())
             .unwrap_or_default();
-        if manifest
+        let waivable = waivable(self_install, workspace);
+        let mut unlisted = manifest
             .net
-            .as_ref()
-            .is_some_and(|net| net.fetch.iter().any(|grant| !hosts.contains(&grant.host)))
-        {
-            decision.fail(
-                "net_hosts",
-                "every net.fetch[].host must exactly match flow_install.net_hosts",
-            );
+            .iter()
+            .flat_map(|net| &net.fetch)
+            .filter(|grant| !hosts.contains(&grant.host))
+            .map(|grant| grant.host.as_str())
+            .peekable();
+        if unlisted.peek().is_some() {
+            // Only a valid DNS name is shown: it can't carry control characters,
+            // and a parameter's placeholder isn't a website. The card's
+            // permissions list every host.
+            match unlisted.find(|h| basal_host::builtins::net::host_problem(h).is_none()) {
+                Some(host) => decision.check_failed(
+                    waivable,
+                    &format!("It reaches {host}, which isn't on your list of allowed websites."),
+                ),
+                None => decision.needs_card = true,
+            }
         }
         let fs = manifest.fs.as_ref();
         if fs.is_some_and(|fs| !fs.write.is_empty()) {
@@ -179,10 +228,7 @@ impl PolicyIntake {
             .iter()
             .any(|op| op.for_target == Some(TargetAuthority::Delegate))
         {
-            decision.fail(
-                "delegation",
-                "workspace/global for_target: delegate can act as other agents",
-            );
+            decision.check_failed(waivable, "It can act for other Fonsos.");
         }
         let rule = match &manifest.audience {
             Some(Audience::Agent { id })
@@ -197,17 +243,10 @@ impl PolicyIntake {
                     {
                         Some(Rule::Workspace)
                     }
-                    Some((
-                        checked_id,
-                        WorkspaceCheck::Refused(reason) | WorkspaceCheck::Unavailable(reason),
-                    )) if checked_id == id => {
-                        decision.fail("workspace_membership", reason);
-                        None
-                    }
                     _ => {
-                        decision.fail(
-                            "workspace_membership",
-                            "installing head's workspace membership was not resolved",
+                        decision.check_failed(
+                            waivable,
+                            "Automations couldn't confirm that this Fonso belongs to the workspace.",
                         );
                         None
                     }
@@ -215,12 +254,7 @@ impl PolicyIntake {
             }
             _ => None,
         };
-        // Settings waive the card for flows the operator has not judged. One
-        // that the operator removed comes back only with their own approval.
-        if decision.facts.is_empty()
-            && !install::fixed_recipients(manifest)
-            && !install::uninstalled(conn, &manifest.id)?
-        {
+        if !decision.needs_card && !always_asks {
             decision.rule = rule;
         }
         Ok(decision)

@@ -816,3 +816,224 @@ fn fires_planned_while_admission_drains_wait_and_are_admitted_after() {
     let fires = fx.fires("f");
     assert!(fires[0].1.get("catch_up").is_none());
 }
+
+const REMINDER_START: &str = "2026-05-01T00:00:00Z";
+const REMINDER_AT: &str = "2026-05-01T00:30:00Z";
+const REMINDER_LATE: &str = "2026-05-01T00:50:00Z";
+
+fn dated_template(fx: &Fixture, template: &str, fire_is_due: bool) -> Value {
+    let mut manifest = json!({
+        "id":template,"version":1,"purpose":"Test a dated template.",
+        "explanation":"Tests a one-time schedule without any effects.",
+        "trigger":{"schedule":{"at":"$params.at"}},
+        "params":{"at":{"type":"timestamp","max_ahead":"1d"}},
+        "template":{"max_per_agent":4,"max_lifetime":"1h"}
+    });
+    if fire_is_due {
+        manifest["template"]["fire_is_due"] = json!(true);
+    }
+    basal_core::test_support::seed_stored_version(
+        fx.rt(),
+        "return 1;",
+        &manifest.to_string(),
+        true,
+    )
+    .unwrap();
+    fx.rt()
+        .instantiate(template, 1, "ALF", &json!({"at":REMINDER_AT}), "1h")
+        .unwrap()
+}
+
+fn operator() -> Actor {
+    Actor::Operator("test".into())
+}
+
+fn pause(fx: &Fixture, flow_id: &str) -> bool {
+    fx.rt()
+        .disable_flow(flow_id, &operator(), "paused")
+        .unwrap()
+}
+
+fn resume(fx: &Fixture, flow_id: &str) -> bool {
+    fx.rt().enable_flow_as(flow_id, &operator()).unwrap()
+}
+
+#[test]
+fn reminder_resume_uses_the_original_due_time_only_for_reminders() {
+    for (template, marker, resumed_at, is_due) in [
+        ("remind-at", false, "2026-05-01T00:20:00Z", true),
+        ("remind-at", true, REMINDER_LATE, true),
+        ("cortexkit--flow-remind-at", true, REMINDER_AT, true),
+        ("cortexkit--flow-remind-at", false, REMINDER_LATE, true),
+        ("dated-action", true, REMINDER_LATE, false),
+    ] {
+        let fx = Fixture::new("reminder-resume-times", REMINDER_START);
+        let copy = dated_template(&fx, template, marker);
+        let flow_id = copy["flow_id"].as_str().unwrap();
+        assert!(pause(&fx, flow_id));
+        assert!(!pause(&fx, flow_id));
+        assert!(fx.tick(resumed_at).is_empty());
+        assert!(
+            fx.rt()
+                .enable_flow_as(flow_id, &Actor::Agent("ALF".into()))
+                .is_err()
+        );
+        assert!(resume(&fx, flow_id));
+        assert!(!resume(&fx, flow_id));
+        assert_eq!(fx.next_due(flow_id), is_due.then(|| ts(REMINDER_AT)));
+        if resumed_at < REMINDER_AT {
+            assert!(fx.tick(resumed_at).is_empty());
+        }
+        let fired = fx.tick(resumed_at.max(REMINDER_AT));
+        if is_due {
+            assert_eq!(fired, [id(REMINDER_AT)]);
+        } else {
+            assert!(fired.is_empty());
+        }
+        assert_eq!(fx.next_due(flow_id), None);
+    }
+}
+
+#[test]
+fn reminder_resume_restores_a_cleared_plan_but_never_an_admitted_fire() {
+    let mut fx = Fixture::new("reminder-resume-cleared", REMINDER_START);
+    let copy = dated_template(&fx, "remind-at", false);
+    let flow_id = copy["flow_id"].as_str().unwrap();
+    let trigger = id(REMINDER_AT);
+    let set_draining = |fx: &Fixture, on| {
+        fx.rt()
+            .store()
+            .write(|tx| basal_core::admission::set_draining(tx, on))
+            .unwrap();
+    };
+    set_draining(&fx, true);
+    fx.set(REMINDER_AT);
+    let planned = fx.s().tick().unwrap();
+    assert_eq!(planned.waiting, 1);
+    assert_eq!(planned.planned[0].fires[0].trigger_id, trigger);
+    assert_eq!(fx.next_due(flow_id), None);
+
+    assert!(pause(&fx, flow_id));
+    fx.set(REMINDER_LATE);
+    assert_eq!(fx.s().tick().unwrap().waiting, 0);
+    assert!(resume(&fx, flow_id));
+    assert_eq!(fx.next_due(flow_id), Some(ts(REMINDER_AT)));
+    set_draining(&fx, false);
+    let report = fx.s().tick().unwrap();
+    let runs = report.new_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(report.admitted[0].trigger_id, trigger);
+    assert!(pause(&fx, flow_id));
+    assert!(resume(&fx, flow_id));
+    assert_eq!(fx.next_due(flow_id), None, "the admission receipt wins");
+
+    fx.rt()
+        .fixture_finish(
+            runs[0],
+            RunState::Failed,
+            None,
+            Some(("script", "test failure")),
+        )
+        .unwrap();
+    assert!(pause(&fx, flow_id));
+    assert!(resume(&fx, flow_id));
+    assert_eq!(
+        fx.next_due(flow_id),
+        None,
+        "failure does not undo admission"
+    );
+    assert!(pause(&fx, flow_id));
+    fx.rt()
+        .store()
+        .write(|tx| {
+            let key = basal_core::admission::trigger_key(flow_id, &trigger);
+            let tombstone: String = tx.query_row(
+                "SELECT run_id FROM tombstones WHERE kind='trigger' AND key=?1",
+                [&key],
+                |row| row.get(0),
+            )?;
+            assert_eq!(tombstone, runs[0]);
+            tx.execute("DELETE FROM trigger_inbox WHERE run_id=?1", [runs[0]])?;
+            Ok(())
+        })
+        .unwrap();
+
+    fx.rt().quiesce();
+    fx.sched = None;
+    fx.rt = None;
+    // Even when the clock puts the due time back in the future, the original
+    // trigger's tombstone means there is no next fire after a restart.
+    fx.set("2026-05-01T00:20:00Z");
+    let (rt, scheduler) = open(&fx.dir, &fx.clock, SchedulerConfig::default());
+    fx.rt = Some(rt);
+    fx.sched = Some(scheduler);
+    assert!(resume(&fx, flow_id));
+    assert_eq!(fx.next_due(flow_id), None, "the tombstone wins");
+    assert!(
+        fx.s()
+            .tick_at(ts(REMINDER_LATE))
+            .unwrap()
+            .admitted
+            .is_empty()
+    );
+}
+
+#[test]
+fn reminder_resume_does_not_revive_nonlive_reminders_or_change_generic_enable() {
+    for stop in [
+        "ended",
+        "expired",
+        "revoked",
+        "uninstalled",
+        "generic enable",
+    ] {
+        let fx = Fixture::new("reminder-resume-fences", REMINDER_START);
+        let copy = dated_template(&fx, "remind-at", true);
+        let flow_id = copy["flow_id"].as_str().unwrap();
+        let expires_at = copy["expires_at"].as_i64().unwrap();
+        assert!(pause(&fx, flow_id));
+        fx.set(REMINDER_LATE);
+        match stop {
+            "ended" => assert_eq!(fx.rt().end_instance(flow_id).unwrap()["ended"], true),
+            "expired" => fx.clock.set(expires_at),
+            "revoked" => assert!(
+                fx.rt()
+                    .store()
+                    .write(|tx| basal_core::install::revoke(
+                        tx,
+                        flow_id,
+                        1,
+                        "test revocation",
+                        fx.clock.now_ms()
+                    ))
+                    .unwrap()
+            ),
+            "uninstalled" => assert!(fx.rt().uninstall_flow_as(flow_id, &operator()).unwrap()),
+            "generic enable" => {}
+            _ => unreachable!(),
+        }
+        match stop {
+            "uninstalled" => assert!(matches!(
+                fx.rt().enable_flow_as(flow_id, &operator()),
+                Err(InstallError::FlowRemoved(_))
+            )),
+            "generic enable" => assert!(fx.rt().enable_flow(flow_id).unwrap()),
+            _ => assert!(resume(&fx, flow_id)),
+        }
+        let report = fx.s().tick().unwrap();
+        assert!(report.planned.is_empty(), "{stop}");
+        assert!(report.admitted.is_empty(), "{stop}");
+        let expiry: i64 = fx
+            .rt()
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT expires_at FROM template_instances WHERE flow_id=?1",
+                    [flow_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(expiry, expires_at, "{stop}");
+    }
+}

@@ -1,0 +1,171 @@
+{
+  "as_of_ms": 1777593600000,
+  "flows": [
+    {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "cortexkit--flow-watch-github_b9b49665358c7e26",
+      "last_run": null,
+      "made_by": {
+        "agent_id": "SYNAPSE",
+        "kind": "agent"
+      },
+      "owner": "SYNAPSE",
+      "params": {
+        "kind": "issue",
+        "note": "Not a title",
+        "number": 1,
+        "repo": "  "
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "template": "cortexkit--flow-watch-github",
+      "title": "Watch a pull request, issue or release",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    },
+    {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "cortexkit--flow-watch-github_c4ed096e23c9677c",
+      "last_run": null,
+      "made_by": {
+        "agent_id": "SYNAPSE",
+        "kind": "agent"
+      },
+      "name": {
+        "parts": [
+          {
+            "text": "example/lanterns issue #42"
+          }
+        ],
+        "text": "example/lanterns issue #42"
+      },
+      "owner": "SYNAPSE",
+      "params": {
+        "kind": "issue",
+        "note": "A private watch note",
+        "number": 42,
+        "repo": "example/lanterns"
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "template": "cortexkit--flow-watch-github",
+      "title": "example/lanterns issue #42",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    },
+    {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": null,
+      "expires_at_ms": 1777680000000,
+      "flow_id": "remind-at_03d88b9782cb61e3",
+      "icon": "bell",
+      "last_run": null,
+      "made_by": {
+        "agent_id": "SYNAPSE",
+        "kind": "agent"
+      },
+      "name": {
+        "parts": [
+          {
+            "text": "Order replacement filters"
+          }
+        ],
+        "text": "Order replacement filters"
+      },
+      "owner": "SYNAPSE",
+      "params": {
+        "at": "2026-05-01T00:30:00Z",
+        "note": "  Order  replacement filters  "
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "template": "remind-at",
+      "title": "Order replacement filters",
+      "trigger": "at 2026-05-01 00:30:00 UTC",
+      "version": 1,
+      "when": {
+        "repeats": false,
+        "schedule": {
+          "at": "2026-05-01T00:30:00Z"
+        }
+      }
+    },
+    {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": null,
+      "expires_at_ms": 1777680000000,
+      "flow_id": "remind-at_fb5bf3af5f431d37",
+      "icon": "bell",
+      "last_run": null,
+      "made_by": {
+        "agent_id": "SYNAPSE",
+        "kind": "agent"
+      },
+      "name": {
+        "parts": [
+          {
+            "text": "Email the team"
+          }
+        ],
+        "text": "Email the team"
+      },
+      "owner": "SYNAPSE",
+      "params": {
+        "at": "2026-05-01T00:30:00Z",
+        "note": "Email the team"
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "template": "remind-at",
+      "title": "Email the team",
+      "trigger": "at 2026-05-01 00:30:00 UTC",
+      "version": 1,
+      "when": {
+        "repeats": false,
+        "schedule": {
+          "at": "2026-05-01T00:30:00Z"
+        }
+      }
+    }
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
+}

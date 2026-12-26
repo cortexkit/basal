@@ -10,6 +10,8 @@ use crate::manifest::{Manifest, ManifestError, TemplateLifetime, duration_ms};
 use crate::project_folders::{PROJECTS, uses_projects};
 use crate::schedule::{ScheduleSpec, spec as schedule_spec};
 
+pub(crate) mod operator_stop;
+
 // Activation input is parsed by JavaScript, so every accepted integer must
 // remain exact when represented as a script number.
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -1362,6 +1364,10 @@ fn stopped_words(conn: &rusqlite::Connection, flow: &str) -> crate::Result<(Stri
     let by = record.and_then(|flow| flow.disabled_by.as_deref());
     let reason = record.and_then(|flow| flow.disabled_reason.as_deref());
     let (because, advice) = match by {
+        Some(by) if install::is_operator(by) && reason == Some(operator_stop::REASON) => (
+            "the person removed an automation for this target",
+            "Don't create another copy. Wait for the person to press Resume",
+        ),
         Some(by) if install::is_operator(by) => (
             "the person switched it off or removed it",
             "Ask them to press Resume under Flows",
@@ -1526,6 +1532,7 @@ struct ExistingInstance {
     end: Option<i64>,
     expiry_notified: Option<bool>,
     current_version: Option<u32>,
+    removed_by: Option<String>,
 }
 
 /// A moved copy carries its deadline. Only a finite copy staying at the
@@ -1987,12 +1994,13 @@ impl crate::Runtime {
                 };
                 undo_early_end(tx, &id, now)?;
                 let existing = tx.query_row(
-                    "SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at,t.expiry_notified,t.current_version
+                    "SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at,t.expiry_notified,t.current_version,f.removed_by
                      FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1",
                     [&id],
                     |r| Ok(ExistingInstance {
                         package: r.get(0)?, owner: r.get(1)?, approved_version: r.get(2)?, removed: r.get(3)?,
                         params: r.get(4)?, end: r.get(5)?, expiry_notified: r.get(6)?, current_version: r.get(7)?,
+                        removed_by: r.get(8)?,
                     }),
                 ).optional()?;
                 // A move back replaces an instance that the incoming copy
@@ -2069,6 +2077,28 @@ impl crate::Runtime {
                     }
                 }
                 let created = existing.is_none() || existing.as_ref().is_some_and(|e| e.removed);
+                let starting = created || reopen;
+                let own_removal = existing
+                    .as_ref()
+                    .and_then(|e| e.removed_by.as_deref())
+                    .filter(|by| crate::install::is_operator(by));
+                let target_removal = if !starting {
+                    None
+                } else if let Some(by) = own_removal {
+                    Some(by.to_owned())
+                } else {
+                    match operator_stop::matching_removal(tx, template, agent, &values)? {
+                        operator_stop::Removal::None => None,
+                        operator_stop::Removal::Matched(by) => Some(by),
+                        operator_stop::Removal::Unreadable => {
+                            return reject(Refusal {
+                                code: "removed_target_unreadable",
+                                message: Some("Automations couldn't check what the person removed. Nothing started.".into()),
+                                detail: Value::Null,
+                            }.into());
+                        }
+                    }
+                };
                 // An expired instance starts over too: whatever its setup
                 // arranged elsewhere may have ended with the old lifetime.
                 let has_creation = effective_manifest.trigger.on_create == Some(true);
@@ -2077,11 +2107,11 @@ impl crate::Runtime {
                 // the run, and switching it on starts the run. If the run
                 // couldn't be admitted then, the next call here starts it. Any
                 // other refusal of the run leaves things as they were.
-                let stopped_by_person = existing.is_some()
-                    && crate::install::flow(tx, &id)?
-                        .and_then(|flow| flow.disabled_by)
-                        .is_some_and(|by| crate::install::is_operator(&by));
-                let starting = created || reopen;
+                let stopped_by_person = target_removal.is_some()
+                    || (existing.is_some()
+                        && crate::install::flow(tx, &id)?
+                            .and_then(|flow| flow.disabled_by)
+                            .is_some_and(|by| crate::install::is_operator(&by)));
                 let on_create =
                     has_creation && !stopped_by_person && (starting || creation_missing(tx, &id)?);
                 if reopen {
@@ -2099,7 +2129,32 @@ impl crate::Runtime {
                 expire_schedules(tx, now)?;
                 let first_catalog_use =
                     from_catalog && !catalog_templates::live_for(tx, template, agent)?;
-                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by) VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,removed_by=NULL,removed_at=NULL,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template,made_by])?;
+                // Keep the removal on the exact template instance the person
+                // removed until they resume it. A new watch for the same target
+                // starts paused, but the person never removed that watch.
+                tx.execute(
+                    "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by)
+                     VALUES (?1,?2,?3,?4,?5,?4,?6)
+                     ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,
+                         removed_by=CASE WHEN ?7 THEN flows.removed_by END,
+                         removed_at=CASE WHEN ?7 THEN flows.removed_at END,
+                         first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)",
+                    params![id, agent, version, now, template, made_by, own_removal.is_some()],
+                )?;
+                if let Some(by) = &target_removal {
+                    // The default operator's removal audit omits the prefix
+                    // that the disable state uses.
+                    let by = if by == "operator" {
+                        "operator:operator"
+                    } else {
+                        by
+                    };
+                    tx.execute(
+                        "UPDATE flows SET state='disabled',disabled_by=?2,disabled_reason=?3,disabled_at=?4
+                         WHERE flow_id=?1",
+                        params![id, by, operator_stop::REASON, now],
+                    )?;
+                }
                 packages::materialize_version(tx, &id, version, now)?;
                 // A lifetime's creation run and an event are known by their
                 // number, here and by readers elsewhere, so none may come
@@ -2191,6 +2246,9 @@ impl crate::Runtime {
                     )?;
                 } else if has_creation {
                     notes.setup_kept = creation_admitted(tx, &id)?;
+                }
+                if own && waiting.is_none() && stopped_by_person && event.is_some() {
+                    crate::decisions::resume::request(tx, &id, now, target_removal.is_some())?;
                 }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
                 let deadline = instance_deadline(expiry);
@@ -2547,6 +2605,7 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
     expire_schedules(tx, now)?;
     let changed = tx.execute("UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND removed=0 AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)", rusqlite::params![flow_id, now])?;
     if changed > 0 {
+        crate::decisions::close_stale_reenable(tx, flow_id, now)?;
         crate::run_removal::capture(tx, flow_id, now)?;
         crate::template_events::enqueue_if_readable(tx, flow_id, "flow_instance_ended", now)?;
         if !expired(tx, flow_id, now)? {
@@ -2829,6 +2888,7 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
     };
     for id in ids {
         crate::template_events::enqueue_if_readable(tx, &id, "flow_instance_expired", now)?;
+        crate::decisions::close_stale_reenable(tx, &id, now)?;
         tx.execute(
             "UPDATE template_instances SET expiry_notified=1 WHERE flow_id=?1",
             [&id],

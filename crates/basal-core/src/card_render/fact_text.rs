@@ -7,15 +7,23 @@
 
 use serde_json::Value;
 
+use super::AgentNames;
 use crate::manifest::TemplateLifetime;
 
 /// Names the agent a grant points at, in words the operator recognises.
-pub(super) fn agent(raw: &str) -> String {
+pub(super) fn agent(raw: &str, names: &AgentNames) -> String {
     match raw {
         "$self" => "this Fonso".into(),
         "$audience" => "a Fonso in that audience, chosen per write".into(),
-        other => other.into(),
+        id => names.label(id),
     }
+}
+
+/// The agent in a grant's `agent` member.
+fn named(member: &Value, names: &AgentNames) -> String {
+    member
+        .as_str()
+        .map_or_else(|| "an unnamed Fonso".into(), |raw| agent(raw, names))
 }
 
 /// Upper-cases the first letter so a value reads as a phrase on its own row.
@@ -64,18 +72,22 @@ fn words(value: &Value) -> String {
     }
 }
 
-fn agents_of(value: &Value) -> Vec<String> {
+fn agents_of(value: &Value, names: &AgentNames) -> Vec<String> {
     value
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(agent)
+        .map(|raw| agent(raw, names))
         .collect()
 }
 
 /// `sinks`: who receives the flow's digests and whether a digest may wake them.
-pub(super) fn digests(sinks: Option<&Value>) -> Option<String> {
+pub(super) fn digests(
+    sinks: Option<&Value>,
+    names: &AgentNames,
+    works_for: Option<&Value>,
+) -> Option<String> {
     let lines = sinks?
         .as_array()?
         .iter()
@@ -85,7 +97,11 @@ pub(super) fn digests(sinks: Option<&Value>) -> Option<String> {
                 .any(|kind| sink["kind"] == *kind)
         })
         .map(|sink| {
-            let who = agent(sink["agent"].as_str().unwrap_or("an unnamed Fonso"));
+            let who = match works_for.filter(|_| sink["agent"] == "$audience") {
+                Some(target) if target["kind"] == "agent" => named(&target["id"], names),
+                Some(_) => "One of these Fonsos, chosen each time".into(),
+                None => named(&sink["agent"], names),
+            };
             let delivery = match sink["digest_max"].as_str() {
                 Some("wake") => "may wake it".to_string(),
                 Some("piggyback") => "delivered with its next turn".to_string(),
@@ -105,49 +121,56 @@ pub(super) fn digests(sinks: Option<&Value>) -> Option<String> {
 }
 
 /// A list of agent names, such as `status`.
-pub(super) fn agents(list: Option<&Value>) -> Option<String> {
-    let names = agents_of(list?);
-    (!names.is_empty()).then(|| capitalize_phrase(&names.join(", ")))
+pub(super) fn agents(list: Option<&Value>, names: &AgentNames) -> Option<String> {
+    let agents = agents_of(list?, names);
+    (!agents.is_empty()).then(|| capitalize_phrase(&agents.join(", ")))
 }
 
 /// Board reads describe the whole approved audience, not a write recipient.
-pub(super) fn board_reads(manifest: &Value) -> Option<String> {
+pub(super) fn board_reads(manifest: &Value, names: &AgentNames) -> Option<String> {
     let audience = &manifest["audience"];
-    let names = manifest["board_read"]
+    let boards = manifest["board_read"]
         .as_array()?
         .iter()
         .filter_map(Value::as_str)
         .map(|target| match target {
-            "$self" => ("this Fonso", false),
             "$audience" => match audience["kind"].as_str() {
-                Some("agent") if audience["id"] == "$self" => ("this Fonso", false),
-                Some("agent") => (
-                    audience["id"].as_str().unwrap_or("the Fonso it runs for"),
-                    false,
+                Some("agent") => match audience["id"].as_str() {
+                    Some(id) => (agent(id, names), false),
+                    None => ("the Fonso it runs for".into(), false),
+                },
+                Some("global") => (
+                    "any Fonso in any workspace, chosen on each read".into(),
+                    true,
                 ),
-                Some("global") => ("any Fonso in any workspace, chosen on each read", true),
-                _ => ("any Fonso in its audience, chosen on each read", true),
+                _ => (
+                    "any Fonso in its audience, chosen on each read".into(),
+                    true,
+                ),
             },
-            named => (named, false),
+            target => (agent(target, names), false),
         })
-        .collect::<Vec<_>>();
-    match names.as_slice() {
+        .collect::<Vec<(String, bool)>>();
+    match boards.as_slice() {
         [] => None,
         [(name, false)] => Some(format!("What's on {name}'s board")),
         _ => {
-            let boards = names.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            let boards = boards
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>();
             Some(format!("Boards of {}", boards.join(", ")))
         }
     }
 }
 
 /// `claims`: which agent's idle time the flow may claim.
-pub(super) fn claims(claims: Option<&Value>) -> Option<String> {
+pub(super) fn claims(claims: Option<&Value>, names: &AgentNames) -> Option<String> {
     let lines = claims?
         .as_array()?
         .iter()
         .map(|claim| {
-            let who = agent(claim["agent"].as_str().unwrap_or("an unnamed Fonso"));
+            let who = named(&claim["agent"], names);
             match claim["source_kind"].as_str() {
                 Some("idleness") => format!("{who}, when it is idle"),
                 Some(kind) => format!("{who}, {kind}"),
@@ -159,7 +182,7 @@ pub(super) fn claims(claims: Option<&Value>) -> Option<String> {
 }
 
 /// `facts`: whose facts the flow may read, and whether private text is included.
-pub(super) fn facts_access(facts: Option<&Value>) -> Option<String> {
+pub(super) fn facts_access(facts: Option<&Value>, names: &AgentNames) -> Option<String> {
     let facts = facts?;
     let targets = facts.get("targets")?;
     let with_text = facts["text"].as_bool() == Some(true);
@@ -175,10 +198,10 @@ pub(super) fn facts_access(facts: Option<&Value>) -> Option<String> {
         }
         return Some("How busy every Fonso is (global audience): its status, model and chat, and counts of its work, questions and messages. It can't see what they say.".into());
     }
-    let names = agents_of(targets);
-    let (last, rest) = names.split_last()?;
+    let agents = agents_of(targets, names);
+    let (last, rest) = agents.split_last()?;
     if with_text {
-        return Some(format!("Facts and private text for {}", names.join(", ")));
+        return Some(format!("Facts and private text for {}", agents.join(", ")));
     }
     if rest.is_empty() {
         return Some(format!(
@@ -192,12 +215,12 @@ pub(super) fn facts_access(facts: Option<&Value>) -> Option<String> {
 }
 
 /// `board`: which board lanes the flow may post to.
-pub(super) fn board(lanes: Option<&Value>) -> Option<String> {
+pub(super) fn board(lanes: Option<&Value>, names: &AgentNames) -> Option<String> {
     let lines = lanes?
         .as_array()?
         .iter()
         .map(|lane| {
-            let who = agent(lane["agent"].as_str().unwrap_or("an unnamed Fonso"));
+            let who = named(&lane["agent"], names);
             match lane["title"].as_str() {
                 Some(title) => format!("{who}, lane {title}"),
                 None => who,

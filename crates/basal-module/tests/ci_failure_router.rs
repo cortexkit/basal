@@ -378,9 +378,9 @@ fn published_manifest_is_global_with_only_ci_v2_repo_filters_and_minimal_grants(
     Manifest::parse_ordinary(MANIFEST).unwrap();
     let value: Value = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(value["audience"], json!({"kind":"global"}));
-    assert_eq!(value["version"], 21);
+    assert_eq!(value["version"], 22);
     println!(
-        "ci-failure-router v21 code hash: {}",
+        "ci-failure-router v22 code hash: {}",
         basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &value.to_string()))
     );
     assert!(
@@ -1495,10 +1495,43 @@ fn truncated_log_tail_reports_only_names_present_in_the_tail() {
     let writes = t.writes();
     let body = writes[0]["item"]["body"].as_str().unwrap();
     assert!(
-        body.lines().any(|line| line == "Failing tests: tail::only"),
+        body.lines()
+            .any(|line| line == "Failing tests (partial log): tail::only"),
         "{body}"
     );
     assert!(!body.contains("more"));
+    t.ci(run("cortexkit/basal", "failure"));
+    let updated = t.writes();
+    assert!(
+        updated.last().unwrap()["item"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Failing tests (partial log): tail::only")
+    );
+    assert_eq!(t.job_log_reads().len(), 1);
+}
+
+#[test]
+fn a_partial_log_without_a_test_name_still_warns_the_reader() {
+    let t = Test::new();
+    t.job_log(HostOutcome::fulfilled(text(json!({"result":{
+        "truncated":true,"text":"test result: FAILED. 0 passed; 1 failed\n"
+    }}))));
+    t.ci(job("cortexkit/basal", 101));
+    let body = &t.writes()[0]["item"]["body"];
+    assert!(
+        body.as_str()
+            .unwrap()
+            .contains("Partial log. Check the full job for failures.")
+    );
+}
+
+#[test]
+fn a_complete_log_lists_failures_from_both_test_programs() {
+    assert_failing_tests(
+        "2026-01-02T01:02:03.1234567Z test first::writes ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n2026-01-02T01:02:04.1234567Z test second::reads ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n",
+        "Failing tests: first::writes, second::reads",
+    );
 }
 
 #[test]
@@ -1591,7 +1624,8 @@ fn many_failing_test_summaries_fit_the_digest_and_memory_limits() {
     let body = writes.last().unwrap()["item"]["body"].as_str().unwrap();
     assert!(body.len() <= 4096);
     assert!(body.contains("Failing tests:"));
-    assert!(body.lines().last().unwrap().ends_with(" (+2 more)"));
+    assert!(body.lines().any(|line| line.ends_with(" (+2 more)")));
+    assert!(body.ends_with("Some test summaries didn't fit. Check the full run."));
     assert!(serde_json::to_vec(&t.memory()).unwrap().len() <= 48000);
     assert_eq!(t.job_log_reads().len(), 8);
 }

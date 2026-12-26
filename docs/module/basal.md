@@ -50,7 +50,9 @@ The card says what the automation does, when it runs, what it may read and send,
 
 If you decline an update, the automation goes on as before, and you aren't asked about that update again; the next question comes with a newer version. If you want the update after all, and the automation belongs to a persona or an ability, turn that off where you turned it on, and on again: then you get a new card.
 
-No card is needed when an automation only reads from CortexKit and sends its results to the Fonso that made it. One that uses files on your computer, reads a website, changes something through another part of CortexKit, uses a key or spends money on AI models always asks you first. You can change that for the first kind, and for single websites, in the [settings](#settings). An automation for all Fonsos, or one that uses a key, always needs your approval.
+By default, an automation that only reads from CortexKit and reports back to the Fonso that made it can start without a card. You can require approval for these automations or allow specific websites in [Settings](#settings).
+
+An automation that uses files on your computer, changes something through another part of CortexKit, uses a saved key, spends money on AI models or works for all Fonsos always needs approval. If you chose **Don't ask** but a card still appears, look under **Why you're asked**. For example, the automation may need a website that isn't on your list.
 
 ### See, pause and remove automations
 

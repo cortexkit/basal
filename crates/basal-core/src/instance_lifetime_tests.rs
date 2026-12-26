@@ -424,11 +424,12 @@ fn a_persons_stop_holds_the_creation_run_back_until_they_resume() {
             assert_eq!(paused["paused"], true);
             assert_eq!(creations(&f), ["created:1"], "removed={removed}");
         }
-        assert!(
-            f.rt.paused_words(flow)
-                .unwrap()
-                .contains("Ask them to press Resume under Flows; until then it never runs")
-        );
+        let advice = if removed {
+            "Don't create another copy. Wait for the person to press Resume; until then it never runs"
+        } else {
+            "Ask them to press Resume under Flows; until then it never runs"
+        };
+        assert!(f.rt.paused_words(flow).unwrap().contains(advice));
 
         // Resume starts it, and nothing that comes after does so again.
         for _ in 0..2 {
@@ -1543,6 +1544,28 @@ fn instantiate_lifetime_refusal_rolls_back_a_wrong_clock_expiry_repair() {
         tick(&f);
         assert_eq!(lifecycle(&f), events);
     }
+}
+
+#[test]
+fn a_removed_ongoing_copy_needs_one_resume_decision_without_a_deadline() {
+    let f = runtime();
+    store_ongoing_template(&f);
+    let (first, _) = request_lifetime(&f, None, None, Some(true)).unwrap();
+    let flow = first["flow_id"].as_str().unwrap();
+    assert!(f.rt.uninstall_flow(flow).unwrap());
+    for _ in 0..2 {
+        let (paused, _) = request_lifetime(&f, None, None, Some(true)).unwrap();
+        assert_eq!(paused["flow_id"], flow);
+        assert_eq!(paused["paused"], true);
+        assert_eq!(paused.get("expires_at"), Some(&Value::Null));
+    }
+    let cards = texts(&f, "SELECT card FROM decision_cards WHERE state='open'");
+    assert_eq!(cards.len(), 1);
+    let context: Value = serde_json::from_str(&cards[0]).unwrap();
+    assert_eq!(context.get("expires_at"), Some(&Value::Null));
+    assert_eq!(context["template"], "repeating");
+    assert_eq!(context["params"], json!({}));
+    assert_eq!(texts(&f, "SELECT state FROM schedules"), ["disabled"]);
 }
 
 #[test]

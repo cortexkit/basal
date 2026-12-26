@@ -1938,6 +1938,7 @@ fn revoke_instance(
         let now = jiff::Timestamp::from_millisecond(now_ms)
             .map_err(|e| CoreError::Invalid(e.to_string()))?;
         crate::schedule::table::disable(tx, flow_id, now)?;
+        crate::decisions::close_stale_reenable(tx, flow_id, now_ms)?;
     }
     if changed {
         record_version_change(
@@ -2676,7 +2677,8 @@ fn facts(conn: &Connection, flow_id: &str) -> std::result::Result<FlowFacts, Ins
 /// protection for a flow whose limits saturated, so letting the owner undo
 /// either would let a flow's own author override its brakes. The runtime
 /// never enables a flow. Enabling a flow that is not disabled changes
-/// nothing and is allowed for its owner.
+/// nothing and is allowed for its owner. An authorized Resume makes a live,
+/// unfired one-shot reminder due again at its original time.
 pub fn enable_as(
     tx: &Transaction,
     flow_id: &str,
@@ -2731,7 +2733,22 @@ pub fn enable_as(
             }
         }
     }
-    enable(tx, flow_id, now_ms)
+    let changed = enable(tx, flow_id, now_ms)?;
+    if changed {
+        schedule::table::resume_reminder(tx, flow_id, timestamp(now_ms)?)?;
+    }
+    if changed && matches!(actor, Actor::Operator(_)) {
+        // A recreated instance keeps the uninstall as evidence while it
+        // waits for the person. Only its own Resume clears that removal.
+        tx.execute(
+            "UPDATE flows SET removed_by=NULL, removed_at=NULL
+             WHERE flow_id=?1 AND removed=0
+               AND (removed_by='operator' OR removed_by GLOB 'operator:*')
+               AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)",
+            [flow_id],
+        )?;
+    }
+    Ok(changed)
 }
 
 /// Enables a disabled flow again (operator only). Its saturation history
