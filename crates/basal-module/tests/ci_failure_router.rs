@@ -378,9 +378,9 @@ fn published_manifest_is_global_with_only_ci_v2_repo_filters_and_minimal_grants(
     Manifest::parse_ordinary(MANIFEST).unwrap();
     let value: Value = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(value["audience"], json!({"kind":"global"}));
-    assert_eq!(value["version"], 20);
+    assert_eq!(value["version"], 21);
     println!(
-        "ci-failure-router v20 code hash: {}",
+        "ci-failure-router v21 code hash: {}",
         basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &value.to_string()))
     );
     assert!(
@@ -2288,6 +2288,54 @@ fn a_job_arriving_after_a_silent_red_run_still_wakes_once() {
     t.ci(job("cortexkit/basal", 102));
     let actions: Vec<_> = t.writes().iter().map(|w| w["action"].clone()).collect();
     assert_eq!(actions, [json!("silent"), json!("wake"), json!("silent")]);
+}
+
+#[test]
+fn a_job_that_arrives_after_its_run_finished_keeps_how_the_run_ended() {
+    for (conclusion, title, ended) in [
+        (
+            "success",
+            "cortexkit/basal: CI green again on main",
+            "Previously failed: linux shard 101, linux shard 102\nRun 42, attempt 1, finished green (success) at 2027-01-01 12:45Z",
+        ),
+        (
+            "failure",
+            "cortexkit/basal: CI failed on main",
+            "Failed jobs: linux shard 101, linux shard 102\nRun 42, attempt 1, finished red (failure) at 2027-01-01 12:45Z",
+        ),
+    ] {
+        let t = Test::new();
+        let with_workflow = |id| {
+            let mut body = job("cortexkit/basal", id);
+            body["workflow_name"] = json!("CI");
+            body
+        };
+        t.ci(with_workflow(101));
+        t.ci(run("cortexkit/basal", conclusion));
+        let flags = t.memory()["mainFailures"].clone();
+        t.ci(with_workflow(102));
+        let writes = t.writes();
+        assert_eq!(writes.len(), 3, "{conclusion}");
+        assert_eq!(writes[2]["action"], "silent", "{conclusion}");
+        assert_eq!(writes[2]["replace_key"], writes[0]["replace_key"]);
+        let item = &writes[2]["item"];
+        assert_eq!(item["title"], title);
+        let body = item["body"].as_str().unwrap();
+        assert!(body.contains(ended), "{conclusion}: {body}");
+        assert_eq!(item["data"]["observed"]["conclusion"], conclusion);
+        assert_eq!(
+            item["data"]["observed"]["status"],
+            writes[1]["item"]["data"]["observed"]["status"]
+        );
+        if conclusion == "success" {
+            assert_eq!(flags, json!({}));
+            assert_eq!(
+                t.memory()["mainFailures"],
+                flags,
+                "the default branch isn't red again"
+            );
+        }
+    }
 }
 
 #[test]

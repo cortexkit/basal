@@ -59,7 +59,9 @@ job IDs arrived after the first notice, naming those new jobs. A non-cancelled r
 or unknown run with no reported jobs wakes as the only available report. A
 cancellation with no recorded failed job is ignored; cancellation after a failed
 job silently updates its item. Success only silently updates an already-reported
-attempt. A null conclusion is reported as unknown, never as a successful (green)
+attempt. A failed job that arrives after its attempt's completion is added to the
+item without changing how or when the attempt ended; it wakes the owner only as
+the first failed job of an attempt that didn't end green. A null conclusion is reported as unknown, never as a successful (green)
 run. Exact workflow names can be ignored per repository; a job event without
 `workflow_name` remains reportable. Version 5 also ignores configured job names
 (AFT's `design-gate`), remembering their failures so a completion with only ignored

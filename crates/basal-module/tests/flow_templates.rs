@@ -337,7 +337,7 @@ impl Test {
             "watch-github" => 5,
             "remind-at" => 7,
             "watch-file" | "watch-git" => 7,
-            "github-ci-watch" => 4,
+            "github-ci-watch" => 5,
             _ => 2,
         };
         self.f
@@ -717,7 +717,7 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         let expected_version = match name {
             "watch-github" => 5,
             "remind-at" => 7,
-            "github-ci-watch" => 4,
+            "github-ci-watch" => 5,
             _ => 7,
         };
         assert_eq!(m["version"], expected_version);
@@ -1640,7 +1640,7 @@ fn digest_helper_bounds_escaped_note_long_metadata_and_links_on_every_platform()
         // refuses future paths above its smaller OS pathname limit at creation.
         let helper = template.split("// END boundedDigest").next().unwrap();
         let script = format!(
-            "const params = {};\n{helper}\nawait finishWatch('File appeared', {{exists: true}}, [{{kind: 'url', url: {}}}]);",
+            "const params = {};\n{helper}\nawait sink.digest(self.agent_id, boundedDigest('File appeared', {{exists: true}}, [{{kind: 'url', url: {}}}]), 'wake');",
             json!({"note":note,"path":path}),
             json!(url),
         );
@@ -1655,7 +1655,7 @@ fn digest_helper_bounds_escaped_note_long_metadata_and_links_on_every_platform()
             .register_approved_package_fixture(&script, &manifest.to_string())
             .unwrap();
         let instance = t.create("digest-helper", json!({"note":note}));
-        let run = t.run(&instance, "bounded-metadata");
+        t.run(&instance, "bounded-metadata");
         let items = t.items();
         assert_eq!(items.len(), 1, "{items:#?}");
         assert_eq!(items[0]["agent"], OWNER);
@@ -1664,21 +1664,6 @@ fn digest_helper_bounds_escaped_note_long_metadata_and_links_on_every_platform()
         limits(&item);
         assert_eq!(item["body"], instance["params"]["note"]);
         assert!(item["title"].as_str().unwrap().contains("File appeared"));
-        t.live(&instance, false);
-        let calls = t.f.module.rt.calls(&run).unwrap();
-        let digest = calls
-            .iter()
-            .position(|call| call.kind == CallKind::Primitive(Primitive::SinkDigest))
-            .unwrap();
-        assert_eq!(
-            calls[digest + 1].kind,
-            CallKind::Primitive(Primitive::InstanceEnd)
-        );
-        assert!(
-            !calls
-                .iter()
-                .any(|call| call.kind == CallKind::Primitive(Primitive::SinkWaitResolve))
-        );
         assert_eq!(item["body"], note);
         assert_eq!(
             item["data"]["truncated"]["params.path"]["original_bytes"],
@@ -1879,6 +1864,43 @@ fn github_ci_reported_red_then_green_replaces_silently() {
         items[1]["item"]["data"]["observed"]["conclusion"],
         "success"
     );
+}
+
+/// GitHub's notices can be delayed, so a failed job can arrive after the run
+/// that contains it has already finished.
+#[test]
+fn github_ci_a_late_job_leaves_a_finished_attempt_finished_and_wakes_nobody() {
+    for (conclusion, action, ending) in [
+        ("success", "silent", "on main: now green"),
+        (
+            "failure",
+            "piggyback",
+            "failed jobs linux shard 101, linux shard 102; run finished red (failure)",
+        ),
+    ] {
+        let t = Test::new();
+        let instance = t.create("github-ci-watch", ci_params());
+        t.ci(&instance, ci_job(101));
+        t.ci(&instance, ci_run(conclusion));
+        let mut late = ci_job(102);
+        late["conclusion"] = json!("timed_out");
+        late["completed_at"] = json!("2027-01-01T12:00:00Z");
+        t.ci(&instance, late);
+        let items = t.items();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[2]["replace_key"], items[0]["replace_key"]);
+        assert_eq!(items[2]["action"], action, "{conclusion}");
+        let item = &items[2]["item"];
+        let title = item["title"].as_str().unwrap();
+        assert!(title.ends_with(ending), "{title}");
+        let observed = &item["data"]["observed"];
+        assert_eq!(observed["conclusion"], conclusion);
+        assert_eq!(observed["failed_jobs"], "linux shard 101, linux shard 102");
+        assert_eq!(
+            observed["status"],
+            items[1]["item"]["data"]["observed"]["status"]
+        );
+    }
 }
 
 #[test]

@@ -412,7 +412,10 @@ if (jobEvent && !['failure', 'timed_out', null].includes(body.conclusion)) retur
 run.completed = Math.max(run.completed, Number.isFinite(completed) ? completed : memory.newest);
 run.branch = body.head_branch ?? 'unknown';
 run.sha = typeof body.head_sha === 'string' ? body.head_sha.slice(0, 12) : 'unknown';
-run.conclusion = body.conclusion ?? 'unknown';
+// Notices can arrive out of order. The run's completion says how the attempt
+// ended, and a failed job that arrives after it can't change that.
+const late = jobEvent && run.finished != null;
+if (!late) run.conclusion = body.conclusion ?? 'unknown';
 if (jobEvent && ignoredName([...IGNORED_JOBS['*'], ...(IGNORED_JOBS[repo] ?? [])], body.name, body.head_branch)) {
   // Run completions have no job list; retain ignored failures so they cannot
   // later masquerade as a red run whose failed jobs have not arrived yet.
@@ -437,7 +440,6 @@ const validUrl = url => typeof url === 'string' && bytes(url) <= 1024 && /^https
 const notStarted = jobEvent && body.conclusion === 'failure' &&
   Object.hasOwn(body, 'runner_name') && body.runner_name === null;
 if (jobEvent) {
-  delete run.finished;
   const id = String(body.id ?? event.event_key);
   run.jobs[id] = notStarted ? `${short(body.name, 240)} (not started)` : short(body.name, 256);
   if (notStarted) run.notStarted = [...(run.notStarted ?? []), id];
@@ -447,6 +449,7 @@ if (jobEvent) {
   run.finished = green ? 'now green' : run.conclusion === 'unknown' ? 'run finished (unknown)' :
     `run finished red (${run.conclusion})`;
 }
+const endedGreen = run.finished === 'now green';
 const names = Object.values(run.jobs);
 const hasFirstNotice = Array.isArray(run.firstWakeJobIds);
 const firstWakeJobIds = new Set(hasFirstNotice ? run.firstWakeJobIds : []);
@@ -454,7 +457,7 @@ const jobsSinceFirstNotice = hasFirstNotice ?
   Object.keys(run.jobs).filter(id => !firstWakeJobIds.has(id)) : [];
 const newNames = jobsSinceFirstNotice.map(id => run.jobs[id]);
 const workflow = short(knownWorkflow ? workflowName : 'CI', Math.max(4, 60 - Array.from(repo).length));
-const titlePrefix = green ? `${repo}: ${workflow} green again on ` : `${repo}: ${workflow} failed on `;
+const titlePrefix = endedGreen ? `${repo}: ${workflow} green again on ` : `${repo}: ${workflow} failed on `;
 const branchLimit = Math.max(1, 80 - Array.from(titlePrefix).length);
 const branch = Array.from(run.branch ?? 'unknown');
 const titleBranch = branch.length > branchLimit ?
@@ -469,25 +472,26 @@ const item = boundedDigest(title, {
 }, links.map(url => ({ kind: 'url', url })));
 // data.observed.failed_jobs retains the job list beyond the short body summary;
 // boundedDigest records any metadata truncation in data.truncated.
-const bodyJobIds = !green && !jobEvent && newNames.length ? jobsSinceFirstNotice : Object.keys(run.jobs);
+const bodyJobIds = !endedGreen && !jobEvent && newNames.length ? jobsSinceFirstNotice : Object.keys(run.jobs);
 const bodyJobs = bodyJobIds.map(id => run.jobs[id]);
 // A green run's jobs are the ones that were failing before; call them that,
 // so the body never reads as a fresh failure.
-const failedJobsLine = green ?
+const failedJobsLine = endedGreen ?
   (names.length ? `Previously failed: ${names.join(', ')}` : 'No failed jobs') :
   bodyJobs.length ?
     `${!jobEvent && newNames.length ? 'Failed since first notice: ' : 'Failed jobs: '}${bodyJobs.join(', ')}` :
     'Failed jobs not reported yet';
 const bodyStatus = run.finished ?
-  (run.finished === 'now green' ? 'finished green (success)' : run.finished.replace(/^run /, '')) :
+  (endedGreen ? 'finished green (success)' : run.finished.replace(/^run /, '')) :
   'jobs arriving';
 // Only a run completion carries the run's finish time; a job event's
-// completed_at is that job's, and the run is still in progress. The start
-// time is shown only for a run that took over a day, so the reader sees it
-// waited before it ended.
+// completed_at is that job's. The attempt keeps the time for a job that arrives
+// after it. The start time is shown only for a run that took over a day, so the
+// reader sees it waited before it ended.
 const startedAt = Number.isFinite(started) && completed - started > SHOW_START_AFTER_MS ?
   `, started ${utcDateHHMM(started)}` : '';
-const finishedAt = !jobEvent && Number.isFinite(completed) ? ` at ${utcDateHHMM(completed)}${startedAt}` : '';
+if (!jobEvent) run.finishedAt = Number.isFinite(completed) ? ` at ${utcDateHHMM(completed)}${startedAt}` : '';
+const finishedAt = run.finishedAt ?? '';
 const bodyLines = [
   `Workflow ${knownWorkflow ? short(workflowName, 240) : 'unknown'}`,
   short(failedJobsLine, 1400),
@@ -518,7 +522,7 @@ const contributorBranch = wakeBranches ?
 // as when GitHub closes runs that waited for a maintainer's approval. Only
 // startup_failure wakes on the run alone, because no job can run there.
 const runAloneWakes = run.conclusion === 'startup_failure';
-const action = quiet || green || mergeQueueRepeat || contributorBranch || notStarted ? 'silent' :
+const action = quiet || endedGreen || mergeQueueRepeat || contributorBranch || notStarted ? 'silent' :
   jobEvent ? (needsFirstWake ? 'wake' : 'silent') :
     runHasReportedJob ? (runFinishedNeedsWake ? 'wake' : 'silent') :
       (needsFirstWake && runAloneWakes ? 'wake' : 'silent');
@@ -544,7 +548,7 @@ if (action === 'wake' && !run.supersessionChecked && !hasFirstNotice) {
     return {repo, owner, refusals};
   }
 }
-if (jobEvent && mainBranch && knownWorkflow) {
+if (jobEvent && !endedGreen && mainBranch && knownWorkflow) {
   memory.mainFailures[mainFailureKey] = { repo, workflow: workflowName, completed: run.completed };
 }
 // Later jobs still enrich the same digest after the first wake. Policy-silenced
@@ -570,7 +574,7 @@ if (jobEvent && !quiet && !mergeQueueRepeat && !contributorBranch && !notStarted
 for (const id of bodyJobIds) {
   const tests = run.failingTests?.[id];
   if (!tests?.names.length) continue;
-  const label = green ? 'Previously failing tests' : 'Failing tests';
+  const label = endedGreen ? 'Previously failing tests' : 'Failing tests';
   const line = `${label}: ${tests.names.join(', ')}${tests.more ? ` (+${tests.more} more)` : ''}`;
   const entry = bodyJobIds.length > 1 ? `${run.jobs[id]}\n${line}` : line;
   // Keep whole per-job summaries rather than cutting a test name mid-line.
