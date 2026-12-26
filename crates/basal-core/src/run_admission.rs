@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-use crate::admission::{self, Admission, AdmitContext, TriggerSpec};
+use crate::admission::{self, Admission, AdmitContext};
 use crate::events::{self, HeaderMatch, Notice};
 use crate::run_store_sql::{self as sql, EpochLsn, LiveRun, RunIdentity};
 use crate::schedule::tick::FireOutcome;
@@ -133,9 +133,13 @@ impl RunAdmission {
             JsonText::new(trigger.to_string()).expect("creation trigger serializes"),
             "created",
             ctx,
+            None,
         )
     }
 
+    /// `approved` is the flow's approval if this transaction has read it
+    /// already; without it, it is read here.
+    #[allow(clippy::too_many_arguments)]
     fn current(
         &self,
         tx: &Transaction<'_>,
@@ -144,8 +148,9 @@ impl RunAdmission {
         trigger: JsonText,
         kind: &str,
         ctx: &AdmitContext,
+        approved: Option<&install::Approved>,
     ) -> Result<Admission> {
-        self.current_attempt(tx, flow, trigger_id, trigger, kind, ctx, None)
+        self.current_attempt(tx, flow, trigger_id, trigger, kind, ctx, None, approved)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,6 +163,7 @@ impl RunAdmission {
         kind: &str,
         ctx: &AdmitContext,
         retry: Option<u32>,
+        approved: Option<&install::Approved>,
     ) -> Result<Admission> {
         if retry.is_none() {
             let tomb: Option<String> = tx
@@ -177,25 +183,19 @@ impl RunAdmission {
             }
         }
         let attempt = retry.unwrap_or(1);
-        let approved = install::approved(tx, flow)?;
-        let spec = TriggerSpec {
-            flow_id: flow.into(),
-            trigger_id: trigger_id.into(),
-            trigger,
-            script: approved
-                .as_ref()
-                .map(|a| a.script.clone())
-                .unwrap_or_default(),
-            manifest: approved
-                .as_ref()
-                .map(|a| a.manifest.clone())
-                .unwrap_or_default(),
+        let read;
+        let approved = match approved {
+            Some(approved) => Some(approved),
+            None => {
+                read = install::approved(tx, flow)?;
+                read.as_ref()
+            }
         };
         let grant = match admission::gate_with_slots(
             tx,
-            &spec,
+            flow,
+            approved,
             ctx,
-            approved.as_ref(),
             || {
                 Ok(tx
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM live_runs WHERE flow_id=?1)")?
@@ -213,6 +213,7 @@ impl RunAdmission {
             Ok(grant) => grant,
             Err(refused) => return Ok(refused),
         };
+        let approved = approved.expect("the gate refuses a flow without an approval");
         crate::state_epoch::reset(tx, flow, grant.state_epoch, ctx.now_ms)?;
         let (run_id, seq) = next_run_id(tx, self.store.store_id())?;
         let snapshot = crate::runs::snapshot(
@@ -220,8 +221,8 @@ impl RunAdmission {
             flow,
             Some(grant.version),
             &grant.code_hash,
-            &spec.script,
-            &spec.manifest,
+            &approved.script,
+            &approved.manifest,
         )?;
         let identity = RunIdentity {
             run_id: run_id.clone(),
@@ -244,7 +245,7 @@ impl RunAdmission {
                   FROM flows f LEFT JOIN template_instances i ON i.flow_id=f.flow_id
                   LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id WHERE f.flow_id=?1",
               )?.query_row(
-                 params![flow, spec.manifest, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                 params![flow, approved.manifest, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         sql::insert_live(
             tx,
@@ -254,7 +255,7 @@ impl RunAdmission {
                 flow_version: grant.version,
                 trigger_id: trigger_id.into(),
                 trigger_kind: kind.into(),
-                trigger: decode(spec.trigger.as_str())?,
+                trigger: decode(trigger.as_str())?,
                 attempt,
                 admitted_at: ctx.now_ms,
                 admit_seq: seq,
@@ -293,7 +294,7 @@ impl RunAdmission {
         trigger: JsonText,
         ctx: &AdmitContext,
     ) -> Result<Admission> {
-        self.current(tx, flow, id, trigger, "manual", ctx)
+        self.current(tx, flow, id, trigger, "manual", ctx, None)
     }
     pub fn admit_trigger(
         &self,
@@ -304,7 +305,7 @@ impl RunAdmission {
     ) -> Result<Admission> {
         self.batch(|tx| {
             fire(tx, || {
-                self.current(tx, flow, trigger_id, trigger, "manual", ctx)
+                self.current(tx, flow, trigger_id, trigger, "manual", ctx, None)
             })
         })
     }
@@ -319,7 +320,7 @@ impl RunAdmission {
                 return Ok(Admission::Duplicate { run_id: run.run_id });
             }
             let attempt: u32 = tx.query_row("SELECT COALESCE(MAX(attempt),0)+1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2", params![run.flow_id, run.trigger_id], |r| r.get(0))?;
-            self.current_attempt(tx, &run.flow_id, &run.trigger_id, JsonText::new(run.trigger.to_string()).map_err(|e| CoreError::Invalid(e.to_string()))?, &run.trigger_kind, ctx, Some(attempt))
+            self.current_attempt(tx, &run.flow_id, &run.trigger_id, JsonText::new(run.trigger.to_string()).map_err(|e| CoreError::Invalid(e.to_string()))?, &run.trigger_kind, ctx, Some(attempt), None)
         })
     }
 
@@ -433,7 +434,15 @@ impl RunAdmission {
             return Ok(());
         }
         events::offer_with(tx, flow, notice, ctx, report, |trigger| {
-            self.current(tx, flow, &notice.trigger_id(), trigger, "event", ctx)
+            self.current(
+                tx,
+                flow,
+                &notice.trigger_id(),
+                trigger,
+                "event",
+                ctx,
+                Some(&approved),
+            )
         })
     }
 
@@ -560,7 +569,7 @@ impl RunAdmission {
             &blocked,
             fire_error,
             |flow, trigger_id, trigger| {
-                self.current(tx, flow, trigger_id, trigger, "schedule", ctx)
+                self.current(tx, flow, trigger_id, trigger, "schedule", ctx, None)
             },
         )? {
             let fire = match outcome {
@@ -641,7 +650,7 @@ impl RunAdmission {
                             events::count_stale_drop(tx, &flow)?;
                             return Ok(None);
                         }
-                        self.current(tx, &flow, &notice.trigger_id(), notice.trigger()?, "event", ctx).map(Some)
+                        self.current(tx, &flow, &notice.trigger_id(), notice.trigger()?, "event", ctx, approved.as_ref()).map(Some)
                     });
                     let state = match outcome {
                         Ok(Some(Admission::Admitted { .. })) => { admitted += 1; "admitted" }

@@ -1676,7 +1676,15 @@ pub struct Approved {
     pub manifest: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a flow's approval was read, with its script and manifest.
+    pub(crate) static APPROVAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn approved(conn: &Connection, flow_id: &str) -> Result<Option<Approved>> {
+    #[cfg(test)]
+    APPROVAL_READS.with(|reads| reads.set(reads.get() + 1));
     if let Some(approved) = crate::packages::approved(conn, flow_id)? {
         return Ok(Some(approved));
     }

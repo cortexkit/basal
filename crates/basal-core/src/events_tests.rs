@@ -332,6 +332,36 @@ fn notices_nobody_waits_for_look_up_no_flow() {
     assert_eq!(counts(), (1, 20));
 }
 
+/// An offered event reads the flow's approval, script included, once, also when
+/// it starts a run, and admission parses a manifest it knows no more.
+#[test]
+fn an_admitted_event_reads_its_approval_once() {
+    let reads = || install::APPROVAL_READS.with(|reads| reads.replace(0));
+    let parses = || crate::admission::MANIFEST_PARSES.with(|parses| parses.replace(0));
+    let f = Fixture::new(3);
+    let flows = 4;
+    for n in 0..flows {
+        f.approve(&format!("flow-{n}"));
+    }
+    f.rt.admit_events(&[notice(0)]).unwrap();
+    reads();
+    parses();
+    let report = f.rt.admit_events(&[notice(1), notice(2)]).unwrap();
+    assert_eq!(report.admitted, 2 * flows);
+    assert_eq!(reads(), 2 * flows);
+    // Usually none. Other tests share what admission keeps, and can push a
+    // manifest out of it between the two batches.
+    assert!(parses() <= flows);
+
+    // The same for an event that waited until the flow could take it.
+    let report = f.rt.admit_events(&[notice(3)]).unwrap();
+    assert_eq!((report.admitted, report.queued), (0, flows));
+    f.rt.config.clock.set(1_000 + 60 * 60 * 1_000);
+    reads();
+    assert_eq!(f.rt.drain_event_backlog().unwrap(), flows);
+    assert_eq!(reads(), flows);
+}
+
 /// Every way a flow starts or stops waiting for an event is seen by the next
 /// notice.
 #[test]
