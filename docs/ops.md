@@ -353,7 +353,9 @@ filed unchanged. Approving a version that declares secrets requires a card grant
 An unavailable vault or Cingulate returns `consent_unavailable` with
 `detail.retryable: true`; install again to retry. If the card may have reached
 Cingulate, retrying sends the exact same attempt and prepared statements until
-those statements end. A grant accepted on time still approves the matched version
+those statements end. That retry is refused `consent_unavailable` too as long as
+Basal hasn't read Cingulate's answers once since it started, because the person
+may have answered the card already. A grant accepted on time still approves the matched version
 if its answer arrives late. A definitely unsent, expired or refused attempt
 ends, and so does an unconfirmed one whose statements have ended; the next flow
 attempt uses a new `install_id`. Basal does not retry
@@ -1536,7 +1538,8 @@ The selected path is committed before sending, including requests whose replies
 may be lost. A card never changes paths. Updates use its original provider and
 `dedup_key`. Withdrawals use the original provider and current card id. If a slow reply
 brings an install card's id only after Basal has ended that attempt, Basal
-withdraws the card then. Cingulate refreshes identical content in place,
+withdraws the card then. If the attempt got its answer under another id meanwhile,
+Basal withdraws the second card and keeps the answer. Cingulate refreshes identical content in place,
 but changed content replaces the pending card with a new id. Basal records that
 replacement id and rejects answers to older bodies or known superseded ids. If a
 replacement request reply is lost, an answer can supply the new id only for an
@@ -1562,7 +1565,17 @@ wake. The pointer carries no answer and does not advance the saved cursor.
 Basal applies each answer durably and idempotently before
 acknowledging it on its own provider. An answer to an install card counts only
 if it names the card's id at the provider. While that id isn't known here, because
-the reply to the last send got lost, the card's `dedup_key` is enough. The feed uses `consent.answers`
+the reply to the last send got lost, the card's `dedup_key` is enough.
+
+A card may already be with its provider although Basal has no reply: the reply got
+lost, Basal stopped while it was sending, or an older copy of Basal's store was
+put back. The provider finds such a card by its `dedup_key` only while the card is
+open. So Basal sends it again, or replaces it, only after it has read that
+provider's answers to their end once since it started. An answer that was already
+given then settles the card, and the person isn't asked twice. A new card doesn't
+wait for that.
+
+The feed uses `consent.answers`
 continuations and a durable cursor, then `consent.ack` through the fully
 processed page, including empty final pages that cover withdrawals. A failed
 apply keeps the page unacknowledged; a failed ack is retried even after the
@@ -1572,7 +1585,10 @@ card is open there again. If a provider answers with a lower cursor than the
 one stored here, its store has gone back, for example after an update was
 undone. Basal then stores the start of the feed as its cursor, logs one warning
 and reads from there, so an answer it hasn't applied before isn't missed even if
-that read fails or Basal stops. An ack of the higher cursor is not sent, because
+that read fails or Basal stops. The provider's older store may also lack cards
+that Basal has filed since. So the same write marks every card of that provider
+that is still open in Basal's store, and once the answers have been read to their
+end again, Basal sends each of them once more. The provider keeps a card that it still has. An ack of the higher cursor is not sent, because
 the provider would take it for answers that Basal hasn't read. Retention tombstones close only their matching owned card
 and never apply a choice.
 
@@ -1642,7 +1658,8 @@ full UTC date and time, so refusals on different days are distinguishable.
 polling for that grant, and the flow counts as switched off by the operator from then
 on: the stop moves with the agent, an update or an ensure keeps it, and only the
 operator's `flow.enable` lifts it. An answer that an earlier build took counts in the
-same way from the next start on. Expiry or silence applies neither choice and keeps
+same way from the next start on, and for an agent that is being moved or is
+archived then, once that ends. Expiry or silence applies neither choice and keeps
 background polling. Once the grant returns, basal marks the card stale and
 durably queues withdrawal on the card's raising provider (`consent.withdraw`),
 retrying while that provider is unavailable. An
@@ -1734,7 +1751,9 @@ names on each item.
   replacing a tombstone of the agent here. A template instance that was
   replaced and isn't in the cut can be started again with the same values. It
   then begins a new lifetime at once, or paused if a person had switched it
-  off. In the same way `flow.instance.ensure` brings back a copy of a package.
+  off. In the same way `flow.instance.ensure` brings back a copy of a package,
+  and a copy from the Catalog once it is approved again. A copy that an earlier
+  build brought back switched off runs again from the next start on.
   Against live flows of the agent
   here, such a cut is a fork: `diverged` answers `advanced` (it reads the
   cut only in that case, and answers `cut_not_ready` while it can't), and

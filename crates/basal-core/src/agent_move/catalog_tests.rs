@@ -426,6 +426,99 @@ fn turned_off_copy_moves_back_with_its_kv_epoch_and_next_admission_keeps_values(
     );
 }
 
+const COPY_STATE: &str =
+    "SELECT f.state||':'||COALESCE(f.disabled_by,'-')||':'||f.removed||':'||s.state
+     FROM flows f JOIN schedules s USING(flow_id)";
+
+/// Moves the agent away and back with a cut that carries nothing.
+fn come_back_with_nothing(rt: &Runtime) {
+    cut(rt, CUT);
+    leave(rt, CUT);
+    let nothing = Staged {
+        agent: AGENT.into(),
+        cut_id: BACK.into(),
+        counts: Default::default(),
+        records: Vec::new(),
+    };
+    receive(rt, &nothing);
+    assert_eq!(
+        text(rt, "SELECT removed_by FROM flows"),
+        [REPLACED],
+        "only the row of the flow is left"
+    );
+}
+
+#[test]
+fn a_copy_that_a_move_back_did_not_bring_runs_again_once_it_is_approved() {
+    for (stopped, after) in [
+        (false, "enabled:-:0:active"),
+        (true, "disabled:operator:operator:0:disabled"),
+    ] {
+        let f = runtime();
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        approve(rt, 1, false);
+        if stopped {
+            let operator = crate::Actor::Operator("operator".into());
+            rt.disable_flow(&instance_id(PACKAGE, AGENT), &operator, "paused")
+                .unwrap();
+        }
+        come_back_with_nothing(rt);
+
+        approve(rt, 5, false);
+        assert_eq!(text(rt, COPY_STATE), [after]);
+    }
+}
+
+/// An earlier build approved such a copy again without lifting the stop that the
+/// move had given it.
+#[test]
+fn the_start_lifts_the_stop_that_a_move_left_on_a_copy_that_is_back() {
+    const LEFT: &str = "disabled:move:0:disabled";
+    const RUNS: &str = "enabled:-:0:active";
+    for (change, after) in [
+        ("", RUNS),
+        (
+            "UPDATE flows SET disabled_by='operator:operator'",
+            "disabled:operator:operator:0:disabled",
+        ),
+        (
+            "UPDATE flows SET disabled_reason='moved_pending_approval'",
+            LEFT,
+        ),
+        (
+            "INSERT INTO agent_move_holds(agent_id,kind,cut_id,at) SELECT owner,'frozen','cut',1 FROM flows",
+            LEFT,
+        ),
+        (
+            "INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
+             SELECT flow_id,owner,'cut',1,zeroblob(32),'{}',1 FROM flows",
+            LEFT,
+        ),
+    ] {
+        let f = runtime();
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        approve(rt, 1, false);
+        rt.store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "UPDATE flows SET state='disabled',disabled_by='move',
+                         disabled_reason='replaced_by_move',disabled_at=1;
+                     UPDATE schedules SET state='disabled';",
+                )?;
+                Ok(tx.execute_batch(change)?)
+            })
+            .unwrap();
+        rt.lift_replaced_after_update().unwrap();
+        assert_eq!(text(rt, COPY_STATE), [after], "{change}");
+
+        let writes = rt.store().write_transactions_for_test();
+        rt.lift_replaced_after_update().unwrap();
+        assert_eq!(rt.store().write_transactions_for_test(), writes);
+    }
+}
+
 /// "Keep disabled" on the card about a lost permission is a stop by the person,
 /// which the copy takes along. The permission itself belongs to one computer.
 #[test]
@@ -779,6 +872,10 @@ fn ending_a_hold_does_not_refile_a_declined_update_but_reserves_a_missed_one() {
 const ATTEMPTS: &str = "SELECT count(*) FROM catalog_copy_cards";
 const OPEN: &str = "SELECT count(*) FROM catalog_copy_cards WHERE state='pending'";
 
+/// The declines announced to Agent Coordination.
+const DECLINES: &str = "SELECT count(*) FROM outbox WHERE kind='flow_copy_changed.v1'
+    AND json_extract(body,'$.state')='declined'";
+
 fn end_hold(rt: &Runtime) {
     rt.store().write(|tx| lift(tx, AGENT, CUT, 2000)).unwrap();
 }
@@ -815,14 +912,51 @@ fn a_card_that_ended_during_a_hold_is_asked_again_once_unless_it_was_declined() 
             rt.recover_unprepared_install_attempts().unwrap();
             assert_eq!(count(rt, ATTEMPTS), attempts);
 
+            assert_eq!(count(rt, DECLINES), 0);
+
             end_hold(rt);
             assert_eq!(count(rt, OPEN), renewed, "{state}, update: {update}");
+            // Agent Coordination asks for a first use only, not for an update.
+            let announced = i64::from(state == "declined" && !update);
+            assert_eq!(count(rt, DECLINES), announced);
             rt.recover_unprepared_install_attempts().unwrap();
             assert_eq!(count(rt, ATTEMPTS), attempts + renewed);
+            assert_eq!(count(rt, DECLINES), announced);
+            if announced == 1 {
+                let reply = ensure(rt, 1).unwrap();
+                assert_eq!(reply["state"], "declined");
+                assert_eq!(reply["card_id"], card.as_str());
+            }
             let target = "SELECT version FROM catalog_copy_cards ORDER BY rowid DESC LIMIT 1";
             assert_eq!(count(rt, target), if update { 2 } else { 1 });
         }
     }
+}
+
+/// An earlier version ended the hold without telling Agent Coordination.
+#[test]
+fn the_start_announces_a_decline_that_the_end_of_a_hold_left_out() {
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    let card = pending(rt, 1);
+    let decline = filed(rt, &card, InstallChoice::Declined, false);
+    cut(rt, CUT);
+    answer(rt, &decline);
+    rt.store()
+        .write(|tx| {
+            tx.execute("DELETE FROM agent_move_holds", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ensure(rt, 1).unwrap()["state"], "pending");
+    for _ in 0..2 {
+        rt.recover_unprepared_install_attempts().unwrap();
+        assert_eq!(count(rt, DECLINES), 1);
+    }
+    let declined = ensure(rt, 1).unwrap();
+    assert_eq!(declined["state"], "declined");
+    assert_eq!(declined["card_id"], card.as_str());
 }
 
 #[test]
@@ -845,6 +979,104 @@ fn a_version_installed_during_a_hold_is_asked_for_when_the_hold_ends() {
             "SELECT version FROM catalog_copy_cards WHERE state='pending'"
         ),
         2
+    );
+}
+
+#[test]
+fn a_refused_first_use_is_asked_again_for_a_version_installed_during_a_hold() {
+    for (version, open) in [(None, 0), (Some(2), 1)] {
+        let f = runtime();
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        pending(rt, 1);
+        rt.store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "UPDATE catalog_copy_cards SET state='refused',decided_at=1;
+                     UPDATE catalog_copies SET first_use_code='connect_ref_required';",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        cut(rt, CUT);
+        if let Some(version) = version {
+            roots(rt, 2, Some((version, 1, false)));
+        }
+        assert_eq!(count(rt, OPEN), 0);
+        end_hold(rt);
+        assert_eq!(count(rt, OPEN), open);
+        if open == 1 {
+            let target = "SELECT version FROM catalog_copy_cards WHERE state='pending'";
+            assert_eq!(count(rt, target), 2);
+        }
+    }
+}
+
+/// After an older store was put back, a card counts as uncertain until it has been
+/// sent again, but its id is known. While the agent is held it isn't sent again.
+#[test]
+fn a_card_that_waits_to_be_sent_again_is_withdrawn_when_it_ends() {
+    const WITHDRAWN: &str = "SELECT elicitation_id FROM decision_withdrawals";
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    let card = pending(rt, 1);
+    filed(rt, &card, InstallChoice::Approved, false);
+    rt.store()
+        .write(|tx| {
+            tx.execute("UPDATE catalog_copy_cards SET send_result='unknown'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    cut(rt, CUT);
+    roots(rt, 2, Some((2, 1, false)));
+    assert_eq!(
+        text(rt, "SELECT state FROM catalog_copy_cards"),
+        ["superseded"]
+    );
+    assert_eq!(text(rt, WITHDRAWN), [card.as_str()]);
+
+    // An earlier build ended such a card without queuing its withdrawal. The
+    // start queues it then.
+    rt.store()
+        .write(|tx| {
+            tx.execute("DELETE FROM decision_withdrawals", [])?;
+            Ok(())
+        })
+        .unwrap();
+    rt.recover_unprepared_install_attempts().unwrap();
+    assert_eq!(text(rt, WITHDRAWN), [card.as_str()]);
+}
+
+/// The person would otherwise see an approval that changes nothing.
+#[test]
+fn an_update_that_the_catalog_took_back_during_a_hold_is_withdrawn() {
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    approve(rt, 1, false);
+    roots(rt, 2, Some((2, 1, true)));
+    let card = text(
+        rt,
+        "SELECT card_id FROM catalog_copy_cards WHERE state='pending'",
+    )
+    .remove(0);
+    filed(rt, &card, InstallChoice::Approved, false);
+    cut(rt, CUT);
+    roots(rt, 3, Some((1, 1, false)));
+    assert_eq!(count(rt, OPEN), 1);
+    end_hold(rt);
+    assert_eq!(count(rt, OPEN), 0);
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM catalog_copies WHERE version=1 AND update_version IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        text(rt, "SELECT elicitation_id FROM decision_withdrawals"),
+        [card]
     );
 }
 

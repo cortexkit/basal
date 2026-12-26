@@ -385,7 +385,8 @@ impl Transport for CardPeer {
                 self.answer_reads.fetch_add(1, Ordering::Relaxed);
                 let since = params["since"].as_u64().unwrap() as usize;
                 let answers = self.answers.lock().unwrap();
-                Ok(json!({"records":&answers[since..],"cursor":answers.len()}))
+                let unread = &answers[since.min(answers.len())..];
+                Ok(json!({"records":unread,"cursor":answers.len()}))
             }
             ("cingulate", "consent.ack") => Ok(json!({"ok":true})),
             _ => panic!("unexpected call {module}/{method}"),
@@ -2722,6 +2723,8 @@ fn catalog_copy_card_cut_off_while_being_sent_is_sent_again_unchanged() {
         let consent = Arc::new(CoreConsent::new(peer.clone()));
         let mut f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
         let pending = ensure(&f.module, ensure_params(1)).unwrap();
+        wait_for(|| !peer.requests.lock().unwrap().is_empty());
+        consent.poll_once().unwrap();
         let card = filed(&f.module, &pending);
         if restart {
             // What a stop between marking the send and its reply leaves.
@@ -2737,6 +2740,7 @@ fn catalog_copy_card_cut_off_while_being_sent_is_sent_again_unchanged() {
                 })
                 .unwrap();
             f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+            consent.poll_once().unwrap();
             assert_eq!(filed(&f.module, &pending), card);
         }
         assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
@@ -2752,6 +2756,127 @@ fn catalog_copy_card_cut_off_while_being_sent_is_sent_again_unchanged() {
         consent.poll_once().unwrap();
         assert_eq!(read_state(&f.module, card).0, "approved");
     }
+}
+
+fn wait_until_unknown(module: &Module) {
+    wait_for(|| {
+        module
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT send_result IS 'unknown' AND sending=0 FROM catalog_copy_cards",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    });
+}
+
+/// Approvals finds a card by its key only while the card is open. Sending it
+/// again first would ask the person twice, and lose the answer.
+#[test]
+fn an_answer_to_a_card_whose_reply_got_lost_is_read_before_the_card_is_sent_again() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    peer.lose_reply.store(1, Ordering::Release);
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent, Arc::new(MockHost::new()), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = pending["card_id"].as_str().unwrap();
+    wait_until_unknown(&f.module);
+    peer.answer(1, Some("approve"));
+
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    wait_for(|| f.module.catalog_filer_passes() >= 1);
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    let passes = f.module.catalog_filer_passes();
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, card).0, "approved");
+    // The end of the read wakes the filer, which finds nothing to send.
+    wait_for(|| f.module.catalog_filer_passes() > passes);
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_second_card_is_withdrawn_when_the_first_is_answered_while_it_is_sent_again() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    peer.lose_reply.store(1, Ordering::Release);
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = pending["card_id"].as_str().unwrap();
+    wait_until_unknown(&f.module);
+    let (person, reader) = (peer.clone(), consent.clone());
+    *peer.before_reply.lock().unwrap() = Some(Box::new(move || {
+        person.answer(1, Some("approve"));
+        reader.poll_once().unwrap();
+    }));
+    // No answer is there yet, so the card is sent again.
+    consent.poll_once().unwrap();
+    wait_for(|| !f.module.rt.decision_withdrawals_on().unwrap().is_empty());
+    assert_eq!(
+        f.module.rt.decision_withdrawals_on().unwrap(),
+        [(
+            basal_host::DecisionPath::Consent("cingulate".into()),
+            "card-2".into()
+        )]
+    );
+    assert_eq!(read_state(&f.module, card).0, "approved");
+    let answered: String = f
+        .module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT request_id FROM catalog_copy_cards", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(answered, "card-1");
+}
+
+/// After Approvals' store went back, its answers are read from their start. One
+/// of them can be older than this card, but carry the same key.
+#[test]
+fn an_old_answer_that_is_read_again_does_not_settle_a_newer_card() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    filed(&f.module, &ensure(&f.module, ensure_params(1)).unwrap());
+    // An older store that was put back doesn't know the first card.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("DELETE FROM catalog_copy_cards", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let pending = ensure(&f.module, ensure_params(2)).unwrap();
+    let card = filed(&f.module, &pending);
+    peer.answer(1, Some("approve"));
+    peer.answer(1, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, card).0, "pending");
+
+    peer.answers.lock().unwrap().pop();
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, card).0, "pending");
+    // Approvals may lack the card, so it is sent once more.
+    wait_for(|| peer.requests.lock().unwrap().len() == 3 && read_state(&f.module, card).2);
+    peer.answer(3, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, card).0, "approved");
 }
 
 #[test]
@@ -2793,7 +2918,7 @@ fn catalog_copy_card_never_confirmed_before_its_statements_expire_starts_a_new_a
     let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
     peer.lose_reply.store(usize::MAX, Ordering::Release);
     let consent = Arc::new(CoreConsent::new(peer.clone()));
-    let f = reopen(f, consent, host.clone(), false);
+    let f = reopen(f, consent.clone(), host.clone(), false);
     let pending = ensure(&f.module, ensure_params(1)).unwrap();
     let card = pending["card_id"].as_str().unwrap();
     let old = read_state(&f.module, card).1;
@@ -2802,6 +2927,7 @@ fn catalog_copy_card_never_confirmed_before_its_statements_expire_starts_a_new_a
 
     peer.expires_at_ms.store(240_000, Ordering::Release);
     f.module.rt.config().clock.set(120_000);
+    consent.poll_once().unwrap();
     wait_for(|| read_state(&f.module, card).0 == "withdrawn");
     peer.lose_reply.store(0, Ordering::Release);
     only_revokes(&f.module, &host, &[&old]);

@@ -561,6 +561,7 @@ impl Runtime {
                 "removed runs are still closing during startup".into(),
             ));
         }
+        rt.lift_replaced_after_update()?;
         crate::packages::catalog_copies::reconcile_schedules_at_startup(&rt)?;
         rt.follow_zone_data()?;
         rt.keep_disabled_after_update()?;

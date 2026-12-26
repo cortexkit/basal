@@ -501,20 +501,25 @@ pub(crate) fn settle_local_hold(
         identity::end_catalog_flows(tx, agent, now)?;
         return Ok(());
     }
+    // A new version below must not turn on a flow that the person keeps off.
+    crate::grant_loss::keep_disabled(tx, Some(agent), now)?;
     // Reconcile only serving copies that missed a replacement. A decline
     // clears update_version, so the latest attempt for the target also has
     // to be checked before interpreting a version mismatch as missed work.
+    // A copy that waits for the approval of another version than the installed
+    // one missed something too. The Catalog can have gone back to the version
+    // that the copy runs, and then nothing but this ends the card.
     let flows = tx
         .prepare(
             "SELECT c.flow_id FROM catalog_copies c JOIN catalog_installs i USING(package)
          JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
          WHERE c.agent_id=?1 AND i.installed=1 AND i.revoked_at IS NULL
-         AND c.version<>i.version AND c.update_version IS NOT i.version AND c.intent='on'
-         AND f.removed=0 AND f.approved_version=c.version AND c.removed_by IS NULL
+         AND c.intent='on' AND f.removed=0 AND f.approved_version=c.version AND c.removed_by IS NULL
          AND c.detach_deferred IS NULL AND c.detach_generation IS NULL
-         AND COALESCE((SELECT a.state FROM catalog_copy_cards a WHERE a.flow_id=c.flow_id
-             AND a.origin='update' AND a.version=i.version AND a.code_hash=i.code_hash
-             AND a.intent_seq=c.intent_seq ORDER BY a.attempt DESC LIMIT 1),'')<>'declined'
+         AND (c.update_version<>i.version OR (c.version<>i.version AND c.update_version IS NULL
+             AND COALESCE((SELECT a.state FROM catalog_copy_cards a WHERE a.flow_id=c.flow_id
+                 AND a.origin='update' AND a.version=i.version AND a.code_hash=i.code_hash
+                 AND a.intent_seq=c.intent_seq ORDER BY a.attempt DESC LIMIT 1),'')<>'declined'))
          ORDER BY c.flow_id",
         )?
         .query_map([agent], |row| row.get::<_, String>(0))?
@@ -523,7 +528,41 @@ pub(crate) fn settle_local_hold(
         reconcile_copy_version(tx, &flow, now, schedule)?;
     }
     catalog_copy_cards::recover(tx, Some(agent), now)?;
-    ask_again(tx, Some(agent), now)
+    ask_again(tx, Some(agent), now)?;
+    announce_missed_declines(tx, Some(agent), now)
+}
+
+/// Tell Agent Coordination about each first use that the person declined while
+/// the agent was archived or moving. The end of a hold does this for its agent.
+/// The start does it for every agent without a hold, because an earlier version
+/// ended the card without telling. `declined_card_id` shows whether a decline
+/// was announced, so each one is announced once.
+pub(crate) fn announce_missed_declines(
+    tx: &Transaction<'_>,
+    only_agent: Option<&str>,
+    now: i64,
+) -> crate::Result<()> {
+    let cards = tx
+        .prepare(
+            "SELECT a.card_id FROM catalog_copies c
+             JOIN catalog_copy_cards a ON a.rowid=(SELECT MAX(n.rowid) FROM catalog_copy_cards n
+                 WHERE n.flow_id=c.flow_id AND n.intent_seq=c.intent_seq)
+             WHERE (?1 IS NULL OR c.agent_id=?1) AND c.intent='on' AND c.removed_by IS NULL
+               AND c.detach_deferred IS NULL AND c.detach_generation IS NULL
+               AND a.state='declined' AND a.origin<>'update'
+               AND c.declined_card_id IS NOT a.card_id
+               AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.flow_id=c.flow_id AND f.package=c.package
+                   AND f.owner=c.agent_id AND f.removed=0 AND f.approved_version=c.version)
+               AND NOT EXISTS (SELECT 1 FROM agent_move_holds h WHERE h.agent_id=c.agent_id)
+               AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
+             ORDER BY c.flow_id",
+        )?
+        .query_map([only_agent], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for card in cards {
+        catalog_copy_cards::announce_first_use_decline(tx, &card, now)?;
+    }
+    Ok(())
 }
 
 /// Ask once more about each copy that is still wanted and whose last card ended
@@ -544,6 +583,9 @@ pub(crate) fn ask_again(
     // The row id tells the last attempt even if the clock was put back.
     // A superseded card has a successor or isn't wanted any more. Only a new
     // version that was installed during a hold leaves one without a successor.
+    // A refused first use is asked again only for another version, which may not
+    // have what it was refused for. If the agent is neither archived nor moving
+    // when that version is installed, `replace_first_use` asks at once.
     let copies = tx
         .prepare(
             "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update'
@@ -557,6 +599,7 @@ pub(crate) fn ask_again(
                AND c.detach_deferred IS NULL AND c.detach_generation IS NULL
                AND (a.state IN ('withdrawn','stale')
                     OR (a.state='superseded' AND ?1 IS NOT NULL)
+                    OR (a.state='refused' AND a.version<>i.version AND ?1 IS NOT NULL)
                     OR (a.state='expired' AND a.had_statements=1))
                AND CASE WHEN f.flow_id IS NULL THEN a.origin<>'update'
                    ELSE a.origin='update' AND a.version=i.version

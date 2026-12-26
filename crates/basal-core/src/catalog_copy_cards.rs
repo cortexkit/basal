@@ -100,29 +100,44 @@ impl Runtime {
 
     /// The vault honours a prepared statement only until its expiry, so a
     /// request that has not reached Approvals by then can no longer be
-    /// approved. End such attempts and reserve new ones in their place.
-    pub fn replace_expired_catalog_attempts(&self) -> Result<()> {
-        const EXPIRED: &str = "SELECT card_id FROM catalog_copy_cards
+    /// approved. End such attempts and reserve new ones in their place. If the
+    /// request may have arrived, the person can have answered it in time, so it
+    /// is replaced only once `answers_read` says that the answers of its provider
+    /// have been read.
+    pub fn replace_expired_catalog_attempts(
+        &self,
+        answers_read: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        const EXPIRED: &str = "FROM catalog_copy_cards
              WHERE state='pending' AND request IS NOT NULL AND send_result IS NOT 'filed'
                AND statements_expires_at_ms<=?1";
         let now = self.config().clock.now_ms();
-        let any = self.store().read(|conn| {
-            Ok(
-                conn.query_row(&format!("SELECT EXISTS({EXPIRED})"), [now], |r| {
-                    r.get::<_, bool>(0)
-                })?,
-            )
+        let mut expired = self.store().read(|conn| {
+            Ok(conn
+                .prepare(&format!(
+                    "SELECT card_id,CASE WHEN {} THEN provider END {EXPIRED}",
+                    cards::ARRIVAL_UNKNOWN
+                ))?
+                .query_map([now], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        if !any {
+        expired.retain(|(_, provider)| provider.as_deref().is_none_or(&answers_read));
+        if expired.is_empty() {
             return Ok(());
         }
         self.store().write(|tx| {
-            let ids = tx
-                .prepare(EXPIRED)?
-                .query_map([now], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for id in ids {
-                replace_attempt(tx, &id, now)?;
+            for (id, _) in &expired {
+                // An answer can have settled it since.
+                let open: bool = tx.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 {EXPIRED} AND card_id=?2)"),
+                    params![now, id],
+                    |r| r.get(0),
+                )?;
+                if open {
+                    replace_attempt(tx, id, now)?;
+                }
             }
             Ok(())
         })?;
@@ -275,7 +290,7 @@ pub(crate) fn finish(
 ) -> Result<()> {
     // A stale catalog attempt is discovered while applying a provider answer.
     if matches!(state, "superseded" | "withdrawn") {
-        cards::enqueue_filed_withdrawals(
+        cards::enqueue_withdrawals(
             tx,
             InstallKind::CatalogCopy,
             "card_id=?1 AND state='pending'",
@@ -319,8 +334,7 @@ pub(crate) fn expire_retained(
 ) -> Result<bool> {
     let id: Option<String> = tx
         .query_row(
-            "SELECT card_id FROM catalog_copy_cards WHERE provider=?1
-        AND request_id=?2 AND send_result='filed'",
+            "SELECT card_id FROM catalog_copy_cards WHERE provider=?1 AND request_id=?2",
             params![provider, elicitation_id],
             |r| r.get(0),
         )
@@ -562,7 +576,8 @@ impl Runtime {
                 // The rows of a copy stay as they are while its agent is
                 // archived or moving, so an approval has no effect then. When
                 // that ends, `ask_again` files a new card unless the person has
-                // declined this one.
+                // declined this one, and `announce_missed_declines` tells
+                // Agent Coordination about the decline.
                 let state = match choice {
                     InstallChoice::Approved => "stale",
                     InstallChoice::Declined => "declined",
@@ -605,21 +620,7 @@ impl Runtime {
                     if copy.origin == "update" {
                         tx.execute("UPDATE catalog_copies SET update_version=NULL,update_code=NULL WHERE flow_id=?1", [&card.flow_id])?;
                     } else {
-                        tx.execute("UPDATE catalog_copies SET declined_card_id=?2,declined_generation=COALESCE(?3,
-                            (SELECT generation FROM catalog_ensure_generations WHERE package=?4 AND agent_id=?5)) WHERE flow_id=?1",
-                             params![card.flow_id,card.card_id,copy.ensure_generation,copy.package,card.author])?;
-                        enqueue_copy_changed(
-                            tx,
-                            &card.flow_id,
-                            CopyState::Declined(&card.card_id),
-                            now,
-                        )?;
-                        crate::packages::catalog_copies::cache_decline_seq(
-                            tx,
-                            &copy.package,
-                            &card.author,
-                            &card.flow_id,
-                        )?;
+                        announce_first_use_decline(tx, &card.card_id, now)?;
                     }
                     finish(tx, &card, "declined", None, now)
                 }
@@ -684,6 +685,30 @@ impl Runtime {
     }
 }
 
+/// Tell Agent Coordination that the person has declined the first use that this
+/// card asks for. From now on, a repeat of the ensure that reserved the card is
+/// answered with `declined`. While the agent is archived or moving, the rows of
+/// its copies must not change, so this waits until that ends.
+pub(crate) fn announce_first_use_decline(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    now: i64,
+) -> Result<()> {
+    let (flow, package, agent): (String, String, String) = tx.query_row(
+        "UPDATE catalog_copies SET declined_card_id=?1,declined_generation=COALESCE(
+             (SELECT ensure_generation FROM catalog_copy_cards WHERE card_id=?1),
+             (SELECT g.generation FROM catalog_ensure_generations g
+              WHERE g.package=catalog_copies.package AND g.agent_id=catalog_copies.agent_id))
+         WHERE flow_id=(SELECT flow_id FROM catalog_copy_cards WHERE card_id=?1)
+         RETURNING flow_id,package,agent_id",
+        [card_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    enqueue_copy_changed(tx, &flow, CopyState::Declined(card_id), now)?;
+    crate::packages::catalog_copies::cache_decline_seq(tx, &package, &agent, &flow)?;
+    Ok(())
+}
+
 enum ApplyError {
     Store(CoreError),
     Identity(identity::Refusal),
@@ -701,7 +726,6 @@ struct Target {
     previous: Option<u32>,
     manifest: String,
     requested_at: i64,
-    ensure_generation: Option<i64>,
     install_id: String,
     had_statements: bool,
 }
@@ -711,7 +735,7 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
         .query_row(
             &format!(
                 "SELECT c.package,a.origin,c.version,i.manifest,a.created_at,
-             a.ensure_generation,a.install_id,a.had_statements
+             a.install_id,a.had_statements
             {CURRENT} AND a.card_id=?1"
             ),
             [&card.card_id],
@@ -722,9 +746,8 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
                     previous: r.get(2)?,
                     manifest: r.get(3)?,
                     requested_at: r.get(4)?,
-                    ensure_generation: r.get(5)?,
-                    install_id: r.get(6)?,
-                    had_statements: r.get(7)?,
+                    install_id: r.get(5)?,
+                    had_statements: r.get(6)?,
                 })
             },
         )
@@ -862,11 +885,14 @@ pub(crate) fn serve(
         [copy.flow],
         |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
     ).optional()?;
-    let was_live = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND removed=0)",
-        [copy.flow],
-        |r| r.get::<_, bool>(0),
-    )?;
+    let (was_live, replaced) = tx
+        .query_row(
+            "SELECT removed=0,removed_by IS ?2 FROM flows WHERE flow_id=?1",
+            [copy.flow, crate::agent_move::REPLACED],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
     let made_by = crate::packages::InstanceMaker::Module {
         module: basal_host::core_identity::CORE_MODULE,
     }
@@ -878,6 +904,11 @@ pub(crate) fn serve(
          params![copy.flow,copy.agent,version,now,copy.package,made_by])?;
     if !was_live {
         crate::events::refuse_waiting(tx, copy.flow)?;
+    }
+    if replaced {
+        // A move back can bring no copy of a package that ran here before. The
+        // stop that the move gave the flow ends now that the copy is approved.
+        crate::agent_move::lift_replaced(tx, copy.flow)?;
     }
     let (card, approved_via, had_statements) = match copy.approval {
         CopyApproval::Card(id, had_statements) => (Some(id), None, had_statements),

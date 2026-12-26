@@ -469,12 +469,14 @@ fn a_feed_that_went_back_is_read_once_from_its_start() {
     });
     let consent = CoreConsent::new(feed.clone());
     consent.attach(Arc::new(Position(feed.clone())));
+    assert!(!consent.answers_read(&cingulate()));
 
     // An answer of the page can't be applied. The owed ack of the old position
     // isn't sent: the provider would take 40 as an ack of answer 39.
     assert!(consent.poll_once().is_err());
     assert_eq!(*feed.stored.lock().unwrap(), 0);
     assert!(feed.acks.lock().unwrap().is_empty());
+    assert!(!consent.answers_read(&cingulate()));
 
     // By the next poll the provider counts as far as before it went back.
     feed.highest.store(40, Ordering::Release);
@@ -484,8 +486,39 @@ fn a_feed_that_went_back_is_read_once_from_its_start() {
     assert_eq!(*feed.reads.lock().unwrap(), [40, 0, 0]);
     assert_eq!(*feed.acks.lock().unwrap(), [40]);
 
+    assert!(consent.answers_read(&cingulate()));
     consent.poll_once().unwrap();
     assert_eq!(feed.reads.lock().unwrap()[3..], [40]);
+
+    // The provider goes back again, and the first read after it fails.
+    *feed.stored.lock().unwrap() = 41;
+    feed.acks.lock().unwrap().clear();
+    feed.store_fails.store(true, Ordering::Release);
+    assert!(consent.poll_once().is_err());
+    assert!(!consent.answers_read(&cingulate()));
+    consent.poll_once().unwrap();
+    assert!(consent.answers_read(&cingulate()));
+    consent.attach(Arc::new(Position(feed.clone())));
+    assert!(!consent.answers_read(&cingulate()), "a new start");
+}
+
+/// Whoever waits for the answers of a path orders their read, even if the owner
+/// has no open card there that a poll would look for.
+#[test]
+fn a_read_that_is_ordered_happens_without_an_open_card() {
+    let (wire, sink, _rx) = setup(false, false);
+    let consent = CoreConsent::new(wire.clone());
+    consent.attach(sink);
+    consent.poll_once().unwrap();
+    assert_eq!(questions(&wire), 0);
+    let seen = consent.raised_epoch();
+    assert!(!consent.answers_read(&cingulate()));
+    assert_ne!(consent.raised_epoch(), seen);
+    assert!(!consent.answers_read(&cingulate()));
+    assert_eq!(consent.raised_epoch(), seen.wrapping_add(1), "one wake");
+    consent.poll_once().unwrap();
+    assert_eq!(questions(&wire), 1);
+    assert!(consent.answers_read(&cingulate()));
 }
 
 /// Goes back again on the page after its first one.

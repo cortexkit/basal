@@ -848,6 +848,9 @@ struct State {
     /// last card closed, until a page is fully applied and acknowledged.
     retries: Mutex<BTreeSet<DecisionPath>>,
     settled_paths: Mutex<BTreeSet<DecisionPath>>,
+    /// Paths whose answers have been read to their end since the sink was
+    /// attached, and since their provider's store last went back.
+    read: Mutex<BTreeSet<DecisionPath>>,
     poll_lock: Mutex<()>,
     #[cfg(test)]
     waiting: Mutex<polling_tests::Waiting>,
@@ -967,6 +970,7 @@ impl CoreConsent {
                 cond: Condvar::new(),
                 retries: Mutex::new(BTreeSet::new()),
                 settled_paths: Mutex::new(BTreeSet::new()),
+                read: Mutex::new(BTreeSet::new()),
                 poll_lock: Mutex::new(()),
                 #[cfg(test)]
                 waiting: Mutex::default(),
@@ -1098,11 +1102,22 @@ fn poll(state: &State, paths: &[DecisionPath]) -> Result<(), ConsentError> {
         let DecisionPath::Consent(provider) = &path;
         match poll_consent_pages(state, sink.as_ref(), &path, provider) {
             Ok(()) => {
+                // Enter the path in `read` before it leaves `retries`. Whoever
+                // asks in between then finds it in one of the two and doesn't
+                // order a second read.
+                let first = state
+                    .read
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(path.clone());
                 state
                     .retries
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&path);
+                if first {
+                    sink.answers_read(&path);
+                }
             }
             Err(error) => {
                 problem.get_or_insert(error);
@@ -1249,6 +1264,13 @@ fn poll_consent_pages(
             // counts only for the exact card it names. A provider that goes back
             // twice in one poll would keep this loop going, so that is an error.
             went_back = true;
+            // The sink asks again now for the cards that the older store may
+            // not know. They wait until the answers in it have been read.
+            state
+                .read
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(path);
             sink.answers_went_back(path, since).map_err(sink_error)?;
             ack_owed = false;
             since = 0;
@@ -1651,8 +1673,40 @@ impl Consent for CoreConsent {
             .ok_or_else(|| WireError::Unreadable("install card reply has no elicitation id".into()))
     }
 
+    fn answers_read(&self, path: &DecisionPath) -> bool {
+        let read = || {
+            self.state
+                .read
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(path)
+        };
+        if read() {
+            return true;
+        }
+        // The poller reads a path of this set even if no card is open there,
+        // and until that succeeds. So it needs only one wake.
+        let ordered = self
+            .state
+            .retries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path.clone());
+        if ordered {
+            self.raised();
+        }
+        // A read can have ended since the first look, and the sink is told of
+        // that only once.
+        read()
+    }
+
     fn attach(&self, sink: Arc<dyn DecisionSink>) {
         *self.state.sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(sink);
+        self.state
+            .read
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         // With no open card nothing is started: no thread, no timer and no
         // page read. The first raised card starts the poller. A store error
         // starts it too, so the inventory is read again later.

@@ -50,6 +50,8 @@ const MOVED_PREFIX: &str = "moved:";
 /// without carrying it: the flow is gone, but not because the agent moved
 /// away.
 pub const REPLACED: &str = "moved:replaced";
+/// `disabled_reason` of the stop that such a flow gets.
+const REPLACED_REASON: &str = "replaced_by_move";
 
 /// A SQL condition on a row of `flows`: a person switched the flow off. A move
 /// keeps that when it stops the flow itself, because the agent can start the
@@ -1348,7 +1350,7 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
         "DELETE FROM instance_revocations WHERE flow_id=?1",
         [flow_id],
     )?;
-    crate::cards::enqueue_filed_withdrawals(
+    crate::cards::enqueue_withdrawals(
         tx,
         basal_host::consent::InstallKind::Flow,
         "flow_id=?1 AND state='pending'",
@@ -1571,7 +1573,7 @@ fn write_staged(
                 &format!(
                     "UPDATE flows SET owner=?2, state='disabled', \
                      disabled_by=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_by ELSE ?3 END, \
-                     disabled_reason=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_reason ELSE 'replaced_by_move' END, \
+                     disabled_reason=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_reason ELSE '{REPLACED_REASON}' END, \
                      disabled_at=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_at ELSE ?4 END, \
                      approved_version=NULL, removed=1, removed_by=?5, removed_at=?4
                      WHERE flow_id=?1 AND removed_by IS NOT 'catalog'"
@@ -2134,6 +2136,30 @@ pub(crate) fn lift_replaced(tx: &Transaction, flow_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The flows that started again here after a move had replaced them, but still
+/// carry the stop that the move gave them, each with whether it is an instance
+/// whose lifetime has passed. An earlier build brought back a flow without
+/// lifting that stop. Nobody can lift such a stop in the apps. The flows of an
+/// agent that is being moved or is archived are left out, because their rows
+/// must not change.
+fn still_stopped_as_replaced(conn: &Connection, now_ms: i64) -> Result<Vec<(String, bool)>> {
+    Ok(conn
+        .prepare(&format!(
+            "SELECT f.flow_id, EXISTS(SELECT 1 FROM template_instances t
+                 WHERE t.flow_id=f.flow_id AND t.expires_at<=?3)
+             FROM flows f WHERE f.state='disabled' AND f.disabled_by=?1 AND f.disabled_reason=?2
+               AND f.removed=0 AND f.agent_retirement IS NULL
+               AND NOT EXISTS(SELECT 1 FROM agent_move_pending p WHERE p.flow_id=f.flow_id)
+               AND NOT EXISTS(SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=f.owner)
+               AND {} ORDER BY f.flow_id",
+            not_held("f.flow_id")
+        ))?
+        .query_map(params![MOVE_ACTOR, REPLACED_REASON, now_ms], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// What one approval check of the moved flows found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckReport {
@@ -2144,6 +2170,41 @@ pub struct CheckReport {
 }
 
 impl crate::Runtime {
+    /// Lifts the stop of each flow of [`still_stopped_as_replaced`]. A start does
+    /// this. It writes only if there is such a flow, and lifts each stop once.
+    pub(crate) fn lift_replaced_after_update(&self) -> Result<()> {
+        let now = self.config().clock.now_ms();
+        if self
+            .store()
+            .read(|conn| still_stopped_as_replaced(conn, now))?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let at = jiff::Timestamp::from_millisecond(now)
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        self.store().write(|tx| {
+            for (flow, over) in still_stopped_as_replaced(tx, now)? {
+                // A persona that is switched off keeps the flow stopped, by its
+                // own stop from now on.
+                if crate::persona_off::keeps_stopped(tx, &flow, now)? {
+                    continue;
+                }
+                crate::install::restore_enable_flag(tx, &flow)?;
+                if over {
+                    continue;
+                }
+                match crate::schedule::table::enable(tx, &flow, at) {
+                    // One unreadable schedule stays stopped. It must not keep
+                    // Basal from starting.
+                    Ok(_) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Checks the local approval of all moved flows or just `flow_id`.
     pub fn check_moved_flows(&self, flow_id: Option<&str>) -> Result<CheckReport> {
         self.check_pending(flow_id, false)

@@ -162,6 +162,10 @@ impl Consent for CingulateConsent {
         Ok(())
     }
 
+    fn answers_read(&self, path: &DecisionPath) -> bool {
+        self.core.answers_read(path)
+    }
+
     fn attach(&self, sink: Arc<dyn DecisionSink>) {
         self.core.attach(sink);
     }

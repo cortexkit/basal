@@ -1407,6 +1407,49 @@ fn a_pool_spawn_retry_wakes_before_the_fallback() {
     cleanup(engine, path);
 }
 
+/// A withdrawal that failed is tried again after a minute, also when the clock
+/// was put back by an hour in the meantime.
+#[test]
+fn a_failed_withdrawal_does_not_wait_as_long_as_the_clock_was_put_back() {
+    let consent = Arc::new(MockConsent::new());
+    let (engine, path) = engine_with_consent(
+        PoolConfig::new("missing", WorkerLaunch::Plain),
+        Arc::new(RefuseOrPanic(false)),
+        EngineConfig::default(),
+        Arc::new(MockHost::new()),
+        Arc::new(NoHooks),
+        Config {
+            clock: basal_core::Clock::manual(3_600_000),
+            ..Config::default()
+        },
+        consent.clone(),
+    );
+    let rt = &engine.inner.rt;
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO decision_withdrawals(consent_path,elicitation_id) VALUES(?1,'card')",
+                [MockConsent::path().key()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // Fresh retries each time, so that only the wait of this card counts and
+    // not the one of its provider.
+    let round = || engine.contact_pass(&mut CardRetries::default()).unwrap();
+    consent.set_unavailable(true);
+    round();
+    consent.set_unavailable(false);
+    round();
+    assert!(consent.withdrawn_decisions().is_empty());
+
+    rt.config().clock.set(0);
+    round();
+    assert_eq!(consent.withdrawn_decisions(), ["card"]);
+    assert!(rt.decision_withdrawals_on().unwrap().is_empty());
+    cleanup(engine, path);
+}
+
 fn cleanup(engine: Engine, path: std::path::PathBuf) {
     engine.inner.pool.stop();
     // An activation releases its slot before its thread drops the runtime and

@@ -325,10 +325,16 @@ pub trait DecisionSink: Send + Sync {
     }
 
     /// The provider's store went back behind `from`, the position stored here.
-    /// Stores the start of its feed as the position, with no ack owed.
+    /// Stores the start of its feed as the position, with no ack owed, and marks
+    /// the open cards there to be sent again: the older store may not have them.
     fn answers_went_back(&self, _path: &DecisionPath, _from: i64) -> Result<(), SinkError> {
         Ok(())
     }
+
+    /// The answers of `path` have been read to their end for the first time
+    /// since this sink was attached, or since the provider's store went back.
+    /// Cards that waited for that can be sent now (see [`Consent::answers_read`]).
+    fn answers_read(&self, _path: &DecisionPath) {}
 
     /// Returns false when no stored attempt recognizes this answer.
     fn answer_install_on(
@@ -566,6 +572,20 @@ pub trait Consent: Send + Sync {
         Err(ConsentError::Unavailable(
             "this adapter cannot withdraw decision cards".into(),
         ))
+    }
+
+    /// Whether the answers of `path` have been read to their end since the sink
+    /// was attached, and since the provider's store last went back. If not, a
+    /// read is ordered, and [`DecisionSink::answers_read`] tells when it is done.
+    ///
+    /// Ask this before sending a card that may already be with the provider: a
+    /// card that was sent without a reply, or that was open when an older store
+    /// was put back. The provider finds an earlier copy of a card only while
+    /// that copy is open. If the person has answered it, sending the card again
+    /// would ask the same question twice, and the answer would be lost. An
+    /// adapter without an answer feed has nothing to wait for.
+    fn answers_read(&self, _path: &DecisionPath) -> bool {
+        true
     }
 
     /// Tells the consent plane where to deliver decisions. Decisions made
