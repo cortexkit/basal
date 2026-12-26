@@ -1485,6 +1485,8 @@ impl crate::Runtime {
                             return Ok(Value::Null);
                         }
                     };
+                let time = jiff::Timestamp::from_millisecond(now)
+                    .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
                 let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
                 // A move back replaces an instance that the incoming copy
                 // doesn't carry. Only its flow's row stays, without its values.
@@ -1557,6 +1559,9 @@ impl crate::Runtime {
                 }
                 if reopen {
                     crate::events::refuse_waiting(tx, &id)?;
+                    // What the old lifetime had planned must not run in the
+                    // new one. Earlier builds left it behind at an expiry.
+                    crate::schedule::table::disable(tx, &id, time)?;
                     // Only one run of a flow is under way at a time. An
                     // expiry stops none, so a run that is left from the old
                     // lifetime would keep every new one waiting.
@@ -1610,8 +1615,6 @@ impl crate::Runtime {
                 } else {
                     None
                 };
-                let time = jiff::Timestamp::from_millisecond(now)
-                    .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
                 if existing.as_ref().and_then(|e| e.2) != Some(version) {
                     if let Some(spec) = effective_manifest.trigger.schedule.clone() {
                         crate::schedule::table::approve_instance(
@@ -1953,15 +1956,20 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
         )?;
         crate::catalog_templates::clear_last_use(tx, &id)?;
     }
-    // Scheduler batches for other due work must leave already-disabled schedules alone.
-    tx.execute(
-        &format!(
-            "UPDATE schedules SET state='disabled',updated_at=?1
-             WHERE flow_id IN (SELECT s.flow_id {} AND t.expires_at<=?1)",
+    // Only the schedules that still run: a pass for other due work must leave
+    // the stopped ones alone.
+    let running = tx
+        .prepare(&format!(
+            "SELECT s.flow_id {} AND t.expires_at<=?1 ORDER BY s.flow_id",
             scheduled()
-        ),
-        [now],
-    )?;
+        ))?
+        .query_map([now], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let time = jiff::Timestamp::from_millisecond(now)
+        .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
+    for id in running {
+        crate::schedule::table::disable(tx, &id, time)?;
+    }
     Ok(())
 }
 

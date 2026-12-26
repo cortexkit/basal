@@ -145,17 +145,22 @@ fn an_unreadable_instance_ends_by_itself_and_stops_nothing_else() {
 
 /// Stores a template with a creation run, which [`create`] starts.
 fn store_template(f: &TestRuntime) {
-    store_version(f, 1, 1);
+    store_version(f, 1, serde_json::json!({}));
 }
 
-fn store_version(f: &TestRuntime, version: u32, state_epoch: u32) {
-    let manifest = serde_json::json!({
+/// Stores a version of that template with the members of `other` in place of
+/// the usual ones.
+fn store_version(f: &TestRuntime, version: u32, other: serde_json::Value) {
+    let mut manifest = serde_json::json!({
         "id":"on-create","version":version,"purpose":"Exercise a renewal.",
-        "changes":"Changes nothing that a test looks at.","state_epoch":state_epoch,
+        "changes":"Changes nothing that a test looks at.",
         "trigger":{"on_create":true,"schedule":{"interval":"1h"}},
         "params":{},"template":{"max_per_agent":10,"max_lifetime":"1d"}
-    })
-    .to_string();
+    });
+    for (key, value) in other.as_object().unwrap() {
+        manifest[key] = value.clone();
+    }
+    let manifest = manifest.to_string();
     crate::test_support::seed_stored_version(&f.rt, "return true;", &manifest, true).unwrap();
 }
 
@@ -222,7 +227,7 @@ fn a_run_that_never_started_ends_with_its_instance() {
                 .is_some()
         };
         assert!(busy());
-        store_version(&f, 2, 2);
+        store_version(&f, 2, serde_json::json!({"state_epoch":2}));
         let renew = || {
             f.rt.instantiate("on-create", 2, "BASAL", &serde_json::json!({}), "1h")
         };
@@ -249,6 +254,55 @@ fn a_run_that_never_started_ends_with_its_instance() {
             texts(&f, "SELECT trigger_id FROM live_runs"),
             ["created:2"]
         );
+    }
+}
+
+/// A drain keeps planned runs waiting. An older build left them behind when
+/// their instance expired.
+#[test]
+fn a_renewed_instance_takes_over_no_planned_run() {
+    const HOUR: i64 = 3_600_000;
+    for left_behind in [false, true] {
+        let f = runtime();
+        store_version(
+            &f,
+            1,
+            serde_json::json!({"trigger":{"schedule":{"interval":"1h"}}}),
+        );
+        let first = f
+            .rt
+            .instantiate("on-create", 1, "BASAL", &serde_json::json!({}), "90m")
+            .unwrap();
+        let flow = first["flow_id"].as_str().unwrap();
+        let drain = |on: bool| {
+            f.rt.store()
+                .write(|tx| crate::admission::set_draining(tx, on))
+                .unwrap();
+        };
+        let planned = || texts(&f, "SELECT flow_id FROM schedule_fires");
+        drain(true);
+        f.rt.config().clock.set(NOW + HOUR);
+        tick(&f);
+        assert_eq!(planned(), [flow]);
+        f.rt.config().clock.set(first["expires_at"].as_i64().unwrap());
+        tick(&f);
+        assert!(planned().is_empty());
+        if left_behind {
+            sql(
+                &f,
+                &format!(
+                    "INSERT INTO schedule_fires(flow_id,trigger_id,version,due_ms,payload,planned_at,seq)
+                     VALUES('{flow}','schedule:old',1,{due},'{{}}',{due},99)",
+                    due = NOW + HOUR
+                ),
+            );
+        }
+
+        create(&f);
+        drain(false);
+        let report = f.rt.scheduler().unwrap().tick().unwrap();
+        assert!(report.new_runs().is_empty(), "left_behind={left_behind}");
+        assert!(planned().is_empty());
     }
 }
 
