@@ -294,6 +294,11 @@ pub trait Transport: Send + Sync {
     ) -> Result<Box<dyn crate::identity_watch::Subscription>, WireError> {
         Err(WireError::NeverSent("identity watch unavailable".into()))
     }
+    fn open_replacement_watch(
+        &self,
+    ) -> Result<Box<dyn crate::replacement::Subscription>, WireError> {
+        Err(WireError::NeverSent("replacement watch unavailable".into()))
+    }
     fn open_catalog_status_watch(
         &self,
         _token: Option<&str>,
@@ -2056,6 +2061,35 @@ impl Transport for SubcTransport {
         }))
     }
 
+    fn open_replacement_watch(
+        &self,
+    ) -> Result<Box<dyn crate::replacement::Subscription>, WireError> {
+        use crate::replacement::{self, SubcWatch};
+        use subc_client_rs::consumer::SubscribeOptions;
+
+        let body = management_body(replacement::WATCH, json!({}));
+        let bytes = serde_json::to_vec(&body).map_err(|e| WireError::NeverSent(e.to_string()))?;
+        let subscription = self
+            .handle
+            .block_on(self.consumer()?.subscribe(
+                RouteTarget::ManagementSurface {
+                    module_id: replacement::MODULE.into(),
+                },
+                self.identity.clone(),
+                bytes,
+                SubscribeOptions {
+                    route_open_timeout: self.timeout,
+                    route_retry_deadline: self.timeout,
+                    ..Default::default()
+                },
+            ))
+            .map_err(map_error)?;
+        Ok(Box::new(SubcWatch {
+            handle: self.handle.clone(),
+            subscription,
+        }))
+    }
+
     fn internal_service(
         &self,
         module: &str,
@@ -2718,13 +2752,46 @@ pub(crate) mod tests {
     /// `answer` can give a request's reply. An empty one means that the module
     /// never answers.
     pub(super) fn with_reply_override(
-        mut pause: Option<(
+        pause: Option<(
             std::sync::mpsc::SyncSender<()>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
         call_timeout: Duration,
         observe: impl Fn(u16, &[u8]) + Send + 'static,
         answer: impl Fn(&Value) -> Option<(subc_protocol::FrameType, Vec<u8>)> + Send + 'static,
+        test: impl FnOnce(
+            Arc<SubcTransport>,
+            Arc<Mutex<Vec<Value>>>,
+            Arc<Mutex<Vec<(u16, Value)>>>,
+            std::sync::mpsc::Receiver<()>,
+        ),
+    ) {
+        with_reply_frames(
+            pause,
+            call_timeout,
+            observe,
+            move |body| {
+                answer(body).map(|(ty, bytes)| {
+                    if bytes.is_empty() {
+                        vec![]
+                    } else {
+                        vec![(ty, bytes)]
+                    }
+                })
+            },
+            test,
+        );
+    }
+
+    /// Reply to one request with zero or more frames on its correlation id.
+    pub(crate) fn with_reply_frames(
+        mut pause: Option<(
+            std::sync::mpsc::SyncSender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+        call_timeout: Duration,
+        observe: impl Fn(u16, &[u8]) + Send + 'static,
+        answer: impl Fn(&Value) -> Option<Vec<(subc_protocol::FrameType, Vec<u8>)>> + Send + 'static,
         test: impl FnOnce(
             Arc<SubcTransport>,
             Arc<Mutex<Vec<Value>>>,
@@ -2788,19 +2855,18 @@ pub(crate) mod tests {
                 observe(frame.header.channel, &frame.body);
                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                 recorded_calls.lock().unwrap().push((frame.header.channel,body.clone()));
-                if let Some((ty, bytes)) = answer(&body) {
-                    if bytes.is_empty() {
-                        continue;
+                if let Some(frames) = answer(&body) {
+                    for (ty, bytes) in frames {
+                        let reply = Frame::build(
+                            ty,
+                            Flags::new(false, Priority::Passive, false),
+                            frame.header.channel,
+                            frame.header.epoch,
+                            frame.header.corr,
+                            bytes,
+                        ).unwrap();
+                        write_frame(&mut stream, &reply).await.unwrap();
                     }
-                    let reply = Frame::build(
-                        ty,
-                        Flags::new(false, Priority::Passive, false),
-                        frame.header.channel,
-                        frame.header.epoch,
-                        frame.header.corr,
-                        bytes,
-                    ).unwrap();
-                    write_frame(&mut stream, &reply).await.unwrap();
                     continue;
                 }
                 if body["method"] == "cut_scope" {
