@@ -458,6 +458,9 @@ impl Runtime {
         // questions of every engine pass too: whether the clock was put back
         // behind a schedule's last change, whether a sent event is old enough to
         // delete, and which lost permissions are still checked.
+        // codemode_tool_calls_owed holds only the calls whose caller still waits
+        // for a late result. Every start asks for them, and the table keeps a
+        // row for each keyed program ever run.
         store.write(|tx| {
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS run_history_flow_ended
@@ -468,7 +471,9 @@ impl Runtime {
                  CREATE INDEX IF NOT EXISTS template_event_published
                  ON template_event_outbox(published_at) WHERE published_at IS NOT NULL;
                  CREATE INDEX IF NOT EXISTS flow_grant_losses_polling
-                 ON flow_grant_losses(flow_id, provider, grant_key) WHERE state='polling';",
+                 ON flow_grant_losses(flow_id, provider, grant_key) WHERE state='polling';
+                 CREATE INDEX IF NOT EXISTS codemode_tool_calls_owed
+                 ON codemode_tool_calls(run_id) WHERE published=0;",
             )?;
             // Earlier builds kept the input of settled flow model calls. The
             // limit keeps a start short; later starts clear what is left.
