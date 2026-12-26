@@ -83,6 +83,7 @@ type DispatchJob = Box<dyn FnOnce() + Send>;
 
 struct Service {
     now: AtomicI64,
+    slept: AtomicI64,
     gate: Mutex<Gate>,
     log: Arc<MemoryLog>,
     sent: Mutex<Vec<Intent>>,
@@ -272,6 +273,9 @@ impl Services for Service {
     }
     fn now_ms(&self) -> i64 {
         self.now.load(Ordering::Acquire)
+    }
+    fn slept_ms(&self) -> i64 {
+        self.slept.load(Ordering::Acquire)
     }
 }
 
@@ -1238,6 +1242,7 @@ impl Fixture {
         let log = Arc::new(MemoryLog::default());
         let service = Arc::new(Service {
             now: AtomicI64::new(20),
+            slept: AtomicI64::new(0),
             gate: Mutex::new(Gate::Open),
             log: log.clone(),
             sent: Mutex::new(Vec::new()),
@@ -1873,6 +1878,36 @@ fn gate_deferral_writes_no_claim_and_durable_deadline_is_fixed() {
         first.script_started(),
         Err(CoreError::OwnerLost { .. })
     ));
+}
+
+#[test]
+fn a_call_authorized_before_the_computer_slept_is_still_sent() {
+    let f = Fixture::new();
+    let sleep = |ms: i64| {
+        f.service.now.fetch_add(ms, Ordering::AcqRel);
+        f.service.slept.fetch_add(ms, Ordering::AcqRel);
+    };
+    // Sleep before the claim is not the run's.
+    sleep(3_600_000);
+    let a = f.claim(0);
+    let Issued::Dispatch(before) = a.issue(call(0, "query")).unwrap() else {
+        panic!("not remote")
+    };
+    sleep(7_200_000);
+    assert!(!a.deadline_passed().unwrap());
+    before.send().unwrap();
+    assert_eq!(f.service.sent.lock().unwrap().len(), 1);
+
+    // The time awake still counts, for a call that is authorized already too.
+    let Issued::Dispatch(late) = a.issue(call(1, "query")).unwrap() else {
+        panic!("not remote")
+    };
+    f.service
+        .now
+        .fetch_add(f.live.deadline_ms, Ordering::AcqRel);
+    assert!(a.deadline_passed().unwrap());
+    late.send().unwrap();
+    assert_eq!(f.service.sent.lock().unwrap().len(), 1);
 }
 
 #[test]

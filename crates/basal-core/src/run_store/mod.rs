@@ -23,7 +23,7 @@ use std::{
     ops::{Bound, Deref, DerefMut},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -266,6 +266,8 @@ pub struct Run<R> {
     closers: AtomicUsize,
     /// See [`Run::time_limit_reached`].
     stretch: Mutex<Stretch>,
+    /// See [`Run::deadline`].
+    slept_at_claim: AtomicI64,
     accounting: Arc<Ordered<Accounting>>,
 }
 
@@ -336,6 +338,22 @@ impl<R: RunRecords> Run<R> {
             *stretch = Stretch { reached, idle: 0 };
         }
         stretch.idle
+    }
+    /// Notes what [`crate::Clock::slept_ms`] reads when the run gets its
+    /// deadline, or when a run that has one is recovered. This is kept in memory
+    /// only: sleep before a restart of the program doesn't count.
+    pub(crate) fn note_claim(&self, slept_ms: i64) {
+        self.slept_at_claim.store(slept_ms, Ordering::Release);
+    }
+    /// When the run's time is up: its `stored` deadline and what the computer
+    /// has slept since the run was claimed. Whoever judges a run's deadline
+    /// asks this, with `slept_ms` read from the clock that gives the present.
+    pub(crate) fn deadline(&self, stored: i64, slept_ms: i64) -> i64 {
+        crate::clock::past_sleep(
+            stored,
+            self.slept_at_claim.load(Ordering::Acquire),
+            slept_ms,
+        )
     }
     pub(crate) fn id(&self) -> &str {
         &self.id
@@ -849,6 +867,7 @@ impl<R: RunRecords> RunStore<R> {
             closer: Mutex::new(()),
             closers: AtomicUsize::new(0),
             stretch: Mutex::default(),
+            slept_at_claim: AtomicI64::new(0),
             accounting: accounting.clone(),
         });
         contribution.runs.insert(id.clone(), reservations);

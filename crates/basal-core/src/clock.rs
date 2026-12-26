@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::store::system_now_ms;
 use std::cell::Cell;
@@ -48,6 +48,55 @@ pub(crate) fn put_back_since(stored: i64, now: i64) -> bool {
     stored > now.saturating_add(PUT_BACK_MS)
 }
 
+/// How far the time of day must move beyond the time the computer was awake
+/// before the difference counts as sleep. Smaller differences come from the
+/// ordinary correction of the clock.
+const SLEPT_MS: u64 = 60_000;
+
+/// A deadline that was set while [`Clock::slept_ms`] read `from`, moved by what
+/// the computer has slept since. The computer's sleep isn't a run's time.
+///
+/// A clock that was put back moves the deadline back with it: the time that
+/// was left stays the same. A clock that somebody puts ahead can't be told
+/// from sleep, so it moves the deadline ahead.
+pub(crate) fn past_sleep(deadline: i64, from: i64, slept: i64) -> i64 {
+    let slept = slept.saturating_sub(from);
+    if slept.unsigned_abs() < SLEPT_MS {
+        deadline
+    } else {
+        deadline.saturating_add(slept)
+    }
+}
+
+/// Milliseconds this process has been able to run since the first call, without
+/// the time the computer slept.
+#[cfg(not(windows))]
+fn awake_ms() -> i64 {
+    // `Instant` stands still while a Mac or a Linux computer sleeps.
+    static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
+    let awake = FIRST.get_or_init(std::time::Instant::now).elapsed();
+    i64::try_from(awake.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Milliseconds the computer was awake since it started. `Instant` goes on
+/// during sleep on Windows, and this counter doesn't.
+#[cfg(windows)]
+fn awake_ms() -> i64 {
+    use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+    let mut ticks = 0_u64;
+    // It fails only for a null pointer.
+    // SAFETY: the pointer is valid for this call, which writes one u64.
+    unsafe { QueryUnbiasedInterruptTime(&mut ticks) };
+    // A tick is 100 nanoseconds.
+    i64::try_from(ticks / 10_000).unwrap_or(i64::MAX)
+}
+
+fn system_slept_ms() -> i64 {
+    static START: OnceLock<i64> = OnceLock::new();
+    let apart = system_now_ms().saturating_sub(awake_ms());
+    apart.saturating_sub(*START.get_or_init(|| apart))
+}
+
 /// Called after a manual clock moves.
 pub type Watcher = Arc<dyn Fn() + Send + Sync>;
 
@@ -60,6 +109,8 @@ pub struct Clock {
 
 struct Manual {
     now: AtomicI64,
+    /// The part of `now` that passed in sleep.
+    slept: AtomicI64,
     /// Weak so that a sleeper which has finished is dropped from the list
     /// instead of being kept alive by the clock.
     watchers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
@@ -99,6 +150,7 @@ impl Clock {
         Self {
             manual: Some(Arc::new(Manual {
                 now: AtomicI64::new(start_ms),
+                slept: AtomicI64::new(0),
                 watchers: Mutex::new(Vec::new()),
             })),
         }
@@ -109,6 +161,28 @@ impl Clock {
             Some(t) => t.now.load(Ordering::SeqCst),
             None => system_now_ms(),
         }
+    }
+
+    /// How long the computer has slept since the program started: how much
+    /// further the time of day has moved than the time the computer was awake.
+    /// It is worked out from both clocks at each call, so no sleep is missed
+    /// between two calls. A clock put ahead counts as sleep, and one put back
+    /// lowers the value, even below zero. Only `past_sleep` judges by it.
+    pub fn slept_ms(&self) -> i64 {
+        match &self.manual {
+            Some(t) => t.slept.load(Ordering::SeqCst),
+            None => system_slept_ms(),
+        }
+    }
+
+    /// Moves a manual clock as the computer's sleep does, or with a negative
+    /// value as putting the clock back does: only the time of day moves. A
+    /// system clock ignores it.
+    pub fn sleep(&self, ms: i64) {
+        if let Some(t) = &self.manual {
+            t.slept.fetch_add(ms, Ordering::SeqCst);
+        }
+        self.advance(ms);
     }
 
     /// Sets a manual clock. A system clock ignores it.
@@ -163,6 +237,40 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let watchers = clock.manual.as_ref().unwrap().watchers.lock().unwrap();
         assert!(watchers.is_empty(), "a dropped watcher must not be kept");
+    }
+
+    #[test]
+    fn a_deadline_moves_with_sleep_and_with_a_clock_put_back() {
+        const MINUTE: i64 = 60_000;
+        assert_eq!(past_sleep(1_000, 0, 0), 1_000);
+        assert_eq!(past_sleep(1_000, 0, MINUTE - 1), 1_000);
+        assert_eq!(past_sleep(1_000, 0, 1 - MINUTE), 1_000);
+        assert_eq!(past_sleep(1_000, 0, MINUTE), 1_000 + MINUTE);
+        assert_eq!(past_sleep(1_000, 0, -MINUTE), 1_000 - MINUTE);
+        // Only what was slept since the deadline was set counts.
+        assert_eq!(past_sleep(1_000, 5 * MINUTE, 5 * MINUTE), 1_000);
+        assert_eq!(past_sleep(i64::MAX, 0, MINUTE), i64::MAX);
+    }
+
+    #[test]
+    fn only_sleep_moves_a_manual_clocks_sleep() {
+        let clock = Clock::manual(10);
+        clock.advance(5);
+        clock.set(100);
+        assert_eq!((clock.now_ms(), clock.slept_ms()), (100, 0));
+        clock.sleep(1_000);
+        assert_eq!((clock.now_ms(), clock.slept_ms()), (1_100, 1_000));
+        clock.sleep(-400);
+        assert_eq!((clock.now_ms(), clock.slept_ms()), (700, 600));
+    }
+
+    #[test]
+    fn a_waking_thread_adds_no_sleep_to_the_system_clock() {
+        let clock = Clock::system();
+        let before = clock.slept_ms();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // The time of day may be corrected a little while this test waits.
+        assert!((clock.slept_ms() - before).abs() < 200);
     }
 
     #[test]

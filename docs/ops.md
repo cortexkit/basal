@@ -77,7 +77,7 @@ or enable operation is performed. A failed store read is an error frame.
 | --- | --- | --- | --- |
 | `event_reader` | `bus` | error | Immediately while the configured reader is disconnected or reports an error/restart. |
 | `flows_failing` | flow ID | warn / error | Enabled flow with at least 3 counted consecutive failures; any runtime auto-disable is error, even without 3 failed runs (rate saturation can disable a flow). Count is the failure streak, or 1 for an auto-disable without failures. |
-| `runs_overdue` | `deadline`, `deferred` | warn | Unfinished run at least 1 minute past its recorded deadline, or active deferred call at least 1 minute past `retry_not_before`; allows the normal engine sweep. |
+| `runs_overdue` | `deadline`, `deferred` | warn | Unfinished run at least 1 minute past its deadline, which moves by the time the computer slept, or active deferred call at least 1 minute past `retry_not_before`; allows the normal engine sweep. |
 | `reconcile_pending` | `runs`, `decisions` | warn | Reconcile run admitted at least 1 hour ago, or open decision card created at least 1 hour ago; avoids nagging during normal human response time. |
 | `grant_lost` | `disabled` | warn | Immediately for flows disabled with reason `grant_lost`. Count is disabled flows. |
 | `agent_move_frozen` | `freeze` | warn | An agent frozen for a move for at least 6 hours: its flows run nothing until the move is released or aborted. Samples name the agent and the cut. |
@@ -1150,7 +1150,9 @@ route to prefrontal for `flow.target_scope`:
 {"flow_id":"flow-id","version":1,"agent":"stable-agent-id","expires_at_ms":123456789}
 ```
 
-`expires_at_ms` is the asking run's absolute deadline. Core checks that the
+`expires_at_ms` is the asking run's absolute deadline, moved by the time the
+computer slept since the run started. A call that is sent again carries the
+deadline of that moment. Core checks that the
 version is approved and not revoked and that the agent belongs to its audience.
 It replies with `{ref, epoch, delegates, expires_at_ms}`, where the reply's
 expiry is the scope's actual lifetime. The scope is owned by core, carried by

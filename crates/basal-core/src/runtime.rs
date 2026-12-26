@@ -61,7 +61,8 @@ pub struct RunLimits {
     /// The largest result of one call; a larger one is recorded as a
     /// rejection with code `result_too_large` before anything parses it.
     pub max_result_bytes: usize,
-    /// The wall-clock deadline of a run whose manifest sets none.
+    /// How long a run may take whose manifest sets no deadline. The time the
+    /// computer sleeps doesn't count.
     pub default_deadline: Duration,
 }
 
