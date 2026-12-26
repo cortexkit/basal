@@ -3,6 +3,7 @@
 //! in plain words; `structure.rs` decides which facts appear, this file only
 //! says them.
 
+use super::AgentNames;
 use super::structure::{
     Event, Fetch, FlowCardFacts, Key, Mention, Op, ROW_TEXT_MAX_BYTES, Runs, Schedule, Secret,
     SecretSelector, Sink, catalog_event, catalog_module, clean, dynamic_operation,
@@ -477,14 +478,15 @@ pub(super) fn notices(severity: Option<&str>) -> String {
     format!("notices up to {}", severity.unwrap_or("attention"))
 }
 
-pub(super) fn mention(mention: &Mention) -> String {
+pub(super) fn mention(mention: &Mention, names: &AgentNames) -> String {
     format!(
         "{}, by a mention in the room {}",
-        mention.agent, mention.room
+        names.label(&mention.agent),
+        mention.room
     )
 }
 
-pub(super) fn sink(sink: &Sink) -> String {
+pub(super) fn sink(sink: &Sink, names: &AgentNames) -> String {
     match sink.kind.as_deref() {
         Some("notice") => return format!("You, with {}", notices(sink.severity.as_deref())),
         Some("wait") => return RESOLVES_WAITS.into(),
@@ -493,7 +495,7 @@ pub(super) fn sink(sink: &Sink) -> String {
     let target = match (&sink.agent, &sink.room) {
         (Some(agent), _) if agent == SELF_AGENT => "This Fonso".to_owned(),
         (Some(agent), _) if agent == AUDIENCE_AGENT => "A Fonso in its audience".to_owned(),
-        (Some(agent), _) => agent.clone(),
+        (Some(agent), _) => names.label(agent),
         (None, Some(room)) => format!("The room {room}"),
         (None, None) => "Its owner".to_owned(),
     };
@@ -582,11 +584,12 @@ mod sink_words_tests {
 
     #[test]
     fn manifest_placeholders_are_said_in_words() {
-        assert_eq!(super::sink(&sink("$self")), "This Fonso, waking it");
+        let names = AgentNames::default();
+        assert_eq!(super::sink(&sink("$self"), &names), "This Fonso, waking it");
         assert_eq!(
-            super::sink(&sink("$audience")),
+            super::sink(&sink("$audience"), &names),
             "A Fonso in its audience, waking it"
         );
-        assert_eq!(super::sink(&sink("ag_1")), "ag_1, waking it");
+        assert_eq!(super::sink(&sink("ag_1"), &names), "ag_1, waking it");
     }
 }

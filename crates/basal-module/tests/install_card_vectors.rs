@@ -3,18 +3,19 @@ mod common;
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use basal_core::Store;
 use basal_core::card_render::{CARD_EXPLANATIONS, CARD_TEXT};
 use basal_core::manifest::MAX_EXPLANATION_CHARS;
-use basal_host::MockCatalog;
 use basal_host::catalog_snapshot::CatalogSnapshot;
 use basal_host::cingulate_consent::CingulateConsent;
 use basal_host::mock::MockHost;
 use basal_host::routing::{ModuleOpsHost, RoutingHost};
-use basal_host::subc_catalog::SubcCatalog;
+use basal_host::subc_catalog::{CORE, SubcCatalog};
 use basal_host::transport::{Transport, WireError};
+use basal_host::{Catalog, MockCatalog};
 use basal_module::{caller::Caller, module::Hosts};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -30,6 +31,9 @@ const STATUS_REQUEST: &str = "01HF7YAT000000000000000002";
 struct Wire {
     requests: Mutex<Vec<Value>>,
     snapshot: Option<Arc<CatalogSnapshot>>,
+    /// Core's answers to `agent.list`, one per page, or no answer at all.
+    agent_pages: Vec<Value>,
+    agent_reads: AtomicUsize,
 }
 
 impl Wire {
@@ -64,6 +68,16 @@ impl Transport for Wire {
                     "provider": provider, "method": method, "params": params,
                 }));
                 Ok(json!({"elicitation_id":id}))
+            }
+            (CORE, "agent.list") => {
+                self.agent_reads.fetch_add(1, Ordering::SeqCst);
+                let page = params["cursor"]
+                    .as_str()
+                    .map_or(0, |cursor| cursor.parse().unwrap());
+                self.agent_pages
+                    .get(page)
+                    .cloned()
+                    .ok_or_else(|| WireError::Unreadable("no agent.list answer".into()))
             }
             ("claustrum", "secret.request_flow_approval") => Ok(vault_reply(&params)),
             _ => panic!("unexpected management call {provider}:{method}"),
@@ -104,6 +118,10 @@ fn fixture(wire: &Arc<Wire>, agent_name: Option<&str>) -> common::Fixture {
     } else {
         catalog.add_agent(AGENT_ID);
     }
+    fixture_with_catalog(wire, Arc::new(catalog))
+}
+
+fn fixture_with_catalog(wire: &Arc<Wire>, catalog: Arc<dyn Catalog>) -> common::Fixture {
     common::fixture_with_store(
         "install-card-vectors",
         common::Options {
@@ -116,7 +134,7 @@ fn fixture(wire: &Arc<Wire>, agent_name: Option<&str>) -> common::Fixture {
                     )),
                     Arc::new(MockHost::new()),
                 )),
-                catalog: Arc::new(catalog),
+                catalog,
                 consent: Arc::new(CingulateConsent::new(wire.clone())),
                 hooks: Arc::new(basal_core::NoHooks),
             }),
@@ -334,9 +352,222 @@ fn filed_install_requests_name_a_verified_agent_by_id() {
         let request = wire.take_request();
         assert_eq!(request["params"]["flow_install"]["author"], author);
         assert_eq!(author_fact(&request), shown);
-        (name, request)
+        (name, before_agent_names(request))
     });
     compare_vectors("basal-flow-install-cards-v1.10", vectors);
+}
+
+/// The cards in v1.10 and v1.13 were captured when a card showed the recipient of
+/// a digest by its id. This puts the id back in the two values that show it.
+fn before_agent_names(mut request: Value) -> Value {
+    for (rows, label, shown, captured) in [
+        (
+            "/params/facts",
+            "Sends digests to",
+            format!("{AGENT_NAME}, delivered with its next turn"),
+            format!("{AGENT_ID}, delivered with its next turn"),
+        ),
+        (
+            "/params/capabilities/rows",
+            "Notifies",
+            AGENT_NAME.to_owned(),
+            AGENT_ID.to_owned(),
+        ),
+    ] {
+        let rows = request.pointer_mut(rows).unwrap().as_array_mut().unwrap();
+        let row = rows.iter_mut().find(|row| row["label"] == label).unwrap();
+        assert_eq!(row["value"], shown);
+        row["value"] = json!(captured);
+    }
+    request
+}
+
+const OTHER_ID: &str = "ag_other_sample";
+
+fn named_catalog() -> MockCatalog {
+    let catalog = MockCatalog::new();
+    catalog.add_named_agent(AGENT_ID, AGENT_NAME);
+    catalog.add_named_agent(OTHER_ID, "Other Agent");
+    catalog.name_workspace("ws_sample", "Home");
+    catalog.place_agent(AGENT_ID, "ws_sample");
+    catalog
+}
+
+fn fact<'a>(request: &'a Value, label: &str) -> Option<&'a str> {
+    let facts = request["params"]["facts"].as_array().unwrap();
+    let fact = facts.iter().find(|fact| fact["label"] == label)?;
+    fact["value"].as_str()
+}
+
+fn notifies(request: &Value) -> Vec<&str> {
+    let rows = request["params"]["capabilities"]["rows"]
+        .as_array()
+        .unwrap();
+    let row = rows.iter().find(|row| row["label"] == "Notifies").unwrap();
+    row["value"].as_str().unwrap().lines().collect()
+}
+
+/// A flow of the sample agent that may mention `mentions` in one room.
+fn room_flow(id: &str, mentions: &[&str]) -> Value {
+    let mut flow = manifest(id, "Review the queue", "Checks the queue once an hour.");
+    flow["audience"] = json!({"kind":"agent","id":AGENT_ID});
+    flow["sinks"] = json!([
+        {"agent":"$audience","digest_max":"piggyback"},
+        {"kind":"room","room_id":"rm_sample","mentions":mentions}
+    ]);
+    flow
+}
+
+#[test]
+fn filed_install_requests_say_for_whom_a_flow_works_and_name_its_recipients() {
+    const OTHER_MENTION: &str = "Other Agent, by a mention in the room rm_sample";
+    let wire = Arc::new(Wire::default());
+    let f = fixture_with_catalog(&wire, Arc::new(named_catalog()));
+    let agent = common::agent(AGENT_ID);
+    let shared = |id: &str, audience: Value| {
+        let mut flow = manifest(id, "Review the queue", "Checks the queue once an hour.");
+        flow["audience"] = audience;
+        flow["sinks"] = json!([{"agent":"$audience","digest_max":"piggyback"}]);
+        flow
+    };
+    let mut operator = manifest(
+        "operator-queue",
+        "Review the queue",
+        "Checks the queue once an hour.",
+    );
+    operator["sinks"] = json!([{"agent":OTHER_ID,"digest_max":"wake"}]);
+    let mut vectors = [
+        (
+            "works-for-agent.json",
+            &agent,
+            room_flow("agent-queue", &[OTHER_ID]),
+            Some(AGENT_NAME),
+            OTHER_MENTION,
+        ),
+        (
+            "works-for-workspace.json",
+            &agent,
+            shared(
+                "workspace-queue",
+                json!({"kind":"workspace","id":"ws_sample"}),
+            ),
+            Some("Every Fonso in the workspace Home"),
+            "A Fonso in its audience",
+        ),
+        (
+            "works-for-everyone.json",
+            &agent,
+            shared("everyone-queue", json!({"kind":"global"})),
+            Some("Every Fonso in every workspace"),
+            "A Fonso in its audience",
+        ),
+        (
+            "operator-recipient.json",
+            &Caller::Operator,
+            operator,
+            None,
+            "Other Agent, waking it",
+        ),
+    ]
+    .map(|(name, caller, flow, works_for, recipient)| {
+        install(&f, caller, &flow, SCRIPT);
+        let request = wire.take_request();
+        assert_eq!(fact(&request, "Works for"), works_for, "{name}");
+        let notified = notifies(&request);
+        assert!(notified.contains(&recipient), "{name}: {notified:?}");
+        assert_eq!(
+            request["params"]["flow_install"]["manifest_json"],
+            flow.to_string()
+        );
+        (name, request)
+    })
+    .to_vec();
+
+    let moved = moved_card(&room_flow("moved-room-queue", &[OTHER_ID]));
+    assert_eq!(author_fact(&moved), AGENT_NAME);
+    assert_eq!(fact(&moved, "Works for"), Some(AGENT_NAME));
+    assert!(notifies(&moved).contains(&OTHER_MENTION));
+    vectors.push(("moved.json", moved));
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/basal-flow-install-cards-v1.14");
+    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
+    let mut sums = String::new();
+    for (name, request) in vectors {
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap());
+        write_or_check(&dir.join(name), bytes.as_bytes(), write);
+        writeln!(&mut sums, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();
+    }
+    write_or_check(&dir.join("SHA256SUMS"), sums.as_bytes(), write);
+}
+
+/// The registry answers in pages. One read of it names every recipient, and a card
+/// that shows nobody besides its author doesn't read it.
+#[test]
+fn an_install_card_reads_the_agent_registry_once_for_all_recipients() {
+    let first = json!({"agents":[
+        {"agent_id":AGENT_ID,"name":AGENT_NAME},
+        {"agent_id":"ag_b","name":"Basil"},
+        {"agent_id":"ag_c","name":"Twin"}
+    ],"next_cursor":"1"});
+    let second = json!({"agents":[
+        {"agent_id":"ag_d","name":"Twin"},
+        {"agent_id":"ag_e"}
+    ]});
+    let wire = Arc::new(Wire {
+        agent_pages: vec![first, second],
+        ..Wire::default()
+    });
+    let f = fixture_with_catalog(&wire, Arc::new(SubcCatalog::new(wire.clone())));
+    let agent = common::agent(AGENT_ID);
+    let file = |id: &str, mentions: &[&str]| {
+        wire.agent_reads.store(0, Ordering::SeqCst);
+        install(&f, &agent, &room_flow(id, mentions), SCRIPT);
+        let reads = wire.agent_reads.load(Ordering::SeqCst);
+        let request = wire.take_request();
+        assert_eq!(fact(&request, "Works for"), Some(AGENT_NAME));
+        let mentioned: Vec<_> = notifies(&request)
+            .into_iter()
+            .filter_map(|line| line.strip_suffix(", by a mention in the room rm_sample"))
+            .map(str::to_owned)
+            .collect();
+        (mentioned, reads)
+    };
+    let (own, own_reads) = file("own-queue", &[AGENT_ID]);
+    assert_eq!(own, [AGENT_NAME]);
+    let (one, one_reads) = file("one-queue", &["ag_b"]);
+    assert_eq!(one, ["Basil"]);
+    let (many, many_reads) = file("many-queue", &["ag_b", "ag_c", "ag_d", "ag_e", "ag_gone"]);
+    assert_eq!(
+        many,
+        ["Basil", "Twin (ag_c)", "Twin (ag_d)", "ag_e", "ag_gone"]
+    );
+    // The scan has two pages.
+    assert_eq!(one_reads, own_reads + 2);
+    assert_eq!(many_reads, one_reads);
+}
+
+/// The first page has both agents, but the second can't be read, so nobody knows
+/// whether another agent shares a name with one of them.
+#[test]
+fn an_install_card_shows_ids_when_the_agent_registry_is_not_fully_read() {
+    let wire = Arc::new(Wire {
+        agent_pages: vec![json!({"agents":[
+            {"agent_id":AGENT_ID,"name":AGENT_NAME},
+            {"agent_id":"ag_b","name":"Basil"}
+        ],"next_cursor":"1"})],
+        ..Wire::default()
+    });
+    let f = fixture_with_catalog(&wire, Arc::new(SubcCatalog::new(wire.clone())));
+    install(
+        &f,
+        &common::agent(AGENT_ID),
+        &room_flow("unread-queue", &["ag_b"]),
+        SCRIPT,
+    );
+    let request = wire.take_request();
+    assert_eq!(fact(&request, "Works for"), Some(AGENT_NAME));
+    assert!(notifies(&request).contains(&"ag_b, by a mention in the room rm_sample"));
 }
 
 #[test]
@@ -396,60 +627,13 @@ fn filed_install_request_of_a_removed_flow_says_so() {
 /// Basal files this card by itself, so nobody's route gives it a scope.
 #[test]
 fn filed_install_request_of_a_moved_flow_names_its_agent_without_a_scope() {
-    use basal_core::agent_move;
-
-    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let mut flow = manifest(
         "moved-queue",
         "Review the queue",
         "Checks the queue once an hour.",
     );
     flow["sinks"] = json!([{"agent":AGENT_ID,"digest_max":"piggyback"}]);
-
-    // The other computer, where the agent wrote the flow and it was approved.
-    let bytes = {
-        let source = fixture(&Arc::new(Wire::default()), Some(AGENT_NAME));
-        let rt = &source.module.rt;
-        let installed = rt
-            .install_for_owner(&basal_core::InstallRequest {
-                script: SCRIPT.into(),
-                manifest: flow.to_string(),
-                author: AGENT_ID.into(),
-                loop_override: false,
-            })
-            .unwrap();
-        rt.approve("moved-queue", 1, &installed.code_hash, "source-card")
-            .unwrap();
-        rt.store()
-            .write(|tx| {
-                agent_move::freeze(tx, AGENT_ID, CUT, common::T0)?.unwrap();
-                Ok(agent_move::encode(tx, AGENT_ID, CUT)?.unwrap())
-            })
-            .unwrap()
-    };
-    let staged = agent_move::stream::decode(&bytes).unwrap();
-
-    let wire = Arc::new(Wire::default());
-    let f = fixture(&wire, Some(AGENT_NAME));
-    f.module
-        .install_settings_for_test()
-        .apply(basal_host::install_settings::InstallSettings::default());
-    f.module
-        .rt
-        .store()
-        .write(|tx| {
-            agent_move::activate(tx, AGENT_ID, CUT, &staged, common::T0)?.unwrap();
-            Ok(())
-        })
-        .unwrap();
-    f.module.engine.pass().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while wire.requests.lock().unwrap().is_empty() {
-        assert!(std::time::Instant::now() < deadline, "no card was filed");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-
-    let request = wire.take_request();
+    let request = moved_card(&flow);
     assert_eq!(
         request["params"]["flow_install"]["author"],
         json!({"agent_id":AGENT_ID})
@@ -478,10 +662,63 @@ fn filed_install_request_of_a_moved_flow_names_its_agent_without_a_scope() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/basal-flow-install-cards-v1.13");
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
+    let request = before_agent_names(request);
     let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
     write_or_check(&dir.join("moved.json"), &bytes, write);
     let sums = format!("{:x}  moved.json\n", Sha256::digest(&bytes));
     write_or_check(&dir.join("SHA256SUMS"), sums.as_bytes(), write);
+}
+
+/// The card that Basal files here for `flow`, which the sample agent wrote on
+/// another computer before it moved.
+fn moved_card(flow: &Value) -> Value {
+    use basal_core::agent_move;
+
+    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    // The other computer, where the agent wrote the flow and it was approved.
+    let bytes = {
+        let source = fixture_with_catalog(&Arc::new(Wire::default()), Arc::new(named_catalog()));
+        let rt = &source.module.rt;
+        let installed = rt
+            .install_for_owner(&basal_core::InstallRequest {
+                script: SCRIPT.into(),
+                manifest: flow.to_string(),
+                author: AGENT_ID.into(),
+                loop_override: false,
+            })
+            .unwrap();
+        rt.approve(&installed.flow_id, 1, &installed.code_hash, "source-card")
+            .unwrap();
+        rt.store()
+            .write(|tx| {
+                agent_move::freeze(tx, AGENT_ID, CUT, common::T0)?.unwrap();
+                Ok(agent_move::encode(tx, AGENT_ID, CUT)?.unwrap())
+            })
+            .unwrap()
+    };
+    let staged = agent_move::stream::decode(&bytes).unwrap();
+
+    let wire = Arc::new(Wire::default());
+    let f = fixture_with_catalog(&wire, Arc::new(named_catalog()));
+    f.module
+        .install_settings_for_test()
+        .apply(basal_host::install_settings::InstallSettings::default());
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            agent_move::activate(tx, AGENT_ID, CUT, &staged, common::T0)?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+    f.module.engine.pass().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while wire.requests.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no card was filed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    wire.take_request()
 }
 
 #[test]
