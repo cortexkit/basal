@@ -153,6 +153,14 @@ If nobody decides within a day, this run ends, its Fonso gets a message, and the
 
 An automation that was in the middle of a run doesn't run again by itself. Check what it had already changed. Then uninstall it under **Flows** and ask the Fonso to set it up again. Approve it, or press **Resume** if it comes back paused. If it has no **Uninstall**, turn it off where you turned it on, and on again.
 
+**`ck doctor` says that Automations' database is damaged.** This version can't repair it. Automations can start again with an empty one. In a terminal:
+
+1. Run `ck module stop basal`.
+2. Move the folder `~/.local/share/cortexkit/basal` (on Windows `%LOCALAPPDATA%\cortexkit\basal`) to another place, and keep it.
+3. Run `ck module start basal`.
+
+All automations, reminders and their history are gone then. Tell your Fonsos to set up again what they still need. One that you turned on with a persona or from the Catalog comes back by itself; if it doesn't, turn it off where you turned it on, and on again.
+
 **Automations itself has a problem.** `ck doctor` and the list of modules in the Alfonso app show one of these lines:
 
 | What it says | What it means |

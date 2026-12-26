@@ -19,7 +19,7 @@ const STORE_IN_USE: &str = "Automations' store is in use, so this check skipped 
 const STORE_NEWER: &str = "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release.";
 const WORKER_MISSING: &str =
     "Automations' worker program is missing. Run `ck setup basal` to put back its current release.";
-const STORE_CORRUPT: &str = "Automations' store failed its integrity check. Restore Automations from Backup & Restore in the Alfonso app.";
+const STORE_CORRUPT: &str = "Automations' database is damaged. Run `ck module stop basal`, move its data folder somewhere else, then run `ck module start basal`. It starts empty, and your Fonsos set up their automations again.";
 const RUN_LOG_DAMAGED: &str = "Automations can't start: its record of unfinished runs is damaged. Run `ck module stop basal`, move the folder `run-log` out of its data folder, then run `ck module start basal`.";
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
