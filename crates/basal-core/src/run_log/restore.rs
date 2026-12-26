@@ -69,6 +69,7 @@ impl<R: LogRecord> RunLog<R> {
     /// Open the log-backed runtime before recovering actors. Production journal
     /// construction does not call this method. Missing logs are not initialized by
     /// ordinary `open`; this entry point records history loss before replacing one.
+    /// The records it returns are only those that rebuild the live runs.
     pub fn open_restoring(mut config: Config, store: Arc<Store>) -> Result<(Self, Recovered<R>)> {
         let absent = !config.directory.is_dir();
         platform::mkdir(&config.directory)?;
@@ -108,6 +109,7 @@ impl<R: LogRecord> RunLog<R> {
                 registry.clone(),
                 false,
                 Some(lock.clone()),
+                Keep::LiveRuns,
             ) {
                 Ok((mut engine, recovered)) => {
                     if engine.header.lease != config.lease_epoch || engine.sealed {
@@ -182,8 +184,13 @@ impl<R: LogRecord> RunLog<R> {
         platform::sync_dir(&quarantine)?;
         platform::sync_dir(&config.directory)?;
         at(&config, Boundary::RestoreQuarantined)?;
-        let (mut engine, recovered) =
-            Engine::open_locked::<R>(config.clone(), registry, !initialized, Some(lock))?;
+        let (mut engine, recovered) = Engine::open_locked::<R>(
+            config.clone(),
+            registry,
+            !initialized,
+            Some(lock),
+            Keep::LiveRuns,
+        )?;
         if engine.header.lease != config.lease_epoch || engine.sealed {
             engine.ensure_spare()?;
             engine.rotate()?;

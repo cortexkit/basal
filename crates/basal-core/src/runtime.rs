@@ -318,6 +318,8 @@ pub(crate) struct Shared {
     pub(crate) signal: Signal,
     threads: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) retention_next: Mutex<Option<i64>>,
+    /// Where the deletion of old runs goes on after a full batch.
+    pub(crate) prune_from: Mutex<Option<crate::run_retention::Position>>,
     /// When the next batch of [`Runtime::trim_backlog`] is due. `None` while
     /// no batch is known to wait.
     pub(crate) trim_next: Mutex<Option<i64>>,
@@ -587,6 +589,7 @@ impl Runtime {
             },
             threads: Mutex::new(Vec::new()),
             retention_next: Mutex::new(None),
+            prune_from: Mutex::new(None),
             trim_next: Mutex::new(None),
             refusal_flush: Mutex::new(()),
             fs_temps: crate::retention::FsTemps::default(),

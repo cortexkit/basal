@@ -13,6 +13,15 @@ pub struct Recovered<R> {
     pub end: Lsn,
 }
 
+/// Which records recovery hands over. It checks every record either way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Keep {
+    All,
+    /// Only what rebuilding the live runs takes. The log can hold far more
+    /// records of runs that have ended, and those would all be in memory at once.
+    LiveRuns,
+}
+
 fn at(config: &Config, boundary: Boundary) -> Result<()> {
     match config.hooks.at("", &boundary) {
         Step::Continue => Ok(()),
@@ -57,7 +66,7 @@ impl Engine {
         registry: Arc<dyn SegmentRegistry>,
         initialize: bool,
     ) -> Result<(Self, Recovered<R>)> {
-        Self::open_locked(config, registry, initialize, None)
+        Self::open_locked(config, registry, initialize, None, Keep::All)
     }
 
     pub(super) fn open_locked<R: LogRecord>(
@@ -65,6 +74,7 @@ impl Engine {
         registry: Arc<dyn SegmentRegistry>,
         initialize: bool,
         lock: Option<Arc<platform::DirectoryLock>>,
+        keep: Keep,
     ) -> Result<(Self, Recovered<R>)> {
         registry.check_lease(config.lease_epoch)?;
         if initialize {
@@ -333,11 +343,14 @@ impl Engine {
                     crc: frame.crc,
                 };
                 if let Some(record) = record {
+                    // Reclaiming the segment later needs the ID of every run in it.
                     runs.note(record.run_id());
-                    records.push(RecoveredRecord {
-                        lsn: end.lsn,
-                        record,
-                    });
+                    if keep == Keep::All || snapshot.replays(record.run_id(), end.lsn) {
+                        records.push(RecoveredRecord {
+                            lsn: end.lsn,
+                            record,
+                        });
+                    }
                 } else {
                     sealed = true;
                 }

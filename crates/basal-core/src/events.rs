@@ -487,10 +487,19 @@ impl Runtime {
     }
 }
 
+// Names the index so that the planner reads the oldest receipts and stops after
+// one batch, rather than sorting all expired ones each time.
+const EXPIRED_RECEIPTS: &str =
+    "SELECT rowid FROM event_receipts INDEXED BY event_receipts_retention
+     WHERE state<>'backlog' AND received_at<=?1 ORDER BY received_at,rowid LIMIT 128";
+
 /// Bounded receipt pruning; admitted runs and permanent trigger tombstones
 /// remain the deduplication authority after receipt history expires.
 pub fn prune_receipts(tx: &Transaction, now: i64) -> Result<usize> {
-    Ok(tx.execute("DELETE FROM event_receipts WHERE rowid IN (SELECT rowid FROM event_receipts WHERE state<>'backlog' AND received_at<=?1 ORDER BY +rowid LIMIT 128)", [now.saturating_sub(RECEIPT_RETENTION_MS)])?)
+    Ok(tx.execute(
+        &format!("DELETE FROM event_receipts WHERE rowid IN ({EXPIRED_RECEIPTS})"),
+        [now.saturating_sub(RECEIPT_RETENTION_MS)],
+    )?)
 }
 
 /// A run's saved body-fetch row: the body once fetched, the attempt count,

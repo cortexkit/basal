@@ -67,6 +67,7 @@ fn budgets_for(store: &Store, id: &str, defaults: &Budgets) -> Result<Budgets> {
 
 impl RecoveredHosts {
     /// The supplied frames must come from RunLog recovery in the current epoch.
+    /// Those of runs that are not live are ignored and may be missing.
     /// Publish the registry only after every live run and accounting contribution
     /// has been rebuilt. No host is attached on a partial recovery failure.
     pub fn recover(

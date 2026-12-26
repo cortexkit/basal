@@ -10,11 +10,19 @@ pub(super) const SEAL: u8 = 2;
 pub(crate) const MAX_RECORD: usize = 8 * 1024 * 1024;
 
 pub(super) fn crc32c(bytes: &[u8]) -> u32 {
+    crc32c_of(&[bytes])
+}
+
+/// The checksum of `parts` as if they were one piece, so that no caller has to
+/// join them first.
+fn crc32c_of(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0x82f63b78 & (0u32.wrapping_sub(crc & 1)));
+    for part in parts {
+        for byte in *part {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0x82f63b78 & (0u32.wrapping_sub(crc & 1)));
+            }
         }
     }
     !crc
@@ -79,19 +87,26 @@ impl Header {
     }
 }
 
+/// A frame starts with the length of its kind and payload and with a checksum,
+/// four bytes each. The kind and the payload follow. The checksum covers all of
+/// it but itself.
+const FRAME_PREFIX: usize = 8;
+
 pub(super) fn frame<T: Serialize>(kind: u8, value: &T) -> Result<Vec<u8>> {
-    let payload = postcard::to_allocvec(value).map_err(|_| Error::Corrupt("postcard encoding"))?;
-    let len = payload.len() + 1;
+    // A record can hold megabytes, so it is encoded straight into its frame.
+    // The length and the checksum are known only afterwards.
+    let mut bytes = Vec::with_capacity(128);
+    bytes.extend_from_slice(&[0; FRAME_PREFIX]);
+    bytes.push(kind);
+    let mut bytes =
+        postcard::to_extend(value, bytes).map_err(|_| Error::Corrupt("postcard encoding"))?;
+    let len = bytes.len() - FRAME_PREFIX;
     if len > MAX_RECORD {
         return Err(Error::RecordTooLarge { bytes: len });
     }
-    let mut covered = (len as u32).to_le_bytes().to_vec();
-    covered.push(kind);
-    covered.extend_from_slice(&payload);
-    let crc = crc32c(&covered);
-    let mut bytes = covered[..4].to_vec();
-    bytes.extend_from_slice(&crc.to_le_bytes());
-    bytes.extend_from_slice(&covered[4..]);
+    bytes[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    let crc = crc32c_of(&[&bytes[..4], &bytes[FRAME_PREFIX..]]);
+    bytes[4..FRAME_PREFIX].copy_from_slice(&crc.to_le_bytes());
     Ok(bytes)
 }
 
@@ -120,21 +135,22 @@ pub(super) fn read_frame(file: &mut File) -> Result<Option<Frame>> {
     if len == 0 || len > MAX_RECORD {
         return Err(Error::Corrupt("invalid record length"));
     }
-    let mut crc = [0u8; 4];
-    read_exact(file, &mut crc)?;
-    let mut data = vec![0; len];
-    read_exact(file, &mut data)?;
-    let mut covered = len_bytes.to_vec();
-    covered.extend_from_slice(&data);
+    // The kind is read with the checksum, so that the payload is read into the
+    // buffer that the caller gets.
+    let mut crc_and_kind = [0u8; 5];
+    read_exact(file, &mut crc_and_kind)?;
+    let [crc @ .., kind] = crc_and_kind;
+    let mut payload = vec![0; len - 1];
+    read_exact(file, &mut payload)?;
     let crc = u32::from_le_bytes(crc);
-    if crc32c(&covered) != crc {
+    if crc32c_of(&[&len_bytes, &[kind], &payload]) != crc {
         return Err(Error::Corrupt("record CRC"));
     }
     Ok(Some(Frame {
-        kind: data[0],
-        payload: data[1..].to_vec(),
+        kind,
+        payload,
         crc,
-        end: start + 8 + len as u64,
+        end: start + FRAME_PREFIX as u64 + len as u64,
     }))
 }
 
