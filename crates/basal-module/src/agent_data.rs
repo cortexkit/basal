@@ -1346,7 +1346,7 @@ impl AgentData {
             .map_err(store_error)?;
         for flow in outcome? {
             if !reported.contains(&flow) {
-                tracing::warn!(target: "agent_data", cut_id, flow = %flow, "a moved catalog copy was dropped with its data: its package was uninstalled here after the import");
+                tracing::warn!(target: "agent_data", cut_id, flow_id = %flow, "a moved catalog copy was dropped with its data: its package was uninstalled here after the import");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
