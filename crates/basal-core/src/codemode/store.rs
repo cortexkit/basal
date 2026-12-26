@@ -745,12 +745,24 @@ pub fn commit_terminal(
     terminal: &Terminal,
     at: i64,
 ) -> Result<bool> {
+    commit_terminal_counted(tx, run_id, terminal, at).map(|(changed, _, _)| changed)
+}
+
+/// Like [`commit_terminal`], and also returns how many pending calls were
+/// cancelled and how many marked unknown. Both counts are zero when the run
+/// was not running and nothing changed.
+pub(crate) fn commit_terminal_counted(
+    tx: &Transaction,
+    run_id: &str,
+    terminal: &Terminal,
+    at: i64,
+) -> Result<(bool, usize, usize)> {
     if !terminal.status.is_terminal() {
         return Err(CoreError::Invalid(
             "running is not a terminal status".into(),
         ));
     }
-    settle_pending_calls(tx, run_id, at)?;
+    let (cancelled, unknown) = settle_pending_calls(tx, run_id, at)?;
     let changed = tx.execute(
         "UPDATE codemode_runs SET status = ?2, value = ?3, error_code = ?4, error_message = ?5, \
          output = ?6, warnings = ?7, ended_at = ?8, duration_ms = max(?8 - admitted_at, 0), value_head = ?9 \
@@ -767,7 +779,7 @@ pub fn commit_terminal(
             terminal.value_head,
         ],
     )?;
-    Ok(changed == 1)
+    Ok((changed == 1, cancelled, unknown))
 }
 
 #[cfg(test)]

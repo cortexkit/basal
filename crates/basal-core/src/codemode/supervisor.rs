@@ -4025,7 +4025,7 @@ fn interrupted(code: &str, message: impl Into<String>) -> Terminal {
     )
 }
 
-fn restarted() -> Terminal {
+pub(crate) fn restarted() -> Terminal {
     interrupted("basal_restarted", RESTARTED)
 }
 

@@ -547,6 +547,144 @@ pub fn insert_obligation(tx: &Transaction<'_>, row: &Obligation) -> Result<()> {
     insert_unsettled(tx, row)
 }
 
+/// How a history-lost close records a Broca snapshot that has no settled receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LostSnapshotMode {
+    /// Live operator reconcile: an unacknowledged snapshot without an unknown
+    /// reason becomes `open`, and one with an unknown reason becomes `unknown`.
+    LiveReconcile,
+    /// Offline restore at rest: every snapshot without a settled receipt
+    /// becomes `unknown`, never `open`.
+    OfflineRestore,
+}
+
+/// The transaction part of closing a run whose history is unavailable: moves
+/// its `live_runs` row to `run_history` as cancelled with `history_lost`, records
+/// its Broca snapshots, and tombstones its trigger for this run (`INSERT OR
+/// IGNORE`, so an existing tombstone from a first run is left alone).
+///
+/// Callers add what belongs to their own path in the same transaction. Live
+/// `cancel_history_lost` checks `history_lost` first, then advances the log
+/// high-water mark and writes its audit row; offline restore does none of those.
+/// Returns how many Broca snapshots became `unknown` obligations.
+pub(crate) fn close_history_lost(
+    tx: &Transaction<'_>,
+    live: &LiveRun,
+    now: i64,
+    mode: LostSnapshotMode,
+) -> Result<usize> {
+    let id = live.run_id.as_str();
+    let history = RunHistory {
+        run_id: live.run_id.clone(),
+        flow_id: live.flow_id.clone(),
+        flow_version: live.flow_version,
+        trigger_id: live.trigger_id.clone(),
+        trigger_kind: live.trigger_kind.clone(),
+        trigger: live.trigger.clone(),
+        admitted_at: live.admitted_at,
+        admit_seq: live.admit_seq,
+        first_claim_at: None,
+        ended_at: now,
+        state: RunState::Cancelled,
+        error_kind: Some("history_lost".into()),
+        error_detail: Some(
+            "Run log lost during restore; call detail and unfolded accounting are unavailable. Flow windows may under-count once."
+                .into(),
+        ),
+        result: None,
+        result_size: 0,
+        call_counts: serde_json::json!({"history":"lost","detail":"unavailable","accounting":"unavailable"}),
+        writes_sent: 0,
+        tokens_charged: 0,
+        cost_microusd: 0,
+        broken: 0,
+        activation_count: 0,
+        script_started: false,
+        phase: "history_lost".into(),
+        deadline_exempt: false,
+        history_lost: true,
+        commit_seq: next_commit_seq(tx)?,
+    };
+    finish_live(tx, &history)?;
+    let snapshots = {
+        let mut stmt = tx.prepare(
+            "SELECT position,snapshot FROM broca_calls WHERE run_id=?1 ORDER BY position",
+        )?;
+        stmt.query_map([id], |r| {
+            Ok((
+                crate::store::read_unsigned::<u64>(r, 0)?,
+                r.get::<_, String>(1)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let mut unknown = 0;
+    for (position, snapshot) in snapshots {
+        let detail: Value = serde_json::from_str(&snapshot)
+            .map_err(|e| CoreError::Corrupt(format!("Broca snapshot: {e}")))?;
+        let handle = detail
+            .get("handle")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let receipt = if detail["acknowledged"] == true {
+            if let Some(value) = detail.pointer("/outcome/value").and_then(Value::as_str) {
+                let text = basal_proto::JsonText::new(value)
+                    .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+                let settlement = if detail.pointer("/outcome/rejected") == Some(&Value::Bool(true))
+                {
+                    basal_proto::Settlement::Rejected
+                } else {
+                    basal_proto::Settlement::Fulfilled
+                };
+                Some(Receipt::Value(crate::ids::payload_hash(settlement, &text)))
+            } else if detail["unknown"].is_string() {
+                Some(Receipt::Unknown)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let state = if receipt.is_some() {
+            ObligationState::Settled
+        } else {
+            match mode {
+                LostSnapshotMode::LiveReconcile if !detail["unknown"].is_string() => {
+                    ObligationState::Open
+                }
+                LostSnapshotMode::LiveReconcile | LostSnapshotMode::OfflineRestore => {
+                    ObligationState::Unknown
+                }
+            }
+        };
+        if state == ObligationState::Unknown {
+            unknown += 1;
+        }
+        insert_obligation(
+            tx,
+            &Obligation {
+                run_id: id.into(),
+                position,
+                handle,
+                state,
+                audit_at: now,
+                detail,
+                receipt,
+                settled_at: receipt.map(|_| now),
+            },
+        )?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('trigger',?1,?2,?3)",
+        params![
+            crate::admission::trigger_key(&live.flow_id, &live.trigger_id),
+            id,
+            now
+        ],
+    )?;
+    Ok(unknown)
+}
+
 /// Inserts one run's obligations in order, with the same checks as
 /// [`insert_obligation`]. The run's saved receipts are decoded and rewritten
 /// once for the whole batch: per row, a terminal close with many calls decoded
