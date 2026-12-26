@@ -926,7 +926,6 @@ impl ModuleHandler for BasalHandler {
         }
         let caller = self.caller(&ctx.route_handle());
         let diagnostics_admitted = self.routes.diagnostics_admitted(&ctx.route_handle());
-        let restore_here_admitted = self.routes.restore_here_admitted(&ctx.route_handle());
         let module = match &*lock(&self.phase) {
             Phase::Ready(m) => m.clone(),
             Phase::Starting => {
@@ -961,6 +960,8 @@ impl ModuleHandler for BasalHandler {
             .await;
         }
         let is_restore_here = method == "restore.here";
+        let restore_here_admitted =
+            is_restore_here && self.routes.restore_here_admitted(&ctx.route_handle());
         let outcome = tokio::task::spawn_blocking(move || {
             if is_restore_here && !restore_here_admitted {
                 return Err(crate::ops::restore_here_not_permitted());

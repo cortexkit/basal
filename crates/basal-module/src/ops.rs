@@ -887,11 +887,10 @@ impl Module {
             RestoreHereRead::Inventory(inventory) => inventory,
             RestoreHereRead::Failed(failure) => return restore_here_failure_result(failure),
         };
-        let mut ownerless_flow_ids = inventory.ownerless_flow_ids;
+        let ownerless_flow_ids = inventory.ownerless_flow_ids;
         if ownerless_flow_ids.len() > RESTORE_HERE_MAX_IDS {
             return Ok(restore_here_refusal("here_too_large"));
         }
-        ownerless_flow_ids.sort();
         let reply = if ownerless_flow_ids.is_empty() {
             json!({"here_now":[]})
         } else {
