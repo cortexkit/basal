@@ -93,9 +93,13 @@ on this computer, using only Git read built-ins.
 | `pattern` | Case-sensitive literal substring, at most 256 UTF-8 bytes, matched against **commit subjects**, not bodies. Ignored for `ref_exists` (pass `""`); an empty pattern for `commit_matching` matches any new commit. |
 | `every` | Check interval, from `5m` through `1d`. |
 
-For `commit_matching`, the first successful run stores the starting commit in
-the instance's `kv` and does not notify for pre-existing matching commits.
-Later checks scan commits reachable from the current head but not the stored
+The watch checks once as soon as it starts, in its
+[creation run](../docs/templates.md#creation-runs), and then at every interval.
+A ref that exists already wakes the Fonso at once. For `commit_matching`, the
+creation run stores the starting commit in the instance's `kv`, also when an
+ended watch is set again, and does not notify for pre-existing matching commits.
+If Git or the ref can't be read at that moment, the first successful check
+stores it. Later checks scan commits reachable from the current head but not the stored
 baseline. A complete scan with no match advances the baseline to that head.
 This uses commit ancestry, not author dates. Rewritten history or a lost
 baseline stops rather than counting older history again. If exactly 500 new
