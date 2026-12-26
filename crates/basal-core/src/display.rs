@@ -373,9 +373,10 @@ pub fn approved_source(
 
 /// The name the apps show for a flow: a template instance or catalog copy
 /// worded from its package's display patterns (see [`approved_source`]) and its
-/// own values, otherwise the manifest's title. While no version of the package
-/// is approved, its newest stored one gives the words. `None` when neither can
-/// be read. Without `agent_name`, a pattern that names the agent doesn't fit.
+/// own values, otherwise the manifest's title. A flow without a package has the
+/// title of its approved version. While no version is approved, the newest
+/// stored one gives the words. `None` when neither can be read. Without
+/// `agent_name`, a pattern that names the agent doesn't fit.
 pub(crate) fn stored_name(
     conn: &rusqlite::Connection,
     flow_id: &str,
@@ -409,8 +410,9 @@ pub(crate) fn stored_name(
             .optional()?,
         None => conn
             .query_row(
-                "SELECT manifest FROM installs WHERE flow_id=?1 ORDER BY version DESC LIMIT 1",
-                [flow_id],
+                "SELECT manifest FROM installs WHERE flow_id=?1 \
+                 ORDER BY version IS ?2 DESC,version DESC LIMIT 1",
+                rusqlite::params![flow_id, version],
                 |r| r.get(0),
             )
             .optional()?,
