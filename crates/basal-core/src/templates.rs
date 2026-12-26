@@ -1765,6 +1765,9 @@ struct KnownEnds {
     unannounced: Option<i64>,
     /// The first expiry of an instance whose schedule runs.
     scheduled: Option<i64>,
+    /// The latest time that the clock must have shown when it stopped an
+    /// instance's schedule at its end. A clock that shows less was put back.
+    stopped_at: Option<i64>,
 }
 
 /// A SQL condition on the instance `t`: its end may be handled here now.
@@ -1796,6 +1799,16 @@ fn scheduled() -> String {
     )
 }
 
+/// The instances whose schedule stopped at their end, and whose flow nobody
+/// switched off.
+fn stopped_at_end() -> String {
+    format!(
+        "FROM schedules s CROSS JOIN template_instances t USING(flow_id) JOIN flows f USING(flow_id)
+         WHERE s.state='disabled' AND t.expiry_notified=1 AND f.removed=0 AND f.state='enabled' AND {}",
+        may_end()
+    )
+}
+
 impl InstanceEnds {
     fn known(store: &crate::Store, conn: &rusqlite::Connection) -> crate::Result<KnownEnds> {
         // SQLite's update hook is silent for the table of holds, so the holds
@@ -1823,6 +1836,11 @@ impl InstanceEnds {
             read_at,
             unannounced: first(&unannounced())?,
             scheduled: first(&scheduled())?,
+            stopped_at: conn.query_row(
+                &format!("SELECT MAX(MIN(s.updated_at,t.expires_at)) {}", stopped_at_end()),
+                [],
+                |r| r.get(0),
+            )?,
         };
         *known = Some(read.clone());
         Ok(read)
@@ -1835,6 +1853,34 @@ impl InstanceEnds {
         conn: &rusqlite::Connection,
     ) -> crate::Result<Option<i64>> {
         Ok(Self::known(store, conn)?.unannounced)
+    }
+
+    /// The flows whose schedule stopped at an end that lies ahead again. The
+    /// clock ran ahead when it stopped them, and was put back since.
+    pub(crate) fn stopped_too_early(
+        store: &crate::Store,
+        conn: &rusqlite::Connection,
+        now: i64,
+    ) -> crate::Result<Vec<String>> {
+        if !Self::known(store, conn)?
+            .stopped_at
+            .is_some_and(|at| crate::clock::put_back_since(at, now))
+        {
+            return Ok(Vec::new());
+        }
+        let flows: Vec<String> = conn
+            .prepare(&format!(
+                "SELECT s.flow_id {} AND MIN(s.updated_at,t.expires_at)>?1 ORDER BY s.flow_id",
+                stopped_at_end()
+            ))?
+            .query_map([now.saturating_add(crate::clock::PUT_BACK_MS)], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if flows.is_empty() {
+            *basal_proto::util::lock(&store.instance_ends.0) = None;
+        }
+        Ok(flows)
     }
 
     /// Whether [`expire_schedules`] has an instance to end at `now`.

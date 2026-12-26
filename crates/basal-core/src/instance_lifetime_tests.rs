@@ -345,3 +345,50 @@ fn a_creation_run_refused_for_another_stop_reopens_nothing_and_says_why() {
         [flow]
     );
 }
+
+/// Beside `schedules_go_on_after_the_clock_was_put_back`, which is about
+/// schedules that a wrong clock didn't stop.
+#[test]
+fn an_instance_that_a_wrong_clock_ended_goes_on_until_its_end() {
+    const HOUR: i64 = 3_600_000;
+    let f = runtime();
+    store_template(&f);
+    let watch = f
+        .rt
+        .instantiate("on-create", 1, "BASAL", &serde_json::json!({}), "10h")
+        .unwrap();
+    let watch = watch["flow_id"].as_str().unwrap();
+    instance(&f, "paused", "agent_a", NOW + 10 * HOUR);
+    f.rt.disable_flow("paused", &crate::Actor::Operator("operator".into()), "manual stop")
+        .unwrap();
+    let active = || {
+        texts(
+            &f,
+            "SELECT flow_id FROM schedules WHERE state='active' ORDER BY flow_id",
+        )
+    };
+    let runs = || f.rt.scheduler().unwrap().tick().unwrap().new_runs().len();
+    let ends = [
+        format!("{watch} {}", NOW + 10 * HOUR),
+        format!("paused {}", NOW + 10 * HOUR),
+    ];
+
+    f.rt.config().clock.set(NOW + 11 * HOUR);
+    assert_eq!(runs(), 0);
+    assert_eq!(announced(&f), ends);
+    assert!(active().is_empty());
+
+    f.rt.config().clock.set(NOW + 120_000);
+    assert_eq!(runs(), 0);
+    assert_eq!(active(), [watch], "a person's stop stays");
+    let writes = f.rt.store().write_transactions_for_test();
+    assert_eq!(runs(), 0);
+    assert_eq!(f.rt.store().write_transactions_for_test(), writes);
+
+    f.rt.config().clock.set(NOW + HOUR);
+    assert_eq!(runs(), 1);
+    f.rt.config().clock.set(NOW + 10 * HOUR);
+    assert_eq!(runs(), 0);
+    assert!(active().is_empty());
+    assert_eq!(announced(&f), ends, "the end is announced once");
+}

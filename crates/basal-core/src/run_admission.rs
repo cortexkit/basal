@@ -475,7 +475,10 @@ impl RunAdmission {
                 ],
                 |r| r.get::<_, bool>(0),
             )?;
-            if due || InstanceEnds::due(&self.store, c, ctx.now_ms)? {
+            if due
+                || InstanceEnds::due(&self.store, c, ctx.now_ms)?
+                || !InstanceEnds::stopped_too_early(&self.store, c, ctx.now_ms)?.is_empty()
+            {
                 return Ok((true, 0));
             }
             let mut fires = c.prepare_cached(&format!(
@@ -512,6 +515,13 @@ impl RunAdmission {
             }
             let mut report = TickReport::default();
             self.admit_planned(tx, &ctx, &mut report)?;
+            for flow in InstanceEnds::stopped_too_early(&self.store, tx, ctx.now_ms)? {
+                self.schedule_step(tx, &flow, &ctx, || {
+                    schedule::table::enable(tx, &flow, now)?;
+                    // The interval can count from a time that lies ahead, too.
+                    schedule::table::resume_from(tx, &flow, now)
+                })?;
+            }
             for flow in schedule::tick::flows_from_the_future(tx, now)? {
                 self.schedule_step(tx, &flow, &ctx, || {
                     schedule::table::resume_from(tx, &flow, now)
