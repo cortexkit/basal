@@ -386,25 +386,31 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
     let mut lines = match action {
         "install" => {
             let note = result["note"].as_str();
-            let approval = match result["card_id"].as_str() {
+            // The reply also names a card that was answered before, so only the
+            // state says whether one is still waiting.
+            let approval = match field(result, "state") {
                 // An approved version of a removed flow doesn't run, so the
                 // note stands instead of the usual word on its approval.
-                _ if result["state"] == "approved" && note.is_some() => String::new(),
-                _ if result["waiting_on"] == "keys" => {
-                    "Approved; waiting for the vault to confirm its keys.".into()
+                "approved" if note.is_some() => String::new(),
+                "approved" if result["approval"]["kind"] == "policy" => {
+                    "Approved by install policy; no approval card is needed.".into()
                 }
-                _ if result["reason"] == "keys_ended" => {
+                "approved" => "Already approved; no new card is needed.".into(),
+                "declined" if result["reason"] == "keys_ended" => {
                     "Declined: the vault did not grant every requested key.".into()
                 }
-                _ if result["reason"] == "keys_deadline_elapsed" => {
+                "declined" if result["reason"] == "keys_deadline_elapsed" => {
                     "Declined: the deadline passed before the vault confirmed every requested key."
                         .into()
                 }
-                Some(card) => format!("The approval card is waiting in Alfonso ({card})."),
-                None if result["approval"]["kind"] == "policy" => {
-                    "Approved by install policy; no approval card is needed.".into()
+                "declined" => "The person declined this version, so it never runs. If they want it now, raise the version and install it again.".into(),
+                _ if result["waiting_on"] == "keys" => {
+                    "Approved; waiting for the vault to confirm its keys.".into()
                 }
-                None => "No approval card is available.".into(),
+                _ => match result["card_id"].as_str() {
+                    Some(card) => format!("The approval card is waiting in Alfonso ({card})."),
+                    None => "No approval card is available.".into(),
+                },
             };
             let approval = [approval.as_str(), note.unwrap_or_default()]
                 .into_iter()

@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "watch-github",
-  "version": 8,
+  "version": 9,
   "title": "Watch a pull request, issue or release",
   "purpose": "Wake a Fonso once for a matching GitHub pull request, issue, or published release event.",
   "explanation": "Wakes a Fonso once when a GitHub pull request, issue or release changes in the way it asked for. Service Connections watches the item. For public repositories that aren't connected, it checks the item regularly for up to 30 days. When the condition is met, or the watch can't start, only that Fonso is woken, its board wait is resolved, and the watch ends. It writes nothing to GitHub.",
-  "changes": "A clearer name and description. How it runs doesn't change.",
+  "changes": "If the Fonso can't be reached when the change happens, the message keeps trying for up to 12 hours. Until now it gave up after ten minutes. Messages about a watch that couldn't start now say Service Connections, the name the apps show.",
   "display": {
     "icon": "github",
     "name": ["{repo} {kind} #{number} {state}", "{repo} {kind} #{number}", "{repo} {kind}s"]
@@ -21,6 +21,7 @@
     ],
     "on_create": true
   },
+  "deadline": "12h",
   "sinks": [{ "agent": "$self", "digest_max": "wake" }, { "kind": "wait" }],
   "ops": [{ "module": "plexus", "op": "events_get" }, { "module": "plexus", "op": "github_watch" }],
   "params": {

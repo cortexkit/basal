@@ -117,7 +117,7 @@ Example values:
 
 ## `watch-github`
 
-Template version **8** asks Plexus to watch the GitHub item when the instance is
+Template version **9** asks Plexus to watch the GitHub item when the instance is
 created. If Plexus already watches the repository for that kind of item, no new
 poll is needed. Otherwise Plexus can poll a public repository for up to 30 days.
 A successful setup is silent. If setup fails, the template wakes the creating
@@ -146,8 +146,10 @@ means `state` is `closed` (including merged PRs). An issue cannot merge, so
 wakes on its first matching repository release event. Basal does not admit
 events published before the instance was first created, so it does not notify
 for older releases. A valid `html_url` (v1) or `url` (v2) becomes a link to the
-PR, issue, or release. A matching event asks Plexus to end any outside watch
-before the instance ends. Without events the instance expires.
+PR, issue, or release. After its message, a matching event asks Plexus to end
+any outside watch, and then the instance ends. Without events the instance expires. A run has 12
+hours, because its event doesn't come again: while Agent Coordination can't take
+the message, the run waits and sends it later.
 
 Example values:
 `{"note":"The fix can ship now","repo":"owner/project","kind":"pr","number":42,"state":"merged"}`.
@@ -187,7 +189,9 @@ no more than `365d` ahead. Past timestamps are refused at creation. Use an
 once when due, or once after downtime (`missed: "once"`). The script writes the
 note and requests its own end; basal also ends one-shot instances after the run
 regardless of outcome. Unlike interval watches, a failed one-shot run has no
-next scheduled check.
+next scheduled check. So it has 12 hours: while Agent Coordination can't take the
+message, the run waits and sends it later. If it fails all the same, basal tells
+the owner at once.
 
 Example values:
 `{"note":"Check the release rollout","at":"2027-01-01T09:00:00Z"}`.

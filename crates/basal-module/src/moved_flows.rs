@@ -233,13 +233,7 @@ impl InstallFiler {
         if policy.workspace_unread() {
             return not_ready("workspace_unavailable");
         }
-        let Ok(profile) = self.catalog.agent_profile(&moved.agent) else {
-            return not_ready(basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE);
-        };
-        let name = profile
-            .and_then(|profile| profile.name)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| moved.agent.clone());
+        let name = self.agent_name(&moved.agent)?;
         let request = InstallRequest {
             script,
             manifest: text,

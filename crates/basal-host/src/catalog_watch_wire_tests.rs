@@ -26,7 +26,8 @@ struct Daemon {
 
 impl Daemon {
     fn list(&self) -> Value {
-        let mut modules = vec![json!({"module_id":"prefrontal","roles":[],"control_ops":[]})];
+        let mut modules = vec![json!({"module_id":"prefrontal","module_version":"1.0.0",
+            "roles":[],"control_ops":[]})];
         if self.provider.load(Ordering::SeqCst) {
             modules.push(json!({"module_id":"provider","control_ops":[],
                 "capabilities":{"provides":["flow-scopes/v1"]},"roles":[

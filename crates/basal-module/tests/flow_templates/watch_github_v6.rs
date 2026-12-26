@@ -38,8 +38,8 @@ fn test_v6() -> Test {
     let t = Test::with_catalog(watch_catalog(true));
     let rt = &t.f.module.rt;
     let registered = rt.register_package(SCRIPT, MANIFEST).unwrap();
-    assert_eq!(registered["version"], 8);
-    rt.approve_package_fixture("watch-github", 8).unwrap();
+    assert_eq!(registered["version"], 9);
+    rt.approve_package_fixture("watch-github", 9).unwrap();
     set_clocks(&t, NOW);
     t
 }
@@ -83,7 +83,7 @@ fn instantiate(t: &Test, args: &Value, expires_in: &str) -> (Value, String) {
         args["kind"].clone()
     };
     let instance = t.f.module.handle(&agent(OWNER), "flow.instantiate", json!({
-        "template":"watch-github","version":8,"expires_in":expires_in,
+        "template":"watch-github","version":9,"expires_in":expires_in,
         "params":{"repo":args["repository"],"kind":kind,"number":args["number"].as_u64().unwrap_or(7),
                   "state":"any_change","note":"Keep me posted."}
     })).unwrap();
@@ -199,7 +199,7 @@ fn a_renewal_after_the_expiry_asks_plexus_again_and_one_before_it_does_not() {
                 &agent(OWNER),
                 "flow.instantiate",
                 json!({
-                    "template":"watch-github","version":8,"expires_in":"60s",
+                    "template":"watch-github","version":9,"expires_in":"60s",
                     "params":{"repo":"outside/repo","kind":"issue","number":7,
                               "state":"any_change","note":"Keep me posted."}
                 }),
@@ -226,6 +226,11 @@ fn assert_failed(t: &Test, instance: &Value, run: &str, code: &str, words: &str)
     let item = &items[0]["item"];
     assert_eq!(item["data"]["observed"]["reason"], code);
     let message = item["body"].as_str().unwrap();
+    // The name that the apps show, not the module's id.
+    assert!(
+        message.starts_with("Service Connections ") && !message.contains("Plexus"),
+        "{code}: {message}"
+    );
     assert!(message.contains(words), "{code}: {message}");
     let calls = t.f.module.rt.calls(run).unwrap();
     let [digest, wait, end] = &calls[calls.len() - 3..] else {
@@ -308,8 +313,48 @@ fn ensure_failure_ends_the_instance_even_if_the_digest_is_refused() {
     );
 }
 
+/// The event is used up with the run it starts, so the message about it waits
+/// for as long as the reminder's does.
 #[test]
-fn matching_v2_event_ends_the_plexus_watch_before_notifying_and_ending() {
+fn a_matching_event_still_arrives_when_its_fonso_can_be_reached_hours_later() {
+    let t = test_v6();
+    let vectors = vectors();
+    let ensure = vectors
+        .iter()
+        .find(|v| v["case"] == "ensure_outside")
+        .unwrap();
+    let end = vectors.iter().find(|v| v["case"] == "end").unwrap();
+    let mut args = ensure["request"]["arguments"].clone();
+    args["expires_at_ms"] = json!(NOW + 86_400_000);
+    reply(
+        &t,
+        &args,
+        HostOutcome::fulfilled(text(ensure["reply"].clone())),
+    );
+    let (instance, _) = create(&t, &args, "1d");
+    let mut expect_end = end["request"]["arguments"].clone();
+    expect_end["repository"] = args["repository"].clone();
+    reply(
+        &t,
+        &expect_end,
+        HostOutcome::fulfilled(text(end["reply"].clone())),
+    );
+    t.host.digest_deferred.store(true, Ordering::Relaxed);
+    let body: Value = serde_json::from_str(EVENT).unwrap();
+    let run = t.admit_event(&instance, "github_issue_changed", "outside/repo", 2, body);
+    t.f.module.engine.run_until_idle(100).unwrap();
+    set_clocks(&t, NOW + 11 * 3_600_000);
+    t.f.module.engine.run_until_idle(100).unwrap();
+    assert!(!t.f.module.rt.run(&run).unwrap().state.is_terminal());
+    assert!(t.items().is_empty());
+    t.host.digest_deferred.store(false, Ordering::Relaxed);
+    set_clocks(&t, NOW + 11 * 3_600_000 + 60_000);
+    t.finish(&run);
+    t.notified(&instance, &run, "GitHub issue changed");
+}
+
+#[test]
+fn matching_v2_event_notifies_first_and_then_ends_the_plexus_watch() {
     for reject_end in [false, true] {
         let t = test_v6();
         let vectors = vectors();
@@ -341,17 +386,19 @@ fn matching_v2_event_ends_the_plexus_watch_before_notifying_and_ending() {
         assert_eq!(item["links"], json!([{"kind":"url","url":body["url"]}]));
         assert!(t.host.github_watches.lock().unwrap().is_empty());
         let calls = t.f.module.rt.calls(&run).unwrap();
+        // The message must not wait for a module that may be gone.
+        let kinds: Vec<_> = calls.iter().map(|call| call.kind.clone()).collect();
         assert_eq!(
-            calls[0].kind,
-            CallKind::Op {
-                module: "plexus".into(),
-                op: "github_watch".into()
-            }
-        );
-        assert_eq!(calls[1].kind, CallKind::Primitive(Primitive::SinkDigest));
-        assert_eq!(
-            calls.last().unwrap().kind,
-            CallKind::Primitive(Primitive::InstanceEnd)
+            kinds,
+            [
+                CallKind::Primitive(Primitive::SinkDigest),
+                CallKind::Primitive(Primitive::SinkWaitResolve),
+                CallKind::Op {
+                    module: "plexus".into(),
+                    op: "github_watch".into()
+                },
+                CallKind::Primitive(Primitive::InstanceEnd),
+            ]
         );
     }
 }

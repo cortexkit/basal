@@ -22,6 +22,7 @@ use entry_statement_filing::FilingSample;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeSelector, ScopeStamp};
 use subc_protocol::{BindIdentity, Principal};
@@ -51,6 +52,8 @@ fn capability(fake: &Fake) {
 struct SecretFixture {
     common: common::Fixture,
     reader: Arc<CoreConsent>,
+    /// When the statements end that the vault prepares from now on.
+    statements_end: Arc<AtomicI64>,
 }
 
 impl std::ops::Deref for SecretFixture {
@@ -60,7 +63,11 @@ impl std::ops::Deref for SecretFixture {
     }
 }
 
-struct BoundVault<T>(Arc<T>, Option<FilingSample>);
+struct BoundVault<T>(Arc<T>, Option<FilingSample>, Arc<AtomicI64>);
+
+fn statements_end() -> Arc<AtomicI64> {
+    Arc::new(AtomicI64::new(2_000_000_000_000))
+}
 
 impl<T: Transport> Transport for BoundVault<T> {
     fn flow_read_exact(
@@ -140,7 +147,7 @@ impl<T: Transport> Transport for BoundVault<T> {
         let encoded =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
         Ok(
-            json!({"status":"approval_required","request_id":request_id,"statement_b64url":encoded,"expires_at_ms":2000000000000_i64}),
+            json!({"status":"approval_required","request_id":request_id,"statement_b64url":encoded,"expires_at_ms":self.2.load(Ordering::SeqCst)}),
         )
     }
 
@@ -154,13 +161,14 @@ fn fixture<T: Transport + 'static>(fake: Arc<T>) -> SecretFixture {
 }
 
 fn fixture_with_files<T: Transport + 'static>(fake: Arc<T>, read_files: bool) -> SecretFixture {
-    fixture_with_vault(BoundVault(fake, None), read_files)
+    fixture_with_vault(BoundVault(fake, None, statements_end()), read_files)
 }
 
 fn fixture_with_vault<T: Transport + 'static>(
     vault: BoundVault<T>,
     read_files: bool,
 ) -> SecretFixture {
+    let statements_end = vault.2.clone();
     let fake = Arc::new(vault);
     let catalog = Arc::new(SubcCatalog::new(fake.clone()));
     let reader = Arc::new(CoreConsent::new(fake.clone()));
@@ -187,7 +195,11 @@ fn fixture_with_vault<T: Transport + 'static>(
             ..common::Options::default()
         },
     );
-    SecretFixture { common, reader }
+    SecretFixture {
+        common,
+        reader,
+        statements_end,
+    }
 }
 
 fn install(f: &common::Fixture, version: u32) -> Result<Value, basal_module::ops::OpError> {
@@ -419,7 +431,10 @@ fn flow_secrets_saved_key_filing_matches_cingulate_sample() {
         .push(json!("flow-install-entry-statements/v1"));
     *fake.cached_catalog.lock().unwrap() = Some(CatalogSnapshot::from_value(catalog).unwrap());
 
-    let f = fixture_with_vault(BoundVault(fake.clone(), Some(sample.clone())), false);
+    let f = fixture_with_vault(
+        BoundVault(fake.clone(), Some(sample.clone()), statements_end()),
+        false,
+    );
     let target = json!({"scheme":"https","host":"api.appstoreconnect.apple.com","path":"/v1/apps"});
     let methods = json!(["GET", "POST"]);
     let mut manifest = manifest(1);
@@ -814,10 +829,11 @@ fn flow_secrets_require_card_proof_for_policy_and_legacy_approvals() {
 #[test]
 fn flow_secrets_declined_expired_and_refused_cards_revoke_their_version() {
     use basal_core::cards::CardState;
-    for (state, choice) in [
-        (CardState::Declined, Some("decline")),
-        (CardState::Expired, None),
-        (CardState::Refused, Some("approve")),
+    // The version whose card expired is asked for again, under another install id.
+    for (state, attempt, choice) in [
+        (CardState::Declined, 1, Some("decline")),
+        (CardState::Pending, 2, None),
+        (CardState::Refused, 1, Some("approve")),
     ] {
         let fake = Fake::new().with_consent_provider();
         let f = fixture(fake.clone());
@@ -828,7 +844,8 @@ fn flow_secrets_declined_expired_and_refused_cards_revoke_their_version() {
             }
         });
         f.reader.poll_once().unwrap();
-        assert_eq!(f.module.rt.cards(FLOW).unwrap()[0].state, state);
+        let card = f.module.rt.cards(FLOW).unwrap().remove(0);
+        assert_eq!((card.state, card.attempt), (state, Some(attempt)));
         assert_eq!(
             f.module.rt.flow(FLOW).unwrap().unwrap().approved_version,
             None
@@ -1491,10 +1508,14 @@ fn a_card_that_got_lost_until_its_statements_ended_is_filed_anew() {
     assert_eq!(lost.attempt, Some(1));
 
     f.clock.set(STATEMENTS_END);
+    f.statements_end
+        .store(STATEMENTS_END + 86_400_000, Ordering::SeqCst);
     // The card may have been answered in time, so its answers come first.
     assert_eq!(install(&f, 1).unwrap_err().code, "consent_unavailable");
     assert_eq!(f.module.rt.cards(FLOW).unwrap()[0].attempt, Some(1));
     f.reader.poll_once().unwrap();
+    // The filing worker now asks again too. Whoever comes first, there is one
+    // new attempt.
     let again = install(&f, 1).unwrap();
     assert_eq!(again["outcome"], "card_raised");
     assert_eq!(again["attempt"], 2);
@@ -1515,6 +1536,139 @@ fn a_card_that_got_lost_until_its_statements_ended_is_filed_anew() {
     let revokes = fake.calls("secret.revoke_flow_grants");
     assert_eq!(revokes.len(), 1);
     assert_eq!(revokes[0]["params"]["flow_install_id"], old);
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let began = std::time::Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_secs(30), "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The card of an agent's automation, which expires before anybody answers.
+fn card_that_expired(fake: &Arc<Fake>) -> (SecretFixture, Value) {
+    let f = fixture(fake.clone());
+    let (_, first) = install_with_reference(&f, "name", "key");
+    let first = first.unwrap();
+    fake.settle_install(FLOW, 1, None);
+    (f, first)
+}
+
+#[test]
+fn a_card_with_a_key_that_expired_is_filed_again_without_an_install() {
+    let fake = Fake::new().with_consent_provider();
+    let (f, first) = card_that_expired(&fake);
+    f.reader.poll_once().unwrap();
+    wait_for("no new card", || fake.install_requests().len() == 2);
+
+    let requests = fake.install_requests();
+    let [old, new] = [0, 1].map(|n| &requests[n]["flow_install"]);
+    for text in [
+        "author",
+        "warnings",
+        "dry_run_summary",
+        "script",
+        "manifest_json",
+    ] {
+        assert_eq!(new[text], old[text], "{text}");
+    }
+    assert_eq!(new["author"]["agent_id"], "ag_synapse");
+    assert_ne!(new["secrets"], old["secrets"], "the statements are new");
+    assert_ne!(requests[1]["dedup_key"], requests[0]["dedup_key"]);
+    let asked = fake.calls_to("claustrum", "secret.request_flow_approval");
+    assert_eq!(asked.len(), 2);
+    assert_ne!(
+        asked[1]["params"]["flow"]["install_id"],
+        first["install_id"]
+    );
+
+    wait_for("not confirmed", || {
+        install_with_reference(&f, "name", "key").1.unwrap()["outcome"] == "card_raised"
+    });
+    assert_eq!(fake.install_requests().len(), 2);
+    let status =
+        |f: &SecretFixture| f.module.rt.install_status(FLOW, None).unwrap()["state"].clone();
+    assert_eq!(status(&f), "pending");
+    approve(&f, &fake, 1);
+    assert_eq!(status(&f), "active");
+}
+
+/// Basal files the first card of a flow that came with a move by itself, so that
+/// card names the agent without a scope, and so does the next one.
+#[test]
+fn a_renewed_card_of_a_moved_flow_still_names_its_agent_without_a_scope() {
+    let fake = Fake::new().with_consent_provider();
+    let (f, _) = card_that_expired(&fake);
+    let author = json!({"agent_id":"ag_synapse"});
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE install_cards SET card=json_set(card,'$.wire_author',json(?1))",
+                [author.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.reader.poll_once().unwrap();
+    wait_for("no new card", || fake.install_requests().len() == 2);
+    assert_eq!(fake.install_requests()[1]["flow_install"]["author"], author);
+}
+
+#[test]
+fn a_renewed_card_waits_for_the_vault_and_for_approvals() {
+    let fake = Fake::new().with_consent_provider();
+    let (f, _) = card_that_expired(&fake);
+    fake.enqueue(
+        "secret.request_flow_approval",
+        vec![Err(WireError::NeverSent("vault restarting".into()))],
+    );
+    fake.enqueue(
+        "consent.request",
+        vec![Err(WireError::NeverSent("not up yet".into()))],
+    );
+    f.reader.poll_once().unwrap();
+    wait_for("no new card", || fake.install_requests().len() == 3);
+    let requests = fake.install_requests();
+    assert_eq!(
+        requests[1], requests[2],
+        "the stored request goes out again"
+    );
+    let asked = fake.calls_to("claustrum", "secret.request_flow_approval");
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[1]["params"], asked[2]["params"]);
+    assert_eq!(f.module.rt.cards(FLOW).unwrap()[0].attempt, Some(2));
+}
+
+#[test]
+fn a_renewed_card_ends_with_the_reason_when_the_key_is_gone() {
+    use basal_core::cards::CardState;
+    let fake = Fake::new().with_consent_provider();
+    let (f, _) = card_that_expired(&fake);
+    fake.enqueue(
+        "secret.request_flow_approval",
+        vec![Err(WireError::Refused {
+            code: "not_found".into(),
+            message: "secret is absent".into(),
+        })],
+    );
+    f.reader.poll_once().unwrap();
+    wait_for("not ended", || {
+        f.module.rt.cards(FLOW).unwrap()[0].state == CardState::Refused
+    });
+    f.module.rt.recover_unprepared_install_attempts().unwrap();
+    assert_eq!(
+        f.module.rt.cards(FLOW).unwrap()[0].state,
+        CardState::Refused
+    );
+    assert_eq!(fake.install_requests().len(), 1);
+    let findings = f
+        .module
+        .handle(&Caller::Operator, "diagnostics.findings", json!({}))
+        .unwrap();
+    assert!(findings.to_string().contains("not_found"));
 }
 
 #[test]

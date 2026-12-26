@@ -53,10 +53,10 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 
 | Basal id | Flow version | Basal code hash |
 | --- | ---: | --- |
-| `cortexkit--flow-remind-at` | 7 | `50b01aa20e65618f6206d6a746c24a4551194abb880d8b581462bafd33098bc5` |
+| `cortexkit--flow-remind-at` | 8 | `61f74b7ae283e4db92563b276480698c808ac4fbbeccc33e29fe518ecdc5f69e` |
 | `cortexkit--flow-watch-file` | 7 | `37d17da2e7ac3b48724ef22e8abd6e68895a8ad19e8b93b712ce88a213f12eb8` |
 | `cortexkit--flow-watch-git` | 8 | `e48b5c5af26dae5f67ca1d96352b7692ee1d3541b70f03fe6a0d45d34eb9aaa9` |
-| `cortexkit--flow-watch-github` | 8 | `9b75072259f2156aa37cb99a37d0883937f71ce6a5a11b06d2f98370fe7e657b` |
+| `cortexkit--flow-watch-github` | 9 | `260c10667c5659e22030df43b67df88ebb4a0378f76ff3779899233fab42d4d6` |
 | `cortexkit--flow-review-findings` | 4 | `9da6f0ae3f701165787c8a202e19dc83c3e0d9a9d2f3882599ac3908c27f49fb` |
 | `cortexkit--flow-github-repo-events` | 7 | `30d266ee2d2b355947b2b66a823d02b6ed1f938833d6e3a0213ae5791c7fff97` |
 | `cortexkit--flow-github-ci-watch` | 5 | `eac1fe0a9663c48cc69b26ef0afaefacaa0103a5e9a61bafc2278fce64def01d` |

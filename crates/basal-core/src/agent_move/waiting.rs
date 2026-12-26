@@ -190,16 +190,19 @@ impl Waiting {
 
 /// What the install card of a flow says about its wait, if the card decides.
 /// `None` also for a card that never reached the person, because Basal then
-/// has to file it again.
+/// has to file it again. `renewed` says that the worker for expired cards already
+/// does that (see `flow_card_renewal`). Two workers must not ask for one version.
 fn card_reason(
     state: Option<&str>,
     disposition: Option<&str>,
     rejected: Option<&str>,
     filed: bool,
+    renewed: bool,
 ) -> Option<&'static str> {
     match state? {
         "pending" if disposition == Some(WAITING_ON_KEYS) => Some(WAITS_FOR_KEY),
         "pending" if filed => Some(WAITS_FOR_CARD),
+        "pending" | "expired" | "withdrawn" if renewed => Some(NOT_READY),
         "declined" if rejected.and_then(key_decline_reason).is_some() => Some(KEY_MISSING),
         "declined" | "rejected" => Some(DECLINED),
         "expired" => Some(CARD_ENDED),
@@ -216,7 +219,8 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
                 p.last_check,p.checked_at IS NULL,p.retry_at IS NOT NULL,{},
                 c.state,c.disposition,c.rejected_reason,COALESCE(c.sending=0 AND c.send_result='filed',0),
                 EXISTS(SELECT 1 FROM install_cards n WHERE n.flow_id=p.flow_id AND n.version>p.version
-                         AND n.state='pending' AND n.send_result='filed')
+                         AND n.state='pending' AND n.send_result='filed'),
+                c.retry_at IS NOT NULL
          FROM agent_move_pending p JOIN flows f ON f.flow_id=p.flow_id
          LEFT JOIN template_instances t ON t.flow_id=p.flow_id
          LEFT JOIN install_cards c ON c.flow_id=p.flow_id AND c.version=p.version
@@ -241,6 +245,7 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
                 r.get::<_, Option<String>>(12)?.as_deref(),
                 r.get::<_, Option<String>>(13)?.as_deref(),
                 r.get(14)?,
+                r.get(16)?,
             )
         };
         let found = Reason::stored(r.get::<_, Option<String>>(7)?.as_deref());

@@ -1,5 +1,7 @@
 //! Runs the install filer after catalog intent commits, never under its writer,
-//! and at the start, for cards that must be sent again.
+//! and at the start, for cards that must be sent again. It also files the cards
+//! that Basal asks for again by itself, of Catalog copies and of the automations
+//! that an agent, the operator or a local caller installed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,11 +50,18 @@ impl Worker {
             let mut scheduled = BTreeMap::<(InstallKind, String, u32), Retry>::new();
             while !stopped.load(Ordering::Acquire) {
                 let answers_read = |provider: &str| filer.answers_read(provider);
-                if let Err(error) = filer.rt.replace_expired_catalog_attempts(answers_read) {
+                let replaced = filer
+                    .rt
+                    .replace_expired_catalog_attempts(answers_read)
+                    .and_then(|()| filer.rt.replace_expired_flow_attempts(answers_read));
+                if let Err(error) = replaced {
                     tracing::warn!(%error, "replacing catalog cards whose vault statements expired");
                 }
-                let retry = match filer.cards_to_send() {
-                    Ok(cards) => {
+                let work = filer
+                    .cards_to_send()
+                    .and_then(|cards| Ok((cards, filer.rt.next_unconfirmed_flow_card_end_ms()?)));
+                let retry = match work {
+                    Ok((cards, end)) => {
                         for (kind, id, version, card) in cards {
                             if stopped.load(Ordering::Acquire) {
                                 return;
@@ -93,7 +102,13 @@ impl Worker {
                                 }
                             }
                         }
-                        scheduled.values().map(|retry| retry.at).min()
+                        // Look at the clock again now and then, because this wait
+                        // doesn't count the time that the computer sleeps.
+                        let end = end.map(|left| {
+                            let left = Duration::from_millis(left.max(0).unsigned_abs());
+                            Instant::now() + left.min(REPLACED_MAX)
+                        });
+                        scheduled.values().map(|retry| retry.at).chain(end).min()
                     }
                     Err(error) => {
                         tracing::warn!(%error, "reading catalog card filing inventory");

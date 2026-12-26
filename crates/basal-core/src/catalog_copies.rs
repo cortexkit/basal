@@ -529,6 +529,7 @@ pub(crate) fn settle_local_hold(
     }
     catalog_copy_cards::recover(tx, Some(agent), now)?;
     ask_again(tx, Some(agent), now)?;
+    crate::flow_card_renewal::ask_again(tx, Some(agent), now)?;
     announce_missed_declines(tx, Some(agent), now)
 }
 

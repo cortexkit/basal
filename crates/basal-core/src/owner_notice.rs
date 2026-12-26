@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 
 const KIND: &str = "flow.owner_notice";
 
+/// A second failure this long after the first one is told at once. A flow that
+/// runs once a day would otherwise fail for three days before anyone hears.
+const LONG_STREAK_MS: i64 = 12 * 60 * 60 * 1000;
+
 #[derive(Default)]
 struct Streak {
     count: u64,
@@ -167,6 +171,85 @@ fn counted(conn: &Connection, id: &str, state: &str, kind: Option<&str>) -> Resu
     ops::counted_failure_staged(conn, id, state, kind)
 }
 
+/// The failures to tell the owner about now, if any, after `run_id` ended.
+fn to_tell(
+    tx: &Transaction,
+    run_id: &str,
+    flow: &str,
+    state: &str,
+    kind: Option<&str>,
+    now: i64,
+) -> Result<Option<Streak>> {
+    if counted(tx, run_id, state, kind)? {
+        let streak = streak(tx, flow)?;
+        let lasts_long = streak
+            .since
+            .is_some_and(|since| since <= now.saturating_sub(LONG_STREAK_MS));
+        let tell = streak.count >= 3
+            || (streak.count == 2 && lasts_long)
+            || nothing_repeats(tx, run_id, flow)?;
+        return Ok(tell.then_some(streak));
+    }
+    // A run that ended because something it needs wasn't ready doesn't count
+    // against the flow: the next run finds it ready. If there is no next run,
+    // the owner has lost it all the same.
+    if state != "failed"
+        || !matches!(kind, Some("readiness_rejection" | "deadline"))
+        || !nothing_repeats(tx, run_id, flow)?
+    {
+        return Ok(None);
+    }
+    let (since, latest) = tx.query_row(
+        "SELECT ended_at,flow_version,error_kind,script_started FROM run_history WHERE run_id=?1",
+        [run_id],
+        |r| {
+            Ok((
+                r.get(0)?,
+                Failure {
+                    run_id: run_id.into(),
+                    version: r.get(1)?,
+                    kind: r.get(2)?,
+                    started: r.get(3)?,
+                },
+            ))
+        },
+    )?;
+    Ok(Some(Streak {
+        count: 1,
+        since: Some(since),
+        latest: Some(latest),
+    }))
+}
+
+/// Whether the flow does nothing by itself that makes up for this failed run.
+/// A one-time schedule doesn't come again. An event is used up with the run it
+/// started, and an instance that listens to events alone, such as one that waits
+/// for a merge, may never get another. A manifest that can't be read answers
+/// false: a notice must never keep a run from ending.
+fn nothing_repeats(tx: &Transaction, run_id: &str, flow: &str) -> Result<bool> {
+    let manifest: Option<String> = tx
+        .query_row(
+            "SELECT s.manifest FROM run_history h JOIN run_snapshots s USING(snapshot_id)
+             WHERE h.run_id=?1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(manifest) = manifest.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
+        return Ok(false);
+    };
+    let trigger = &manifest["trigger"];
+    if !trigger["schedule"].is_null() {
+        return Ok(!trigger["schedule"]["at"].is_null());
+    }
+    Ok(trigger["events"].is_array()
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)",
+            [flow],
+            |r| r.get(0),
+        )?)
+}
+
 fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
     let (flow, state, version, kind): (String, String, u32, Option<String>) = tx.query_row(
         "SELECT flow_id,state,flow_version,error_kind FROM run_history WHERE run_id=?1",
@@ -218,13 +301,12 @@ fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
                 [&flow],
             )?;
         }
-    } else if failing.is_none() && counted(tx, run_id, &state, kind.as_deref())? {
+    } else if failing.is_none() {
         // Once this episode's notice is queued nothing more is sent until a
         // success, so later failures skip the history scan. A flow that keeps
         // failing would otherwise rescan its whole streak on every run, inside
         // the write transaction.
-        let streak = streak(tx, &flow)?;
-        if streak.count >= 3 {
+        if let Some(streak) = to_tell(tx, run_id, &flow, &state, kind.as_deref(), now)? {
             let episode = next_episode(tx, &flow, now)?;
             let owner = owner(tx, &flow)?;
             enqueue(
