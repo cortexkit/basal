@@ -592,6 +592,12 @@ pub trait Host: Send + Sync {
     fn supports_core_capability(&self, _capability: &str) -> bool {
         false
     }
+    /// [`Self::supports_core_capability`] for a caller that must not wait, such
+    /// as one that holds a run's lock. It never asks the daemon, and answers
+    /// false also while nothing is known.
+    fn core_capability_at_hand(&self, _capability: &str) -> bool {
+        false
+    }
     fn refusal_committed(&self, _request: &CallRequest, _refusal: &flow_refusal::FlowRefusal) {}
     /// Registers authority under a route key (`flow_route_key` for an installed
     /// flow version, or `codemode:<run_id>` for a codemode run).

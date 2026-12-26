@@ -2,13 +2,15 @@
 //! for the approval of those that the agent wrote, lets instances of templates go
 //! on, and says why a flow still waits.
 
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use basal_core::agent_move::waiting::{self, Due};
+use basal_core::agent_move::waiting::Due;
 use basal_host::CardDecision;
 use basal_host::install_settings::{InstallMode, InstallSettings};
 
 use super::*;
+use crate::ops::moved_flows::Looks;
 
 const HOUR: i64 = 3_600_000;
 
@@ -146,20 +148,17 @@ fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
     wrote(&a, &own_manifest("own-review", on_review()));
     settings(&b, InstallMode::Ask);
     moved(&door, &a, &b, CUT);
-    let read = |arrival: &str| {
-        b.module
-            .rt
-            .store()
-            .read(|conn| waiting::arrival(conn, arrival, 0))
-            .unwrap()
-    };
+    let untold = || b.module.rt.untold_arrivals().unwrap();
     assert_eq!(reasons(&b), ["own-review:not_checked"]);
-    assert_eq!(read(CUT), None, "nobody has looked at it yet");
+    assert!(untold().is_empty(), "nobody has looked at it yet");
     b.module.engine.pass().unwrap();
     wait_for("the card is filed", || {
         reasons(&b) == ["own-review:waits_for_card"]
     });
-    assert_eq!(read(CUT).unwrap().len(), 1);
+    let arrivals = untold();
+    assert_eq!(arrivals.len(), 1);
+    assert_eq!(arrivals[0].id, CUT);
+    assert_eq!(arrivals[0].waiting.len(), 1);
 
     let cards = b.consent.cards();
     assert_eq!(cards.len(), 1);
@@ -369,4 +368,93 @@ fn a_start_asks_about_a_flow_that_an_earlier_build_left_waiting() {
     wait_for("the card is filed", || {
         reasons(&b) == ["own-review:waits_for_card"]
     });
+}
+
+const READS_CARDS: &str = "flow-owner-cards/v1";
+const TEN_MINUTES: Duration = Duration::from_secs(600);
+
+/// The messages to the Fonso, sent or not.
+fn messages(on: &Computer) -> Vec<Value> {
+    on.sql("SELECT body FROM outbox WHERE kind='flow.owner_cards' ORDER BY seq")
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect()
+}
+
+/// One pass of a worker that has just started and holds a message back for
+/// `wait`. Returns when it would go on.
+fn pass(on: &Computer, wait: Duration) -> Option<Instant> {
+    Looks::new(wait).pass(&on.module.install_filer, &AtomicBool::new(false))
+}
+
+#[test]
+fn a_fonso_gets_one_message_about_what_waits_after_its_move() {
+    let (door, a, b) = two("own-told");
+    b.host.provide_core_capability(READS_CARDS);
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("the message is queued", || !messages(&b).is_empty());
+    let told = messages(&b);
+    assert_eq!(told.len(), 1);
+    assert_eq!(
+        told[0]["notice_id"],
+        format!("{AGENT}:{CUT}:waiting_after_move")
+    );
+    assert_eq!(
+        told[0]["flows"],
+        json!([{"flow_id":"own-review","title":"own-review","reason":"waits_for_card"}])
+    );
+
+    // Neither the person's answer nor a start leads to another one.
+    assert!(b.consent.decide(
+        &b.consent.cards()[0].card_id,
+        CardDecision::Reject,
+        "operator"
+    ));
+    b.module.rt.recheck_moved_flows(None, None).unwrap();
+    b.module.engine.pass().unwrap();
+    pass(&b, Duration::ZERO);
+    assert_eq!(messages(&b), told);
+}
+
+#[test]
+fn a_message_is_held_back_while_a_flow_may_still_go_on_by_itself() {
+    let (door, a, b) = two("own-patient");
+    b.host.provide_core_capability(READS_CARDS);
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&b, InstallMode::Ask);
+    b.consent.set_unavailable(true);
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("the first try failed", || {
+        reasons(&b) == ["own-review:not_ready"]
+    });
+    assert!(pass(&b, TEN_MINUTES).is_some());
+    assert!(messages(&b).is_empty());
+    // The time is over, and it still waits.
+    pass(&b, Duration::ZERO);
+    let told = messages(&b);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["flows"][0]["reason"], "not_ready");
+}
+
+#[test]
+fn a_message_waits_a_while_for_a_prefrontal_that_can_read_it() {
+    let (door, a, b) = two("own-unread");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("the card is filed", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+    let now = Instant::now();
+    let next = pass(&b, TEN_MINUTES).unwrap();
+    assert!(next >= now + TEN_MINUTES, "nothing else is left to do");
+    assert!(messages(&b).is_empty());
+    b.host.provide_core_capability(READS_CARDS);
+    assert_eq!(pass(&b, TEN_MINUTES), None);
+    assert_eq!(messages(&b).len(), 1);
 }

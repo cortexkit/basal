@@ -278,6 +278,8 @@ struct Effects {
     live: LiveRun,
     now: i64,
     end_instance: bool,
+    /// Whether prefrontal reads `repeats` in an owner notice.
+    tells_repeats: bool,
     refusals: Vec<String>,
     audit_actor: Option<String>,
 }
@@ -292,7 +294,12 @@ impl TerminalWrite for Effects {
             self.live.template_incarnation,
         )?;
         if owns {
-            crate::owner_notice::finish_run_staged(tx, &self.live.run_id, self.now)?;
+            crate::owner_notice::finish_run_staged(
+                tx,
+                &self.live.run_id,
+                self.now,
+                self.tells_repeats,
+            )?;
         }
         for body in &self.refusals {
             tx.execute(
@@ -320,8 +327,15 @@ impl TerminalEffects for Services {
         &self,
         live: &LiveRun,
         state: &State,
-        _: RunState,
+        terminal: RunState,
     ) -> Result<Box<dyn TerminalWrite>> {
+        // The run's lock is held here, so this must not ask the daemon.
+        let tells_repeats = terminal != RunState::Succeeded
+            && self.runtime().is_ok_and(|rt| {
+                rt.shared
+                    .host
+                    .core_capability_at_hand(crate::owner_cards::OWNER_CARDS_V1)
+            });
         let mut refusals = Vec::new();
         for call in state.calls.values().filter(|c| c.arrival.is_some()) {
             if let (Some(intent), Some(deferred)) = (&call.intent, &call.deferred)
@@ -344,6 +358,7 @@ impl TerminalEffects for Services {
                             .as_ref()
                             .is_some_and(|a| a.settlement == Settlement::Fulfilled)
                 }),
+            tells_repeats,
             refusals,
             audit_actor: self.audit_actor.clone(),
         }))

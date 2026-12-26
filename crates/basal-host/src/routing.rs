@@ -457,6 +457,9 @@ impl Host for RoutingHost {
     fn supports_core_capability(&self, capability: &str) -> bool {
         self.core.supports_core_capability(capability)
     }
+    fn core_capability_at_hand(&self, capability: &str) -> bool {
+        self.core.core_capability_at_hand(capability)
+    }
     fn on_catalog_change(&self, notify: Arc<dyn Fn() + Send + Sync>) {
         self.core.on_catalog_change(notify);
     }

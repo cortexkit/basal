@@ -135,6 +135,8 @@ struct Controls {
         Result<crate::ScopeDescription, crate::ScopeDescribeError>,
     )>,
     scope_queries: Vec<(subc_protocol::Principal, String)>,
+    /// What the mock's core provides.
+    core_capabilities: HashSet<String>,
 }
 
 struct Shared {
@@ -298,6 +300,13 @@ impl MockHost {
     /// Every install status question the runtime asked, in order.
     pub fn install_queries(&self) -> Vec<(String, u32)> {
         lock(&self.shared.controls).install_queries.clone()
+    }
+
+    /// Lets the mock's core provide `capability` from now on.
+    pub fn provide_core_capability(&self, capability: &str) {
+        lock(&self.shared.controls)
+            .core_capabilities
+            .insert(capability.to_owned());
     }
 
     pub fn open_gate(&self, gate: &str) {
@@ -558,6 +567,14 @@ impl MockHost {
 }
 
 impl Host for MockHost {
+    fn supports_core_capability(&self, capability: &str) -> bool {
+        lock(&self.shared.controls)
+            .core_capabilities
+            .contains(capability)
+    }
+    fn core_capability_at_hand(&self, capability: &str) -> bool {
+        self.supports_core_capability(capability)
+    }
     fn scope_describe(
         &self,
         owner: &subc_protocol::Principal,

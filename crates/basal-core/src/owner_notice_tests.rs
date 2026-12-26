@@ -136,7 +136,7 @@ fn failing_latched(f: &Fixture) -> bool {
         })
         .unwrap()
 }
-fn restart(f: &mut Fixture) {
+pub(super) fn restart(f: &mut Fixture) {
     let mut scratch = Fixture::new(1000);
     std::mem::swap(&mut scratch.rt, &mut f.rt);
     drop(scratch);
@@ -635,12 +635,8 @@ fn failing_notice_names_the_operator_owner() {
     assert_eq!(bus.sent[0]["owner"], json!({"kind": "operator"}));
 }
 
-/// The event that a failed run was started by doesn't come again, so an
-/// instance that starts on events alone is told about its first failure.
-#[test]
-fn failing_notice_of_an_event_instance_comes_at_once_and_names_its_agent() {
-    let f = Fixture::new(1000);
-    let owner = "agent_47120287c700722b";
+/// Starts an instance that runs on events alone for `owner`, and returns its id.
+fn event_instance(f: &Fixture, owner: &str) -> String {
     f.catalog.add_named_agent(owner, "Owner");
     let mut request = f.request("watch");
     let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
@@ -653,17 +649,26 @@ fn failing_notice_of_an_event_instance_comes_at_once_and_names_its_agent() {
     let instance =
         f.rt.instantiate("watch", 1, owner, &json!({"repo":"owner/repo"}), "1h")
             .unwrap();
-    let id = instance["flow_id"].as_str().unwrap();
-    // The instance runs for its agent, not the template's author: prefrontal
-    // routes the health notice to this same stored owner.
-    assert_eq!(
-        f.rt.flow(id).unwrap().unwrap().owner.as_deref(),
-        Some(owner)
-    );
     for event in f.rt.pending_bus_events(10).unwrap() {
         assert_eq!(event.name, "attribution_fact");
         f.rt.bus_event_published(&event).unwrap();
     }
+    instance["flow_id"].as_str().unwrap().to_owned()
+}
+
+/// The event that a failed run was started by doesn't come again, so an
+/// instance that starts on events alone is told about its first failure.
+#[test]
+fn failing_notice_of_an_event_instance_comes_at_once_and_names_its_agent() {
+    let f = Fixture::new(1000);
+    let owner = "agent_47120287c700722b";
+    let id = event_instance(&f, owner);
+    // The instance runs for its agent, not the template's author: prefrontal
+    // routes the health notice to this same stored owner.
+    assert_eq!(
+        f.rt.flow(&id).unwrap().unwrap().owner.as_deref(),
+        Some(owner)
+    );
     let mut bus = NoticeBus::default();
     for n in 1..=3 {
         drive(&f, n, Some("event_not_visible"), false);
@@ -754,4 +759,39 @@ fn failing_notice_without_a_stored_owner_omits_owner_and_still_finishes() {
     assert_eq!(bus.sent.len(), 1);
     assert_eq!(bus.sent[0]["kind"], "failing");
     assert!(bus.sent[0].get("owner").is_none());
+}
+
+/// Agent Coordination says in its message whether the Fonso can wait for the
+/// next run. An older one refuses a notice with a member that it doesn't know.
+#[test]
+fn a_failing_notice_says_whether_the_flow_runs_again_only_if_core_reads_it() {
+    let failing = |readable: bool, instance: bool| {
+        let f = if instance {
+            Fixture::new(1000)
+        } else {
+            setup()
+        };
+        if instance {
+            event_instance(&f, "agent_47120287c700722b");
+        }
+        f.source
+            .reads_owner_cards
+            .store(readable, Ordering::Relaxed);
+        for n in 1..=3 {
+            drive(&f, n, Some("event_not_visible"), false);
+        }
+        drive(&f, 4, None, true);
+        let mut bus = NoticeBus::default();
+        bus.drain(&f);
+        bus.drain(&f);
+        assert_eq!(bus.sent.len(), 2);
+        assert_eq!(bus.sent[0]["kind"], "failing");
+        assert_eq!(bus.sent[1]["kind"], "recovered");
+        assert_eq!(bus.sent[1].get("repeats"), None);
+        bus.sent[0].get("repeats").cloned()
+    };
+    assert_eq!(failing(true, false), Some(json!(true)));
+    assert_eq!(failing(true, true), Some(json!(false)));
+    assert_eq!(failing(false, false), None);
+    assert_eq!(failing(false, true), None);
 }

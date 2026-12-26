@@ -1149,7 +1149,12 @@ detail text: it is truncated to 128 bytes and bytes outside `[a-z0-9_.:-]` becom
 null for recovery, auto-disable and `undecided`. Recovery has null `error_kind` and zero
 failures, and retains the episode's first-failure time. `undecided` has zero
 failures, `error_kind` `undecided`, a null `failing_since_ms`, and the id and
-version of the ended run. Auto-disable uses the
+version of the ended run. If prefrontal provides `flow-owner-cards/v1`, a `failing`
+notice also has `repeats`: true if the flow runs again by itself, false if the
+version runs on a one-time schedule or the flow is a template instance that starts
+on events only. The other kinds never have it. An older prefrontal refuses a
+member that it doesn't know, so without that capability, or while basal doesn't
+know what prefrontal provides, the member is left out. Auto-disable uses the
 most recently admitted run's id and version, even when that run is not a counted
 failure; without any admitted run, basal warns and skips the notice instead of
 sending an invalid id. Exact JSON payload vectors live in
@@ -1169,6 +1174,29 @@ Unpublished notices stay queued and use the bus retry deadline only.
 
 Obsolete install/disable owner-outbox rows without a consumer are discarded;
 install card status and operator decision cards remain authoritative.
+
+### Messages about cards (`flow.owner_cards`)
+
+A second kind of message tells an agent about approvals of its own automations that
+basal asked for without it. It leaves through the same outbox, on
+`ck.<account>.event.basal.flow_owner_cards.v1`, without a reader token, with
+`notice_id` as `Nats-Msg-Id` and the same retries. It is sent only if prefrontal
+provides `flow-owner-cards/v1`. The body has these members:
+
+- `notice_id`: `<agent_id>:<occasion>:<kind>`. The same occasion always gives the
+  same id.
+- `agent_id`, `kind`, and `at_ms` in Unix milliseconds.
+- `flows`: at most 20 automations, each with `flow_id`, `title` (the name that the
+  apps show) and, if there is one, `reason`, a code without its detail. More codes
+  can be added.
+- `more`: how many automations are not named.
+
+So far `kind` is always `waiting_after_move`, and the occasion is the move's
+`cutId`: see [Moving an agent's flows](#moving-an-agents-flows-agent-datav1) for
+when it is sent and for the codes. When the broker has a message, its row gets
+`delivered_at` besides `bus_published_at`, because an earlier build that opens this
+store goes by the first. Samples are in
+[`test-vectors/flow-owner-cards-v1-pretag`](../test-vectors/flow-owner-cards-v1-pretag/README.md).
 
 ## Stored-value epochs in management replies
 
@@ -1833,7 +1861,23 @@ names on each item.
   The replies' `disabled.reason` says in a sentence why a flow waits. Internally
   each has a short code: `not_checked`, `waits_for_card`, `waits_for_key`,
   `key_missing`, `declined`, `card_ended`, `not_ready`, `cant_run_here`,
-  `settings_dont_fit`, `other_code` or `package_missing`. An open card that Basal
+  `settings_dont_fit`, `other_code` or `package_missing`.
+
+  The agent gets one [message](#messages-about-cards-flowowner_cards) for each
+  arrival, with everything that still waits, once each of its flows has been
+  looked at. If everything runs by then, it hears nothing. While one of them is
+  `not_ready`, which usually passes by itself, or prefrontal doesn't provide
+  `flow-owner-cards/v1`, the message is held back for up to ten minutes. A start of
+  basal begins these ten minutes anew. After that, basal sends what still waits.
+  If prefrontal still can't read it, the agent isn't told about this arrival, also
+  not after a later update of prefrontal, and the log says so. Basal notes in the
+  waiting rows, in the transaction that queues the message, that the agent was
+  told, so a restart neither loses nor repeats it. Nothing more is sent about the
+  arrival, whatever changes later. An agent that is frozen or archived isn't told
+  before that ends. Flows that already waited before basal was updated to a version
+  with this message count as an arrival that the agent hasn't been told about.
+
+  An open card that Basal
   filed for a moved flow doesn't keep the agent from moving on: `release`
   withdraws it, and the next computer asks itself. A
   moved flow still waiting after a day shows in `diagnostics.findings` as

@@ -64,12 +64,6 @@ impl Reason {
         }
     }
 
-    /// Reads what [`crate::Runtime::end_look`] stored. An earlier build wrote a
-    /// plain sentence there, which says nothing that is of use now.
-    fn stored(text: Option<&str>) -> Option<Self> {
-        serde_json::from_str(text?).ok()
-    }
-
     /// Why the flow waits, to complete "because …", and what to do about it, a
     /// sentence without its full stop. Both are for the flow's own agent and
     /// for the person.
@@ -136,6 +130,40 @@ impl Reason {
     }
 }
 
+/// What `agent_move_pending.last_check` holds for a flow.
+#[derive(Default, Serialize, Deserialize)]
+struct LastCheck {
+    /// The [`Reason`] that the last look found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    /// The flow's agent was told what waits since this arrival, or can't be told
+    /// (see [`crate::Runtime::tell_of_arrival`]). Every flow that still waits then
+    /// carries this, so it is known until the last of them goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    told: bool,
+}
+
+impl LastCheck {
+    /// An earlier build wrote a plain sentence there, which says nothing that is
+    /// of use now.
+    fn read(text: Option<&str>) -> Self {
+        text.and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_default()
+    }
+
+    fn write(&self, conn: &Connection, flow_id: &str) -> Result<()> {
+        let text =
+            serde_json::to_string(self).map_err(|error| CoreError::Invalid(error.to_string()))?;
+        conn.execute(
+            "UPDATE agent_move_pending SET last_check=?2 WHERE flow_id=?1",
+            params![flow_id, text],
+        )?;
+        Ok(())
+    }
+}
+
 /// What Basal can do for a waiting flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Due {
@@ -163,7 +191,10 @@ pub struct Waiting {
     from_template: bool,
     pub reason: Reason,
     pub due: Due,
+    /// Whether the reason is what a finished look found, and nothing has asked
+    /// for another look since.
     looked_at: bool,
+    told: bool,
 }
 
 impl Waiting {
@@ -248,9 +279,11 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
                 r.get(16)?,
             )
         };
-        let found = Reason::stored(r.get::<_, Option<String>>(7)?.as_deref());
+        let last = LastCheck::read(r.get::<_, Option<String>>(7)?.as_deref());
+        let found = last.code.map(|code| Reason::new(&code, last.detail));
         let (fresh, checking, held): (bool, bool, bool) = (r.get(8)?, r.get(9)?, r.get(10)?);
-        let looked_at = card.is_some() || found.is_some();
+        // A card says how things stand, also while the engine checks the flow.
+        let looked_at = !held && (card.is_some() || (found.is_some() && !fresh && !checking));
         let reason = match card {
             Some(code) => Reason::new(code, None),
             None => found.unwrap_or_else(|| Reason::new(NOT_CHECKED, None)),
@@ -276,6 +309,7 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
             reason,
             due,
             looked_at,
+            told: last.told,
         });
     }
     Ok(waiting)
@@ -319,13 +353,69 @@ pub fn came_along(conn: &Connection, flow_id: &str, version: u32) -> Result<bool
     )?)
 }
 
-/// The flows of one arrival that still wait, once every one of them has been
-/// looked at; `None` before that. A message to the agent about what waits after a
-/// move belongs at this moment, because each reason is known only then.
-pub fn arrival(conn: &Connection, arrival: &str, now_ms: i64) -> Result<Option<Vec<Waiting>>> {
-    let mut waiting = list(conn, None, now_ms)?;
-    waiting.retain(|flow| flow.arrival == arrival);
-    Ok(waiting.iter().all(|flow| flow.looked_at).then_some(waiting))
+/// The flows that came with one move and still wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrival {
+    pub agent: String,
+    /// See [`Waiting::arrival`].
+    pub id: String,
+    pub waiting: Vec<Waiting>,
+}
+
+impl Arrival {
+    /// Whether a flow waits only for something that usually passes by itself
+    /// within minutes.
+    pub fn may_go_on_soon(&self) -> bool {
+        self.waiting
+            .iter()
+            .any(|flow| flow.reason.code == NOT_READY)
+    }
+}
+
+/// The arrivals that the agent hasn't been told about, each once every flow of it
+/// that still waits has been looked at. A message belongs at this moment, because
+/// each reason is known only then. An arrival of which nothing waits isn't here.
+pub fn untold(conn: &Connection, now_ms: i64) -> Result<Vec<Arrival>> {
+    let mut arrivals: Vec<Arrival> = Vec::new();
+    for flow in list(conn, None, now_ms)? {
+        match arrivals
+            .iter_mut()
+            .find(|arrival| arrival.agent == flow.agent && arrival.id == flow.arrival)
+        {
+            Some(arrival) => arrival.waiting.push(flow),
+            None => arrivals.push(Arrival {
+                agent: flow.agent.clone(),
+                id: flow.arrival.clone(),
+                waiting: vec![flow],
+            }),
+        }
+    }
+    arrivals.retain(|arrival| {
+        arrival
+            .waiting
+            .iter()
+            .all(|flow| flow.looked_at && !flow.told)
+    });
+    Ok(arrivals)
+}
+
+/// Marks every flow of `arrival`, also those that [`list`] leaves out, so that
+/// [`untold`] never returns it again.
+pub(crate) fn mark_told(conn: &Connection, arrival: &Arrival) -> Result<()> {
+    let flows = conn
+        .prepare(
+            "SELECT flow_id,last_check FROM agent_move_pending WHERE agent_id=?1 AND cut_id=?2",
+        )?
+        .query_map([&arrival.agent, &arrival.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (flow_id, text) in flows {
+        let mut last = LastCheck::read(text.as_deref());
+        last.told = true;
+        last.write(conn, &flow_id)?;
+    }
+    Ok(())
 }
 
 /// Whether this exact version came with a move, and no person was asked about it
@@ -392,6 +482,12 @@ impl crate::Runtime {
         self.store().read(|conn| list(conn, None, now))
     }
 
+    /// The arrivals that their agents have yet to be told about (see [`untold`]).
+    pub fn untold_arrivals(&self) -> Result<Vec<Arrival>> {
+        let now = self.config().clock.now_ms();
+        self.store().read(|conn| untold(conn, now))
+    }
+
     /// Whether Basal may still ask for the approval of `moved`. The agent can
     /// have installed it, or a card can have been filed, since it was listed.
     pub fn still_to_ask(&self, moved: &Waiting) -> Result<bool> {
@@ -421,14 +517,19 @@ impl crate::Runtime {
 
     /// Stores why `moved` still waits after a look.
     pub fn end_look(&self, moved: &Waiting, reason: &Reason) -> Result<()> {
-        let text =
-            serde_json::to_string(reason).map_err(|error| CoreError::Invalid(error.to_string()))?;
         self.store().write(|tx| {
             if moved.still(tx)? {
-                tx.execute(
-                    "UPDATE agent_move_pending SET last_check=?2 WHERE flow_id=?1",
-                    params![moved.flow_id, text],
+                let text: Option<String> = tx.query_row(
+                    "SELECT last_check FROM agent_move_pending WHERE flow_id=?1",
+                    [&moved.flow_id],
+                    |r| r.get(0),
                 )?;
+                LastCheck {
+                    code: Some(reason.code.clone()),
+                    detail: reason.detail.clone(),
+                    told: LastCheck::read(text.as_deref()).told,
+                }
+                .write(tx, &moved.flow_id)?;
             }
             Ok(())
         })

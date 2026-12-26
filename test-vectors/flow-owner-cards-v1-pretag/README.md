@@ -1,0 +1,49 @@
+# Messages to a Fonso about its automations, v1 pre-tag
+
+After a Fonso moves to another computer, some of its automations can't run there
+yet. Automations does what it can by itself and then tells the Fonso once which
+ones still wait. The message goes over the bus:
+
+- subject `ck.account.event.basal.flow_owner_cards.v1`, called `flow.owner_cards`;
+- header `Nats-Msg-Id`: the `notice_id` of the body.
+
+It is sent only if Agent Coordination provides the capability
+`flow-owner-cards/v1`.
+
+| File | What it shows |
+| --- | --- |
+| `waiting-after-move.json` | Three automations that wait for different reasons: a card that the person hasn't answered, something missing on this computer, a package that isn't installed. |
+| `waiting-after-move-more.json` | 22 automations. The message names 20, and `more` counts the other two. They have no title of their own, so `title` is the id. |
+| `failing-repeats.json` | The existing notice `failing` on `flow_owner_notice.v1`, with the new member `repeats`. The automation runs again by itself. |
+| `failing-used-up.json` | The same for an automation that doesn't run again by itself, such as a reminder. |
+
+What a reader has to know:
+
+- `notice_id` is `<agent id>:<id of the move>:<kind>`. An id that was seen before
+  is the same message again. Nothing more follows about the same move.
+- `flows` has at least one automation and at most 20.
+- `reason` is one of `waits_for_card`, `waits_for_key`, `key_missing`, `declined`,
+  `card_ended`, `not_ready`, `cant_run_here`, `settings_dont_fit`, `other_code`
+  and `package_missing`. More can be added.
+- `repeats` is only in `failing`, and only if the capability above is there. It is
+  left out when Automations can't tell. `recovered`, `auto_disabled` and
+  `undecided` stay as they are.
+
+The files hold the exact bytes of the bodies, without a newline at the end. All ids
+and names are made up.
+
+`pretag` in the name says that no release has this message yet, so the files may
+still change. A script derived them from the description of the message before the
+code could be built. **They have not yet been compared with a real run.** The tests
+below do that byte for byte. To check the files from the repository root:
+
+```sh
+cargo test --locked -p basal-core --lib -- after_a_move twenty_automations whether_the_flow_runs_again name_every_sample
+```
+
+With `BASAL_WRITE_VECTORS=1` in front, the same command writes the four files anew.
+Then write the checksums:
+
+```sh
+cd test-vectors/flow-owner-cards-v1-pretag && shasum -a 256 *.json > SHA256SUMS
+```

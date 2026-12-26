@@ -373,6 +373,15 @@ impl Host for CoreHost {
     fn supports_core_capability(&self, capability: &str) -> bool {
         self.supports_capability(capability)
     }
+    fn core_capability_at_hand(&self, capability: &str) -> bool {
+        self.transport
+            .cached_catalog_snapshot()
+            .is_some_and(|catalog| {
+                catalog
+                    .module(CORE)
+                    .is_some_and(|entry| entry.provides(capability))
+            })
+    }
     fn classify(&self, kind: &CallKind) -> CallClass {
         match kind {
             CallKind::Primitive(Primitive::Facts) => CallClass::Query,

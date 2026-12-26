@@ -599,6 +599,8 @@ fn outbox_retention_keeps_each_unfinished_delivery_path() {
              (1,'flow.owner_notice','bus-done-call-pending','{}',NULL,2),
             (1,'flow.owner_notice','bus-pending','{}',2,NULL),
             (1,'flow.owner_notice','done','{}',2,2),
+             (1,'flow.owner_cards','cards-pending','{}',NULL,NULL),
+             (1,'flow.owner_cards','cards-done','{}',2,2),
              (1,'codemode.late_result_ready','wake-pending','{}',NULL,NULL),
              (1,'codemode.late_result_ready','wake-done','{}',NULL,2),
              (1,'attribution.fact','fact-pending','{}',NULL,NULL),
@@ -625,6 +627,7 @@ fn outbox_retention_keeps_each_unfinished_delivery_path() {
         kept,
         [
             "bus-pending",
+            "cards-pending",
             "fact-pending",
             "revoke-pending",
             "wake-pending"
