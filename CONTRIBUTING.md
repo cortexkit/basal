@@ -21,11 +21,12 @@ cargo test --locked -p basal-worker -p basal-module -p basal-testkit -p basal-ri
 cargo test --locked -p basal-module -p basal-rig --features basal-module/rig-kill-hook
 ```
 
-CI also builds every target at the declared minimum Rust version:
+CI also builds every target at the workspace's `rust-version` in `Cargo.toml`:
 
 ```sh
-cargo +1.89.0 check --workspace --all-targets --locked
-cargo +1.89.0 check --workspace --all-targets --locked --features basal-module/rig-kill-hook
+minimum=$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' Cargo.toml)
+cargo +"$minimum" check --workspace --all-targets --locked
+cargo +"$minimum" check --workspace --all-targets --locked --features basal-module/rig-kill-hook
 ```
 
 Formatting and the script checks run once in a build-cache-free `lint` job:
