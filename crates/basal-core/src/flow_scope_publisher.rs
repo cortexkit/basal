@@ -560,8 +560,9 @@ impl ScopePublisher {
         Ok(Attempt::Stable(plan.issues))
     }
 
-    /// Which agent each of these authors names, if any. Every pass that has a
-    /// reason asks the registry.
+    /// Which agent each of these authors names, if any. Asks the registry,
+    /// except in a pass that only the fallback timer started: that one uses the
+    /// last answer while it is recent.
     fn resolve_authors(
         &mut self,
         rt: &Runtime,

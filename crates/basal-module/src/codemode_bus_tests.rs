@@ -229,8 +229,9 @@ fn restart_publishes_a_stored_failure_whose_provider_code_is_not_snake_case() {
     assert_eq!(reply["structuredContent"]["error"]["code"], "Not-Found");
 }
 
-/// A start asks which callers still wait for a late result. Every keyed program
-/// ever run has a row in that table, so the question must not visit them all.
+/// A start asks which callers still wait for a late result. Every `codemode`
+/// call that ever carried a call key has a row in that table, so the question
+/// must not visit them all.
 #[test]
 fn owed_results_are_found_without_reading_every_earlier_program_call() {
     let steps = |earlier: u32| {

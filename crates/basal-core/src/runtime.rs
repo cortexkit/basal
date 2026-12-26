@@ -464,7 +464,7 @@ impl Runtime {
         // delete, and which lost permissions are still checked.
         // codemode_tool_calls_owed holds only the calls whose caller still waits
         // for a late result. Every start asks for them, and the table keeps a
-        // row for each keyed program ever run.
+        // row for each `codemode` call that ever carried a call key.
         store.write(|tx| {
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS run_history_flow_ended
