@@ -810,6 +810,26 @@ fn operator_removal_matches_new_lifetimes_without_widening_the_removed_filter() 
     );
     assert_eq!(custom("main")["paused"], true);
     assert!(custom("other").get("paused").is_none());
+
+    // The column still holds valid JSON, but the removal no longer says which
+    // repository it covered. Do not start a new watch on that evidence.
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE template_instances SET params='{}' WHERE flow_id=?1",
+                [removed["flow_id"].as_str().unwrap()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let request = json!({"repo":"acme/a","branch":"another"});
+    let result =
+        f.rt.instantiate("github-ci-watch", 1, "BASAL", &request, "1h");
+    assert!(
+        matches!(result, Err(crate::templates::TemplateError::Refused(r)) if r.code == "removed_target_unreadable")
+    );
+    let id = crate::templates::instance_id("github-ci-watch", "BASAL", &request);
+    assert!(f.rt.flow(&id).unwrap().is_none());
 }
 
 #[test]

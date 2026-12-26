@@ -3,6 +3,12 @@ use serde_json::Value;
 
 pub(super) const REASON: &str = "recreated_after_operator_removal";
 
+pub(super) enum Removal {
+    None,
+    Matched(String),
+    Unreadable,
+}
+
 /// Finds an operator uninstall for the same target under a different set of
 /// settings. An operator's `removed_by` comes from uninstall; a pause reason
 /// is free text.
@@ -11,9 +17,9 @@ pub(super) fn matching_removal(
     template: &str,
     agent: &str,
     values: &Value,
-) -> crate::Result<Option<String>> {
+) -> crate::Result<Removal> {
     let Some(target) = Target::from_params(template, values) else {
-        return Ok(None);
+        return Ok(Removal::None);
     };
     // The single-template flow-id range uses the primary key. Look up the
     // settings by id only after filtering to this owner and operator removals.
@@ -30,16 +36,24 @@ pub(super) fn matching_removal(
         template,
         agent
     ])?;
+    let mut result = Removal::None;
     while let Some(row) = rows.next()? {
         let stored: String = row.get(1)?;
-        if let Ok(stored) = serde_json::from_str::<Value>(&stored)
-            && let Some(previous) = Target::from_params(template, &stored)
-            && target.overlaps(&previous)
-        {
-            return Ok(Some(row.get(0)?));
+        let parsed = serde_json::from_str::<Value>(&stored).ok();
+        let Some(previous) = parsed
+            .as_ref()
+            .and_then(|v| Target::from_params(template, v))
+        else {
+            // An unreadable removal is not proof of a different target. A
+            // definite match elsewhere can still take the normal Resume path.
+            result = Removal::Unreadable;
+            continue;
+        };
+        if target.overlaps(&previous) {
+            return Ok(Removal::Matched(row.get(0)?));
         }
     }
-    Ok(None)
+    Ok(result)
 }
 
 #[derive(PartialEq, Eq)]

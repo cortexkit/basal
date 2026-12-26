@@ -1841,7 +1841,18 @@ impl crate::Runtime {
                 } else if let Some(by) = own_removal {
                     Some(by.to_owned())
                 } else {
-                    operator_stop::matching_removal(tx, template, agent, &values)?
+                    match operator_stop::matching_removal(tx, template, agent, &values)? {
+                        operator_stop::Removal::None => None,
+                        operator_stop::Removal::Matched(by) => Some(by),
+                        operator_stop::Removal::Unreadable => {
+                            refusal = Some(Refusal {
+                                code: "removed_target_unreadable",
+                                message: Some("Automations couldn't check what the person removed. Nothing started.".into()),
+                                detail: Value::Null,
+                            }.into());
+                            return Ok(Value::Null);
+                        }
+                    }
                 };
                 // An expired instance starts over too: whatever its setup
                 // arranged elsewhere may have ended with the old lifetime.

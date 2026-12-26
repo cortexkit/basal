@@ -353,6 +353,8 @@ match both; `*` matches any sequence, including `/`. Pausing an overlapping
 request does not put additional repositories on hold. `remind-at` compares
 both the normalized instant and the exact note. Other templates continue to
 compare all settings. These rules apply to both built-in and catalog forms.
+If the saved settings of a removed watch cannot identify its target and no
+other removal matches, `removed_target_unreadable` stops the request.
 
 A default and the same explicitly supplied canonical value identify the same
 instance. When a local zone default falls back to `UTC`, the reply includes
