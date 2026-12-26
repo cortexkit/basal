@@ -2458,36 +2458,39 @@ impl crate::Runtime {
                 // A template from the catalog is approved by its installation.
                 let from_catalog = p.package.is_some()
                     && catalog_version_serves(tx, &p.flow_id, p.version, &p.code_hash)?;
-                // A missing source hash says nothing about local approval. A
-                // template still needs the matching local version and approval.
-                let (version, approved) = match &p.package {
-                    Some(_) if from_catalog => (p.version, true),
+                // Some(false) means the local version is approved but the
+                // source didn't send its hash. Check its lifetime here, but
+                // let the worker validate the carried settings before lifting.
+                let (version, may_lift) = match &p.package {
+                    Some(_) if from_catalog => (p.version, Some(true)),
                     Some(package) => tx.query_row(
-                        "SELECT f.approved_version,EXISTS(SELECT 1 FROM package_approvals a JOIN package_versions v USING(package,version)
+                        "SELECT f.approved_version,(SELECT CASE
+                              WHEN a.version<>?2 THEN 1
+                              WHEN ?5 AND EXISTS(SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id) THEN 0
+                              WHEN a.code_hash=?3 THEN 1
+                            END FROM package_approvals a JOIN package_versions v USING(package,version)
                            WHERE a.package=?1 AND a.version=f.approved_version AND a.state='approved'
-                              AND (a.version<>?2 OR a.code_hash=?3 OR (?5 AND EXISTS(
-                                  SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id)))
                               AND v.code_hash=a.code_hash
                              AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version))
                          FROM flows f WHERE f.flow_id=?4",
                         params![package, p.version, p.code_hash.as_slice(), p.flow_id, p.code_hash == UNKNOWN_HASH],
-                        |row| Ok((row.get::<_, Option<u32>>(0)?.unwrap_or(p.version), row.get::<_, bool>(1)?)),
+                        |row| Ok((row.get::<_, Option<u32>>(0)?.unwrap_or(p.version), row.get::<_, Option<bool>>(1)?)),
                     )?,
                     None => tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM installs i JOIN flows f USING(flow_id)
                            WHERE i.flow_id=?1 AND i.version=?2 AND i.code_hash=?3 AND i.state='approved'
                              AND i.revoked_at IS NULL AND f.approved_version=i.version)",
                         params![p.flow_id, p.version, p.code_hash.as_slice()],
-                        |row| Ok((p.version, row.get(0)?)),
+                        |row| Ok((p.version, row.get::<_, bool>(0)?.then_some(true))),
                     )?,
                 };
                 let blocked = match &p.package {
-                    Some(package) if approved => {
+                    Some(package) if may_lift.is_some() => {
                         template_move_block(tx, &p, package, version, from_catalog, now)?
                     }
                     _ => None,
                 };
-                if approved && blocked.is_none() {
+                if may_lift == Some(true) && blocked.is_none() {
                     if p.package.is_some() {
                         crate::packages::materialize_version(tx, &p.flow_id, version, now)?;
                     }

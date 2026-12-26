@@ -244,11 +244,15 @@ const NO_END: i64 = i64::MAX;
 const MOVED_TEMPLATE: &str = "move-lifetime";
 
 fn approve_lifetime(on: &Computer, version: u32, limit: &str) {
+    approve_lifetime_with_item_bound(on, version, limit, 100);
+}
+
+fn approve_lifetime_with_item_bound(on: &Computer, version: u32, limit: &str, max_bytes: u32) {
     let manifest = json!({
         "id":MOVED_TEMPLATE,"version":version,"purpose":"Test a moved instance's lifetime",
         "explanation":"It runs on a schedule without other effects.","changes":"Lifetime limit.",
         "trigger":{"schedule":{"interval":"1h"}},
-        "params":{"item":{"type":"string","max_bytes":100}},
+        "params":{"item":{"type":"string","max_bytes":max_bytes}},
         "template":{"max_per_agent":1,"max_lifetime":limit}
     });
     on.module
@@ -305,6 +309,22 @@ fn assert_lifetime_wait(reason: &agent_move::waiting::Reason, words: &str) {
     );
 }
 
+fn finish_waiting_look(b: &Computer) -> agent_move::waiting::Reason {
+    use agent_move::waiting::Due;
+
+    let rt = &b.module.rt;
+    let waiting = rt.waiting_after_move().unwrap().remove(0);
+    assert_eq!(waiting.due, Due::Now);
+    assert!(rt.begin_look(&waiting).unwrap());
+    let reason = rt.resume_moved_instance(&waiting).unwrap().unwrap();
+    rt.end_look(&waiting, &reason).unwrap();
+    let after = rt.waiting_after_move().unwrap().remove(0);
+    assert_eq!(after.reason, reason);
+    assert_eq!(after.due, Due::Later);
+    assert_eq!(rt.check_due_moved_flows().unwrap(), Default::default());
+    reason
+}
+
 fn check_moved_lifetime_table(direct: bool) {
     let cases = [
         (None, 1, "until_stopped", None),
@@ -338,6 +358,15 @@ fn check_moved_lifetime_table(direct: bool) {
                     assert_eq!(report.waiting, [&*id], "{tag}");
                     assert!(report.approved.is_empty(), "{tag}");
                     assert_lifetime_wait(&rt.waiting_after_move().unwrap()[0].reason, words);
+                    assert_lifetime_wait(&finish_waiting_look(&b), words);
+                } else if version == 1 && unknown_hash {
+                    assert_eq!(report.waiting, [&*id], "{tag}");
+                    assert!(report.approved.is_empty(), "{tag}");
+                    assert_eq!(state(&b), HELD, "{tag}");
+                    let waiting = rt.waiting_after_move().unwrap().remove(0);
+                    assert_eq!(waiting.due, agent_move::waiting::Due::Now);
+                    assert!(rt.begin_look(&waiting).unwrap());
+                    assert_eq!(rt.resume_moved_instance(&waiting).unwrap(), None, "{tag}");
                 } else {
                     assert_eq!(report.approved, [&*id], "{tag}");
                     assert!(report.waiting.is_empty(), "{tag}");
@@ -403,6 +432,28 @@ fn moved_template_lifetime_is_checked_before_direct_lift() {
 #[test]
 fn moved_template_lifetime_is_checked_before_reinstantiation() {
     check_moved_lifetime_table(false);
+}
+
+#[test]
+fn moved_template_with_unknown_hash_needs_its_settings_checked_even_when_the_lifetime_fits() {
+    let (b, id, end) = moved_with_lifetime("unknown-local-settings", "30d", Some(DAY), false);
+    b.exec("UPDATE agent_move_pending SET code_hash=zeroblob(32)");
+    approve_lifetime_with_item_bound(&b, 1, "30d", 3);
+    let rt = &b.module.rt;
+
+    let report = rt.check_moved_flows(Some(&id)).unwrap();
+    assert_eq!(report.waiting, [&*id]);
+    assert!(report.approved.is_empty());
+    let reason = finish_waiting_look(&b);
+    assert_eq!(reason.code, agent_move::waiting::SETTINGS_DONT_FIT);
+    assert!(reason.detail.as_deref().unwrap().contains("item"));
+    assert_eq!(state(&b), HELD);
+    assert_eq!(
+        b.sql("SELECT CAST(expires_at AS TEXT) FROM template_instances"),
+        [end.to_string()]
+    );
+    rt.config().clock.advance(HOUR);
+    assert!(tick(&b).is_empty());
 }
 
 #[test]
