@@ -1699,7 +1699,10 @@ names on each item.
   `local_advanced`, naming the flow and its owner: rename or remove one and
   move again. A cut with no basal item is an empty set: `import` replies
   `items: []` and stages nothing, and `activate` writes no flow, only
-  replacing a tombstone of the agent here. Against live flows of the agent
+  replacing a tombstone of the agent here. A template instance that was
+  replaced and isn't in the cut can be started again with the same values. It
+  then begins a new lifetime at once, or paused if a person had switched it
+  off. Against live flows of the agent
   here, such a cut is a fork: `diverged` answers `advanced` (it reads the
   cut only in that case, and answers `cut_not_ready` while it can't), and
   `import` refuses `local_advanced`. `activate` writes the flows in one transaction. A flow that was

@@ -183,7 +183,12 @@ pub(crate) fn enqueue(tx: &Transaction<'_>, flow_id: &str, event: &str, now: i64
 /// and the log and the audit say why. Otherwise that one instance would fail
 /// the pass that ends all the others, now and after every restart. A failure of
 /// the store is still an error.
-pub(crate) fn enqueue_end(tx: &Transaction<'_>, flow_id: &str, event: &str, now: i64) -> Result<()> {
+pub(crate) fn enqueue_end(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    event: &str,
+    now: i64,
+) -> Result<()> {
     use crate::run_admission::{fire, fire_audit, fire_error};
     match fire(tx, || enqueue(tx, flow_id, event, now)) {
         Err(error) if fire_error(&error) => {

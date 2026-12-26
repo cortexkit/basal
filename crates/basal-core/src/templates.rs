@@ -1486,11 +1486,17 @@ impl crate::Runtime {
                         }
                     };
                 let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
+                // A move back replaces an instance that the incoming copy
+                // doesn't carry. Only its flow's row stays, without its values.
+                // The id says that it had these.
+                let replaced = existing
+                    .as_ref()
+                    .is_some_and(|(_, _, _, removed, values, _)| *removed && values.is_none());
                 if packages::is_registered(tx, &id)?
                     || existing.as_ref().is_some_and(|(p, o, _, _, values, _)| {
                         p.as_deref() != Some(template)
                             || o.as_deref() != Some(agent)
-                            || values.as_deref() != Some(&stored)
+                            || (!replaced && values.as_deref() != Some(&stored))
                     })
                 {
                     refusal = Some(refused("instance_id_conflict", Value::Null));
@@ -1565,9 +1571,22 @@ impl crate::Runtime {
                 expire_schedules(tx, now)?;
                 let first_catalog_use =
                     from_catalog && !catalog_templates::live_for(tx, template, agent)?;
-                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by) VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template,made_by])?;
+                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by) VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,removed_by=NULL,removed_at=NULL,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template,made_by])?;
                 packages::materialize_version(tx, &id, version, now)?;
-                tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version) VALUES (?1,?2,?3,?5,?6) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version])?;
+                // A lifetime's creation run and an event are known by their
+                // number, here and by readers elsewhere, so none may come
+                // again. How far a replaced instance had counted is lost. The
+                // time in milliseconds is above any count.
+                let (incarnation, seq) = if replaced { (now.max(1), now.max(0)) } else { (1, 0) };
+                tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version,incarnation,seq) VALUES (?1,?2,?3,?5,?6,?7,?8) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version,incarnation,seq])?;
+                if replaced
+                    && crate::install::flow(tx, &id)?
+                        .and_then(|flow| flow.disabled_by)
+                        .as_deref()
+                        == Some(crate::agent_move::MOVE_ACTOR)
+                {
+                    crate::install::restore_enable_flag(tx, &id)?;
+                }
                 crate::attribution::flow_approved(tx, &id, false, now)?;
                 crate::agent_move::lift_reissued(tx, &id, reopen, now)?;
                 tx.execute("UPDATE template_instances SET expiry_notified=0 WHERE flow_id=?1 AND expires_at>?2", params![id,now])?;

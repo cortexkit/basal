@@ -197,6 +197,7 @@ fn a_renewed_instance_starts_although_a_run_of_the_old_lifetime_is_left() {
 fn an_end_that_passes_during_a_hold_is_handled_once_the_agent_is_back() {
     use crate::agent_move;
     const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ARCHIVE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const LATER: i64 = NOW + 3_600_000;
     for archived in [false, true] {
         let f = runtime();
@@ -212,7 +213,7 @@ fn an_end_that_passes_during_a_hold_is_handled_once_the_agent_is_back() {
             .write(|tx| {
                 agent_move::freeze(tx, "agent_a", CUT, NOW)?.unwrap();
                 if archived {
-                    agent_move::archive(tx, "agent_a", CUT, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", NOW)?;
+                    agent_move::archive(tx, "agent_a", CUT, ARCHIVE, NOW)?;
                 }
                 Ok(())
             })
@@ -391,4 +392,63 @@ fn an_instance_that_a_wrong_clock_ended_goes_on_until_its_end() {
     assert_eq!(runs(), 0);
     assert!(active().is_empty());
     assert_eq!(announced(&f), ends, "the end is announced once");
+}
+
+/// A move back can bring no instance of a template that ran here before. Only
+/// the row of its flow stays, and it must not keep the template from starting.
+#[test]
+fn an_instance_that_a_move_back_replaced_starts_again() {
+    use crate::agent_move::{self, stream::Staged};
+    const AWAY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BACK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let operator = crate::Actor::Operator("operator".into());
+    for stopped in [false, true] {
+        let f = runtime();
+        store_template(&f);
+        let first = create(&f);
+        let flow = first["flow_id"].as_str().unwrap();
+        let run = f.rt.startable().unwrap().remove(0).0;
+        f.rt.staged_cancel(&run, "operator").unwrap();
+        if stopped {
+            f.rt.disable_flow(flow, &operator, "manual stop").unwrap();
+        }
+        let nothing = Staged {
+            agent: "BASAL".into(),
+            cut_id: BACK.into(),
+            counts: Default::default(),
+            records: Vec::new(),
+        };
+        f.rt.store()
+            .write(|tx| {
+                agent_move::freeze(tx, "BASAL", AWAY, NOW)?.unwrap();
+                agent_move::release(tx, "BASAL", AWAY, "elsewhere", NOW)?;
+                agent_move::activate(tx, "BASAL", BACK, &nothing, NOW)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(texts(&f, "SELECT flow_id FROM template_instances").is_empty());
+
+        let again = create(&f);
+        assert_eq!(again["flow_id"], flow);
+        assert_eq!(again.get("paused").is_some(), stopped);
+        if stopped {
+            assert!(f.rt.startable().unwrap().is_empty());
+            assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+            create(&f);
+        }
+        let startable = f.rt.startable().unwrap();
+        assert_eq!(startable.len(), 1, "stopped={stopped}: its own creation run");
+        assert_ne!(startable[0].0, run);
+        assert_eq!(
+            texts(
+                &f,
+                "SELECT f.flow_id FROM flows f JOIN template_instances t USING(flow_id)
+                 JOIN schedules s USING(flow_id)
+                 WHERE f.state='enabled' AND f.removed=0 AND f.removed_by IS NULL
+                   AND s.state='active' AND t.seq>1"
+            ),
+            [flow],
+            "it runs, a later move carries it, and readers take its events"
+        );
+    }
 }
