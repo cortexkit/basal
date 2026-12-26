@@ -1,5 +1,5 @@
-//! The `basal-flows/1` stream: one agent's flows as they leave one computer
-//! and arrive on another.
+//! The move stream: one agent's flows as they leave one computer and arrive
+//! on another.
 //!
 //! The stream is a sequence of frames. Each frame is a 4-byte big-endian
 //! length followed by that many bytes of canonical JSON (object keys sorted,
@@ -14,6 +14,7 @@
 //! Rows are carried column by column from fixed lists. A record with a
 //! column the list doesn't name, or without one it names, is refused: a
 //! column this build doesn't know would otherwise be dropped silently.
+//! Only `basal-flows/2` allows a null instance deadline.
 
 use std::collections::BTreeMap;
 
@@ -22,9 +23,13 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Map, Value, json};
 
+use crate::templates::NO_INSTANCE_END;
 use crate::{CoreError, Result};
 
-pub const FORMAT: &str = "basal-flows/1";
+pub const FORMAT_V1: &str = "basal-flows/1";
+pub const FORMAT_V2: &str = "basal-flows/2";
+/// The format written by this build.
+pub const FORMAT: &str = FORMAT_V1;
 
 /// The largest stream basal writes or reads. An agent whose flows don't fit
 /// is refused `not_exportable`.
@@ -509,7 +514,7 @@ pub fn header(bytes: &[u8]) -> std::result::Result<Value, DecodeError> {
     let format = header["format"]
         .as_str()
         .ok_or_else(|| DecodeError::Damaged("the header names no format".into()))?;
-    if format != FORMAT {
+    if !matches!(format, FORMAT_V1 | FORMAT_V2) {
         return Err(DecodeError::Incompatible {
             found: format.to_owned(),
         });
@@ -526,6 +531,7 @@ pub fn decode(bytes: &[u8]) -> std::result::Result<Staged, DecodeError> {
         ));
     }
     let header = header(bytes)?;
+    let allows_null_end = header["format"] == FORMAT_V2;
     let damaged = |m: String| DecodeError::Damaged(m);
     let strict = header.as_object().is_some_and(|h| {
         h.len() == 4
@@ -553,10 +559,10 @@ pub fn decode(bytes: &[u8]) -> std::result::Result<Staged, DecodeError> {
     for body in frames(bytes)?.into_iter().skip(1) {
         let value: Value = serde_json::from_slice(body)
             .map_err(|e| damaged(format!("a record is not JSON: {e}")))?;
-        let Value::Object(record) = value else {
+        let Value::Object(mut record) = value else {
             return Err(damaged("a record is not an object".into()));
         };
-        check(&record).map_err(damaged)?;
+        check(&mut record, allows_null_end).map_err(damaged)?;
         records.push(record);
     }
     let staged = Staged {
@@ -686,8 +692,12 @@ fn code_hash_matches(record: &Map<String, Value>, what: &str) -> std::result::Re
     Ok(())
 }
 
-/// Checks one record: its kind, its members and types, and its code hashes.
-fn check(record: &Map<String, Value>) -> std::result::Result<(), String> {
+/// Checks a record's shape and code hashes, and decodes the wire deadline
+/// into the storage form expected by activation.
+fn check(
+    record: &mut Map<String, Value>,
+    allows_null_end: bool,
+) -> std::result::Result<(), String> {
     let kind = record
         .get("kind")
         .and_then(Value::as_str)
@@ -749,6 +759,14 @@ fn check(record: &Map<String, Value>) -> std::result::Result<(), String> {
         }
         "instance" => {
             values(record, INSTANCE, &["kind"], kind)?;
+            match record.get_mut("expires_at") {
+                Some(end @ Value::Null) if allows_null_end => *end = json!(NO_INSTANCE_END),
+                Some(Value::Null) => return Err("instance.expires_at cannot be null in v1".into()),
+                Some(end) if end.as_i64() == Some(NO_INSTANCE_END) => {
+                    return Err("instance.expires_at uses the storage-only no-end bound".into());
+                }
+                _ => {}
+            }
         }
         "generation" => {
             values(record, GENERATION, &["kind"], kind)?;

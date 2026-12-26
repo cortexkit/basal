@@ -1269,7 +1269,7 @@ fn damaged_or_unreadable_cuts_are_refused_before_anything_is_written() {
     let bytes = door.stream(&session);
     let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
     let mut header: Value = serde_json::from_slice(&bytes[4..4 + length]).unwrap();
-    header["format"] = json!("basal-flows/2");
+    header["format"] = json!("basal-flows/3");
     let header = serde_json::to_vec(&header).unwrap();
     let mut newer = (header.len() as u32).to_be_bytes().to_vec();
     newer.extend(header);
@@ -1283,7 +1283,7 @@ fn damaged_or_unreadable_cuts_are_refused_before_anything_is_written() {
     assert_eq!(refused.code, RefusalCode::IncompatibleVersion);
     assert_eq!(
         refused.detail,
-        Some(json!({"found":"basal-flows/2","required":"basal-flows/1"}))
+        Some(json!({"found":"basal-flows/3","required":"basal-flows/1"}))
     );
     assert!(b.sql("SELECT flow_id FROM flows").is_empty());
     assert_eq!(

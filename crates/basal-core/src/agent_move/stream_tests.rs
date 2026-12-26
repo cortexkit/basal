@@ -50,11 +50,11 @@ fn the_header_comes_first_and_is_canonical() {
 
 #[test]
 fn an_unknown_format_is_incompatible_before_anything_else_is_read() {
-    let bytes = edited(&sample(), 0, |h| h["format"] = json!("basal-flows/2"));
+    let bytes = edited(&sample(), 0, |h| h["format"] = json!("basal-flows/3"));
     assert_eq!(
         decode(&bytes),
         Err(DecodeError::Incompatible {
-            found: "basal-flows/2".into()
+            found: "basal-flows/3".into()
         })
     );
     // Even a stream that is damaged past its header is judged by its header.
@@ -64,6 +64,69 @@ fn an_unknown_format_is_incompatible_before_anything_else_is_read() {
         decode(&cut_short),
         Err(DecodeError::Incompatible { .. })
     ));
+}
+
+fn with_instance_end(format: &str, expires_at: Option<Value>) -> Vec<u8> {
+    let bytes = edited(&sample(), 0, |h| h["format"] = json!(format));
+    let at = frames(&bytes)
+        .unwrap()
+        .iter()
+        .position(|body| serde_json::from_slice::<Value>(body).unwrap()["kind"] == "instance")
+        .unwrap();
+    edited(&bytes, at, |instance| match expires_at {
+        Some(end) => instance["expires_at"] = end,
+        None => {
+            instance.as_object_mut().unwrap().remove("expires_at");
+        }
+    })
+}
+
+#[test]
+fn both_move_formats_keep_finite_instance_ends() {
+    let deadline = 123_456_789;
+    for format in ["basal-flows/1", "basal-flows/2"] {
+        let staged = decode(&with_instance_end(format, Some(json!(deadline)))).unwrap();
+        assert_eq!(
+            staged.of_kind("instance").next().unwrap()["expires_at"].as_i64(),
+            Some(deadline)
+        );
+    }
+}
+
+#[test]
+fn only_v2_decodes_a_null_instance_end_to_the_storage_bound() {
+    let legacy = with_instance_end("basal-flows/1", Some(Value::Null));
+    assert!(
+        matches!(decode(&legacy), Err(DecodeError::Damaged(message)) if message.contains("expires_at"))
+    );
+
+    let ongoing = with_instance_end("basal-flows/2", Some(Value::Null));
+    let staged = decode(&ongoing).unwrap();
+    assert_eq!(
+        staged.of_kind("instance").next().unwrap()["expires_at"].as_i64(),
+        Some(crate::templates::NO_INSTANCE_END)
+    );
+}
+
+#[test]
+fn both_move_formats_refuse_missing_or_invalid_instance_ends() {
+    for format in ["basal-flows/1", "basal-flows/2"] {
+        for end in [
+            None,
+            Some(json!("never")),
+            Some(json!(true)),
+            Some(json!({})),
+            Some(json!(1.5)),
+            Some(json!(9223372036854775807_i64)),
+            Some(json!(9223372036854775808_u64)),
+        ] {
+            let result = decode(&with_instance_end(format, end.clone()));
+            assert!(
+                matches!(result, Err(DecodeError::Damaged(ref message)) if message.contains("expires_at")),
+                "{format} with {end:?}: {result:?}"
+            );
+        }
+    }
 }
 
 #[test]
