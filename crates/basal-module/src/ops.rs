@@ -10,6 +10,7 @@
 //! | `flow.templates` | yes (including a stamped operator app) | no | no | no | yes |
 //! | `flow.display` | yes (attested `reserved:callosum` only) | no | no | no | no |
 //! | `flow.audience` | no | no | no | no | no (only attested `reserved:plexus`) |
+//! | `restore.here` | no | yes, on an unscoped `direct` management route only | no | no | no |
 //! | `flow.reconcile` | yes | no | no | no | no |
 //! | `flow.drain` | yes | no | no | no | no |
 //! | `flow.disable` | yes (including a stamped operator app) | no | yes | no | no |
@@ -41,7 +42,9 @@
 //! for sustained saturation: that would let a flow's author undo the
 //! operator's stop or the flow's loop protection. The caller
 //! comes from the route the daemon stamped ([`crate::caller`]), never from a
-//! request field.
+//! request field. `restore.here` is narrower still: `BasalHandler` also checks
+//! the route's recorded stamp for an unscoped `direct` management route with no
+//! `fed-` or `fed:` harness label, so no other route can reach its inventory.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -754,6 +757,11 @@ impl Module {
             }
             "flow.instance.end" => self.op_end_instance(caller, params),
             "flow.instance.live" => self.op_live_instances(caller, params),
+            "restore.here" => {
+                // Skip `trace_refusal`: its caller label and serde error text
+                // could record caller ids or rejected parameter names.
+                return self.op_restore_here(caller, params);
+            }
             "events_get" => self.op_events_get(caller, params),
             "flow.revoked_install_ids" => self.op_revoked_install_ids(caller, params),
             "flow.install" => self.op_install(caller, params),
@@ -846,6 +854,60 @@ impl Module {
     fn owns(&self, agent: &str, flow_id: &str) -> Result<bool, OpError> {
         let owners = self.owners(flow_id)?;
         Ok(!owners.is_empty() && owners.iter().all(|o| o == agent))
+    }
+
+    // ---- restore.here --------------------------------------------------
+
+    fn op_restore_here(&self, caller: &Caller, params: Value) -> OpResult {
+        if *caller != Caller::Local {
+            return Err(restore_here_not_permitted());
+        }
+        if !params.as_object().is_some_and(|object| object.is_empty()) {
+            return Err(OpError::new(
+                "invalid_params",
+                "restore.here takes an empty object",
+            ));
+        }
+        let now_ms = self.rt.config().clock.now_ms();
+        // Classify inside the closure while SQLite's typed error is intact:
+        // `Store::read` itself only carries `CoreError`, which would erase
+        // SQLite's codes. Never go through `core_error` (which latches a fatal
+        // store failure and formats database error text into an error frame).
+        let read: basal_core::Result<RestoreHereRead> = self.rt.store().read(|conn| {
+            Ok(
+                match basal_core::restore_inventory::read_restore_loss_inventory(conn, now_ms) {
+                    Ok(inventory) => RestoreHereRead::Inventory(inventory),
+                    Err(error) => RestoreHereRead::Failed(restore_here_read_failure(error)),
+                },
+            )
+        });
+        let inventory = match read.unwrap_or(RestoreHereRead::Failed(
+            RestoreHereReadFailure::StoreFailure,
+        )) {
+            RestoreHereRead::Inventory(inventory) => inventory,
+            RestoreHereRead::Failed(failure) => return restore_here_failure_result(failure),
+        };
+        let ownerless_flow_ids = inventory.ownerless_flow_ids;
+        if ownerless_flow_ids.len() > RESTORE_HERE_MAX_IDS {
+            return Ok(restore_here_refusal("here_too_large"));
+        }
+        let reply = if ownerless_flow_ids.is_empty() {
+            json!({"here_now":[]})
+        } else {
+            json!({"here_now":[{
+                "what":"automations",
+                "count":ownerless_flow_ids.len(),
+                "ids":ownerless_flow_ids,
+            }]})
+        };
+        // The wire reply body for `restore.here` is the bare object (no
+        // `{"result":...}` envelope); its complete line adds a newline byte.
+        let encoded = serde_json::to_vec(&reply)
+            .map_err(|_| OpError::new("internal", "restore.here could not encode its reply"))?;
+        if encoded.len() + 1 > RESTORE_HERE_MAX_LINE_BYTES {
+            return Ok(restore_here_refusal("here_too_large"));
+        }
+        Ok(reply)
     }
 
     // ---- packages and instances ---------------------------------------
@@ -3599,6 +3661,78 @@ impl Module {
 /// agent's name, to keep it from being mistaken for one.
 pub const LOCAL_AUTHOR: &str = "local:unverified";
 
+const RESTORE_HERE_MAX_IDS: usize = 1000;
+const RESTORE_HERE_MAX_LINE_BYTES: usize = 65_536;
+
+/// Used for both a wrong caller and a route-level admission failure so
+/// refusals carry no caller labels or route details.
+pub(crate) fn restore_here_not_permitted() -> OpError {
+    OpError::new(
+        "not_permitted",
+        "restore.here requires an unscoped local direct management route",
+    )
+}
+
+fn restore_here_refusal(code: &str) -> Value {
+    json!({"here_now":[],"refused":{"code":code}})
+}
+
+enum RestoreHereRead {
+    Inventory(basal_core::restore_inventory::RestoreLossInventory),
+    Failed(RestoreHereReadFailure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreHereReadFailure {
+    DamagedStore,
+    IndeterminateOwnership,
+    StoreFailure,
+}
+
+/// Only SQLite's own `SQLITE_CORRUPT` and `SQLITE_NOTADB` codes count as a
+/// confirmed damaged database. Busy, locked, schema, I/O and other errors do
+/// not, and message text is never inspected.
+fn is_damaged_store_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
+}
+
+fn restore_here_read_failure(
+    error: basal_core::restore_inventory::RestoreInventoryError,
+) -> RestoreHereReadFailure {
+    use basal_core::restore_inventory::RestoreInventoryError;
+    match error {
+        RestoreInventoryError::IndeterminateOwnership => {
+            RestoreHereReadFailure::IndeterminateOwnership
+        }
+        RestoreInventoryError::Sqlite(error) if is_damaged_store_error(&error) => {
+            RestoreHereReadFailure::DamagedStore
+        }
+        RestoreInventoryError::Sqlite(_) => RestoreHereReadFailure::StoreFailure,
+    }
+}
+
+fn restore_here_failure_result(failure: RestoreHereReadFailure) -> OpResult {
+    match failure {
+        // The local store file is damaged; this is not an ownerless flow and
+        // says nothing about any Fonso's retirement or identity.
+        RestoreHereReadFailure::DamagedStore => Ok(json!({"here_now":[{"what":"unreadable"}]})),
+        RestoreHereReadFailure::IndeterminateOwnership => {
+            Ok(restore_here_refusal("here_unreadable"))
+        }
+        RestoreHereReadFailure::StoreFailure => Err(OpError::new(
+            "store_failure",
+            "restore.here could not read local automation records",
+        )),
+    }
+}
+
 /// The install card's author. The one place a caller becomes a card author:
 ///
 /// - `{"operator": true}` only for the attested operator (callosum);
@@ -4328,6 +4462,92 @@ mod flow_list_tests {
         let (tool, raw) = (steps(true) - tool, steps(false) - raw);
         assert!(tool * 2 < raw, "{tool} steps for the tool, {raw} for all");
         drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod restore_here_failure_tests {
+    use super::*;
+    use basal_core::restore_inventory::RestoreInventoryError;
+
+    fn with_code(error: rusqlite::Error, new_code: rusqlite::ErrorCode) -> rusqlite::Error {
+        match error {
+            rusqlite::Error::SqliteFailure(mut code, message) => {
+                code.code = new_code;
+                rusqlite::Error::SqliteFailure(code, message)
+            }
+            other => panic!("expected SqliteFailure, got {other}"),
+        }
+    }
+
+    fn notadb_error(junk: &std::path::Path) -> rusqlite::Error {
+        let conn = rusqlite::Connection::open(junk).unwrap();
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .unwrap_err()
+    }
+
+    fn assert_damaged_reply(error: rusqlite::Error) {
+        assert!(is_damaged_store_error(&error));
+        let failure = restore_here_read_failure(RestoreInventoryError::Sqlite(error));
+        assert_eq!(failure, RestoreHereReadFailure::DamagedStore);
+        let reply = restore_here_failure_result(failure).unwrap();
+        assert_eq!(reply, json!({"here_now":[{"what":"unreadable"}]}));
+        let row = reply["here_now"][0].as_object().unwrap();
+        assert_eq!(row.len(), 1);
+        assert_eq!(row.get("what"), Some(&json!("unreadable")));
+    }
+
+    #[test]
+    fn only_sqlite_corrupt_and_notadb_codes_report_a_damaged_store() {
+        let dir = basal_testkit::harness::scratch("restore-here-sqlite-codes");
+        let junk = dir.join("not-a-database.db");
+        std::fs::write(&junk, b"definitely not a sqlite database header").unwrap();
+
+        let notadb = notadb_error(&junk);
+        assert_eq!(
+            notadb.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::NotADatabase)
+        );
+        assert_damaged_reply(notadb);
+
+        let corrupt = with_code(notadb_error(&junk), rusqlite::ErrorCode::DatabaseCorrupt);
+        assert_damaged_reply(corrupt);
+
+        // Other database codes, busy/lock states and non-SQLite errors must
+        // never report a damaged store that could authorize replacement.
+        let missing =
+            rusqlite::Connection::open(dir.join("no-such-dir").join("store.db")).unwrap_err();
+        let busy = with_code(notadb_error(&junk), rusqlite::ErrorCode::DatabaseBusy);
+        let locked = with_code(notadb_error(&junk), rusqlite::ErrorCode::DatabaseLocked);
+        let other_code = with_code(
+            notadb_error(&junk),
+            rusqlite::ErrorCode::ConstraintViolation,
+        );
+        for error in [
+            missing,
+            busy,
+            locked,
+            other_code,
+            rusqlite::Error::QueryReturnedNoRows,
+        ] {
+            assert!(!is_damaged_store_error(&error));
+            let failure = restore_here_read_failure(RestoreInventoryError::Sqlite(error));
+            assert_eq!(failure, RestoreHereReadFailure::StoreFailure);
+            let err = restore_here_failure_result(failure).unwrap_err();
+            assert_eq!(err.code, "store_failure");
+            assert!(!err.message.contains(&dir.to_string_lossy().to_string()));
+        }
+
+        let ownership = restore_here_failure_result(restore_here_read_failure(
+            RestoreInventoryError::IndeterminateOwnership,
+        ))
+        .unwrap();
+        assert_eq!(
+            ownership,
+            json!({"here_now":[],"refused":{"code":"here_unreadable"}})
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

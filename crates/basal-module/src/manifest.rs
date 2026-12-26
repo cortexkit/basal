@@ -182,6 +182,11 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         ManagementOperationKind::Mutate,
         "Switch a package persona's instances off or on; operator only.",
     ),
+    (
+        "restore.here",
+        ManagementOperationKind::Query,
+        "List the ids of current local automations that belong to no Fonso; unscoped local direct callers only.",
+    ),
 ];
 
 /// Shown to people who choose what a paired phone may do: one title for each

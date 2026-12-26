@@ -265,12 +265,160 @@ fn local_policy_precedence_is_per_setting_and_hosts_match_exactly() {
         local_policy_install(&f, &caller, &with_host("empty-override", "example.com"))["outcome"],
         "card_raised"
     );
-    let card = f.module.rt.cards("empty-override").unwrap().pop().unwrap();
-    let fields: Value = serde_json::from_str(&card.card).unwrap();
     assert_eq!(
-        fields["policy_facts"][0]["label"],
-        "Failed guard: net_hosts"
+        asked_because(&f, "empty-override"),
+        ["It reaches example.com, which isn't on your list of allowed websites."]
     );
+    assert_eq!(
+        asked_because(&f, "not-a-suffix"),
+        ["It reaches sub.example.com, which isn't on your list of allowed websites."]
+    );
+    // The imported setting already says to ask.
+    assert!(asked_because(&f, "imported-ask").is_empty());
+}
+
+/// The reasons on a flow's newest card. No other label may be among them.
+fn asked_because(f: &common::Fixture, id: &str) -> Vec<String> {
+    let card = f.module.rt.cards(id).unwrap().pop().unwrap();
+    let fields: Value = serde_json::from_str(&card.card).unwrap();
+    fields["policy_facts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|fact| {
+            assert_eq!(fact["label"], "Why you're asked", "{id}");
+            fact["value"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+const WRITES: &str = "It can write files on this computer.";
+const UNLISTED: &str = "It reaches new.example.com, which isn't on your list of allowed websites.";
+const UNREAD: &str = "Automations couldn't read your approval settings.";
+
+/// A flow that reaches a listed and two unlisted websites and writes files.
+fn reaching_manifest(id: &str, audience: Value) -> Value {
+    let folder = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let mut value = local_policy_manifest(id, audience);
+    value["net"] = json!({"fetch":[
+        {"host":"listed.example.com"},{"host":"new.example.com"},{"host":"other.example.com"}]});
+    value["fs"] = json!({"write":[folder.to_str().unwrap().trim_start_matches(r"\\?\")]});
+    value
+}
+
+#[test]
+fn a_card_names_an_unlisted_website_only_if_the_settings_could_have_waived_it() {
+    let (fake, _, f) = wire_fixture("policy-reasons");
+    let settings = f.module.install_settings_for_test();
+    let hosts = InstallSettings {
+        net_hosts: Some(vec!["listed.example.com".into()]),
+        ..Default::default()
+    };
+    let me = json!({"kind":"agent","id":"ag_synapse"});
+    let install = |id: &str, manifest: &Value| {
+        let reply = local_policy_install(&f, &head(), manifest);
+        assert_eq!(reply["outcome"], "card_raised", "{reply}");
+        asked_because(&f, id)
+    };
+
+    settings.apply(hosts.clone());
+    let mut removed = local_policy_manifest("removed", me.clone());
+    assert_eq!(
+        local_policy_install(&f, &head(), &removed)["outcome"],
+        "approved"
+    );
+    let manifest = reaching_manifest("allowed", me.clone());
+    assert_eq!(install("allowed", &manifest), [UNLISTED, WRITES]);
+    // The card keeps its permission rows, and its manifest is the exact text.
+    let sent = fake.install_requests().pop().unwrap();
+    assert!(
+        sent["facts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"label":"Why you're asked","value":UNLISTED}))
+    );
+    let permissions = sent["capabilities"].to_string();
+    for host in ["listed", "new", "other"] {
+        assert!(
+            permissions.contains(&format!("{host}.example.com")),
+            "{permissions}"
+        );
+    }
+    assert_eq!(sent["flow_install"]["manifest_json"], manifest.to_string());
+
+    // A card that comes anyway keeps only what the automation itself can do.
+    let global = reaching_manifest("global", json!({"kind":"global"}));
+    assert_eq!(install("global", &global), [WRITES]);
+    let mut fixed = reaching_manifest("fixed", me.clone());
+    fixed["sinks"] = json!([{"kind":"notice","severity_max":"attention"}]);
+    assert_eq!(install("fixed", &fixed), [WRITES]);
+    f.module
+        .handle(
+            &Caller::Operator,
+            "flow.uninstall",
+            json!({"flow_id":"removed"}),
+        )
+        .unwrap();
+    removed["version"] = json!(2);
+    removed["changes"] = json!("Reaches a website.");
+    removed["net"] = json!({"fetch":[{"host":"new.example.com"}]});
+    assert!(install("removed", &removed).is_empty());
+    settings.apply(InstallSettings {
+        self_install: Some(InstallMode::Ask),
+        ..hosts
+    });
+    let asked = reaching_manifest("asked", me.clone());
+    assert_eq!(install("asked", &asked), [WRITES]);
+    let sent = fake.install_requests().pop().unwrap();
+    let permissions = sent["capabilities"].to_string();
+    assert!(permissions.contains("new.example.com"), "{permissions}");
+}
+
+#[test]
+fn a_card_says_that_the_approval_settings_could_not_be_read() {
+    let (_, _, f) = wire_fixture("policy-unread");
+    let settings = f.module.install_settings_for_test();
+    let me = json!({"kind":"agent","id":"ag_synapse"});
+    let install = |manifest: Value| {
+        let reply = local_policy_install(&f, &head(), &manifest);
+        assert_eq!(reply["outcome"], "card_raised", "{reply}");
+        asked_because(&f, manifest["id"].as_str().unwrap())
+    };
+
+    settings.unavailable();
+    assert_eq!(
+        install(local_policy_manifest("unread", me.clone())),
+        [UNREAD]
+    );
+    assert_eq!(
+        install(reaching_manifest("unread-reach", me.clone())),
+        [UNREAD]
+    );
+    // No setting covers a global audience.
+    let global = json!({"kind":"global"});
+    assert!(install(local_policy_manifest("unread-global", global)).is_empty());
+
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES(?1,'not settings')",
+                [basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    settings.apply(InstallSettings::default());
+    assert_eq!(
+        install(local_policy_manifest("imported-unread", me.clone())),
+        [UNREAD]
+    );
+    settings.apply(InstallSettings {
+        self_install: Some(InstallMode::Ask),
+        ..Default::default()
+    });
+    assert!(install(local_policy_manifest("imported-unread-ask", me)).is_empty());
 }
 
 struct FleetWire(
@@ -397,6 +545,18 @@ fn local_policy_workspace_requires_live_placed_head_before_writer() {
     again["version"] = json!(2);
     again["changes"] = json!("Brings the removed flow back.");
     assert_eq!(install(&head, again)["outcome"], "card_raised");
+
+    let not_confirmed = "Automations couldn't confirm that this Fonso belongs to the workspace.";
+    for (id, reasons) in [
+        ("workspace-default", vec![]),
+        ("workspace-delegated", vec!["It can act for other Fonsos."]),
+        ("workspace-mismatch", vec![not_confirmed]),
+        ("workspace-assistant", vec![not_confirmed]),
+        ("workspace-unavailable", vec![not_confirmed]),
+        ("workspace-live", vec![]),
+    ] {
+        assert_eq!(asked_because(&f, id), reasons, "{id}");
+    }
 }
 
 fn manifest(id: &str, version: u32) -> String {

@@ -96,6 +96,7 @@ pub mod rate;
 pub mod reconcile;
 mod refusal_receipt;
 pub mod restore_at_rest;
+pub mod restore_inventory;
 pub mod retention;
 #[cfg(any(test, feature = "test-support"))]
 mod rig_projection;
