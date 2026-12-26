@@ -107,6 +107,116 @@ body is strictly below 65,536 bytes. Omission is not proof of health or complete
 evidence; there is no continuation or truncation field. Hints are guidance,
 not instructions to execute automatically.
 
+## restore.here
+
+Read-only management **query** for replacement-computer restore planning before
+confirmation. Request: `{"method":"restore.here","params":{}}`. `params` must be
+an empty JSON object: omitted or `null` params, non-object params, or any key are
+refused with `invalid_params`. There is no fallback query, cache or store path.
+
+Admission uses only the daemon's route stamp and is confined to this operation:
+the route must target basal's management surface (not the tool or an internal
+service surface), carry `principal` `direct` and no scope, classify as
+`Caller::Local` (so an operator-app stamp that makes it `Caller::OperatorApp`
+does not qualify), and carry no `fed-` or `fed:` harness prefix in its bind
+identity. Every other caller or route — attested operator, core, modules,
+agent/Fonso scopes, worker or flow scopes, federated scopes, phones (including
+anything relayed by Callosum or a `fed-` harness), tool routes, unbound or closed
+routes — is refused (`not_permitted`, or `flow_scope_not_supported` for a
+flow-scoped route). `restore.here` is not in `phone_operations`, not in
+`flow_operations`, has no operation title and is not a tool action. No meaning
+of `Caller::Local` changes for other operations.
+
+The reply body on the wire is the bare JSON object itself, **not** wrapped in a
+`{"result":…}` envelope; every other management operation keeps its existing
+`{"result":…}` wrapper. When ownerless automations exist:
+
+```json
+{"here_now":[{"what":"automations","count":2,"ids":["flow-a","flow-b"]}]}
+```
+
+`ids` holds only current local `flow_id` values of automations that belong to
+no Fonso: flows whose authority owner (`flows.owner`, otherwise the single
+author of their versions in `agent_move_flow_agents`) is `operator` or a
+`local:…` author. Owners are checked against unresolved pending installs too,
+so a pending version by another author is never treated as operator/local. A
+current flow with missing or conflicting owner evidence fails closed instead of
+being guessed ownerless. `count` always equals `ids.len()`, `ids` is sorted
+lexicographically and deduplicated, and `what` is always `"automations"`.
+
+Included are current enabled, disabled and pending/unapproved automations (a
+flow row created by an install whose approval is still pending counts, and a
+flow that moved in and waits for local approval counts). Left out are rows kept
+only as history or no longer on this computer: `removed` rows (operator
+uninstalls, ended instances, move tombstones), flows held as `moved` to another
+computer, retired flows (including flows whose resolved Fonso owner is in
+`retired_agent_confirmations`), and expired or revoked template instances.
+Frozen or archived agents still have local flow rows and are kept for review.
+
+With no such automations, the reply is exactly `{"here_now":[]}`. Failure and
+limit outcomes are four distinct, non-overlapping cases and are never partial
+lists or guessed answers:
+
+- Confirmed damaged local store — and only SQLite's typed error codes
+  `DatabaseCorrupt` (`SQLITE_CORRUPT`) or `NotADatabase` (`SQLITE_NOTADB`), never
+  matched from message text — is a bare success object:
+
+  ```json
+  {"here_now":[{"what":"unreadable"}]}
+  ```
+
+  `{"what":"unreadable"}` is the **only** element of `here_now` and carries no
+  `count`, `ids`, `refused` or any other field. It reports that the store file
+  itself is damaged. It is not an ownerless automation, does not name or retire
+  any Fonso, and is never permission to retire an unnamed Fonso, bypass identity
+  checks or proceed with an unconfirmed restore.
+- `{"here_now":[],"refused":{"code":"here_unreadable"}}` (a bare success body,
+  not an error frame) when rows are readable but a current automation's owner
+  is unknown, missing, malformed or conflicting (including disagreement with
+  unresolved pending installs). An indeterminate owner is never guessed to be
+  ownerless, and this refusal never authorizes replacement.
+- `{"here_now":[],"refused":{"code":"here_too_large"}}` (also a bare success
+  body) when there are more than 1000 ownerless ids or the complete encoded
+  management line would exceed 64 KiB (65,536 bytes), counting the bare reply
+  object's encoded bytes plus the trailing newline byte. The limit is
+  inclusive; a reply of exactly 65,536 bytes including that newline is allowed.
+- Ordinary management **Error frame** with code `store_failure` and fixed
+  message `restore.here could not read local automation records` (no SQLite
+  error text, paths, ids or other private data) for every other failure: I/O
+  errors, `SQLITE_SCHEMA`, missing or dropped tables/views, busy/lock/timeout,
+  a cut or unreachable store, or wrapper errors whose SQLite code provenance is
+  unavailable. None of these raises basal's store-failure fatal latch, so a
+  temporary busy does not stop the module; none of them authorizes replacement.
+
+All `{"here_now":…}` bodies are bare objects on the wire (no `{"result":…}`
+wrapper), including `here_unreadable`, `here_too_large` and
+`{"what":"unreadable"}`. `store_failure`, `invalid_params` and `not_permitted`
+are standard error frames.
+Results are never truncated or paged, and refusals never carry partial `ids`.
+The reply contains no automation names or titles, notes, parameters, paths,
+actions, authors, scripts, run data or Fonso ids (neither owner Fonso ids nor
+ids of Fonso-owned flows), and `restore.here` logs nothing of its own. It only
+reads basal's SQLite store and makes no service lookups or writes.
+
+For the later offline command (run with the service stopped and an open
+`&rusqlite::Connection`), basal-core exports the shared read-only function:
+
+```rust
+basal_core::restore_inventory::read_restore_loss_inventory(conn: &Connection, now_ms: i64)
+    -> Result<RestoreLossInventory, RestoreInventoryError>
+// RestoreLossInventory { ownerless_flow_ids: Vec<String>, fonso_owner_ids: BTreeSet<String> }
+// RestoreInventoryError::Sqlite(rusqlite::Error) | RestoreInventoryError::IndeterminateOwnership
+```
+
+Both fields are sorted/deduplicated and never truncated by this function;
+`now_ms` is the caller's clock reading. `fonso_owner_ids` is the set of distinct
+Fonso owner ids of the counted local automations. It is only a candidate set for
+review: basal's store cannot prove which computer made a Fonso or where that
+Fonso lives now, so the offline caller must verify ownership and coverage
+against the confirmed plan held by SUBC (the service driving the restore,
+whose `ck` command-line client issues `restore.here`) separately.
+`fonso_owner_ids` is never returned by `restore.here`.
+
 ## flow tool
 
 Use `flow` with an `action` and the fields for that action only:

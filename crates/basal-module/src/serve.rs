@@ -61,6 +61,7 @@ struct RouteStamp {
     scope: Option<ScopeStamp>,
     operator_app: Option<subc_protocol::peer::OperatorApp>,
     tool_surface: bool,
+    management_surface: bool,
     /// The route reaches the `agent-data` internal service.
     agent_data: bool,
     /// The route reaches the `catalog-consumer` internal service.
@@ -96,6 +97,10 @@ impl Routes {
                 tool_surface: matches!(
                     request.target,
                     subc_protocol::RouteTarget::ToolProvider { .. }
+                ),
+                management_surface: matches!(
+                    &request.target,
+                    subc_protocol::RouteTarget::ManagementSurface { .. }
                 ),
                 agent_data: matches!(
                     &request.target,
@@ -155,6 +160,32 @@ impl Routes {
             .get(&(handle.channel, handle.epoch))
             .is_some_and(|stamp| {
                 caller::diagnostics_admitted(stamp.principal.as_ref(), stamp.scope.as_ref())
+            })
+    }
+
+    /// `restore.here` admits only a plain unscoped `direct` management route
+    /// whose caller is [`Caller::Local`]. `caller_for_route` also calls some
+    /// `fed-` routes `Local`, so their harness prefix is excluded explicitly;
+    /// `fed:` is excluded for the same reason. Neither prefix check can admit
+    /// a route on its own.
+    fn restore_here_admitted(&self, handle: &RouteHandle) -> bool {
+        lock(&self.stamps)
+            .get(&(handle.channel, handle.epoch))
+            .is_some_and(|stamp| {
+                stamp.management_surface
+                    && matches!(stamp.principal.as_ref(), Some(Principal::Direct))
+                    && stamp.scope.is_none()
+                    && !stamp.bind_identity.harness.starts_with("fed-")
+                    && !stamp.bind_identity.harness.starts_with("fed:")
+                    && matches!(
+                        caller::caller_for_route(
+                            stamp.principal.as_ref(),
+                            stamp.scope.as_ref(),
+                            &stamp.bind_identity,
+                            stamp.operator_app.as_ref(),
+                        ),
+                        Caller::Local
+                    )
             })
     }
 
@@ -895,6 +926,7 @@ impl ModuleHandler for BasalHandler {
         }
         let caller = self.caller(&ctx.route_handle());
         let diagnostics_admitted = self.routes.diagnostics_admitted(&ctx.route_handle());
+        let restore_here_admitted = self.routes.restore_here_admitted(&ctx.route_handle());
         let module = match &*lock(&self.phase) {
             Phase::Ready(m) => m.clone(),
             Phase::Starting => {
@@ -928,7 +960,11 @@ impl ModuleHandler for BasalHandler {
             )
             .await;
         }
+        let is_restore_here = method == "restore.here";
         let outcome = tokio::task::spawn_blocking(move || {
+            if is_restore_here && !restore_here_admitted {
+                return Err(crate::ops::restore_here_not_permitted());
+            }
             if method == "diagnostics.findings" {
                 if !diagnostics_admitted {
                     return Err(crate::ops::OpError::not_permitted(&method, &caller));
@@ -940,13 +976,23 @@ impl ModuleHandler for BasalHandler {
         })
         .await;
         match outcome {
-            Ok(Ok(result)) => match serde_json::to_vec(&json!({ "result": result })) {
-                Ok(bytes) => HandlerOutcome::Response(bytes),
-                Err(e) => HandlerOutcome::Error {
-                    code: "encode_failed".into(),
-                    message: e.to_string(),
-                },
-            },
+            Ok(Ok(result)) => {
+                // restore.here's caller reads the object itself, including
+                // refusals, straight from the response body; other ops wrap
+                // their reply in `result`.
+                let encoded = if is_restore_here {
+                    serde_json::to_vec(&result)
+                } else {
+                    serde_json::to_vec(&json!({ "result": result }))
+                };
+                match encoded {
+                    Ok(bytes) => HandlerOutcome::Response(bytes),
+                    Err(e) => HandlerOutcome::Error {
+                        code: "encode_failed".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             Ok(Err(e)) => op_error_outcome(e),
             Err(e) => HandlerOutcome::Error {
                 code: "internal".into(),
@@ -1427,6 +1473,219 @@ mod diagnostics_route_tests {
         }
         // An agent's own head route is untouched.
         assert!(flow_scope_gate(false, "flow.list").is_none());
+    }
+}
+
+#[cfg(test)]
+mod restore_route_tests {
+    use super::*;
+    use subc_protocol::peer::{OperatorApp, RouteBindPeer};
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+    use subc_protocol::{BindIdentity, RouteTarget};
+
+    fn bind(
+        channel: u16,
+        target: RouteTarget,
+        principal: Option<Principal>,
+        scope: Option<ScopeStamp>,
+        harness: &str,
+    ) -> RouteBindRequest {
+        let mut request = RouteBindRequest::new(
+            RouteHandle::detached(channel, 1),
+            target,
+            BindIdentity::new(harness, "session-1"),
+        );
+        request.principal = principal;
+        request.scope = scope;
+        request
+    }
+
+    fn scope(kind: ScopeKind, attributes: ScopeAttributes) -> ScopeStamp {
+        ScopeStamp::new(
+            Principal::Reserved {
+                module_id: caller::CORE_MODULE.into(),
+            },
+            "scope-restore",
+            1,
+            kind,
+        )
+        .with_attributes(attributes)
+        .with_owner_authorized(true)
+    }
+
+    #[test]
+    fn only_a_bound_plain_unscoped_direct_management_route_is_admitted() {
+        let routes = Routes::default();
+        let unbound = RouteHandle::detached(90, 1);
+        assert!(!routes.restore_here_admitted(&unbound));
+
+        let management = RouteTarget::ManagementSurface {
+            module_id: "basal".into(),
+        };
+        let admitted = bind(1, management.clone(), Some(Principal::Direct), None, "ck");
+        let handle = admitted.handle;
+        routes.bind(&admitted);
+        assert_eq!(routes.caller(&handle), Caller::Local);
+        assert!(routes.restore_here_admitted(&handle));
+        routes.forget(&handle);
+        assert!(!routes.restore_here_admitted(&handle));
+
+        let direct = Some(Principal::Direct);
+        let reserved = |id: &str| {
+            Some(Principal::Reserved {
+                module_id: id.into(),
+            })
+        };
+        let cases: Vec<(&str, RouteBindRequest)> = vec![
+            (
+                "operator",
+                bind(2, management.clone(), reserved("callosum"), None, "ck"),
+            ),
+            (
+                "core",
+                bind(3, management.clone(), reserved("prefrontal"), None, "ck"),
+            ),
+            (
+                "module",
+                bind(4, management.clone(), reserved("entorhinal"), None, "ck"),
+            ),
+            (
+                "unverified",
+                bind(
+                    5,
+                    management.clone(),
+                    Some(Principal::Unverified),
+                    None,
+                    "ck",
+                ),
+            ),
+            (
+                "missing-principal",
+                bind(6, management.clone(), None, None, "ck"),
+            ),
+            (
+                "agent-head-scope",
+                bind(
+                    7,
+                    management.clone(),
+                    direct.clone(),
+                    Some(scope(
+                        ScopeKind::Head,
+                        ScopeAttributes::new().with_agent_id(Some("agent_a".into())),
+                    )),
+                    "ck",
+                ),
+            ),
+            (
+                "worker-scope",
+                bind(
+                    8,
+                    management.clone(),
+                    direct.clone(),
+                    Some(scope(
+                        ScopeKind::Worker,
+                        ScopeAttributes::new()
+                            .with_agent_id(Some("agent_a".into()))
+                            .with_run_id(Some("run-1".into())),
+                    )),
+                    "ck",
+                ),
+            ),
+            (
+                "flow-scope",
+                bind(
+                    9,
+                    management.clone(),
+                    direct.clone(),
+                    Some(scope(
+                        ScopeKind::Head,
+                        ScopeAttributes::new().with_flow_id(Some("flow-1".into())),
+                    )),
+                    "ck",
+                ),
+            ),
+            (
+                "federated-scope",
+                bind(
+                    10,
+                    management.clone(),
+                    direct.clone(),
+                    Some(scope(ScopeKind::Federated, ScopeAttributes::new())),
+                    "ck",
+                ),
+            ),
+            (
+                "fed-dash-harness",
+                bind(11, management.clone(), direct.clone(), None, "fed-phone"),
+            ),
+            (
+                "fed-colon-harness",
+                bind(
+                    12,
+                    management.clone(),
+                    direct.clone(),
+                    None,
+                    "fed:0123456789abcdef",
+                ),
+            ),
+            (
+                "operator-app",
+                bind(13, management.clone(), direct.clone(), None, "ckdesk").with_peer(
+                    RouteBindPeer::new()
+                        .with_operator_app(Some(OperatorApp::new("alfonso-desktop", 42))),
+                ),
+            ),
+            (
+                "tool-surface",
+                bind(
+                    14,
+                    RouteTarget::ToolProvider {
+                        module_id: "basal".into(),
+                    },
+                    direct.clone(),
+                    None,
+                    "ck",
+                ),
+            ),
+            (
+                "agent-data-service",
+                bind(
+                    15,
+                    RouteTarget::InternalService {
+                        module_id: "basal".into(),
+                        service_id: cortexkit_role_agent_data::SERVICE_ID.into(),
+                    },
+                    direct.clone(),
+                    None,
+                    "ck",
+                ),
+            ),
+            (
+                "catalog-service",
+                bind(
+                    16,
+                    RouteTarget::InternalService {
+                        module_id: "basal".into(),
+                        service_id: basal_host::catalog_consumer::SERVICE_ID.into(),
+                    },
+                    direct,
+                    None,
+                    "ck",
+                ),
+            ),
+        ];
+
+        for (name, request) in cases {
+            let handle = request.handle;
+            routes.bind(&request);
+            assert!(!routes.restore_here_admitted(&handle), "{name} admitted");
+            if name == "fed-dash-harness" || name == "fed-colon-harness" {
+                assert_eq!(routes.caller(&handle), Caller::Local, "{name}");
+            }
+            routes.forget(&handle);
+        }
+
+        assert!(flow_scope_gate(true, "restore.here").is_some());
     }
 }
 
