@@ -136,6 +136,75 @@ fn local_policy_other_callers_and_card_only_manifests_ask() {
     assert_eq!(f.consent.cards().len(), 8);
 }
 
+/// "Don't ask" is meant for an automation that only reports to its Fonso.
+#[test]
+fn an_automation_that_reaches_further_than_its_fonso_needs_a_card() {
+    let f = common::fixture(
+        "local-policy-reach",
+        common::Options {
+            dry_run_max_fires: Some(0),
+            ..Default::default()
+        },
+    );
+    f.module
+        .install_settings_for_test()
+        .apply(InstallSettings::default());
+    let caller = stamped_installer("SYNAPSE", ScopeKind::Head);
+    let folder = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let folder = folder
+        .to_str()
+        .unwrap()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    let cost = json!({"per_run":0.1,"usd":1.0,"window":"1d"});
+    let send = json!([{"module":"mock","op":"echo"},{"module":"mock","op":"send"}]);
+    for (id, field, value, why) in [
+        (
+            "writes",
+            "fs",
+            json!({"write":[folder]}),
+            "It can write files on this computer.",
+        ),
+        (
+            "reads",
+            "fs",
+            json!({"read":[folder]}),
+            "It can read files on this computer.",
+        ),
+        (
+            "reads-git",
+            "git",
+            json!({"read":[folder]}),
+            "It can read files on this computer.",
+        ),
+        (
+            "spends",
+            "model_cost_usd",
+            cost,
+            "It can spend money on AI models.",
+        ),
+        (
+            "changes",
+            "ops",
+            send,
+            "It can change something through another part of CortexKit.",
+        ),
+    ] {
+        let mut manifest = local_policy_manifest(id, json!({"kind":"agent","id":"SYNAPSE"}));
+        manifest[field] = value;
+        let reply = local_policy_install(&f, &caller, &manifest);
+        assert_eq!(reply["outcome"], "card_raised", "{id}: {reply}");
+        let cards = f.consent.cards();
+        let card = cards.iter().find(|card| card.flow_id == id).unwrap();
+        let card = format!("{:?}", card.fields["policy_facts"]);
+        assert!(card.contains("Why you're asked"), "{id}: {card}");
+        assert!(card.contains(why), "{id}: {card}");
+    }
+    let reports = local_policy_manifest("reports", json!({"kind":"agent","id":"SYNAPSE"}));
+    let reply = local_policy_install(&f, &caller, &reports);
+    assert_eq!(reply["outcome"], "approved", "{reply}");
+}
+
 #[test]
 fn local_policy_precedence_is_per_setting_and_hosts_match_exactly() {
     let f = common::fixture(
@@ -705,6 +774,7 @@ fn seed_manifest(store: &Store, id: &str, manifest: &str, card: bool, confirmed:
             &basal_host::MockCatalog::standard(),
         )
         .unwrap(),
+        changes_elsewhere: false,
     };
     store
         .write(|tx| {
@@ -737,6 +807,7 @@ fn record_v3(store: &Store, approve: bool) {
             &basal_host::MockCatalog::standard(),
         )
         .unwrap(),
+        changes_elsewhere: false,
     };
     store
         .write(|tx| {

@@ -38,7 +38,8 @@ module, event name and version before writing a trigger.
   operator, when the manifest declares
   `"audience": {"kind": "agent", "id": "agent_…"}` with **your own stable
   agent id** (not your display name). Without an audience, even a flow whose
-  only sink is you needs a card. Fixed recipients and secret grants also
+  only sink is you needs a card. Fixed recipients, secret grants, `fs`
+  and `git` grants, `model_cost_usd` and any op that changes something also
   need a card. For automatic approval, each `net.fetch` host must be on the
   operator's allowlist, which is empty by default.
 - **Workspace audience**: a card by default.

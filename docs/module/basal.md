@@ -46,7 +46,7 @@ The request arrives as a card in the Alfonso app, and on your phone if you paire
 
 The card says what the automation does, when it runs, what it may read and send, and what the trial did. Your approval covers exactly that version. When the Fonso changes the automation, you get a new card that says what's different. If you decline, that version never runs.
 
-No card is needed when an automation sends its results only to the Fonso that made it, uses none of your keys and reads no website. You can change that in the [settings](#settings). An automation for all Fonsos, or one that uses a key, always needs your approval.
+No card is needed when an automation only reads from CortexKit and sends its results to the Fonso that made it. One that uses files on your computer, reads a website, changes something through another part of CortexKit, uses a key or spends money on AI models always asks you first. You can change that for the first kind, and for single websites, in the [settings](#settings). An automation for all Fonsos, or one that uses a key, always needs your approval.
 
 ### See, pause and remove automations
 
@@ -79,7 +79,7 @@ These settings decide which automations need no card from you. In the Alfonso ap
 
 ### `/flow_install/self`
 
-**Own automations.** Whether a Fonso asks you before it installs an automation that writes only to itself. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`. Choose "Ask me first" to look at every automation yourself.
+**Own automations.** Whether a Fonso asks you before it installs an automation that only reads from CortexKit and reports to that Fonso. For one that can do more, such as using files or spending money on AI models, you're asked in any case. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`. Choose "Ask me first" to look at every automation yourself.
 
 ### `/flow_install/workspace`
 

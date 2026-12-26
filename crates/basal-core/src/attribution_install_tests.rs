@@ -24,6 +24,7 @@ fn attribution_flow_approval_is_atomic_and_owner_changes_supersede() {
             Validation {
                 warnings: vec![],
                 tool_policies: Default::default(),
+                changes_elsewhere: false,
             },
             version as i64 * 100,
         )

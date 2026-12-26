@@ -434,6 +434,7 @@ fn install_and_dry_run_apply_audience_authorship_and_resolution() {
                     basal_core::install::Validation {
                         warnings: Vec::new(),
                         tool_policies: Default::default(),
+                        changes_elsewhere: false,
                     },
                     T0,
                 )
@@ -586,6 +587,7 @@ fn stored_agent_audience_name_lists_but_dry_run_refuses() {
                 basal_core::install::Validation {
                     warnings: Vec::new(),
                     tool_policies: Default::default(),
+                    changes_elsewhere: false,
                 },
                 T0,
             )
@@ -744,6 +746,7 @@ fn unreadable_registries_refuse_install_and_dry_run() {
                         basal_core::install::Validation {
                             warnings: Vec::new(),
                             tool_policies: Default::default(),
+                            changes_elsewhere: false,
                         },
                         T0,
                     )
@@ -871,6 +874,7 @@ fn target_grants_and_audience_run_bounds_are_validated_by_install_and_dry_run() 
                     basal_core::install::Validation {
                         warnings: Vec::new(),
                         tool_policies: Default::default(),
+                        changes_elsewhere: false,
                     },
                     T0,
                 )

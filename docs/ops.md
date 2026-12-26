@@ -422,7 +422,9 @@ an install requested under the route identity of an agent's main session (its
 head scope) for that agent, or for a workspace that contains a project it
 currently leads. The policy checks the allowed network hosts. A global
 audience, fixed recipients or secrets always require a
-card grant. So does a flow that the operator removed with `flow.uninstall`,
+card grant. So do `fs` and `git` grants, `model_cost_usd`, and any op that its
+module marks as `mutate`, because the settings are meant for a flow that only
+reports; the card says so under "Why you're asked". So does a flow that the operator removed with `flow.uninstall`,
 whatever the settings say, until its card is approved. Policy approval commits
 with the version at intake and includes
 `approval: {kind: "policy", rule}`. Neither path reads an approval from prefrontal.

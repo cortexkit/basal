@@ -554,6 +554,7 @@ impl DryRunner {
                 warnings: Vec::new(),
                 tool_policies: basal_core::classify_cost::snapshot(manifest, self.catalog.as_ref())
                     .map_err(DryRunError::InstallRefused)?,
+                changes_elsewhere: false,
             };
             // Registration already validated the immutable template. Ordinary
             // installation rejects `at` schedules and grants for paths that do not
