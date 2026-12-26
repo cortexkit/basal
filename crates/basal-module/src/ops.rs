@@ -268,6 +268,52 @@ fn vault_failure(error: &ConsentError) -> VaultFailure<'_> {
     }
 }
 
+/// Whether a refusal that `vault_failure` calls final describes how things stand
+/// now and not the key: Approvals or the vault isn't listed yet or doesn't know
+/// this kind of approval yet (`secret_card_unsupported`), the two read the
+/// request differently until one of them is updated (`secret_statement_mismatch`),
+/// or the vault is still being set up or has just changed its mode. Basal goes on
+/// asking for the automation then, because nobody else would.
+fn may_pass(code: &str) -> bool {
+    matches!(
+        code,
+        SECRET_CARD_UNSUPPORTED
+            | "secret_statement_mismatch"
+            | "secret_setup_incomplete"
+            | "mode_changed"
+    )
+}
+
+/// The keys of one automation are in two vaults, so no card can show them all.
+const SECRET_CARD_SPANS_VAULTS: &str = "secret_card_spans_vaults";
+
+/// Why a card that the filing worker sends by itself didn't go out.
+#[derive(Debug)]
+pub(crate) struct SendFailure {
+    pub(crate) error: OpError,
+    /// The vault was asked for the card's statements, and none could be stored.
+    /// Such a try writes to the store each time.
+    pub(crate) at_vault: bool,
+}
+
+impl SendFailure {
+    fn at_vault(error: OpError) -> Self {
+        Self {
+            error,
+            at_vault: true,
+        }
+    }
+}
+
+impl From<OpError> for SendFailure {
+    fn from(error: OpError) -> Self {
+        Self {
+            error,
+            at_vault: false,
+        }
+    }
+}
+
 /// Tells the installing agent why a flow that a setting could have approved
 /// waits for a card, so that it doesn't try again under another id.
 pub(crate) const REMOVED_BEFORE_NOTE: &str = "The operator removed this automation before, so it runs again only if they approve this card. Don't install it under another id.";
@@ -1732,15 +1778,19 @@ impl InstallFiler {
             }
         }
         if renewal && let Filing::Send(attempt) = &filing {
-            filing = Filing::Send(self.prepare_flow_renewal(attempt)?);
+            filing = Filing::Send(
+                self.prepare_flow_renewal(attempt)
+                    .map_err(|failure| failure.error)?,
+            );
         }
         Ok(filing)
     }
 
     /// Prepares the card of a renewal that Basal has reserved, from the texts
     /// that the install stored. If the vault or Approvals can't be asked now, the
-    /// reservation stays and the filing worker tries again.
-    fn prepare_flow_renewal(&self, attempt: &FilingAttempt) -> Result<FilingAttempt, OpError> {
+    /// reservation stays and the filing worker tries again. After the vault was
+    /// asked, only its permanent answer about the key ends the renewal.
+    fn prepare_flow_renewal(&self, attempt: &FilingAttempt) -> Result<FilingAttempt, SendFailure> {
         let card = &attempt.card;
         let fields: Value = serde_json::from_str(&card.card)
             .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
@@ -1769,10 +1819,7 @@ impl InstallFiler {
             self.rt
                 .end_flow_card_renewal(attempt, code)
                 .map_err(|e| self.core_error(e))?;
-            return Err(OpError::new(
-                code,
-                "the stored install card names no author",
-            ));
+            return Err(OpError::new(code, "the stored install card names no author").into());
         };
         let (provider, mut catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
         let stored = self.card_versions(attempt.kind, &card.flow_id, card.version)?;
@@ -1789,14 +1836,18 @@ impl InstallFiler {
         let mut statements = Vec::new();
         if let Err(error) = self.prepare_statements(&claimed, &stored, &mut statements) {
             match vault_failure(&error) {
-                VaultFailure::Final(code) => self.rt.end_flow_card_renewal(&claimed, code),
+                VaultFailure::Final(code) if !may_pass(code) => {
+                    self.rt.end_flow_card_renewal(&claimed, code)
+                }
                 VaultFailure::NothingPrepared => self
                     .rt
                     .retry_flow_card_renewal(&claimed, !statements.is_empty()),
-                VaultFailure::Unclear => self.rt.retry_flow_card_renewal(&claimed, true),
+                VaultFailure::Final(_) | VaultFailure::Unclear => {
+                    self.rt.retry_flow_card_renewal(&claimed, true)
+                }
             }
             .map_err(|e| self.core_error(e))?;
-            return Err(consent_refusal(error));
+            return Err(SendFailure::at_vault(consent_refusal(error)));
         }
         let params = match self.render_flow_card(
             &stored.render(&claimed, &catalog),
@@ -1808,10 +1859,13 @@ impl InstallFiler {
         ) {
             Ok(params) => params,
             Err(error) => {
-                self.rt
-                    .end_flow_card_renewal(&claimed, &error.code)
-                    .map_err(|e| self.core_error(e))?;
-                return Err(error);
+                if error.code == SECRET_CARD_SPANS_VAULTS {
+                    self.rt.end_flow_card_renewal(&claimed, &error.code)
+                } else {
+                    self.rt.retry_flow_card_renewal(&claimed, true)
+                }
+                .map_err(|e| self.core_error(e))?;
+                return Err(SendFailure::at_vault(error));
             }
         };
         if !self
@@ -1948,7 +2002,7 @@ impl InstallFiler {
             .collect::<BTreeSet<_>>();
         if members.len() > 1 {
             return Err(OpError::new(
-                "secret_card_spans_vaults",
+                SECRET_CARD_SPANS_VAULTS,
                 format!("this flow's keys live in two vaults ({}); keep its keys on one computer's vault, or split it into two flows", members.into_iter().collect::<Vec<_>>().join(", ")),
             ).with_detail(Some(json!({"retryable":false}))));
         }
@@ -2114,7 +2168,7 @@ impl InstallFiler {
         id: &str,
         version: u32,
         card_id: &str,
-    ) -> Result<(), OpError> {
+    ) -> Result<(), SendFailure> {
         if kind == InstallKind::CatalogCopy {
             return self.file_catalog_copy(id, version, card_id);
         }
@@ -2122,14 +2176,16 @@ impl InstallFiler {
         match self.rt.install_filing(kind, id, version) {
             // Only the stored request goes out again. An install does the rest.
             Ok(Filing::Send(attempt)) if attempt.request.is_some() => {
-                self.send_filing(Filing::Send(attempt)).map(drop)
+                self.send_filing(Filing::Send(attempt))?;
+                Ok(())
             }
             // An automation's card without a request is a reserved renewal.
             Ok(Filing::Send(attempt)) if kind == InstallKind::Flow => {
                 let attempt = self.prepare_flow_renewal(&attempt)?;
-                self.send_filing(Filing::Send(attempt)).map(drop)
+                self.send_filing(Filing::Send(attempt))?;
+                Ok(())
             }
-            Err(error @ InstallError::Store(_)) => Err(self.filing_error(kind, error)),
+            Err(error @ InstallError::Store(_)) => Err(self.filing_error(kind, error).into()),
             // The version was approved, replaced or revoked by now.
             Ok(_) | Err(_) => Ok(()),
         }
@@ -2140,7 +2196,7 @@ impl InstallFiler {
         id: &str,
         version: u32,
         card_id: &str,
-    ) -> Result<(), OpError> {
+    ) -> Result<(), SendFailure> {
         let kind = InstallKind::CatalogCopy;
         let _serial = basal_proto::util::lock(&self.serial);
         let mut filing = self
@@ -2187,7 +2243,7 @@ impl InstallFiler {
                     self.rt
                         .fail_catalog_preparation(attempt, code, true, false, false)
                         .map_err(|e| self.core_error(e))?;
-                    return Err(OpError::new(code, message));
+                    return Err(OpError::new(code, message).into());
                 }
                 let growth = self
                     .rt
@@ -2227,7 +2283,7 @@ impl InstallFiler {
                             }
                         }
                         .map_err(|e| self.core_error(e))?;
-                        return Err(consent_refusal(error));
+                        return Err(SendFailure::at_vault(consent_refusal(error)));
                     }
                 }
                 let params = self.render_flow_card(
@@ -2247,13 +2303,13 @@ impl InstallFiler {
                                 &error.code,
                                 matches!(
                                     error.code.as_str(),
-                                    SECRET_CARD_UNSUPPORTED | "secret_card_spans_vaults"
+                                    SECRET_CARD_UNSUPPORTED | SECRET_CARD_SPANS_VAULTS
                                 ),
                                 false,
                                 !statements.is_empty(),
                             )
                             .map_err(|e| self.core_error(e))?;
-                        return Err(error);
+                        return Err(error.into());
                     }
                 };
                 if let (Some(growth), Some(facts)) = (growth, params["facts"].as_array_mut()) {

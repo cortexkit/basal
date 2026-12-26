@@ -929,17 +929,24 @@ impl Runtime {
                 params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id,sent,request_id],
                 |row| row.get::<_,String>(0)).optional()?;
             if let Some("never_sent" | "refused") = actual.as_deref() {
+                let renewal = attempt.kind == InstallKind::Flow
+                    && crate::flow_card_renewal::is_renewal(
+                        tx,
+                        &attempt.card.flow_id,
+                        attempt.card.version,
+                    )?;
                 if actual.as_deref() == Some("never_sent")
-                    && (attempt.kind == InstallKind::CatalogCopy
-                        || (attempt.kind == InstallKind::Flow
-                            && crate::flow_card_renewal::is_renewal(
-                                tx,
-                                &attempt.card.flow_id,
-                                attempt.card.version,
-                            )?))
+                    && (renewal || attempt.kind == InstallKind::CatalogCopy)
                 {
                     // The worker can still send this precise request under its reserved id.
                     return Ok(false);
+                }
+                if renewal {
+                    // Nobody else asks for this version. Approvals refuses, for
+                    // example, while it has too many open cards or doesn't list
+                    // yet what it can show, and a later attempt can pass.
+                    crate::flow_card_renewal::replace(tx, &attempt.card, now)?;
+                    return Ok(true);
                 }
                 let state = if sent == "refused" { "refused" } else { "withdrawn" };
                 finish_attempt(tx, attempt.kind, &attempt.card, state, None, now)?;
@@ -1035,7 +1042,8 @@ pub(crate) fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Res
     current_card_attempt(conn, attempt)
 }
 
-fn current_card_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {
+/// Whether this attempt is still open, also if it must not be sent now.
+pub(crate) fn current_card_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {
     let (cards, key) = table(attempt.kind);
     let (versions, pending) = match attempt.kind {
         InstallKind::Flow => ("installs", "v.state='validated' AND v.revoked_at IS NULL"),

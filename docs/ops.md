@@ -372,7 +372,10 @@ archived or moving, the new card waits for the end of that. If the vault or
 Cingulate can't be reached, Basal tries again with growing delays of up to 5
 minutes. A final refusal of the vault, for example because the key no longer
 exists, ends the attempt as `refused`; `diagnostics.findings` shows the code, and
-only another install asks again. An install of the same version while a new card
+only another install asks again. Any other refusal is tried again, because it can
+pass: Cingulate has too many open cards, Cingulate or the vault isn't listed in
+the catalog yet or can't carry this kind of approval yet, the vault is still being
+set up or has changed its mode, or its statement doesn't match the request. An install of the same version while a new card
 is reserved files that card. At its start, Basal also asks once for each wanted
 version whose card expired in the last 7 days without a successor. Cingulate
 keeps an answer for a day. If Basal reads it later, it can't tell an expired card
@@ -1102,7 +1105,10 @@ count when the alert is enqueued:
 - 1, when nothing repeats the failed run by itself: the version runs on a
   one-time schedule (`at`), or the flow is a template instance that starts on
   events only, because its event is used up. Such a run is told even if it ended
-  because something it needs wasn't ready, which doesn't count otherwise;
+  because something it needs wasn't ready, which doesn't count otherwise, or if it
+  was cancelled before it started because its instance reached its end. It isn't
+  told if it passed its deadline after prefrontal had stored a digest of it with
+  `wake`: then the owner has the message, and only something after it didn't settle;
 - 2, when the first failure of the streak is at least 12 hours old, as in a flow
   that runs once a day;
 - 3 in all other cases.
@@ -1152,7 +1158,9 @@ failures, `error_kind` `undecided`, a null `failing_since_ms`, and the id and
 version of the ended run. If prefrontal provides `flow-owner-cards/v1`, a `failing`
 notice also has `repeats`: true if the flow runs again by itself, false if the
 version runs on a one-time schedule or the flow is a template instance that starts
-on events only. The other kinds never have it. An older prefrontal refuses a
+on events only. It is left out if the flow is disabled, removed or past its end,
+and for any other flow that starts on events only, because its next event may be
+about something else. The other kinds never have it. An older prefrontal refuses a
 member that it doesn't know, so without that capability, or while basal doesn't
 know what prefrontal provides, the member is left out. Auto-disable uses the
 most recently admitted run's id and version, even when that run is not a counted
@@ -1790,7 +1798,10 @@ names on each item.
   an install card still waiting for an answer (a version's approval can't
   follow the move), unless the version itself came with an earlier move. A card
   with `secrets` that expires is replaced and keeps waiting, so it has to be
-  answered. The operator settles these on this computer first. A planned
+  answered, or the automation uninstalled, as the `reason` says. A replacement
+  that hasn't reached Approvals yet, for example because the vault is locked,
+  holds nothing up: there is no card to answer. It goes on when the move is given
+  up or the archived agent comes back. The operator settles these on this computer first. A planned
   run starts by itself within moments, unless basal is being drained: then the
   move waits until the drain ends. A planned run left behind by a flow that is
   disabled, removed, expired or unapproved doesn't count.

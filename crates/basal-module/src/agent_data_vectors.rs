@@ -328,6 +328,8 @@ async fn collect_vectors() -> [(&'static str, Vec<Value>); 7] {
     as_v1_describe(&mut source_flows);
     let (source_empty, receiver_empty) = empty_move().await;
     let (receiver_clean, receiver_refusals) = clean_import_and_receiver_refusals().await;
+    let mut source_refusals = source_refusals().await;
+    as_v1_approval_open(&mut source_refusals);
     [
         ("receiver-clean.json", receiver_clean),
         ("receiver-empty.json", receiver_empty),
@@ -335,7 +337,7 @@ async fn collect_vectors() -> [(&'static str, Vec<Value>); 7] {
         ("receiver-refusals.json", receiver_refusals),
         ("source-empty.json", source_empty),
         ("source-flows.json", source_flows),
-        ("source-refusals.json", source_refusals().await),
+        ("source-refusals.json", source_refusals),
     ]
 }
 
@@ -353,6 +355,24 @@ fn as_v1_describe(exchanges: &mut [Value]) {
         result.remove("formats"),
         Some(json!({"writes": {"agent": "basal-flows/1"}, "reads": ["basal-flows/1"]}))
     );
+}
+
+/// The published v1 capture is older than the sentence that tells the person how
+/// to get past an open card.
+fn as_v1_approval_open(exchanges: &mut [Value]) {
+    let error = &mut exchanges
+        .iter_mut()
+        .find(|exchange| exchange["name"] == "prepare-approval-open")
+        .expect("v1 records an open card")["error"];
+    for path in ["/message", "/detail/refs/0/reason"] {
+        let text = error.pointer_mut(path).unwrap();
+        let (what, advice) = text.as_str().unwrap().split_once(". ").unwrap();
+        assert_eq!(
+            advice,
+            "Answer the card under Approvals, or uninstall the automation, then try again"
+        );
+        *text = json!(what);
+    }
 }
 
 /// Compares the captured exchanges with the files in `folder` byte for

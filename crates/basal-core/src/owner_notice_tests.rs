@@ -765,15 +765,22 @@ fn failing_notice_without_a_stored_owner_omits_owner_and_still_finishes() {
 /// next run. An older one refuses a notice with a member that it doesn't know.
 #[test]
 fn a_failing_notice_says_whether_the_flow_runs_again_only_if_core_reads_it() {
-    let failing = |readable: bool, instance: bool| {
-        let f = if instance {
-            Fixture::new(1000)
-        } else {
-            setup()
+    #[derive(Clone, Copy)]
+    enum Starts {
+        Hourly,
+        OnEvents,
+        InstanceOnEvents,
+    }
+    let failing = |readable: bool, starts: Starts| {
+        let f = match starts {
+            Starts::Hourly => hourly(),
+            Starts::OnEvents => setup(),
+            Starts::InstanceOnEvents => {
+                let f = Fixture::new(1000);
+                event_instance(&f, "agent_47120287c700722b");
+                f
+            }
         };
-        if instance {
-            event_instance(&f, "agent_47120287c700722b");
-        }
         f.source
             .reads_owner_cards
             .store(readable, Ordering::Relaxed);
@@ -790,8 +797,134 @@ fn a_failing_notice_says_whether_the_flow_runs_again_only_if_core_reads_it() {
         assert_eq!(bus.sent[1].get("repeats"), None);
         bus.sent[0].get("repeats").cloned()
     };
-    assert_eq!(failing(true, false), Some(json!(true)));
-    assert_eq!(failing(true, true), Some(json!(false)));
-    assert_eq!(failing(false, false), None);
-    assert_eq!(failing(false, true), None);
+    assert_eq!(failing(true, Starts::Hourly), Some(json!(true)));
+    assert_eq!(failing(true, Starts::InstanceOnEvents), Some(json!(false)));
+    // Its next event may be about something else, so Basal says nothing.
+    assert_eq!(failing(true, Starts::OnEvents), None);
+    assert_eq!(failing(false, Starts::Hourly), None);
+    assert_eq!(failing(false, Starts::InstanceOnEvents), None);
+}
+
+/// A flow that runs every hour and on the event of [`drive`].
+fn hourly() -> Fixture {
+    let f = Fixture::new(1000);
+    let mut request = f.request("flow");
+    let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+    manifest["trigger"]["schedule"] = json!({"interval":"1h"});
+    request.manifest = manifest.to_string();
+    let installed = f.rt.install(&request).unwrap();
+    f.rt.approve("flow", 1, &installed.code_hash, "test-approved")
+        .unwrap();
+    for event in f.rt.pending_bus_events(10).unwrap() {
+        assert_eq!(event.name, "attribution_fact");
+        f.rt.bus_event_published(&event).unwrap();
+    }
+    f
+}
+
+#[test]
+fn a_notice_does_not_promise_runs_of_a_flow_that_is_stopped_or_over() {
+    let says = |f: &Fixture, run: &str, flow: &str, now: i64| {
+        f.rt.store()
+            .write(|tx| crate::owner_notice::goes_on(tx, run, flow, now))
+            .unwrap()
+    };
+    let set = |f: &Fixture, change: &str| {
+        f.rt.store()
+            .write(|tx| {
+                tx.execute(&format!("UPDATE flows SET {change}"), [])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let f = hourly();
+    let run = drive(&f, 1, None, false);
+    assert_eq!(says(&f, &run, "flow", 1000), Some(true));
+    set(&f, "state='disabled',disabled_by='operator:operator'");
+    assert_eq!(says(&f, &run, "flow", 1000), None);
+    set(&f, "state='enabled',disabled_by=NULL,removed=1");
+    assert_eq!(says(&f, &run, "flow", 1000), None);
+
+    let f = Fixture::new(1000);
+    let watch = event_instance(&f, "agent_47120287c700722b");
+    let run = drive(&f, 1, None, false);
+    let end = 1000 + 60 * 60 * 1000;
+    assert_eq!(says(&f, &run, &watch, end - 1), Some(false));
+    assert_eq!(says(&f, &run, &watch, end), None);
+}
+
+/// After its message, a watch still tidies up, and a module that is away can hold
+/// that up until the deadline. The Fonso has what it waited for.
+#[test]
+fn a_one_time_run_that_delivered_its_message_is_not_told_as_failed() {
+    use crate::run_records::{Arrival, ArrivalDurability, Body, CallIdentity};
+    let stored = json!({"disposition":"stored","fire_id":"wf_1","replayed":false});
+    for (action, settlement, reply, told) in [
+        ("wake", Settlement::Fulfilled, stored.clone(), false),
+        ("piggyback", Settlement::Fulfilled, stored.clone(), true),
+        (
+            "wake",
+            Settlement::Fulfilled,
+            json!({"disposition":"episode_ended","fire_id":null,"replayed":false}),
+            true,
+        ),
+        ("wake", Settlement::Rejected, json!({"code":"quota"}), true),
+    ] {
+        let f = Fixture::new(1000);
+        let owner = "agent_47120287c700722b";
+        let watch = event_instance(&f, owner);
+        f.rt.admit_events(&[notice(1)]).unwrap();
+        let id = f.rt.startable().unwrap()[0].0.clone();
+        let args = json!({"agent":owner,"item":{"title":"Merged"},"action":action});
+        f.rt.fixture_append(
+            &id,
+            Body::Issued(CallIdentity::new(
+                basal_proto::HostCall {
+                    position: 0,
+                    kind: CallKind::Primitive(basal_proto::Primitive::SinkDigest),
+                    args: JsonText::new(args.to_string()).unwrap(),
+                },
+                crate::StoredClass::KeyedMutation,
+            )),
+        )
+        .unwrap();
+        let value = JsonText::new(reply.to_string()).unwrap();
+        f.rt.fixture_append(
+            &id,
+            Body::Arrived(Arrival {
+                position: 0,
+                arrival_seq: 0,
+                outcome: match settlement {
+                    Settlement::Fulfilled => "fulfilled",
+                    Settlement::Rejected => "rejected",
+                }
+                .into(),
+                settlement,
+                value_hash: crate::ids::payload_hash(settlement, &value),
+                value,
+                handle: None,
+                usage: None,
+                cost_micros: None,
+                kv_effect: None,
+                durability: ArrivalDurability::default(),
+            }),
+        )
+        .unwrap();
+        f.reply(json!({"error":{"code":"deadline"}}), Settlement::Rejected);
+        f.rt.activate(&id, &mut Worker::new(false)).unwrap();
+
+        let run = f.rt.run(&id).unwrap();
+        assert_eq!(run.state, crate::RunState::Failed);
+        assert_eq!(run.error_kind.as_deref(), Some("deadline"));
+        let mut bus = NoticeBus::default();
+        bus.drain(&f);
+        assert_eq!(bus.sent.len(), usize::from(told), "{action} {reply}");
+        // The next failure is told all the same.
+        if !told {
+            drive(&f, 2, None, false);
+            bus.drain(&f);
+            assert_eq!(bus.sent.len(), 1);
+            assert_eq!(bus.sent[0]["flow_id"], watch.as_str());
+        }
+    }
 }

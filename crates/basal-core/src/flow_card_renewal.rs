@@ -33,6 +33,12 @@ const CARDS: &str =
 
 const RENEWAL: &str = "(c.state='pending' AND c.retry_at IS NOT NULL AND c.provider IS NOT NULL)";
 
+/// A renewal `c` that the person can't have seen: it was never sent, or it
+/// surely didn't reach Approvals.
+pub(crate) const NOT_OUT: &str =
+    "(c.state='pending' AND c.retry_at IS NOT NULL AND c.provider IS NOT NULL
+     AND c.sending=0 AND (c.send_result IS NULL OR c.send_result='never_sent'))";
+
 /// The version can still be asked for: nobody approved or revoked it, no newer
 /// version was installed, its author isn't retired, and the automation wasn't
 /// uninstalled after this attempt began. An attempt that began later asks for an
@@ -122,7 +128,7 @@ pub(crate) fn lapse_forgotten(
 
 /// End an open attempt that can no longer be approved, revoke what the vault may
 /// have prepared for it, and reserve the next one while the version is wanted.
-fn replace(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
+pub(crate) fn replace(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
     cards::finish_attempt(tx, InstallKind::Flow, card, "withdrawn", None, now)?;
     renew(tx, &card.flow_id, card.version, now)
 }
@@ -357,14 +363,15 @@ impl Runtime {
                 )?;
                 return Ok(());
             }
-            revoke(tx, attempt, now)
+            give_up(tx, attempt, now)
         })?;
         self.shared.signal.bump();
         Ok(())
     }
 
-    /// Asking again can't succeed, for example because the vault no longer has
-    /// the key. The version stays without a card until somebody installs it again.
+    /// Asking again can't succeed, because the vault said so, for example that it
+    /// no longer has the key. The version stays without a card until somebody
+    /// installs it again.
     pub fn end_flow_card_renewal(&self, attempt: &FilingAttempt, code: &str) -> Result<()> {
         let now = self.config().clock.now_ms();
         self.store().write(|tx| {
@@ -378,16 +385,22 @@ impl Runtime {
                     now,
                 );
             }
-            revoke(tx, attempt, now)
+            give_up(tx, attempt, now)
         })?;
         self.shared.signal.bump();
         Ok(())
     }
 }
 
-/// The attempt ended while the vault was preparing its statements. What ended it
-/// may have revoked them before they existed.
-fn revoke(tx: &Transaction<'_>, attempt: &FilingAttempt, now: i64) -> Result<()> {
+/// The attempt can't go on after the vault was asked for it. If it is still open,
+/// its agent was archived or began to move meanwhile, or nobody wants the version
+/// any more. Then `replace` ends it, and the end of the hold asks again.
+/// Otherwise something else ended it, maybe before the vault had prepared the
+/// statements, so revoke them now.
+fn give_up(tx: &Transaction<'_>, attempt: &FilingAttempt, now: i64) -> Result<()> {
+    if cards::current_card_attempt(tx, attempt)? {
+        return replace(tx, &attempt.card, now);
+    }
     crate::secret_revocation::end_attempt(
         tx,
         &attempt.card.flow_id,

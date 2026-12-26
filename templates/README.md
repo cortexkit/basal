@@ -185,13 +185,14 @@ Example values: `{"repo":"owner/project"}`.
 
 Requires `at`: an RFC 3339 UTC timestamp, at most three fractional digits,
 no more than `365d` ahead. Past timestamps are refused at creation. Use an
-`expires_in` that lasts through the requested time. The one-shot scheduler runs
+`expires_in` that ends at least 12 hours after the requested time: the reminder
+can't be delivered any more once its lifetime is over. The one-shot scheduler runs
 once when due, or once after downtime (`missed: "once"`). The script writes the
 note and requests its own end; basal also ends one-shot instances after the run
 regardless of outcome. Unlike interval watches, a failed one-shot run has no
 next scheduled check. So it has 12 hours: while Agent Coordination can't take the
-message, the run waits and sends it later. If it fails all the same, basal tells
-the owner at once.
+message, the run waits and sends it later. If it fails all the same, or its
+lifetime ends before it could start, basal tells the owner at once.
 
 Example values:
 `{"note":"Check the release rollout","at":"2027-01-01T09:00:00Z"}`.

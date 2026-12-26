@@ -280,6 +280,8 @@ struct Effects {
     end_instance: bool,
     /// Whether prefrontal reads `repeats` in an owner notice.
     tells_repeats: bool,
+    /// See [`woke_a_fonso`].
+    delivered: bool,
     refusals: Vec<String>,
     audit_actor: Option<String>,
 }
@@ -299,6 +301,7 @@ impl TerminalWrite for Effects {
                 &self.live.run_id,
                 self.now,
                 self.tells_repeats,
+                self.delivered,
             )?;
         }
         for body in &self.refusals {
@@ -359,10 +362,24 @@ impl TerminalEffects for Services {
                             .is_some_and(|a| a.settlement == Settlement::Fulfilled)
                 }),
             tells_repeats,
+            delivered: woke_a_fonso(state),
             refusals,
             audit_actor: self.audit_actor.clone(),
         }))
     }
+}
+
+/// Whether prefrontal has stored a digest of this run that wakes its recipient.
+fn woke_a_fonso(state: &State) -> bool {
+    let read = |text: &JsonText| serde_json::from_str::<serde_json::Value>(text.as_str()).ok();
+    state.calls.values().any(|call| {
+        call.identity.kind == CallKind::Primitive(Primitive::SinkDigest)
+            && read(&call.identity.args).is_some_and(|args| args["action"] == "wake")
+            && call.arrival.as_ref().is_some_and(|arrival| {
+                arrival.settlement == Settlement::Fulfilled
+                    && read(&arrival.value).is_some_and(|reply| reply["disposition"] == "stored")
+            })
+    })
 }
 
 fn request(live: &LiveRun, intent: &Intent) -> Result<CallRequest> {

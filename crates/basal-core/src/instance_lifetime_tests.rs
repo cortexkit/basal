@@ -823,3 +823,62 @@ fn another_version_ends_the_pause_for_a_lost_permission_alone() {
         }
     }
 }
+
+/// A reminder can wait for its access until its lifetime is over, for example
+/// while Agent Coordination isn't there after a start. Nothing else would tell
+/// its Fonso that it never came.
+#[test]
+fn a_one_time_run_that_never_started_is_told_when_the_lifetime_is_over() {
+    const DUE: i64 = NOW + 600_000;
+    let once = serde_json::json!({"at":"$params.at","missed":"once"});
+    let often = serde_json::json!({"interval":"10m"});
+    for (schedule, ended_by_hand, told) in [(&once, false, 1), (&once, true, 0), (&often, false, 0)]
+    {
+        let mut f = runtime();
+        Arc::make_mut(&mut f.rt.config).install_gate = InstallGate::Core;
+        store_version(
+            &f,
+            1,
+            serde_json::json!({
+                "trigger":{"schedule":schedule},
+                "params":{"at":{"type":"timestamp","max_ahead":"365d"}},
+            }),
+        );
+        let at = jiff::Timestamp::from_millisecond(DUE).unwrap().to_string();
+        let reminder =
+            f.rt.instantiate(
+                "on-create",
+                1,
+                "BASAL",
+                &serde_json::json!({"at":at}),
+                "30m",
+            )
+            .unwrap();
+        f.rt.config().clock.set(DUE);
+        tick(&f);
+        let run = texts(&f, "SELECT run_id FROM live_runs").remove(0);
+        let notices = || texts(&f, "SELECT body FROM outbox WHERE kind='flow.owner_notice'");
+        f.rt.resume_run_removals().unwrap();
+        assert!(notices().is_empty());
+
+        f.rt.config()
+            .clock
+            .set(reminder["expires_at"].as_i64().unwrap());
+        if ended_by_hand {
+            f.rt.end_instance(reminder["flow_id"].as_str().unwrap())
+                .unwrap();
+        }
+        f.rt.resume_run_removals().unwrap();
+        assert_eq!(f.rt.run(&run).unwrap().state, crate::RunState::Cancelled);
+        let notices = notices();
+        assert_eq!(notices.len(), told, "{schedule} by hand: {ended_by_hand}");
+        for notice in notices {
+            let notice: serde_json::Value = serde_json::from_str(&notice).unwrap();
+            assert_eq!(notice["kind"], "failing");
+            assert_eq!(notice["error_kind"], "removed");
+            assert_eq!(notice["phase"], "preamble");
+            assert_eq!(notice["consecutive_failures"], 1);
+            assert_eq!(notice["run_id"], run.as_str());
+        }
+    }
+}
