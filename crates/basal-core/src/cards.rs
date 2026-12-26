@@ -667,10 +667,7 @@ fn filing_at(
 /// Approvals' answers are read from their start again after its store went back,
 /// and an old answer can carry the key of a newer card (see [`matched_card`]).
 /// So such a card gives up its key until it is sent, and only its known id counts.
-pub(crate) fn ask_again_after_restore(
-    tx: &Transaction<'_>,
-    went_back: Option<&str>,
-) -> Result<()> {
+pub(crate) fn ask_again_after_restore(tx: &Transaction<'_>, went_back: Option<&str>) -> Result<()> {
     for kind in [
         InstallKind::Flow,
         InstallKind::Package,
