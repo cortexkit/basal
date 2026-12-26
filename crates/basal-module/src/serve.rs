@@ -1048,8 +1048,7 @@ impl ModuleHandler for BasalHandler {
                     let events = lock(&module.event_reader)
                         .as_ref()
                         .map(crate::events::Reader::health);
-                    let mut metrics = module.metrics.to_json();
-                    metrics["filtered_catalog_requests"] = crate::tool::filtered_catalog_requests();
+                    let metrics = module.metrics.to_json();
                     // The daemon refuses every record with this code when
                     // `flow_scope_authority_owners` doesn't name basal.
                     let refused = module

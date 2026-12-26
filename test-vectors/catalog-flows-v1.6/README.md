@@ -4,8 +4,9 @@ The number skips to v1.6 because the tags up to v1.5 were given to earlier state
 this repository, before each set had a folder of its own.
 
 `check-reply.json` supersedes v1.1's `check-reply.json` for the current renderer
-only. The v1 and v1.1 captures remain unchanged. Like
-[v1.1](../catalog-flows-v1.1/), this capture records the real
+only. See tag `catalog-flows-v1.1` for the original v1.1 capture, or commit
+`74759ba8860ad6a45f8046a81f86c3b00791dca5` for the exact later
+`test-vectors/catalog-flows-v1.1/` files. Like v1.1, this capture records the real
 `catalog_consumer.check` and `catalog_consumer.prefetch` handlers for a flow
 update that adds `net.fetch` access to `example.com` and changes `state_epoch`,
 including the structured web-grant comparison row and the compact `flows`

@@ -158,6 +158,38 @@ class GateTests(unittest.TestCase):
         self.assertIn("script/gate.sh --clean-tools", result.stdout)
         self.assertNotIn("Gate logs:", result.stdout)
 
+    def test_linux_gate_portable_hook_pass_does_not_repeat_proto(self):
+        text = Path(gate.__file__).with_name("gate.sh").read_text()
+        functions = "\n".join(
+            name + "() {\n" + text.split(f"\n{name}() {{\n", 1)[1].split("\n}\n", 1)[0] + "\n}"
+            for name in ("package_args", "unix_tests")
+        )
+        result = subprocess.run(
+            ["bash", "-c", 'run() { printf "%s\\n" "$*"; }\n' + functions
+             + '\nselected="basal-proto basal-core basal-host basal-launch"\nunix_tests linux'],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(result.stdout.splitlines(), [
+            "cargo test --locked --no-fail-fast -p basal-proto -p basal-core -p basal-host -p basal-launch",
+            "cargo test --locked --no-fail-fast -p basal-core -p basal-host -p basal-launch --features basal-host/rig-kill-hook",
+        ])
+
+    def test_ci_selects_core_in_the_portable_linux_and_native_macos_passes(self):
+        workflow = (Path(gate.__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+
+        def step(name):
+            return workflow.split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+
+        portable = step("Test portable crates")
+        self.assertIn("if: runner.os == 'Linux'", portable)
+        self.assertIn("run: cargo test --locked -p basal-proto -p basal-core -p basal-host", portable)
+        hook = step("Test portable crates with the rig kill hook")
+        self.assertIn("if: matrix.platform == 'linux'", hook)
+        self.assertIn("run: cargo test --locked -p basal-core -p basal-host --features basal-host/rig-kill-hook", hook)
+        worker = step("Test confined worker packages")
+        self.assertIn("run: cargo test --locked ${{ runner.os == 'macOS' && '-p basal-core' || '' }} "
+                      "-p basal-worker -p basal-module -p basal-testkit -p basal-rig", worker)
+
     def test_offline_lane_refuses_toolchain_older_than_workspace_minimum(self):
         script = Path(gate.__file__).with_name("gate.sh")
         with tempfile.TemporaryDirectory() as tmp:

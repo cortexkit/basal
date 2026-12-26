@@ -6,7 +6,10 @@ synthetic `@example/…` flow through the catalog-generation fixture and asks
 the handler to review version `2.0.0`. No flow runs, and the fixtures use no
 real agent, credential value, web service or filesystem data.
 
-Compared with [v1](../catalog-flow-update-access-v1/), the shipment reminder uses the same event wording in its Runs row and compact review.
+Compared with v1 (tag `catalog-flow-update-access-v1`), the shipment reminder
+uses the same event wording in its Runs row and compact review. The exact v1
+files from before their removal are in commit
+`74759ba8860ad6a45f8046a81f86c3b00791dca5`.
 
 Read `card_facts[package].update` for `wider`, `growth` and `clears_values`.
 The separate `flows[].flow.update` value is the compact view's rendered diff,

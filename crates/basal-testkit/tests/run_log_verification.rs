@@ -1,19 +1,25 @@
 //! Real-worker scripts exercise log-backed runtime execution and recovery after
 //! removing records beyond the last synced log position.
 use basal_core::{
-    Admission, Clock, Config, Hooks, NoHooks, RunState, Runtime, Store,
+    Admission, Clock, Config, Hooks, NoHooks, RunState, Runtime, Store, StoredClass,
+    ids::payload_hash,
     run_driver::Budgets,
     run_host::RecoveredHosts,
     run_log::{self, Lsn, RunLog, SqliteRegistry},
-    run_records::{Body, Record, Records, State},
+    run_records::{Arrival, Body, CallIdentity, Intent, Record, Records, State},
     run_store::lock_order,
     run_store_sql::{self as sql, EpochLsn, GcFloor, Meta},
 };
 use basal_host::{CallClass, CallRequest, Dispatched, Host, HostOutcome, TransportError};
-use basal_proto::CallKind;
+use basal_proto::{
+    ActivationResult, CallKind, Failure, HostCall, JsonText, Nondeterminism, Primitive, RecordedCall,
+    Settlement,
+};
 use basal_testkit::{
+    TestParent,
     fuzz::Rng,
     harness::{Probe, World, drive, wait_until},
+    worker_binary,
 };
 use std::{
     collections::BTreeMap,
@@ -74,13 +80,12 @@ fn budgets() -> Budgets {
     }
 }
 
-fn open(
+fn open_log(
     world: &World,
-    host: Arc<HostOracle>,
     hooks: Arc<dyn Hooks>,
     first: bool,
 ) -> (
-    Runtime,
+    Arc<Store>,
     Arc<RunLog<Record>>,
     Vec<run_log::RecoveredRecord<Record>>,
 ) {
@@ -120,7 +125,7 @@ fn open(
         },
         lease_epoch: store.lease_epoch(),
         target_size: run_log::Config::TARGET_SIZE,
-        hooks: hooks.clone(),
+        hooks,
     };
     let registry = Arc::new(SqliteRegistry::new(store.clone(), 1));
     let (log, frames) = if first {
@@ -132,7 +137,20 @@ fn open(
         let (log, recovered) = RunLog::<Record>::open(config, registry).unwrap();
         (log, recovered.records)
     };
-    let log = Arc::new(log);
+    (store, Arc::new(log), frames)
+}
+
+fn open(
+    world: &World,
+    host: Arc<HostOracle>,
+    hooks: Arc<dyn Hooks>,
+    first: bool,
+) -> (
+    Runtime,
+    Arc<RunLog<Record>>,
+    Vec<run_log::RecoveredRecord<Record>>,
+) {
+    let (store, log, frames) = open_log(world, hooks.clone(), first);
     let clock = Clock::manual(3_700_000);
     let hosts = Arc::new(
         RecoveredHosts::recover(
@@ -161,6 +179,113 @@ fn open(
     )
     .unwrap();
     (runtime, log, frames)
+}
+
+fn recovered_prefix(world: &World, append_outcomes: impl FnOnce(&mut Records)) -> Vec<RecordedCall> {
+    let (_, log, _) = open_log(world, Arc::new(NoHooks), true);
+    let mut records = Records::new("run".into(), 0, log.clone());
+    let call = CallIdentity::new(
+        HostCall {
+            position: 0,
+            kind: CallKind::Op {
+                module: "mock".into(),
+                op: "echo".into(),
+            },
+            args: JsonText::new("1").unwrap(),
+        },
+        StoredClass::Query,
+    );
+    records
+        .append(
+            1,
+            Body::Intent(Intent {
+                call,
+                idempotency_key: None,
+                frozen_request: JsonText::null(),
+                attempts: 1,
+                dispatch_count_window: None,
+                audit_at: 0,
+                reservation: None,
+            }),
+        )
+        .unwrap();
+    append_outcomes(&mut records);
+    log.sync_through(records.last_lsn()).unwrap();
+    drop(records);
+    drop(log);
+
+    let (_, log, frames) = open_log(world, Arc::new(NoHooks), false);
+    let rebuilt = Records::recover("run".into(), 0, log, &frames).unwrap();
+    rebuilt.state().prefix()
+}
+
+#[test]
+fn recovered_prefix_requires_the_worker_to_consume_an_intent() {
+    let world = World::new("replay-intent");
+    let prefix = recovered_prefix(&world, |_| {});
+    let report = TestParent::new(worker_binary()).run_with_prefix("run", "return 1", prefix);
+    assert_eq!(
+        report.result(),
+        Some(&ActivationResult::Failed(Failure::Nondeterminism(
+            Nondeterminism::UnconsumedCall { position: 0 }
+        ))),
+        "{report:?}"
+    );
+    assert!(report.host_calls.is_empty(), "{report:?}");
+    assert!(report.refusals.is_empty(), "{report:?}");
+}
+
+#[test]
+fn recovered_prefix_replays_async_clock_and_random_values_in_order() {
+    let world = World::new("replay-outcomes");
+    let prefix = recovered_prefix(&world, |records| {
+        let value = JsonText::new(r#"{"answer":42}"#).unwrap();
+        let settlement = Settlement::Fulfilled;
+        records
+            .append(
+                1,
+                Body::Arrived(Arrival {
+                    position: 0,
+                    arrival_seq: 0,
+                    outcome: "completed".into(),
+                    settlement,
+                    value_hash: payload_hash(settlement, &value),
+                    value,
+                    handle: None,
+                    usage: None,
+                    cost_micros: None,
+                    kv_effect: None,
+                    durability: Default::default(),
+                }),
+            )
+            .unwrap();
+        records.release_next(1, &[0]).unwrap().unwrap();
+        for (position, primitive, value, clock_ms) in [
+            (1, Primitive::Now, "123", Some(123)),
+            (2, Primitive::Random, "0.125", None),
+        ] {
+            records
+                .reply_sync(
+                    1,
+                    HostCall {
+                        position,
+                        kind: CallKind::Primitive(primitive),
+                        args: JsonText::null(),
+                    },
+                    JsonText::new(value).unwrap(),
+                    clock_ms,
+                )
+                .unwrap();
+        }
+    });
+    let report = TestParent::new(worker_binary()).run_with_prefix(
+        "run",
+        "const x = await ops.call('mock', 'echo', 1); return [x, Date.now(), Math.random()]",
+        prefix,
+    );
+    assert_eq!(report.value(), serde_json::json!([{"answer": 42}, 123, 0.125]));
+    assert!(report.host_calls.is_empty(), "{report:?}");
+    assert!(report.refusals.is_empty(), "{report:?}");
 }
 
 fn admit(world: &World, rt: &Runtime, script: &str) -> String {
