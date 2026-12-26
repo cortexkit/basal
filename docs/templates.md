@@ -282,7 +282,7 @@ An instance:
 - **runs as its creator:** every `$self` is the creator's `agent_id`;
 - **gets its grants with placeholders replaced** by the validated values, and is authorized against that effective manifest, so a file-watch instance reads its own path and nothing else under the template's roots;
 - **receives its values** as the activation input `params`, recorded with the run;
-- **expires** at `expires_at`: after that, no run is admitted, a run that hasn't started yet is cancelled with `error_kind` `removed`, its schedule stops, and planned runs and events that still wait for it are discarded; core refuses its writes after `expires_at` too; an expired instance is kept, not deleted. An instance whose stored data can't be read ends in the same way, but without its `flow_instance_expired` event: Basal logs it and writes an `instance.corrupt` audit entry, and every other instance goes on. If the computer's clock ran ahead past `expires_at` and is put right, the schedule starts again and runs until `expires_at`; the end isn't announced a second time;
+- **expires** at `expires_at`: after that, no run is admitted, a run that hasn't started yet is cancelled with `error_kind` `removed`, its schedule stops, and planned runs and events that still wait for it are discarded; core refuses its writes after `expires_at` too; an expired instance is kept, not deleted. An instance whose stored data can't be read ends in the same way, but without its `flow_instance_expired` event: Basal logs it and writes an `instance.corrupt` audit entry, and every other instance goes on. If the computer's clock ran ahead past `expires_at` and is put right, the instance goes on until `expires_at`, unless it is switched off, and Basal sends `flow_instance_extended`; the end is then announced again when it is reached;
 - **stays on the version it was created from.** If core revokes that version, the instance stops. Creating it again with the same values on a newer approved version moves it there and keeps its state, as long as the values fit the newer version's bounds. If they don't, the call is refused with `param_out_of_bounds` and the instance stays as it was.
 
 A persona supplies no values. `flow.instance.ensure` can turn on a template
@@ -448,7 +448,7 @@ An instance can end, expire or advance its schedule without any reply passing th
 | Event | Published when |
 |---|---|
 | `flow_instance_created` | an instance is created, or an ended one is reopened |
-| `flow_instance_extended` | a repeat `flow.instantiate` moves its version or extends its expiry |
+| `flow_instance_extended` | a repeat `flow.instantiate` moves its version or extends its expiry, or it goes on after a clock that ran ahead had ended it |
 | `flow_instance_ended` | it is ended, or its one-shot fire has run |
 | `flow_instance_expired` | its `expires_at` passes |
 | `flow_instance_rescheduled` | a schedule advance changes `next_fire_at_ms` for an instance whose approved manifest grants the `wait` sink; a consumed one-shot uses its ended event instead |

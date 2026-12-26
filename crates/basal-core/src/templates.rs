@@ -1487,16 +1487,17 @@ impl crate::Runtime {
                     };
                 let time = jiff::Timestamp::from_millisecond(now)
                     .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
-                let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
+                undo_early_end(tx, &id, now)?;
+                let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at,t.expiry_notified FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,Option<bool>>(6)?))).optional()?;
                 // A move back replaces an instance that the incoming copy
                 // doesn't carry. Only its flow's row stays, without its values.
                 // The id is made from the template, the agent and the values,
                 // so it still proves that the row is this instance's.
                 let replaced = existing
                     .as_ref()
-                    .is_some_and(|(_, _, _, removed, values, _)| *removed && values.is_none());
+                    .is_some_and(|(_, _, _, removed, values, _, _)| *removed && values.is_none());
                 if packages::is_registered(tx, &id)?
-                    || existing.as_ref().is_some_and(|(p, o, _, _, values, _)| {
+                    || existing.as_ref().is_some_and(|(p, o, _, _, values, _, _)| {
                         p.as_deref() != Some(template)
                             || o.as_deref() != Some(agent)
                             || (!replaced && values.as_deref() != Some(&stored))
@@ -1509,11 +1510,11 @@ impl crate::Runtime {
                     refusal = Some(version_refused("version_revoked"));
                     return Ok(Value::Null);
                 }
-                let reopen = existing
-                    .as_ref()
-                    .is_some_and(|(_, _, _, removed, _, expiry)| {
-                        *removed || expiry.is_some_and(|at| at <= now)
-                    });
+                // An instance whose expiry was announced is over, even if this
+                // call read the time a moment before the expiry.
+                let reopen = existing.as_ref().is_some_and(|e| {
+                    e.3 || e.5.is_some_and(|at| at <= now) || e.6 == Some(true)
+                });
                 if existing.is_none() || reopen {
                     let agent_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.owner=?2 AND f.removed=0 AND t.expires_at>?3", params![template,agent,now], |r|r.get(0))?;
                     // The persona owns its copy and can always ensure it. A
@@ -1760,7 +1761,7 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
     let changed = tx.execute("UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND removed=0 AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)", rusqlite::params![flow_id, now])?;
     if changed > 0 {
         crate::run_removal::capture(tx, flow_id, now)?;
-        crate::template_events::enqueue_end(tx, flow_id, "flow_instance_ended", now)?;
+        crate::template_events::enqueue_if_readable(tx, flow_id, "flow_instance_ended", now)?;
         if !expired(tx, flow_id, now)? {
             crate::catalog_templates::clear_last_use(tx, flow_id)?;
         }
@@ -1788,9 +1789,9 @@ struct KnownEnds {
     unannounced: Option<i64>,
     /// The first expiry of an instance whose schedule runs.
     scheduled: Option<i64>,
-    /// The latest time that the clock must have shown when it stopped an
-    /// instance's schedule at its end. A clock that shows less was put back.
-    stopped_at: Option<i64>,
+    /// The last expiry that was announced. If it still lies ahead, the clock
+    /// was put back since.
+    announced: Option<i64>,
 }
 
 /// A SQL condition on the instance `t`: its end may be handled here now.
@@ -1822,12 +1823,11 @@ fn scheduled() -> String {
     )
 }
 
-/// The instances whose schedule stopped at their end, and whose flow nobody
-/// switched off.
-fn stopped_at_end() -> String {
+/// The instances whose expiry was announced and that nobody ended by hand.
+fn announced() -> String {
     format!(
-        "FROM schedules s CROSS JOIN template_instances t USING(flow_id) JOIN flows f USING(flow_id)
-         WHERE s.state='disabled' AND t.expiry_notified=1 AND f.removed=0 AND f.state='enabled' AND {}",
+        "FROM template_instances t JOIN flows f USING(flow_id)
+         WHERE t.expiry_notified=1 AND f.removed=0 AND {}",
         may_end()
     )
 }
@@ -1859,8 +1859,8 @@ impl InstanceEnds {
             read_at,
             unannounced: first(&unannounced())?,
             scheduled: first(&scheduled())?,
-            stopped_at: conn.query_row(
-                &format!("SELECT MAX(MIN(s.updated_at,t.expires_at)) {}", stopped_at_end()),
+            announced: conn.query_row(
+                &format!("SELECT MAX(t.expires_at) {}", announced()),
                 [],
                 |r| r.get(0),
             )?,
@@ -1878,32 +1878,27 @@ impl InstanceEnds {
         Ok(Self::known(store, conn)?.unannounced)
     }
 
-    /// The flows whose schedule stopped at an end that lies ahead again. The
-    /// clock ran ahead when it stopped them, and was put back since.
-    pub(crate) fn stopped_too_early(
+    /// The instances that [`undo_early_end`] brings back at `now`.
+    pub(crate) fn ended_early(
         store: &crate::Store,
         conn: &rusqlite::Connection,
         now: i64,
     ) -> crate::Result<Vec<String>> {
         if !Self::known(store, conn)?
-            .stopped_at
+            .announced
             .is_some_and(|at| crate::clock::put_back_since(at, now))
         {
             return Ok(Vec::new());
         }
-        let flows: Vec<String> = conn
+        Ok(conn
             .prepare(&format!(
-                "SELECT s.flow_id {} AND MIN(s.updated_at,t.expires_at)>?1 ORDER BY s.flow_id",
-                stopped_at_end()
+                "SELECT t.flow_id {} AND t.expires_at>?1 ORDER BY t.flow_id",
+                announced()
             ))?
             .query_map([now.saturating_add(crate::clock::PUT_BACK_MS)], |r| {
                 r.get(0)
             })?
-            .collect::<rusqlite::Result<_>>()?;
-        if flows.is_empty() {
-            *basal_proto::util::lock(&store.instance_ends.0) = None;
-        }
-        Ok(flows)
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Whether [`expire_schedules`] has an instance to end at `now`.
@@ -1949,7 +1944,7 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {
-        crate::template_events::enqueue_end(tx, &id, "flow_instance_expired", now)?;
+        crate::template_events::enqueue_if_readable(tx, &id, "flow_instance_expired", now)?;
         tx.execute(
             "UPDATE template_instances SET expiry_notified=1 WHERE flow_id=?1",
             [&id],
@@ -1971,6 +1966,44 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
         crate::schedule::table::disable(tx, &id, time)?;
     }
     Ok(())
+}
+
+/// Brings back an instance whose expiry was announced although it lies ahead:
+/// the clock ran ahead when it was announced, and was put back since. The
+/// instance goes on until its expiry, which is then announced again. Any other
+/// flow stays as it is.
+pub(crate) fn undo_early_end(
+    tx: &rusqlite::Transaction<'_>,
+    flow_id: &str,
+    now: i64,
+) -> crate::Result<()> {
+    let early: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 {} AND t.flow_id=?1 AND t.expires_at>?2)",
+            announced()
+        ),
+        rusqlite::params![flow_id, now.saturating_add(crate::clock::PUT_BACK_MS)],
+        |r| r.get(0),
+    )?;
+    if !early {
+        return Ok(());
+    }
+    crate::catalog_templates::set_first_use(tx, flow_id)?;
+    tx.execute(
+        "UPDATE template_instances SET expiry_notified=0 WHERE flow_id=?1",
+        [flow_id],
+    )?;
+    if !crate::install::is_disabled(tx, flow_id)? {
+        let time = jiff::Timestamp::from_millisecond(now)
+            .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
+        crate::run_admission::schedule_step(tx, flow_id, now, || {
+            crate::schedule::table::enable(tx, flow_id, time)?;
+            // The interval can count from a time that lies ahead, too.
+            crate::schedule::table::resume_from(tx, flow_id, time)
+        })?;
+    }
+    // Readers took the instance for ended, and this tells them that it lives.
+    crate::template_events::enqueue_if_readable(tx, flow_id, "flow_instance_extended", now)
 }
 
 struct UniqueJson(Value);

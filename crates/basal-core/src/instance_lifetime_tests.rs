@@ -228,9 +228,7 @@ fn a_run_that_never_started_ends_with_its_instance() {
         };
         assert!(busy());
         store_version(&f, 2, serde_json::json!({"state_epoch":2}));
-        let renew = || {
-            f.rt.instantiate("on-create", 2, "BASAL", &serde_json::json!({}), "1h")
-        };
+        let renew = || f.rt.instantiate("on-create", 2, "BASAL", &serde_json::json!({}), "1h");
         let Err(TemplateError::Refused(refusal)) = renew() else {
             panic!("the old run holds the state of the old version");
         };
@@ -250,10 +248,7 @@ fn a_run_that_never_started_ends_with_its_instance() {
         assert_eq!(ended.state, crate::RunState::Cancelled);
         assert_eq!(ended.error_kind.as_deref(), Some("removed"));
         renew().unwrap();
-        assert_eq!(
-            texts(&f, "SELECT trigger_id FROM live_runs"),
-            ["created:2"]
-        );
+        assert_eq!(texts(&f, "SELECT trigger_id FROM live_runs"), ["created:2"]);
     }
 }
 
@@ -467,46 +462,101 @@ fn a_creation_run_refused_for_another_stop_reopens_nothing_and_says_why() {
 #[test]
 fn an_instance_that_a_wrong_clock_ended_goes_on_until_its_end() {
     const HOUR: i64 = 3_600_000;
+    // The clock can be put right before the next pass of the engine or before
+    // the Fonso asks for the same instance again.
+    for asked_again in [false, true] {
+        let f = runtime();
+        store_template(&f);
+        let ask = |lifetime: &str| {
+            f.rt.instantiate("on-create", 1, "BASAL", &serde_json::json!({}), lifetime)
+                .unwrap()
+        };
+        let watch = ask("10h");
+        let watch = watch["flow_id"].as_str().unwrap();
+        // It has no schedule at all.
+        instance(&f, "events", "agent_a", NOW + 10 * HOUR);
+        sql(&f, "DELETE FROM schedules WHERE flow_id='events'");
+        instance(&f, "paused", "agent_a", NOW + 10 * HOUR);
+        f.rt.disable_flow("paused", &crate::Actor::Operator("operator".into()), "manual stop")
+            .unwrap();
+        let active = || {
+            texts(
+                &f,
+                "SELECT flow_id FROM schedules WHERE state='active' ORDER BY flow_id",
+            )
+        };
+        let extended = || {
+            texts(
+                &f,
+                "SELECT flow_id FROM template_event_outbox
+                 WHERE event_name='flow_instance_extended' ORDER BY flow_id",
+            )
+        };
+        let runs = || f.rt.scheduler().unwrap().tick().unwrap().new_runs().len();
+        let end = NOW + 10 * HOUR;
+        let ends = [
+            format!("events {end}"),
+            format!("{watch} {end}"),
+            format!("paused {end}"),
+        ];
+
+        f.rt.config().clock.set(NOW + 11 * HOUR);
+        assert_eq!(runs(), 0);
+        assert_eq!(announced(&f), ends);
+        assert!(active().is_empty());
+        assert!(extended().is_empty());
+
+        f.rt.config().clock.set(NOW + 120_000);
+        if asked_again {
+            assert_eq!(ask("1h")["expires_at"], end);
+            assert_eq!(active(), [watch]);
+            assert_eq!(extended(), [watch]);
+        }
+        assert_eq!(runs(), 0);
+        assert_eq!(active(), [watch], "a person's stop stays");
+        assert_eq!(extended(), ["events", watch, "paused"]);
+        assert_eq!(
+            texts(
+                &f,
+                "SELECT trigger_id FROM trigger_inbox WHERE trigger_id LIKE 'created:%'"
+            ),
+            ["created:1"],
+            "it is the same lifetime"
+        );
+        let writes = f.rt.store().write_transactions_for_test();
+        assert_eq!(runs(), 0);
+        assert_eq!(f.rt.store().write_transactions_for_test(), writes);
+
+        f.rt.config().clock.set(NOW + HOUR);
+        assert_eq!(runs(), 1);
+        f.rt.config().clock.set(end);
+        assert_eq!(runs(), 0);
+        assert!(active().is_empty());
+        let twice: Vec<_> = ends.iter().flat_map(|end| [end, end]).collect();
+        assert_eq!(announced(&f), twice, "the true end is announced too");
+    }
+}
+
+/// A call reads the time before it waits for the store. Meanwhile the engine can
+/// announce the expiry.
+#[test]
+fn a_renewal_from_a_moment_before_the_expiry_starts_a_new_lifetime() {
     let f = runtime();
     store_template(&f);
-    let watch = f
-        .rt
-        .instantiate("on-create", 1, "BASAL", &serde_json::json!({}), "10h")
-        .unwrap();
-    let watch = watch["flow_id"].as_str().unwrap();
-    instance(&f, "paused", "agent_a", NOW + 10 * HOUR);
-    f.rt.disable_flow("paused", &crate::Actor::Operator("operator".into()), "manual stop")
-        .unwrap();
-    let active = || {
+    let first = create(&f);
+    let expiry = first["expires_at"].as_i64().unwrap();
+    f.rt.config().clock.set(expiry);
+    tick(&f);
+    f.rt.config().clock.set(expiry - 5);
+    create(&f);
+    assert_eq!(
         texts(
             &f,
-            "SELECT flow_id FROM schedules WHERE state='active' ORDER BY flow_id",
-        )
-    };
-    let runs = || f.rt.scheduler().unwrap().tick().unwrap().new_runs().len();
-    let ends = [
-        format!("{watch} {}", NOW + 10 * HOUR),
-        format!("paused {}", NOW + 10 * HOUR),
-    ];
-
-    f.rt.config().clock.set(NOW + 11 * HOUR);
-    assert_eq!(runs(), 0);
-    assert_eq!(announced(&f), ends);
-    assert!(active().is_empty());
-
-    f.rt.config().clock.set(NOW + 120_000);
-    assert_eq!(runs(), 0);
-    assert_eq!(active(), [watch], "a person's stop stays");
-    let writes = f.rt.store().write_transactions_for_test();
-    assert_eq!(runs(), 0);
-    assert_eq!(f.rt.store().write_transactions_for_test(), writes);
-
-    f.rt.config().clock.set(NOW + HOUR);
-    assert_eq!(runs(), 1);
-    f.rt.config().clock.set(NOW + 10 * HOUR);
-    assert_eq!(runs(), 0);
-    assert!(active().is_empty());
-    assert_eq!(announced(&f), ends, "the end is announced once");
+            "SELECT json_array(t.incarnation,t.expiry_notified,s.state)
+             FROM template_instances t JOIN schedules s USING(flow_id)"
+        ),
+        ["[2,0,\"active\"]"]
+    );
 }
 
 /// A move back can bring no instance of a template that ran here before. Only

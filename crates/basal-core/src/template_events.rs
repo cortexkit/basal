@@ -178,12 +178,12 @@ pub(crate) fn enqueue(tx: &Transaction<'_>, flow_id: &str, event: &str, now: i64
     enqueue_with_manifest(tx, flow_id, event, now, None)
 }
 
-/// [`enqueue`] for an instance that is over whether or not its event can be
-/// worded. If one of its stored values can't be used, the event is left out,
-/// and the log and the audit say why. Otherwise that one instance would fail
-/// the pass that ends all the others, now and after every restart. A failure of
-/// the store is still an error.
-pub(crate) fn enqueue_end(
+/// [`enqueue`] for a change that stands whether or not its event can be worded,
+/// such as the end of an instance. If one of its stored values can't be used,
+/// the event is left out, and the log and the audit say why. Otherwise that one
+/// instance would fail the pass that serves all the others, now and after every
+/// restart. A failure of the store is still an error.
+pub(crate) fn enqueue_if_readable(
     tx: &Transaction<'_>,
     flow_id: &str,
     event: &str,
@@ -192,7 +192,7 @@ pub(crate) fn enqueue_end(
     use crate::run_admission::{fire, fire_audit, fire_error};
     match fire(tx, || enqueue(tx, flow_id, event, now)) {
         Err(error) if fire_error(&error) => {
-            tracing::warn!(target: "events", flow_id, event, %error, "an automation started from a template has unreadable data; it ends without its event");
+            tracing::warn!(target: "events", flow_id, event, %error, "an automation started from a template has unreadable data; its event is left out");
             fire_audit(tx, "instance.corrupt", flow_id, "", &error, now)
         }
         outcome => outcome,
