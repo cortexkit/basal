@@ -1913,7 +1913,7 @@ impl Driver {
                 held::Withdrawal::NotRun => (
                     Mapped::never_ran(
                         PERSON_NOT_ANSWERED,
-                        "the person hasn't answered yet, and nothing was done; go on without it, or call again later",
+                        "the person hasn't answered yet, and nothing was done; a program may wait for people for 10 minutes altogether, and they are used up; go on without it, or call again later from a new program",
                     ),
                     None,
                 ),
@@ -1930,7 +1930,7 @@ impl Driver {
                     Mapped::rejected(
                         Outcome::OutcomeUnknown,
                         Outcome::OutcomeUnknown.as_str(),
-                        "the person didn't answer in time, and the tool can't say whether the call was done; look before you call again",
+                        "the person didn't answer in time, and the tool can't say whether the call was done; a program may wait for people for 10 minutes altogether, and they are used up; look before you call again",
                     ),
                     None,
                 ),

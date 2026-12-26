@@ -94,7 +94,15 @@ pub(crate) struct FlowListText {
     pub(crate) names: BTreeMap<String, String>,
     /// Why a flow that came with a move doesn't run yet.
     pub(crate) waiting: BTreeMap<String, String>,
+    /// Copies that Agent Coordination keeps and whose values the agent sets by
+    /// instantiating their template.
+    pub(crate) settable: BTreeMap<String, SettableCopy>,
     pub(crate) templates: Vec<String>,
+}
+
+pub(crate) struct SettableCopy {
+    pub(crate) template: String,
+    pub(crate) values: Value,
 }
 
 #[path = "attribution.rs"]
@@ -739,7 +747,11 @@ impl Module {
             "package.catalog_status" => self.op_package_catalog_status(caller, params),
             "catalog_consumer.check" => self.op_catalog_consumer(caller, params, false),
             "catalog_consumer.prefetch" => self.op_catalog_consumer(caller, params, true),
-            "flow.instantiate" => self.op_instantiate(caller, params),
+            "flow.instantiate" => {
+                return self
+                    .handle_instantiate(caller, params)
+                    .map(|(reply, _)| reply);
+            }
             "flow.instance.end" => self.op_end_instance(caller, params),
             "flow.instance.live" => self.op_live_instances(caller, params),
             "events_get" => self.op_events_get(caller, params),
@@ -920,7 +932,19 @@ impl Module {
         }
     }
 
-    fn op_instantiate(&self, caller: &Caller, params: Value) -> OpResult {
+    /// The reply of `flow.instantiate`, and whether the call extended a live
+    /// instance without its setup, which only the tool's text says.
+    pub(crate) fn handle_instantiate(
+        &self,
+        caller: &Caller,
+        params: Value,
+    ) -> Result<(Value, bool), OpError> {
+        let result = self.op_instantiate(caller, params);
+        trace_refusal(caller, "flow.instantiate", &result);
+        result
+    }
+
+    fn op_instantiate(&self, caller: &Caller, params: Value) -> Result<(Value, bool), OpError> {
         if !matches!(
             caller,
             Caller::Operator | Caller::Core | Caller::Agent { .. }
@@ -2313,11 +2337,8 @@ impl InstallFiler {
                     }
                 };
                 if let (Some(growth), Some(facts)) = (growth, params["facts"].as_array_mut()) {
-                    facts.extend(growth.into_iter().map(|change| {
-                        json!({
-                            "label": "Permission growth",
-                            "value": format!("{}: {}", change.kind.replace('_', " "), change.item),
-                        })
+                    facts.extend(growth.iter().map(|change| {
+                        card_render::growth_fact(&change.kind, &change.item, &catalog)
                     }));
                 }
                 if !self
@@ -3069,7 +3090,7 @@ impl Module {
         // them out unless it is asked for them by id, so an agent sees what runs.
         let leave_out_over = tool_text && p.flow_ids.is_none();
         let ids = p.flow_ids.map(|ids| serde_json::json!(ids).to_string());
-        let (entries, over_instances, displays, moved) = self.rt.store().read(|c| {
+        let (entries, over_instances, displays, moved, settable) = self.rt.store().read(|c| {
             let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
             // The flows that are over pile up, so they are only counted here,
             // before anything more is read or built for the listed ones.
@@ -3161,20 +3182,41 @@ impl Module {
             let holds = basal_core::install_status::holds(c, &listed)?;
             let mut display_cache = copy_display::ApprovedDisplays::default();
             let mut displays = BTreeMap::new();
+            let mut settable = BTreeMap::new();
             let mut entries = Vec::with_capacity(rows.len());
             for (mut row, instance, approval) in rows {
                 let flow_id = row["flow_id"].as_str().expect("flow id from store").to_owned();
                 if let Some((package, params, expires_at, owner, bound)) = instance {
                     let version = row["approved_version"].as_u64().map(|version| version as u32);
-                    if tool_text
-                        && let Some(manifest) = display_cache.get(c, &package, version)?
-                    {
-                        let bound: Value = bound
+                    if tool_text {
+                        let bound: Option<Value> = bound
                             .map(|bound| serde_json::from_str(&bound))
                             .transpose()
-                            .map_err(|e| CoreError::Corrupt(e.to_string()))?
-                            .unwrap_or_default();
-                        displays.insert(flow_id.clone(), (manifest, owner, bound));
+                            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+                        if let Some(values) = &bound
+                            && params.is_none()
+                            && version.is_some()
+                            && row["over"].is_null()
+                            && !moved.contains_key(&flow_id)
+                            && let Some(text) =
+                                basal_core::display::approved_source(c, &package, version)?
+                            && basal_core::templates::sets_ensured_copy(
+                                &Manifest::parse_stored(&text)
+                                    .map_err(|e| CoreError::Corrupt(e.to_string()))?,
+                            )
+                        {
+                            settable.insert(
+                                flow_id.clone(),
+                                SettableCopy {
+                                    template: package.clone(),
+                                    values: values.clone(),
+                                },
+                            );
+                        }
+                        if let Some(manifest) = display_cache.get(c, &package, version)? {
+                            let bound = bound.unwrap_or_default();
+                            displays.insert(flow_id.clone(), (manifest, owner, bound));
+                        }
                     }
                     if let Some(params) = params {
                         row["template"] = json!(package);
@@ -3196,11 +3238,12 @@ impl Module {
                 }
                 entries.push(row);
             }
-            Ok((entries, over_instances, displays, moved))
+            Ok((entries, over_instances, displays, moved, settable))
         }).map_err(|e| self.core_error(e))?;
         let mut text = FlowListText {
             over_instances,
             waiting: moved,
+            settable,
             ..FlowListText::default()
         };
         if show_templates {

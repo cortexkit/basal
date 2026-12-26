@@ -120,9 +120,10 @@ fn cut(rt: &Runtime, id: &str) -> Staged {
 }
 
 fn receive(rt: &Runtime, staged: &Staged) {
+    let now = rt.config().clock.now_ms();
     rt.store()
         .write(|tx| {
-            activate(tx, AGENT, &staged.cut_id, staged, 2000)?.unwrap();
+            activate(tx, AGENT, &staged.cut_id, staged, now)?.unwrap();
             Ok(())
         })
         .unwrap();
@@ -180,16 +181,22 @@ fn ensured_catalog_settings_move_without_looking_up_the_destination_zone() {
     }
     let reply = with_system_zone_for_test(Some("Europe/Madrid"), || ensure(&source.rt, 1)).unwrap();
     assert_eq!(reply["params"], json!({"zone":"Europe/Madrid"}));
+    // What the agent chose itself moves in the same way.
+    let set = source
+        .rt
+        .instantiate(PACKAGE, 1, AGENT, &json!({"zone":"Europe/Paris"}), "1d")
+        .unwrap();
+    assert_eq!(set["flow_id"], reply["flow_id"]);
     let moved = cut(&source.rt, CUT);
     with_system_zone_for_test(Some("Asia/Tokyo"), || {
         receive(&receiver.rt, &moved);
         assert_eq!(
             text(&receiver.rt, "SELECT params FROM catalog_copies"),
-            [r#"{"zone":"Europe/Madrid"}"#]
+            [r#"{"zone":"Europe/Paris"}"#]
         );
         let ensured = ensure(&receiver.rt, 2).unwrap();
         assert_eq!(ensured["flow_id"], reply["flow_id"]);
-        assert_eq!(ensured["params"], reply["params"]);
+        assert_eq!(ensured["params"], set["params"]);
     });
 }
 
@@ -1428,6 +1435,115 @@ fn a_moved_catalog_reminder_whose_settings_no_longer_fit_waits_and_says_so() {
     assert!(look(rt).is_empty());
     assert_eq!(settled(rt), LIVE);
     assert_eq!(runs_at(rt, DUE_MS), 1);
+}
+
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+
+/// Released builds left a flow waiting for good if its code wasn't approved here.
+/// When a later start lets it go on, nobody expects the runs of those weeks.
+#[test]
+fn a_flow_that_waited_for_weeks_goes_on_without_a_run_for_the_past() {
+    const HOURLY: &str = "moving-hourly";
+    let install = |rt: &Runtime, version: u32| {
+        install_template(
+            rt,
+            HOURLY,
+            version,
+            json!({
+                "id":HOURLY,"version":version,"purpose":"Look every hour.",
+                "explanation":"Runs every hour.","changes":"Another version.",
+                "trigger":{"schedule":{"interval":"1h"}},"params":{},
+                "template":{"max_per_agent":10,"max_lifetime":"30d"}
+            }),
+        );
+    };
+    let source = clocked();
+    install(&source.rt, 1);
+    source
+        .rt
+        .instantiate(HOURLY, 1, AGENT, &json!({}), "30d")
+        .unwrap();
+    let staged = cut(&source.rt, CUT);
+    for version in [1, 2] {
+        for (waited, owed) in [(HOUR, 1), (20 * DAY, 0)] {
+            let destination = clocked();
+            let rt = &destination.rt;
+            receive(rt, &staged);
+            assert_eq!(settled(rt), HELD);
+            let now = NOW + waited + HOUR / 2;
+            assert_eq!(runs_at(rt, now), 0);
+
+            install(rt, version);
+            // What every start does.
+            rt.recheck_moved_flows(None, None).unwrap();
+            assert!(look(rt).is_empty());
+            assert_eq!(settled(rt), LIVE);
+            assert_eq!(runs_at(rt, now), owed, "{version} {waited}");
+            assert_eq!(runs_at(rt, now + HOUR), 1, "{version} {waited}");
+        }
+    }
+}
+
+/// A reminder set for `at` that lives for 30 days came here and waited until `now`.
+fn long_waiting_reminder(at: i64, now: i64) -> TestRuntime {
+    let source = clocked();
+    install_reminder(&source.rt, 1);
+    let at = jiff::Timestamp::from_millisecond(at).unwrap().to_string();
+    source
+        .rt
+        .instantiate(REMINDER, 1, AGENT, &json!({"at":at}), "30d")
+        .unwrap();
+    let staged = cut(&source.rt, CUT);
+    let destination = clocked();
+    receive(&destination.rt, &staged);
+    assert_eq!(settled(&destination.rt), HELD);
+    assert_eq!(runs_at(&destination.rt, now), 0);
+    destination
+}
+
+#[test]
+fn a_reminder_that_waited_for_weeks_still_comes_if_its_time_was_this_week() {
+    let now = NOW + 20 * DAY;
+    let f = long_waiting_reminder(now - 6 * DAY, now);
+    install_reminder(&f.rt, 1);
+    assert_eq!(settled(&f.rt), LIVE);
+    assert_eq!(runs_at(&f.rt, now), 1);
+    assert_eq!(runs_at(&f.rt, now + HOUR), 0);
+}
+
+/// Without a next run it would stay in the lists until its own end, and its agent
+/// would hear only then that nothing came.
+#[test]
+fn a_reminder_whose_time_is_weeks_past_expires_instead_of_waiting_on() {
+    let now = NOW + 20 * DAY;
+    for template_is_here in [true, false] {
+        let f = long_waiting_reminder(NOW + DAY, now);
+        let rt = &f.rt;
+        if template_is_here {
+            install_reminder(rt, 1);
+        }
+        rt.recheck_moved_flows(None, None).unwrap();
+        settled(rt);
+        assert!(rt.waiting_after_move().unwrap().is_empty());
+        assert!(rt.untold_arrivals().unwrap().is_empty());
+        for _ in 0..2 {
+            assert_eq!(runs_at(rt, now), 0);
+            assert_eq!(
+                text(
+                    rt,
+                    "SELECT event_name||':'||json_extract(body,'$.expires_at') FROM template_event_outbox"
+                ),
+                [format!("flow_instance_expired:{now}")]
+            );
+        }
+        // The template comes later. That brings nothing back.
+        install_reminder(rt, 2);
+        settled(rt);
+        assert!(look(rt).is_empty());
+        assert_eq!(runs_at(rt, now + HOUR), 0);
+        assert_eq!(text(rt, "SELECT state FROM schedules"), ["disabled"]);
+    }
 }
 
 const WATCH: &str = "moving-watch";

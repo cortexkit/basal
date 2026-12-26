@@ -328,6 +328,40 @@ fn a_check_in_from_a_persona_shows_when_it_comes() {
     }
 }
 
+/// The person says "check in at half past seven, on Saturdays too", and the Fonso
+/// changes the check-in that its persona brought.
+#[test]
+fn a_fonso_moves_the_check_in_that_its_persona_brings() {
+    let t = Test::new();
+    let handle = |caller: &Caller, method: &str, params: Value| {
+        basal_core::schedule::spec::with_system_zone_for_test(Some("Europe/Berlin"), || {
+            t.f.module.handle(caller, method, params).unwrap()
+        })
+    };
+    let ensure = |generation: i64| {
+        handle(
+            &Caller::Core,
+            "flow.instance.ensure",
+            json!({"package":"daily-check-in","version":4,"agent_id":OTHER,"generation":generation}),
+        )
+    };
+    let copy = ensure(1);
+    let set = handle(
+        &common::agent(OTHER),
+        "flow.instantiate",
+        json!({"template":"daily-check-in","params":{"at":"30 7 * * 1-6"},"expires_in":"30d"}),
+    );
+    assert_eq!(set["flow_id"], copy["flow_id"]);
+    assert_eq!(set["new"], false);
+    let details = handle(
+        &Caller::Operator,
+        "flow.details",
+        json!({"flow_id":copy["flow_id"]}),
+    );
+    assert_eq!(details["trigger"], "cron 30 7 * * 1-6, Europe/Berlin");
+    assert_eq!(ensure(2)["params"], set["params"]);
+}
+
 fn board_read(items: &[Value]) -> Value {
     let mut reply = parse(include_str!(
         "../../../test-vectors/board-read-v1/reply.json"

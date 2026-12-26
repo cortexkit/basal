@@ -387,7 +387,11 @@ pub fn ensure_template_eligible(manifest: &Manifest) -> bool {
         })
 }
 
+/// The values that the ensured copy `flow` runs with at the version of
+/// `manifest`. On a change of the version it keeps each stored value that the
+/// new version still takes. Every other setting gets the new version's default.
 pub(crate) fn ensured_values(
+    flow: &str,
     manifest: &Manifest,
     stored: Option<&str>,
     same_version: bool,
@@ -401,24 +405,29 @@ pub(crate) fn ensured_values(
     if !ensure_template_eligible(manifest) {
         return Err(refused("package_has_params"));
     }
+    let mut kept = serde_json::Map::new();
     if let Some(stored) = stored {
         let values: Value = serde_json::from_str(stored)
             .map_err(|error| crate::CoreError::Corrupt(format!("ensure copy params: {error}")))?;
-        let complete = manifest
-            .params
-            .iter()
-            .flatten()
-            .all(|(name, _)| values.get(name).is_some());
-        if same_version
-            || (complete
-                && validate_values(manifest, &values, now).is_ok_and(|valid| valid == values))
-        {
+        if same_version {
             return Ok(Some(values));
         }
+        let decls = declarations(manifest).map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+        let projects = ProjectFolders::default();
+        for (name, value) in values.as_object().into_iter().flatten() {
+            let fits = decls.get(name).is_some_and(|decl| {
+                canonical_value(manifest, name, decl, value, now, false, &projects).as_ref()
+                    == Some(value)
+            });
+            if fits {
+                kept.insert(name.clone(), value.clone());
+            } else {
+                tracing::warn!(target: "templates", flow_id = flow, version = manifest.version, param = %name, "a new version of an automation doesn't take a setting of its copy; the copy goes on with the new version's default");
+            }
+        }
     }
-    // Keep a copy's settings across version changes that still accept them.
-    // Only re-read local defaults when advancing would invalidate the binding.
-    validate_values(manifest, &json!({}), now)
+    // The computer's time zone is read again only for a zone that isn't kept.
+    validate_values(manifest, &Value::Object(kept), now)
         .map(Some)
         .map_err(|error| refused(error.code))
 }
@@ -437,6 +446,86 @@ pub(crate) fn ensured_live_for(
         rusqlite::params![package, agent],
         |r| r.get(0),
     )?)
+}
+
+/// The copy of a template that Agent Coordination keeps for an agent, as
+/// `flow.instantiate` finds it.
+enum EnsuredCopy {
+    Missing,
+    /// It is set up, but something has to happen before it can run.
+    Waits,
+    /// It has this approved version. It can still be switched off.
+    Serves(Box<Manifest>),
+}
+
+fn ensured_copy(
+    conn: &rusqlite::Connection,
+    package: &str,
+    agent: &str,
+) -> crate::Result<EnsuredCopy> {
+    let flow = crate::packages::instance_id(package, agent);
+    // A copy that came with a move keeps its schedule until it is approved here.
+    // Then the schedule decides which of the runs missed since the move are made
+    // up for.
+    let moved: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_move_pending WHERE flow_id=?1)",
+        [&flow],
+        |r| r.get(0),
+    )?;
+    if moved {
+        return Ok(EnsuredCopy::Waits);
+    }
+    if !ensured_live_for(conn, package, agent)? {
+        let asked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM catalog_copies c JOIN catalog_copy_cards a USING(flow_id)
+             WHERE c.package=?1 AND c.agent_id=?2 AND c.intent='on'
+               AND a.state='pending' AND a.origin<>'update')",
+            [package, agent],
+            |r| r.get(0),
+        )?;
+        return Ok(if asked {
+            EnsuredCopy::Waits
+        } else {
+            EnsuredCopy::Missing
+        });
+    }
+    let Some(approved) = crate::install::approved(conn, &flow)? else {
+        return Ok(EnsuredCopy::Missing);
+    };
+    let manifest = Manifest::parse_stored(&approved.manifest)
+        .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+    Ok(if ensure_template_eligible(&manifest) {
+        EnsuredCopy::Serves(Box::new(manifest))
+    } else {
+        EnsuredCopy::Missing
+    })
+}
+
+/// Whether `flow`, or any if it is `None`, is a live instance of `package` that
+/// `agent` has besides an ensured copy.
+fn has_instance(
+    conn: &rusqlite::Connection,
+    package: &str,
+    agent: &str,
+    flow: Option<&str>,
+    now: i64,
+) -> crate::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM template_instances t JOIN flows f USING(flow_id)
+         WHERE f.package=?1 AND f.owner=?2 AND f.removed=0 AND t.expires_at>?3
+           AND (?4 IS NULL OR f.flow_id=?4))",
+        rusqlite::params![package, agent, now, flow],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether an instantiation of the template with `manifest` by its agent sets
+/// the values of the copy that Agent Coordination keeps for it: a second copy
+/// can't exist, and the values affect nothing but the timing.
+pub fn sets_ensured_copy(manifest: &Manifest) -> bool {
+    policy(manifest).is_ok_and(|limits| limits.max_per_agent == 1)
+        && agent_instantiable(manifest)
+        && ensure_template_eligible(manifest)
 }
 
 /// Check defaults only on intake: today's time and filesystem must not make
@@ -1166,6 +1255,34 @@ fn version_refused(code: &'static str) -> TemplateError {
     refused(code, detail)
 }
 
+/// The refusal for an agent that the registry doesn't know, or that couldn't be
+/// looked up.
+fn agent_refusal<E>(
+    known: &std::result::Result<Option<String>, E>,
+    agent: &str,
+) -> Option<TemplateError> {
+    match known {
+        Ok(Some(id)) if id == agent => None,
+        Ok(_) => Some(refused("agent_unknown", Value::Null)),
+        Err(_) => Some(refused(
+            basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE,
+            json!({"retryable": true}),
+        )),
+    }
+}
+
+/// A second copy would run beside the first one as soon as that one may run.
+fn copy_waits(template: &str) -> TemplateError {
+    Refusal {
+        code: "instance_limit_reached",
+        message: Some(format!(
+            "You already have the one copy of {template:?} that a Fonso can have, but it doesn't run yet, for example because the person hasn't approved it. Nothing was changed. Set its values once it runs."
+        )),
+        detail: json!({"limit": 1, "scope": "agent"}),
+    }
+    .into()
+}
+
 /// No version of `template` may run. A template that this computer has never
 /// had needs another answer than one whose approval is missing.
 fn none_approved(conn: &rusqlite::Connection, template: &str) -> crate::Result<TemplateError> {
@@ -1242,12 +1359,50 @@ pub(crate) fn missing_creation_key(flow: &str) -> String {
     format!("creation_missing:{flow}")
 }
 
+/// The live instances that are switched on although their creation run is noted
+/// as missing. That happens if an earlier build, which doesn't know the note, was
+/// put back and switched the instance on, or if the run couldn't be admitted at
+/// that moment. The flows of an agent that is being moved or is archived are left
+/// out, because their rows must not change.
+fn owing_creation(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<String>> {
+    Ok(conn
+        .prepare(&format!(
+            "SELECT f.flow_id FROM meta m CROSS JOIN flows f ON f.flow_id=substr(m.key,length(?1)+1)
+             JOIN template_instances t ON t.flow_id=f.flow_id
+             WHERE substr(m.key,1,length(?1))=?1 AND m.value=CAST(t.incarnation AS TEXT)
+               AND f.state='enabled' AND f.removed=0 AND t.expires_at>?2 AND {}
+             ORDER BY f.flow_id",
+            crate::agent_move::not_held("f.flow_id")
+        ))?
+        .query_map(rusqlite::params![missing_creation_key(""), now], |r| {
+            r.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Whether the instance's current lifetime still lacks its creation run.
 fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM meta m JOIN template_instances t ON t.flow_id=?2
              WHERE m.key=?1 AND m.value=CAST(t.incarnation AS TEXT))",
         [missing_creation_key(flow).as_str(), flow],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the creation run of the instance's current lifetime was admitted on
+/// this computer. The record of a trigger outlives its run.
+fn creation_admitted(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
+    let incarnation: i64 = conn.query_row(
+        "SELECT incarnation FROM template_instances WHERE flow_id=?1",
+        [flow],
+        |r| r.get(0),
+    )?;
+    let trigger = crate::run_admission::creation_trigger(incarnation);
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2)
+             OR EXISTS(SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?3)",
+        rusqlite::params![flow, trigger, crate::admission::trigger_key(flow, &trigger)],
         |r| r.get(0),
     )?)
 }
@@ -1316,8 +1471,11 @@ impl crate::Runtime {
             expires_in,
             crate::packages::InstanceMaker::Agent { agent_id: agent },
         )
+        .map(|(reply, _)| reply)
     }
 
+    /// The reply, and whether the call extended a live instance whose creation
+    /// run was started before. The second is only for the `flow` tool's text.
     pub fn instantiate_selected(
         &self,
         requested_template: &str,
@@ -1326,7 +1484,7 @@ impl crate::Runtime {
         values: &Value,
         expires_in: &str,
         maker: crate::packages::InstanceMaker<'_>,
-    ) -> Result<Value, TemplateError> {
+    ) -> Result<(Value, bool), TemplateError> {
         self.instantiate_or_resume(
             requested_template,
             version,
@@ -1367,7 +1525,7 @@ impl crate::Runtime {
         expires_in: Option<&str>,
         maker: crate::packages::InstanceMaker<'_>,
         waiting: Option<&crate::agent_move::waiting::Waiting>,
-    ) -> Result<Value, TemplateError> {
+    ) -> Result<(Value, bool), TemplateError> {
         use crate::{agent_retirement as identity, catalog_consumer, catalog_templates, packages};
         use rusqlite::{OptionalExtension, params};
         let made_by = maker.stored();
@@ -1461,6 +1619,20 @@ impl crate::Runtime {
             .check_package_notice_eligibility()
             .map_err(|e| refused("notice_grant_invalid", Value::String(e.to_string())))?;
         let limits = policy(&manifest).map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+        // Only the agent itself may change its ensured copy this way. For
+        // anybody else the copy counts towards the limit, as below.
+        let own =
+            matches!(&maker, packages::InstanceMaker::Agent { agent_id } if *agent_id == agent);
+        if own
+            && waiting.is_none()
+            && limits.max_per_agent == 1
+            && let Some(mut reply) = self.set_ensured_values(template, agent, values)?
+        {
+            if moved_to.is_some() {
+                reply["moved_from"] = json!(requested_template);
+            }
+            return Ok((reply, false));
+        }
         let seen = identity::before_read(self, agent)?;
         // The registry read pages core's agent list over the network, so it
         // runs here, before the store's write lock is taken below. A failed
@@ -1536,6 +1708,7 @@ impl crate::Runtime {
         })();
         let mut refusal = None;
         let mut creation = None;
+        let mut setup_kept = false;
         let mut left_over = Vec::new();
         let mut reply = identity::write(
             self,
@@ -1568,15 +1741,8 @@ impl crate::Runtime {
                     refusal = Some(version_refused(code));
                     return Ok(Value::Null);
                 }
-                if !reconfirmed && !matches!(&known_agent, Ok(Some(id)) if id == agent) {
-                    refusal = Some(if known_agent.is_ok() {
-                        refused("agent_unknown", Value::Null)
-                    } else {
-                        refused(
-                            basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE,
-                            json!({"retryable": true}),
-                        )
-                    });
+                if !reconfirmed && let Some(error) = agent_refusal(&known_agent, agent) {
+                    refusal = Some(error);
                     return Ok(Value::Null);
                 }
                 let (values, warnings, expires_at, id, grant_guards, effective_manifest, stored) =
@@ -1780,6 +1946,8 @@ impl crate::Runtime {
                          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         params![missing_creation_key(&id), id],
                     )?;
+                } else if has_creation {
+                    setup_kept = creation_admitted(tx, &id)?;
                 }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
                 let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
@@ -1804,6 +1972,138 @@ impl crate::Runtime {
         if moved_to.is_some() {
             reply["moved_from"] = json!(requested_template);
         }
+        Ok((reply, setup_kept))
+    }
+
+    /// Gives the copy of `package` that Agent Coordination keeps for `agent` the
+    /// `values`, checked against the version that this copy runs. A run that is
+    /// under way keeps the values it started with, and a copy that is switched
+    /// off stays off. `None` if there is no such copy, or if the agent has an
+    /// instance of its own with exactly these values, which it then extends.
+    fn set_ensured_values(
+        &self,
+        package: &str,
+        agent: &str,
+        values: &Value,
+    ) -> Result<Option<Value>, TemplateError> {
+        use crate::agent_retirement as identity;
+        use crate::schedule::{ScheduledFlow, table};
+
+        let flow = crate::packages::instance_id(package, agent);
+        let now = self.config().clock.now_ms();
+        let copy = self.store().read(|conn| {
+            let copy = ensured_copy(conn, package, agent)?;
+            // An instance of its own can be extended while the copy waits.
+            Ok(match copy {
+                EnsuredCopy::Waits if has_instance(conn, package, agent, None, now)? => {
+                    EnsuredCopy::Missing
+                }
+                copy => copy,
+            })
+        })?;
+        let manifest = match copy {
+            EnsuredCopy::Missing => return Ok(None),
+            EnsuredCopy::Waits => return Err(copy_waits(package)),
+            EnsuredCopy::Serves(manifest) => manifest,
+        };
+        // The agent list and the project folders come from other modules, so they
+        // are read before the write lock is taken.
+        let seen = identity::before_read(self, agent)?;
+        let known_agent = self.catalog().agent_id(agent);
+        let projects = crate::project_folders::needed(&manifest)
+            .then(|| self.read_project_folders())
+            .transpose()
+            .map_err(|_| project_folders_unavailable())?
+            .unwrap_or_default();
+        let now = self.config().clock.now_ms();
+        let mut refusal = None;
+        let reply = identity::write(
+            self,
+            agent,
+            seen,
+            |r| version_refused(r.code()),
+            |tx, reconfirmed| {
+                crate::agent_move::refuse_held(tx, agent)?;
+                if !reconfirmed && let Some(error) = agent_refusal(&known_agent, agent) {
+                    refusal = Some(error);
+                    return Ok(None);
+                }
+                // The copy can have got another version since it was read above.
+                let mut manifest = match ensured_copy(tx, package, agent)? {
+                    EnsuredCopy::Missing => return Ok(None),
+                    EnsuredCopy::Waits => {
+                        refusal = Some(copy_waits(package));
+                        return Ok(None);
+                    }
+                    EnsuredCopy::Serves(manifest) => manifest,
+                };
+                let (values, warnings) = match resolve_values(
+                    &manifest,
+                    values,
+                    now,
+                    false,
+                    &projects,
+                    schedule_spec::system_zone_name,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        refusal = Some(error.into());
+                        return Ok(None);
+                    }
+                };
+                let same = instance_id(package, agent, &values);
+                if has_instance(tx, package, agent, Some(&same), now)? {
+                    return Ok(None);
+                }
+                effective(&mut manifest, &values);
+                let paused = crate::install::is_disabled(tx, &flow)?;
+                let stored = canonical_params(&values);
+                let bound: Option<String> = tx.query_row(
+                    "SELECT COALESCE((SELECT params FROM catalog_copies WHERE flow_id=?1),params)
+                     FROM flows WHERE flow_id=?1",
+                    [&flow],
+                    |r| r.get(0),
+                )?;
+                if bound.as_deref() != Some(&stored) {
+                    crate::packages::set_copy_params(tx, &flow, package, agent, &stored)?;
+                    if let Some(spec) = manifest.trigger.schedule.clone() {
+                        let time = jiff::Timestamp::from_millisecond(now)
+                            .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
+                        table::rebind_instance(
+                            tx,
+                            &ScheduledFlow {
+                                flow_id: flow.clone(),
+                                version: manifest.version.into(),
+                                spec,
+                            },
+                            time,
+                            &self.config().schedule,
+                        )?;
+                        if paused {
+                            table::disable(tx, &flow, time)?;
+                        }
+                    }
+                }
+                let next_fire = table::load(tx, &flow)?
+                    .filter(|schedule| !paused && schedule.state == table::ScheduleState::Active)
+                    .and_then(|schedule| schedule.next_due)
+                    .map(jiff::Timestamp::as_millisecond);
+                // The copy lives as long as Agent Coordination keeps it, so it
+                // has no end that this reply could name.
+                let mut reply = json!({"flow_id":flow,"template":package,"version":manifest.version,"agent_id":agent,"params":values,"expires_at":null,"new":false,"next_fire_at_ms":next_fire,"fire_is_due":manifest.fire_is_due()});
+                if !warnings.is_empty() {
+                    reply["warnings"] = json!(warnings);
+                }
+                if paused {
+                    reply["paused"] = json!(true);
+                }
+                Ok(Some(reply))
+            },
+        )?;
+        if let Some(error) = refusal {
+            return Err(error);
+        }
+        self.shared.signal.bump();
         Ok(reply)
     }
 
@@ -1812,7 +2112,7 @@ impl crate::Runtime {
     /// switches the flow on, so that the run comes before any that the schedule
     /// starts, and give the result to [`Self::creation_committed`] after the
     /// commit. If the run can't be admitted, the flow stays on, and the next
-    /// `flow.instantiate` tries again.
+    /// `flow.instantiate` or the next start of Basal tries again.
     pub(crate) fn start_owed_creation(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -1850,6 +2150,20 @@ impl crate::Runtime {
             tx.execute_batch("ROLLBACK TO owed_creation; RELEASE owed_creation")?;
             Ok(None)
         }
+    }
+
+    /// Starts the creation run of each instance of [`owing_creation`]. A start
+    /// does this once the runtime can take runs, and before the first pass of the
+    /// schedules.
+    pub(crate) fn start_owed_creations_after_update(&self) -> crate::Result<()> {
+        let now = self.config().clock.now_ms();
+        for flow in self.store().read(|conn| owing_creation(conn, now))? {
+            let creation = self
+                .store()
+                .write(|tx| self.start_owed_creation(tx, &flow, now))?;
+            self.creation_committed(creation.as_ref())?;
+        }
+        Ok(())
     }
 
     /// Asks for the creation run of the current lifetime. `None` if the version
@@ -1959,7 +2273,7 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
 /// How long an instance that runs only once lives on after its time, at least.
 /// A computer that sleeps or is off at that time starts the run when it is back.
 /// If the lifetime is over by then, the run never comes.
-const LATE_RUN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub(crate) const LATE_RUN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The earliest end of an instance whose only run is due at `at`. The template's
 /// longest lifetime, counted from `begun_at`, limits it.

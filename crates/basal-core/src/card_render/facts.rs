@@ -243,7 +243,7 @@ fn event_conditions(event: &Value) -> Option<String> {
             if parameter.is_some_and(|name| {
                 !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             }) {
-                format!("{key} (set per instance)")
+                format!("{key} (set for each copy)")
             } else {
                 let operator = if pattern.is_some_and(|pattern| pattern.contains('*')) {
                     "matches"

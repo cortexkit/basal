@@ -262,7 +262,7 @@ pub fn approve(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, true)
+    approve_inner(tx, flow, now, config, true, false)
 }
 
 /// Like `approve`, but a package instance may move to a lower version: core
@@ -274,7 +274,20 @@ pub(crate) fn approve_instance(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, false)
+    approve_inner(tx, flow, now, config, false, false)
+}
+
+/// Like `approve_instance`, but the spec may differ although the version is the
+/// same: the copy got other values for its settings. It then counts from `now`,
+/// as after a replacement by another version. A disabled schedule stays
+/// disabled.
+pub(crate) fn rebind_instance(
+    tx: &Transaction,
+    flow: &ScheduledFlow,
+    now: Timestamp,
+    config: &SchedulerConfig,
+) -> Result<Approval> {
+    approve_inner(tx, flow, now, config, false, true)
 }
 
 fn approve_inner(
@@ -283,6 +296,7 @@ fn approve_inner(
     now: Timestamp,
     config: &SchedulerConfig,
     monotonic: bool,
+    new_values: bool,
 ) -> Result<Approval> {
     let compiled =
         validate(&flow.spec).map_err(|e| CoreError::Invalid(format!("{}: {e}", flow.flow_id)))?;
@@ -327,14 +341,15 @@ fn approve_inner(
         )));
     }
     if flow.version == old.version {
-        return if old.spec == flow.spec {
-            Ok(Approval::Unchanged)
-        } else {
-            Err(CoreError::Invalid(format!(
+        if old.spec == flow.spec {
+            return Ok(Approval::Unchanged);
+        }
+        if !new_values {
+            return Err(CoreError::Invalid(format!(
                 "{}: version {} already has a different schedule",
                 flow.flow_id, flow.version
-            )))
-        };
+            )));
+        }
     }
 
     // Plan the old version's due times that have already passed before its

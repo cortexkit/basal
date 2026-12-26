@@ -311,13 +311,39 @@ fn a_message_names_twenty_automations_and_counts_the_rest() {
     crate::owner_cards::samples::check("waiting-after-move-more.json", &bodies[0]);
 }
 
+const WEEK: i64 = 7 * 24 * 3_600_000;
+
+/// The programs are updated one by one, so prefrontal can follow days later.
 #[test]
-fn an_arrival_that_prefrontal_cannot_read_about_is_never_told() {
+fn an_arrival_that_prefrontal_cannot_read_about_is_told_once_it_can() {
+    let mut f = computer();
+    f.source.reads_owner_cards.store(false, Ordering::Relaxed);
+    arrived(&f, "first", None);
+    looked(&f, "first", CARD_ENDED);
+    let arrival = f.rt.untold_arrivals().unwrap().remove(0);
+    let left = f.rt.tell_of_arrival(&arrival, false).unwrap();
+    assert_eq!(left, Some(WEEK.unsigned_abs()));
+    f.rt.config().clock.advance(WEEK);
+    let left = f.rt.tell_of_arrival(&arrival, false).unwrap();
+    assert_eq!(left, Some(1), "a week isn't over yet");
+    assert!(sent(&f).is_empty());
+
+    restart(&mut f);
+    f.source.reads_owner_cards.store(true, Ordering::Relaxed);
+    tell(&f);
+    assert_eq!(named(&sent(&f)[0]), ["first:card_ended"]);
+    tell(&f);
+    assert!(sent(&f).is_empty());
+}
+
+#[test]
+fn an_arrival_that_prefrontal_cannot_read_about_for_a_week_is_never_told() {
     let f = computer();
     f.source.reads_owner_cards.store(false, Ordering::Relaxed);
     let logs = CapturedLogs::default();
     arrived(&f, "first", None);
     looked(&f, "first", CARD_ENDED);
+    f.rt.config().clock.advance(WEEK + 1);
     tell(&f);
     assert!(logs.0.lock().unwrap().iter().any(|(level, fields)| {
         *level == tracing::Level::INFO && fields.contains("their agent isn't told")

@@ -211,6 +211,52 @@ fn the_tool_says_why_an_instance_is_paused_and_who_can_resume_it() {
     }
 }
 
+/// A template can arrange something elsewhere when an instance starts, for
+/// example a watch with an end of its own. Extending the instance leaves that be.
+#[test]
+fn extending_an_instance_says_that_its_setup_is_not_repeated() {
+    const KEPT: &str = "Its setup ran at the start and isn't repeated.";
+    for sets_up in [true, false] {
+        let f = Fixture::new();
+        let mut m = template_manifest(TEMPLATE, 1);
+        if sets_up {
+            m["trigger"]["on_create"] = json!(true);
+        }
+        f.generation(1, vec![f.version(ITEM, "1.0.0", m, SCRIPT)]);
+        f.apply().unwrap();
+        let start = |expires_in: &str| {
+            let reply = flow_tool(
+                &f,
+                json!({"action":"instantiate","template":ITEM,"params":{"count":1},"expires_in":expires_in}),
+            )
+            .unwrap();
+            let text = reply["content"][0]["text"].as_str().unwrap().to_owned();
+            (reply["structuredContent"].clone(), text)
+        };
+        let (created, text) = start("30m");
+        assert!(!text.contains(KEPT), "{text}");
+        let (extended, text) = start("1h");
+        assert_eq!(extended["flow_id"], created["flow_id"]);
+        assert!(text.contains(" extended from "), "{text}");
+        assert_eq!(text.ends_with(KEPT), sets_up, "{text}");
+        // Only the sentence is new: programs read the same members as before.
+        let members = |reply: &Value| {
+            reply
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(members(&extended), members(&created));
+
+        // An instance that starts over runs its setup again.
+        flow_tool(&f, json!({"action":"end","flow_id":created["flow_id"]})).unwrap();
+        let (_, text) = start("30m");
+        assert!(!text.contains(KEPT), "{text}");
+    }
+}
+
 /// An ensured copy keeps its settings with the flow or the Catalog's record of
 /// the copy, and lists don't show these settings. The copy's name is worded from
 /// them all the same, and from the id of an owner without a name.
@@ -241,7 +287,13 @@ fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
         let flow = ensured["flow_id"].as_str().unwrap();
         let name = format!("{AGENT} in Europe/Madrid");
 
-        assert_eq!(f.module.rt.shown_flow_name(flow).unwrap(), name);
+        assert_eq!(
+            f.module
+                .rt
+                .shown_flow_name(flow, &jiff::tz::TimeZone::UTC)
+                .unwrap(),
+            name
+        );
         let overview = f
             .module
             .handle(&Caller::OperatorApp, "flow.overview", json!({}))
@@ -253,7 +305,11 @@ fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
         assert!(row.get("expires_at_ms").is_none());
         let listed = flow_tool(&f, json!({"action":"list"})).unwrap();
         let text = listed["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains(&name), "registered={registered}: {text}");
+        let shown = format!("{name} with params {{\"zone\":\"Europe/Madrid\"}}");
+        assert!(text.contains(&shown), "registered={registered}: {text}");
+        let package = if registered { PACKAGE } else { ID };
+        let hint = format!("instantiate template {package} with the new ones");
+        assert!(text.contains(&hint), "registered={registered}: {text}");
     }
 }
 

@@ -363,6 +363,21 @@ mod tests {
 
     /// A run of `flow` whose card expired long ago.
     fn undecided(flow: &str) -> TestRuntime {
+        let f = interrupted(flow, "{}");
+        f.rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE decision_cards SET state='expired',created_at=0,answered_at=1,elicitation_id='card'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        f
+    }
+
+    /// A run of `flow` with an open card about its interrupted call.
+    fn interrupted(flow: &str, manifest: &str) -> TestRuntime {
         let f = TestRuntime::new();
         f.rt.store()
             .write(|tx| {
@@ -373,7 +388,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        f.rt.fixture_run("run", flow, 1, "return 1", "{}", State::new(0))
+        f.rt.fixture_run("run", flow, 1, "return 1", manifest, State::new(0))
             .unwrap();
         let call = HostCall {
             position: 0,
@@ -406,16 +421,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(f.rt.decisions_due().unwrap().len(), 1);
-        f.rt.store()
-            .write(|tx| {
-                tx.execute(
-                    "UPDATE decision_cards SET state='expired',created_at=0,answered_at=1,elicitation_id='card'",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
         f
+    }
+
+    #[test]
+    fn the_card_says_whether_a_next_run_can_repeat_the_step() {
+        const GOES_ON: &str = "If nobody decides within a day, this run ends and the automation goes on. Its next run may do the same step again.";
+        const ENDS: &str = "If nobody decides within a day, this run ends.";
+        for (trigger, instance, words) in [
+            (r#"{"schedule":{"interval":"1h"}}"#, false, GOES_ON),
+            (r#"{"schedule":{"at":"2027-01-01T09:00:00Z"}}"#, true, ENDS),
+            // Such an instance may wait for one merge, which comes only once.
+            (r#"{"events":[]}"#, true, ENDS),
+            (r#"{"events":[]}"#, false, GOES_ON),
+        ] {
+            let f = interrupted("asked", &format!(r#"{{"trigger":{trigger}}}"#));
+            if instance {
+                f.rt.store()
+                    .write(|tx| {
+                        tx.execute(
+                            "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES ('asked','{}','[]',9000000000000)",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let card = &f.rt.decisions_due().unwrap()[0];
+            let once = f.rt.decides_about_one_time_run(card).unwrap();
+            let shown = card
+                .to_card("asked", once, &jiff::tz::TimeZone::UTC, |_| None)
+                .unwrap();
+            assert_eq!(shown.no_answer.as_deref(), Some(words), "{trigger}");
+        }
     }
 
     fn pass(rt: &Runtime) {

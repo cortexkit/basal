@@ -178,8 +178,8 @@ struct LastCheck {
     detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     module: Option<String>,
-    /// The flow's agent was told what waits since this arrival, or can't be told
-    /// (see [`crate::Runtime::tell_of_arrival`]). Every flow that still waits then
+    /// The flow's agent was told what waits since this arrival, or isn't told any
+    /// more (see [`crate::Runtime::tell_of_arrival`]). Every flow that still waits then
     /// carries this, so it is known until the last of them goes on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     told: bool,
@@ -426,6 +426,15 @@ pub struct Arrival {
 }
 
 impl Arrival {
+    pub(crate) fn since_ms(&self) -> i64 {
+        // They came in one transaction, so all have the same time.
+        self.waiting
+            .iter()
+            .map(|flow| flow.since_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Whether a flow waits for something that can pass by itself within minutes.
     /// Right after a move, that is everything except what a card decides: modules
     /// are still starting, the Catalog is still installing its packages, and
@@ -639,8 +648,8 @@ impl crate::Runtime {
     /// Lets a moved instance go on with the version of its template that it ran,
     /// or else with the one that this computer uses for new instances, as
     /// `flow.instantiate` with the same settings would. It keeps its end, and
-    /// times that passed during the move are owed under `missed`. Returns why it
-    /// still waits, or `None` if it doesn't.
+    /// times that passed during the move are owed under `missed`, unless it waited
+    /// too long. Returns why it still waits, or `None` if it doesn't.
     pub fn resume_moved_instance(&self, moved: &Waiting) -> Result<Option<Reason>> {
         let Some(package) = &moved.package else {
             return Ok(None);

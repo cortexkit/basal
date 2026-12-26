@@ -262,7 +262,7 @@ spaces before values are stored and used to identify the instance.
 
 Add `"on_create": true` to a template's `trigger` alongside its events or schedule. The creation run has the instance's own `self`, `params`, flow scope and approved grants. Its script sees `trigger` as `{ "kind": "created", "expires_at_ms": 1795883081502 }`: the expiry recorded when this creation was admitted, in Unix milliseconds.
 
-Basal admits this run in the same transaction as the new or reopened instance and its lifecycle event. Instantiating an expired or ended instance again reopens it. Events that still waited for the old lifetime are discarded, a run that is left from it is cancelled with `error_kind` `removed`, and the reopened instance starts a creation run with the new expiry. Its event is `flow_instance_extended` after an expiry and `flow_instance_created` after an end. If an admission gate refuses it, the instance is not created or reopened and `flow.instantiate` returns `on_create_not_admitted` with the reason. There is one exception: an instance that a person paused or uninstalled is reopened, because nobody can resume an instance that is removed or over. It comes back paused, with `paused: true` in the reply and without its creation run. When the person resumes it, `flow.enable` starts that run in the same transaction, before anything that the schedule starts, and once for this lifetime. If the run can't be admitted then, for example during a drain, the instance is resumed all the same, and the next `flow.instantiate` with the same values starts the run. Repeating or extending a live instance does not start another creation run. A creation run does not consume a one-shot schedule or end its instance by itself.
+Basal admits this run in the same transaction as the new or reopened instance and its lifecycle event. Instantiating an expired or ended instance again reopens it. Events that still waited for the old lifetime are discarded, a run that is left from it is cancelled with `error_kind` `removed`, and the reopened instance starts a creation run with the new expiry. Its event is `flow_instance_extended` after an expiry and `flow_instance_created` after an end. If an admission gate refuses it, the instance is not created or reopened and `flow.instantiate` returns `on_create_not_admitted` with the reason. There is one exception: an instance that a person paused or uninstalled is reopened, because nobody can resume an instance that is removed or over. It comes back paused, with `paused: true` in the reply and without its creation run. When the person resumes it, `flow.enable` starts that run in the same transaction, before anything that the schedule starts, and once for this lifetime. If the run can't be admitted then, for example during a drain, the instance is resumed all the same, and the next `flow.instantiate` with the same values or the next start of basal starts the run. Repeating or extending a live instance does not start another creation run; the `flow` tool then adds "Its setup ran at the start and isn't repeated." to its text. A creation run does not consume a one-shot schedule or end its instance by itself.
 
 For example, `watch-github` v9 uses the creation run to ask Plexus to watch one public GitHub item outside the fleet. A successful registration is silent; a failed registration wakes the creating agent, resolves the wait as failed, and ends the instance. If Plexus answers `grant_missing`, the message says that this computer needs a GitHub key; for `repository_renamed` it gives the repository's present name if Plexus sent it. Outside watches can start with at most 30 days to expiry. Extending a live template instance does not extend its existing watch in Plexus. The operator must [approve the v9 package version](packages.md#packageregister) separately before agents can create v9 instances.
 
@@ -287,17 +287,20 @@ An instance:
 - **expires** at `expires_at`: after that, no run is admitted, a run that hasn't started yet is cancelled with `error_kind` `removed`, its schedule stops, and planned runs and events that still wait for it are discarded; core refuses its writes after `expires_at` too; an expired instance is kept, not deleted. An instance whose stored data can't be read ends in the same way, but without its `flow_instance_expired` event: Basal logs it and writes an `instance.corrupt` audit entry, and every other instance goes on. If the computer's clock ran ahead past `expires_at` and is put right, the instance goes on until `expires_at`, unless it is switched off, and Basal sends `flow_instance_extended`; the end is then announced again when it is reached;
 - **stays on the version it was created from.** If core revokes that version, the instance stops. Creating it again with the same values on a newer approved version moves it there and keeps its state, as long as the values fit the newer version's bounds. If they don't, the call is refused with `param_out_of_bounds` and the instance stays as it was. One exception: when the agent [moves to another computer](ops.md#moving-an-agents-flows-agent-datav1) that no longer has the instance's version, the instance goes on by itself with the version installed there, under the same condition.
 
-A persona supplies no values. `flow.instance.ensure` can turn on a template
+A persona supplies no values itself. `flow.instance.ensure` can turn on a template
 only when every setting has a default and placeholders are used only in the
 schedule; otherwise it returns `package_has_params`. The persona copy keeps
 one id per package and agent. It stores the resolved settings and returns them
 as `params`; re-ensuring the same version keeps them, even if the computer's
-time zone changes. On a version change the copy keeps settings that still meet
-the new bounds and takes the new defaults otherwise. These copies follow the
-persona lifecycle, not template instance expiry or lifecycle events.
+time zone changes. On a version change the copy keeps each setting that still
+meets the new bounds. A setting that doesn't, or that the copy didn't have, gets
+the new version's default, and the log names each one that was dropped. These
+copies follow the persona lifecycle, not template instance expiry or lifecycle
+events.
 An ensured copy occupies one of the agent's `max_per_agent` slots when they
 later call `flow.instantiate`. Existing template instances do not stop the
-persona from ensuring its own copy.
+persona from ensuring its own copy. If the template allows one copy per agent,
+the agent can [give the ensured copy other values](#values-of-an-ensured-copy).
 `flow.instantiate` still refuses a package without `params` (`package_not_template`).
 
 ## Operations
@@ -334,6 +337,31 @@ A default and the same explicitly supplied canonical value identify the same
 instance. When a local zone default falls back to `UTC`, the reply includes
 `"warnings": [{"code": "local_zone_unresolved", "param": "zone", "used": "UTC"}]`
 (with the name of the affected parameter).
+
+#### Values of an ensured copy
+
+If a template has `max_per_agent: 1` and Agent Coordination already keeps a copy
+of it for the agent, a call by that agent creates nothing. It sets the values of
+that copy, for example the time of the daily check-in. No card is needed: the
+values are checked against the bounds of the approved version that the copy runs,
+and that version doesn't change, whatever `version` the call names. A value that
+is left out gets its default. The reply is the usual one with the copy's
+`flow_id`, `new: false`, and `expires_at: null`, because such a copy has no end;
+`expires_in` has no effect. The schedule counts from the call, so
+`next_fire_at_ms` follows the new values, and a run that is under way keeps the
+old ones. Later `flow.instance.ensure` calls, also with a generation that was
+sent before, keep the values and return them.
+
+- A copy that is switched off stays off. It takes the values, and the reply has
+  `paused: true` and `next_fire_at_ms: null`.
+- A copy that doesn't run yet, because its first card isn't answered or because
+  it came with a move and isn't approved here, takes no values. The call is
+  refused with `instance_limit_reached`, and the message says why.
+- While the agent is archived or moving, the call is refused like any other
+  change.
+- An instance that the agent itself started before is still extended by a call
+  with exactly its values.
+- For the operator and core, the copy only counts towards the limit.
 
 When an old name is resolved, `template` is the replacement package id and
 `moved_from` is the name supplied in the request.
@@ -421,7 +449,7 @@ no instances. This is a preview only and never resets real state.
 | `param_missing`, `param_unknown`, `param_out_of_bounds` | one parameter is missing, undeclared, or outside its bounds | `{"param": name, "bound": ...}`; parameters are checked in name order and the first failure is reported |
 | `project_folders_unavailable` | a parameter is bound to [the registered projects](#project-folders), and their folders can't be read; nothing is created, and the same call can be repeated | `{"retryable": true}` |
 | `lifetime_too_long` | `expires_in` exceeds `max_lifetime` | |
-| `instance_limit_reached` | the agent already has `max_per_agent` live instances of this template, or the template has `max_live` across all agents | `{"limit": n, "scope": "agent" \| "template"}`; expired and ended instances don't count |
+| `instance_limit_reached` | the agent already has `max_per_agent` live instances of this template, or the template has `max_live` across all agents | `{"limit": n, "scope": "agent" \| "template"}`; expired and ended instances don't count. An agent that has the one ensured copy [sets its values](#values-of-an-ensured-copy) instead, unless that copy doesn't run yet |
 | `template_placeholder_invalid` | at registration: a placeholder is in a position or of a type this document doesn't allow | names the field |
 | `template_bound_invalid` | at registration: a bound breaks its rules | names the field |
 | `package_has_params` | `flow.instance.ensure` names a template that needs values or uses a placeholder outside the schedule | |
@@ -452,7 +480,7 @@ An instance can end, expire or advance its schedule without any reply passing th
 | `flow_instance_created` | an instance is created, or an ended one is reopened |
 | `flow_instance_extended` | a repeat `flow.instantiate` moves its version or extends its expiry, basal raises the end of an instance that an earlier build let end too early for its one-time schedule (at a start, after a move, or when its agent is back from the archive), or it goes on after a clock that ran ahead had ended it |
 | `flow_instance_ended` | it is ended, or its one-shot fire has run |
-| `flow_instance_expired` | its `expires_at` passes |
+| `flow_instance_expired` | its `expires_at` passes, or it waited for more than 7 days after a move and the time of its only run is more than 7 days past; `expires_at` is then that moment |
 | `flow_instance_rescheduled` | a schedule advance changes `next_fire_at_ms` for an instance whose approved manifest grants the `wait` sink; a consumed one-shot uses its ended event instead |
 
 Each is published on `ck.<account>.event.basal.<event>.v1`, version 1, as a notice with an empty payload. The `Nats-Msg-Id` is `<flow_id>:<seq>`; `Ck-Content-Digest` is bare lowercase SHA-256 hex over the body's canonical JSON bytes. Notice headers `flow_id`, `agent` (the instance's `agent_id`) and `seq` let core discard stale notices without fetching a body. Lifecycle event bodies stay off the NATS bus because parameters can contain an agent's private note text.

@@ -694,3 +694,23 @@ fn a_stored_flow_has_the_name_that_the_apps_show() {
         );
     }
 }
+
+/// A list shows a copy's time in the app's own way, so only the text of a card
+/// needs the computer's zone.
+#[test]
+fn a_name_on_a_card_has_its_times_in_the_given_zone() {
+    let manifest =
+        Manifest::decode(include_str!("../../../templates/remind-at/manifest.json")).unwrap();
+    let params = json!({"at":"2026-12-26T17:00:00.000Z","note":"Call the office"});
+    let name = render_name(&manifest, &params, Some("MC")).unwrap();
+    assert_eq!(name.text, "Remind MC at 2026-12-26 17:00Z: Call the office");
+    let madrid = crate::schedule::spec::zone("Europe/Madrid").unwrap();
+    assert_eq!(
+        name.text_in(&madrid),
+        "Remind MC at 2026-12-26 18:00 CET: Call the office"
+    );
+    assert_eq!(
+        name.text_in(&TimeZone::UTC),
+        "Remind MC at 2026-12-26 17:00 UTC: Call the office"
+    );
+}

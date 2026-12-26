@@ -256,6 +256,14 @@ pub(crate) fn system_zone_name() -> Option<String> {
     bundled.iana_name().map(str::to_owned)
 }
 
+/// The computer's time zone as [`system_zone_name`] finds it, for times that the
+/// person reads. UTC if it can't be found.
+pub fn system_zone() -> TimeZone {
+    system_zone_name()
+        .and_then(|name| zone(&name).ok())
+        .unwrap_or(TimeZone::UTC)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static TEST_SYSTEM_ZONE: std::cell::Cell<Option<Option<&'static str>>> = const { std::cell::Cell::new(None) };

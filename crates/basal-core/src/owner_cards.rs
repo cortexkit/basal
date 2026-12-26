@@ -11,7 +11,10 @@ use serde::Serialize;
 
 use crate::{
     CoreError, Result, Runtime,
-    agent_move::waiting::{self, Arrival, OTHER_CODE, PACKAGE_MISSING},
+    agent_move::{
+        LONG_WAIT_MS, waited_long,
+        waiting::{self, Arrival, OTHER_CODE, PACKAGE_MISSING},
+    },
     catalog_templates,
 };
 
@@ -144,12 +147,23 @@ impl Runtime {
     }
 
     /// Tells the agent of `arrival` which of its automations still wait, and
-    /// remembers in the same transaction that it was told. If prefrontal can't
-    /// read the message (`readable`), the agent isn't told, and never will be
-    /// about this arrival. Does nothing if meanwhile nothing waits any more, or
-    /// an automation has to be looked at again.
-    pub fn tell_of_arrival(&self, arrival: &Arrival, readable: bool) -> Result<()> {
+    /// remembers in the same transaction that it was told. Does nothing if
+    /// meanwhile nothing waits any more, or an automation has to be looked at
+    /// again.
+    ///
+    /// If prefrontal can't read the message (`readable`), the arrival stays
+    /// untold, because the person may update prefrontal a little later. Returns
+    /// how many milliseconds are left for that. After them the agent is never told
+    /// about this arrival.
+    pub fn tell_of_arrival(&self, arrival: &Arrival, readable: bool) -> Result<Option<u64>> {
         let now = self.config().clock.now_ms();
+        if !readable && !waited_long(arrival.since_ms(), now) {
+            // One more, because the time has to be over, not just reached. The
+            // clock can have been put back since the arrival.
+            let until = arrival.since_ms().saturating_add(LONG_WAIT_MS + 1);
+            let left = until.saturating_sub(now).min(LONG_WAIT_MS);
+            return Ok(Some(left.unsigned_abs()));
+        }
         // Another module knows the name, so it is read before the transaction.
         let agent_name = readable
             .then(|| self.shown_agent_name(&arrival.agent))
@@ -178,7 +192,7 @@ impl Runtime {
                 "automations still wait after a move; their agent isn't told, because prefrontal doesn't provide {OWNER_CARDS_V1}"
             );
         }
-        Ok(())
+        Ok(None)
     }
 }
 

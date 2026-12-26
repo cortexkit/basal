@@ -289,6 +289,36 @@ fn list_names_a_template_instance_and_its_params() {
 }
 
 #[test]
+fn a_copy_that_its_persona_brings_shows_its_values_and_how_to_change_them() {
+    let text = FlowListText {
+        settable: [(
+            "check-in-1".to_owned(),
+            crate::ops::SettableCopy {
+                template: "check-in".into(),
+                values: json!({"at":"0 9 * * 1-5"}),
+            },
+        )]
+        .into(),
+        ..FlowListText::default()
+    };
+    let result = json!({"flows":[{"flow_id":"check-in-1","state":"enabled","approved_version":4,"last_run":null}]});
+    assert_eq!(
+        super::summary("list", &result, &text),
+        "check-in-1: enabled; approved version 4; template check-in with params {\"at\":\"0 9 * * 1-5\"}; last run none. To change its params, such as its time, instantiate template check-in with the new ones; a param you leave out gets its default, and expires_in is still required but has no effect on it"
+    );
+
+    let mut set = json!({"flow_id":"check-in-1","template":"check-in","version":4,"new":false,
+        "params":{"at":"30 7 * * 6","zone":"UTC"},"expires_at":null,"next_fire_at_ms":0});
+    let line = "Your copy check-in-1 of check-in v4 now has params {\"at\":\"30 7 * * 6\",\"zone\":\"UTC\"}; it came with your persona or an ability and has no end";
+    assert_eq!(
+        summary("instantiate", &set),
+        format!("{line}; next run 1970-01-01T00:00:00Z.")
+    );
+    set["next_fire_at_ms"] = Value::Null;
+    assert_eq!(summary("instantiate", &set), format!("{line}."));
+}
+
+#[test]
 fn list_shortens_long_template_params_and_flattens_newlines() {
     let note = format!("remind\n{}", "é".repeat(493));
     let result = json!({"flows":[{

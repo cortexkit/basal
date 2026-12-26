@@ -33,6 +33,7 @@ use basal_host::{
     DecisionAnswer, DecisionCard, DecisionContext, DecisionKind, DecisionOption, DisabledReason,
     UnknownReason,
 };
+use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
@@ -78,13 +79,17 @@ pub const KEEP_DISABLED: &str = "keep_disabled";
 const GRANT_LOST_NO_ANSWER: &str =
     "If you don't answer, Automations keeps checking in the background and changes nothing.";
 
-/// The reconcile card's no-answer line. Its default leaves the call unresolved,
-/// which doesn't say what happens to the run then.
-const RECONCILE_NO_ANSWER: &str = "If you don't answer within a day, this run ends and the automation goes on with its next one. The interrupted step isn't repeated.";
+/// The reconcile card's no-answer line. "Nobody decides" takes in both a card
+/// without an answer and its default, which leaves the call unresolved: the run
+/// ends after the day either way.
+const RECONCILE_NO_ANSWER: &str = "If nobody decides within a day, this run ends and the automation goes on. Its next run may do the same step again.";
+/// The same line for a run of something that comes only once.
+const RECONCILE_NO_ANSWER_ONCE: &str = "If nobody decides within a day, this run ends.";
 
-fn no_answer(kind: DecisionKind) -> Option<&'static str> {
+fn no_answer(kind: DecisionKind, once: bool) -> Option<&'static str> {
     match kind {
         DecisionKind::GrantLost => Some(GRANT_LOST_NO_ANSWER),
+        DecisionKind::Reconcile if once => Some(RECONCILE_NO_ANSWER_ONCE),
         DecisionKind::Reconcile => Some(RECONCILE_NO_ANSWER),
         DecisionKind::Reenable => None,
     }
@@ -258,10 +263,14 @@ impl DecisionRecord {
     /// The card to raise on the consent plane: the typed context, and the
     /// title and prompt written from it. Core writes the card's facts from
     /// the context itself.
-    /// `flow_name` is what the apps call the flow (see [`Runtime::shown_flow_name`]).
+    /// `flow_name` is what the apps call the flow (see [`Runtime::shown_flow_name`]),
+    /// and `once` says that its run came only once (see [`Runtime::decides_about_one_time_run`]).
+    /// Times are shown in `zone`.
     pub fn to_card(
         &self,
         flow_name: &str,
+        once: bool,
+        zone: &TimeZone,
         module_name: impl Fn(&str) -> Option<String>,
     ) -> Result<DecisionCard> {
         let value: Value = serde_json::from_str(&self.card)
@@ -273,13 +282,14 @@ impl DecisionRecord {
             flow_id: self.flow_id.clone(),
             version: self.version,
             title: title(flow_name, self.kind),
-            prompt: prompt(flow_name, &context, module_name),
-            no_answer: no_answer(self.kind).map(str::to_owned),
+            prompt: prompt(flow_name, &context, zone, module_name),
+            no_answer: no_answer(self.kind, once).map(str::to_owned),
             context,
             args_digest,
             options: options(self.kind),
             expires_in_ms: DECISION_EXPIRES_IN_MS,
             require_presence: self.require_presence,
+            time_zone: zone.clone(),
         })
     }
 
@@ -350,15 +360,9 @@ pub fn context_json(context: &DecisionContext) -> Value {
     }
 }
 
-/// A time as the card shows it, in UTC.
-fn clock(ms: i64, pattern: &str) -> String {
-    jiff::Timestamp::from_millisecond(ms)
-        .map(|t| {
-            t.to_zoned(jiff::tz::TimeZone::UTC)
-                .strftime(pattern)
-                .to_string()
-        })
-        .unwrap_or_else(|_| format!("{ms} ms"))
+/// A time as the card shows it, in `zone`.
+pub(crate) fn clock(ms: i64, zone: &TimeZone) -> String {
+    basal_host::consent::card_time(ms, zone).unwrap_or_else(|| format!("{ms} ms"))
 }
 
 fn window(ms: u64) -> String {
@@ -425,6 +429,7 @@ fn title(flow_name: &str, kind: DecisionKind) -> String {
 pub fn prompt(
     flow_name: &str,
     context: &DecisionContext,
+    zone: &TimeZone,
     module_name: impl Fn(&str) -> Option<String>,
 ) -> String {
     match context {
@@ -436,7 +441,7 @@ pub fn prompt(
             let provider = module_name(provider).unwrap_or_else(|| provider.clone());
             format!(
                 "{flow_name} stopped because {provider} refused one of its permissions at {}. Check now tries the permission again. Keep disabled stops checking.",
-                clock(*refused_at_ms, "%Y-%m-%d %H:%M UTC")
+                clock(*refused_at_ms, zone)
             )
         }
         DecisionContext::Reconcile {
@@ -454,7 +459,7 @@ pub fn prompt(
             };
             format!(
                 "{flow_name} sent a call to {call} at {}, and then {}. Automations can't tell whether it took effect.",
-                clock(*run_admitted_at_ms, "%Y-%m-%d %H:%M UTC"),
+                clock(*run_admitted_at_ms, zone),
                 what_happened(*unknown_reason)
             )
         }
@@ -473,7 +478,7 @@ pub fn prompt(
             };
             format!(
                 "Automations stopped {flow_name} at {} because it reached its limit of {limit} {limit_unit} per {}{repetition}.",
-                clock(*disabled_at_ms, "%Y-%m-%d %H:%M UTC"),
+                clock(*disabled_at_ms, zone),
                 window(*window_ms)
             )
         }
@@ -1143,10 +1148,10 @@ impl Runtime {
     }
 
     /// What a card calls a flow: the name the apps show for it, with its
-    /// owner's name where the name has a place for it. Falls back to the
-    /// flow's id. The owner's name is read from another module, so don't call
-    /// this under the store's writer lock.
-    pub fn shown_flow_name(&self, flow_id: &str) -> Result<String> {
+    /// owner's name where the name has a place for it, and with its times in
+    /// `zone`. Falls back to the flow's id. The owner's name is read from another
+    /// module, so don't call this under the store's writer lock.
+    pub fn shown_flow_name(&self, flow_id: &str, zone: &TimeZone) -> Result<String> {
         let owner: Option<String> = self.store().read(|conn| {
             Ok(conn
                 .query_row(
@@ -1160,8 +1165,18 @@ impl Runtime {
         let agent = owner.and_then(|owner| self.shown_agent_name(&owner));
         let name = self
             .store()
-            .read(|conn| crate::display::stored_name(conn, flow_id, agent.as_deref()))?;
+            .read(|conn| crate::display::stored_name_in(conn, flow_id, agent.as_deref(), zone))?;
         Ok(name.unwrap_or_else(|| flow_id.to_owned()))
+    }
+
+    /// Whether `card` asks about a run of something that comes only once, such as
+    /// a reminder, so that no next run follows it.
+    pub fn decides_about_one_time_run(&self, card: &DecisionRecord) -> Result<bool> {
+        let (DecisionKind::Reconcile, Some(run)) = (card.kind, card.run_id.as_deref()) else {
+            return Ok(false);
+        };
+        self.store()
+            .read(|conn| crate::owner_notice::comes_once(conn, run, &card.flow_id))
     }
 
     /// What the names of `agent`'s flows call it. A registry that can't be read
@@ -1320,7 +1335,11 @@ mod presentation_tests {
             ),
             (
                 RECONCILE_NO_ANSWER,
-                "If you don't answer within a day, this run ends and the automation goes on with its next one. The interrupted step isn't repeated.",
+                "If nobody decides within a day, this run ends and the automation goes on. Its next run may do the same step again.",
+            ),
+            (
+                RECONCILE_NO_ANSWER_ONCE,
+                "If nobody decides within a day, this run ends.",
             ),
         ] {
             assert_eq!(text, expected);
@@ -1362,7 +1381,9 @@ mod presentation_tests {
             (None, "plexus"),
         ] {
             assert_phone_prompt(
-                prompt("flow-x", &context, |_| display_name.map(str::to_owned)),
+                prompt("flow-x", &context, &TimeZone::UTC, |_| {
+                    display_name.map(str::to_owned)
+                }),
                 format!(
                     "flow-x stopped because {provider} refused one of its permissions at 2026-05-01 00:00 UTC. Check now tries the permission again. Keep disabled stops checking."
                 ),
@@ -1386,7 +1407,9 @@ mod presentation_tests {
             (None, "mock"),
         ] {
             assert_phone_prompt(
-                prompt("flow-x", &context, |_| display_name.map(str::to_owned)),
+                prompt("flow-x", &context, &TimeZone::UTC, |_| {
+                    display_name.map(str::to_owned)
+                }),
                 format!(
                     "flow-x sent a call to {provider} (post) at 2026-05-01 00:00 UTC, and then the connection closed before a reply came. Automations can't tell whether it took effect."
                 ),
@@ -1439,11 +1462,50 @@ mod presentation_tests {
                 saturated_windows,
             };
             assert_phone_prompt(
-                prompt("flow-x", &context, |_| None),
+                prompt("flow-x", &context, &TimeZone::UTC, |_| None),
                 format!(
                     "Automations stopped flow-x at 2026-05-01 00:00 UTC because it reached its limit of {limit} {limit_unit} per minute{repetition}."
                 ),
             );
+        }
+    }
+
+    /// Istanbul has no short name in the zone database, so its offset stands there.
+    #[test]
+    fn times_are_in_the_given_zone_with_its_short_name_or_offset() {
+        let zoned = |name| crate::schedule::spec::zone(name).unwrap();
+        for (ms, zone, expected) in [
+            (
+                1_777_593_600_000,
+                zoned("Europe/Madrid"),
+                "2026-05-01 02:00 CEST",
+            ),
+            (
+                1_798_304_400_000,
+                zoned("Europe/Madrid"),
+                "2026-12-26 18:00 CET",
+            ),
+            (
+                1_777_593_600_000,
+                zoned("Europe/Istanbul"),
+                "2026-05-01 03:00 +03",
+            ),
+            (1_777_593_600_000, TimeZone::UTC, "2026-05-01 00:00 UTC"),
+        ] {
+            assert_eq!(clock(ms, &zone), expected);
+        }
+    }
+
+    #[test]
+    fn the_computers_zone_is_used_and_utc_without_one() {
+        use crate::schedule::spec::{system_zone, with_system_zone_for_test};
+        for (zone, expected) in [
+            (Some("America/New_York"), "2026-04-30 20:00 EDT"),
+            (None, "2026-05-01 00:00 UTC"),
+        ] {
+            with_system_zone_for_test(zone, || {
+                assert_eq!(clock(1_777_593_600_000, &system_zone()), expected);
+            });
         }
     }
 }

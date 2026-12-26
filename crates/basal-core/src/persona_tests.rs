@@ -579,3 +579,22 @@ fn growth_sorts_mixed_kinds_and_items() {
         ],
     );
 }
+
+#[test]
+fn a_catalog_installation_covers_changes_in_agent_coordination_alone() {
+    let refused = Err(BoundViolation {
+        code: "bound_op_mutates",
+    });
+    for (module, kind, expected) in [
+        ("prefrontal", MUTATE, Ok(())),
+        ("prefrontal", QUERY, Ok(())),
+        ("demo", QUERY, Ok(())),
+        ("demo", MUTATE, refused),
+    ] {
+        let m = manifest(json!({"ops": [{"module": module, "op": "act"}]}));
+        let kinds = observations([(module, "act", kind)]);
+        assert_eq!(catalog_install_bound(&m, &kinds), expected, "{module}");
+        // A persona that a module registers keeps its own rules.
+        assert_eq!(persona_bound(&m, &kinds), Ok(()), "{module}");
+    }
+}

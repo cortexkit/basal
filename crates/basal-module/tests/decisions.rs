@@ -94,6 +94,8 @@ struct Rig {
     config: ModuleConfig,
     pool: PoolConfig,
     module: Option<Module>,
+    /// The computer's time zone while the engine works; `None` can't be found.
+    zone: Option<&'static str>,
 }
 
 impl Rig {
@@ -144,6 +146,7 @@ impl Rig {
             config,
             pool,
             module: None,
+            zone: Some("UTC"),
         };
         rig.start(Arc::new(NoHooks));
         rig
@@ -189,6 +192,10 @@ impl Rig {
     }
 
     fn pass(&self) {
+        basal_core::schedule::spec::with_system_zone_for_test(self.zone, || self.pass_in_zone());
+    }
+
+    fn pass_in_zone(&self) {
         for _ in 0..=self.m().rt.config().unavailable_retries {
             self.m().engine.run_until_idle(50).expect("passes");
             let next = self
@@ -422,6 +429,31 @@ fn a_run_in_needs_reconcile_raises_one_card_per_unknown_call_to_the_operator_onl
     rig.pass();
     assert_eq!(rig.fake.decision_cards(&key)[0].1.len(), 1);
     assert_eq!(rig.fake.all_decision_cards().len(), 1);
+}
+
+#[test]
+fn a_cards_times_are_in_the_computers_zone() {
+    for (zone, shown) in [
+        (Some("Europe/Madrid"), "2026-05-01 02:00 CEST"),
+        (Some("Europe/Istanbul"), "2026-05-01 03:00 +03"),
+        (None, "2026-05-01 00:00 UTC"),
+    ] {
+        let mut rig = Rig::new("decision-local-time", None);
+        rig.zone = zone;
+        let run = rig.lost_post(POST);
+        let cards = rig
+            .fake
+            .decision_cards(&decisions::reconcile_key(FLOW, &run, 0));
+        let request = &cards[0].1[0];
+        let prompt = request["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains(&format!(" at {shown}, and then ")),
+            "{prompt}"
+        );
+        assert_eq!(request["facts"][0], json!({"label":"Run","value":shown}));
+        // The typed body keeps the moment itself.
+        assert_eq!(body(request, "run_admitted_at_ms"), common::T0);
+    }
 }
 
 /// A person knows an automation by the name on the Flows page, not by its id.
@@ -1523,6 +1555,7 @@ fn vector_card(context: DecisionContext) -> DecisionCard {
         options: options(list),
         expires_in_ms: 60_000,
         require_presence: false,
+        time_zone: jiff::tz::TimeZone::UTC,
     }
 }
 
@@ -1613,13 +1646,30 @@ fn the_phone_fixture_vectors_with_a_reconcile_no_answer_use_the_same_engine_card
     );
 }
 
+#[test]
+fn the_phone_fixture_vectors_with_local_times_use_the_same_engine_card_builders() {
+    check_phone_fixture_vectors(LOCAL_TIMES, &["card-presence/v1", "card-no-answer/v1"]);
+}
+
+/// The corpus with the texts of today. Times in it are Madrid's.
+const LOCAL_TIMES: &str = "flow-decision-phone-v1.5-pretag";
+
 fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
-    let pin_historical_text = directory != "flow-decision-phone-v1.4";
+    let pin_historical_text = directory != LOCAL_TIMES;
+    let (zone, shown_time) = if pin_historical_text {
+        (jiff::tz::TimeZone::UTC, "2026-05-01 00:00 UTC")
+    } else {
+        (
+            jiff::tz::TimeZone::get("Europe/Madrid").unwrap(),
+            "2026-05-01 02:00 CEST",
+        )
+    };
     use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
     use sha2::{Digest, Sha256};
 
     const STORE_ID: &str = "0123456789abcdef";
     const SAMPLE_RUN: &str = "run-0123456789abcdef-1-0000000000000001";
+    const ONE_TIME_RUN: &str = "run-0123456789abcdef-1-0000000000000002";
     const GRANT: &str = "grant:github:read:cortexkit/basal";
     const GRANT_LABEL: &str = "Read GitHub for cortexkit/basal";
     let directory = format!(
@@ -1754,26 +1804,32 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
     let path = consent.decision_path().expect("Cingulate decision path");
     let presence = card_capabilities.contains(&"card-presence/v1");
     let no_answer = card_capabilities.contains(&"card-no-answer/v1");
-    let records = [
-        ("decision-reconcile-request.json", reconcile_record),
+    let mut records = vec![
+        ("decision-reconcile-request.json", reconcile_record.clone()),
         ("decision-reenable-request.json", reenable_record),
         ("decision-grant-lost-request.json", grant_record),
     ];
+    const ONCE_FILE: &str = "decision-reconcile-once-request.json";
+    if !pin_historical_text {
+        records.insert(1, (ONCE_FILE, reconcile_record));
+    }
     let mut generated = Vec::new();
     for (file, mut record) in records {
+        let once = file == ONCE_FILE;
         if record.kind == DecisionKind::Reconcile {
-            let key = basal_core::ids::idempotency_key(FLOW, SAMPLE_RUN, 0);
-            record.run_id = Some(SAMPLE_RUN.into());
+            let sample_run = if once { ONE_TIME_RUN } else { SAMPLE_RUN };
+            let key = basal_core::ids::idempotency_key(FLOW, sample_run, 0);
+            record.run_id = Some(sample_run.into());
             record.call_key = Some(key.clone());
-            record.dedup_key = decisions::reconcile_key(FLOW, SAMPLE_RUN, 0);
+            record.dedup_key = decisions::reconcile_key(FLOW, sample_run, 0);
             let mut context: Value = serde_json::from_str(&record.card).unwrap();
-            context["run_id"] = json!(SAMPLE_RUN);
+            context["run_id"] = json!(sample_run);
             context["call_key"] = json!(key);
             record.card = context.to_string();
         }
         record.require_presence = consent.supports_card_presence(wire::CONSENT);
         let mut card = record
-            .to_card(&record.flow_id.clone(), |module| {
+            .to_card(&record.flow_id.clone(), once, &zone, |module| {
                 naming_catalog
                     .as_ref()
                     .and_then(|catalog| catalog.module_display_name(module))
@@ -1807,8 +1863,10 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
                     DecisionKind::GrantLost => Some(
                         "If you don't answer, Automations keeps checking in the background and changes nothing."
                     ),
+                    DecisionKind::Reconcile if once =>
+                        Some("If nobody decides within a day, this run ends."),
                     DecisionKind::Reconcile => Some(
-                        "If you don't answer within a day, this run ends and the automation goes on with its next one. The interrupted step isn't repeated."
+                        "If nobody decides within a day, this run ends and the automation goes on. Its next run may do the same step again."
                     ),
                     DecisionKind::Reenable => None,
                 }
@@ -1831,18 +1889,18 @@ fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
         assert_eq!(request["prompt"], card.prompt);
         let expected_facts = match record.kind {
             DecisionKind::Reconcile => json!([
-                {"label":"Run","value":"2026-05-01 00:00 UTC"},
+                {"label":"Run","value":shown_time},
                 {"label":"Call in doubt","value":"mock.post, attempt 1"},
                 {"label":"Why unknown","value":"The connection closed before a reply came."}
             ]),
             DecisionKind::Reenable => json!([
-                {"label":"Disabled at","value":"2026-05-01 00:00 UTC"},
+                {"label":"Disabled at","value":shown_time},
                 {"label":"Why disabled","value":"It hit its limit of 1 call per 60-second window in 1 window in a row."}
             ]),
             DecisionKind::GrantLost => json!([
                 {"label":"Provider","value":"plexus"},
                 {"label":"Grant","value":"Read GitHub for cortexkit/basal"},
-                {"label":"Refused at","value":"2026-05-01 00:00 UTC"}
+                {"label":"Refused at","value":shown_time}
             ]),
         };
         assert_eq!(request["facts"], expected_facts);
@@ -2096,7 +2154,12 @@ fn grant_lost_phone_vector_and_production_prompt_are_pinned() {
     assert_eq!(phone["flowDecision"], request["flow_decision"]);
     assert!(request["flow_decision"].get("version").is_none());
     assert_eq!(
-        basal_core::decisions::prompt("flow-x", &grant_lost_context(), |_| None),
+        basal_core::decisions::prompt(
+            "flow-x",
+            &grant_lost_context(),
+            &jiff::tz::TimeZone::UTC,
+            |_| None
+        ),
         "flow-x stopped because github refused one of its permissions at 2026-06-02 14:05 UTC. Check now tries the permission again. Keep disabled stops checking."
     );
     assert_eq!(phone["facts"][4]["value"], "2026-06-02 14:05 UTC");

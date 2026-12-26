@@ -481,19 +481,23 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                 // Show parameter names and short values so instances of the same
                 // template can be told apart without printing full reminder notes.
                 let id = field(flow, "flow_id");
-                let instance = match (list_text.names.get(id), flow["template"].as_str()) {
+                let settable = list_text.settable.get(id);
+                let values = settable.map_or(&flow["params"], |copy| &copy.values);
+                let template = flow["template"]
+                    .as_str()
+                    .or(settable.map(|copy| copy.template.as_str()));
+                let instance = match (list_text.names.get(id), template) {
                     (Some(name), _) => {
-                        let params = if flow["params"].is_null() {
+                        let params = if values.is_null() {
                             "{}".to_owned()
                         } else {
-                            list_params(&flow["params"]).to_string()
+                            list_params(values).to_string()
                         };
                         format!("; {name} with params {params}")
                     }
-                    (None, Some(template)) => format!(
-                        "; template {template} with params {}",
-                        list_params(&flow["params"])
-                    ),
+                    (None, Some(template)) => {
+                        format!("; template {template} with params {}", list_params(values))
+                    }
                     (None, None) => String::new(),
                 };
                 let mut line = format!(
@@ -507,6 +511,12 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                 {
                     line.push_str(&format!(". {}", why.trim_end_matches('.')));
                 }
+                if let Some(copy) = settable {
+                    line.push_str(&format!(
+                        ". To change its params, such as its time, instantiate template {} with the new ones; a param you leave out gets its default, and expires_in is still required but has no effect on it",
+                        copy.template
+                    ));
+                }
                 line
             })
             .collect(),
@@ -519,6 +529,23 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                 ""
             }
         )],
+        // Only a copy that Agent Coordination keeps has no end.
+        "instantiate" if result["expires_at"].is_null() => {
+            let mut line = format!(
+                "Your copy {id} of {} v{} now has params {}; it came with your persona or an ability and has no end",
+                field(result, "template"),
+                version(&result["version"]),
+                list_params(&result["params"])
+            );
+            if result["next_fire_at_ms"].is_i64() {
+                line.push_str(&format!(
+                    "; next run {}",
+                    timestamp(&result["next_fire_at_ms"])
+                ));
+            }
+            line.push('.');
+            vec![line]
+        }
         "instantiate" => vec![format!(
             "Instance {id} {} from {} v{}; expires {}.",
             if result["new"] == true {

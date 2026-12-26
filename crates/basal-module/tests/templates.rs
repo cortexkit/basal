@@ -190,6 +190,199 @@ fn template_defaults_on_builtin_ensure_are_fixed_and_previewable() {
         "{reply:#}"
     );
 }
+
+/// Like the daily check-in: one copy per Fonso, and it chooses the time.
+fn one_copy_template() -> Value {
+    let mut m = cron_template_with_defaults();
+    m["params"]["at"]["max_per_day"] = json!(1);
+    m["template"]["max_per_agent"] = json!(1);
+    m
+}
+
+fn ensure_copy(f: &Fixture, version: u32, generation: i64) -> Value {
+    f.module
+        .handle(
+            &Caller::Core,
+            "flow.instance.ensure",
+            json!({"package":"watch","version":version,"agent_id":OWNER,"generation":generation}),
+        )
+        .unwrap()
+}
+
+fn millis(at: &str) -> i64 {
+    at.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+}
+
+/// The runs that become due at `at`.
+fn runs_at(f: &Fixture, at: &str) -> usize {
+    f.clock.set(millis(at));
+    let tick = f.module.rt.scheduler().unwrap().tick().unwrap();
+    tick.new_runs().len()
+}
+
+#[test]
+fn an_agent_changes_the_time_of_the_copy_that_its_persona_brings() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = setup("template-own-copy", false);
+    register(&f, &one_copy_template(), "return params;");
+    with_system_zone_for_test(Some("Europe/Madrid"), || {
+        let made = ensure_copy(&f, 1, 1);
+        let set = create(&f, OWNER, json!({"at":" 30  7 * * 6"}), 1, "1h").unwrap();
+        let values = json!({"at":"30 7 * * 6","zone":"Europe/Madrid"});
+        assert_eq!(
+            set,
+            json!({"flow_id":made["flow_id"],"template":"watch","version":1,"agent_id":OWNER,
+                "params":values,"expires_at":null,"new":false,
+                "next_fire_at_ms":millis("2026-05-02T05:30:00Z"),"fire_is_due":false})
+        );
+        let listed = f
+            .module
+            .handle(&agent(OWNER), "flow.list", json!({}))
+            .unwrap();
+        assert_eq!(listed["flows"].as_array().unwrap().len(), 1);
+        // The same request again, a restart and a new generation keep them.
+        for generation in [1, 2] {
+            assert_eq!(ensure_copy(&f, 1, generation)["params"], values);
+        }
+        assert_eq!(runs_at(&f, "2026-05-01T07:00:00Z"), 0, "the old time");
+        assert_eq!(runs_at(&f, "2026-05-02T05:30:00Z"), 1);
+
+        // A value that is left out means its default, as for a new instance.
+        let reset = create(&f, OWNER, json!({}), 1, "1h").unwrap();
+        assert_eq!(
+            reset["params"],
+            json!({"at":"0 9 * * 1-5","zone":"Europe/Madrid"})
+        );
+        assert_eq!(reset["next_fire_at_ms"], millis("2026-05-04T07:00:00Z"));
+    });
+}
+
+#[test]
+fn a_new_version_keeps_the_values_an_agent_chose_and_logs_the_ones_it_drops() {
+    use basal_core::schedule::spec::with_system_zone_for_test;
+
+    let f = setup("template-own-copy-update", false);
+    let mut m = one_copy_template();
+    register(&f, &m, "return params;");
+    with_system_zone_for_test(Some("Europe/Madrid"), || {
+        ensure_copy(&f, 1, 1);
+        create(&f, OWNER, json!({"at":"30 7 * * 6"}), 1, "1h").unwrap();
+        m["version"] = json!(2);
+        m["changes"] = json!("Takes another zone and has one more setting.");
+        m["params"]["zone"] = json!({"type":"tz","values":["Asia/Tokyo"],"default":"Asia/Tokyo"});
+        m["params"]["note"] = json!({"type":"string","max_bytes":10,"default":"new"});
+        register(&f, &m, "return params;");
+
+        let logs = basal_host::test_support::logs::CapturedLogs::new();
+        let ensured = ensure_copy(&f, 2, 2);
+        assert_eq!(
+            ensured["params"],
+            json!({"at":"30 7 * * 6","note":"new","zone":"Asia/Tokyo"})
+        );
+        let events = logs.0.lock().unwrap();
+        let dropped: Vec<_> = events
+            .iter()
+            .filter(|(_, fields)| fields.contains("doesn't take a setting"))
+            .collect();
+        assert_eq!(dropped.len(), 1, "{events:?}");
+        assert!(dropped[0].1.contains("param=zone"), "{dropped:?}");
+        assert!(dropped[0].1.contains(id(&ensured)), "{dropped:?}");
+    });
+}
+
+#[test]
+fn a_copy_takes_only_values_within_its_bounds_and_only_from_its_own_agent() {
+    let f = setup("template-own-copy-bounds", false);
+    let mut m = one_copy_template();
+    m["params"]["zone"]["default"] = json!("Europe/Madrid");
+    register(&f, &m, "return params;");
+    let made = ensure_copy(&f, 1, 1);
+    for (values, code) in [
+        (json!({"at":"0 9,17 * * *"}), "param_out_of_bounds"),
+        (json!({"zone":"Europe/Atlantis"}), "param_out_of_bounds"),
+        (json!({"when":"later"}), "param_unknown"),
+    ] {
+        assert_eq!(create(&f, OWNER, values, 1, "1h").unwrap_err().code, code);
+    }
+    for caller in [Caller::Core, Caller::Operator] {
+        let error = f
+            .module
+            .handle(
+                &caller,
+                "flow.instantiate",
+                json!({"template":"watch","agent_id":OWNER,"params":{"at":"30 7 * * 6"},"expires_in":"1h"}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "instance_limit_reached");
+    }
+    let other = create(&f, OTHER, json!({"at":"30 7 * * 6"}), 1, "1h").unwrap();
+    assert_eq!(other["new"], true, "another agent gets its own instance");
+    assert_ne!(other["flow_id"], made["flow_id"]);
+    assert_eq!(ensure_copy(&f, 1, 2)["params"], made["params"]);
+}
+
+#[test]
+fn new_values_do_not_switch_a_paused_copy_on() {
+    let f = setup("template-own-copy-paused", false);
+    let mut m = one_copy_template();
+    m["params"]["zone"]["default"] = json!("UTC");
+    register(&f, &m, "return params;");
+    let made = ensure_copy(&f, 1, 1);
+    let request = json!({"flow_id":made["flow_id"]});
+    f.module
+        .handle(&Caller::Operator, "flow.disable", request.clone())
+        .unwrap();
+
+    let set = create(&f, OWNER, json!({"at":"30 7 * * *"}), 1, "1h").unwrap();
+    assert_eq!(set["paused"], true);
+    assert_eq!(set["next_fire_at_ms"], Value::Null);
+    assert!(!f.module.rt.flow(id(&made)).unwrap().unwrap().enabled);
+    assert_eq!(runs_at(&f, "2026-05-01T07:30:00Z"), 0);
+
+    f.module
+        .handle(&Caller::Operator, "flow.enable", request)
+        .unwrap();
+    assert_eq!(runs_at(&f, "2026-05-01T09:00:00Z"), 0, "the old time");
+    assert_eq!(runs_at(&f, "2026-05-02T07:30:00Z"), 1);
+}
+
+#[test]
+fn a_run_under_way_keeps_the_values_it_started_with() {
+    let f = setup("template-own-copy-running", true);
+    let mut m = one_copy_template();
+    m["params"]["zone"]["default"] = json!("UTC");
+    register(&f, &m, "return params.at;");
+    let made = ensure_copy(&f, 1, 1);
+    let started = admitted(&f, id(&made), "before");
+    create(&f, OWNER, json!({"at":"30 7 * * *"}), 1, "1h").unwrap();
+    f.module.engine.run_until_idle(1000).unwrap();
+    let next = admitted(&f, id(&made), "after");
+    f.module.engine.run_until_idle(1000).unwrap();
+    for (run, at) in [(started, "0 9 * * 1-5"), (next, "30 7 * * *")] {
+        let run = f.module.rt.run(&run).unwrap();
+        assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+        assert_eq!(run.result, Some(json!(at).to_string()));
+    }
+}
+
+/// An instance that the agent started before its persona brought a copy goes on
+/// by itself.
+#[test]
+fn an_instance_beside_the_copy_is_still_extended() {
+    let f = setup("template-own-copy-beside", false);
+    let mut m = one_copy_template();
+    m["params"]["zone"]["default"] = json!("UTC");
+    register(&f, &m, "return params;");
+    let own = create(&f, OWNER, json!({"at":"30 7 * * *"}), 1, "1h").unwrap();
+    let made = ensure_copy(&f, 1, 1);
+    let again = create(&f, OWNER, json!({"at":"30 7 * * *"}), 1, "2h").unwrap();
+    assert_eq!(again["flow_id"], own["flow_id"]);
+    assert!(again["expires_at"].as_i64() > own["expires_at"].as_i64());
+    let set = create(&f, OWNER, json!({"at":"45 7 * * *"}), 1, "1h").unwrap();
+    assert_eq!(set["flow_id"], made["flow_id"]);
+}
+
 fn admitted(f: &Fixture, id: &str, key: &str) -> String {
     f.module
         .rt

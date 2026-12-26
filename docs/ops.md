@@ -143,6 +143,8 @@ Creates or extends a bounded [template instance](templates.md) of an approved ve
 ```
 Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. An instance whose schedule fires once ends no earlier than [7 days after that time](templates.md#flowinstantiate). A shorter `expires_in` isn't refused: `expires_at` in the reply is the real end. `paused: true` is added while the instance is switched off, for example because a person paused it or uninstalled it before: it has its new end, but it runs only once it is switched on again. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
 
+If the template allows one copy per agent and Agent Coordination already keeps one for the calling agent, the call [sets that copy's values](templates.md#values-of-an-ensured-copy) instead of creating an instance. The reply then has `expires_at: null`. The `flow` tool's `list` text shows such a copy's values and says how to change them.
+
 After `package.supersede`, `flow.instantiate` accepts both the old name (for
 example, `remind-at`) and the catalog id (`cortexkit--flow-remind-at`). It
 checks the replacement as if named directly and follows only one move. If it
@@ -1726,6 +1728,15 @@ a closed one keeps its id as history. Withdrawals and answer cursors on the
 legacy path are dropped. The store then refuses any path other than
 `consent:<provider>` on decision cards, withdrawals and answer cursors.
 
+A card's title, prompt and facts show times in the computer's time zone, with the
+zone's short name or its offset (`2026-12-26 18:00 CET`), found as for a `tz`
+setting's `local` default; without one they are in UTC and say `UTC`. The times in
+the typed body stay milliseconds since the Unix epoch. The `no_answer` line of a
+reconciliation card says that the run ends after a day and that the automation's
+next run may do the same step again. For a run that comes only once it says only
+that the run ends: a run at one set time, and one of a template instance that
+starts on events alone, because it may wait for a single event such as a merge.
+
 The decision body remains core's validated v2 body;
 cingulate checks the envelope but stores that body opaquely. Flow decisions
 cannot use `consent.report_execution` under the requester contract, so basal
@@ -1763,7 +1774,9 @@ clears the lost-grant cause. The flow runs again only if no other lost grant,
 stopped restoration, retirement, or operator/owner disable remains. Removal or
 revocation stops polling, and so does a new version. When an instance of a
 template or a copy of a package starts to run another version, the pause ends
-under the same conditions, without a check.
+under the same conditions, without a check. Earlier builds could leave a flow
+paused by a version that had been replaced. Basal turns it on again at the next
+start, or when it ends the checks for that version, unless a person keeps it off.
 Explicit enable clears the pause and permits the
 deferred call to retry; a fresh grant refusal can pause it again. Restoring
 access is an operator action outside basal, currently `ck-plexus-admin grant …`.
@@ -1885,8 +1898,12 @@ names on each item.
   approved on the source arrives disabled with `disabled_by: "move"` and waits
   until this computer approves it. Basal then restores the source's enable state,
   so a person's own stop stays, and the schedule's `missed` policy covers the
-  time the move took. Basal looks at the waiting flows after activation, at
-  startup, when local approval or the installed packages change, and when a
+  time the move took. A flow that waited here for more than 7 days goes on from now
+  instead, without a run for the times before. An instance that runs only once is
+  treated as after a computer was off: a time at most 7 days past still runs, and an
+  instance whose time is further past expires at once
+  (`flow_instance_expired`), also while it still waits. Basal looks at the
+  waiting flows after activation, at startup, when local approval or the installed packages change, and when a
   freeze or archive ends. It also looks at a flow again when a card that the flow
   waited for ends, for example the declined card of a newer version. No approval
   lookup goes to prefrontal.
@@ -1933,8 +1950,10 @@ names on each item.
   often pass by themselves. It is also held back while prefrontal doesn't provide
   `flow-owner-cards/v1`. A start of
   basal begins these ten minutes anew. After that, basal sends what still waits.
-  If prefrontal still can't read it, the agent isn't told about this arrival, also
-  not after a later update of prefrontal, and the log says so. Basal notes in the
+  If prefrontal still can't read it, the arrival stays untold for up to 7 days: basal
+  looks again at each start and whenever the daemon's list of modules changes, so
+  an update of prefrontal in that time brings the message. After them the agent
+  isn't told about this arrival any more, and the log says so. Basal notes in the
   waiting rows, in the transaction that queues the message, that the agent was
   told, so a restart neither loses nor repeats it. Nothing more is sent about the
   arrival, whatever changes later. An agent that is frozen or archived isn't told

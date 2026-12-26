@@ -399,7 +399,8 @@ codes are unchanged. A success has neither `isError` nor
 The text of every reply stays within the tool-provider contract's
 model-visible limits: 51,200 bytes and 2,000 lines, console output included.
 Size alone never makes a program fail. A run whose text needs more is
-`completed`, and its first reply shows part of it:
+`completed`, its first reply shows part of it, and the rest of a value of up to
+1 MB can be read afterwards:
 
 ```text
 completed · 812 ms · 3 calls · person wait 0 ms
@@ -446,7 +447,7 @@ is refused with `invalid_request`.
 A call pinned to an earlier definition of the tool still runs, but its caller
 may not know `run_id`. Its line ends with `Return less to see it whole.`
 
-A return value over 1 MiB of JSON is not kept. The run is `completed` all the
+The limit is 1 MB, exactly 1 MiB (1,048,576 bytes): a return value over 1 MiB of JSON is not kept. The run is `completed` all the
 same, and the line under the status says `The program finished and its tool
 calls ran. Its result has 2,955,615 bytes; results over 1 MiB are not kept, so
 return less to see it.` Reading on gives the same sentence and the console
@@ -493,7 +494,7 @@ what the program reads:
 
 | The provider says | What the program gets |
 | --- | --- |
-| The call never ran | An error with `code: "person_not_answered"` and outcome `withdrawn` |
+| The call never ran | An error with `code: "person_not_answered"` and outcome `withdrawn`; its message says that the 10 minutes are used up |
 | The call was done after all | Its result |
 | It can't say | An error with `code: "outcome_unknown"`: look before calling again |
 
