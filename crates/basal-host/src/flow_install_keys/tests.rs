@@ -125,7 +125,7 @@ fn flow_install_status_replays_every_vault_sample() {
             },
             &identity
         ),
-        Err(WireError::NeverSent(_))
+        Err(WireError::Refused { code, .. }) if code == UNSUPPORTED
     ));
 }
 
