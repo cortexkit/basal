@@ -61,7 +61,6 @@ pub fn columns() -> String {
         "f.state='enabled',f.approved_version IS NOT NULL,f.removed,f.removed_by,
          COALESCE(f.agent_retirement,CASE WHEN f.disabled_reason='agent_retired' THEN '{{}}' END),
          f.disabled_by,f.package IS NOT NULL,
-         EXISTS(SELECT 1 FROM template_instances i WHERE i.flow_id=f.flow_id),
          (SELECT i.expires_at FROM template_instances i WHERE i.flow_id=f.flow_id),
          {},{away}",
         persona_off::instance_is_off_sql()
@@ -71,6 +70,9 @@ pub fn columns() -> String {
 impl FlowFacts {
     /// Reads [`columns`], the first of which is the row's column `first`.
     pub fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        // The stored end is never NULL. Only a missing instance has no row;
+        // an ongoing instance has a stored end but no deadline.
+        let stored_end = row.get::<_, Option<i64>>(first + 7)?;
         Ok(Self {
             enabled: row.get(first)?,
             approved: row.get(first + 1)?,
@@ -79,12 +81,10 @@ impl FlowFacts {
             retirement: row.get(first + 4)?,
             disabled_by: row.get(first + 5)?,
             is_copy: row.get(first + 6)?,
-            is_instance: row.get(first + 7)?,
-            expires_at: row
-                .get::<_, Option<i64>>(first + 8)?
-                .and_then(crate::templates::instance_deadline),
-            persona_off: row.get(first + 9)?,
-            away: row.get(first + 10)?,
+            is_instance: stored_end.is_some(),
+            expires_at: stored_end.and_then(crate::templates::instance_deadline),
+            persona_off: row.get(first + 8)?,
+            away: row.get(first + 9)?,
         })
     }
 
