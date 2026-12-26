@@ -564,9 +564,9 @@ exec cat -- "$4"
                 digest = hashlib.sha256(archive.read_bytes()).hexdigest()
                 archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
 
-    def assemble(self, output, *, dry_run=False, publish_windows=False, macos_app=False):
+    def assemble(self, output, *, macos_app=False):
         assets.assemble(argparse.Namespace(directory=self.built, output=output, revision=REVISION,
-                                            dry_run=dry_run, publish_windows=publish_windows, macos_app=macos_app))
+                                           macos_app=macos_app))
 
     def test_assembly_takes_the_app_only_when_chosen_and_keeps_the_manifest(self):
         self.make_inventory()
@@ -587,29 +587,79 @@ exec cat -- "$4"
                          (self.root / "app/release-manifest.json").read_text())
         self.assertEqual((self.root / "app/ck-basal-darwin-arm64.zip").read_bytes(), archive.read_bytes())
 
-    def test_windows_assets_are_published_only_for_rehearsals_or_with_ci_approval(self):
+    def test_assembly_needs_a_core_floor_and_takes_all_five_targets(self):
         self.make_inventory()
-        dry = self.root / "dry"
         release = self.root / "release"
-        approved = self.root / "approved"
         with patch.dict(os.environ, {"BASAL_REQUIRES_CORE": ""}):
             with self.assertRaisesRegex(ValueError, "BASAL_REQUIRES_CORE must be set"):
                 self.assemble(release)
-            self.assemble(dry, dry_run=True)
+        self.assertFalse(release.exists())
         with patch.dict(os.environ, {"BASAL_REQUIRES_CORE": "1.2.3"}):
             self.assemble(release)
-            self.assemble(approved, publish_windows=True)
-        manifest = {"binaries": {"ck-basal": {"reports": REVISION},
-                                 "ck-basal-worker": {"reports": None}},
-                    "stores": {"store.db": assets.store_schema()}}
-        self.assertEqual(json.loads((dry / "release-manifest.json").read_text()), manifest)
-        self.assertEqual(json.loads((release / "release-manifest.json").read_text()),
-                         {**manifest, "requires_core": "1.2.3"})
-        for output, targets in ((dry, TARGETS), (release, UNIX_TARGETS), (approved, TARGETS)):
-            with self.subTest(output=output.name):
-                expected = {f"{binary}-{target}.zip{suffix}"
-                            for binary in BINARIES for target in targets for suffix in ("", ".sha256")}
-                self.assertEqual({p.name for p in output.glob("*.zip*")}, expected)
+        self.assertEqual(json.loads((release / "release-manifest.json").read_text()), {
+            "binaries": {"ck-basal": {"reports": REVISION}, "ck-basal-worker": {"reports": None}},
+            "stores": {"store.db": assets.store_schema()},
+            "requires_core": "1.2.3",
+        })
+        expected = {f"{binary}-{target}.zip{suffix}"
+                    for binary in BINARIES for target in TARGETS for suffix in ("", ".sha256")}
+        self.assertEqual({p.name for p in release.glob("*.zip*")}, expected)
+
+    def test_a_tag_publishes_a_finished_folder_only_whole_and_unchanged(self):
+        self.make_inventory()
+        release = self.root / "release"
+        check = argparse.Namespace(directory=release, revision=REVISION)
+        with patch.dict(os.environ, {"BASAL_REQUIRES_CORE": "1.2.3"}):
+            self.assemble(release)
+            assets.check_release(check)
+            for name, contents, error in (
+                ("ck-basal-linux-x64.zip", b"another build", "checksum does not match the ZIP"),
+                ("ck-basal-linux-x64.zip", None, "wrong asset inventory: missing"),
+                ("extra.txt", b"", "unexpected \\['extra.txt'\\]"),
+                ("module-basal.md", b"another page", "differs from"),
+                ("module-basal.md.sha256", b"wrong", "checksum does not match the page"),
+                ("release-manifest.json", b"{}", "isn't the manifest of"),
+            ):
+                with self.subTest(name=name, removed=contents is None):
+                    path = release / name
+                    original = path.read_bytes() if path.exists() else None
+                    path.unlink() if contents is None else path.write_bytes(contents)
+                    with self.assertRaisesRegex(ValueError, error):
+                        assets.check_release(check)
+                    path.unlink() if original is None else path.write_bytes(original)
+            assets.check_release(check)
+            with self.assertRaisesRegex(ValueError, "isn't the manifest of"):
+                assets.check_release(argparse.Namespace(directory=release, revision="b" * 40))
+
+    def test_a_tag_takes_the_one_manual_run_of_its_commit(self):
+        def tested(*runs):
+            """Each run is (id, commit, expired, event, conclusion, workflow)."""
+            answers = {"repos/o/r/actions/artifacts?name=release-assets&per_page=100": {"artifacts": [
+                {"expired": expired, "workflow_run": {"id": run, "head_sha": sha}}
+                for run, sha, expired, *_ in runs]}}
+            for run, _, _, event, conclusion, workflow in runs:
+                answers[f"repos/o/r/actions/runs/{run}"] = {
+                    "event": event, "conclusion": conclusion, "path": f".github/workflows/{workflow}@refs/heads/main"}
+            with patch.object(assets, "github", answers.__getitem__), \
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}), \
+                    patch("builtins.print") as printed:
+                assets.tested_run(argparse.Namespace(revision=REVISION))
+            return printed.call_args.args[0]
+
+        good = (1, REVISION, False, "workflow_dispatch", "success", "release.yml")
+        others = (
+            (2, "b" * 40, False, "workflow_dispatch", "success", "release.yml"),
+            (3, REVISION, True, "workflow_dispatch", "success", "release.yml"),
+            (4, REVISION, False, "push", "success", "release.yml"),
+            (5, REVISION, False, "workflow_dispatch", "failure", "release.yml"),
+            (6, REVISION, False, "workflow_dispatch", "success", "ci.yml"),
+        )
+        self.assertEqual(tested(good, *others), 1)
+        for other in others:
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, "no finished run made packages"):
+                tested(other)
+        with self.assertRaisesRegex(ValueError, r"runs \[1, 7\] all made packages"):
+            tested(good, (7, *good[1:]))
 
     def test_the_store_version_is_the_newest_migration(self):
         schema = self.root / "schema.rs"
@@ -633,7 +683,7 @@ exec cat -- "$4"
         digest = hashlib.sha256(page.read_bytes()).hexdigest()
         self.assertEqual((output / "module-basal.md.sha256").read_text(), f"{digest}  module-basal.md\n")
 
-    def test_assembly_refuses_corrupt_windows_archive_even_when_withheld(self):
+    def test_assembly_refuses_a_corrupt_windows_archive(self):
         self.make_inventory()
         for target in WINDOWS_TARGETS:
             with self.subTest(target=target), patch.dict(os.environ, {"BASAL_REQUIRES_CORE": "1.2.3"}):
@@ -771,6 +821,17 @@ esac
         self.assertRegex(text, r"(?m)^      macos_app:\n(?:        .*\n)*        default: false\n")
         self.assertRegex(text, r"(?m)^  BASAL_MACOS_APP: (?:true|false)$")
 
+    def test_a_tag_builds_nothing_and_a_rehearsal_publishes_nothing(self):
+        text = WORKFLOW.read_text()
+        jobs = dict(re.findall(r"(?ms)^  (\w+):\n    name: [^\n]*\n(.*?)(?=^  \w+:\n|\Z)", text[text.index("\njobs:"):]))
+        self.assertEqual(list(jobs), ["verify", "build", "assemble", "publish"])
+        self.assertIn("    if: github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing\n", jobs["build"])
+        self.assertIn("    needs: [verify, build]\n", jobs["assemble"])
+        tag = "github.event_name == 'push' && github.ref_type == 'tag'"
+        self.assertIn(f"    if: {tag} || inputs.rehearse_publishing\n    needs: verify\n", jobs["publish"])
+        self.assertIn(f"        if: {tag}\n", self.step("Upload to a draft, verify remote bytes, then publish"))
+        self.assertEqual(text.count("gh release create"), 1)
+
     def test_the_verifying_steps_ask_for_the_app_only_with_the_switch(self):
         record = '#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS"\n'
         self.tool("python", record)
@@ -781,8 +842,8 @@ esac
              ["script/release/assets.py", "verify-target", "target/release-assets", "darwin-arm64", VERSION, REVISION,
               "notices"]),
             ("Verify inventory, checksums and manifest inputs",
-             {"GITHUB_EVENT_NAME": "push", "BASAL_PUBLISH_WINDOWS": "true"},
-             ["script/release/assets.py", "assemble", "built-assets", "release-assets", REVISION, "--publish-windows"]),
+             {},
+             ["script/release/assets.py", "assemble", "built-assets", "release-assets", REVISION]),
         ):
             for macos_app, extra in (("false", []), ("true", ["--macos-app"])):
                 with self.subTest(step=name, macos_app=macos_app):

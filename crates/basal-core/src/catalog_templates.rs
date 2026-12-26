@@ -113,7 +113,7 @@ pub(crate) fn not_installed(template: &str) -> String {
             " A person can install it from the CortexKit Catalog.".to_owned()
         }
         Some((scope, item)) if !item.contains('_') => format!(
-            " It comes with the package @{scope}/{item}, which a person can install from the CortexKit Catalog."
+            " If the CortexKit Catalog has it, it's the package @{scope}/{item}, which a person can install there."
         ),
         _ => String::new(),
     };

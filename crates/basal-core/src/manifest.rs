@@ -620,11 +620,11 @@ impl std::fmt::Display for ManifestError {
         match self {
             Self::ExplanationRequired => write!(
                 f,
-                "add `explanation`: one to a few sentences, in plain words, saying what this flow watches, who it wakes and when, what it reads or writes, and why it exists. The operator reads it on the approval card."
+                "add `explanation` to the manifest: one to a few sentences, in plain words, saying what this flow watches, who it wakes and when, what it reads or writes, and why it exists. The operator reads it on the approval card."
             ),
             Self::ChangesRequired => write!(
                 f,
-                "add `changes`: in plain words, say what this version changes from the previous one, and why. The operator reads it as What changed on the approval card."
+                "add `changes` to the manifest: in plain words, say what this version changes from the previous one, and why. The operator reads it as What changed on the approval card."
             ),
             Self::ApprovalTextTooLong { field, bytes, cap } => {
                 write!(f, "{field}: {bytes} bytes exceeds the approval card limit of {cap}")

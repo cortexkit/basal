@@ -451,7 +451,6 @@ dependencies = [
  "basal-launch",
  "basal-proto",
  "basal-testkit",
- "blake3",
  "cortexkit-llm-tools",
  "cortexkit-test-support",
  "jiff",
