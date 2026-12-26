@@ -603,7 +603,7 @@ fn a_start_cut_before_its_one_commit_leaves_a_scope_that_can_be_closed() {
     assert_eq!(opened, None, "the start made a commit of its own for it");
     assert_eq!(f.recorded("one").1, None);
 
-    super::super::scope::close(&f.store.store, &f.core, "one").unwrap();
+    super::super::scope::close(&f.store.store, &f.core, "one", f.clock.now_ms()).unwrap();
     let opens = f.core.opens.lock().unwrap();
     assert_eq!(opens.len(), 2);
     assert_eq!(opens[0], opens[1]);

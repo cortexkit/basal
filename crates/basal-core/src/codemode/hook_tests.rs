@@ -419,47 +419,54 @@ fn a_check_can_lower_a_dollar_cap_and_never_lift_it() {
     }
 }
 
+/// A program that made one call to a model tool whose answer, for $0.07, a
+/// check is being asked about.
+fn priced_answer_in_check() -> (Fixture, Ask) {
+    let f = Fixture::new();
+    f.catalog.set_op(
+        "provider",
+        "read",
+        OpDecl {
+            kind: Some(OpKind::Query),
+            cause_echo: false,
+            shell_capable: false,
+        },
+    );
+    f.catalog.set_tool_contract(
+        "provider",
+        "read",
+        json!({"capabilities":[cortexkit_llm_tools::classify::TAG]}),
+    );
+    f.host.content_results.store(true, Ordering::SeqCst);
+    let asked = f.checked_by(json!([item("rules", json!([after("refuse", true)]))]));
+    let vectors: Value = parse(cortexkit_llm_tools::vectors::CLASSIFY).unwrap();
+    let mut input = vectors["valid_requests"][0]["value"].clone();
+    input["max_cost_usd"] = json!(0.20);
+    f.start(
+        &[(
+            "llm_classify",
+            "provider",
+            "read",
+            cortexkit_llm_tools::classify::input_schema(),
+        )],
+        Limits::default(),
+        100_000,
+    );
+    f.parent.recv_timeout(TIMEOUT).unwrap();
+    f.issue(0, "llm_classify", input);
+    f.attempt()
+        .reply
+        .send(Ok(text_result("yes", json!({"cost_usd":0.07}))))
+        .unwrap();
+    let ask = next(&asked);
+    (f, ask)
+}
+
 /// The money a call cost is charged also when its answer is withheld.
 #[test]
 fn a_withheld_answer_is_charged() {
     for unavailable in [false, true] {
-        let f = Fixture::new();
-        f.catalog.set_op(
-            "provider",
-            "read",
-            OpDecl {
-                kind: Some(OpKind::Query),
-                cause_echo: false,
-                shell_capable: false,
-            },
-        );
-        f.catalog.set_tool_contract(
-            "provider",
-            "read",
-            json!({"capabilities":[cortexkit_llm_tools::classify::TAG]}),
-        );
-        f.host.content_results.store(true, Ordering::SeqCst);
-        let asked = f.checked_by(json!([item("rules", json!([after("refuse", true)]))]));
-        let vectors: Value = parse(cortexkit_llm_tools::vectors::CLASSIFY).unwrap();
-        let mut input = vectors["valid_requests"][0]["value"].clone();
-        input["max_cost_usd"] = json!(0.20);
-        f.start(
-            &[(
-                "llm_classify",
-                "provider",
-                "read",
-                cortexkit_llm_tools::classify::input_schema(),
-            )],
-            Limits::default(),
-            100_000,
-        );
-        f.parent.recv_timeout(TIMEOUT).unwrap();
-        f.issue(0, "llm_classify", input);
-        f.attempt()
-            .reply
-            .send(Ok(text_result("yes", json!({"cost_usd":0.07}))))
-            .unwrap();
-        let ask = next(&asked);
+        let (f, ask) = priced_answer_in_check();
         if unavailable {
             drop(ask);
         } else {
@@ -940,6 +947,24 @@ fn a_run_that_ends_while_an_answer_is_checked_leaves_the_call_unknown() {
     assert_eq!(result["calls"][0]["outcome"], "outcome_unknown");
     assert_eq!(result["status"], "completed");
     ask.pass();
+}
+
+/// Nobody has checked the answer, so it is not said how the call went. What it
+/// cost is known all the same.
+#[test]
+fn a_run_that_ends_while_a_priced_answer_is_checked_still_pays_its_price() {
+    for restart in [false, true] {
+        let (f, ask) = priced_answer_in_check();
+        if restart {
+            f.supervisor.stop_for_restart();
+        } else {
+            f.supervisor.cancel("r").unwrap();
+        }
+        let result = f.terminal();
+        assert_eq!(result["calls"][0]["outcome"], "outcome_unknown");
+        assert_eq!(result["budgets"]["model_cost_usd"]["spent"], 0.07);
+        ask.pass();
+    }
 }
 
 #[test]
