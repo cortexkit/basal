@@ -12,12 +12,15 @@ use super::{CallState, State};
 
 #[cfg(test)]
 thread_local! {
-    /// Call records the driver looked at on this thread, so that a test can
-    /// show that a step's work does not grow with the run's history.
+    /// Call records looked up through [`visited`] on this thread, so that a
+    /// test can show that these lookups do not grow with the run's history.
     pub(crate) static CALLS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Every place where the driver looks at call records passes them through here.
+/// The lookups of single calls in the activation loop, in preparation and in a
+/// release pass their call through here. Code that walks all calls, such as the
+/// accounting of each new call, does not, so a count of these lookups says
+/// nothing about it.
 pub(crate) fn visited(call: &CallState) -> &CallState {
     #[cfg(test)]
     CALLS_VISITED.with(|visited| visited.set(visited.get() + 1));

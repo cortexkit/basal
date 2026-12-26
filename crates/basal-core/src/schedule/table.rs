@@ -9,6 +9,8 @@
 //! install path calls them in the transactions that approve, disable and
 //! enable the flow.
 
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::Timestamp;
@@ -100,14 +102,46 @@ impl ScheduleRow {
     }
 }
 
-/// How many schedules this process has started, in any store. A schedule can
-/// start without a write to its flow, and SQLite's update hook is silent for a
-/// `WITHOUT ROWID` table like this one, so whoever keeps something that depends
-/// on which schedules run compares this number.
-static STARTED: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// The count of the store that this thread is writing to.
+    static STARTS: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
+}
 
-pub(crate) fn started() -> u64 {
-    STARTED.load(Ordering::Relaxed)
+/// How many schedules were started in one store since it was opened. A schedule
+/// can start without a write to its flow, and SQLite's update hook is silent for
+/// a `WITHOUT ROWID` table like this one, so whoever keeps something that
+/// depends on which schedules run compares this number.
+#[derive(Default)]
+pub(crate) struct Starts(Arc<AtomicU64>);
+
+impl Starts {
+    pub(crate) fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Counts here the schedules that this thread starts until the returned
+    /// value is dropped. The functions of this module get only a transaction,
+    /// which doesn't say which store it belongs to.
+    pub(crate) fn during_write(&self) -> CountingStarts {
+        CountingStarts(STARTS.replace(Some(self.0.clone())))
+    }
+}
+
+/// Holds what [`Starts::during_write`] replaced.
+pub(crate) struct CountingStarts(Option<Arc<AtomicU64>>);
+
+impl Drop for CountingStarts {
+    fn drop(&mut self) {
+        STARTS.set(self.0.take());
+    }
+}
+
+fn note_start() {
+    STARTS.with_borrow(|starts| {
+        if let Some(starts) = starts {
+            starts.fetch_add(1, Ordering::Relaxed);
+        }
+    });
 }
 
 /// What an approval did.
@@ -282,7 +316,7 @@ fn approve_inner(
                 to_ms(now)
             ],
         )?;
-        STARTED.fetch_add(1, Ordering::Relaxed);
+        note_start();
         return Ok(Approval::Created);
     };
 
@@ -370,7 +404,7 @@ pub fn enable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
             to_ms(now)
         ],
     )?;
-    STARTED.fetch_add(1, Ordering::Relaxed);
+    note_start();
     Ok(true)
 }
 

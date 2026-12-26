@@ -57,3 +57,5 @@ cortexkit-llm-tools = { workspace = true, features = ["test-vectors"] }
 # The recorded answers and subscriptions of the contract, which the asking of
 # checks is tested against.
 cortexkit-role-step-transform-provider = { workspace = true, features = ["test-vectors"] }
+# A test counts each read of a column with a function of its own.
+rusqlite = { workspace = true, features = ["functions"] }

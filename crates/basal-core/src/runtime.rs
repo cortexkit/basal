@@ -498,6 +498,10 @@ impl Runtime {
                 store.clone(),
             )
             .map_err(|e| CoreError::Store(e.to_string()))?;
+        // Not before the log is open: a log with a run number that this store
+        // has yet to give out shows that the store was restored, and a raised
+        // counter would hide that.
+        crate::run_admission::raise_sequence_above_queue(&store)?;
         let log = Arc::new(writer);
         let budgets = crate::run_driver::Budgets {
             dispatch_window_ms: i64::try_from(config.rate.window.as_millis())

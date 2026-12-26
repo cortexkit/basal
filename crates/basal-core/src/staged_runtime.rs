@@ -451,7 +451,13 @@ impl run_driver::Services for Services {
     fn install(&self, live: &LiveRun) -> Result<Gate> {
         self.runtime()?.check_install_gate(live)
     }
-    fn prepare(&self, live: &LiveRun, call: &HostCall, view: &PrepareView) -> Result<Prepared> {
+    fn prepare(
+        &self,
+        live: &LiveRun,
+        call: &HostCall,
+        view: &PrepareView,
+        budgets: &run_driver::Budgets,
+    ) -> Result<Prepared> {
         let rt = self.runtime()?;
         if let Some(reason) = rt.store().read(|c| {
             if crate::run_removal::removed(c, live)? {
@@ -699,7 +705,6 @@ impl run_driver::Services for Services {
         let mut cost_micros = 0;
         if prepared.classify_cost {
             let hosts = rt.shared.staged_hosts.as_ref().unwrap();
-            let budgets = hosts.budgets_for(&live.run_id)?;
             // Whole microdollars, converted as `accounting::check` does. In
             // floating point 0.10 - 0.09 is a little more than 0.01, and the
             // check would refuse a reservation of all that seems left.
@@ -820,13 +825,7 @@ impl run_driver::Services for Services {
             }
             _ => {
                 let now = self.now_ms();
-                let mut budgets = rt
-                    .shared
-                    .staged_hosts
-                    .as_ref()
-                    .unwrap()
-                    .budgets_for(&live.run_id)?;
-                budgets.dispatch_window_ms = i64::try_from(rt.config.rate.window.as_millis())
+                let window_ms = i64::try_from(rt.config.rate.window.as_millis())
                     .map_err(|_| CoreError::Invalid("invalid rate window".into()))?;
                 let reservation = prepared
                     .classify_cost
@@ -849,8 +848,7 @@ impl run_driver::Services for Services {
                     frozen_request: prepared.request.unwrap_or_else(|| call.args.clone()),
                     attempts: 1,
                     dispatch_count_window: Some(DispatchCount {
-                        window_start: now.div_euclid(budgets.dispatch_window_ms)
-                            * budgets.dispatch_window_ms,
+                        window_start: now.div_euclid(window_ms) * window_ms,
                         count: 1,
                     }),
                     audit_at: now,

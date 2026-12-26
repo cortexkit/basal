@@ -1778,12 +1778,22 @@ unsupported. Exclude it from OS-level backups and the ENGRAM backup catalog.
 Back up the SQLite store using its supported backup procedure instead. A SQLite
 restore can leave the log missing, foreign, older or newer than the store. Basal
 then reinitializes the log once and marks previously live runs `history_lost`.
+It sees that the log is newer by a file the store doesn't know, or by a run whose
+number the store has yet to give out.
 A repeated boot must not advance the epoch again. A corrupt retained segment or
 broken link chain is a startup failure, not permission to discard evidence:
 preserve the files and investigate the operator diagnostic. `ck doctor` reports
 it as `run_log.damaged` and names the folder and the file. With basal stopped
 (`ck module stop basal`), move `run-log/` aside and keep it; the next start
 treats the log as missing.
+
+**After a restore, automations may do again what they did since the backup.** The
+restored store doesn't know which scheduled times and events were already handled
+after the backup was made, and basal can't work it out from the log. Such a run
+is a new one with new idempotency keys, so a service or file it writes to sees a
+second write, which can also overwrite a change made in between. Before you start
+basal on a restored store, consider what each automation has done since the
+backup.
 
 ### Resolving history_lost
 
