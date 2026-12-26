@@ -840,6 +840,120 @@ fn keeping_a_flow_disabled_is_the_persons_own_stop() {
     }
 }
 
+/// An earlier build kept the pause when a new version was approved, and also
+/// paused a flow for what a run of the replaced version was refused.
+fn paused_for_the_replaced_version(state: &str) -> Fixture {
+    let f = Fixture::new("old-agent");
+    f.approve("old-agent", json!([]));
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET state='disabled',disabled_by='basal',disabled_reason='grant_lost',disabled_at=0",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,revision,state,next_poll_at,lost_at)
+                 VALUES('flow','plexus','g1','label',1,'run',1,2,?1,0,0)",
+                [state],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        f.rt.flow("flow").unwrap().unwrap().approved_version,
+        Some(2)
+    );
+    f
+}
+
+#[test]
+fn a_flow_that_an_earlier_build_paused_for_a_replaced_version_goes_on() {
+    let enabled = |f: &Fixture| f.rt.flow("flow").unwrap().unwrap().enabled;
+    // An earlier build had ended the checks. The start turns the flow on.
+    let f = paused_for_the_replaced_version("cleared");
+    f.rt.resume_replaced_versions_after_update().unwrap();
+    assert!(enabled(&f));
+    let writes = f.rt.store().write_transactions_for_test();
+    f.rt.resume_replaced_versions_after_update().unwrap();
+    assert_eq!(f.rt.store().write_transactions_for_test(), writes);
+
+    // The pass that ends the checks for the replaced version does the same.
+    let f = paused_for_the_replaced_version("polling");
+    assert_eq!(f.rt.poll_lost_grants().unwrap(), 0);
+    assert!(enabled(&f));
+    assert_eq!(f.rt.grant_losses().unwrap()[0].state, "cleared");
+}
+
+#[test]
+fn a_flow_that_something_else_keeps_off_stays_off_after_an_update() {
+    for change in [
+        "UPDATE flows SET disabled_by='operator:op'",
+        "UPDATE flows SET disabled_reason='rate'",
+        "UPDATE flows SET removed=1",
+        "UPDATE flow_grant_losses SET state='stopped'",
+        "INSERT INTO agent_move_holds(agent_id,kind,cut_id,at) VALUES('old-agent','frozen','cut',1)",
+        "INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at)
+         VALUES('flow','plexus','g2','label',1,'run-2',2,'polling',30000,0)",
+    ] {
+        for state in ["cleared", "polling"] {
+            let f = paused_for_the_replaced_version(state);
+            f.rt.store()
+                .write(|tx| Ok(tx.execute_batch(change)?))
+                .unwrap();
+            f.rt.resume_replaced_versions_after_update().unwrap();
+            f.rt.poll_lost_grants().unwrap();
+            assert!(
+                !f.rt.flow("flow").unwrap().unwrap().enabled,
+                "{state}: {change}"
+            );
+        }
+    }
+}
+
+/// The start as a whole: the answer "Keep disabled" that an earlier build took
+/// counts first.
+#[test]
+fn a_start_after_an_update_turns_on_what_nobody_wanted_off() {
+    for kept_off in [false, true] {
+        let mut f = paused_for_the_replaced_version("cleared");
+        if kept_off {
+            f.rt.store()
+                .write(|tx| {
+                    tx.execute("UPDATE flow_grant_losses SET state='stopped'", [])?;
+                    tx.execute(
+                        "INSERT INTO decision_cards(dedup_key,kind,flow_id,version,run_id,instance,card,state,created_at,answered_at)
+                         VALUES(?1,'grant_lost','flow',1,'run',1,'{}','declined',0,0)",
+                        [crate::decisions::grant_lost_key("flow", "plexus", "g1")],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let config = f.rt.config().clone();
+        f.rt.stop_for_recovery();
+        let mut scratch = Fixture::new("old-agent");
+        std::mem::swap(&mut scratch.rt, &mut f.rt);
+        drop(scratch);
+        f.rt = Runtime::new(
+            Arc::new(
+                Store::open(f.dir.join("store.sqlite"), crate::Durability::throwaway()).unwrap(),
+            ),
+            f.host.clone(),
+            Arc::new(MockCatalog::standard()),
+            Arc::new(crate::NoHooks),
+            None,
+            config,
+        )
+        .expect("runtime startup");
+        let flow = f.rt.flow("flow").unwrap().unwrap();
+        assert_eq!(flow.enabled, !kept_off);
+        assert_eq!(
+            flow.disabled_by.as_deref(),
+            kept_off.then_some("operator:operator")
+        );
+    }
+}
+
 /// An earlier build only ended the checks for the permission at this answer. The
 /// next start makes the person's stop of it.
 #[test]

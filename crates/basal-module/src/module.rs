@@ -331,6 +331,12 @@ impl Module {
         // That check wakes this worker for each flow that still waits.
         let moved_flow_worker = crate::ops::moved_flows::Worker::start(install_filer.clone());
         engine.stage_moved_flows(moved_flow_worker.sender());
+        if let Some(wake) = moved_flow_worker.sender() {
+            hosts.host.on_catalog_change(Arc::new(move || {
+                // A full channel holds a wake that the worker hasn't taken yet.
+                let _ = wake.try_send(());
+            }));
+        }
         let agent_data = crate::agent_data::AgentData::new(
             Arc::new(basal_host::door::TransportDoor(hosts.transport.clone())),
             hosts.transport.clone(),

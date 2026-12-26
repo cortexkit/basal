@@ -6,7 +6,9 @@
 //! approved already. Both ways ask other modules, so they can't run on the
 //! engine's own loop. The store says what is still to do (see
 //! [`basal_core::agent_move::waiting`]), so a stop at any point loses nothing: the
-//! next start looks at every waiting flow again.
+//! next start looks at every waiting flow again. A change of the daemon's list of
+//! modules wakes the worker too, because it may be prefrontal's update, after
+//! which prefrontal can read the message about an arrival.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -175,8 +177,8 @@ impl Looks {
     }
 
     /// Sends one message about each arrival of which every flow has been looked at
-    /// and at least one still waits. Returns when to try again to send those that
-    /// are held back.
+    /// and at least one still waits. Returns when to look again at those that are
+    /// held back.
     fn tell(&mut self, filer: &InstallFiler) -> basal_core::Result<Option<Instant>> {
         let arrivals = filer.rt.untold_arrivals()?;
         self.held_back.retain(|(agent, id), _| {
@@ -198,7 +200,12 @@ impl Looks {
                     continue;
                 }
             }
-            filer.rt.tell_of_arrival(&arrival, readable)?;
+            // As long as nobody can read about the arrival, a start and each
+            // change of the daemon's list of modules lead here again.
+            if let Some(left) = filer.rt.tell_of_arrival(&arrival, readable)? {
+                let until = Instant::now() + Duration::from_millis(left);
+                next = Some(next.map_or(until, |next: Instant| next.min(until)));
+            }
         }
         Ok(next)
     }

@@ -156,6 +156,36 @@ fn a_moved_flow_goes_on_by_itself_where_the_settings_allow_it() {
     assert_eq!(runs.new_runs().len(), 1);
 }
 
+/// Released builds neither asked for this computer's approval nor told anybody. The
+/// update that does so can come weeks after the move.
+#[test]
+fn a_moved_flow_that_waited_for_weeks_goes_on_from_the_start_that_asks() {
+    let (door, a, b) = two("own-weeks");
+    wrote(&a, &own_manifest("own-hourly", hourly()));
+    settings(&b, InstallMode::Allow);
+    moved(&door, &a, &b, CUT);
+    b.exec(
+        "UPDATE agent_move_pending SET checked_at=1,last_check='not approved here',retry_at=NULL",
+    );
+    b.module
+        .rt
+        .config()
+        .clock
+        .advance(20 * 24 * HOUR + HOUR / 2);
+    // What every start does.
+    b.module.rt.recheck_moved_flows(None, None).unwrap();
+    b.module.engine.pass().unwrap();
+    wait_for("the flow is approved", || reasons(&b).is_empty());
+    assert_eq!(flow_state(&b, "own-hourly"), "enabled:-:1");
+    let runs = || {
+        let tick = b.module.rt.scheduler().unwrap().tick().unwrap();
+        tick.new_runs().len()
+    };
+    assert_eq!(runs(), 0, "nothing is made up for");
+    b.module.rt.config().clock.advance(HOUR);
+    assert_eq!(runs(), 1);
+}
+
 #[test]
 fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
     let (door, a, b) = two("own-asked");
@@ -535,5 +565,29 @@ fn a_message_waits_a_while_for_a_prefrontal_that_can_read_it() {
     assert!(messages(&b).is_empty());
     b.host.provide_core_capability(READS_CARDS);
     assert_eq!(pass(&b, TEN_MINUTES), None);
+    assert_eq!(messages(&b).len(), 1);
+}
+
+/// The person updates Basal first and prefrontal later. The daemon's new list of
+/// modules wakes the worker, however long it would have slept.
+#[test]
+fn a_message_goes_out_when_prefrontal_is_updated_later() {
+    let (door, a, b) = two("own-later");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("the card is filed", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+    // The ten minutes are over, and nobody can read the message.
+    let next = pass(&b, Duration::ZERO).unwrap();
+    assert!(next > Instant::now() + TEN_MINUTES, "it stays untold");
+    assert!(messages(&b).is_empty());
+    assert_eq!(b.module.rt.untold_arrivals().unwrap().len(), 1);
+
+    b.host.provide_core_capability(READS_CARDS);
+    wait_for("the message is queued", || messages(&b).len() == 1);
+    assert_eq!(pass(&b, Duration::ZERO), None);
     assert_eq!(messages(&b).len(), 1);
 }

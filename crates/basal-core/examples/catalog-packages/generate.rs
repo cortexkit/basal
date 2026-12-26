@@ -20,6 +20,8 @@ const BUILT_INS: [&str; 10] = [
     "daily-check-in",
     "mail-address",
 ];
+/// The page that names the Catalog version of each flow version.
+const PAGE: &str = "script/README.catalog-packages.md";
 pub const REPO_URL: &str = "https://github.com/cortexkit/basal";
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -39,18 +41,35 @@ impl<'a> VersionOverride<'a> {
         if !BUILT_INS.contains(&flow_name) {
             return Err(format!("unknown built-in flow: {flow_name}").into());
         }
-        let mut parts = semver.split('.');
-        if parts.clone().count() != 3
-            || !parts.all(|part| {
-                !part.is_empty()
-                    && (part.len() == 1 || !part.starts_with('0'))
-                    && part.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        {
+        if !is_semver(semver) {
             return Err(format!("expected a major.minor.patch version, got {semver}").into());
         }
         Ok(Self { flow_name, semver })
     }
+}
+
+fn is_semver(text: &str) -> bool {
+    let mut parts = text.split('.');
+    parts.clone().count() == 3
+        && parts.all(|part| {
+            !part.is_empty()
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+/// The Catalog version that the table on [`PAGE`] names for `version` of the flow
+/// with the Basal id `id`. Personas accept a package only within a range, so a
+/// number made up from the flow version could keep an update from ever arriving.
+fn catalog_version<'a>(page: &'a str, id: &str, version: u32) -> Option<&'a str> {
+    page.lines().find_map(|line| {
+        let mut cells = line
+            .strip_prefix('|')?
+            .split('|')
+            .map(|cell| cell.trim().trim_matches('`'));
+        let found = cells.next()? == id && cells.next()? == version.to_string();
+        cells.next().filter(|cell| found && is_semver(cell))
+    })
 }
 
 pub fn root() -> PathBuf {
@@ -100,6 +119,7 @@ impl Package {
     fn read(
         revision: &str,
         flow_name: &str,
+        page: &str,
         version_override: Option<VersionOverride<'_>>,
         read: &impl Fn(&str, &str) -> io::Result<Vec<u8>>,
     ) -> Result<Self> {
@@ -128,11 +148,17 @@ impl Package {
             .as_str()
             .ok_or_else(|| format!("{flow_name}: expected a title for the catalog"))?
             .to_owned();
+        let named = catalog_version(page, &id, version).ok_or_else(|| {
+            format!(
+                "{flow_name}: no Catalog version is written down for flow version {version}. \
+                 Write it into the table of {PAGE} and commit that page."
+            )
+        })?;
         flow["id"] = json!(id);
         let manifest = pretty_json(flow)?;
         let catalog_version = version_override
             .filter(|value| value.flow_name == flow_name)
-            .map_or_else(|| format!("{version}.0.0"), |value| value.semver.to_owned());
+            .map_or(named, |value| value.semver);
         // A computer without the capability skips the flow: no mail tool is
         // served there, or its Automations can't read a `$projects` bound.
         let capabilities: &[&str] = match flow_name {
@@ -177,8 +203,9 @@ pub fn generate(
     out: &Path,
     version: Option<VersionOverride<'_>>,
 ) -> Result<()> {
-    // Read both files from the same commit the source URL names, even in a dirty checkout.
-    generate_with_reader(revision, out, version, |flow_name, file| {
+    // Read everything from the same commit the source URL names, even in a dirty checkout.
+    let page = String::from_utf8(git(root, &["show", &format!("{revision}:{PAGE}")])?)?;
+    generate_with_reader(revision, out, &page, version, |flow_name, file| {
         git(
             root,
             &["show", &format!("{revision}:templates/{flow_name}/{file}")],
@@ -194,7 +221,8 @@ pub fn generate_from_worktree(
     out: &Path,
     version: Option<VersionOverride<'_>>,
 ) -> Result<()> {
-    generate_with_reader(revision, out, version, |flow_name, file| {
+    let page = fs::read_to_string(root.join(PAGE))?;
+    generate_with_reader(revision, out, &page, version, |flow_name, file| {
         fs::read(root.join("templates").join(flow_name).join(file))
     })
 }
@@ -202,6 +230,7 @@ pub fn generate_from_worktree(
 fn generate_with_reader(
     revision: &str,
     out: &Path,
+    page: &str,
     version: Option<VersionOverride<'_>>,
     read: impl Fn(&str, &str) -> io::Result<Vec<u8>>,
 ) -> Result<()> {
@@ -210,7 +239,7 @@ fn generate_with_reader(
     }
     let packages = BUILT_INS
         .into_iter()
-        .map(|flow_name| Package::read(revision, flow_name, version, &read))
+        .map(|flow_name| Package::read(revision, flow_name, page, version, &read))
         .collect::<Result<Vec<_>>>()?;
     fs::create_dir_all(out)?;
     for package in packages {

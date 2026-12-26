@@ -566,10 +566,12 @@ impl Runtime {
         rt.follow_zone_data()?;
         rt.raise_early_ends_after_update()?;
         rt.keep_disabled_after_update()?;
+        rt.resume_replaced_versions_after_update()?;
         rt.attach_host();
         rt.flush_staged_live_refusals()?;
         rt.flush_refusals()?;
         rt.shared.ready.store(true, Ordering::Release);
+        rt.start_owed_creations_after_update()?;
         Ok(rt)
     }
 

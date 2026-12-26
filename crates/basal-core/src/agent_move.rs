@@ -2128,19 +2128,89 @@ pub fn next_check_at(conn: &Connection) -> Result<Option<i64>> {
     )
 }
 
+/// How long after its arrival a flow still makes up for the times that passed
+/// while it waited here, and how long its agent is still told that it waits.
+pub(crate) const LONG_WAIT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+pub(crate) fn waited_long(since_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(since_ms) > LONG_WAIT_MS
+}
+
+/// The due time of the only run of a flow whose schedule fires once, while that
+/// run is still to come or owed.
+fn only_run_at(conn: &Connection, flow_id: &str) -> Result<Option<i64>> {
+    let Some(row) = crate::schedule::table::load(conn, flow_id)? else {
+        return Ok(None);
+    };
+    let once = matches!(row.compiled()?.when, crate::schedule::When::At { .. });
+    Ok(row
+        .next_due
+        .filter(|_| once)
+        .map(crate::schedule::table::to_ms))
+}
+
+/// Ends an instance now if it has waited long and the time of its only run is so
+/// long past that the run doesn't come any more. Otherwise the instance would
+/// stay without anything to do until its own end, and only then would its agent
+/// hear that it expired without a run.
+fn end_if_too_late(tx: &Transaction, flow_id: &str, since_ms: i64, now_ms: i64) -> Result<()> {
+    if !waited_long(since_ms, now_ms) {
+        return Ok(());
+    }
+    let at = match only_run_at(tx, flow_id) {
+        Ok(at) => at,
+        // One unreadable schedule must not fail the check of all the others.
+        Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => None,
+        Err(error) => return Err(error),
+    };
+    if at.is_some_and(|at| now_ms.saturating_sub(at) > crate::templates::LATE_RUN_MS) {
+        tx.execute(
+            &format!(
+                "UPDATE template_instances SET expires_at=?2 WHERE flow_id=?1 AND expires_at>?2 AND {}",
+                not_held("template_instances.flow_id")
+            ),
+            params![flow_id, now_ms],
+        )?;
+    }
+    Ok(())
+}
+
+/// Starts the stopped schedule of a flow that goes on after a move. It keeps the
+/// due time that it came with, so `missed` applies to the time the move took.
+/// After a long wait nobody expects those runs any more, so the schedule goes on
+/// from now. Only a run that comes once is still owed, as long as it would be
+/// after a computer was off.
+fn start_schedule(tx: &Transaction, flow_id: &str, since_ms: i64, now_ms: i64) -> Result<()> {
+    if waited_long(since_ms, now_ms)
+        && !only_run_at(tx, flow_id)?
+            .is_some_and(|at| now_ms.saturating_sub(at) <= crate::templates::LATE_RUN_MS)
+    {
+        let now = jiff::Timestamp::from_millisecond(now_ms)
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        crate::schedule::table::enable(tx, flow_id, now)?;
+        // No fire follows that would announce the new due time.
+        return crate::template_events::enqueue_rescheduled(tx, flow_id, now_ms);
+    }
+    tx.execute(
+        "UPDATE schedules SET state='active',updated_at=?2 WHERE flow_id=?1",
+        params![flow_id, now_ms],
+    )?;
+    Ok(())
+}
+
 /// A moved flow is approved here: put it back in the source's own enable
-/// state. A schedule keeps its moved next due time, so `missed` applies to
-/// the time the move took. Nothing changes when the flow isn't waiting, or
-/// when someone else has disabled or enabled it since it arrived.
+/// state, with its schedule as [`start_schedule`] says. Nothing changes when
+/// the flow isn't waiting, or when someone else has disabled or enabled it
+/// since it arrived.
 pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
-    let restore: Option<String> = tx
+    let waiting: Option<(String, i64)> = tx
         .query_row(
-            "SELECT restore FROM agent_move_pending WHERE flow_id=?1",
+            "SELECT restore,since FROM agent_move_pending WHERE flow_id=?1",
             [flow_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(restore) = restore else {
+    let Some((restore, since_ms)) = waiting else {
         return Ok(false);
     };
     tx.execute("DELETE FROM agent_move_pending WHERE flow_id=?1", [flow_id])?;
@@ -2160,11 +2230,15 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
             [flow_id],
         )?;
         // An instance that ended while it waited keeps its schedule stopped.
-        tx.execute(
-            "UPDATE schedules SET state='active',updated_at=?2 WHERE flow_id=?1
-               AND NOT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND removed=1)",
-            params![flow_id, now_ms],
-        )?;
+        if !crate::packages::removed(tx, flow_id)? {
+            end_if_too_late(tx, flow_id, since_ms, now_ms)?;
+            match start_schedule(tx, flow_id, since_ms, now_ms) {
+                // One unreadable schedule stays stopped. It must not fail the
+                // check of all the others.
+                Ok(()) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
     } else {
         tx.execute(
             "UPDATE flows SET disabled_by=?2,disabled_reason=?3,disabled_at=?4 WHERE flow_id=?1",
@@ -2187,7 +2261,8 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
 /// the source ran. The caller has checked that approval in this transaction
 /// and saved the version on the flow. Call this before replacing the
 /// schedule: due times that passed during the move are then owed under
-/// `missed`, as when any running instance changes version.
+/// `missed`, as when any running instance changes version, unless the instance
+/// waited too long (see [`start_schedule`]).
 ///
 /// `reopened` says the call also brings back a removed or expired instance.
 /// Its schedule then stays stopped for the caller to resume from now, so the
@@ -2400,6 +2475,7 @@ impl crate::Runtime {
                     }
                     report.approved.push(p.flow_id);
                 } else {
+                    end_if_too_late(tx, &p.flow_id, p.since_ms, now)?;
                     // Without `checked_at`, the flow is due for a look by the
                     // worker that asks for approvals. What the last look
                     // found stays the answer until then.

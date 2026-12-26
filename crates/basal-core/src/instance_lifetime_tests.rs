@@ -481,6 +481,36 @@ fn a_resume_stands_although_the_creation_run_is_not_admitted() {
     }
 }
 
+/// After `ck upgrade --undo`, the earlier build only switches the instance on: it
+/// doesn't know that the creation run is still missing. The watch would then wait
+/// until its end for something that was never asked for.
+#[test]
+fn a_start_begins_the_creation_run_that_an_earlier_builds_resume_left_out() {
+    let f = runtime();
+    store_template(&f);
+    let first = create(&f);
+    let flow = first["flow_id"].as_str().unwrap();
+    f.rt.uninstall_flow(flow).unwrap();
+    assert_eq!(create(&f)["paused"], true);
+    let mut f = f.restart();
+    assert_eq!(creations(&f), ["created:1"], "the person keeps it paused");
+    assert_eq!(owed(&f), ["2"]);
+
+    f.rt.store()
+        .write(|tx| {
+            crate::install::enable(tx, flow, NOW)
+                .map_err(|error| crate::CoreError::Invalid(error.to_string()))
+        })
+        .unwrap();
+    assert_eq!(creations(&f), ["created:1"]);
+    for _ in 0..2 {
+        f = f.restart();
+        assert_eq!(creations(&f), ["created:1", "created:2"]);
+        assert!(owed(&f).is_empty());
+        assert_eq!(f.rt.startable().unwrap().len(), 1);
+    }
+}
+
 #[test]
 fn a_resume_starts_no_creation_run_of_a_version_without_one() {
     let f = runtime();

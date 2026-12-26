@@ -1359,6 +1359,27 @@ pub(crate) fn missing_creation_key(flow: &str) -> String {
     format!("creation_missing:{flow}")
 }
 
+/// The live instances that are switched on although their creation run is noted
+/// as missing. That happens if an earlier build, which doesn't know the note, was
+/// put back and switched the instance on, or if the run couldn't be admitted at
+/// that moment. The flows of an agent that is being moved or is archived are left
+/// out, because their rows must not change.
+fn owing_creation(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<String>> {
+    Ok(conn
+        .prepare(&format!(
+            "SELECT f.flow_id FROM meta m CROSS JOIN flows f ON f.flow_id=substr(m.key,length(?1)+1)
+             JOIN template_instances t ON t.flow_id=f.flow_id
+             WHERE substr(m.key,1,length(?1))=?1 AND m.value=CAST(t.incarnation AS TEXT)
+               AND f.state='enabled' AND f.removed=0 AND t.expires_at>?2 AND {}
+             ORDER BY f.flow_id",
+            crate::agent_move::not_held("f.flow_id")
+        ))?
+        .query_map(rusqlite::params![missing_creation_key(""), now], |r| {
+            r.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Whether the instance's current lifetime still lacks its creation run.
 fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
     Ok(conn.query_row(
@@ -2091,7 +2112,7 @@ impl crate::Runtime {
     /// switches the flow on, so that the run comes before any that the schedule
     /// starts, and give the result to [`Self::creation_committed`] after the
     /// commit. If the run can't be admitted, the flow stays on, and the next
-    /// `flow.instantiate` tries again.
+    /// `flow.instantiate` or the next start of Basal tries again.
     pub(crate) fn start_owed_creation(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -2129,6 +2150,20 @@ impl crate::Runtime {
             tx.execute_batch("ROLLBACK TO owed_creation; RELEASE owed_creation")?;
             Ok(None)
         }
+    }
+
+    /// Starts the creation run of each instance of [`owing_creation`]. A start
+    /// does this once the runtime can take runs, and before the first pass of the
+    /// schedules.
+    pub(crate) fn start_owed_creations_after_update(&self) -> crate::Result<()> {
+        let now = self.config().clock.now_ms();
+        for flow in self.store().read(|conn| owing_creation(conn, now))? {
+            let creation = self
+                .store()
+                .write(|tx| self.start_owed_creation(tx, &flow, now))?;
+            self.creation_committed(creation.as_ref())?;
+        }
+        Ok(())
     }
 
     /// Asks for the creation run of the current lifetime. `None` if the version
@@ -2238,7 +2273,7 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
 /// How long an instance that runs only once lives on after its time, at least.
 /// A computer that sleeps or is off at that time starts the run when it is back.
 /// If the lifetime is over by then, the run never comes.
-const LATE_RUN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub(crate) const LATE_RUN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The earliest end of an instance whose only run is due at `at`. The template's
 /// longest lifetime, counted from `begun_at`, limits it.
