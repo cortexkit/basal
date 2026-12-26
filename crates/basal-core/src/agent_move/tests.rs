@@ -296,7 +296,7 @@ fn a_two_flow_agent_round_trips_with_kv_an_instance_and_history() {
         ["f-alpha", "f-beta", "remind-at_0011223344556677"]
     );
     assert_eq!(
-        staged.dropped(),
+        staged.dropped(0),
         Some(BTreeMap::from([("queued_event".to_owned(), 1)]))
     );
     assert!(staged.flow_ids().iter().all(|f| f != "f-other"));

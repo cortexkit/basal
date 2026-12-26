@@ -290,6 +290,10 @@ type RefusalKey = (&'static str, Option<String>, String, Option<String>);
 /// How many distinct refusals [`AgentData`] remembers having warned about.
 const WARNED_KEYS: usize = 64;
 
+/// The member of a receiver cut's stored `dropped` that lists the flow ids of
+/// the catalog copies its import reply counted as lost.
+const REPORTED_COPIES: &str = "catalog_copy_flows";
+
 impl AgentData {
     pub fn new(door: Arc<dyn Door>, transport: Arc<dyn Transport>, dir: PathBuf) -> Self {
         Self {
@@ -1107,7 +1111,7 @@ impl AgentData {
             (session, download, staged)
         };
         let Downloaded { bytes, end, digest } = download;
-        let (busy, local, collision) = rt
+        let (busy, local, collision, lost_copies) = rt
             .store()
             .read(|c| {
                 let local = agent_move::local(c, &agent)?;
@@ -1120,6 +1124,7 @@ impl AgentData {
                     agent_move::busy(c, &agent)?,
                     why,
                     agent_move::collision(c, &agent, &staged)?,
+                    agent_move::copies_without_package(c, &staged)?,
                 ))
             })
             .map_err(store_error)?;
@@ -1134,7 +1139,7 @@ impl AgentData {
         }
         write_private(&dir.join("incoming"), &bytes)
             .map_err(|e| unavailable(format!("staging the cut: {e}")))?;
-        let dropped = staged.dropped();
+        let dropped = staged.dropped(lost_copies.len());
         let mut item = ImportedItem::new(session.clone(), end, digest.clone());
         if let Some(dropped) = &dropped {
             item = item
@@ -1152,7 +1157,14 @@ impl AgentData {
             end_offset: Some(end),
             digest: Some(digest),
             fingerprint: None,
-            dropped: dropped.map(|d| json!(d)),
+            // The ids let `activate` tell which losses were already reported.
+            dropped: dropped.map(|d| {
+                let mut dropped = json!(d);
+                if !lost_copies.is_empty() {
+                    dropped[REPORTED_COPIES] = json!(lost_copies);
+                }
+                dropped
+            }),
         };
         self.record(rt, cut_id, Op::Import, params, &reply, Some(cut))?;
         Ok(reply)
@@ -1301,6 +1313,11 @@ impl AgentData {
         let reply = to_value(EmptyReply::new());
         let now = rt.config().clock.now_ms();
         let name = op_name(Op::Activate);
+        let reported: Vec<String> = cut
+            .dropped
+            .as_ref()
+            .and_then(|dropped| serde_json::from_value(dropped[REPORTED_COPIES].clone()).ok())
+            .unwrap_or_default();
         let outcome = rt
             .store()
             .write(|tx| {
@@ -1327,10 +1344,14 @@ impl AgentData {
                 };
                 agent_move::save_cut(tx, &cut, now)?;
                 agent_move::record_reply(tx, cut_id, name, params, &reply)?;
-                Ok(Ok(()))
+                Ok(Ok(agent_move::copies_without_package(tx, &staged)?))
             })
             .map_err(store_error)?;
-        outcome?;
+        for flow in outcome? {
+            if !reported.contains(&flow) {
+                tracing::warn!(target: "agent_data", cut_id, flow = %flow, "a moved catalog copy was dropped with its data: its package was uninstalled here after the import");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
         // Moved flows are due for an approval check now; the engine runs it
         // without the store's write lock.

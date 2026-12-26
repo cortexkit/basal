@@ -1632,7 +1632,10 @@ package instances, `kv` state and run history (summaries and call metadata).
 Install cards, secret grants, rate windows and token and dollar ledgers stay
 behind, and so do events queued but not yet admitted: the receiver reports
 them as `dropped: {"queued_event": n}`, so the move reads as completed with
-losses. Operator flows with no owner agent never move.
+losses. A Catalog copy whose package isn't installed on the receiver ends there
+and its `kv` state isn't kept; the same reply counts each one as
+`"catalog_copy": n`. If the package is uninstalled only between `import` and
+`activate`, basal logs a warning that names the flow. Operator flows with no owner agent never move.
 
 Basal serves the contract (`cortexkit-role-agent-data` 0.4.2, all ten ops) on
 the internal service `agent-data`, declared in the manifest with
