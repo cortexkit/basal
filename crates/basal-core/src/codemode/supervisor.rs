@@ -441,6 +441,12 @@ impl Supervisor {
         }
     }
 
+    /// Observe which closes recovery queued without sending any of them.
+    #[cfg(test)]
+    pub(crate) fn owed_scopes_for_test(&self) -> Vec<String> {
+        self.0.leftovers.lock().unwrap().iter().cloned().collect()
+    }
+
     /// Lets go of the threads that have ended since the last program started.
     fn reap(&self) {
         let finished: Vec<_> = self

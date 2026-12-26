@@ -18,6 +18,751 @@
 //! the offline pass is safe only under this precondition: the first open
 //! without a log directory starts a new epoch above the stored mark and drops
 //! the old segments.
+//!
+//! **After any error, do not place the copy.** An error before commit rolls
+//! back the entire pass, but the store can report an error after commit. Either
+//! discard the copy or reopen it and call [`prepare`] with the same inputs. If
+//! the pass committed, the retry returns the saved summary without writing.
+//!
+//! The marker is intended for future startup checks; it does not stop senders.
+//! This pass leaves pending deliveries in place. Startup and senders must check
+//! the marker before the prepared copy can be put into service.
 
-pub mod interrupted;
-pub mod stopped;
+mod interrupted;
+mod stopped;
+
+#[cfg(test)]
+mod barriers;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{CoreError, Result, Store, store::read_unsigned};
+
+pub use stopped::{Reminder, ReminderOutcome};
+
+const MARKER_KEY: &str = "restore.at_rest";
+const MARKER_VERSION: u32 = 1;
+
+/// Identifies this restore and supplies its two timestamps in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inputs<'a> {
+    pub run_id: &'a str,
+    /// True on the original computer and false on a replacement.
+    pub this_computer: bool,
+    /// The only clock used for classification and row changes.
+    pub restored_at_ms: i64,
+    /// Recorded for the caller; it may come from a different clock.
+    pub read_at_ms: i64,
+}
+
+/// The summary saved in the staged store for future startup checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub version: u32,
+    pub run_id: String,
+    pub this_computer: bool,
+    pub restored_at_ms: i64,
+    pub read_at_ms: i64,
+    pub replacement_checks_pending: bool,
+    pub counts: Counts,
+    pub held_flow_ids: Vec<String>,
+    pub reminders: Vec<Reminder>,
+    pub old_rows_through: OldRowsThrough,
+}
+
+/// Counts for this pass. Existing pauses and removals are counted separately
+/// from transitions. Reminder counts include entries carried forward.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    pub flows_held: usize,
+    pub flows_still_held: usize,
+    pub flows_already_paused: usize,
+    pub flows_removed: usize,
+    pub schedules_stopped: usize,
+    pub fires_cleared: usize,
+    pub event_receipts_retired: usize,
+    pub runs_closed: usize,
+    pub obligations_unknown: usize,
+    pub programs_interrupted: usize,
+    pub program_calls_cancelled: usize,
+    pub program_calls_unknown: usize,
+    pub reminders_not_started: usize,
+    pub reminders_started_unknown: usize,
+    pub reminders_upcoming: usize,
+}
+
+/// Highest stored positions before this pass, including completed deliveries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OldRowsThrough {
+    pub outbox: u64,
+    pub flow_version_event_outbox: u64,
+    pub template_event_outbox: BTreeMap<String, u64>,
+}
+
+/// Prepares a dedicated, already-opened staged store. See the [module
+/// documentation](self) for placement and error recovery preconditions.
+pub fn prepare(store: &Store, inputs: Inputs<'_>) -> Result<Summary> {
+    validate(inputs)?;
+    // A repeat needs only a read, not even an empty write transaction.
+    if let Some(summary) = store.read(load_marker)?
+        && is_repeat(&summary, inputs)?
+    {
+        return Ok(summary);
+    }
+    store.write(|tx| {
+        // The marker used for carry-forward must come from the same snapshot
+        // as the flows and reminder evidence.
+        match load_marker(tx)? {
+            Some(summary) if is_repeat(&summary, inputs)? => Ok(summary),
+            earlier => prepare_in_tx(tx, inputs, earlier),
+        }
+    })
+}
+
+fn validate(inputs: Inputs<'_>) -> Result<()> {
+    if inputs.run_id.is_empty() || inputs.restored_at_ms < 0 || inputs.read_at_ms < 0 {
+        return Err(CoreError::Invalid(
+            "restore requires a non-empty run id and non-negative times".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl Summary {
+    fn inputs(&self) -> Inputs<'_> {
+        Inputs {
+            run_id: &self.run_id,
+            this_computer: self.this_computer,
+            restored_at_ms: self.restored_at_ms,
+            read_at_ms: self.read_at_ms,
+        }
+    }
+}
+
+fn load_marker(conn: &Connection) -> Result<Option<Summary>> {
+    let text: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key=?1", [MARKER_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    text.map(|text| {
+        if !text.trim_start().starts_with('{') {
+            return Err(CoreError::Corrupt(format!(
+                "{MARKER_KEY}: expected a JSON object"
+            )));
+        }
+        let marker: Summary = serde_json::from_str(&text)
+            .map_err(|error| CoreError::Corrupt(format!("{MARKER_KEY}: {error}")))?;
+        if marker.version != MARKER_VERSION {
+            return Err(CoreError::Corrupt(format!(
+                "{MARKER_KEY}: unknown version {}",
+                marker.version
+            )));
+        }
+        validate(marker.inputs())
+            .map_err(|error| CoreError::Corrupt(format!("{MARKER_KEY}: {error}")))?;
+        Ok(marker)
+    })
+    .transpose()
+}
+
+fn is_repeat(summary: &Summary, inputs: Inputs<'_>) -> Result<bool> {
+    if summary.run_id != inputs.run_id {
+        return Ok(false);
+    }
+    if summary.inputs() != inputs {
+        return Err(CoreError::Invalid(
+            "restore run id was already used with different inputs".into(),
+        ));
+    }
+    Ok(true)
+}
+
+fn prepare_in_tx(
+    tx: &Transaction<'_>,
+    inputs: Inputs<'_>,
+    earlier: Option<Summary>,
+) -> Result<Summary> {
+    let restored_at_ms = inputs.restored_at_ms;
+    let classified = stopped::classify_reminders(tx, restored_at_ms)?;
+    let flows = PausedFlows::read(tx)?;
+    let old_rows_through = OldRowsThrough::read(tx)?;
+    let replacement_checks_pending = !inputs.this_computer
+        || earlier
+            .as_ref()
+            .is_some_and(|s| s.replacement_checks_pending);
+
+    let mut held = BTreeSet::new();
+    let mut reminders = BTreeMap::new();
+    if let Some(earlier) = earlier {
+        held.extend(earlier.held_flow_ids.into_iter().filter(|id| {
+            flows
+                .disabled
+                .get(id)
+                .is_some_and(|owner| owner == stopped::RESTORE_HOLD)
+        }));
+        for mut reminder in earlier.reminders {
+            if flows.disabled.contains_key(&reminder.flow_id) {
+                if reminder.outcome == ReminderOutcome::Upcoming
+                    && reminder.due_ms <= restored_at_ms
+                {
+                    reminder.outcome = ReminderOutcome::NotStarted;
+                }
+                insert_reminder(&mut reminders, reminder);
+            }
+        }
+    }
+    for reminder in classified {
+        insert_reminder(&mut reminders, reminder);
+    }
+
+    let stopped = stopped::stop_flows(tx, restored_at_ms)?;
+    let interrupted = interrupted::settle_interrupted(tx, restored_at_ms)?;
+    let mut counts = Counts {
+        flows_held: stopped.held_flow_ids.len(),
+        flows_still_held: held.len(),
+        flows_already_paused: flows.disabled.len() - held.len(),
+        flows_removed: flows.removed,
+        schedules_stopped: stopped.schedules_stopped,
+        fires_cleared: stopped.fires_cleared,
+        event_receipts_retired: stopped.event_receipts_retired,
+        runs_closed: interrupted.runs_closed,
+        obligations_unknown: interrupted.obligations_unknown,
+        programs_interrupted: interrupted.programs_interrupted,
+        program_calls_cancelled: interrupted.program_calls_cancelled,
+        program_calls_unknown: interrupted.program_calls_unknown,
+        ..Counts::default()
+    };
+    for reminder in reminders.values() {
+        match reminder.outcome {
+            ReminderOutcome::NotStarted => counts.reminders_not_started += 1,
+            ReminderOutcome::StartedUnknown => counts.reminders_started_unknown += 1,
+            ReminderOutcome::Upcoming => counts.reminders_upcoming += 1,
+        }
+    }
+    held.extend(stopped.held_flow_ids);
+    let summary = Summary {
+        version: MARKER_VERSION,
+        run_id: inputs.run_id.into(),
+        this_computer: inputs.this_computer,
+        restored_at_ms,
+        read_at_ms: inputs.read_at_ms,
+        replacement_checks_pending,
+        counts,
+        held_flow_ids: held.into_iter().collect(),
+        reminders: reminders.into_values().collect(),
+        old_rows_through,
+    };
+    let marker = serde_json::to_string(&summary)
+        .map_err(|error| CoreError::Store(format!("cannot encode {MARKER_KEY}: {error}")))?;
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES (?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![MARKER_KEY, marker],
+    )?;
+    Ok(summary)
+}
+
+fn insert_reminder(reminders: &mut BTreeMap<(String, String), Reminder>, reminder: Reminder) {
+    reminders.insert(
+        (reminder.flow_id.clone(), reminder.trigger_id.clone()),
+        reminder,
+    );
+}
+
+struct PausedFlows {
+    disabled: BTreeMap<String, String>,
+    removed: usize,
+}
+
+impl PausedFlows {
+    fn read(tx: &Transaction<'_>) -> Result<Self> {
+        let mut stmt = tx.prepare(
+            "SELECT flow_id, disabled_by, removed FROM flows WHERE state='disabled' OR removed!=0",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut disabled = BTreeMap::new();
+        let mut removed = 0;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, bool>(2)? {
+                removed += 1;
+            } else {
+                disabled.insert(row.get(0)?, row.get(1)?);
+            }
+        }
+        Ok(Self { disabled, removed })
+    }
+}
+
+impl OldRowsThrough {
+    fn read(tx: &Transaction<'_>) -> Result<Self> {
+        Ok(Self {
+            outbox: tx.query_row("SELECT coalesce(max(seq),0) FROM outbox", [], |r| {
+                read_unsigned(r, 0)
+            })?,
+            flow_version_event_outbox: tx.query_row(
+                "SELECT coalesce(max(position),0) FROM flow_version_event_outbox",
+                [],
+                |r| read_unsigned(r, 0),
+            )?,
+            template_event_outbox: tx
+                .prepare("SELECT flow_id,max(seq) FROM template_event_outbox GROUP BY flow_id")?
+                .query_map([], |r| Ok((r.get(0)?, read_unsigned(r, 1)?)))?
+                .collect::<rusqlite::Result<_>>()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interrupted::tests::{Fixture, dump_entire_store, rich_fixture};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use stopped::tests::{add_flow, fire, manifest, one_shot, reminder, run, schedule};
+
+    const INPUTS: Inputs<'static> = Inputs {
+        run_id: "restore-one",
+        this_computer: false,
+        restored_at_ms: 10_000,
+        read_at_ms: 20_000,
+    };
+
+    fn marker(store: &Store) -> Value {
+        store
+            .read(|c| {
+                let text: String = c.query_row(
+                    "SELECT value FROM meta WHERE key='restore.at_rest'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&text).unwrap())
+            })
+            .unwrap()
+    }
+
+    fn persistent_rows(store: &Store) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+        dump_entire_store(store)
+            .into_iter()
+            .filter(|(table, _)| table != "cortexkit_fence")
+            .collect()
+    }
+
+    #[test]
+    fn missing_marker_runs_the_full_pass() {
+        let mut f = rich_fixture("composition-full");
+        let identity = f.store().store_id().to_owned();
+        f.store().write(|tx| {
+            for (flow, kind, pause, removed) in [
+                ("a-past", "own", None, false),
+                ("b-exact", "package", None, false),
+                ("c-future", "catalog", None, false),
+                ("d-person", "persona", Some("operator:person"), false),
+                ("e-basal", "own", Some("basal:permission"), false),
+                ("f-unlisted", "own", Some(stopped::RESTORE_HOLD), false),
+                ("g-removed", "own", Some(stopped::RESTORE_HOLD), true),
+            ] {
+                add_flow(tx, flow, kind, pause, removed);
+            }
+            schedule(tx, "a-past", &one_shot(8_000), Some(8_000), false);
+            schedule(tx, "b-exact", &one_shot(10_000), Some(10_000), false);
+            schedule(tx, "c-future", &one_shot(12_000), Some(12_000), false);
+            schedule(tx, "d-person", &one_shot(7_000), Some(7_000), true);
+            fire(tx, "b-exact", 2, 10_000);
+            run(tx, "d-person", 6_000, &manifest(&one_shot(6_000)), "{}", true);
+            tx.execute_batch(
+                "INSERT INTO event_receipts(flow_id,subject,event_key,notice,state,received_at)
+                 VALUES('a-past','test','waiting','{}','backlog',7);
+                 INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at) VALUES
+                    ('flow-tpl',2,'flow_instance_created','{}',1),('flow-tpl',9,'flow_instance_extended','{}',1);
+                 INSERT INTO flow_version_event_outbox(position,flow_id,version,seq,body,retry_at,published_at)
+                 VALUES(17,'a-past',2,3,'{}',1,5);",
+            )?;
+            Ok(())
+        }).unwrap();
+        let writes = f.store().write_transactions_for_test();
+        let summary = prepare(f.store(), INPUTS).unwrap();
+        assert_eq!(f.store().write_transactions_for_test(), writes + 1);
+        assert_eq!(
+            summary.counts,
+            Counts {
+                flows_held: 8,
+                flows_still_held: 0,
+                flows_already_paused: 3,
+                flows_removed: 1,
+                schedules_stopped: 3,
+                fires_cleared: 1,
+                event_receipts_retired: 1,
+                runs_closed: 5,
+                obligations_unknown: 7,
+                programs_interrupted: 2,
+                program_calls_cancelled: 1,
+                program_calls_unknown: 2,
+                reminders_not_started: 2,
+                reminders_started_unknown: 1,
+                reminders_upcoming: 1,
+            }
+        );
+        assert_eq!(
+            summary.held_flow_ids,
+            [
+                "a-past",
+                "b-exact",
+                "c-future",
+                "flow-ended",
+                "flow-later",
+                "flow-live",
+                "flow-retry",
+                "flow-tpl"
+            ]
+        );
+        assert_eq!(
+            summary.reminders,
+            [
+                reminder("a-past", 8_000, ReminderOutcome::NotStarted),
+                reminder("b-exact", 10_000, ReminderOutcome::NotStarted),
+                reminder("c-future", 12_000, ReminderOutcome::Upcoming),
+                reminder("d-person", 6_000, ReminderOutcome::StartedUnknown),
+            ]
+        );
+        assert_eq!(
+            summary.old_rows_through,
+            OldRowsThrough {
+                outbox: 3,
+                flow_version_event_outbox: 17,
+                template_event_outbox: BTreeMap::from([("flow-tpl".into(), 9)]),
+            }
+        );
+        assert_eq!(
+            marker(f.store()),
+            json!({
+                "version": 1, "run_id": "restore-one", "this_computer": false,
+                "restored_at_ms": 10_000, "read_at_ms": 20_000, "replacement_checks_pending": true,
+                "counts": summary.counts, "held_flow_ids": summary.held_flow_ids,
+                "reminders": [
+                    {"flow_id":"a-past", "trigger_id":summary.reminders[0].trigger_id, "due_ms":8000, "outcome":"not_started"},
+                    {"flow_id":"b-exact", "trigger_id":summary.reminders[1].trigger_id, "due_ms":10000, "outcome":"not_started"},
+                    {"flow_id":"c-future", "trigger_id":summary.reminders[2].trigger_id, "due_ms":12000, "outcome":"upcoming"},
+                    {"flow_id":"d-person", "trigger_id":summary.reminders[3].trigger_id, "due_ms":6000, "outcome":"started_unknown"},
+                ],
+                "old_rows_through": {"outbox":3, "flow_version_event_outbox":17, "template_event_outbox":{"flow-tpl":9}},
+            })
+        );
+        let after = persistent_rows(f.store());
+        f.reopen(99_000);
+        assert_eq!(f.store().store_id(), identity);
+        assert_eq!(persistent_rows(f.store()), after);
+    }
+
+    #[test]
+    fn identical_inputs_return_the_saved_summary_without_a_write() {
+        let f = rich_fixture("composition-repeat");
+        let first = prepare(f.store(), INPUTS).unwrap();
+        assert_eq!(first.counts.runs_closed, 4);
+        let after = dump_entire_store(f.store());
+        let writes = f.store().write_transactions_for_test();
+        assert_eq!(prepare(f.store(), INPUTS).unwrap(), first);
+        assert_eq!(f.store().write_transactions_for_test(), writes);
+        assert_eq!(dump_entire_store(f.store()), after);
+    }
+
+    #[test]
+    fn reuse_of_a_run_id_with_different_inputs_is_refused_without_a_write() {
+        let f = Fixture::new("composition-mismatch");
+        prepare(f.store(), INPUTS).unwrap();
+        let before = dump_entire_store(f.store());
+        let writes = f.store().write_transactions_for_test();
+        for inputs in [
+            Inputs {
+                this_computer: true,
+                ..INPUTS
+            },
+            Inputs {
+                restored_at_ms: 12_000,
+                ..INPUTS
+            },
+            Inputs {
+                read_at_ms: 0,
+                ..INPUTS
+            },
+        ] {
+            assert!(matches!(
+                prepare(f.store(), inputs),
+                Err(CoreError::Invalid(_))
+            ));
+        }
+        assert_eq!(f.store().write_transactions_for_test(), writes);
+        assert_eq!(dump_entire_store(f.store()), before);
+    }
+
+    #[test]
+    fn new_run_id_carries_only_holds_and_reminders_supported_by_the_found_rows() {
+        let mut f = Fixture::new("composition-carry");
+        f.store()
+            .write(|tx| {
+                for flow in ["carry", "relabel", "resume", "remove", "gone", "reclassify"] {
+                    add_flow(tx, flow, "own", None, false);
+                    schedule(tx, flow, &one_shot(12_000), Some(12_000), false);
+                }
+                add_flow(tx, "person", "own", Some("operator:person"), false);
+                add_flow(tx, "unlisted", "own", Some(stopped::RESTORE_HOLD), false);
+                run(tx, "person", 8_000, &manifest(&one_shot(8_000)), "{}", true);
+                Ok(())
+            })
+            .unwrap();
+        let first = prepare(f.store(), INPUTS).unwrap();
+        assert_eq!(first.counts.reminders_upcoming, 6);
+        f.reopen(88_000);
+        f.store().write(|tx| {
+            tx.execute_batch(
+                "UPDATE flows SET disabled_by='system:permission',disabled_reason='grant lost' WHERE flow_id='relabel';
+                 UPDATE flows SET state='enabled',disabled_by=NULL,disabled_reason=NULL,disabled_at=NULL WHERE flow_id='resume';
+                 UPDATE flows SET removed=1 WHERE flow_id='remove';
+                 DELETE FROM schedules WHERE flow_id IN ('gone','resume');
+                 DELETE FROM flows WHERE flow_id='gone';",
+            )?;
+            schedule(tx, "resume", &one_shot(20_000), Some(20_000), false);
+            run(tx, "reclassify", 12_000, &manifest(&one_shot(12_000)), "{}", true);
+            Ok(())
+        }).unwrap();
+        let second = prepare(
+            f.store(),
+            Inputs {
+                run_id: "restore-two",
+                this_computer: true,
+                restored_at_ms: 12_000,
+                read_at_ms: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(second.held_flow_ids, ["carry", "reclassify", "resume"]);
+        assert_eq!(
+            second.reminders,
+            [
+                reminder("carry", 12_000, ReminderOutcome::NotStarted),
+                reminder("person", 8_000, ReminderOutcome::StartedUnknown),
+                reminder("reclassify", 12_000, ReminderOutcome::StartedUnknown),
+                reminder("relabel", 12_000, ReminderOutcome::NotStarted),
+                reminder("resume", 20_000, ReminderOutcome::Upcoming),
+            ]
+        );
+        assert_eq!(
+            second.counts,
+            Counts {
+                flows_held: 1,
+                flows_still_held: 2,
+                flows_already_paused: 3,
+                flows_removed: 1,
+                schedules_stopped: 1,
+                runs_closed: 1,
+                reminders_not_started: 2,
+                reminders_started_unknown: 2,
+                reminders_upcoming: 1,
+                ..Counts::default()
+            }
+        );
+        assert!(second.replacement_checks_pending);
+        assert_eq!(marker(f.store()), serde_json::to_value(&second).unwrap());
+        let pauses = f.store().read(|c| Ok(c.prepare(
+            "SELECT flow_id,disabled_by,disabled_reason,disabled_at FROM flows WHERE flow_id IN ('person','relabel','resume') ORDER BY flow_id",
+        )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)).unwrap();
+        let pauses: Vec<_> = pauses
+            .iter()
+            .map(|(id, by, why, at)| (id.as_str(), by.as_str(), why.as_str(), *at))
+            .collect();
+        assert_eq!(
+            pauses,
+            [
+                ("person", "operator:person", "prior reason", 99),
+                ("relabel", "system:permission", "grant lost", 10_000),
+                ("resume", stopped::RESTORE_HOLD, "restored", 12_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_and_unknown_version_markers_are_refused_without_a_write() {
+        let f = Fixture::new("composition-corrupt-marker");
+        let mut unknown = serde_json::to_value(prepare(f.store(), INPUTS).unwrap()).unwrap();
+        unknown["version"] = json!(2);
+        for text in ["{".into(), "{\"version\":1}".into(), unknown.to_string()] {
+            f.store()
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE meta SET value=?1 WHERE key='restore.at_rest'",
+                        [text],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let before = dump_entire_store(f.store());
+            let writes = f.store().write_transactions_for_test();
+            assert!(matches!(
+                prepare(f.store(), INPUTS),
+                Err(CoreError::Corrupt(_))
+            ));
+            assert_eq!(f.store().write_transactions_for_test(), writes);
+            assert_eq!(dump_entire_store(f.store()), before);
+        }
+    }
+
+    #[test]
+    fn invalid_inputs_never_open_a_write_transaction() {
+        let f = Fixture::new("composition-invalid");
+        let before = dump_entire_store(f.store());
+        let writes = f.store().write_transactions_for_test();
+        for inputs in [
+            Inputs {
+                run_id: "",
+                ..INPUTS
+            },
+            Inputs {
+                restored_at_ms: -1,
+                ..INPUTS
+            },
+            Inputs {
+                read_at_ms: -1,
+                ..INPUTS
+            },
+        ] {
+            assert!(matches!(
+                prepare(f.store(), inputs),
+                Err(CoreError::Invalid(_))
+            ));
+        }
+        assert_eq!(f.store().write_transactions_for_test(), writes);
+        assert_eq!(dump_entire_store(f.store()), before);
+    }
+
+    #[test]
+    fn each_empty_pass_writes_the_interlock_and_never_clears_replacement_checks() {
+        for this_computer in [true, false] {
+            let mut f = Fixture::new("composition-empty");
+            let input = Inputs {
+                this_computer,
+                restored_at_ms: 10,
+                read_at_ms: 1,
+                ..INPUTS
+            };
+            let start = f.store().write_transactions_for_test();
+            let summary = prepare(f.store(), input).unwrap();
+            assert_eq!(f.store().write_transactions_for_test(), start + 1);
+            assert_eq!(summary.counts, Counts::default());
+            assert_eq!(summary.old_rows_through, OldRowsThrough::default());
+            assert!(summary.held_flow_ids.is_empty());
+            assert!(summary.reminders.is_empty());
+            assert_eq!(summary.replacement_checks_pending, !this_computer);
+            assert_eq!(
+                marker(f.store())["old_rows_through"],
+                json!({
+                    "outbox":0, "flow_version_event_outbox":0, "template_event_outbox":{},
+                })
+            );
+            f.reopen(77_777);
+            let again = prepare(
+                f.store(),
+                Inputs {
+                    run_id: "restore-two",
+                    this_computer: true,
+                    ..input
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                again,
+                Summary {
+                    run_id: "restore-two".into(),
+                    this_computer: true,
+                    ..summary
+                }
+            );
+            assert_eq!(marker(f.store()), serde_json::to_value(again).unwrap());
+        }
+    }
+
+    #[test]
+    fn marker_insert_failure_rolls_back_the_whole_transformation() {
+        let f = rich_fixture("composition-rollback");
+        f.store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER fail_restore_marker BEFORE INSERT ON meta
+                 WHEN NEW.key='restore.at_rest'
+                  AND NOT EXISTS (SELECT 1 FROM live_runs)
+                  AND NOT EXISTS (SELECT 1 FROM flows WHERE state='enabled')
+                  AND NOT EXISTS (SELECT 1 FROM codemode_runs WHERE status='running')
+                 BEGIN SELECT RAISE(ABORT,'injected at marker insert'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before = dump_entire_store(f.store());
+        let failure = prepare(f.store(), INPUTS).unwrap_err();
+        assert!(
+            failure.to_string().contains("injected at marker insert"),
+            "{failure:?}"
+        );
+        assert_eq!(dump_entire_store(f.store()), before);
+    }
+
+    #[test]
+    fn corrupt_pinned_evidence_leaves_no_marker_or_other_changes() {
+        let f = rich_fixture("composition-corrupt-run");
+        f.store()
+            .write(|tx| {
+                add_flow(tx, "broken", "own", None, false);
+                run(tx, "broken", 12_000, "{", "{}", true);
+                schedule(tx, "broken", &one_shot(12_000), Some(12_000), false);
+                Ok(())
+            })
+            .unwrap();
+        let before = dump_entire_store(f.store());
+        assert!(matches!(
+            prepare(f.store(), INPUTS),
+            Err(CoreError::Corrupt(_))
+        ));
+        assert_eq!(dump_entire_store(f.store()), before);
+    }
+
+    #[test]
+    fn a_cut_at_commit_returns_an_error_but_a_reopened_repeat_does_not_settle_twice() {
+        let mut f = rich_fixture("composition-cut");
+        let store = f.take_reopened();
+        store
+            .write(|tx| {
+                let store = Arc::downgrade(&store);
+                tx.create_scalar_function(
+                    "cut_restore_store",
+                    0,
+                    rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                    move |_| {
+                        store.upgrade().unwrap().cut();
+                        Ok(0)
+                    },
+                )?;
+                // SQLite still commits the transaction; Store::write sees the cut
+                // when it checks again after commit.
+                tx.execute_batch(
+                    "CREATE TEMP TRIGGER cut_on_marker AFTER INSERT ON meta
+                 WHEN NEW.key='restore.at_rest' BEGIN SELECT cut_restore_store(); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(prepare(&store, INPUTS), Err(CoreError::Cut));
+        drop(store);
+        f.reopen(99_000);
+        let saved = f.store().read(load_marker).unwrap().unwrap();
+        assert_eq!(saved.counts.runs_closed, 4);
+        assert_eq!(saved.counts.programs_interrupted, 2);
+        let before = dump_entire_store(f.store());
+        let writes = f.store().write_transactions_for_test();
+        assert_eq!(prepare(f.store(), INPUTS).unwrap(), saved);
+        assert_eq!(f.store().write_transactions_for_test(), writes);
+        assert_eq!(dump_entire_store(f.store()), before);
+    }
+}

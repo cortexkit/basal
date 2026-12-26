@@ -14,7 +14,7 @@ use crate::{
     templates::timestamp,
 };
 
-pub const RESTORE_HOLD: &str = "operator:restore";
+pub(super) const RESTORE_HOLD: &str = "operator:restore";
 
 /// The result of classifying a one-shot using only the staged copy's evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +35,7 @@ pub struct Reminder {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct StoppedWork {
+pub(super) struct StoppedWork {
     pub held_flow_ids: Vec<String>,
     pub schedules_stopped: usize,
     pub fires_cleared: usize,
@@ -44,7 +44,7 @@ pub struct StoppedWork {
 
 /// Holds enabled flows and clears queued work in the caller's transaction.
 /// Read reminder evidence before calling this or settling interrupted runs.
-pub fn stop_flows(tx: &Transaction<'_>, restored_at_ms: i64) -> Result<StoppedWork> {
+pub(super) fn stop_flows(tx: &Transaction<'_>, restored_at_ms: i64) -> Result<StoppedWork> {
     let mut held_flow_ids: Vec<String> = tx
         .prepare(
             "UPDATE flows SET state='disabled',disabled_by=?1,disabled_reason='restored',disabled_at=?2
@@ -83,7 +83,10 @@ type Reminders = BTreeMap<(String, String), Reminder>;
 
 /// Classifies each one-shot occurrence once. Run before making any changes to
 /// the staged copy: holds, queue cleanup and run settlement erase evidence.
-pub fn classify_reminders(tx: &Transaction<'_>, restored_at_ms: i64) -> Result<Vec<Reminder>> {
+pub(super) fn classify_reminders(
+    tx: &Transaction<'_>,
+    restored_at_ms: i64,
+) -> Result<Vec<Reminder>> {
     let mut reminders = BTreeMap::new();
     classify_live(tx, &mut reminders)?;
     classify_planned(tx, restored_at_ms, &mut reminders)?;
@@ -323,7 +326,7 @@ fn add_waiting(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{Store, clock::Clock, hooks::NoHooks, store::Durability};
     use rusqlite::{Connection, types::Value as SqlValue};
@@ -376,15 +379,21 @@ mod tests {
         Timestamp::from_millisecond(ms).unwrap()
     }
 
-    fn one_shot(due_ms: i64) -> String {
+    pub(in crate::restore_at_rest) fn one_shot(due_ms: i64) -> String {
         json!({"at": stamp(due_ms).to_string()}).to_string()
     }
 
-    fn manifest(spec: &str) -> String {
+    pub(in crate::restore_at_rest) fn manifest(spec: &str) -> String {
         json!({"trigger": {"schedule": serde_json::from_str::<Value>(spec).unwrap()}}).to_string()
     }
 
-    fn add_flow(tx: &Transaction<'_>, flow: &str, kind: &str, pause: Option<&str>, removed: bool) {
+    pub(in crate::restore_at_rest) fn add_flow(
+        tx: &Transaction<'_>,
+        flow: &str,
+        kind: &str,
+        pause: Option<&str>,
+        removed: bool,
+    ) {
         let package = (kind != "own").then_some(flow);
         tx.execute(
             "INSERT INTO flows(flow_id,owner,state,approved_version,created_at,package,persona_id,
@@ -414,7 +423,13 @@ mod tests {
         }
     }
 
-    fn schedule(tx: &Transaction<'_>, flow: &str, spec: &str, due_ms: Option<i64>, disabled: bool) {
+    pub(in crate::restore_at_rest) fn schedule(
+        tx: &Transaction<'_>,
+        flow: &str,
+        spec: &str,
+        due_ms: Option<i64>,
+        disabled: bool,
+    ) {
         tx.execute(
             "INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,last_fired_ms,updated_at)
              VALUES(?1,2,?2,?3,12,?4,10,75)",
@@ -423,7 +438,12 @@ mod tests {
         .unwrap();
     }
 
-    fn fire(tx: &Transaction<'_>, flow: &str, version: i64, due_ms: i64) {
+    pub(in crate::restore_at_rest) fn fire(
+        tx: &Transaction<'_>,
+        flow: &str,
+        version: i64,
+        due_ms: i64,
+    ) {
         let due = stamp(due_ms);
         tx.execute(
             "INSERT INTO schedule_fires(flow_id,trigger_id,version,due_ms,payload,planned_at)
@@ -439,7 +459,7 @@ mod tests {
         .unwrap();
     }
 
-    fn run(
+    pub(in crate::restore_at_rest) fn run(
         tx: &Transaction<'_>,
         flow: &str,
         due_ms: i64,
@@ -663,7 +683,11 @@ mod tests {
         }).unwrap();
     }
 
-    fn reminder(flow: &str, due_ms: i64, outcome: ReminderOutcome) -> Reminder {
+    pub(in crate::restore_at_rest) fn reminder(
+        flow: &str,
+        due_ms: i64,
+        outcome: ReminderOutcome,
+    ) -> Reminder {
         Reminder {
             flow_id: flow.into(),
             trigger_id: fire_trigger_id(stamp(due_ms)),

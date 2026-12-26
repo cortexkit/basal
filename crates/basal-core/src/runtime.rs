@@ -666,6 +666,29 @@ impl Runtime {
             .bind_fs_temps(crate::retention::fs_temp_ledger(&self.shared));
     }
 
+    /// Exposes individual startup probes without attaching a host or draining
+    /// pending deliveries first. Admission needs the recovered run log; readers
+    /// that only query tables do not.
+    #[cfg(test)]
+    pub(crate) fn for_restore_probe(
+        store: Arc<Store>,
+        recovered: Option<Arc<crate::run_host::RecoveredHosts>>,
+        host: Arc<dyn Host>,
+        catalog: Arc<dyn Catalog>,
+        source: Arc<dyn WorkerSource>,
+        config: Config,
+    ) -> Self {
+        Self::new_inner(
+            store,
+            host,
+            catalog,
+            Arc::new(crate::NoHooks),
+            Some(source),
+            config,
+            recovered,
+        )
+    }
+
     /// Another handle on the same store and process state with a different
     /// owner identity, standing in for a second owner taking runs over.
     #[cfg(any(test, feature = "test-support"))]

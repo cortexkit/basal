@@ -20,7 +20,7 @@ use crate::{
 /// Transitions made by [`settle_interrupted`]. Running it again on an already
 /// settled store makes no changes and returns all zeros.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InterruptedCounts {
+pub(super) struct InterruptedCounts {
     /// Live flow runs moved from `live_runs` to `run_history` by this pass.
     pub runs_closed: usize,
     /// Obligations that became `unknown` in this pass: both Broca snapshots of
@@ -57,7 +57,10 @@ pub struct InterruptedCounts {
 ///   unpublished outbox rows, including revocations; no card or notice is queued;
 /// - run-log metadata (`log_epoch`, `log_hwm`, `gc_floor`, `run_log_segments` and
 ///   `restore_pending`); no audit row is written because there is no actor.
-pub fn settle_interrupted(tx: &Transaction<'_>, restored_at_ms: i64) -> Result<InterruptedCounts> {
+pub(super) fn settle_interrupted(
+    tx: &Transaction<'_>,
+    restored_at_ms: i64,
+) -> Result<InterruptedCounts> {
     // Read all three work lists before writing. Live runs then gain history
     // rows and new obligations, and the `open` rows selected here belong only
     // to runs that had already ended before this pass.
@@ -129,7 +132,7 @@ pub fn settle_interrupted(tx: &Transaction<'_>, restored_at_ms: i64) -> Result<I
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         Clock, Durability, NoHooks, Store,
@@ -182,7 +185,7 @@ mod tests {
         "kv",
     ];
 
-    struct Fixture {
+    pub(in crate::restore_at_rest) struct Fixture {
         root: PathBuf,
         store: Option<Store>,
     }
@@ -195,8 +198,12 @@ mod tests {
     }
 
     impl Fixture {
-        fn store(&self) -> &Store {
+        pub(in crate::restore_at_rest) fn store(&self) -> &Store {
             self.store.as_ref().unwrap()
+        }
+
+        pub(in crate::restore_at_rest) fn root(&self) -> &std::path::Path {
+            &self.root
         }
     }
 
@@ -217,7 +224,7 @@ mod tests {
         .unwrap()
     }
 
-    fn dump(conn: &Connection, table: &str) -> Vec<Vec<SqlValue>> {
+    pub(in crate::restore_at_rest) fn dump(conn: &Connection, table: &str) -> Vec<Vec<SqlValue>> {
         let stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
         let n = stmt.column_count();
         drop(stmt);
@@ -246,7 +253,9 @@ mod tests {
             .collect()
     }
 
-    fn dump_entire_store(store: &Store) -> Vec<(String, Vec<Vec<SqlValue>>)> {
+    pub(in crate::restore_at_rest) fn dump_entire_store(
+        store: &Store,
+    ) -> Vec<(String, Vec<Vec<SqlValue>>)> {
         store.read(|c| Ok(dump_entire_conn(c))).unwrap()
     }
 
@@ -281,7 +290,7 @@ mod tests {
         /// the run-log control plane, with its run-log directory removed and
         /// reopened by `Store::open` alone (migrations only, no run log), and a
         /// manual clock different from `RESTORED_AT`.
-        fn new(name: &str) -> Self {
+        pub(in crate::restore_at_rest) fn new(name: &str) -> Self {
             let root = crate::test_support::timestamp_scratch("restore-at-rest-s1", name);
             let migrated =
                 Arc::new(Store::open(root.join("core.db"), Durability::throwaway()).unwrap());
@@ -342,11 +351,16 @@ mod tests {
             }
         }
 
-        fn reopen(&mut self, clock_ms: i64) {
+        pub(in crate::restore_at_rest) fn reopen(&mut self, clock_ms: i64) {
             drop(self.store.take());
             let store = Store::open(self.root.join("core.db"), Durability::throwaway()).unwrap();
             store.set_clock(Clock::manual(clock_ms));
             self.store = Some(store);
+        }
+
+        pub(in crate::restore_at_rest) fn take_reopened(&mut self) -> Arc<Store> {
+            self.reopen(STORE_CLOCK);
+            Arc::new(self.store.take().unwrap())
         }
     }
 
@@ -478,7 +492,7 @@ mod tests {
         .unwrap();
     }
 
-    fn rich_fixture(name: &str) -> Fixture {
+    pub(in crate::restore_at_rest) fn rich_fixture(name: &str) -> Fixture {
         let f = Fixture::new(name);
         f.store()
             .write(|tx| {
