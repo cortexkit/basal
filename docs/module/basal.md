@@ -112,9 +112,11 @@ Its Fonso gets a message about the ones that still wait after a few minutes. You
 
 **A Fonso can't be moved or archived because of an automation.** If the message says that a flow waits for an install card's answer, an automation of this Fonso has a card that you haven't answered. Press **Approvals**, answer the card, and try again. Or open the automation under **Flows** and press **Uninstall**.
 
-**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. If a key that it uses was deleted or replaced, the message comes after the first. For an automation that runs about once a day, the message comes after the second. For something that comes only once, such as a reminder or a merged pull request, it comes after the first, also if a reminder's lifetime ended before it could be delivered. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
+**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. If a key that it uses was deleted or replaced, the message comes after the first. For an automation that runs about once a day, the message comes after the second. For something that comes only once, such as a reminder or a merged pull request, it comes after the first. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
 
 **An automation fails since you replaced a key.** Your approval was for the old key, and it doesn't always carry over to the new one. Tell the Fonso that you replaced the key, and to install the automation again as a new version. Then you get a card for it. Setting up the same version again changes nothing. The same goes for a key that you deleted and saved again.
+
+**The computer was off or asleep when a reminder was due.** The reminder comes once the computer runs again, if that is within a week. A reminder that you set almost a year ahead can have less time. After that, it doesn't come any more.
 
 **An automation was paused without you.** That happens to one that runs far too often. Its Fonso gets a message, and you get a card to turn it on again. You can also press **Resume** under **Flows**. Find out first why it ran so often.
 
@@ -134,6 +136,8 @@ If you don't answer within a day, the run ends, its Fonso gets a message, and th
 - the repository belongs to one of the Fonso's projects or to its GitHub bot, unless the Fonso waits for one pull request, issue or release;
 - the repository still has the name that it had. If you renamed it on GitHub, ask the Fonso to set up its GitHub automations again with the new name;
 - what you're waiting for happened after you set up the automation. Earlier events don't count.
+
+**You installed CortexKit again.** If its data was kept, your automations come back with it, and one that was due in the meantime runs once then.
 
 **You restored this computer from a backup.** Automations may then repeat what they did after the backup was made, for example send a message or change a file once more.
 

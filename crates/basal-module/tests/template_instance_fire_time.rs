@@ -136,10 +136,15 @@ fn remind(f: &Fixture) -> Value {
 
 fn remind_v6(f: &Fixture) -> Value {
     // These shared recordings pin the originally published reply and event bytes.
+    // Their end is a day after the start, so the template allows no longer
+    // lifetime here. Otherwise the reminder would live for a week after its time.
+    let manifest = include_str!("fixtures/remind-at-v6/manifest.json");
+    let mut manifest: Value = serde_json::from_str(manifest).unwrap();
+    manifest["template"]["max_lifetime"] = json!("1d");
     remind_at(
         f,
         include_str!("fixtures/remind-at-v6/flow.js"),
-        include_str!("fixtures/remind-at-v6/manifest.json"),
+        &manifest.to_string(),
         6,
     )
 }
@@ -155,7 +160,7 @@ fn fire_is_due_remind_at_reply_live_and_lifecycle_events() {
         body(&f, id(&first), 1, "flow_instance_created")["fire_is_due"],
         true
     );
-    let renewed = create(&f, "remind-at", 8, first["params"].clone(), "2d");
+    let renewed = create(&f, "remind-at", 8, first["params"].clone(), "30d");
     assert_eq!(renewed["fire_is_due"], true);
     assert_eq!(
         body(&f, id(&first), 2, "flow_instance_extended")["fire_is_due"],

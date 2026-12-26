@@ -185,15 +185,19 @@ Example values: `{"repo":"owner/project"}`.
 ## `remind-at`
 
 Requires `at`: an RFC 3339 UTC timestamp, at most three fractional digits,
-no more than `365d` ahead. Past timestamps are refused at creation. Use an
-`expires_in` that ends at least 12 hours after the requested time: the reminder
-can't be delivered any more once its lifetime is over. The one-shot scheduler runs
-once when due, or once after downtime (`missed: "once"`). The script writes the
+no more than `365d` ahead. Past timestamps are refused at creation. The reminder
+can't be delivered any more once its lifetime is over, so basal lets it end no
+earlier than 7 days after the requested time, or as late as `365d` allows. A
+shorter `expires_in` is raised to that, and `expires_at` in the reply is the real
+end. Any `expires_in` up to `365d` will do. The one-shot scheduler runs once when
+due, or once after downtime (`missed: "once"`). The script writes the
 note and requests its own end; basal also ends one-shot instances after the run
 regardless of outcome. Unlike interval watches, a failed one-shot run has no
 next scheduled check. So it has 12 hours: while Agent Coordination can't take the
 message, the run waits and sends it later. If it fails all the same, or its
-lifetime ends before it could start, basal tells the owner at once.
+lifetime ends while a run waits to start, basal tells the owner at once. If the
+computer was off for all of that time, there was no run, and only the event
+`flow_instance_expired` says that the lifetime is over.
 
 Example values:
 `{"note":"Check the release rollout","at":"2027-01-01T09:00:00Z"}`.

@@ -564,6 +564,7 @@ impl Runtime {
         rt.lift_replaced_after_update()?;
         crate::packages::catalog_copies::reconcile_schedules_at_startup(&rt)?;
         rt.follow_zone_data()?;
+        rt.raise_early_ends_after_update()?;
         rt.keep_disabled_after_update()?;
         rt.attach_host();
         rt.flush_staged_live_refusals()?;

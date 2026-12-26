@@ -153,6 +153,12 @@ impl Reason {
         }
     }
 
+    /// Whether the flow waits only for its approval: for the person's answer, or
+    /// for a key after it.
+    pub fn waits_for_approval(&self) -> bool {
+        matches!(self.code.as_str(), WAITS_FOR_CARD | WAITS_FOR_KEY)
+    }
+
     /// The whole answer to "why doesn't it run?".
     pub fn sentence(&self) -> String {
         let (because, advice) = self.words();
@@ -361,16 +367,27 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
     Ok(waiting)
 }
 
-/// [`Reason::sentence`] for each of `flows` (a JSON array, or all) that waits
-/// since a move.
+/// Why each of `flows` (a JSON array, or all) that waits since a move does so.
+pub fn reasons(
+    conn: &Connection,
+    flows: Option<&str>,
+    now_ms: i64,
+) -> Result<BTreeMap<String, Reason>> {
+    Ok(list(conn, flows, now_ms)?
+        .into_iter()
+        .map(|waiting| (waiting.flow_id, waiting.reason))
+        .collect())
+}
+
+/// [`reasons`] in words.
 pub fn sentences(
     conn: &Connection,
     flows: Option<&str>,
     now_ms: i64,
 ) -> Result<BTreeMap<String, String>> {
-    Ok(list(conn, flows, now_ms)?
+    Ok(reasons(conn, flows, now_ms)?
         .into_iter()
-        .map(|waiting| (waiting.flow_id, waiting.reason.sentence()))
+        .map(|(flow_id, reason)| (flow_id, reason.sentence()))
         .collect())
 }
 

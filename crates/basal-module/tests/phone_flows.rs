@@ -259,6 +259,91 @@ fn overview_filters_count_and_page_removed_flows() {
     assert_eq!(workspace["removed_count"], 1);
 }
 
+/// A person sees no difference between a watch that ended itself and one whose
+/// time is up, and the Fonso's own list leaves both out.
+#[test]
+fn overview_lists_a_copy_whose_time_is_up_among_the_removed_flows() {
+    let f = setup("phone-time-up");
+    register_template(&f, 1);
+    let copy = |limit| {
+        instantiate(&f, &agent(OWNER), 1, limit)["flow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (quiet_id, busy_id) = (copy(1), copy(2));
+    let (quiet, busy) = (quiet_id.as_str(), busy_id.as_str());
+    let pending = json!({"kind":"manual"});
+    seed_run(&f, busy, "run-busy", 1, "pending", None, pending, None);
+    for id in ["live", "removed-before", "removed-after"] {
+        seed(&f, id, None, OWNER);
+    }
+    let end = T0 + 3_600_000;
+    let read = |params: Value| op(&f, "flow.overview", params);
+    let live = |mut copies: Vec<&str>| {
+        copies.sort_unstable();
+        copies.insert(0, "live");
+        copies.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    f.clock.set(end - 1);
+    op(&f, "flow.uninstall", json!({"flow_id":"removed-before"}));
+    let before = read(json!({"agent_id":OWNER}));
+    let mut expected = live(vec![quiet, busy]);
+    expected.push("removed-after".into());
+    let sorted = |reply: &Value| {
+        let mut ids = ids(reply);
+        ids.sort_unstable();
+        ids.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    expected.sort_unstable();
+    assert_eq!(sorted(&before), expected);
+    assert_eq!(before["removed_count"], 1);
+
+    f.clock.set(end + 1);
+    op(&f, "flow.uninstall", json!({"flow_id":"removed-after"}));
+    for filter in [json!({}), json!({"agent_id":OWNER})] {
+        // The run that is still under way keeps its flow in the list.
+        let now = read(filter.clone());
+        assert_eq!(ids(&now), live(vec![busy]), "{filter}");
+        assert_eq!(now["removed_count"], 3);
+
+        let mut params = filter;
+        params["only_removed"] = json!(true);
+        params["removed_limit"] = json!(1);
+        for id in ["removed-after", quiet, "removed-before"] {
+            let page = read(params.clone());
+            assert_eq!(ids(&page), [id]);
+            assert_eq!(page["flows"][0]["state"], "removed");
+            assert_eq!(page["flows"][0]["allowed_actions"], json!([]));
+            assert_eq!(page["removed_count"], 3);
+            params["removed_cursor"] = page["removed_next_cursor"].clone();
+        }
+        assert_eq!(params["removed_cursor"], Value::Null);
+    }
+    let details = op(&f, "flow.details", json!({"flow_id":quiet}));
+    assert_eq!(details["state"], "removed");
+    assert_eq!(details["allowed_actions"], json!([]));
+    assert_eq!(details["expires_at_ms"], end);
+    let details = op(&f, "flow.details", json!({"flow_id":busy}));
+    assert_eq!(details["state"], "enabled");
+
+    f.module
+        .rt
+        .fixture_finish("run-busy", basal_core::RunState::Succeeded, None, None)
+        .unwrap();
+    let now = read(json!({}));
+    assert_eq!(ids(&now), ["live"]);
+    assert_eq!(now["removed_count"], 4);
+
+    // Started again, it is live again, also in what counts the removed ones.
+    assert_eq!(copy(1), quiet);
+    let now = read(json!({"include_removed":true}));
+    let expected = ["live", quiet, "removed-after", busy, "removed-before"];
+    assert_eq!(ids(&now), expected);
+    assert_eq!(now["flows"][1]["state"], "enabled");
+    assert_eq!(now["removed_count"], 3);
+}
+
 #[test]
 fn overview_counts_removed_flows_without_reading_them() {
     let f = setup("phone-removed-unread");
@@ -1294,7 +1379,7 @@ fn action_states(f: &Fixture) -> Vec<ActionState> {
     state(
         "own template copy, expired",
         id,
-        &["uninstall"],
+        &[],
         ["changed", "unchanged", "changed"],
     );
     let id = own();
@@ -1303,7 +1388,7 @@ fn action_states(f: &Fixture) -> Vec<ActionState> {
     state(
         "own template copy, expired while paused",
         id,
-        &["uninstall"],
+        &[],
         ["unchanged", "changed", "changed"],
     );
     let bound = docs_proposals_manifest();
@@ -1904,7 +1989,9 @@ fn remind_at_views() -> (Value, Value) {
     let mut m = managed_copy_manifest("remind-at", "Send a reminder");
     m["trigger"] = json!({"schedule":{"at":"$params.at"}});
     m["params"] = json!({"at":{"type":"timestamp","max_ahead":"1d"}});
-    m["template"] = json!({"max_per_agent":4,"max_lifetime":"1d"});
+    // The recorded sample ends an hour after the start. A template that allows
+    // more would let the reminder live for a week after its time.
+    m["template"] = json!({"max_per_agent":4,"max_lifetime":"1h"});
     // Bind the persona after approval; a parameterized template cannot gain
     // approval through the persona policy alone.
     register_copy_package(&f, &Caller::Core, &m, None);
@@ -2934,6 +3021,93 @@ fn phone_vectors_match_real_dispatch_and_sha256sums() {
         .collect();
     expected.sort();
     assert_eq!(names, expected, "every vector must be exercised");
+}
+
+/// Three flows that came with their agent from another computer: one waits for
+/// the answer to its card, one was declined, and one was approved and waits for a
+/// key.
+fn moved_view() -> Value {
+    let f = setup("phone-moved");
+    for (id, state, decided_by, disposition) in [
+        ("flow-phone-moved-card", "pending", None, None),
+        (
+            "flow-phone-moved-declined",
+            "declined",
+            Some("operator"),
+            None,
+        ),
+        (
+            "flow-phone-moved-key",
+            "pending",
+            None,
+            Some(basal_core::cards::WAITING_ON_KEYS),
+        ),
+    ] {
+        seed(&f, id, None, OWNER);
+        f.module
+            .rt
+            .store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE flows SET approved_version=NULL,state='disabled',disabled_by='move',
+                         disabled_reason='moved_pending_approval',disabled_at=?2 WHERE flow_id=?1",
+                    params![id, T0],
+                )?;
+                tx.execute(
+                    "UPDATE installs SET state='validated',approved_at=NULL,approval_ref=NULL,
+                         approval_kind=NULL WHERE flow_id=?1",
+                    [id],
+                )?;
+                tx.execute(
+                    r#"INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
+                       VALUES (?1,?2,'cut-synthetic',1,zeroblob(32),'{"state":"enabled"}',?3)"#,
+                    params![id, OWNER, T0],
+                )?;
+                tx.execute(
+                    "INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,
+                         decided_by,created_at,attempt,disposition,send_result)
+                     VALUES ('card-'||?1,?1,1,zeroblob(32),?2,'{}',?3,?4,?5,1,?6,'filed')",
+                    params![id, OWNER, state, decided_by, T0, disposition],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    op(&f, "flow.overview", json!({}))
+}
+
+/// A page of removed flows with a copy whose time was up an hour ago.
+fn expired_view() -> Value {
+    let f = setup("phone-expired");
+    register_template(&f, 1);
+    instantiate(&f, &agent(OWNER), 1, 2);
+    f.clock.set(T0 + 7_200_000);
+    op(&f, "flow.overview", json!({"include_removed":true}))
+}
+
+#[test]
+fn phone_moved_and_expired_vectors_match_real_dispatch() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/flows-phone-v1-moved-pretag");
+    let mut files = [
+        ("overview-expired.json", expired_view()),
+        ("overview-moved.json", moved_view()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name, serde_json::to_string_pretty(&value).unwrap() + "\n"))
+    .collect::<Vec<_>>();
+    let sums = files
+        .iter()
+        .map(|(name, text)| format!("{:x}  {name}\n", Sha256::digest(text)))
+        .collect();
+    files.push(("SHA256SUMS", sums));
+    for (name, text) in files {
+        if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
+            std::fs::write(dir.join(name), &text).unwrap();
+        }
+        let stored = std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(stored, text, "handler vector drift: {name}");
+    }
 }
 
 #[test]

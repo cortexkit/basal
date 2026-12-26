@@ -115,7 +115,7 @@ scheduler's time zone database. If the name can't be resolved or is outside
 The manifest also gains a `template` object, required whenever `params` is present:
 - `max_per_agent`: 1 to 100. The most live instances of this template one agent may have.
 - `max_live` (optional): 1 to 10,000. The most live instances of this template across all agents.
-- `max_lifetime`: a duration. Every instance expires, and none may outlive this.
+- `max_lifetime`: a duration. Every instance expires, and none may outlive this. For a template whose schedule fires once, allow at least 7 days more than its time can lie ahead: that is how long an instance lives on after its time, if it may, so that a computer that was off can catch up.
 
 A `duration` parameter's `min` must be at least basal's minimum schedule interval (60 seconds), including a script-only duration. A template whose `min` is lower is refused at registration with `template_bound_invalid`. A duration used as `trigger.schedule.interval` must also have `max` at most `365d`, the scheduler's ceiling. A script-only duration may have a larger positive maximum. Minimums must not exceed maximums; path/repo roots must be absolute after `~` expansion, or `"$projects"`; host, root and enum lists contain distinct entries. Host and root lists are nonempty, with at most 64 entries.
 
@@ -312,7 +312,7 @@ Request:
 {"template": "string", "version": 1, "params": {}, "expires_in": "7d"}
 ```
 
-Omit `version` to use the current approved version. `expires_in` is a duration, at most the template's `max_lifetime`. An omitted `params` is the same as `{}`. Missing values use their defaults, if declared, or return `param_missing`.
+Omit `version` to use the current approved version. `expires_in` is a duration, at most the template's `max_lifetime`. An instance whose schedule fires once (`at`) ends no earlier than 7 days after that time, or as late as `max_lifetime` allows, because a computer that is off at that time runs it when it is back. A shorter `expires_in` isn't refused, but raised to that end. An omitted `params` is the same as `{}`. Missing values use their defaults, if declared, or return `param_missing`.
 
 When a built-in template has moved to the catalog, either its old name or the
 catalog id works for instantiation. For example, `remind-at` and
@@ -328,7 +328,7 @@ Reply:
  "params": {}, "expires_at": 1793001600000, "new": true}
 ```
 
-`params` is echoed in canonical form, and `expires_at` is in Unix milliseconds. Calling again with the same template, agent and values is idempotent: it moves the instance to the given version, extends `expires_at` to the new `expires_in` without ever shortening it, and answers `new: false`. If the instance is switched off, it stays off and the reply has `paused: true`; the `flow` tool also says why and what starts it again.
+`params` is echoed in canonical form, and `expires_at`, the real end, is in Unix milliseconds. Calling again with the same template, agent and values is idempotent: it moves the instance to the given version, extends `expires_at` to the new `expires_in` without ever shortening it, and answers `new: false`. If the instance is switched off, it stays off and the reply has `paused: true`; the `flow` tool also says why and what starts it again.
 
 A default and the same explicitly supplied canonical value identify the same
 instance. When a local zone default falls back to `UTC`, the reply includes
@@ -450,7 +450,7 @@ An instance can end, expire or advance its schedule without any reply passing th
 | Event | Published when |
 |---|---|
 | `flow_instance_created` | an instance is created, or an ended one is reopened |
-| `flow_instance_extended` | a repeat `flow.instantiate` moves its version or extends its expiry, or it goes on after a clock that ran ahead had ended it |
+| `flow_instance_extended` | a repeat `flow.instantiate` moves its version or extends its expiry, basal raises the end of an instance that an earlier build let end too early for its one-time schedule (at a start, after a move, or when its agent is back from the archive), or it goes on after a clock that ran ahead had ended it |
 | `flow_instance_ended` | it is ended, or its one-shot fire has run |
 | `flow_instance_expired` | its `expires_at` passes |
 | `flow_instance_rescheduled` | a schedule advance changes `next_fire_at_ms` for an instance whose approved manifest grants the `wait` sink; a consumed one-shot uses its ended event instead |

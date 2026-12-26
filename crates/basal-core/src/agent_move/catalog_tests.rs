@@ -1143,6 +1143,8 @@ const REMINDER: &str = "moving-reminder";
 const NOW: i64 = 1_800_000_000_000;
 const DUE: &str = "2027-01-15T09:00:00Z";
 const DUE_MS: i64 = NOW + 3_600_000;
+/// When the reminder ends, a week after its time. [`remind`] asks for only a day.
+const REMINDER_ENDS: i64 = DUE_MS + 7 * 24 * 3_600_000;
 
 fn clocked() -> TestRuntime {
     let mut f = runtime();
@@ -1312,7 +1314,7 @@ const VERSION: &str = "SELECT f.approved_version||':'||t.current_version||':'||t
 #[test]
 fn a_moved_catalog_reminder_goes_on_with_the_version_that_is_installed_here() {
     let (_source, id, staged) = moving_reminder();
-    let ends = NOW + 24 * 3_600_000;
+    let ends = REMINDER_ENDS;
     for passed in [false, true] {
         let destination = clocked();
         let rt = &destination.rt;
@@ -1360,6 +1362,41 @@ fn a_moved_catalog_reminder_goes_on_with_the_version_that_is_installed_here() {
     assert_eq!(settled(rt), LIVE);
     assert_eq!(text(rt, VERSION), [format!("1:1:{ends}")]);
     assert_eq!(runs_at(rt, DUE_MS), 1);
+}
+
+/// The other computer can still have the released version, which took any
+/// lifetime. The reminder goes on here at once or, if this computer has another
+/// version of its template, after a look.
+#[test]
+fn a_reminder_that_comes_with_an_early_end_gets_a_later_one_here() {
+    let (_source, id, mut staged) = moving_reminder();
+    for record in &mut staged.records {
+        if record["kind"] == "instance" {
+            record.insert("expires_at".into(), json!(DUE_MS + 3_600_000));
+        }
+    }
+    for version in [1, 2] {
+        let destination = clocked();
+        let rt = &destination.rt;
+        install_reminder(rt, version);
+        receive(rt, &staged);
+        assert!(look(rt).is_empty());
+        assert_eq!(settled(rt), LIVE);
+        assert_eq!(
+            text(rt, VERSION),
+            [format!("{version}:{version}:{REMINDER_ENDS}")]
+        );
+        assert_eq!(
+            text(
+                rt,
+                "SELECT flow_id||':'||event_name||':'||json_extract(body,'$.expires_at')
+                 FROM template_event_outbox"
+            ),
+            [format!("{id}:flow_instance_extended:{REMINDER_ENDS}")]
+        );
+        // The computer slept over the end that came along.
+        assert_eq!(runs_at(rt, DUE_MS + 48 * 3_600_000), 1);
+    }
 }
 
 #[test]
@@ -1529,14 +1566,14 @@ fn a_moved_catalog_reminder_expires_even_if_its_template_never_arrives() {
     let destination = clocked();
     let rt = &destination.rt;
     receive(rt, &staged);
-    assert_eq!(runs_at(rt, NOW + 25 * 3_600_000), 0);
+    assert_eq!(runs_at(rt, REMINDER_ENDS), 0);
     assert_eq!(
         text(rt, "SELECT event_name FROM template_event_outbox"),
         ["flow_instance_expired"]
     );
     install_reminder(rt, 1);
     settled(rt);
-    assert_eq!(runs_at(rt, NOW + 26 * 3_600_000), 0);
+    assert_eq!(runs_at(rt, REMINDER_ENDS + 3_600_000), 0);
 }
 
 /// Withdrawing a version clears the approval, not what the instance was made
@@ -1598,7 +1635,7 @@ fn an_instance_of_a_withdrawn_version_moves_with_that_version_and_no_approval() 
     let destination = clocked();
     let rt = &destination.rt;
     receive(rt, &staged);
-    assert_eq!(runs_at(rt, NOW + 25 * 3_600_000), 0);
+    assert_eq!(runs_at(rt, REMINDER_ENDS), 0);
     assert_eq!(
         text(
             rt,

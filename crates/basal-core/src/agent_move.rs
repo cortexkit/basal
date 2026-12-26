@@ -764,6 +764,8 @@ pub fn lift_with_schedule(
     )?;
     if lifted != 0 {
         catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
+        // Nothing could change these rows during the hold.
+        crate::templates::raise_early_ends(tx, now)?;
     }
     Ok(())
 }
@@ -1328,6 +1330,7 @@ pub fn reopen_with_schedule(
     )? > 0;
     if reopened {
         catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
+        crate::templates::raise_early_ends(tx, now)?;
     }
     Ok(reopened)
 }
@@ -2407,6 +2410,9 @@ impl crate::Runtime {
                     report.waiting.push(p.flow_id);
                 }
             }
+            // An instance can come from a computer with an earlier build, and its
+            // template can be installed here only later.
+            crate::templates::raise_early_ends(tx, now)?;
             Ok(report)
         })?;
         if !report.approved.is_empty() {

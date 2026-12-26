@@ -141,7 +141,7 @@ Creates or extends a bounded [template instance](templates.md) of an approved ve
 ```json
 {"template":"string","version?":"integer","params":"object","expires_in":"string","agent_id?":"string"}
 ```
-Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. `paused: true` is added while the instance is switched off, for example because a person paused it or uninstalled it before: it has its new end, but it runs only once it is switched on again. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
+Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. An instance whose schedule fires once ends no earlier than [7 days after that time](templates.md#flowinstantiate). A shorter `expires_in` isn't refused: `expires_at` in the reply is the real end. `paused: true` is added while the instance is switched off, for example because a person paused it or uninstalled it before: it has its new end, but it runs only once it is switched on again. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
 
 After `package.supersede`, `flow.instantiate` accepts both the old name (for
 example, `remind-at`) and the catalog id (`cortexkit--flow-remind-at`). It
@@ -732,9 +732,9 @@ The reply shape below is validated by `crates/basal-module/tests/list_contract.r
 
 Reply (machine-checked by `list_contract`):
 ```json
-{"as_of":"integer","flows":[{"flow_id":"string","state_epoch":"integer","state":"enabled|disabled|unapproved","approved_version":"integer|null","approval":"approval|null","install_checks":[{"version":"integer","error":"string"}],"install_cards":[{"version":"integer","attempt":"integer|null","state":"pending|approved|declined|expired|rejected|stale","rejected_reason":"string|null","disposition":"string|null"}],"pending_version":"integer|null","disabled":{"by":"operator|owner|auto|core|persona","reason":"string","at":"integer"},"last_run":{"run_id":"string","state":"string","ended_at":"integer","error_kind":"string|null","error":"string|null"},"needs_reconcile":"boolean","grant_losses":[{"flow_id":"string","provider":"string","grant":"string","grant_label":"string","echoable":"boolean","run_id":"string","version":"integer","revision":"integer","state":"polling|stopped","failures":"integer","next_poll_at_ms":"integer","lost_at_ms":"integer"}],"agent_retirement":{"agent_id":"string|null","agent_reference":"string|null","provider":"string","action":"string","at_ms":"integer"},"over":"string|null"}]}
+{"as_of":"integer","flows":[{"flow_id":"string","state_epoch":"integer","state":"enabled|disabled|unapproved","approved_version":"integer|null","approval":"approval|null","install_checks":[{"version":"integer","error":"string"}],"install_cards":[{"version":"integer","attempt":"integer|null","state":"pending|approved|declined|expired|rejected|stale","rejected_reason":"string|null","disposition":"string|null"}],"pending_version":"integer|null","disabled":{"by":"operator|owner|auto|core|persona|move","reason":"string","at":"integer"},"last_run":{"run_id":"string","state":"string","ended_at":"integer","error_kind":"string|null","error":"string|null"},"needs_reconcile":"boolean","grant_losses":[{"flow_id":"string","provider":"string","grant":"string","grant_label":"string","echoable":"boolean","run_id":"string","version":"integer","revision":"integer","state":"polling|stopped","failures":"integer","next_poll_at_ms":"integer","lost_at_ms":"integer"}],"agent_retirement":{"agent_id":"string|null","agent_reference":"string|null","provider":"string","action":"string","at_ms":"integer"},"over":"string|null"}]}
 ```
-`over` says why a flow no longer runs, whatever its `state`: `ended` (its owner ended the template instance), `expired`, `revoked` (the instance's approval was revoked) or `removed`; it is null while the flow can run. The `flow` tool's `list` leaves such flows out, in its text and in its structured reply, unless they are asked for in `flow_ids`; its text gives the number of template instances left out. `disabled` and `last_run` may each be null, but their keys must be present. All times are Unix epoch milliseconds. `pending_version` is the newest undecided installed version (with a card or awaiting policy confirmation), or null; `approved_version` is null until approval. `state` uses the same approval-first computation as `flow.health`. `last_run` is the most recent finished run, not an in-flight run. For a run that did not succeed, `last_run.error_kind` is the run's stored error kind (such as `script`) and `last_run.error` is its error detail flattened to one plain line and cut to 200 characters, ending in `…` when cut; both are null for a successful run. The `flow` tool's `list` text adds the finish time, kind and error line after a failed run's id and leaves successful runs' lines unchanged. `needs_reconcile` is true if any run awaits reconciliation. The disable's actor kind, reason and time are the recorded disable, or null after enabling. `by` is `operator`, `owner` (the owning agent), `auto` (the runtime's loop protection), `core`, or `persona` (the persona switch). A `core` disable may mean core revoked the version, holds no install of that version, or approved a different code hash for it; it may also mean `grant_lost` or `agent_retired`. Losing core's approval also clears the approved version, so the flow lists as `unapproved`; approval of a newer version clears that stop, but does not override an operator or owner stop.
+`over` says why a flow no longer runs, whatever its `state`: `ended` (its owner ended the template instance), `expired`, `revoked` (the instance's approval was revoked) or `removed`; it is null while the flow can run. The `flow` tool's `list` leaves such flows out, in its text and in its structured reply, unless they are asked for in `flow_ids`; its text gives the number of template instances left out. `disabled` and `last_run` may each be null, but their keys must be present. All times are Unix epoch milliseconds. `pending_version` is the newest undecided installed version (with a card or awaiting policy confirmation), or null; `approved_version` is null until approval. `state` uses the same approval-first computation as `flow.health`. `last_run` is the most recent finished run, not an in-flight run. For a run that did not succeed, `last_run.error_kind` is the run's stored error kind (such as `script`) and `last_run.error` is its error detail flattened to one plain line and cut to 200 characters, ending in `…` when cut; both are null for a successful run. The `flow` tool's `list` text adds the finish time, kind and error line after a failed run's id and leaves successful runs' lines unchanged. `needs_reconcile` is true if any run awaits reconciliation. The disable's actor kind, reason and time are the recorded disable, or null after enabling. `by` is `operator`, `owner` (the owning agent), `auto` (the runtime's loop protection), `core`, `persona` (the persona switch), or `move` (a move of its agent to or from another computer; earlier builds said `owner` there). A `core` disable may mean core revoked the version, holds no install of that version, or approved a different code hash for it; it may also mean `grant_lost` or `agent_retired`. Losing core's approval also clears the approved version, so the flow lists as `unapproved`; approval of a newer version clears that stop, but does not override an operator or owner stop.
 
 For a flow that came with its agent from another computer and doesn't run here yet, `disabled.reason` is a sentence that says why and what helps. The `flow` tool's text repeats it.
 
@@ -768,15 +768,19 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   `entorhinal.enumerate {workspaceId:id}`'s matching `workspaces[].name`.
   An absent name or failed registry read becomes `name:null`, never a lost
   flow or a failed list. Repeated workspace ids share one name lookup.
-- `state`: precedence is **removed**, **pending_approval** (no approved
+- `state`: precedence is **removed** (also a template instance whose time is
+  up, see `removed_count` below), **pending_approval** (no approved
   version), **disabled**, **needs_reconcile** (any run needs reconciliation),
   then **enabled**. A newer pending request does not hide a working approved
   version. Declined/expired-only flows remain `pending_approval`; their
   individual decisions appear in details, not as new overview states.
-- `disabled`: `{by, reason}` or null. For a flow that came with its agent from
-  another computer and doesn't run here yet, `reason` is a sentence that says
-  why and what helps. The actor kinds are `operator`, `owner`,
-  `auto`, `core`, and `persona`. `persona` means the persona switch disabled
+- `disabled`: `{by, reason}` or null. The actor kinds are `operator`, `owner`,
+  `auto`, `core`, `persona`, and `move`. `move` means that a move of its agent
+  stopped the flow; earlier builds said `owner` there. For a flow that came with
+  its agent from another computer and doesn't run here yet, `reason` is the code
+  `moved_pending_approval` while the person's answer to its card, or a key after
+  it, is all that is missing. For any other reason it is a sentence that says why
+  and what helps. `flow.list` has the sentence in every case. `persona` means the persona switch disabled
   the flow; the owning agent's own disable remains `owner` while the pair is
   off. A disable can coexist with `removed`.
 - `allowed_actions`: what an app may offer for the row, any of `pause`,
@@ -846,11 +850,16 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   Unbound flows omit `persona`. The same member appears in `flow.details`.
 
 Optional filters combine with AND. `include_removed` defaults to false.
+A template instance whose `expires_at` has passed counts as removed, like one that
+ended by itself: it leaves the live rows, `removed_count` counts it, and the
+removed pages show it at the time of its end. While a run of it is under way or
+waits for the person's answer, its row stays live. Once `flow.instantiate` starts
+it again, it is live again. `flow.details` answers for it as for any other flow.
 `removed_count` always counts all matching removed flows, regardless of the
 page. `include_removed:true` appends a page of removed rows to the live ones,
 and `only_removed:true` sends just that page and reads no live row, with or
 without `include_removed`. The page is ordered by
-removal time newest first and by descending `flow_id` for ties. Older rows
+removal time, or for an instance whose time is up by its end, newest first and by descending `flow_id` for ties. Older rows
 whose removal time was not recorded come last. `removed_limit` is an integer
 from 1 through 200, default 50. To read more, pass the previous reply's opaque
 `removed_next_cursor` as `removed_cursor` with the same filters. New removals
@@ -897,7 +906,10 @@ removed rows moves with every removal.
 
 The first StreamData frame contains the current answer. After that, basal
 wakes the watch on relevant committed flow, install, card, package, template
-and finished-run changes. Approving a new package or template version can
+and finished-run changes. The end of a template instance's time is such a change,
+because basal then notes that it announced the end. For an archived or moving
+agent it notes that only once the agent is back, so an open watch drops the
+row with the next change of anything else. Approving a new package or template version can
 change a copy's name or icon without changing its running version. The watch
 also wakes when core starts, updates or clears a temporary install hold
 (for example, because [catalog status is stale](#packagecatalog_status)),
@@ -1085,7 +1097,9 @@ with unknown audit fields left null. No history tables are rebuilt or deleted.
 Approval of a fresh ordinary version clears those audit fields with removal.
 
 Synthetic, handler-generated examples (including refusals and SHA-256 hashes)
-are in [`test-vectors/flows-phone-v1`](../test-vectors/flows-phone-v1/).
+are in [`test-vectors/flows-phone-v1`](../test-vectors/flows-phone-v1/), and those
+for moved flows and instances whose time is up in
+[`test-vectors/flows-phone-v1-moved-pretag`](../test-vectors/flows-phone-v1-moved-pretag/).
 `phone_vectors_match_real_dispatch_and_sha256sums` checks every byte against
 real dispatch. Set `BASAL_PRINT_PHONE_VECTORS=1` for that test with `--nocapture`
 to print the generated file map when intentionally updating the contract.
@@ -1878,7 +1892,8 @@ names on each item.
   - **An instance of a template.** If the exact version it ran is still served
     here, it goes on with that. Otherwise it goes on with the version that
     `flow.instantiate` would use, if its values fit, and keeps its id, its state
-    and its end. A time in its values may have passed during the move. If a value
+    and its end, except that an end which is too early for its one-time schedule is
+    raised as by `flow.instantiate`. A time in its values may have passed during the move. If a value
     doesn't fit, or a new setting would give the instance another id, it waits.
     `path` and `repo` values are full paths, so a file or Git watch goes on only
     if the same path is within the template's bounds here. For such a template Basal
@@ -1893,8 +1908,9 @@ names on each item.
     or that has never registered, is no answer about its operations and events. The
     flow is then `not_ready`, and the sentence names the module.
 
-  The replies' `disabled.reason` says in a sentence why a flow waits. Internally
-  each has a short code: `not_checked`, `waits_for_card`, `waits_for_key`,
+  `disabled.reason` of `flow.list` says in a sentence why a flow waits. The apps'
+  reads do the same, except [while it waits for its approval](#flowoverview).
+  Internally each has a short code: `not_checked`, `waits_for_card`, `waits_for_key`,
   `key_missing`, `declined`, `card_ended`, `not_ready`, `cant_run_here`,
   `settings_dont_fit`, `other_code` or `package_missing`.
 
@@ -1954,7 +1970,8 @@ names on each item.
   `import` stages as on a move. `activate` with the matching `sourceCutId`
   reopens the retained flows exactly as they were before the archive, with
   approvals intact and nothing waiting for approval, and clears the archived
-  mark. A Catalog copy whose card expired or was answered in the meantime gets
+  mark. An instance made by an earlier build whose end is too early for its
+  one-time schedule gets a [later end](templates.md#flowinstantiate) then. A Catalog copy whose card expired or was answered in the meantime gets
   one new card, unless the person declined it. So does an install with `secrets`
   whose card expired. If they changed since the archive, it refuses `local_advanced`. A
   Catalog copy whose package was uninstalled during the archive ends at that
