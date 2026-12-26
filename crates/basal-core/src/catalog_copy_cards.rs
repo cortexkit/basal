@@ -816,6 +816,9 @@ pub(crate) fn serve(
         approved_version=excluded.approved_version,removed=0,removed_by=NULL,removed_at=NULL,
         first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)",
          params![copy.flow,copy.agent,version,now,copy.package,made_by])?;
+    if !was_live {
+        crate::events::refuse_waiting(tx, copy.flow)?;
+    }
     let (card, approved_via, had_statements) = match copy.approval {
         CopyApproval::Card(id, had_statements) => (Some(id), None, had_statements),
         CopyApproval::CatalogInstall => (None, Some("catalog_install"), false),

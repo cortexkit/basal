@@ -1465,6 +1465,9 @@ impl crate::Runtime {
                     // A refused run must leave neither a new instance nor a reopened one.
                     tx.execute_batch("SAVEPOINT template_creation")?;
                 }
+                if reopen {
+                    crate::events::refuse_waiting(tx, &id)?;
+                }
                 let expiry = existing
                     .as_ref()
                     .and_then(|e| e.5)

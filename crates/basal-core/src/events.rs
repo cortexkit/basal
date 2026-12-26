@@ -322,6 +322,18 @@ fn receipt(tx: &Transaction, flow: &str, notice: &Notice, state: &str, now: i64)
     Ok(())
 }
 
+/// Refuses every event that waits for `flow`. Whoever opens a flow again that
+/// had ended calls this in the same transaction: what waited belongs to the
+/// time before the end, and the drain can't tell it from an event for the flow
+/// as it is now.
+pub(crate) fn refuse_waiting(tx: &Transaction, flow: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
+        [flow],
+    )?;
+    Ok(())
+}
+
 /// Puts a first approval that was stored while the clock ran ahead at the start
 /// of this batch. The flow is approved, so the true time has passed, and once
 /// the clock reached the wrong one, every event published before it would count
