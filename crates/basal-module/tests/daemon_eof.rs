@@ -251,7 +251,7 @@ fn supervised_binary_restores_its_name_under_a_numeric_launch() {
             write_atomic(&file, &info).unwrap();
             let module = Process(
                 Command::new(&exec_path)
-                    .arg0("/opt/cortexkit/bin/ck-basal")
+                    .arg0(&binary)
                     .args(["--subc".as_ref(), file.as_os_str()])
                     .env_clear()
                     .env("SUBC_MODULE_ID", "basal")
@@ -281,7 +281,7 @@ fn supervised_binary_restores_its_name_under_a_numeric_launch() {
             let name = std::fs::read_to_string(format!("/proc/{}/comm", module.0.id())).unwrap();
             assert_eq!(
                 name.trim(),
-                "ck-basal",
+                "ckdev-basal",
                 "process name after a numeric-exec launch was {name:?}"
             );
         })
