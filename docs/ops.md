@@ -783,8 +783,13 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   stopped the flow; earlier builds said `owner` there. For a flow that came with
   its agent from another computer and doesn't run here yet, `reason` is the code
   `moved_pending_approval` while the person's answer to its card, or a key after
-  it, is all that is missing. For any other reason it is a sentence that says why
-  and what helps. `flow.list` has the sentence in every case. `persona` means the persona switch disabled
+  it, is all that is missing. For any other reason it is a sentence to the person
+  that says why and what helps. `flow.list` has a sentence in every case, worded
+  for the Fonso as well. Such a flow also has `code` here, for an app that uses
+  words of its own: `waits_for_card`, `waits_for_key`, `key_missing`, `declined`,
+  `card_ended`, `not_ready`, `cant_run_here`, `settings_dont_fit`, `other_code`,
+  `package_missing` or `not_checked`. More codes can be added; show `reason` for
+  one that you don't know. `persona` means the persona switch disabled
   the flow; the owning agent's own disable remains `owner` while the pair is
   off. A disable can coexist with `removed`.
 - `allowed_actions`: what an app may offer for the row, any of `pause`,

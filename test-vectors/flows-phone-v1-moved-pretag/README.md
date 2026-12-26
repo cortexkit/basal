@@ -1,8 +1,8 @@
 # Flows read samples: moved flows and copies whose time is up
 
 Each file holds the bare result of one `flow.overview`. The rows of
-`flow.overview_watch` and `flow.details` have the same members. No member is new;
-only these values are.
+`flow.overview_watch` and `flow.details` have the same members. Only `disabled.code`
+is a new member; the rest are new values.
 
 | File | Request | What it shows |
 | --- | --- | --- |
@@ -15,8 +15,11 @@ What a reader has to know:
   after `flows-phone-v1.13` and before this one said `owner` there.
 - `disabled.reason` is the code `moved_pending_approval` while such a flow waits for
   the person's answer to its card, or for a key after it. For any other reason it is
-  a sentence that says why the flow doesn't run and what helps. `flow.list` has the
-  sentence in every case.
+  a sentence to the person that says why the flow doesn't run and what helps.
+- `disabled.code` comes with every such flow, for an app that uses its own words:
+  `waits_for_card`, `waits_for_key`, `key_missing`, `declined`, `card_ended`,
+  `not_ready`, `cant_run_here`, `settings_dont_fit`, `other_code`, `package_missing` or
+  `not_checked`. More can be added; for one that you don't know, show `reason`.
 - A copy whose time is up has the state `removed`, like one that ended by itself.
   It isn't among the live rows. `removed_count` counts it, and the removed pages
   show it, ordered by the time of its end. While a run of it is under way or waits

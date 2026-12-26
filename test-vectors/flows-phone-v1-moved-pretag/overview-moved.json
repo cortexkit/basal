@@ -8,6 +8,7 @@
       "audience": null,
       "disabled": {
         "by": "move",
+        "code": "waits_for_card",
         "reason": "moved_pending_approval"
       },
       "flow_id": "flow-phone-moved-card",
@@ -35,7 +36,8 @@
       "audience": null,
       "disabled": {
         "by": "move",
-        "reason": "It came along when its Fonso moved here and doesn't run yet, because the person declined its approval card. If they want it after all, its Fonso has to install a new version of it."
+        "code": "declined",
+        "reason": "It came along when its Fonso moved here and doesn't run yet, because you declined its approval. If you want it after all, ask its Fonso to install a new version of it."
       },
       "flow_id": "flow-phone-moved-declined",
       "last_run": null,
@@ -62,6 +64,7 @@
       "audience": null,
       "disabled": {
         "by": "move",
+        "code": "waits_for_key",
         "reason": "moved_pending_approval"
       },
       "flow_id": "flow-phone-moved-key",

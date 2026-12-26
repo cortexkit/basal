@@ -1067,15 +1067,23 @@ fn entries(
         let reconcile: bool = log_reconcile.contains(&flow_id);
         // The released apps look for the stored code to say that the flow waits for
         // the person's approval. They get it only where that is the reason.
-        let waits = moved.get(&flow_id).filter(|reason| !reason.waits_for_approval());
+        let moved = moved.get(&flow_id);
+        let waits = moved.filter(|reason| !reason.waits_for_approval());
         let state = if removed { "removed" } else if approved.is_none() { "pending_approval" } else if state == "disabled" { "disabled" } else if reconcile { "needs_reconcile" } else { "enabled" };
         let package: Option<String> = r.get(10)?;
         let mut value = json!({
             "flow_id":flow_id,"owner":owner,"version":r.get::<_,Option<u32>>(9)?,"state":state,
-            "disabled":disabled_by.map(|by| json!({
-                "by":disabled_kind(&by),
-                "reason":super::disabled_reason(&by, disabled_reason, waits.map(Reason::sentence)),
-            })),
+            "disabled":disabled_by.map(|by| {
+                let mut disabled = json!({
+                    "by":disabled_kind(&by),
+                    "reason":super::disabled_reason(&by, disabled_reason, waits.map(Reason::sentence_to_person)),
+                });
+                // For an app that says it in its own words.
+                if let (Some(moved), true) = (moved, by == basal_core::agent_move::MOVE_ACTOR) {
+                    disabled["code"] = json!(moved.code);
+                }
+                disabled
+            }),
             "audience":null,"last_run":null,
         });
         if r.get::<_, bool>(38)? {

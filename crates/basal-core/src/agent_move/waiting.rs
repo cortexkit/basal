@@ -159,13 +159,51 @@ impl Reason {
         matches!(self.code.as_str(), WAITS_FOR_CARD | WAITS_FOR_KEY)
     }
 
-    /// The whole answer to "why doesn't it run?".
-    pub fn sentence(&self) -> String {
+    /// [`Self::words`] for a place that only the person reads.
+    fn words_to_person(&self) -> (String, &'static str) {
         let (because, advice) = self.words();
-        format!(
-            "It came along when its Fonso moved here and doesn't run yet, because {because}. {advice}."
-        )
+        match self.code.as_str() {
+            WAITS_FOR_CARD => (because, "You find the card under Approvals"),
+            KEY_MISSING => (
+                because,
+                "Add the key, and then ask its Fonso to install a new version of it",
+            ),
+            DECLINED => (
+                "you declined its approval".into(),
+                "If you want it after all, ask its Fonso to install a new version of it",
+            ),
+            CARD_ENDED => (
+                because,
+                "If you still want it, ask its Fonso to install it again; then you get a new card",
+            ),
+            CANT_RUN_HERE => (
+                because,
+                "Once that is put right, Automations tries again by itself within an hour; or ask its Fonso to install a new version of it",
+            ),
+            SETTINGS_DONT_FIT => (
+                because,
+                "Once that is put right, Automations tries again by itself within an hour; or ask its Fonso to start it again with other settings",
+            ),
+            _ => (because, advice),
+        }
     }
+
+    /// The whole answer to "why doesn't it run?", for the Fonso as well as the
+    /// person.
+    pub fn sentence(&self) -> String {
+        came_along_because(self.words())
+    }
+
+    /// The same answer, addressed to the person.
+    pub fn sentence_to_person(&self) -> String {
+        came_along_because(self.words_to_person())
+    }
+}
+
+fn came_along_because((because, advice): (String, &str)) -> String {
+    format!(
+        "It came along when its Fonso moved here and doesn't run yet, because {because}. {advice}."
+    )
 }
 
 /// What `agent_move_pending.last_check` holds for a flow.
