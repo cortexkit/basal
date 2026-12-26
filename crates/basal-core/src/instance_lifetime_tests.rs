@@ -724,3 +724,70 @@ fn a_package_copy_that_a_move_back_replaced_starts_again() {
         assert_eq!(copies(runs), [flow], "it runs, and a later move carries it");
     }
 }
+
+/// The checks for a lost permission end with the version that lost it, so only
+/// the next version itself can end the pause.
+#[test]
+fn another_version_ends_the_pause_for_a_lost_permission_alone() {
+    let retired = "UPDATE flows SET agent_retirement='{\"agent_id\":\"other\",\"agent_reference\":null,\"provider\":\"plexus\",\"action\":\"send\",\"at_ms\":1}'";
+    for template in [true, false] {
+        for (stop, by) in [
+            ("", None),
+            (
+                "UPDATE flows SET disabled_by='operator:operator'",
+                Some("operator:operator"),
+            ),
+            (
+                "UPDATE flow_grant_losses SET state='stopped'",
+                Some("basal"),
+            ),
+            (retired, Some("basal")),
+        ] {
+            let f = runtime();
+            let serve = |version: u32| -> String {
+                let reply = if template {
+                    store_version(&f, version, serde_json::json!({}));
+                    f.rt.instantiate("on-create", version, "BASAL", &serde_json::json!({}), "1h")
+                        .unwrap()
+                } else {
+                    let manifest = serde_json::json!({
+                        "id":"kept","version":version,"purpose":"Exercise an update.",
+                        "explanation":"Runs on a schedule for a test, without additional effects.",
+                        "changes":"Changes the test behavior to exercise an upgrade.",
+                        "trigger":{"schedule":{"interval":"1h"}}
+                    });
+                    f.rt.register_approved_package_fixture("return 1;", &manifest.to_string())
+                        .unwrap();
+                    f.rt.ensure_instance("kept", version, "BASAL", version.into())
+                        .unwrap()
+                };
+                reply["flow_id"].as_str().unwrap().to_owned()
+            };
+            let flow = serve(1);
+            f.rt.store()
+                .write(|tx| {
+                    crate::install::disable(tx, &flow, &crate::Actor::Core, "grant_lost", NOW)
+                        .unwrap();
+                    tx.execute(
+                        "INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at)
+                         VALUES (?1,'plexus','g1','Read access',1,'run',1,'polling',0,0)",
+                        [&flow],
+                    )?;
+                    tx.execute_batch(stop)?;
+                    Ok(())
+                })
+                .unwrap();
+
+            assert_eq!(serve(2), flow);
+            let record = f.rt.flow(&flow).unwrap().unwrap();
+            assert_eq!(record.approved_version, Some(2));
+            assert_eq!(record.disabled_by.as_deref(), by, "template={template} {stop}");
+            assert_eq!(record.enabled, by.is_none());
+            let schedule = if by.is_none() { "2 active" } else { "2 disabled" };
+            assert_eq!(
+                texts(&f, "SELECT version||' '||state FROM schedules"),
+                [schedule]
+            );
+        }
+    }
+}

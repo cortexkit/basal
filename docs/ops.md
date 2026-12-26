@@ -1617,8 +1617,9 @@ Basal module. Unanswered or negative checks back off from one second to a
 one-minute cap on the runtime clock; `yes`
 clears the lost-grant cause. The flow runs again only if no other lost grant,
 stopped restoration, retirement, or operator/owner disable remains. Removal or
-revocation stops polling, and so does a new version. When a Catalog copy starts
-to run a new version, the pause ends under the same conditions, without a check.
+revocation stops polling, and so does a new version. When an instance of a
+template or a copy of a package starts to run another version, the pause ends
+under the same conditions, without a check.
 Explicit enable clears the pause and permits the
 deferred call to retry; a fresh grant refusal can pause it again. Restoring
 access is an operator action outside basal, currently `ck-plexus-admin grant …`.

@@ -403,7 +403,7 @@ pub(crate) fn clear(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Turns a flow on again when a new approval starts to serve it, if a lost
+/// Turns a flow on again when another version starts to serve it, if a lost
 /// permission is all that keeps it off. The checks for a lost permission end
 /// when another version is approved, so after them nothing would end the pause.
 /// If the permission is still missing, the first refused call pauses the flow

@@ -1629,6 +1629,7 @@ impl crate::Runtime {
                     } else {
                         crate::schedule::table::remove(tx, &id)?;
                     }
+                    crate::grant_loss::resume_under_new_approval(tx, &id, now)?;
                 }
                 if crate::install::is_disabled(tx, &id)? {
                     crate::schedule::table::disable(tx, &id, time)?;

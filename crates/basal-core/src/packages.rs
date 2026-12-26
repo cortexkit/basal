@@ -1172,9 +1172,9 @@ impl Runtime {
             // A same-version generation changes only ordering and removal.
             // In particular, a disabled schedule must not be reset by a resend.
             if previous != Some(version) {
+                let time = jiff::Timestamp::from_millisecond(now)
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
                 if let Some(spec) = manifest.trigger.schedule {
-                    let now = jiff::Timestamp::from_millisecond(self.config().clock.now_ms())
-                        .map_err(|e| CoreError::Invalid(e.to_string()))?;
                     schedule::table::approve_instance(
                         tx,
                         &ScheduledFlow {
@@ -1182,14 +1182,15 @@ impl Runtime {
                             version: u64::from(version),
                             spec,
                         },
-                        now,
+                        time,
                         &self.config().schedule,
                     )?;
-                    if install::is_disabled(tx, &id)? {
-                        schedule::table::disable(tx, &id, now)?;
-                    }
                 } else {
                     schedule::table::remove(tx, &id)?;
+                }
+                crate::grant_loss::resume_under_new_approval(tx, &id, now)?;
+                if install::is_disabled(tx, &id)? {
+                    schedule::table::disable(tx, &id, time)?;
                 }
             }
             if (was_removed || replaced) && !install::is_disabled(tx, &id)? {
