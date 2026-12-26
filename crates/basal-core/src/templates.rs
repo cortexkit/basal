@@ -1610,7 +1610,7 @@ impl crate::Runtime {
             if moved_to.is_some() {
                 reply["moved_from"] = json!(requested_template);
             }
-            return Ok(reply);
+            return Ok((reply, false));
         }
         let seen = identity::before_read(self, agent)?;
         // The registry read pages core's agent list over the network, so it
