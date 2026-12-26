@@ -393,6 +393,8 @@ wants the installed version, unless the person declined the last one. Then Basal
 announces the decline of a first use, which it held back until now:
 `flow_copy_changed` reports `declined`, and so does a repeat of the ensure. It
 also looks for such copies at each start.
+If the Catalog has gone back to the version that the copy runs, Basal withdraws
+the open card for the update instead.
 
 With `require_covered: true`, a covered or already serving copy returns the
 same `ensured` reply it normally would, including its `seq` and any resolved

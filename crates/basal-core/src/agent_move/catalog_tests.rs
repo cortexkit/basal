@@ -982,6 +982,38 @@ fn a_version_installed_during_a_hold_is_asked_for_when_the_hold_ends() {
     );
 }
 
+/// The person would otherwise see an approval that changes nothing.
+#[test]
+fn an_update_that_the_catalog_took_back_during_a_hold_is_withdrawn() {
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    approve(rt, 1, false);
+    roots(rt, 2, Some((2, 1, true)));
+    let card = text(
+        rt,
+        "SELECT card_id FROM catalog_copy_cards WHERE state='pending'",
+    )
+    .remove(0);
+    filed(rt, &card, InstallChoice::Approved, false);
+    cut(rt, CUT);
+    roots(rt, 3, Some((1, 1, false)));
+    assert_eq!(count(rt, OPEN), 1);
+    end_hold(rt);
+    assert_eq!(count(rt, OPEN), 0);
+    assert_eq!(
+        count(
+            rt,
+            "SELECT count(*) FROM catalog_copies WHERE version=1 AND update_version IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        text(rt, "SELECT elicitation_id FROM decision_withdrawals"),
+        [card]
+    );
+}
+
 /// Earlier versions ended cards like this without asking again.
 #[test]
 fn the_start_asks_again_for_each_copy_that_still_wants_its_lapsed_card() {

@@ -506,17 +506,20 @@ pub(crate) fn settle_local_hold(
     // Reconcile only serving copies that missed a replacement. A decline
     // clears update_version, so the latest attempt for the target also has
     // to be checked before interpreting a version mismatch as missed work.
+    // A copy that waits for the approval of another version than the installed
+    // one missed something too. The Catalog can have gone back to the version
+    // that the copy runs, and then nothing but this ends the card.
     let flows = tx
         .prepare(
             "SELECT c.flow_id FROM catalog_copies c JOIN catalog_installs i USING(package)
          JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
          WHERE c.agent_id=?1 AND i.installed=1 AND i.revoked_at IS NULL
-         AND c.version<>i.version AND c.update_version IS NOT i.version AND c.intent='on'
-         AND f.removed=0 AND f.approved_version=c.version AND c.removed_by IS NULL
+         AND c.intent='on' AND f.removed=0 AND f.approved_version=c.version AND c.removed_by IS NULL
          AND c.detach_deferred IS NULL AND c.detach_generation IS NULL
-         AND COALESCE((SELECT a.state FROM catalog_copy_cards a WHERE a.flow_id=c.flow_id
-             AND a.origin='update' AND a.version=i.version AND a.code_hash=i.code_hash
-             AND a.intent_seq=c.intent_seq ORDER BY a.attempt DESC LIMIT 1),'')<>'declined'
+         AND (c.update_version<>i.version OR (c.version<>i.version AND c.update_version IS NULL
+             AND COALESCE((SELECT a.state FROM catalog_copy_cards a WHERE a.flow_id=c.flow_id
+                 AND a.origin='update' AND a.version=i.version AND a.code_hash=i.code_hash
+                 AND a.intent_seq=c.intent_seq ORDER BY a.attempt DESC LIMIT 1),'')<>'declined'))
          ORDER BY c.flow_id",
         )?
         .query_map([agent], |row| row.get::<_, String>(0))?
