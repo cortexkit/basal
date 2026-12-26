@@ -1561,10 +1561,10 @@ last card closes. After a restart, a failed ack is sent again from the durable
 cursor before the next page is applied on that provider, which happens once a
 card is open there again. If a provider answers with a lower cursor than the
 one stored here, its store has gone back, for example after an update was
-undone. Basal then reads its feed once from the start, applies the answers it
-hasn't applied before, stores the lower cursor and logs one warning. An ack of
-the higher cursor is not sent, because the provider would take it for answers
-that Basal hasn't read. Retention tombstones close only their matching owned card
+undone. Basal then stores the start of the feed as its cursor, logs one warning
+and reads from there, so an answer it hasn't applied before isn't missed even if
+that read fails or Basal stops. An ack of the higher cursor is not sent, because
+the provider would take it for answers that Basal hasn't read. Retention tombstones close only their matching owned card
 and never apply a choice.
 
 Adding or removing a `consent/v1` provider does not require changing the daemon

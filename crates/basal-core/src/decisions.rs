@@ -1003,24 +1003,19 @@ impl Runtime {
         })
     }
 
-    /// Save a page read from the start of a feed that went back behind `from`.
-    /// This is the only write that lowers the position. It replaces only the
-    /// position the read began with. Returns whether it did.
-    pub fn put_back_decision_answer_page(
+    /// Read the provider's answers from the start again, because its store went
+    /// back behind `from`. This is the only write that lowers the position. It
+    /// replaces only the position the read began with. Returns whether it did.
+    pub fn restart_decision_answers(
         &self,
         path: &basal_host::DecisionPath,
         from: i64,
-        cursor: i64,
-        finding: Option<&str>,
     ) -> Result<bool> {
-        let now = self.config().clock.now_ms();
         self.store().write(|tx| {
             Ok(tx.execute(
-                "UPDATE decision_answer_cursors SET cursor=?3,ack_pending=1,
-                   answer_error=COALESCE(?4,answer_error),
-                   answer_error_at=CASE WHEN ?4 IS NOT NULL THEN ?5 ELSE answer_error_at END
+                "UPDATE decision_answer_cursors SET cursor=0,ack_pending=0
                  WHERE consent_path=?1 AND cursor=?2",
-                params![path.key(), from, cursor, finding, now],
+                params![path.key(), from],
             )? == 1)
         })
     }

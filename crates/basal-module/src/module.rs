@@ -398,18 +398,14 @@ impl DecisionSink for DecisionApplier {
         self.with_runtime(|rt| rt.save_decision_answer_page(path, cursor, finding))
     }
 
-    fn put_back_answer_page(
+    fn answers_went_back(
         &self,
         path: &basal_host::DecisionPath,
         from: i64,
-        cursor: i64,
-        finding: Option<&str>,
     ) -> Result<(), SinkError> {
-        let lowered = self
-            .with_runtime(|rt| rt.put_back_decision_answer_page(path, from, cursor, finding))?;
-        if lowered {
+        if self.with_runtime(|rt| rt.restart_decision_answers(path, from))? {
             let basal_host::DecisionPath::Consent(provider) = path;
-            tracing::warn!(target: "consent", %provider, from, cursor, "the store of Approvals went back; its answers were read again from the start");
+            tracing::warn!(target: "consent", %provider, from, "the store of Approvals went back; its answers are read again from the start");
         }
         Ok(())
     }
