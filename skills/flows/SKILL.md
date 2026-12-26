@@ -56,6 +56,9 @@ author as the agent audience.
 Approval binds to the exact bytes of script and manifest. **Any edit,
 whitespace included, needs a higher `version` and a new approval.** When a
 card is needed, `list` shows the version as pending until it is approved.
+Don't ask for the answer and don't poll `list`: when the person has approved or
+declined the card, or it ended without an answer, you're told the next time you're
+awake. This message doesn't wake you.
 
 ## Minimal working flow
 

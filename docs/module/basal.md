@@ -46,7 +46,7 @@ A Fonso that manages others can have a daily check-in, which comes on weekdays a
 
 The request arrives as a card in the Alfonso app, and on your phone if you paired one. While something waits for you, a colored **Approvals** button stands at the top right of the window. Click it, or press ⇧⌘P on macOS and Ctrl+Shift+P on Windows and Linux. On the iPhone, tap the notification, or the bell at the top right.
 
-The card says what the automation does, when it runs, what it may read and send, and what the trial did. Your approval covers exactly that version. When the Fonso changes the automation, you get a new card that says what's different. If you decline, that version never runs.
+The card says what the automation does, when it runs, what it may read and send, and what the trial did. Your approval covers exactly that version. When the Fonso changes the automation, you get a new card that says what's different. If you decline, that version never runs. The Fonso hears your answer the next time it's active.
 
 If you decline an update, the automation goes on as before, and you aren't asked about that update again; the next question comes with a newer version. If you want the update after all, and the automation belongs to a persona or an ability, turn that off where you turned it on, and on again: then you get a new card.
 

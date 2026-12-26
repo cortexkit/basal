@@ -1,3 +1,10 @@
+use std::future::Future;
+use std::task::{Context, Waker};
+
+use basal_host::consent::{
+    CarriedApproval, InstallAnswer, InstallChoice, InstallKind, PreparedStatement,
+};
+use basal_host::flow_install_keys::{Key, Kind};
 use rusqlite::params;
 
 use super::{owner_notices::restart, *};
@@ -8,6 +15,7 @@ use crate::agent_move::{
         SETTINGS_DONT_FIT,
     },
 };
+use crate::cards::{CardState, Filing, FilingAttempt};
 
 const AGENT: &str = "agent_0123456789abcdef";
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -395,7 +403,7 @@ fn an_unsent_message_is_tried_again_and_found_without_reading_the_whole_outbox()
             .read(|c| {
                 Ok(c.prepare(&format!(
                     "EXPLAIN QUERY PLAN SELECT MIN(bus_retry_at) FROM outbox WHERE {}",
-                    crate::owner_cards::UNSENT
+                    crate::owner_cards::sendable()
                 ))?
                 .query_map([], |r| r.get::<_, String>(3))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -413,4 +421,414 @@ fn an_unsent_message_is_tried_again_and_found_without_reading_the_whole_outbox()
         ),
         1
     );
+}
+
+const NOTES: &str = "deploy-notes";
+const PROVIDER: &str = "cingulate";
+const DAY: i64 = 24 * 3_600_000;
+
+/// An automation that the agent wrote.
+fn own(f: &Fixture, version: u32) -> InstallRequest {
+    let mut request = f.request(NOTES);
+    let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+    manifest["title"] = json!("Deploy notes");
+    manifest["version"] = json!(version);
+    if version > 1 {
+        manifest["changes"] = json!("Reads one more event.");
+    }
+    request.manifest = manifest.to_string();
+    request.author = AGENT.into();
+    request
+}
+
+/// [`own`], and it needs a key.
+fn own_with_key(f: &Fixture) -> InstallRequest {
+    let mut request = own(f, 1);
+    let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+    manifest["secrets"] = json!([{"name":"key","methods":["GET"],
+        "target":{"scheme":"https","host":"x.test","path":"/"}}]);
+    request.manifest = manifest.to_string();
+    request
+}
+
+/// Installs `request` and files its card, as `flow.install` does for the caller
+/// that `author` describes.
+fn file(f: &Fixture, request: &InstallRequest, author: serde_json::Value) -> FilingAttempt {
+    let installed = f.rt.install(request).unwrap();
+    let key = request.manifest.contains("secrets");
+    file_as(
+        f,
+        InstallKind::Flow,
+        &installed.flow_id,
+        installed.version,
+        author,
+        key,
+    )
+}
+
+fn file_as(
+    f: &Fixture,
+    kind: InstallKind,
+    id: &str,
+    version: u32,
+    author: serde_json::Value,
+    key: bool,
+) -> FilingAttempt {
+    let fields = json!({"wire_author":author});
+    let attempt = match f
+        .rt
+        .begin_install_filing(kind, id, version, PROVIDER, &fields)
+        .unwrap()
+    {
+        Filing::Send(attempt) => attempt,
+        other => panic!("{other:?}"),
+    };
+    let statement = PreparedStatement {
+        request_id: "request".into(),
+        carried: CarriedApproval::Statement {
+            statement_b64url: "c3RhdGVtZW50".into(),
+        },
+        expires_at_ms: f.rt.config().clock.now_ms() + DAY,
+        requires_entry_card: false,
+        requires_fleet_statement_card: false,
+        fleet_key: Some(Key {
+            kind: Kind::Grant,
+            name: "key".into(),
+        }),
+    };
+    let statements = if key { vec![statement] } else { Vec::new() };
+    let request = json!({"dedup_key":attempt.install_id,"binding":{"attempt":attempt.attempt}});
+    assert!(
+        f.rt.store_install_request(&attempt, &request, &statements)
+            .unwrap()
+    );
+    assert!(f.rt.mark_install_sending(&attempt).unwrap().is_some());
+    f.rt.finish_install_send(&attempt, &Ok(format!("card-{}", attempt.install_id)))
+        .unwrap();
+    attempt
+}
+
+/// What Approvals says about the card of `attempt`.
+fn reply(attempt: &FilingAttempt, choice: InstallChoice) -> InstallAnswer {
+    InstallAnswer {
+        kind: attempt.kind,
+        elicitation_id: format!("card-{}", attempt.install_id),
+        dedup_key: Some(attempt.install_id.clone()),
+        subject: attempt.card.flow_id.clone(),
+        version: attempt.card.version,
+        code_hash: crate::ids::hex(&attempt.card.code_hash),
+        binding: json!({"attempt":attempt.attempt}),
+        attempt: attempt.attempt,
+        choice,
+        presence_verified: true,
+    }
+}
+
+fn deliver(f: &Fixture, answer: &InstallAnswer) -> crate::Result<bool> {
+    let path = basal_host::DecisionPath::Consent(PROVIDER.into());
+    f.rt.answer_install_on(&path, answer)
+}
+
+fn answer(f: &Fixture, attempt: &FilingAttempt, choice: InstallChoice) {
+    assert!(deliver(f, &reply(attempt, choice)).unwrap());
+}
+
+/// The messages to the agent among everything that the bus gets now.
+fn told(f: &Fixture) -> Vec<String> {
+    let mut bodies = Vec::new();
+    for event in f.rt.pending_bus_events(64).unwrap() {
+        f.rt.bus_event_published(&event).unwrap();
+        if event.name == "flow_owner_cards" {
+            bodies.push(event.body);
+        }
+    }
+    bodies
+}
+
+/// The kind of each message, with the reason if it has one.
+fn said(f: &Fixture) -> Vec<String> {
+    told(f)
+        .iter()
+        .map(|body| {
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let kind = body["kind"].as_str().unwrap();
+            assert_eq!(body["flows"].as_array().unwrap().len(), 1);
+            match body["flows"][0]["reason"].as_str() {
+                Some(reason) => format!("{kind}:{reason}"),
+                None => kind.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// Approves a version as the approval settings do, without a card.
+fn approved_by_settings(f: &Fixture, request: &InstallRequest) {
+    let installed = f.rt.install(request).unwrap();
+    f.rt.store()
+        .write(|tx| {
+            crate::install::approve(
+                tx,
+                &installed.flow_id,
+                installed.version,
+                &installed.code_hash,
+                ("policy", crate::install::ApprovalProvenance::Policy("self")),
+                crate::install::ApprovalProof::Other,
+                1000,
+                &f.rt.config().schedule,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_fonso_hears_once_what_became_of_its_card() {
+    for (choice, sample) in [
+        (InstallChoice::Approved, "approved.json"),
+        (InstallChoice::Declined, "declined.json"),
+        (InstallChoice::Expired, "card-ended.json"),
+    ] {
+        let mut f = computer();
+        let request = own(&f, 1);
+        f.rt.install(&request).unwrap();
+        exec(
+            &f,
+            "UPDATE installs SET install_id='00112233445566778899aabbccddeeff'",
+        );
+        let attempt = file(&f, &request, json!({"scope":"head"}));
+        let answer = reply(&attempt, choice);
+
+        // Without the message, the answer isn't stored either, and Approvals
+        // sends it again.
+        exec(
+            &f,
+            "CREATE TRIGGER stop BEFORE INSERT ON outbox WHEN NEW.kind='flow.owner_cards'
+             BEGIN SELECT RAISE(ABORT,'stopped'); END",
+        );
+        assert!(deliver(&f, &answer).is_err());
+        let card = f.rt.card(&attempt.card.card_id).unwrap().unwrap();
+        assert_eq!(card.state, CardState::Pending);
+        exec(&f, "DROP TRIGGER stop");
+
+        assert!(deliver(&f, &answer).unwrap());
+        restart(&mut f);
+        f.rt.recover_unprepared_install_attempts().unwrap();
+        assert!(deliver(&f, &answer).unwrap());
+        let bodies = told(&f);
+        assert_eq!(bodies.len(), 1, "{sample}");
+        crate::owner_cards::samples::check(sample, &bodies[0]);
+
+        restart(&mut f);
+        f.rt.recover_unprepared_install_attempts().unwrap();
+        assert!(deliver(&f, &answer).unwrap());
+        assert!(told(&f).is_empty(), "{sample}");
+    }
+}
+
+/// The reader drops a message whose id it has seen.
+#[test]
+fn the_second_card_of_a_version_has_a_message_of_its_own() {
+    let f = computer();
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let attempt = file(&f, &own(&f, 1), json!({"scope":"head"}));
+        answer(&f, &attempt, InstallChoice::Expired);
+        let bodies = told(&f);
+        assert_eq!(bodies.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(
+            body["notice_id"],
+            format!("{AGENT}:{}:card_ended", attempt.install_id)
+        );
+        ids.insert(attempt.install_id);
+    }
+    assert_eq!(ids.len(), 2);
+}
+
+#[test]
+fn an_approval_of_a_paused_automation_says_so() {
+    let f = computer();
+    let first = file(&f, &own(&f, 1), json!({"scope":"head"}));
+    answer(&f, &first, InstallChoice::Approved);
+    assert_eq!(said(&f), ["approved"]);
+    f.rt.disable_flow(
+        NOTES,
+        &crate::install::Actor::Operator("operator".into()),
+        "paused",
+    )
+    .unwrap();
+    let second = file(&f, &own(&f, 2), json!({"scope":"head"}));
+    answer(&f, &second, InstallChoice::Approved);
+    assert_eq!(said(&f), ["approved:paused"]);
+}
+
+#[test]
+fn an_approval_that_waits_for_a_key_is_told_once_the_vault_has_decided() {
+    for (state, message) in [("granted", "approved"), ("ended", "declined:key_missing")] {
+        let f = computer();
+        let vault = |state: &str| {
+            *f.source.key_status.lock().unwrap() =
+                Some(json!([{"kind":"grant","name":"key","state":state}]));
+        };
+        vault("pending");
+        let attempt = file(&f, &own_with_key(&f), json!({"scope":"head"}));
+        answer(&f, &attempt, InstallChoice::Approved);
+        f.rt.poll_flow_install_keys().unwrap();
+        assert!(said(&f).is_empty(), "the version doesn't serve yet");
+        vault(state);
+        for _ in 0..2 {
+            f.rt.config().clock.advance(60_000);
+            f.rt.poll_flow_install_keys().unwrap();
+        }
+        assert_eq!(said(&f), [message]);
+    }
+}
+
+#[test]
+fn only_a_fonso_that_installed_the_automation_itself_is_told() {
+    for (author, caller) in [
+        // The operator can install in a Fonso's name.
+        (AGENT, json!({"operator":true})),
+        ("operator", json!({"operator":true})),
+        ("local:unverified", json!({"local":true})),
+    ] {
+        let f = computer();
+        let mut request = own(&f, 1);
+        request.author = author.into();
+        let attempt = file(&f, &request, caller);
+        answer(&f, &attempt, InstallChoice::Approved);
+        assert!(said(&f).is_empty(), "{author}");
+    }
+
+    let f = computer();
+    let manifest = json!({"id":"weekly-digest","version":1,"purpose":"Sum up the week.",
+        "explanation":"Runs on a schedule for each of its agents.",
+        "trigger":{"schedule":{"interval":"1h"}}});
+    f.rt.register_package("return 1;", &manifest.to_string())
+        .unwrap();
+    let author = json!({"scope":"head"});
+    let attempt = file_as(&f, InstallKind::Package, "weekly-digest", 1, author, false);
+    answer(&f, &attempt, InstallChoice::Declined);
+    assert!(said(&f).is_empty(), "a package");
+}
+
+#[test]
+fn an_approval_without_a_card_and_a_replaced_card_are_not_told() {
+    let f = computer();
+    approved_by_settings(&f, &own(&f, 1));
+    assert!(said(&f).is_empty(), "the reply to the install says it");
+
+    // The settings approve version 3 while the card of version 2 is open.
+    let replaced = file(&f, &own(&f, 2), json!({"scope":"head"}));
+    approved_by_settings(&f, &own(&f, 3));
+    answer(&f, &replaced, InstallChoice::Approved);
+    assert!(said(&f).is_empty(), "an approved version replaced it");
+
+    let replaced = file(&f, &own(&f, 4), json!({"scope":"head"}));
+    let newer = file(&f, &own(&f, 5), json!({"scope":"head"}));
+    answer(&f, &replaced, InstallChoice::Expired);
+    assert!(said(&f).is_empty(), "the card of a newer version is open");
+
+    f.rt.store()
+        .write(|tx| {
+            crate::cards::finish_attempt(tx, newer.kind, &newer.card, "withdrawn", None, 1000)
+        })
+        .unwrap();
+    answer(&f, &newer, InstallChoice::Declined);
+    assert!(said(&f).is_empty(), "withdrawn");
+}
+
+#[test]
+fn an_answer_that_prefrontal_cannot_read_about_is_not_told_later() {
+    let f = computer();
+    f.source.reads_owner_cards.store(false, Ordering::Relaxed);
+    let attempt = file(&f, &own(&f, 1), json!({"scope":"head"}));
+    answer(&f, &attempt, InstallChoice::Declined);
+    f.source.reads_owner_cards.store(true, Ordering::Relaxed);
+    answer(&f, &attempt, InstallChoice::Declined);
+    assert!(said(&f).is_empty());
+}
+
+#[test]
+fn an_expired_card_is_told_only_if_nobody_asks_again() {
+    for came_along in [false, true] {
+        let f = computer();
+        let attempt = file(&f, &own_with_key(&f), json!({"scope":"head"}));
+        if came_along {
+            exec(
+                &f,
+                &format!(
+                    r#"INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
+                       SELECT flow_id,'{AGENT}','{CUT}',1,code_hash,'{{"state":"enabled"}}',1000 FROM installs"#
+                ),
+            );
+        }
+        answer(&f, &attempt, InstallChoice::Expired);
+        assert!(said(&f).is_empty(), "a new card follows");
+
+        // The vault says that the key is gone.
+        let next = match f.rt.install_filing(InstallKind::Flow, NOTES, 1).unwrap() {
+            Filing::Send(next) => next,
+            other => panic!("{other:?}"),
+        };
+        let next = f.rt.claim_flow_card_renewal(&next, PROVIDER).unwrap();
+        let next = next.unwrap();
+        for _ in 0..2 {
+            f.rt.end_flow_card_renewal(&next, "not_found").unwrap();
+        }
+        f.rt.recover_unprepared_install_attempts().unwrap();
+        if came_along {
+            assert!(said(&f).is_empty(), "the version is submitted again");
+        } else {
+            assert_eq!(said(&f), ["card_ended"]);
+        }
+    }
+}
+
+/// Only the card of a version that came with a move can be answered while its
+/// agent leaves again. Every other open card keeps the agent here.
+#[test]
+fn an_answer_during_a_move_is_told_once_the_agent_stays_here() {
+    for (end, messages) in [
+        ("given up", vec!["approved"]),
+        ("archived", vec!["approved"]),
+        ("moved away", Vec::new()),
+    ] {
+        let f = computer();
+        arrived(&f, NOTES, Some("Deploy notes"));
+        let attempt = file(&f, &own(&f, 1), json!({"agent_id":AGENT}));
+        exec(
+            &f,
+            &format!(
+                "INSERT INTO agent_move_holds(agent_id,kind,cut_id,at) VALUES ('{AGENT}','frozen','next',1)"
+            ),
+        );
+        answer(&f, &attempt, InstallChoice::Approved);
+        assert!(said(&f).is_empty(), "{end}");
+
+        let woken = || {
+            std::pin::pin!(f.rt.store().overview_changes().outbox_changed())
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        };
+        woken();
+        assert!(!woken());
+        match end {
+            "given up" => {
+                exec(&f, "DELETE FROM agent_move_holds WHERE cut_id='next'");
+                f.rt.agent_move_changed();
+            }
+            "archived" => {
+                f.rt.archive_agent(AGENT, "next", "archive", |_, _| Ok(()))
+                    .unwrap();
+            }
+            _ => {
+                f.rt.release_agent(AGENT, "next", "away", |_, _| Ok(()))
+                    .unwrap();
+            }
+        }
+        assert!(woken(), "{end}: the publisher looks again");
+        assert_eq!(said(&f), messages, "{end}");
+    }
 }
