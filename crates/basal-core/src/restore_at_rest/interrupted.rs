@@ -235,7 +235,8 @@ pub(super) mod tests {
     fn dump_entire_conn(conn: &Connection) -> Vec<(String, Vec<Vec<SqlValue>>)> {
         let tables: Vec<String> = query_rows(
             conn,
-            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT name FROM sqlite_schema WHERE type='table'
+             AND (name NOT LIKE 'sqlite_%' OR name='sqlite_sequence') ORDER BY name",
             [],
         )
         .into_iter()
@@ -459,7 +460,7 @@ pub(super) mod tests {
         snapshot
     }
 
-    fn new_program(run_id: &str, admitted_at: i64) -> NewRun<'_> {
+    pub(in crate::restore_at_rest) fn new_program(run_id: &str, admitted_at: i64) -> NewRun<'_> {
         NewRun {
             run_id,
             agent_id: "agent-a",

@@ -324,6 +324,50 @@ fn flow_reply_migration_77_preserves_a_populated_v76_store() {
     assert_eq!(after, before);
 }
 
+#[test]
+fn restored_programs_migration_78_preserves_a_populated_v77_store() {
+    let conn = crate::sqlite::open_in_memory().unwrap();
+    let (earlier, from_v78) = MIGRATIONS.split_at(MIGRATIONS.partition_point(|m| m.version < 78));
+    assert_eq!(earlier.last().unwrap().version, 77);
+    assert_eq!(from_v78[0].version, 78);
+    for migration in earlier {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian)
+         VALUES ('carrier','key','old-run','{}','agent');
+         INSERT INTO codemode_scopes(run_id,request) VALUES ('old-scope','{}');
+         INSERT INTO codemode_late_acks(custodian,through_seq) VALUES ('agent',50);",
+    )
+    .unwrap();
+    let mut before = store_contents(&conn);
+    before.remove("sqlite_schema");
+    conn.execute_batch(from_v78[0].statements).unwrap();
+    let mut after = store_contents(&conn);
+    after.remove("sqlite_schema");
+    assert_eq!(after.remove("restored_programs"), Some(vec![]));
+    assert_eq!(after, before);
+    assert_eq!(
+        conn.query_row(
+            "SELECT wr FROM pragma_table_list WHERE name='restored_programs'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1,
+        "the primary key must own the table's storage"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT type, \"notnull\", pk FROM pragma_table_info('restored_programs') WHERE name='run_id'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+        )
+        .unwrap(),
+        ("TEXT".into(), 1, 1)
+    );
+}
+
 fn store_contents(conn: &Connection) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
     let names = conn
         .prepare(

@@ -28,19 +28,24 @@
 //! This pass leaves pending deliveries in place. Startup and senders must check
 //! the marker before the prepared copy can be put into service.
 
+pub(crate) mod binding;
 mod interrupted;
+mod positions;
 mod stopped;
 
 #[cfg(test)]
 mod barriers;
+#[cfg(test)]
+mod binding_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, Result, Store, store::read_unsigned};
+use crate::{CoreError, Result, Store};
 
+pub(crate) use binding::load_binding;
 pub use stopped::{Reminder, ReminderOutcome};
 
 const MARKER_KEY: &str = "restore.at_rest";
@@ -71,6 +76,8 @@ pub struct Summary {
     pub held_flow_ids: Vec<String>,
     pub reminders: Vec<Reminder>,
     pub old_rows_through: OldRowsThrough,
+    pub restored_programs_count: u64,
+    pub restored_programs_digest: String,
 }
 
 /// Counts for this pass. Existing pauses and removals are counted separately
@@ -94,10 +101,11 @@ pub struct Counts {
     pub reminders_upcoming: usize,
 }
 
-/// Highest stored positions before this pass, including completed deliveries.
+/// Positions reserved for copied rows, including deliveries already pruned.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OldRowsThrough {
     pub outbox: u64,
+    pub codemode_late_results: u64,
     pub flow_version_event_outbox: u64,
     pub template_event_outbox: BTreeMap<String, u64>,
 }
@@ -107,15 +115,18 @@ pub struct OldRowsThrough {
 pub fn prepare(store: &Store, inputs: Inputs<'_>) -> Result<Summary> {
     validate(inputs)?;
     // A repeat needs only a read, not even an empty write transaction.
-    if let Some(summary) = store.read(load_marker)?
-        && is_repeat(&summary, inputs)?
+    if let Some(summary) = store.read(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let summary = load_binding(&tx)?.map(|binding| binding.summary);
+        tx.commit()?;
+        Ok(summary)
+    })? && is_repeat(&summary, inputs)?
     {
         return Ok(summary);
     }
     store.write(|tx| {
-        // The marker used for carry-forward must come from the same snapshot
-        // as the flows and reminder evidence.
-        match load_marker(tx)? {
+        // Check the binding again in the snapshot used for carry-forward.
+        match load_binding(tx)?.map(|binding| binding.summary) {
             Some(summary) if is_repeat(&summary, inputs)? => Ok(summary),
             earlier => prepare_in_tx(tx, inputs, earlier),
         }
@@ -142,33 +153,6 @@ impl Summary {
     }
 }
 
-fn load_marker(conn: &Connection) -> Result<Option<Summary>> {
-    let text: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key=?1", [MARKER_KEY], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    text.map(|text| {
-        if !text.trim_start().starts_with('{') {
-            return Err(CoreError::Corrupt(format!(
-                "{MARKER_KEY}: expected a JSON object"
-            )));
-        }
-        let marker: Summary = serde_json::from_str(&text)
-            .map_err(|error| CoreError::Corrupt(format!("{MARKER_KEY}: {error}")))?;
-        if marker.version != MARKER_VERSION {
-            return Err(CoreError::Corrupt(format!(
-                "{MARKER_KEY}: unknown version {}",
-                marker.version
-            )));
-        }
-        validate(marker.inputs())
-            .map_err(|error| CoreError::Corrupt(format!("{MARKER_KEY}: {error}")))?;
-        Ok(marker)
-    })
-    .transpose()
-}
-
 fn is_repeat(summary: &Summary, inputs: Inputs<'_>) -> Result<bool> {
     if summary.run_id != inputs.run_id {
         return Ok(false);
@@ -189,7 +173,8 @@ fn prepare_in_tx(
     let restored_at_ms = inputs.restored_at_ms;
     let classified = stopped::classify_reminders(tx, restored_at_ms)?;
     let flows = PausedFlows::read(tx)?;
-    let old_rows_through = OldRowsThrough::read(tx)?;
+    let old_rows_through = positions::reserve(tx, earlier.as_ref().map(|s| &s.old_rows_through))?;
+    let (restored_programs_count, restored_programs_digest) = binding::exclude_programs(tx)?;
     let replacement_checks_pending = !inputs.this_computer
         || earlier
             .as_ref()
@@ -255,14 +240,10 @@ fn prepare_in_tx(
         held_flow_ids: held.into_iter().collect(),
         reminders: reminders.into_values().collect(),
         old_rows_through,
+        restored_programs_count,
+        restored_programs_digest,
     };
-    let marker = serde_json::to_string(&summary)
-        .map_err(|error| CoreError::Store(format!("cannot encode {MARKER_KEY}: {error}")))?;
-    tx.execute(
-        "INSERT INTO meta(key,value) VALUES (?1,?2)
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![MARKER_KEY, marker],
-    )?;
+    binding::save_prepared(tx, &summary)?;
     Ok(summary)
 }
 
@@ -294,25 +275,6 @@ impl PausedFlows {
             }
         }
         Ok(Self { disabled, removed })
-    }
-}
-
-impl OldRowsThrough {
-    fn read(tx: &Transaction<'_>) -> Result<Self> {
-        Ok(Self {
-            outbox: tx.query_row("SELECT coalesce(max(seq),0) FROM outbox", [], |r| {
-                read_unsigned(r, 0)
-            })?,
-            flow_version_event_outbox: tx.query_row(
-                "SELECT coalesce(max(position),0) FROM flow_version_event_outbox",
-                [],
-                |r| read_unsigned(r, 0),
-            )?,
-            template_event_outbox: tx
-                .prepare("SELECT flow_id,max(seq) FROM template_event_outbox GROUP BY flow_id")?
-                .query_map([], |r| Ok((r.get(0)?, read_unsigned(r, 1)?)))?
-                .collect::<rusqlite::Result<_>>()?,
-        })
     }
 }
 
@@ -432,6 +394,7 @@ mod tests {
             summary.old_rows_through,
             OldRowsThrough {
                 outbox: 3,
+                codemode_late_results: 1,
                 flow_version_event_outbox: 17,
                 template_event_outbox: BTreeMap::from([("flow-tpl".into(), 9)]),
             }
@@ -448,7 +411,9 @@ mod tests {
                     {"flow_id":"c-future", "trigger_id":summary.reminders[2].trigger_id, "due_ms":12000, "outcome":"upcoming"},
                     {"flow_id":"d-person", "trigger_id":summary.reminders[3].trigger_id, "due_ms":6000, "outcome":"started_unknown"},
                 ],
-                "old_rows_through": {"outbox":3, "flow_version_event_outbox":17, "template_event_outbox":{"flow-tpl":9}},
+                "old_rows_through": {"outbox":3, "codemode_late_results":1, "flow_version_event_outbox":17, "template_event_outbox":{"flow-tpl":9}},
+                "restored_programs_count": 3,
+                "restored_programs_digest": summary.restored_programs_digest,
             })
         );
         let after = persistent_rows(f.store());
@@ -659,7 +624,7 @@ mod tests {
             assert_eq!(
                 marker(f.store())["old_rows_through"],
                 json!({
-                    "outbox":0, "flow_version_event_outbox":0, "template_event_outbox":{},
+                    "outbox":0, "codemode_late_results":0, "flow_version_event_outbox":0, "template_event_outbox":{},
                 })
             );
             f.reopen(77_777);
@@ -690,11 +655,14 @@ mod tests {
         f.store()
             .write(|tx| {
                 tx.execute_batch(
-                    "CREATE TRIGGER fail_restore_marker BEFORE INSERT ON meta
+                    "UPDATE codemode_late_acks SET through_seq=100;
+                 CREATE TRIGGER fail_restore_marker BEFORE INSERT ON meta
                  WHEN NEW.key='restore.at_rest'
                   AND NOT EXISTS (SELECT 1 FROM live_runs)
                   AND NOT EXISTS (SELECT 1 FROM flows WHERE state='enabled')
                   AND NOT EXISTS (SELECT 1 FROM codemode_runs WHERE status='running')
+                   AND EXISTS (SELECT 1 FROM restored_programs WHERE run_id='prog-main')
+                   AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='codemode_late_results' AND seq=100)
                  BEGIN SELECT RAISE(ABORT,'injected at marker insert'); END;",
                 )?;
                 Ok(())
@@ -756,7 +724,7 @@ mod tests {
         assert_eq!(prepare(&store, INPUTS), Err(CoreError::Cut));
         drop(store);
         f.reopen(99_000);
-        let saved = f.store().read(load_marker).unwrap().unwrap();
+        let saved: Summary = serde_json::from_value(marker(f.store())).unwrap();
         assert_eq!(saved.counts.runs_closed, 4);
         assert_eq!(saved.counts.programs_interrupted, 2);
         let before = dump_entire_store(f.store());

@@ -551,6 +551,10 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
                      CREATE INDEX flow_tool_calls_saved ON flow_tool_calls(saved_at)
                          WHERE result IS NOT NULL;",
     },
+    Migration {
+        version: 78,
+        statements: "CREATE TABLE restored_programs (run_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;",
+    },
 ];
 
 /// Each different codemode tool list, stored once under its `catalog_digest`,
