@@ -73,6 +73,11 @@ fn construction_recovers_every_running_row_before_returning() {
     assert!(f.attempts.try_recv().is_err());
     let again = construct(&f).unwrap();
     assert_eq!(again.result("r").unwrap().unwrap(), result);
+    assert_eq!(again.wait("r", Duration::ZERO).unwrap(), Some(result));
+    assert_eq!(
+        again.wait("terminal", Duration::ZERO).unwrap(),
+        Some(terminal)
+    );
     assert_eq!(
         f.host.events.lock().unwrap().len(),
         2,

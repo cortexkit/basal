@@ -3264,7 +3264,10 @@ fn wall_deadline_kills_a_worker_with_a_blocked_delivery() {
         let _ = driver_thread.send(thread::current().id());
     }));
     let (terminal, ended) = mpsc::channel();
-    f.supervisor.on_terminal(Arc::new(move |_, result| {
+    let store = f.host.store.clone();
+    let clock = f.clock.clone();
+    f.supervisor.on_terminal(Arc::new(move |id| {
+        let result = Supervisor::result_for(&store, &clock, id)?.unwrap();
         let _ = terminal.send(result);
         Ok(())
     }));
@@ -4900,6 +4903,117 @@ fn scope_closed(store: &Store) -> bool {
             )?)
         })
         .unwrap()
+}
+
+#[test]
+fn one_program_ending_loads_only_its_calls_in_constant_statements() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let exercise = |call_count| {
+        let f = Fixture::new();
+        let store = &f.host.store;
+        for id in ["a", "b"] {
+            store
+                .write(|tx| {
+                    assert!(store::insert_run(tx, &new_run(id), None)?);
+                    for position in 0..call_count {
+                        assert!(store::start_call(tx, id, position, "read", 0, 100, None)?);
+                    }
+                    tx.execute(
+                        "UPDATE codemode_calls SET outcome='ok', duration_ms=1, held=1, \
+                         waited_on_person=(position % 2 = 0) WHERE run_id=?1",
+                        [id],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let selects = Arc::new(AtomicUsize::new(0));
+        let call_lists = Arc::new(AtomicUsize::new(0));
+        let select_count = selects.clone();
+        let call_list_count = call_lists.clone();
+        store
+            .with_writer_for_test(|conn| {
+                // These result queries are prepared on every read. Count the
+                // statements and how often one asks for a call's tool name.
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    match ctx.action {
+                        AuthAction::Select => {
+                            select_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        AuthAction::Read {
+                            table_name: "codemode_calls",
+                            column_name: "tool",
+                            ..
+                        } => {
+                            call_list_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                    Authorization::Allow
+                }))
+            })
+            .unwrap();
+
+        let (ending, endings) = mpsc::channel();
+        f.supervisor.on_terminal(Arc::new(move |id| {
+            ending.send(id.to_owned()).unwrap();
+            Ok(())
+        }));
+        let (checked, checks) = mpsc::channel();
+        *f.supervisor.0.before_terminal_sleep.lock().unwrap() = Some(Arc::new(move |id| {
+            let (resume, paused) = mpsc::channel();
+            if checked.send((id.to_owned(), resume)).is_ok() {
+                let _ = paused.recv_timeout(TIMEOUT);
+            }
+        }));
+
+        let wait = |id: &'static str| {
+            let supervisor = f.supervisor.clone();
+            spawn_bounded(move || supervisor.wait(id, TIMEOUT).unwrap())
+        };
+        let a = wait("a");
+        let b = wait("b");
+        let parked: BTreeMap<_, _> = (0..2)
+            .map(|_| checks.recv_timeout(TIMEOUT).unwrap())
+            .collect();
+        assert_eq!(
+            parked.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        let terminal = super::super::store::tests::completed();
+        f.clock.set(101);
+        // Commit while both waiters are between checking SQLite and sleeping.
+        store_end(&f.supervisor.0, "a", &terminal, None).unwrap();
+        assert_eq!(endings.recv_timeout(TIMEOUT).unwrap(), "a");
+        for resume in parked.into_values() {
+            resume.send(()).unwrap();
+        }
+        let (still_running, resume_b) = checks.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(still_running, "b");
+        let result = a.join("wait for a").expect("missed a's end");
+        assert_eq!(result["status"], "completed");
+        let calls = result["calls"].as_array().unwrap();
+        assert_eq!(calls.len() as u64, call_count);
+        for (position, call) in calls.iter().enumerate() {
+            assert_eq!(call["waited_on_person"], position % 2 == 0);
+        }
+        assert_eq!(
+            call_lists.load(Ordering::Relaxed),
+            1,
+            "only a's waiter reads calls"
+        );
+        let statements = selects.load(Ordering::Relaxed);
+
+        // Release the other waiter only after taking the measurements.
+        store_end(&f.supervisor.0, "b", &terminal, None).unwrap();
+        resume_b.send(()).unwrap();
+        assert!(b.join("wait for b").is_some());
+        statements
+    };
+
+    assert_eq!(exercise(1), exercise(200));
 }
 
 #[test]

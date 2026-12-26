@@ -239,6 +239,7 @@ pub struct CallRecord {
     pub outcome: Outcome,
     pub code: Option<String>,
     pub duration_ms: Option<i64>,
+    pub waited_on_person: bool,
 }
 
 /// What a run id names.
@@ -442,10 +443,26 @@ pub fn lookup(conn: &Connection, run_id: &str) -> Result<Lookup> {
     })
 }
 
+/// Whether the named run is still retained and has ended.
+pub(super) fn has_ended(conn: &Connection, run_id: &str) -> Result<bool> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM codemode_runs WHERE run_id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    status.map_or(Ok(false), |status| {
+        Status::parse(&status)
+            .map(Status::is_terminal)
+            .ok_or_else(|| CoreError::Corrupt(format!("codemode run status {status:?}")))
+    })
+}
+
 /// The run's calls in position order.
 pub fn calls(conn: &Connection, run_id: &str) -> Result<Vec<CallRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT position, tool, idempotency_key, input_bytes, intent_at, outcome, code, duration_ms, entered_at \
+        "SELECT position, tool, idempotency_key, input_bytes, intent_at, outcome, code, duration_ms, entered_at, waited_on_person \
          FROM codemode_calls WHERE run_id = ?1 ORDER BY position",
     )?;
     let rows = stmt
@@ -460,6 +477,7 @@ pub fn calls(conn: &Connection, run_id: &str) -> Result<Vec<CallRecord>> {
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, Option<i64>>(8)?,
+                r.get::<_, bool>(9)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -475,6 +493,7 @@ pub fn calls(conn: &Connection, run_id: &str) -> Result<Vec<CallRecord>> {
                 code,
                 duration_ms,
                 entered_at,
+                waited_on_person,
             )| {
                 Ok(CallRecord {
                     position: u64::try_from(position)
@@ -489,6 +508,7 @@ pub fn calls(conn: &Connection, run_id: &str) -> Result<Vec<CallRecord>> {
                         .ok_or_else(|| CoreError::Corrupt(format!("call outcome {outcome:?}")))?,
                     code,
                     duration_ms,
+                    waited_on_person,
                 })
             },
         )

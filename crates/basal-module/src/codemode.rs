@@ -143,15 +143,17 @@ impl Codemode {
         let live_sessions = sessions.clone();
         let admission_changes = Arc::new(admission_wait::Changes::default());
         let terminal_changes = admission_changes.clone();
-        supervisor.on_terminal(Arc::new(move |id, result| {
+        supervisor.on_terminal(Arc::new(move |id| {
             live_sessions.lock().unwrap().finished(id);
             terminal_changes.signal();
             // A caller that still waits gets this result as its reply. One that
             // was already told "still running" gets it through the late-result
             // feed, which is written here. A caller that is told so only after
             // this check writes the feed entry itself.
-            if let Some(store) = weak_store.upgrade()
-                && serial.lock().unwrap().owes(id)
+            let owes_result = serial.lock().unwrap().owes(id);
+            if owes_result
+                && let Some(store) = weak_store.upgrade()
+                && let Some(result) = Supervisor::result_for(&store, &clock, id)?
             {
                 let reply = Settled::new(id, result);
                 let mut late = serial.lock().unwrap();
@@ -575,9 +577,8 @@ impl Codemode {
     fn settled(&self, id: &str) -> Result<Option<Settled>, ErrorBody> {
         Ok(self
             .supervisor
-            .result(id)
+            .terminal_result(id)
             .map_err(storage)?
-            .filter(|result| result["status"] != "running")
             .map(|result| Settled::new(id, result)))
     }
 
