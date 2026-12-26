@@ -11,6 +11,7 @@ use std::{
     process::Command,
 };
 
+use basal_proto::util::hex;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey};
 use rand_core::OsRng;
@@ -83,10 +84,6 @@ fn bus_command(bus: &Path, args: &[String]) -> Result<Value, String> {
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("{} returned invalid JSON: {error}", bus.display()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn public_half(value: &str) -> Result<(), String> {
