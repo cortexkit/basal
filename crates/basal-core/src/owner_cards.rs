@@ -11,7 +11,8 @@ use serde::Serialize;
 
 use crate::{
     CoreError, Result, Runtime,
-    agent_move::waiting::{self, Arrival},
+    agent_move::waiting::{self, Arrival, OTHER_CODE, PACKAGE_MISSING},
+    catalog_templates,
 };
 
 /// The kind of the outbox rows, and the operation that prefrontal knows them by.
@@ -41,6 +42,10 @@ struct Flow<'a> {
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
+    /// The name in the Catalog of the package that has to be installed or
+    /// updated here, if it is from there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<String>,
 }
 
 /// The body on the bus, with its members in this order.
@@ -65,6 +70,20 @@ fn queue(tx: &Transaction<'_>, message: &Message<'_>) -> Result<()> {
     Ok(())
 }
 
+/// `agent` leaves this computer, so what its unsent messages say isn't so any
+/// more. The rows stay and count as sent: the publisher may just be sending one of
+/// them, and it settles the row by its number afterwards.
+pub(crate) fn drop_unsent(tx: &Transaction<'_>, agent: &str, now: i64) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE outbox SET bus_published_at=?2,delivered_at=?2
+             WHERE {UNSENT} AND json_extract(body,'$.agent_id')=?1"
+        ),
+        params![agent, now],
+    )?;
+    Ok(())
+}
+
 /// `agent_name` is what the name of an automation calls the agent.
 fn waiting_after_move<'a>(
     tx: &Transaction<'_>,
@@ -79,6 +98,11 @@ fn waiting_after_move<'a>(
             flow_id: &flow.flow_id,
             title: name.unwrap_or_else(|| flow.flow_id.clone()),
             reason: Some(&flow.reason.code),
+            package: flow
+                .package
+                .as_deref()
+                .filter(|_| matches!(flow.reason.code.as_str(), PACKAGE_MISSING | OTHER_CODE))
+                .and_then(catalog_templates::catalog_name),
         });
     }
     Ok(Message {

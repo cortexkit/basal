@@ -323,7 +323,7 @@ fn list_names_temporary_install_holds_without_hiding_enable_state() {
 
 #[test]
 fn list_says_why_a_flow_that_came_with_a_move_waits() {
-    let why = "It came along when its Fonso moved here and doesn't run yet, because the person declined its approval card. If they want it after all, install a new version of it.";
+    let why = "It came along when its Fonso moved here and doesn't run yet, because the person declined its approval card. If they want it after all, its Fonso has to install a new version of it.";
     let text = FlowListText {
         waiting: [("watch".to_owned(), why.to_owned())].into(),
         ..FlowListText::default()

@@ -109,11 +109,16 @@ pub enum InstallError {
         module: String,
         op: String,
     },
-    /// Intake cannot validate an op while its provider or catalog is unavailable.
+    /// An install can't check an op or an event while its provider or the catalog
+    /// is unavailable.
     OpCatalogUnavailable {
         module: String,
+        /// The op or the event.
         op: String,
         reason: String,
+        /// Whether the catalog could be read and the module isn't there: it isn't
+        /// installed, or it is still starting.
+        module_missing: bool,
     },
     /// The module did not say whether the op only reads.
     UnmarkedOp {
@@ -285,7 +290,9 @@ impl std::fmt::Display for InstallError {
                 f,
                 "{module}.{op} is a plugin tool, which only a flow of one Fonso can use"
             )?,
-            Self::OpCatalogUnavailable { module, op, reason } => {
+            Self::OpCatalogUnavailable {
+                module, op, reason, ..
+            } => {
                 write!(f, "{module}.{op} could not be looked up: {reason}")?;
             }
             Self::UnmarkedOp { module, op } => write!(
@@ -758,26 +765,32 @@ fn op_for_install(
 ) -> std::result::Result<Option<basal_host::catalog::OpDecl>, InstallError> {
     catalog
         .lookup_op(module, op)
-        .map_err(|error| op_catalog_unavailable(module, op, &error))
+        .map_err(|error| op_catalog_unavailable(catalog, module, op, &error))
 }
 
+/// Why the op or event `op` of `module` can't be looked up now.
 fn op_catalog_unavailable(
+    catalog: &dyn Catalog,
     module: &str,
     op: &str,
     error: &basal_host::transport::WireError,
 ) -> InstallError {
-    let reason = match error {
-        basal_host::transport::WireError::Typed(refusal)
-            if refusal.reason == basal_host::flow_refusal::RefusalReason::ProviderNotCatalogued =>
-        {
-            format!("provider {module} is not currently catalogued; retry after it registers")
-        }
-        _ => format!("catalog unavailable: {error}"),
+    let module_missing = matches!(error, basal_host::transport::WireError::Typed(refusal)
+        if refusal.reason == basal_host::flow_refusal::RefusalReason::ProviderNotCatalogued);
+    let reason = if module_missing {
+        // Its id is in the message already. The person knows the module by the
+        // name that the apps show.
+        let name = catalog.module_display_name(module);
+        let name = name.as_deref().unwrap_or(module);
+        format!("provider {name} is not currently catalogued; retry after it registers")
+    } else {
+        format!("catalog unavailable: {error}")
     };
     InstallError::OpCatalogUnavailable {
         module: module.into(),
         op: op.into(),
         reason,
+        module_missing,
     }
 }
 
@@ -793,7 +806,7 @@ fn dynamic_op_for_install(
 ) -> std::result::Result<Value, InstallError> {
     let row = catalog
         .dynamic_flow_tool(module, op)
-        .map_err(|error| op_catalog_unavailable(module, op, &error))?;
+        .map_err(|error| op_catalog_unavailable(catalog, module, op, &error))?;
     let Some(row) = row else {
         return Err(InstallError::UnknownOp {
             module: module.into(),
@@ -903,17 +916,11 @@ pub(crate) fn validate_observed(
                 let mut e = event.clone();
                 e.module = module;
                 let checked = (|| {
-                    let decl = if retry_transient {
-                        catalog
-                            .lookup_event(&e.module, &e.name, e.version)
-                            .map_err(|error| InstallError::OpCatalogUnavailable {
-                                module: e.module.clone(),
-                                op: e.name.clone(),
-                                reason: format!("event catalog unavailable: {error}"),
-                            })?
-                    } else {
-                        catalog.event(&e.module, &e.name, e.version)
-                    };
+                    let decl = catalog
+                        .lookup_event(&e.module, &e.name, e.version)
+                        .map_err(|error| {
+                            op_catalog_unavailable(catalog, &e.module, &e.name, &error)
+                        })?;
                     let Some(decl) = decl else {
                         return Err(InstallError::UnknownEvent {
                             module: e.module.clone(),

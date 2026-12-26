@@ -262,6 +262,26 @@ fn missing_empty_or_unmatched_catalog_events_are_refused() {
     }
 }
 
+/// A module that isn't listed says nothing about its events: it can still be
+/// starting. The Fonso should try again, not look for a mistake.
+#[test]
+fn an_install_for_an_event_of_a_module_that_is_not_there_is_only_too_early() {
+    let capabilities = Arc::new(DaemonCapabilities::default());
+    acknowledge(&capabilities, &[CAP_CATALOG_EVENTS_V1]);
+    let (f, wire) = fixture(entry(), capabilities);
+    let listed = std::mem::replace(&mut *wire.catalog.lock().unwrap(), json!({"modules":[]}));
+    let error = install(&f, "github_pr_changed", 1).unwrap_err();
+    assert_eq!(error.code, "install_refused", "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("provider plexus is not currently catalogued; retry after it registers"),
+        "{error:?}"
+    );
+    *wire.catalog.lock().unwrap() = listed;
+    install(&f, "github_pr_changed", 1).unwrap();
+}
+
 #[test]
 fn an_event_run_waits_for_its_module_to_return_to_the_catalog() {
     use sha2::Digest;

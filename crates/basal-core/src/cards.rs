@@ -952,6 +952,18 @@ impl Runtime {
                 finish_attempt(tx, attempt.kind, &attempt.card, state, None, now)?;
                 return Ok(true);
             }
+            if actual.as_deref() == Some("filed")
+                && let Some(id) = request_id
+            {
+                // After a move away and back, Approvals can still have the card
+                // of the first stay open. It then takes this one for the same card
+                // and answers with the old id, whose withdrawal may still be
+                // waiting to be sent.
+                tx.execute(
+                    "DELETE FROM decision_withdrawals WHERE consent_path=?1 AND elicitation_id=?2",
+                    params![format!("consent:{}", attempt.provider), id],
+                )?;
+            }
             if actual.is_none()
                 && let Some(id) = request_id
             {
@@ -1083,6 +1095,21 @@ pub(crate) fn finish_attempt(
         && let Some(id) = &card.install_id
     {
         crate::secret_revocation::end_attempt(tx, &card.flow_id, card.version, id, now)?;
+    }
+    if kind == InstallKind::Flow {
+        // A version that came with a move can have waited for this card, so
+        // Basal looks at it again. It doesn't for a card that never got to the
+        // person: the look itself filed that one, and would follow at once upon
+        // each of its own failures.
+        let decided: bool = tx.query_row(
+            "SELECT COALESCE(send_result='filed',0) OR retry_at IS NOT NULL
+             FROM install_cards WHERE flow_id=?1 AND version=?2",
+            params![card.flow_id, card.version],
+            |row| row.get(0),
+        )?;
+        if decided {
+            crate::agent_move::recheck(tx, Some(&card.flow_id), None, now)?;
+        }
     }
     Ok(())
 }

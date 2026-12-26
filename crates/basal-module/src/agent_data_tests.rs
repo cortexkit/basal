@@ -76,6 +76,7 @@ struct Computer {
     module: Arc<Module>,
     host: MockHost,
     consent: MockConsent,
+    catalog: MockCatalog,
     dir: std::path::PathBuf,
 }
 
@@ -115,7 +116,7 @@ impl Computer {
             Hosts {
                 transport,
                 host: Arc::new(host.clone()),
-                catalog: Arc::new(catalog),
+                catalog: Arc::new(catalog.clone()),
                 consent: Arc::new(consent.clone()),
                 hooks: Arc::new(NoHooks),
             },
@@ -127,6 +128,7 @@ impl Computer {
             module: Arc::new(module),
             host,
             consent,
+            catalog,
             dir,
         }
     }

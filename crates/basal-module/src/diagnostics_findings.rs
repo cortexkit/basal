@@ -398,15 +398,22 @@ fn store_findings_with(
             [], finding("grant_lost", "disabled", "warn", "Flows are disabled because a grant was lost.",
                 "Inspect grant status through flow.health; grant references and labels are omitted."),
             |r| { let at: i64 = r.get(0)?; Ok((at, json!({"flow_id":r.get::<_,String>(1)?,"at_ms":at}))) }, Some(now))?);
-        // A flow that moved in from another computer waits disabled until
-        // prefrontal here approves its code; a day without that is worth a
-        // look, so it never sits silently disabled.
-        findings.extend(aggregate(conn,
-            "SELECT since,flow_id,agent_id FROM agent_move_pending WHERE since<=?1 ORDER BY since,flow_id",
-            [now.saturating_sub(MOVED_PENDING_MS)],
-            finding("moved_flows_pending", "approval", "warn", "Flows moved in from another computer have waited over a day for approval here.",
-                "Check the flows' install status with prefrontal; an install of the flow from its agent raises a fresh card."),
-            |r| { let at: i64 = r.get(0)?; Ok((at, json!({"at_ms":at,"flow_id":r.get::<_,String>(1)?,"agent_id":r.get::<_,String>(2)?}))) }, Some(now))?);
+        {
+            // A flow that moved in from another computer stays disabled until it
+            // can run here. After a day that is worth a look, except where nothing
+            // is left to do: the person declined it or let its card end, or its
+            // agent isn't here at the moment.
+            use basal_core::agent_move::waiting::{self, CARD_ENDED, DECLINED};
+            let waiting = waiting::list(conn, None, now)?;
+            let moved = waiting.iter()
+                .filter(|flow| flow.since_ms <= now.saturating_sub(MOVED_PENDING_MS) && !flow.held
+                    && !matches!(flow.reason.code.as_str(), DECLINED | CARD_ENDED))
+                .map(|flow| (flow.since_ms, flow));
+            findings.extend(sampled(moved, finding("moved_flows_pending", "approval", "warn",
+                "Flows that moved in from another computer have waited over a day to run here.",
+                "flow.list says why each of them waits."), now,
+                |at, flow| json!({"at_ms":at,"flow_id":flow.flow_id,"agent_id":flow.agent,"reason":flow.reason.code})));
+        }
         // A freeze stops the agent's flows until its move is released or
         // aborted; one held for hours means the move stalled.
         findings.extend(aggregate(conn,
@@ -951,8 +958,27 @@ mod tests {
             assert_eq!(finding["severity"], "warn");
             assert_eq!(
                 finding["samples"],
-                json!([{"at_ms": since - 1, "flow_id": "f", "agent_id": "agent_a"}])
+                json!([{"at_ms": since - 1, "flow_id": "f", "agent_id": "agent_a", "reason": "not_checked"}])
             );
+            // Nobody has to do anything about a flow that was uninstalled or
+            // declined, or whose agent is archived.
+            seed(store, "UPDATE flows SET removed=1");
+            quiet(store);
+            seed(
+                store,
+                "UPDATE flows SET removed=0;
+                 INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES ('agent_a','archived','c2','archive',1)",
+            );
+            quiet(store);
+            seed(
+                store,
+                "DELETE FROM agent_move_holds WHERE agent_id='agent_a';
+                 INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at) VALUES ('f',1,zeroblob(32),'{}','','agent_a','validated',1);
+                 INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,created_at,decided_by,decided_at) VALUES ('card','f',1,zeroblob(32),'agent_a','{}','declined',1,'operator',2)",
+            );
+            quiet(store);
+            seed(store, "UPDATE install_cards SET state='expired'");
+            quiet(store);
         });
     }
 

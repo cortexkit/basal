@@ -81,7 +81,7 @@ or enable operation is performed. A failed store read is an error frame.
 | `reconcile_pending` | `runs`, `decisions` | warn | Reconcile run admitted at least 1 hour ago, or open decision card created at least 1 hour ago; avoids nagging during normal human response time. |
 | `grant_lost` | `disabled` | warn | Immediately for flows disabled with reason `grant_lost`. Count is disabled flows. |
 | `agent_move_frozen` | `freeze` | warn | An agent frozen for a move for at least 6 hours: its flows run nothing until the move is released or aborted. Samples name the agent and the cut. |
-| `moved_flows_pending` | `approval` | warn | Flows that moved in from another computer approved there and have waited at least 24 hours to run here. `flow.list` says why each of them waits. Count is waiting flows; samples name the flow and its agent. |
+| `moved_flows_pending` | `approval` | warn | Flows that moved in from another computer approved there and have waited at least 24 hours to run here. `flow.list` says why each of them waits. A flow that was uninstalled, whose card was declined or ended without an answer, or whose agent is being moved or archived isn't counted. Count is waiting flows; samples name the flow, its agent and the `reason`, one of the codes under [Moving an agent's flows](#moving-an-agents-flows-agent-datav1). |
 | `outbox_stuck` | `undelivered` | warn | Owner-notice, message about cards, late-result wake, attribution-fact or changed-copy bus publications pending for at least 1 hour, plus other undelivered outbox rows, excluding permanent secret-revocation failures. A bus-only event is never a pending call. |
 | `outbox_stuck` | `secret_revocations` | error | Immediately for undelivered secret revocations with `failed_at`: grants may still be live. |
 | `quarantined` | `schedules_and_fires`, `outcomes` | warn | Any `schedule.corrupt` audit events or quarantined call outcomes in the requested window. Counts are audit events or outcome rows. |
@@ -367,7 +367,9 @@ unconfirmed card's statements have ended. In the same transaction it reserves th
 next attempt, so the version stays `pending`, and then files a new card with fresh
 statements and the author, warnings and trial of the install. It does so as long
 as the version is wanted: not approved, declined or revoked, no newer version
-installed, not uninstalled since, and the author not retired. While the author is
+installed, not uninstalled since, and the author not retired. The version that a
+move brought and that still waits here is wanted although a newer one is stored,
+because a move brings along every version. While the author is
 archived or moving, the new card waits for the end of that. If the vault or
 Cingulate can't be reached, Basal tries again with growing delays of up to 5
 minutes. A final refusal of the vault, for example because the key no longer
@@ -1195,8 +1197,11 @@ provides `flow-owner-cards/v1`. The body has these members:
   same id.
 - `agent_id`, `kind`, and `at_ms` in Unix milliseconds.
 - `flows`: at most 20 automations, each with `flow_id`, `title` (the name that the
-  apps show) and, if there is one, `reason`, a code without its detail. More codes
-  can be added.
+  apps show; for an instance whose package isn't here, worded from the version it
+  last ran) and, if there is one, `reason`, a code without its detail. More codes
+  can be added. With `package_missing` and `other_code`, `package` is the name in the
+  Catalog of the package that has to be installed or updated here, such as
+  `@cortexkit/flow-watch-file`. It is left out for a package that isn't from there.
 - `more`: how many automations are not named.
 
 So far `kind` is always `waiting_after_move`, and the occasion is the move's
@@ -1846,7 +1851,9 @@ names on each item.
   so a person's own stop stays, and the schedule's `missed` policy covers the
   time the move took. Basal looks at the waiting flows after activation, at
   startup, when local approval or the installed packages change, and when a
-  freeze or archive ends. No approval lookup goes to prefrontal.
+  freeze or archive ends. It also looks at a flow again when a card that the flow
+  waited for ends, for example the declined card of a newer version. No approval
+  lookup goes to prefrontal.
   - **A flow that the agent wrote.** Basal submits the stored script and
     manifest as an install by the owning agent: the same checks against this
     computer, the same approval settings, and the same card where one is
@@ -1862,12 +1869,17 @@ names on each item.
     and its end. A time in its values may have passed during the move. If a value
     doesn't fit, or a new setting would give the instance another id, it waits.
     `path` and `repo` values are full paths, so a file or Git watch goes on only
-    if the same path exists here within the template's bounds.
+    if the same path is within the template's bounds here. For such a template Basal
+    checks the values also where the exact version is served: first with that
+    version, then with the one that `flow.instantiate` would use. Until its project is
+    registered here, the watch waits with `settings_dont_fit` and is tried again.
   - **A copy of a package that core keeps** waits for its version to be approved
     here or for the next `flow.instance.ensure`.
   - **What couldn't be tried,** because another module gave no answer, or can't
     be installed here, because a program or folder is missing, is tried again
-    with growing pauses of at most an hour.
+    with growing pauses of at most an hour. A module that the daemon doesn't list,
+    or that has never registered, is no answer about its operations and events. The
+    flow is then `not_ready`, and the sentence names the module.
 
   The replies' `disabled.reason` says in a sentence why a flow waits. Internally
   each has a short code: `not_checked`, `waits_for_card`, `waits_for_key`,
@@ -1876,16 +1888,20 @@ names on each item.
 
   The agent gets one [message](#messages-about-cards-flowowner_cards) for each
   arrival, with everything that still waits, once each of its flows has been
-  looked at. If everything runs by then, it hears nothing. While one of them is
-  `not_ready`, which usually passes by itself, or prefrontal doesn't provide
-  `flow-owner-cards/v1`, the message is held back for up to ten minutes. A start of
+  looked at. If everything runs by then, it hears nothing. The message is held back
+  for up to ten minutes unless every reason comes from a card (`waits_for_card`,
+  `waits_for_key`, `key_missing`, `declined`, `card_ended`): right after a move,
+  modules, packages and projects appear one after another, and the other reasons
+  often pass by themselves. It is also held back while prefrontal doesn't provide
+  `flow-owner-cards/v1`. A start of
   basal begins these ten minutes anew. After that, basal sends what still waits.
   If prefrontal still can't read it, the agent isn't told about this arrival, also
   not after a later update of prefrontal, and the log says so. Basal notes in the
   waiting rows, in the transaction that queues the message, that the agent was
   told, so a restart neither loses nor repeats it. Nothing more is sent about the
   arrival, whatever changes later. An agent that is frozen or archived isn't told
-  before that ends. Flows that already waited before basal was updated to a version
+  before that ends. A message that the bus doesn't have yet when `release` comes
+  isn't sent any more. Flows that already waited before basal was updated to a version
   with this message count as an arrival that the agent hasn't been told about.
 
   An open card that Basal
@@ -1907,7 +1923,9 @@ names on each item.
   runs `busy`, `prepare` and `export` as for a move, then the archive form of
   `release` (`{refs, cutId, archive}`). Unlike a move's release, the flows'
   rows stay exactly as they were: enable state, approvals, schedules,
-  instances, `kv` and run history. The agent stays held and marked archived
+  instances, `kv` and run history. Only the open card of a flow that came with a
+  move and still waits here is withdrawn, as by a move's release. Basal asks again
+  when the agent is back. The agent stays held and marked archived
   under the archive id, so its flows admit nothing and due schedule times
   pass unplanned. The flows' backlogged events are discarded and counted as
   on a move. The cut's checkpoint keeps the stream's `sessionRef`, end and

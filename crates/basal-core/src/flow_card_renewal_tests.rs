@@ -471,63 +471,202 @@ fn a_card_that_approvals_has_forgotten_is_asked_for_again() {
     }
 }
 
+/// A computer to which the automation has just moved. The person approved
+/// version 1 on the other computer. With `newer`, the Fonso had also installed a
+/// version 2 there that nobody approved.
+fn moved_here(key: bool, newer: bool) -> (TestRuntime, agent_move::Staged) {
+    let source = runtime();
+    install(&source.rt, 1, key);
+    let hash = source
+        .rt
+        .store()
+        .read(|conn| {
+            Ok(conn.query_row("SELECT code_hash FROM installs", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })?)
+        })
+        .unwrap();
+    source
+        .rt
+        .approve(FLOW, 1, &hash.try_into().unwrap(), "source-card")
+        .unwrap();
+    if newer {
+        install(&source.rt, 2, key);
+    }
+    let bytes = source
+        .rt
+        .store()
+        .write(|tx| {
+            agent_move::freeze(tx, AGENT, CUT, NOW)?.unwrap();
+            Ok(agent_move::encode(tx, AGENT, CUT)?.unwrap())
+        })
+        .unwrap();
+    let staged = agent_move::stream::decode(&bytes).unwrap();
+    let destination = runtime();
+    arrive(&destination.rt, CUT, &staged);
+    (destination, staged)
+}
+
+/// The Fonso arrives with `staged`, and the engine finds that nothing of it is
+/// approved here.
+fn arrive(rt: &Runtime, cut: &str, staged: &agent_move::Staged) {
+    rt.store()
+        .write(|tx| {
+            agent_move::activate(tx, AGENT, cut, staged, NOW)?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rt.check_due_moved_flows().unwrap().waiting, [FLOW]);
+}
+
+fn moved(rt: &Runtime) -> agent_move::waiting::Waiting {
+    rt.waiting_after_move().unwrap().remove(0)
+}
+
+/// Asks for version 1, as the worker for moved flows does.
+fn ask(rt: &Runtime, key: bool) -> FilingAttempt {
+    assert!(rt.begin_look(&moved(rt)).unwrap());
+    let attempt = begin(rt, 1);
+    prepare(rt, &attempt, key);
+    attempt
+}
+
+fn withdrawals(rt: &Runtime) -> Vec<String> {
+    rt.store()
+        .read(|c| {
+            Ok(
+                c.prepare("SELECT elicitation_id FROM decision_withdrawals ORDER BY 1")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+            )
+        })
+        .unwrap()
+}
+
 /// The first card after a move is filed by the worker for moved flows, the next
 /// one by the worker for expired cards. Only one of them asks at any time.
 #[test]
 fn the_expired_card_of_a_moved_version_is_asked_for_by_one_worker_only() {
     use crate::agent_move::waiting::{self, Due};
 
-    for (key, code, next) in [
-        (true, waiting::NOT_READY, vec![format!("{FLOW}:v1:a2")]),
-        (false, waiting::CARD_ENDED, Vec::new()),
+    for (key, newer, code, next) in [
+        (true, false, waiting::NOT_READY, vec![dedup_key(1, 2)]),
+        // The move brings along every version, also one that was declined.
+        (true, true, waiting::NOT_READY, vec![dedup_key(1, 2)]),
+        (false, false, waiting::CARD_ENDED, Vec::new()),
     ] {
-        let source = runtime();
-        install(&source.rt, 1, key);
-        let hash = source
-            .rt
-            .store()
-            .read(|conn| {
-                Ok(conn.query_row("SELECT code_hash FROM installs", [], |r| {
-                    r.get::<_, Vec<u8>>(0)
-                })?)
-            })
-            .unwrap();
-        source
-            .rt
-            .approve(FLOW, 1, &hash.try_into().unwrap(), "source-card")
-            .unwrap();
-        let bytes = source
-            .rt
-            .store()
-            .write(|tx| {
-                agent_move::freeze(tx, AGENT, CUT, NOW)?.unwrap();
-                Ok(agent_move::encode(tx, AGENT, CUT)?.unwrap())
-            })
-            .unwrap();
-        let staged = agent_move::stream::decode(&bytes).unwrap();
-
-        let destination = runtime();
+        let (destination, _) = moved_here(key, newer);
         let rt = &destination.rt;
-        rt.store()
-            .write(|tx| {
-                agent_move::activate(tx, AGENT, CUT, &staged, NOW)?.unwrap();
-                Ok(())
-            })
-            .unwrap();
-        rt.check_due_moved_flows().unwrap();
-        let moved = || rt.waiting_after_move().unwrap().remove(0);
-        assert_eq!(moved().due, Due::Now);
-        let attempt = begin(rt, 1);
-        prepare(rt, &attempt, key);
-        send(rt, &attempt, Ok("card-1"));
-        assert_eq!(moved().reason.code, waiting::WAITS_FOR_CARD);
+        assert_eq!(moved(rt).due, Due::Now);
+        send(rt, &ask(rt, key), Ok("card-1"));
+        assert_eq!(moved(rt).reason.code, waiting::WAITS_FOR_CARD);
 
         answer(rt, &card(rt, 1), InstallChoice::Expired);
+        rt.check_due_moved_flows().unwrap();
         assert_eq!(
-            (moved().reason.code.as_str(), moved().due),
-            (code, Due::Never)
+            (moved(rt).reason.code.as_str(), moved(rt).due),
+            (code, Due::Never),
+            "{key} {newer}"
         );
-        assert_eq!(to_file(rt), next);
+        assert_eq!(to_file(rt), next, "{key} {newer}");
+    }
+}
+
+/// Nothing else wakes the worker for moved flows once it has no more to try.
+#[test]
+fn a_moved_version_is_looked_at_again_when_the_card_it_waited_for_ends() {
+    use crate::agent_move::waiting::{self, Due};
+
+    // The key is gone, so no card can follow the one that expired.
+    let (destination, _) = moved_here(true, false);
+    let rt = &destination.rt;
+    send(rt, &ask(rt, true), Ok("card-1"));
+    answer(rt, &card(rt, 1), InstallChoice::Expired);
+    rt.check_due_moved_flows().unwrap();
+    let attempt = rt
+        .claim_flow_card_renewal(&reserved(rt, 1), PROVIDER)
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved(rt).due, Due::Never);
+    rt.end_flow_card_renewal(&attempt, "not_found").unwrap();
+    assert_eq!(rt.check_due_moved_flows().unwrap().waiting, [FLOW]);
+    assert_eq!(moved(rt).due, Due::Now);
+
+    // The person declines the newer version that was to replace this one.
+    let (destination, _) = moved_here(false, false);
+    let rt = &destination.rt;
+    assert!(rt.begin_look(&moved(rt)).unwrap());
+    let newer = filed(rt, 2, false);
+    assert_eq!(moved(rt).reason.code, waiting::WAITS_FOR_CARD);
+    answer(rt, &newer, InstallChoice::Declined);
+    assert_eq!(rt.check_due_moved_flows().unwrap().waiting, [FLOW]);
+    assert_eq!((moved(rt).version, moved(rt).due), (1, Due::Now));
+
+    // A card that never got to the person says nothing new. If it led to another
+    // look, the look would file the next one at once, for as long as Approvals is
+    // off.
+    let not_sent = WireError::NeverSent("not running".into());
+    send(rt, &ask(rt, false), Err(not_sent));
+    assert_eq!(card(rt, 1).state, CardState::Withdrawn);
+    assert!(rt.check_due_moved_flows().unwrap().waiting.is_empty());
+    assert_eq!(moved(rt).due, Due::Later);
+    assert_eq!(
+        moved(rt).reason.code,
+        waiting::NOT_READY,
+        "somebody has looked at it"
+    );
+}
+
+#[test]
+fn a_card_that_approvals_kept_through_a_move_away_and_back_is_not_withdrawn() {
+    const BACK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (destination, staged) = moved_here(false, false);
+    let rt = &destination.rt;
+    send(rt, &ask(rt, false), Ok("card-1"));
+    rt.release_agent(AGENT, BACK, "away", |_, _| Ok(()))
+        .unwrap();
+    // Approvals is off, so the withdrawal waits.
+    assert_eq!(withdrawals(rt), ["card-1"]);
+
+    arrive(rt, "cccccccccccccccccccccccccccccccc", &staged);
+    let again = ask(rt, false);
+    assert_eq!(again.attempt, 1, "the count begins anew");
+    // Approvals finds the open card with the same content.
+    send(rt, &again, Ok("card-1"));
+    assert!(withdrawals(rt).is_empty());
+    assert_eq!(moved(rt).reason.code, agent_move::waiting::WAITS_FOR_CARD);
+}
+
+#[test]
+fn an_archive_withdraws_the_card_of_a_moved_version_and_the_return_asks_again() {
+    use crate::agent_move::waiting::Due;
+
+    for key in [false, true] {
+        let (destination, _) = moved_here(key, false);
+        let rt = &destination.rt;
+        send(rt, &ask(rt, key), Ok("card-1"));
+        rt.archive_agent(AGENT, CUT, "archive", |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(withdrawals(rt), ["card-1"]);
+        assert_eq!(card(rt, 1).state, CardState::Withdrawn);
+        rt.check_due_moved_flows().unwrap();
+        assert_eq!(moved(rt).due, Due::Never, "its agent isn't here");
+
+        rt.store()
+            .write(|tx| agent_move::reopen(tx, AGENT, CUT, NOW))
+            .unwrap();
+        // The end of every hold does this.
+        rt.recheck_moved_flows(None, None).unwrap();
+        assert_eq!(rt.check_due_moved_flows().unwrap().waiting, [FLOW]);
+        assert_eq!(moved(rt).due, Due::Now);
+        assert!(
+            to_file(rt).is_empty(),
+            "the worker for expired cards leaves it alone"
+        );
+        let again = ask(rt, key);
+        assert_eq!(again.attempt, 2);
+        send(rt, &again, Ok("card-2"));
+        assert_eq!(card(rt, 1).state, CardState::Pending);
     }
 }
 

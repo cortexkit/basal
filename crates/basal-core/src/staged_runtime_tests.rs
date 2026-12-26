@@ -1395,7 +1395,10 @@ fn catalog_readiness_intake_refuses_unavailable_provider_with_clear_reason() {
             false,
         )
         .unwrap_err();
-        let crate::InstallError::OpCatalogUnavailable { module, op, reason } = error else {
+        let crate::InstallError::OpCatalogUnavailable {
+            module, op, reason, ..
+        } = error
+        else {
             panic!("intake must refuse unavailable declarations, not call them absent: {error:?}")
         };
         assert_eq!(module, "test");

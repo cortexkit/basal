@@ -256,13 +256,57 @@ fn a_moved_flow_whose_folder_is_missing_says_so_and_goes_on_once_it_is_there() {
         .unwrap()
         .to_owned();
     let expected =
-        format!("on this computer: fs.read names the folder {root}, which does not exist. Put");
+        format!("on this computer: fs.read names the folder {root}, which does not exist. Once");
     assert!(why.contains(&expected), "{why}");
     assert!(b.consent.cards().is_empty());
 
     std::fs::create_dir(&folder).unwrap();
     wait_for("the flow is approved", || reasons(&b).is_empty());
     assert_eq!(flow_state(&b, "own-notes"), "enabled:-:1");
+}
+
+/// A module that isn't there can be on its way, so nothing is wrong with the flow.
+/// If everything appears within minutes, the Fonso has nothing to do and hears
+/// nothing.
+#[test]
+fn a_moved_flow_names_the_module_that_is_missing_and_goes_on_once_it_is_there() {
+    let (door, a, b) = two("own-module");
+    b.host.provide_core_capability(READS_CARDS);
+    let mut asks = own_manifest("own-asks", hourly());
+    asks["ops"] = json!([{"module":"plexus","op":"pr.get"}]);
+    wrote(&a, &asks);
+    wrote(&a, &own_manifest("own-review", on_review()));
+    let folder = std::fs::canonicalize(&a.dir).unwrap().join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    // Windows writes a canonical path in a form that manifests don't take.
+    let mut notes = own_manifest("own-notes", hourly());
+    notes["fs"] = json!({"read":[folder.to_str().unwrap().trim_start_matches(r"\\?\")]});
+    wrote(&a, &notes);
+    std::fs::remove_dir(&folder).unwrap();
+
+    settings(&b, InstallMode::Allow);
+    b.catalog.set_module_missing("plexus", true);
+    b.catalog.name_module("plexus", "Service Connections");
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("all three were looked at", || {
+        reasons(&b)
+            == [
+                "own-asks:not_ready",
+                "own-notes:cant_run_here",
+                "own-review:not_ready",
+            ]
+            && ["own-asks", "own-review"].iter().all(|id| {
+                listed(&b, id)["disabled"]["reason"]
+                    == "It came along when its Fonso moved here and doesn't run yet, because the module Service Connections isn't running on this computer. If it isn't installed here, it has to be; then this automation starts by itself."
+            })
+    });
+
+    b.catalog.set_module_missing("plexus", false);
+    std::fs::create_dir(&folder).unwrap();
+    wait_for("all three are approved", || reasons(&b).is_empty());
+    pass(&b, Duration::ZERO);
+    assert!(messages(&b).is_empty());
 }
 
 #[test]
@@ -438,6 +482,26 @@ fn a_message_is_held_back_while_a_flow_may_still_go_on_by_itself() {
     let told = messages(&b);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0]["flows"][0]["reason"], "not_ready");
+}
+
+/// A look can end without a result although the flow still waits, for example
+/// because its code is gone from the store. The Fonso hears of the others anyway.
+#[test]
+fn a_flow_without_a_result_does_not_keep_back_the_message() {
+    let (door, a, b) = two("own-no-result");
+    b.host.provide_core_capability(READS_CARDS);
+    wrote(&a, &own_manifest("own-lost", on_review()));
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.exec("UPDATE installs SET code_hash=zeroblob(32) WHERE flow_id='own-lost'");
+    b.module.engine.pass().unwrap();
+    wait_for("both were looked at", || {
+        b.module.rt.untold_arrivals().unwrap().len() == 1
+            && reasons(&b) == ["own-lost:not_ready", "own-review:waits_for_card"]
+    });
+    pass(&b, Duration::ZERO);
+    assert_eq!(messages(&b)[0]["flows"].as_array().unwrap().len(), 2);
 }
 
 #[test]

@@ -49,6 +49,7 @@ pub(crate) fn validate_with_catalog_errors(
                 module: module.into(),
                 op: op.into(),
                 reason: format!("cannot read management flow_operations: {error}"),
+                module_missing: false,
             };
         }
         refused(

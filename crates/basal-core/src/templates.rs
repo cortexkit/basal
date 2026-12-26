@@ -1339,18 +1339,20 @@ impl crate::Runtime {
     }
 
     /// Starts `waiting`, an instance that came with a move, again with the same
-    /// `values` at the version of `template` that this computer uses for new
-    /// instances. The instance keeps its id and its end. It is refused with
-    /// `not_waiting` if the instance is over or doesn't wait any more.
+    /// `values` at `version` of `template`, or at the version that this computer
+    /// uses for new instances. The instance keeps its id and its end. It is
+    /// refused with `not_waiting` if the instance is over or doesn't wait any
+    /// more.
     pub(crate) fn instantiate_moved(
         &self,
         template: &str,
+        version: Option<u32>,
         values: &Value,
         waiting: &crate::agent_move::waiting::Waiting,
     ) -> Result<(), TemplateError> {
         let agent = &waiting.agent;
         let maker = crate::packages::InstanceMaker::Agent { agent_id: agent };
-        self.instantiate_or_resume(template, None, agent, values, None, maker, Some(waiting))
+        self.instantiate_or_resume(template, version, agent, values, None, maker, Some(waiting))
             .map(drop)
     }
 
@@ -1373,6 +1375,25 @@ impl crate::Runtime {
         let mapped = basal_host::catalog_consumer::map_name(requested_template);
         let catalog_name = mapped.as_ref().map(|_| requested_template);
         let mapped_template = mapped.as_deref().unwrap_or(requested_template);
+        // An instance keeps the version that it runs when a newer one is
+        // installed, so one that moved here may go on with that version as well.
+        let select = |conn: &rusqlite::Connection,
+                      template: &str,
+                      version: Option<u32>|
+         -> crate::Result<Result<u32, Refusal>> {
+            if let Some(waiting) = waiting
+                && version == Some(waiting.version)
+                && crate::agent_move::catalog_version_serves(
+                    conn,
+                    &waiting.flow_id,
+                    waiting.version,
+                    &waiting.code_hash,
+                )?
+            {
+                return Ok(Ok(waiting.version));
+            }
+            catalog_templates::select(conn, template, version, catalog_name)
+        };
         let (version, package, from_catalog, moved_to) = self.store().read(|conn| {
             // A catalog name has no local-package fallback, even if its mapped
             // id names a registered package or a supersession record.
@@ -1396,11 +1417,10 @@ impl crate::Runtime {
                 || moved_to.is_some()
                 || catalog_consumer::owns(conn, template)?
             {
-                let version =
-                    match catalog_templates::select(conn, template, version, catalog_name)? {
-                        Ok(version) => version,
-                        Err(refusal) => return Ok(Err(refusal.into())),
-                    };
+                let version = match select(conn, template, version)? {
+                    Ok(version) => version,
+                    Err(refusal) => return Ok(Err(refusal.into())),
+                };
                 return Ok(catalog_templates::get(conn, template, version)?
                     .map(|package| (version, package, true, moved_to))
                     .ok_or_else(|| version_refused("not_found")));
@@ -1523,9 +1543,7 @@ impl crate::Runtime {
                     || moved_to.is_some()
                     || catalog_consumer::owns(tx, template)?
                 {
-                    if let Err(error) =
-                        catalog_templates::select(tx, template, Some(version), catalog_name)?
-                    {
+                    if let Err(error) = select(tx, template, Some(version))? {
                         refusal = Some(error.into());
                         return Ok(Value::Null);
                     }
