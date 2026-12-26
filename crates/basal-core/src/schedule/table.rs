@@ -452,7 +452,9 @@ const MOVED_BY_A_RULE: SignedDuration = SignedDuration::from_hours(3);
 /// Works out the next due time of every active cron schedule again if it was
 /// worked out with another `release` of the time zone rules. The rules are part
 /// of this program, so they can only change between two starts. A due time that
-/// has passed stays as it is: the next tick fires it. Returns how many moved.
+/// has passed stays as it is: the next tick fires it. So does the schedule of an
+/// agent that is being moved or is archived, because its rows must not change.
+/// One more fire may then come by the old rules. Returns how many moved.
 pub(crate) fn follow_zone_data(
     store: &crate::Store,
     release: &str,
@@ -469,10 +471,11 @@ pub(crate) fn follow_zone_data(
     }
     store.write(|tx| {
         let ahead = tx
-            .prepare(
+            .prepare(&format!(
                 "SELECT flow_id, updated_at FROM schedules \
-                 WHERE state = 'active' AND next_due_ms > ?1 ORDER BY flow_id",
-            )?
+                 WHERE state = 'active' AND next_due_ms > ?1 AND {} ORDER BY flow_id",
+                crate::agent_move::not_held("schedules.flow_id")
+            ))?
             .query_map([to_ms(now)], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             })?
