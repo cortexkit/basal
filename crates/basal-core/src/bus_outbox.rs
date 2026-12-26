@@ -106,9 +106,12 @@ pub fn enqueue_late_result_wake(
     Ok(())
 }
 
-// Match the bus-pending partial index to avoid scanning retained history. The
-// messages of `owner_cards` are asked for apart, because the index lacks them.
-const BUS_KINDS: &str =
+/// The kinds of outbox rows that go out over the bus only, as an SQL list. Such a
+/// row is done when `bus_published_at` is set, and never gets `delivered_at`.
+/// The list matches the partial index of pending bus events, so that a query
+/// doesn't scan the kept history. The index lacks the messages of `owner_cards`,
+/// so those are asked for apart, and they get both marks.
+pub const BUS_KINDS: &str =
     "('flow.owner_notice','codemode.late_result_ready','attribution.fact','flow_copy_changed.v1')";
 const ORDERED_KINDS: &str = "('flow.owner_notice','flow_copy_changed.v1')";
 

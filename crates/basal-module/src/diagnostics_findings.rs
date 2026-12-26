@@ -425,8 +425,9 @@ fn store_findings_with(
             let at: i64 = r.get(0)?;
             Ok((at, json!({"at_ms":at, "flow_id":r.get::<_,String>(1)?, "seq":r.get::<_,i64>(2)?})))
         };
+        let bus = basal_core::bus_outbox::BUS_KINDS;
         findings.extend(aggregate(conn,
-            "SELECT at,flow_id,seq FROM outbox WHERE at<=?1 AND ((kind IN ('flow.owner_notice','codemode.late_result_ready','attribution.fact') AND bus_published_at IS NULL) OR (kind NOT IN ('flow.owner_notice','codemode.late_result_ready','attribution.fact') AND delivered_at IS NULL AND NOT (kind='secret.revoke_flow_grants' AND failed_at IS NOT NULL))) ORDER BY at,seq",
+            &format!("SELECT at,flow_id,seq FROM outbox WHERE at<=?1 AND ((kind IN {bus} AND bus_published_at IS NULL) OR (kind NOT IN {bus} AND delivered_at IS NULL AND NOT (kind='secret.revoke_flow_grants' AND failed_at IS NOT NULL))) ORDER BY at,seq"),
             [now.saturating_sub(STUCK_MS)],
             finding("outbox_stuck", "undelivered", "warn", "Outbox rows remain undelivered for over an hour.",
                 "Inspect basal outbox delivery and bus connectivity."), outbox_sample, Some(now))?);
@@ -1111,19 +1112,21 @@ mod tests {
                 ),
             );
             quiet(store);
-            seed(
-                store,
-                &format!(
-                    "INSERT INTO outbox(at,kind,flow_id,body) VALUES({},'attribution.fact','f','{{}}')",
-                    NOW - STUCK_MS
-                ),
-            );
-            only(store, "outbox_stuck", "undelivered");
-            seed(
-                store,
-                &format!("UPDATE outbox SET bus_published_at={NOW} WHERE kind='attribution.fact'"),
-            );
-            quiet(store);
+            for kind in ["attribution.fact", "flow_copy_changed.v1"] {
+                seed(
+                    store,
+                    &format!(
+                        "INSERT INTO outbox(at,kind,flow_id,body) VALUES({},'{kind}','f','{{}}')",
+                        NOW - STUCK_MS
+                    ),
+                );
+                only(store, "outbox_stuck", "undelivered");
+                seed(
+                    store,
+                    &format!("UPDATE outbox SET bus_published_at={NOW} WHERE kind='{kind}'"),
+                );
+                quiet(store);
+            }
         });
     }
 

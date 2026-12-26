@@ -82,7 +82,7 @@ or enable operation is performed. A failed store read is an error frame.
 | `grant_lost` | `disabled` | warn | Immediately for flows disabled with reason `grant_lost`. Count is disabled flows. |
 | `agent_move_frozen` | `freeze` | warn | An agent frozen for a move for at least 6 hours: its flows run nothing until the move is released or aborted. Samples name the agent and the cut. |
 | `moved_flows_pending` | `approval` | warn | Flows that moved in from another computer approved there and have waited at least 24 hours to run here. `flow.list` says why each of them waits. Count is waiting flows; samples name the flow and its agent. |
-| `outbox_stuck` | `undelivered` | warn | Owner-notice, late-result wake or attribution-fact bus publications pending for at least 1 hour, plus other undelivered outbox rows, excluding permanent secret-revocation failures. A bus-only event is never a pending call. |
+| `outbox_stuck` | `undelivered` | warn | Owner-notice, message about cards, late-result wake, attribution-fact or changed-copy bus publications pending for at least 1 hour, plus other undelivered outbox rows, excluding permanent secret-revocation failures. A bus-only event is never a pending call. |
 | `outbox_stuck` | `secret_revocations` | error | Immediately for undelivered secret revocations with `failed_at`: grants may still be live. |
 | `quarantined` | `schedules_and_fires`, `outcomes` | warn | Any `schedule.corrupt` audit events or quarantined call outcomes in the requested window. Counts are audit events or outcome rows. |
 | `worker_pool` | `flows`, `codemode` | warn | Immediately while either pool records a spawn error or retry backoff. |
