@@ -173,7 +173,8 @@ pub fn flow_held(conn: &Connection, flow_id: &str) -> Result<bool> {
 /// Why an agent's flows can't be cut now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Busy {
-    /// `run_active`, `reconcile_open`, `approval_open` for an install card
+    /// `run_active` for a run in progress or a planned one that is about to
+    /// start, `reconcile_open`, `approval_open` for an install card
     /// still waiting for an answer, or `move_in_progress` when another
     /// cut froze the agent and hasn't been released or aborted.
     pub code: &'static str,
@@ -216,6 +217,70 @@ pub fn busy(conn: &Connection, agent: &str) -> Result<Option<Busy>> {
         ),
     })
     .or(waiting_card(conn, agent)?))
+}
+
+/// Whether the agent's flows can't be cut now: they are in use ([`busy`]), or a
+/// run is already planned. A planned run is in no cut, and the schedule has
+/// moved past its time, so the other computer would never make up for it.
+pub fn cut_busy(conn: &Connection, agent: &str, now_ms: i64) -> Result<Option<Busy>> {
+    match busy(conn, agent)? {
+        Some(busy) => Ok(Some(busy)),
+        None => planned_run(conn, agent, now_ms),
+    }
+}
+
+/// A planned run of the agent that this computer would still start. Usually the
+/// next pass of the engine does. A held agent's planned runs wait for the end of
+/// the hold, so they must not stop the cut that holds it.
+fn planned_run(conn: &Connection, agent: &str, now_ms: i64) -> Result<Option<Busy>> {
+    if hold(conn, agent)?.is_some() {
+        return Ok(None);
+    }
+    let flows: Vec<String> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT DISTINCT flow_id FROM schedule_fires WHERE flow_id IN ({LIVE_FLOWS}) ORDER BY flow_id"
+        ))?;
+        stmt.query_map([agent], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for flow in flows {
+        if starts_planned(conn, &flow, now_ms)? {
+            let reason = if crate::admission::draining(conn)? {
+                format!(
+                    "flow {flow} has a planned run that waits because Basal is being drained; end the drain, then try again"
+                )
+            } else {
+                format!("flow {flow} has a planned run that is about to start; try again shortly")
+            };
+            return Ok(Some(Busy {
+                code: "run_active",
+                reason,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether admission would start a planned run of `flow_id`, now or after a
+/// drain. It drops the planned runs of a flow that was removed, has expired, is
+/// disabled (which a pause is too) or has no approved version it can use. Such a
+/// leftover can still be stored, and it must not hold a move up for good.
+fn starts_planned(conn: &Connection, flow_id: &str, now_ms: i64) -> Result<bool> {
+    if crate::packages::removed(conn, flow_id)?
+        || crate::templates::expired(conn, flow_id, now_ms)?
+        || crate::install::is_disabled(conn, flow_id)?
+    {
+        return Ok(false);
+    }
+    match crate::install::approved(conn, flow_id) {
+        Ok(approved) => Ok(approved.is_some_and(|a| {
+            a.code_hash == crate::ids::code_hash(&a.script, &a.manifest)
+                && crate::manifest::Manifest::parse_stored(&a.manifest).is_ok()
+        })),
+        // Admission drops the planned runs of an approval it can't read.
+        Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// An install card still waiting for an answer: its version's approval
@@ -623,7 +688,7 @@ pub fn collision(conn: &Connection, agent: &str, staged: &Staged) -> Result<Opti
 }
 
 /// Freezes the agent for `cut_id`, rechecking in the same transaction that
-/// none of its flows is busy. An agent already tombstoned or archived here
+/// none of its flows is busy or has a planned run ([`cut_busy`]). An agent already tombstoned or archived here
 /// keeps that hold (its flows are stopped already).
 pub fn freeze(
     tx: &Transaction,
@@ -631,7 +696,7 @@ pub fn freeze(
     cut_id: &str,
     now_ms: i64,
 ) -> Result<std::result::Result<(), Busy>> {
-    if let Some(busy) = busy(tx, agent)? {
+    if let Some(busy) = cut_busy(tx, agent, now_ms)? {
         return Ok(Err(busy));
     }
     match hold(tx, agent)? {

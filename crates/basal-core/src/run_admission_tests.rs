@@ -1136,6 +1136,88 @@ fn history_lost_holds_the_slot_and_blocks_a_new_state_epoch() {
     assert!(f.store.read(|c| sql::history_lost(c, &run_id)).unwrap());
 }
 
+/// A planned run is in no cut, and the schedule has moved past its time.
+#[test]
+fn a_planned_run_keeps_an_agent_from_being_frozen_until_it_has_run() {
+    let f = Fixture::new("agent-move-planned");
+    f.scheduled("sched");
+    f.schema();
+    f.store
+        .write(|tx| {
+            tx.execute("UPDATE flows SET owner='agent_a'", [])?;
+            admission::set_draining(tx, true)
+        })
+        .unwrap();
+    let path = f.path(Arc::new(NoHooks));
+    assert_eq!(tick(&path, 61_000).unwrap().waiting, 1);
+    let cut = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let freeze = || {
+        f.store
+            .write(|tx| crate::agent_move::freeze(tx, "agent_a", cut, 61_000))
+            .unwrap()
+    };
+    let busy = freeze().unwrap_err();
+    assert_eq!(busy.code, "run_active");
+    assert!(
+        busy.reason.contains("sched") && busy.reason.contains("drained"),
+        "{}",
+        busy.reason
+    );
+    assert_eq!(f.count("agent_move_holds"), 0);
+    assert_eq!(f.count("schedule_fires"), 1);
+    f.store
+        .write(|tx| admission::set_draining(tx, false))
+        .unwrap();
+    assert!(freeze().unwrap_err().reason.contains("about to start"));
+
+    // The run for its original time starts here, and the move goes on after it.
+    assert_eq!(tick(&path, 62_000).unwrap().new_runs().len(), 1);
+    f.store
+        .write(|tx| Ok(tx.execute("DELETE FROM live_runs", [])?))
+        .unwrap();
+    freeze().unwrap();
+    // A repeat for the same cut finds the agent held, not busy.
+    f.planned("sched", "left-by-an-earlier-build", 61_000);
+    freeze().unwrap();
+}
+
+#[test]
+fn planned_runs_that_can_no_longer_start_do_not_hold_a_move() {
+    let f = Fixture::new("agent-move-leftover");
+    f.scheduled("sched");
+    f.schema();
+    f.planned("sched", "leftover", 1000);
+    f.store
+        .write(|tx| {
+            tx.execute("UPDATE flows SET owner='agent_a'", [])?;
+            // The next pass drops none of these while it lasts.
+            admission::set_draining(tx, true)
+        })
+        .unwrap();
+    let busy = |change: &str| {
+        let mut found = None;
+        f.store
+            .write(|tx| {
+                tx.execute_batch(change)?;
+                found = Some(crate::agent_move::cut_busy(tx, "agent_a", 1000)?);
+                Err::<(), _>(CoreError::Invalid("undo the change".into()))
+            })
+            .unwrap_err();
+        found.expect("the change was made")
+    };
+    assert!(busy("").is_some());
+    for change in [
+        "UPDATE flows SET state='disabled',disabled_by='operator:operator',disabled_reason='paused',disabled_at=1",
+        "UPDATE flows SET removed=1",
+        "UPDATE flows SET approved_version=NULL",
+        "UPDATE installs SET script='return 2;'",
+        "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES ('sched','{}','[]',1000)",
+        "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES ('agent_a','frozen','cut',NULL,1)",
+    ] {
+        assert_eq!(busy(change), None, "{change}");
+    }
+}
+
 #[test]
 fn a_frozen_agent_defers_fires_and_events_until_the_move_is_aborted() {
     let f = Fixture::new("agent-move-freeze");

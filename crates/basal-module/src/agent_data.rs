@@ -537,12 +537,13 @@ impl AgentData {
                 return Err(unknown_ref(r));
             }
         }
+        let now = rt.config().clock.now_ms();
         let entries = rt
             .store()
             .read(|c| {
                 refs.iter()
                     .map(|r| {
-                        Ok(match agent_move::busy(c, &r.r#ref)? {
+                        Ok(match agent_move::cut_busy(c, &r.r#ref, now)? {
                             None => BusyEntry::new(BusyState::Idle),
                             Some(busy) => BusyEntry::new(BusyState::Busy)
                                 .with_reason_code(busy.code)

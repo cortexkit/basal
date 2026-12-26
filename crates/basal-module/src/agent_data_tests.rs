@@ -1026,6 +1026,30 @@ fn a_live_run_makes_the_agent_busy_and_prepare_refuses() {
 }
 
 #[test]
+fn a_planned_run_makes_the_agent_busy_and_prepare_refuses() {
+    let door = FakeDoor::new();
+    let a = Computer::new("planned", &door);
+    a.flow("f-alpha");
+    a.exec(
+        "INSERT INTO meta(key,value) VALUES('draining','1') ON CONFLICT(key) DO UPDATE SET value='1';
+         INSERT INTO schedule_fires(flow_id,trigger_id,version,due_ms,payload,planned_at,seq)
+           VALUES ('f-alpha','schedule:1970-01-01T00:16:40Z',1,1000000,'{}',1000000,1)",
+    );
+    let busy = a.sample("source", "agent_data.busy", CUT).unwrap();
+    assert_eq!(busy["refs"][0]["state"], "busy");
+    assert_eq!(busy["refs"][0]["reason_code"], "run_active");
+    let refused = a.sample("source", "agent_data.prepare", CUT).unwrap_err();
+    assert_eq!(refused.code, RefusalCode::Busy);
+    assert!(refused.message.contains("f-alpha"), "{}", refused.message);
+    assert!(a.sql("SELECT agent_id FROM agent_move_holds").is_empty());
+    assert_eq!(
+        a.sql("SELECT flow_id FROM schedule_fires"),
+        ["f-alpha"],
+        "the run is still planned"
+    );
+}
+
+#[test]
 fn activate_reports_run_active_and_retries_the_same_imported_cut() {
     let door = FakeDoor::new();
     let first = Computer::new("activate-busy-first", &door);

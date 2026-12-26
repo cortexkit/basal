@@ -1662,10 +1662,14 @@ before its request is read. `describe` declares ref kind `agent` and one store,
 "basal-flows/1"}, reads: ["basal-flows/1"]}`, the same format `prepare`
 names on each item.
 
-- **Source.** `busy` reports `run_active` for a live run, `reconcile_open`
+- **Source.** `busy` reports `run_active` for a live run or a planned run that
+  hasn't started yet, `reconcile_open`
   for an unsettled call outcome or open decision card, and `approval_open` for
   an install card still waiting for an answer (a version's approval can't
-  follow the move). The operator settles these on this computer first.
+  follow the move). The operator settles these on this computer first. A planned
+  run starts by itself within moments, unless basal is being drained: then the
+  move waits until the drain ends. A planned run left behind by a flow that is
+  disabled, removed, expired or unapproved doesn't count.
   `prepare` rechecks that and freezes the agent in one store transaction: its flows admit nothing, due schedule times pass
   unplanned (the schedule's `missed` policy settles them if the move is
   aborted), and matching events wait in the flow's backlog. The flows are
