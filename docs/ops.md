@@ -466,7 +466,22 @@ audience, fixed recipients or secrets always require a
 card grant. So do `fs` and `git` grants, `model_cost_usd`, and any op that its
 module marks as `mutate`, because the settings are meant for a flow that only
 reports; the card says so under "Why you're asked". So does a flow that the operator removed with `flow.uninstall`,
-whatever the settings say, until its card is approved. Policy approval commits
+whatever the settings say, until its card is approved.
+
+When the setting for the flow's audience is "Don't ask", the card also has a
+"Why you're asked" fact for each check that failed:
+
+- `It reaches <host>, which isn't on your list of allowed websites.` names the
+  first such website. The card's permissions list all of them.
+- `It can act for other Fonsos.` is for a workspace flow with a
+  `for_target: "delegate"` op.
+- `Automations couldn't confirm that this Fonso belongs to the workspace.`
+- `Automations couldn't read your approval settings.` stands alone, because the
+  other checks need the settings.
+
+A card that is filed anyway has none of these: one for a flow whose setting is
+"Ask me first", or that has a global audience, fixed recipients or secrets, or
+that the operator removed before. Policy approval commits
 with the version at intake and includes
 `approval: {kind: "policy", rule}`. Neither path reads an approval from prefrontal.
 
