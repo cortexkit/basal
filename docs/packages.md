@@ -374,12 +374,13 @@ or sending `false` keeps the normal first-use card behavior.
 If a first-use attempt can no longer be approved, Basal ends it, revokes what
 the vault may have prepared for it, and files a new one by itself. This happens
 when Basal stopped while it was asking the vault, when the vault's reply got
-lost, or when Approvals didn't confirm the card before its key approvals ended.
+lost, or when Approvals didn't confirm the card before the vault's prepared
+statements expired.
 `flow_copy_changed` then reports `pending` with the new `card_id`. Repeating the
 old generation still returns its stored reply with the old card id. While the
 vault can't be reached at all, the same attempt waits and asks it again.
 
-A card with key approvals ends with them, after a day. While the copy still
+A card that carries statements of the vault ends with them, after a day. While the copy still
 wants the version, Basal reserves the next attempt in the same commit, for a
 first use and for an update. So there is always exactly one open card, and the
 copy stays `pending`, with the new card id. No attempts pile up while the

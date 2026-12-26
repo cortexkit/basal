@@ -556,9 +556,9 @@ impl Runtime {
 
     /// Whether this store lacks a flow package of an active generation, or its
     /// exact version. `flows` lists catalog names, catalog versions and archive
-    /// digests. A store that has ever committed the generation lacks nothing:
-    /// it keeps the rows of replaced versions, and only an active generation
-    /// without a package removes that.
+    /// digests. If this store has committed the generation before, it lacks
+    /// nothing: the rows of replaced versions are kept, and a package stays
+    /// installed for as long as the active generation names it.
     pub fn catalog_lacks_any(&self, flows: &[(&str, &str, &str)]) -> crate::Result<bool> {
         self.store().read(|conn| {
             let mut lacks = conn.prepare(

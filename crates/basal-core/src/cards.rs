@@ -624,8 +624,9 @@ pub(crate) fn filing(
 }
 
 /// [`filing`], except that an automation's card which Approvals hasn't
-/// confirmed counts as withdrawn once its key approvals have ended. Approvals
-/// refuses that request from then on, so sending it again could never succeed.
+/// confirmed counts as withdrawn once the vault's statements for its keys have
+/// passed `statements_expires_at_ms`. Approvals refuses the stored request from
+/// then on, so sending it again could never succeed.
 /// The next attempt ends this one and queues its clean-up at the vault.
 fn filing_at(
     conn: &Connection,

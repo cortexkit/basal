@@ -160,7 +160,8 @@ impl Runtime {
             if !current(tx, &attempt.card.card_id)? {
                 cleanup(tx, &attempt.card, now, had_statements)?;
             } else if retry && !had_statements {
-                // The vault holds nothing for this attempt, so it can ask again.
+                // The vault holds nothing for this attempt, so the filer may
+                // send the same request again.
                 tx.execute("UPDATE catalog_copy_cards SET statements_requested=0
                     WHERE card_id=?1 AND request IS NULL", [&attempt.card.card_id])?;
             } else if retry {
@@ -371,9 +372,10 @@ fn replace_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
     finish_and_renew(tx, &card, "withdrawn", now)
 }
 
-/// A card waits for its answer without a deadline, except when it carries key
-/// approvals: the vault ends those after a day, and the card with them. The
-/// person hasn't decided anything by then, so ask again.
+/// A card waits for its answer without a deadline, except when it carries
+/// statements that Claustrum, the vault, prepared for the flow's keys. They
+/// expire after a day, and the card ends with them. The person hasn't decided
+/// anything by then, so ask again.
 fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
     let had_statements: bool = tx.query_row(
         "SELECT had_statements FROM catalog_copy_cards WHERE card_id=?1",
