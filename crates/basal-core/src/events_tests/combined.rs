@@ -463,3 +463,87 @@ fn enum_module_management_choices_require_flow_operations() {
         "other",
     );
 }
+
+/// Each fire of a recurring wait counts up its events. The next notice must
+/// not read every approval again for it.
+#[test]
+fn a_rescheduled_wait_keeps_the_subscriber_index_and_a_changed_one_does_not() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let f = Fixture::new(60);
+    let owner = "agent_47120287c700722b";
+    f.catalog.add_named_agent(owner, "Owner");
+    for module in ["synapse", "other"] {
+        findings(&f.catalog, module);
+    }
+    let mut request = template(&f);
+    let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+    manifest["sinks"] = json!([{"kind":"wait"}]);
+    request.manifest = manifest.to_string();
+    f.rt.register_approved_package_fixture(&request.script, &request.manifest)
+        .unwrap();
+    let instance =
+        f.rt.instantiate("diagnosis", 1, owner, &json!({"source":"synapse"}), "7d")
+            .unwrap();
+    let flow = instance["flow_id"].as_str().unwrap();
+    let store = f.rt.store();
+    let next = AtomicU64::new(0);
+    let matched = |module: &str| {
+        let mut event = notice(next.fetch_add(1, Ordering::SeqCst));
+        event.subject = format!("ck.account.event.{module}.findings_changed.v1");
+        f.rt.admit_events(&[event]).unwrap().matched
+    };
+    let index_reads = || store.event_subscriptions.reads_and_offers().0;
+    let scope_rang = || store.overview_changes().scope.take().changed;
+    let events = || {
+        f.rt.pending_template_events(32)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.event_name)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(matched("synapse"), 1);
+    let before = index_reads();
+    scope_rang();
+    f.rt.config().clock.advance(6 * 3_600_000);
+    let scheduler = f.rt.scheduler().unwrap();
+    assert_eq!(scheduler.tick().unwrap().planned.len(), 1);
+    assert_eq!(
+        events(),
+        ["flow_instance_created", "flow_instance_rescheduled"]
+    );
+    assert!(!scope_rang(), "no access record changed");
+    assert_eq!(matched("synapse"), 1);
+    assert_eq!(index_reads(), before, "no subscription changed");
+
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE template_instances SET params=?1 WHERE flow_id=?2",
+                rusqlite::params![json!({"source":"other"}).to_string(), flow],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(scope_rang());
+    assert_eq!(matched("synapse"), 0);
+    assert_eq!(matched("other"), 1);
+    assert_eq!(index_reads(), before + 1);
+
+    // The number itself is no input of the index.
+    store
+        .with_writer_for_test(|conn| {
+            conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "template_instances",
+                    column_name: "seq",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+        })
+        .unwrap();
+    store.overview_changes().approvals_rolled_back();
+    assert_eq!(matched("other"), 1);
+    assert_eq!(index_reads(), before + 2);
+}

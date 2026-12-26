@@ -169,7 +169,13 @@ fn every_table_the_candidates_read_rings_or_is_left_out_on_purpose() {
     let read = Arc::new(Mutex::new(BTreeSet::new()));
     let seen = read.clone();
     conn.authorizer(Some(move |context: AuthContext<'_>| {
-        if let AuthAction::Read { table_name, .. } = context.action {
+        if let AuthAction::Read {
+            table_name,
+            column_name,
+        } = context.action
+        {
+            // Counting up an instance's events rings nothing.
+            assert_ne!((table_name, column_name), ("template_instances", "seq"));
             seen.lock().unwrap().insert(table_name.to_owned());
         }
         Authorization::Allow
@@ -346,6 +352,55 @@ fn work_that_decides_no_record_leaves_the_publisher_asleep() {
         );
     });
     assert_eq!(passes, 0);
+}
+
+#[test]
+fn an_event_of_an_instance_leaves_the_publisher_asleep_unless_the_instance_changed() {
+    let (fixture, daemon, _) = three_kinds();
+    let rt = &fixture.rt;
+    write(
+        rt,
+        "UPDATE template_instances SET current_version=1 WHERE flow_id='instance'",
+    );
+    let manifest = crate::Manifest::parse_stored(&runnable("instance")).unwrap();
+    let running = Running::start(rt, &daemon);
+    let notice = |change: Option<&str>| {
+        rt.store()
+            .write(|tx| {
+                if let Some(sql) = change {
+                    assert_eq!(tx.execute(sql, [])?, 1, "{sql}");
+                }
+                crate::template_events::enqueue_with_manifest(
+                    tx,
+                    "instance",
+                    "flow_instance_rescheduled",
+                    0,
+                    Some(&manifest),
+                )
+            })
+            .unwrap();
+    };
+    let (passes, sent) = running.after(|| notice(None));
+    assert_eq!(passes, 0);
+    assert!(sent.is_empty());
+    let (passes, sent) = running.after(|| {
+        notice(Some(
+            "UPDATE template_instances SET expires_at=0 WHERE flow_id='instance'",
+        ))
+    });
+    assert_eq!((passes, ended(&sent)), (1, 1));
+    let counted: (i64, i64) = rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT seq FROM template_instances WHERE flow_id='instance'),
+                    (SELECT COUNT(*) FROM template_event_outbox WHERE flow_id='instance')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(counted, (2, 2));
 }
 
 #[test]
