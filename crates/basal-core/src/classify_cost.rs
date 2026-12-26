@@ -385,7 +385,9 @@ pub fn settle(
         return Ok(());
     };
     let charged = charge(reserved, value, code);
-    tx.execute("UPDATE classify_costs SET charged=?4 WHERE kind=?1 AND run_id=?2 AND position=?3 AND charged IS NULL",
+    // A settled flow call needs its input no more, and nothing else removes it.
+    // Retention clears the input of a program's calls.
+    tx.execute("UPDATE classify_costs SET charged=?4,args=CASE kind WHEN 'flow' THEN '{}' ELSE args END WHERE kind=?1 AND run_id=?2 AND position=?3 AND charged IS NULL",
         params![kind,run,position,charged])?;
     Ok(())
 }

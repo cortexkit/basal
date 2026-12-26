@@ -460,6 +460,14 @@ impl Runtime {
                  CREATE INDEX IF NOT EXISTS outbox_waiting ON outbox(kind, seq)
                  WHERE delivered_at IS NULL AND bus_published_at IS NULL;",
             )?;
+            // Earlier builds kept the input of settled flow model calls. The
+            // limit keeps a start short; later starts clear what is left.
+            tx.execute(
+                "UPDATE classify_costs SET args='{}' WHERE rowid IN (
+                     SELECT rowid FROM classify_costs
+                     WHERE kind='flow' AND charged IS NOT NULL AND args<>'{}' LIMIT 10000)",
+                [],
+            )?;
             Ok(())
         })?;
         let meta = store.read(crate::run_store_sql::meta)?;

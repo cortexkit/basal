@@ -256,7 +256,14 @@ fn fold_cost(
     {
         return Ok(());
     }
+    // Only an unsettled call may still need its input. Kept with a settled one,
+    // the text a flow sent to a model would outlive the run's history.
+    let args = if settled {
+        "{}"
+    } else {
+        intent.frozen_request.as_str()
+    };
     tx.execute("INSERT INTO classify_costs(kind,flow_id,run_id,position,created_at,reserved,charged,args) VALUES('flow',?1,?2,?3,?4,?5,?6,?7)",
-        params![flow, id, integer(intent.call.position)?, created_at, reservation.cost_micros as f64 / 1_000_000.0, if settled { Some(cost.unwrap_or(reservation.cost_micros) as f64 / 1_000_000.0) } else { None }, intent.frozen_request.as_str()])?;
+        params![flow, id, integer(intent.call.position)?, created_at, reservation.cost_micros as f64 / 1_000_000.0, if settled { Some(cost.unwrap_or(reservation.cost_micros) as f64 / 1_000_000.0) } else { None }, args])?;
     Ok(())
 }
