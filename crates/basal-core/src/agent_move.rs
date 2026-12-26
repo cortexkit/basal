@@ -88,6 +88,19 @@ const AGENT_FLOWS: &str = "SELECT flow_id FROM agent_move_flow_agents WHERE agen
 const LIVE_FLOWS: &str = "SELECT a.flow_id FROM agent_move_flow_agents a JOIN flows f USING(flow_id) \
      WHERE a.agent_id=?1 AND COALESCE(f.removed_by,'') NOT LIKE 'moved:%' AND f.removed_by IS NOT 'catalog'";
 
+/// The agent's live flows (`?1`) that exist nowhere else: each has versions of
+/// its own here, and is neither an instance of a template or package nor a copy
+/// from the catalog. An instance or copy can be made again from what it was made
+/// of.
+fn own_flows() -> String {
+    format!(
+        "SELECT o.flow_id FROM flows o WHERE o.flow_id IN ({LIVE_FLOWS}) AND o.package IS NULL
+           AND EXISTS (SELECT 1 FROM installs i WHERE i.flow_id=o.flow_id)
+           AND NOT EXISTS (SELECT 1 FROM template_instances t WHERE t.flow_id=o.flow_id)
+           AND NOT EXISTS (SELECT 1 FROM catalog_copies c WHERE c.flow_id=o.flow_id)"
+    )
+}
+
 // First-use intents have no flows row yet. Carry their last ensure generation
 // anyway so the receiver can refuse requests that replay it.
 fn live_catalog_copies() -> String {
@@ -412,7 +425,10 @@ pub enum Local {
     /// agent moved away without this module taking part in the move: no
     /// cut of the agent was ever recorded here, and none of the flows ran,
     /// stored `kv`, or waits on a card or call outcome. An incoming cut,
-    /// with or without an item for this module, replaces them.
+    /// with or without an item for this module, replaces the instances and
+    /// copies among them, and leaves the agent's own flows that it doesn't
+    /// carry ([`own_flows`]). Flows left that way by a cut that carried
+    /// nothing are unused again for the next cut until they change.
     Unused,
 }
 
@@ -481,19 +497,26 @@ pub fn local(conn: &Connection, agent: &str) -> Result<Local> {
     if !has_cut_history(conn, agent)? && first_use(conn, agent)?.is_none() {
         return Ok(Local::Unused);
     }
-    let last: Option<String> = conn
+    let last: Option<(String, bool)> = conn
         .query_row(
-            "SELECT fingerprint FROM agent_move_cuts WHERE agent_id=?1 AND fingerprint IS NOT NULL \
+            "SELECT fingerprint, step='activated' AND session_ref IS NULL FROM agent_move_cuts \
+             WHERE agent_id=?1 AND fingerprint IS NOT NULL \
              AND step IN ('exported','released','activated') ORDER BY updated_at DESC, cut_id DESC LIMIT 1",
             [agent],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-        .flatten();
-    Ok(if last == Some(fingerprint(conn, agent)?) {
-        Local::AtCut
-    } else {
+        .optional()?;
+    let Some((last, brought_nothing)) = last else {
+        return Ok(Local::Advanced);
+    };
+    Ok(if last != fingerprint(conn, agent)? {
         Local::Advanced
+    } else if brought_nothing {
+        // All that is live was left here by that cut, and hasn't been used
+        // since: a run or a stored value would show in the fingerprint.
+        Local::Unused
+    } else {
+        Local::AtCut
     })
 }
 
@@ -1264,7 +1287,9 @@ pub fn copies_without_package(conn: &Connection, staged: &Staged) -> Result<Vec<
 /// caller's transaction. The agent's tombstoned copy (a move back), its
 /// archived copy (a restore from another archive than the one it holds),
 /// a live copy that matches the last cut, or a live copy that was never used
-/// ([`Local::Unused`]) is replaced. A flow that was
+/// ([`Local::Unused`]) is replaced. When no departure was recorded here, the
+/// agent's own flows that the stream doesn't carry stay exactly as they are
+/// ([`own_flows`]): no other computer has them. A flow that was
 /// approved on the source arrives disabled by `move`, with its approved
 /// version back to `validated`, and waits in `agent_move_pending`; any
 /// other flow arrives in the source's own enable state.
@@ -1312,7 +1337,8 @@ fn write_staged(
     }
     // Settle local detaches before writing the incoming copy's values.
     let prior_hold = hold(tx, agent)?;
-    if matches!(prior_hold, Some(Hold::Moved { .. } | Hold::Archived { .. })) {
+    let departed = matches!(prior_hold, Some(Hold::Moved { .. } | Hold::Archived { .. }));
+    if departed {
         catalog_copies::finish_deferred_detaches(tx, agent, now_ms)?;
     }
     if !matches!(prior_hold, Some(Hold::Moved { .. })) {
@@ -1329,7 +1355,19 @@ fn write_staged(
             .collect::<rusqlite::Result<_>>()?
     };
     let incoming: BTreeSet<String> = staged.flow_ids().into_iter().collect();
+    // After a recorded move away or archive, the incoming copy says what the
+    // agent still has. Without one, nothing that is only here ever left.
+    let own: BTreeSet<String> = if departed {
+        BTreeSet::new()
+    } else {
+        let mut stmt = tx.prepare(&own_flows())?;
+        stmt.query_map([agent], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
     for flow in &old {
+        if own.contains(flow) && !incoming.contains(flow) {
+            continue;
+        }
         clear_old_copy(tx, flow)?;
         if !incoming.contains(flow) {
             // A flow of the agent here that the incoming copy doesn't carry:

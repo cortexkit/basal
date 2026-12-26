@@ -1707,6 +1707,14 @@ names on each item.
   `moved_flows_pending`. Moved runs keep their admission order, and runs
   admitted here afterwards come after them. A flow of the agent here that the
   incoming copy doesn't carry ends removed (`removed_by: "moved:replaced"`).
+  One case is different: the agent moved away while basal was off here, so basal
+  recorded no departure. Then `activate` leaves each flow of the agent that was
+  installed here from its own script and manifest and that the cut doesn't
+  carry: its versions, approval, schedule and enable state stay as they are, and
+  the next move takes it along. This holds for a cut with no basal item too. The
+  agent's unused instances and copies of templates and packages are replaced. If
+  one of its flows ran, stored data or waits on a card since, the cut is refused
+  `local_advanced`.
 - **Archive.** When Entorhinal saves the agent to an archive file, the source
   runs `busy`, `prepare` and `export` as for a move, then the archive form of
   `release` (`{refs, cutId, archive}`). Unlike a move's release, the flows'

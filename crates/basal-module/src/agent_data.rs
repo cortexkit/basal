@@ -603,8 +603,9 @@ impl AgentData {
         // here, the retained flows are exactly what the restore brings.
         //
         // Live flows that were never used are left over from a move this
-        // module took no part in; the incoming cut replaces them whether or
-        // not it carries a basal item.
+        // module took no part in. Whether or not the incoming cut carries a
+        // basal item, it replaces the instances and copies among them and
+        // leaves the agent's own flows that it doesn't carry.
         let mut entries = Vec::with_capacity(refs.len());
         for (r, local) in refs.iter().zip(locals) {
             let entry = match local {
@@ -1169,7 +1170,7 @@ impl AgentData {
 
     /// Imports a cut that carries no basal item: the source had nothing for
     /// the agent. Nothing is staged; `activate` only replaces a tombstone of
-    /// the agent here, or live flows that were never used. Any other live
+    /// the agent here, or instances and copies that were never used. Any other live
     /// flows of the agent here would stay beside its copy elsewhere, so they
     /// are refused as a fork.
     fn import_nothing(
@@ -1357,9 +1358,9 @@ impl AgentData {
     }
 
     /// Activates a cut that carried no basal item. No flow arrives; a
-    /// tombstone of the agent here, or live flows that were never used, are
-    /// replaced as on any move back, since the agent now lives on this
-    /// computer and may install flows here.
+    /// tombstone of the agent here, or instances and copies that were never
+    /// used, are replaced as on any move back, since the agent now lives on
+    /// this computer and may install flows here. Its own unused flows stay.
     fn activate_nothing(
         &self,
         rt: &Runtime,
@@ -1740,7 +1741,7 @@ fn advanced(agent: &str, why: &str) -> Refusal {
 }
 
 /// Why a cut without a basal item can't replace the agent's live flows
-/// here, or `None` when it can: there are none, or they were never used.
+/// here, or `None` when it needn't: there are none, or they were never used.
 fn fork_without_item(
     conn: &rusqlite::Connection,
     agent: &str,
