@@ -2563,14 +2563,14 @@ impl Runtime {
         actor: &Actor,
     ) -> std::result::Result<bool, InstallError> {
         let now = self.config().clock.now_ms();
-        let mut started = Vec::new();
+        let mut creation = None;
         let changed = decide(self, |tx| {
             crate::agent_move::refuse_held_flow(tx, flow_id)?;
             let changed = enable_as(tx, flow_id, actor, now)?;
-            started = self.start_owed_creations(tx, Some(flow_id), now)?;
+            creation = self.start_owed_creation(tx, flow_id, now)?;
             Ok(changed)
         })?;
-        self.creations_committed(&started)
+        self.creation_committed(creation.as_ref())
             .map_err(InstallError::Store)?;
         Ok(changed)
     }

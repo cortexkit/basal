@@ -191,7 +191,6 @@ impl Runtime {
         operator: &str,
     ) -> Result<Option<(bool, usize)>> {
         let now = self.config().clock.now_ms();
-        let mut started = Vec::new();
         let result = self.store().write(|tx| {
             let bound: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM package_personas WHERE package=?1 AND persona_id=?2)",
@@ -218,13 +217,10 @@ impl Runtime {
             } else {
                 0
             };
-            if changed && on {
-                started = self.start_owed_creations(tx, None, now)?;
-            }
             Ok(Some((changed, instances)))
         })?;
         if result.is_some_and(|(changed, _)| changed) {
-            self.creations_committed(&started)?;
+            self.shared.signal.bump();
         }
         Ok(result)
     }

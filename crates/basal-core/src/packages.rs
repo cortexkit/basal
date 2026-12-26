@@ -1118,8 +1118,9 @@ impl Runtime {
                 Err(_) => return Err(refused(basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE)),
             }
             // A move back can bring no copy of a package that ran here before.
-            // The mark is looked at alone, without `removed`: earlier builds
-            // cleared only that, and left the stop that the move had made.
+            // `removed_by` says so even if `removed` is 0: the stored row can be
+            // from a build that cleared only `removed` in an ensure, and left
+            // the flow stopped by the move.
             let (previous, stored_values, replaced): (Option<u32>, Option<String>, bool) = tx
                 .query_row(
                     "SELECT approved_version,params,removed_by IS ?2 FROM flows WHERE flow_id=?1",
@@ -1188,6 +1189,7 @@ impl Runtime {
                 } else {
                     schedule::table::remove(tx, &id)?;
                 }
+                // Nothing checks for a permission that the old version lost.
                 crate::grant_loss::resume_under_new_approval(tx, &id, now)?;
                 if install::is_disabled(tx, &id)? {
                     schedule::table::disable(tx, &id, time)?;

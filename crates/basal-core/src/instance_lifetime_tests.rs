@@ -517,8 +517,8 @@ fn a_creation_run_refused_for_another_stop_reopens_nothing_and_says_why() {
 #[test]
 fn an_instance_that_a_wrong_clock_ended_goes_on_until_its_end() {
     const HOUR: i64 = 3_600_000;
-    // The clock can be put right before the next pass of the engine or before
-    // the Fonso asks for the same instance again.
+    // After the clock is put right, either the next pass of the engine comes
+    // first or another request for the same instance.
     for asked_again in [false, true] {
         let f = runtime();
         store_template(&f);
@@ -674,8 +674,9 @@ fn an_instance_that_a_move_back_replaced_starts_again() {
     }
 }
 
-/// As for an instance of a template. An earlier build ensured such a copy without
-/// lifting the stop that the move had given it.
+/// The same for a package copy, which an ensure brings back. With
+/// `ensured_before`, the row is one from a build whose ensure cleared `removed`
+/// but left the copy stopped by the move.
 #[test]
 fn a_package_copy_that_a_move_back_replaced_starts_again() {
     let operator = crate::Actor::Operator("operator".into());
