@@ -364,6 +364,13 @@ copy, it serves without a separate card and the reply includes
 `"approval":{"kind":"catalog_install"}`. Otherwise, omitting `require_covered`
 or sending `false` keeps the normal first-use card behavior.
 
+If a first-use attempt can no longer be approved, Basal ends it, revokes what
+the vault may have prepared for it, and files a new one by itself. This happens
+when Basal stopped while it was asking the vault, or when Approvals didn't
+confirm the card before its key approvals ended. `flow_copy_changed` then
+reports `pending` with the new `card_id`. Repeating the old generation still
+returns its stored reply with the old card id.
+
 With `require_covered: true`, a covered or already serving copy returns the
 same `ensured` reply it normally would, including its `seq` and any resolved
 settings in `params`. A previously consumed generation replays an `ensured`
