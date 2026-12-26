@@ -2085,14 +2085,29 @@ fn install_accepts_a_delayed_grant_after_the_vault_statement_expires() {
     assert_eq!(requests[0], requests[1]);
     assert_eq!(rig.wire.calls("secret.request_flow_approval").len(), 1);
     assert!(rig.wire.calls("secret.revoke_flow_grants").is_empty());
-    // Simulate Cingulate delivering an approval after the vault accepted the batch.
+    // Confirm delivery before expiry: an unconfirmed attempt can be replaced
+    // once its statements expire, even if a reply to that send arrives later.
+    let confirmed = direct_install(&rig, "vault", true).unwrap();
+    assert_eq!(confirmed["outcome"], "card_raised");
+    assert_eq!(confirmed["attempt"], 1);
+    assert_eq!(rig.wire.calls("consent.request")[2], requests[0]);
+
+    // The provider accepted the batch before expiry but delivers the answer later.
     rig.wire.settle("cingulate", "el_1", Some("approve"));
     rig.m().rt.config().clock.advance(120_000);
     rig.consent.poll_once().unwrap();
+    let approved = direct_install(&rig, "vault", true).unwrap();
+    assert_eq!(approved["outcome"], "approved");
+    assert_eq!(approved["approval"], json!({"kind":"card"}));
+    assert_eq!(approved["card_id"], confirmed["card_id"]);
+    assert_eq!(approved["attempt"], confirmed["attempt"]);
     assert_eq!(
-        direct_install(&rig, "vault", true).unwrap()["outcome"],
-        "approved"
+        rig.m().rt.cards("vault").unwrap()[0].install_id.as_deref(),
+        confirmed["install_id"].as_str()
     );
+    assert_eq!(rig.wire.calls("consent.request").len(), 3);
+    assert_eq!(rig.wire.calls("secret.request_flow_approval").len(), 1);
+    assert!(rig.wire.calls("secret.revoke_flow_grants").is_empty());
 }
 
 #[test]

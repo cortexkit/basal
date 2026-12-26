@@ -1337,7 +1337,7 @@ fn cingulate_decline_and_expiry_settle_without_approving_or_replaying() {
 #[test]
 fn malformed_filing_reply_does_not_confirm_a_card_or_approve() {
     for bad_id in [Value::Null, json!(""), json!(17)] {
-        let (fake, _, f) = wire_fixture("install-malformed-reply");
+        let (fake, consent, f) = wire_fixture("install-malformed-reply");
         fake.enqueue("consent.request", vec![Ok(json!({"elicitation_id":bad_id,"code_hash":basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT,&manifest(FLOW,1)))}))]);
         assert_eq!(
             install_version(&f, 1).unwrap_err().code,
@@ -1349,6 +1349,13 @@ fn malformed_filing_reply_does_not_confirm_a_card_or_approve() {
         );
         assert!(f.module.rt.pending_version_events(8).unwrap().is_empty());
         let id = stored_install_id(&f, 1);
+        // A bad reply does not rule out delivery. Read answers before resending.
+        assert_eq!(
+            install_version(&f, 1).unwrap_err().code,
+            "consent_unavailable"
+        );
+        assert_eq!(fake.install_requests().len(), 1);
+        consent.poll_once().unwrap();
         assert_eq!(install_version(&f, 1).unwrap()["install_id"], id);
         let calls = fake.install_requests();
         assert_eq!(calls.len(), 2);
