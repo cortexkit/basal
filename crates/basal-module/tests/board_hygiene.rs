@@ -1766,67 +1766,6 @@ fn malformed_lane_blocks_and_items_are_skipped_while_valid_lanes_nudge() {
     assert_eq!(t.result["skipped_lane_items"], 1);
 }
 
-#[test]
-#[ignore = "requires private board.read pages and a locally runnable worker"]
-fn local_board_read_pages_complete_without_throwing() {
-    let directory = std::env::var_os("BOARD_HYGIENE_LIVE_PAGES")
-        .map(std::path::PathBuf::from)
-        .expect(
-            "set BOARD_HYGIENE_LIVE_PAGES to the directory containing the private page JSON files",
-        );
-    let mut boards = Vec::new();
-    for name in ["board-read-page1.json", "board-read-page2.json"] {
-        let page: Value = serde_json::from_str(
-            &std::fs::read_to_string(directory.join(name))
-                .unwrap_or_else(|error| panic!("cannot read {name}: {error}")),
-        )
-        .unwrap_or_else(|error| panic!("cannot parse {name}: {error}"));
-        boards.extend(page["boards"].as_array().unwrap().iter().cloned());
-    }
-    assert_eq!(boards.len(), 31, "the two pages should contain 31 boards");
-    let mut t = Test::new(boards);
-    // Run at the time the pages were read: the test clock's BASE lies months
-    // after any real board, which would make every ETA and wait look overdue.
-    let now = std::env::var("BOARD_HYGIENE_LIVE_NOW_MS")
-        .expect("set BOARD_HYGIENE_LIVE_NOW_MS to the Unix ms time the pages were read")
-        .parse()
-        .expect("BOARD_HYGIENE_LIVE_NOW_MS is a Unix ms time");
-    let writes = t.run(now);
-    assert_eq!(t.result["boards_scanned"], 31);
-    let mut by_owner_rule =
-        std::collections::BTreeMap::<(String, String), (usize, usize, u64)>::new();
-    for write in &writes {
-        let owner = write["agent"].as_str().unwrap().to_owned();
-        let rule = write["item"]["data"]["rule"].as_str().unwrap().to_owned();
-        let counts = by_owner_rule.entry((owner, rule)).or_default();
-        counts.0 += 1;
-        counts.1 += usize::from(write["action"] == "wake");
-        counts.2 += write["item"]["data"]["total_count"].as_u64().unwrap();
-    }
-    println!(
-        "private pages completed; boards=31, digest_items={}",
-        writes.len()
-    );
-    for name in RULES {
-        let selected: Vec<_> = writes
-            .iter()
-            .filter(|write| write["item"]["data"]["rule"] == name)
-            .collect();
-        println!(
-            "rule={name} digest_items={} wakes={}",
-            selected.len(),
-            selected
-                .iter()
-                .filter(|write| write["action"] == "wake")
-                .count()
-        );
-    }
-    for ((owner, rule), (items, wakes, members)) in by_owner_rule {
-        println!("owner={owner} rule={rule} digest_items={items} wakes={wakes} members={members}");
-        assert_eq!(items, 1);
-    }
-}
-
 /// Core's captured `work.unsettled` vectors, copied unchanged from prefrontal.
 const UNSETTLED_VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
