@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 const OWNER: &str = "agent_47120287c700722b";
 const DIRECTORY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../test-vectors/template-instance-fire-time-v1"
+    "/../../test-vectors/template-instance-fire-time-v1.1"
 );
 
 fn setup(tag: &str) -> Fixture {

@@ -1894,8 +1894,10 @@ fn overdue_expiry_is_recorded_before_renewal_or_end_without_scheduler_tick() {
             "flow_instance_extended"
         ]
     );
+    let started_at = f.clock.now_ms();
     let b = create(&f, OTHER, json!({"note":"end"}), 1, "1m").unwrap();
-    f.clock.set(b["expires_at"].as_i64().unwrap());
+    let expiry = b["expires_at"].as_i64().unwrap();
+    f.clock.set(expiry);
     f.module.rt.end_instance(id(&b)).unwrap();
     let events = f.module.rt.pending_template_events(32).unwrap();
     let ended = events
@@ -1915,7 +1917,7 @@ fn overdue_expiry_is_recorded_before_renewal_or_end_without_scheduler_tick() {
     );
     assert_eq!(
         ended.iter().map(|e| e.seq).collect::<Vec<_>>(),
-        vec![1, 2, 3]
+        vec![started_at, expiry, expiry + 1]
     );
     f.module.rt.end_instance(id(&a)).unwrap();
     f.clock.advance(120_000);
