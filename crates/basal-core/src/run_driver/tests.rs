@@ -157,7 +157,7 @@ impl Services for Service {
         lock_order::assert_lock_free();
         Ok(self.gate.lock().unwrap().clone())
     }
-    fn prepare(&self, _: &LiveRun, call: &HostCall, view: &PrepareView) -> Result<Prepared> {
+    fn prepare(&self, _: &LiveRun, call: &HostCall, _: &PrepareView) -> Result<Prepared> {
         lock_order::assert_lock_free();
         if crate::kv::is_kv(&call.kind) {
             return Ok(Prepared::Kv(crate::kv::KvLimits::default()));
@@ -176,13 +176,6 @@ impl Services for Service {
                     key: "counter".into(),
                     value: JsonText::new("7").unwrap(),
                 }),
-            });
-        }
-        if op == "read" {
-            return Ok(Prepared::Local {
-                value: JsonText::new(view.overlay.get("counter").unwrap().clone().unwrap())
-                    .unwrap(),
-                effect: None,
             });
         }
         if op == "refuse" {
@@ -1143,6 +1136,42 @@ fn worker_loop_and_preparation_never_copy_the_whole_run_state() {
     );
 }
 
+/// The driver's work for one more call must not depend on how many calls the
+/// run has made before.
+#[test]
+fn the_calls_looked_at_per_new_call_do_not_grow_with_the_run() {
+    use crate::run_records::CALLS_VISITED;
+    let visits = |calls: u64| {
+        let f = Fixture::new();
+        // Only frames and recorded replies wake the loop, so that a slow
+        // machine makes no extra passes.
+        *f.service.poll.lock().unwrap() = Duration::from_secs(600);
+        let a = f.claim(0);
+        let mut worker = SplitWorker::new(&f, a.generation, calls);
+        CALLS_VISITED.with(|visited| visited.set(0));
+        let end = a
+            .drive(
+                &mut worker,
+                request(),
+                Arc::new(Effects),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_eq!(end, crate::ActivationEnd::Succeeded { value: "1".into() });
+        CALLS_VISITED.with(std::cell::Cell::get)
+    };
+    // A sequential script has one open call. Each pass looks at it for a
+    // recovery and for a release, and a call takes a few passes: one for its
+    // frame, one for the wait and one for the reply.
+    for calls in [8, 80] {
+        let visited = visits(calls);
+        assert!(
+            visited <= 8 * calls as usize,
+            "{visited} looks for {calls} calls"
+        );
+    }
+}
+
 struct Effects;
 impl TerminalEffects for Effects {
     fn capture(&self, _: &LiveRun, _: &State, _: RunState) -> Result<Box<dyn TerminalWrite>> {
@@ -1614,7 +1643,7 @@ fn a_kv_call_reads_only_what_it_needs() {
             max_flow_bytes,
             ..Default::default()
         };
-        let view = PrepareView::of(&state, &call);
+        let view = PrepareView::of(&state, &Summary::of(&state), &call);
         match local::prepare(&f.store, &f.live, &view, &call, limits).unwrap() {
             Prepared::Local { value, .. } => value.as_str().to_owned(),
             Prepared::Refused { value, .. } => {
@@ -1666,6 +1695,45 @@ fn a_kv_call_reads_only_what_it_needs() {
             "refused",
             "{key}"
         );
+    }
+}
+
+#[test]
+fn only_kv_calls_copy_pending_writes_and_a_read_copies_one() {
+    let mut state = State::new(0);
+    for (key, value) in [("big", Some("1".repeat(4096))), ("gone", None)] {
+        state.overlay.insert(key.into(), value);
+    }
+    let copied = |kind: CallKind, args: serde_json::Value| {
+        let call = HostCall {
+            position: 0,
+            kind,
+            args: JsonText::new(args.to_string()).unwrap(),
+        };
+        PrepareView::of(&state, &Summary::of(&state), &call).overlay
+    };
+    let one = |key: &str| BTreeMap::from([(key.to_owned(), state.overlay[key].clone())]);
+    for kind in [Primitive::KvGet, Primitive::KvDelete] {
+        for key in ["big", "gone"] {
+            let copy = copied(CallKind::Primitive(kind), json!({ "key": key }));
+            assert_eq!(copy, one(key));
+        }
+        for args in [json!({"key":"other"}), json!({}), json!(null)] {
+            assert!(copied(CallKind::Primitive(kind), args).is_empty());
+        }
+    }
+    // The size limit counts all of them.
+    let set = json!({"key":"other","value":1});
+    assert_eq!(
+        copied(CallKind::Primitive(Primitive::KvSet), set),
+        state.overlay
+    );
+    for kind in [
+        CallKind::Primitive(Primitive::Now),
+        CallKind::Primitive(Primitive::SinkDigest),
+        call(0, "query").kind,
+    ] {
+        assert!(copied(kind, json!({"key":"big"})).is_empty());
     }
 }
 
@@ -1817,7 +1885,12 @@ fn local_overlay_sync_order_and_non_success_terminal_detail() {
         let f = Fixture::new();
         let a = f.claim(0);
         a.issue(call(0, "local")).unwrap();
-        a.issue(call(1, "read")).unwrap();
+        a.issue(HostCall {
+            position: 1,
+            kind: CallKind::Primitive(Primitive::KvGet),
+            args: JsonText::new(r#"{"key":"counter"}"#).unwrap(),
+        })
+        .unwrap();
         let issued = HostCall {
             position: 2,
             kind: CallKind::Primitive(Primitive::Now),

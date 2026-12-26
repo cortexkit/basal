@@ -327,13 +327,8 @@ fn progress(state: &crate::run_records::State) -> (usize, u64) {
 }
 
 /// Calls whose possible send is unresolved and still need reconciliation.
-fn unresolved_positions(state: &crate::run_records::State) -> Vec<u64> {
-    state
-        .calls
-        .values()
-        .filter(|c| c.unknown.is_some() && c.arrival.is_none())
-        .map(|c| c.identity.position)
-        .collect()
+fn unresolved_positions(records: &Records) -> Vec<u64> {
+    records.summary().unresolved().iter().copied().collect()
 }
 
 impl Activation {
@@ -489,7 +484,7 @@ impl Activation {
             pending.push(spawn(dispatch)?);
         }
         let (unknown, prefix) =
-            self.with_state(|state| (unresolved_positions(state), state.prefix()))?;
+            self.with_records(|records| (unresolved_positions(records), records.state().prefix()))?;
         if !unknown.is_empty() {
             return Ok(ActivationEnd::NeedsReconcile { positions: unknown });
         }
@@ -541,10 +536,11 @@ impl Activation {
             for dispatch in self.recover_dispatches_for_worker(&reported)? {
                 pending.push(spawn(dispatch)?);
             }
-            // One borrowed read under the actor instead of copying the whole
-            // call history on every pass of this loop.
-            let (unknown, control) =
-                self.with_state(|state| (unresolved_positions(state), control_failure(state)))?;
+            // Read the summary of the calls under the actor. Neither a copy nor
+            // a walk of the whole call history may happen on every pass.
+            let (unknown, control) = self.with_records(|records| {
+                (unresolved_positions(records), records.control_failure())
+            })?;
             if !unknown.is_empty() {
                 return Ok(ActivationEnd::NeedsReconcile { positions: unknown });
             }
@@ -647,7 +643,7 @@ impl Activation {
                     #[cfg(test)]
                     let until = self.driver.services.writer_drain_deadline(until);
                     io.finished_by = Some(until);
-                    if let Some((kind, detail)) = self.with_state(control_failure)? {
+                    if let Some((kind, detail)) = self.with_records(Records::control_failure)? {
                         io.kill();
                         return self.fail(kind, detail, effects);
                     }

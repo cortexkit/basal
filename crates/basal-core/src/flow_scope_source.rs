@@ -1,5 +1,5 @@
 //! Resolve scope identity from approval rows, not from a worker or request payload.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use basal_host::{catalog_snapshot::CatalogSnapshot, transport::WireError};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -9,18 +9,36 @@ use crate::{CoreError, Result};
 
 // A superseded version is retained only for its own work. An instance can
 // also retain coverage during import while its package version awaits approval.
-const CANDIDATES: &str = "WITH work AS (
-    SELECT flow_id,flow_version AS version FROM live_runs
+//
+// The text is a macro so that the query for one flow has the same rules as the
+// query for all of them. The conditions on the flow stand inside the parts,
+// where SQLite can look up that flow's rows. A condition on the result alone
+// would leave it to build the candidates of every flow first.
+macro_rules! candidates {
+    // The plus sign keeps SQLite from going through all finished runs of the
+    // flow in search of open obligations. It starts from the open obligations,
+    // of which there are few, and looks up their runs.
+    (one flow: $columns:literal) => {
+        candidates!(
+            $columns,
+            live: " WHERE l.flow_id=?2",
+            history: " AND +h.flow_id=?2",
+            flow: " AND f.flow_id=?2"
+        )
+    };
+    ($columns:literal, live: $live:literal, history: $history:literal, flow: $flow:literal) => {
+        concat!("WITH work AS (
+    SELECT flow_id,flow_version AS version FROM live_runs l", $live, "
     UNION SELECT h.flow_id,h.flow_version FROM run_history h JOIN obligations o USING(run_id)
-        WHERE o.state<>'settled'
+        WHERE o.state<>'settled'", $history, "
 ), catalog_work AS (
     SELECT DISTINCT l.flow_id,l.flow_version AS version,p.install_id
-    FROM live_runs l JOIN catalog_run_installs p USING(run_id,flow_id)
+    FROM live_runs l JOIN catalog_run_installs p USING(run_id,flow_id)", $live, "
 ), catalog_routes AS (
     SELECT f.flow_id,i.version,c.serving_install_id AS install_id
     FROM catalog_copies c JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
     JOIN catalog_installs i ON i.package=c.package AND i.version=c.version AND i.version=f.approved_version
-    WHERE f.removed=0 AND c.intent='on' AND c.serving_install_id IS NOT NULL
+    WHERE f.removed=0", $flow, " AND c.intent='on' AND c.serving_install_id IS NOT NULL
       AND (c.approved_card_id IS NOT NULL OR c.approved_via='catalog_install')
       AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=c.package AND active.installed=1)
       AND c.detach_generation IS NULL
@@ -30,7 +48,7 @@ const CANDIDATES: &str = "WITH work AS (
         NULL AS bindings,0 AS incarnation,w.version IS NOT NULL AS required,1 AS approved,0 AS instance,0 AS catalog
     FROM installs i JOIN flows f USING(flow_id)
     LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
-    WHERE f.removed=0 AND f.package IS NULL AND i.revoked_at IS NULL AND i.install_id IS NOT NULL
+    WHERE f.removed=0", $flow, " AND f.package IS NULL AND i.revoked_at IS NULL AND i.install_id IS NOT NULL
       AND (i.state='approved' OR (i.state='superseded' AND i.approved_at IS NOT NULL))
       AND (f.approved_version=i.version OR w.version IS NOT NULL)
     UNION ALL
@@ -41,7 +59,7 @@ const CANDIDATES: &str = "WITH work AS (
     JOIN package_approvals a ON a.package=v.package AND a.version=v.version AND a.code_hash=v.code_hash
     LEFT JOIN template_instances t USING(flow_id)
     LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
-    WHERE f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?1)
+    WHERE f.removed=0", $flow, " AND (t.expires_at IS NULL OR t.expires_at>?1)
       AND (f.approved_version=i.version OR w.version IS NOT NULL)
       AND (a.state='approved' OR (a.state='pending' AND w.version IS NOT NULL))
        AND NOT EXISTS(SELECT 1 FROM revoked_install_ids r WHERE r.install_id=a.install_id)
@@ -52,7 +70,7 @@ const CANDIDATES: &str = "WITH work AS (
     FROM instance_install_ids i JOIN flows f USING(flow_id) JOIN template_instances t USING(flow_id)
     JOIN catalog_installs v ON v.package=f.package AND v.version=i.version
     LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
-    WHERE f.removed=0 AND t.expires_at>?1 AND v.revoked_at IS NULL
+    WHERE f.removed=0", $flow, " AND t.expires_at>?1 AND v.revoked_at IS NULL
       AND (t.current_version=i.version OR w.version IS NOT NULL)
       AND json_type(v.manifest,'$.params')='object'
       AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=v.package AND active.installed=1)
@@ -64,11 +82,34 @@ const CANDIDATES: &str = "WITH work AS (
     JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package AND c.agent_id=f.owner
     JOIN catalog_installs i ON i.package=c.package AND i.version=r.version
     LEFT JOIN catalog_work w ON w.flow_id=r.flow_id AND w.version=r.version AND w.install_id=r.install_id
-    WHERE i.revoked_at IS NULL
+    WHERE i.revoked_at IS NULL", $flow, "
       AND NOT EXISTS(SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
-) SELECT * FROM candidates c WHERE NOT EXISTS(
+) SELECT ", $columns, " FROM candidates c WHERE NOT EXISTS(
     SELECT 1 FROM revoked_install_ids r WHERE r.install_id=c.install_id
-)";
+)")
+    };
+}
+
+const CANDIDATES: &str = candidates!("*", live: "", history: "", flow: "");
+
+pub(super) const FLOW_ROUTES: &str = candidates!(one flow: "flow_id,version,install_id,catalog");
+
+const ONE: &str = concat!(
+    candidates!(one flow: "*"),
+    " AND c.version=?3 AND
+      ((?4 IS NULL AND c.catalog=0) OR (c.catalog=1 AND c.install_id=?4))"
+);
+
+#[cfg(test)]
+thread_local! {
+    /// Candidates read from SQLite on this thread, for tests that bound them.
+    pub(super) static CANDIDATES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_read() {
+    #[cfg(test)]
+    CANDIDATES_READ.with(|read| read.set(read.get() + 1));
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Candidate {
@@ -112,6 +153,7 @@ pub(super) struct ScopeInputs<'a> {
 }
 
 fn candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
+    count_read();
     Ok(Candidate {
         flow: row.get(0)?,
         version: row.get(1)?,
@@ -135,6 +177,34 @@ pub(super) fn all(conn: &Connection, now: i64) -> Result<Vec<Candidate>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// The route keys of the candidates that [`all`] has for this flow.
+pub(super) fn route_keys(conn: &Connection, now: i64, flow: &str) -> Result<HashSet<String>> {
+    Ok(conn
+        .prepare_cached(FLOW_ROUTES)?
+        .query_map(params![now, flow], |row| {
+            count_read();
+            let install: String = row.get(2)?;
+            let catalog: bool = row.get(3)?;
+            Ok(route_key(
+                &row.get::<_, String>(0)?,
+                row.get(1)?,
+                catalog.then_some(install.as_str()),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// `catalog_install` is set for a version that a Catalog copy runs.
+fn route_key(flow: &str, version: u32, catalog_install: Option<&str>) -> String {
+    use basal_host::flow_scope::{catalog_flow_route_key, flow_route_key};
+    match catalog_install {
+        Some(install) => catalog_flow_route_key(flow, version, install),
+        None => flow_route_key(flow, version),
+    }
+}
+
+/// The candidate that [`all`] has for this version of the flow, or for this
+/// install of it if a Catalog copy runs it.
 pub(super) fn one(
     conn: &Connection,
     now: i64,
@@ -143,14 +213,8 @@ pub(super) fn one(
     catalog_install: Option<&str>,
 ) -> Result<Option<Candidate>> {
     Ok(conn
-        .query_row(
-            &format!(
-                "{CANDIDATES} AND c.flow_id=?2 AND c.version=?3 AND
-                ((?4 IS NULL AND c.catalog=0) OR (c.catalog=1 AND c.install_id=?4))"
-            ),
-            params![now, flow, version, catalog_install],
-            candidate,
-        )
+        .prepare_cached(ONE)?
+        .query_row(params![now, flow, version, catalog_install], candidate)
         .optional()?)
 }
 
@@ -185,12 +249,7 @@ impl Candidate {
     }
 
     pub fn route_key(&self) -> String {
-        use basal_host::flow_scope::{catalog_flow_route_key, flow_route_key};
-        if self.catalog {
-            catalog_flow_route_key(&self.flow, self.version, &self.install)
-        } else {
-            flow_route_key(&self.flow, self.version)
-        }
+        route_key(&self.flow, self.version, self.catalog_install())
     }
 
     pub fn changed_scope_input(&self, current: &Self) -> Option<&'static str> {

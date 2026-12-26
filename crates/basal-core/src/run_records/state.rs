@@ -147,7 +147,7 @@ pub(super) struct Undo {
     /// Every field except `calls`, `overlay` and `event_bodies`.
     scalars: State,
     event_bodies: usize,
-    calls: Vec<(u64, Option<CallState>)>,
+    pub(super) calls: Vec<(u64, Option<CallState>)>,
     overlay: Vec<(String, Option<Option<String>>)>,
 }
 

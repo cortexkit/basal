@@ -4,7 +4,7 @@ use crate::{
 };
 use basal_proto::{ArgsDigest, CallKind, HostCall, JsonText, Primitive, Settlement};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, atomic::Ordering},
 };
 
@@ -1708,4 +1708,179 @@ fn oversized_snapshot_preserves_its_start_and_the_shared_writer() {
     .unwrap();
     let mut other = Records::new("other".into(), 0, log);
     append(&mut other, Body::Activated);
+}
+
+/// Every append, preview and recovery in this crate's tests compares the
+/// summary with one read from all calls. This test names the values, so that
+/// both can't be wrong in the same way.
+#[test]
+fn the_summary_follows_retries_refusals_settlements_and_recovery() {
+    let targeted = |attempts, request: &str| {
+        let mut targeted = intent(0, StoredClass::KeyedMutation);
+        targeted.call.kind = CallKind::OpFor {
+            module: "module".into(),
+            op: "call".into(),
+        };
+        targeted.attempts = attempts;
+        targeted.frozen_request = json(request);
+        targeted
+    };
+    let deferred = |position, cause: &str| {
+        Body::Deferred(Deferred {
+            position,
+            retry_not_before: 1,
+            cause: cause.into(),
+            audit_at: 2,
+            proven_unsent: true,
+            refund_dispatch: true,
+            attempt: None,
+        })
+    };
+    let set = |positions: &[u64]| positions.iter().copied().collect::<BTreeSet<_>>();
+    let agents = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+    const ARGS: u64 = r#"{"n":1}"#.len() as u64;
+    const FIRST: &str = r#"{"agent":"ALF"}"#;
+    const RETRY: &str = r#"{"agent":"ALF","replay":true}"#;
+    const ANSWER: u64 = r#"{"answer":42}"#.len() as u64;
+
+    let (mut records, log) = journal();
+    let first = targeted(1, FIRST);
+    append(&mut records, Body::Issued(first.call.clone()));
+    append(&mut records, deferred(0, "not ready"));
+    assert_eq!(records.summary().unsettled(), &set(&[0]));
+    assert_eq!(records.summary().op_for_targets(), agents(&[]));
+    assert_eq!(records.summary().journal_bytes(), ARGS);
+
+    append(&mut records, Body::Intent(first));
+    assert_eq!(records.summary().op_for_targets(), agents(&["ALF"]));
+    let sent = ARGS + FIRST.len() as u64;
+    assert_eq!(records.summary().journal_bytes(), sent);
+
+    // Neither a preview nor a record that the log refuses leaves a trace.
+    append(&mut records, deferred(0, "not ready"));
+    let retry = Body::Intent(targeted(2, RETRY));
+    let other = Body::Intent(targeted(2, r#"{"agent":"BEA"}"#));
+    records.with_preview(1, &other, |_| ()).unwrap();
+    log.fail_append.store(true, Ordering::SeqCst);
+    assert!(records.append(1, other).is_err());
+    log.fail_append.store(false, Ordering::SeqCst);
+    assert_eq!(records.summary().op_for_targets(), agents(&["ALF"]));
+    assert_eq!(records.summary().journal_bytes(), sent);
+
+    // A retry replaces the request of the attempt before it.
+    append(&mut records, retry);
+    assert_eq!(records.summary().op_for_targets(), agents(&["ALF"]));
+    let sent = ARGS + RETRY.len() as u64;
+    assert_eq!(records.summary().journal_bytes(), sent);
+
+    append(
+        &mut records,
+        Body::Unknown {
+            position: 0,
+            reason: "connection_lost".into(),
+        },
+    );
+    assert_eq!(records.summary().unresolved(), &set(&[0]));
+    append(
+        &mut records,
+        Body::Accepted {
+            position: 0,
+            handle: "handle".into(),
+        },
+    );
+    assert_eq!(records.summary().unsettled(), &set(&[]));
+    // The answer names the call twice and must be counted once.
+    let mut answer = resolution(0);
+    answer.choice = "observed_result".into();
+    append(&mut records, Body::Resolution(answer));
+    assert_eq!(records.summary().unresolved(), &set(&[]));
+    assert_eq!(records.summary().journal_bytes(), sent + ANSWER);
+
+    append(&mut records, Body::Sync(sync(1, 0)));
+    assert_eq!(records.summary().last_clock_ms(), Some(123));
+    let mut earlier = sync(2, 1);
+    earlier.clock_ms = Some(5);
+    append(&mut records, Body::Sync(earlier));
+    assert_eq!(records.summary().last_clock_ms(), Some(123));
+    assert_eq!(records.summary().unsettled(), &set(&[]));
+
+    append(&mut records, Body::Issued(identity(3, StoredClass::Query)));
+    let cause = r#"{"code":"version_revoked","message":"gone"}"#;
+    append(&mut records, deferred(3, cause));
+    assert_eq!(
+        records.control_failure(),
+        None,
+        "no refusal is recorded yet"
+    );
+    let mut refused = arrival(3, 1);
+    refused.settlement = Settlement::Rejected;
+    refused.value_hash = crate::ids::payload_hash(Settlement::Rejected, &refused.value);
+    append(&mut records, Body::Arrived(refused));
+    let failure = Some(("version_revoked", "gone".to_owned()));
+    assert_eq!(records.control_failure(), failure);
+
+    // Recovery builds the same summary, from all records and from a snapshot.
+    let expected = records.summary().clone();
+    let replayed = Records::recover("run".into(), 0, log.clone(), &log.records(false)).unwrap();
+    assert_eq!(replayed.summary(), &expected);
+    let fixture = Fixture::new("summary-recovery");
+    let (_store, run) = fixture.register(records);
+    let snapshot = run
+        .snapshot_if_due(600_001, &[0], &NoHooks)
+        .unwrap()
+        .unwrap();
+    let mut retained = log.records(false);
+    retained.retain(|r| r.lsn >= snapshot);
+    let rebuilt = Records::recover("run".into(), 0, log.clone(), &retained).unwrap();
+    assert_eq!(rebuilt.summary(), &expected);
+    assert_eq!(rebuilt.control_failure(), failure);
+}
+
+#[test]
+fn a_release_looks_only_at_the_awaited_calls_and_keeps_the_arrival_order() {
+    const CALLS: u64 = 60;
+    let (mut records, _) = journal();
+    for position in 0..CALLS {
+        append(
+            &mut records,
+            Body::Intent(intent(position, StoredClass::Query)),
+        );
+    }
+    // Arrivals come in an order of their own; every fifth call has none.
+    let arrived: Vec<_> = (0..CALLS)
+        .map(|n| n * 37 % CALLS)
+        .filter(|position| position % 5 != 0)
+        .collect();
+    for (seq, position) in arrived.iter().enumerate() {
+        append(&mut records, Body::Arrived(arrival(*position, seq as u64)));
+    }
+    // Unsorted, with a repeated position and one that no call has.
+    let mut awaited: Vec<_> = (0..20).map(|n| n * 7 % 20).chain([3, 999]).collect();
+    let mut released = 0;
+    loop {
+        // The rule itself, over all calls: of the awaited outcomes that the
+        // script has not received, the one that arrived first.
+        let expected = records
+            .state()
+            .calls
+            .values()
+            .filter(|c| c.delivery_order.is_none() && awaited.contains(&c.identity.position))
+            .filter_map(|c| c.arrival.as_ref())
+            .min_by_key(|a| a.arrival_seq)
+            .map(|a| a.position);
+        CALLS_VISITED.with(|visited| visited.set(0));
+        let outcome = records.release_next(1, &awaited).unwrap();
+        let visited = CALLS_VISITED.with(std::cell::Cell::get);
+        assert_eq!(outcome.map(|o| o.position), expected);
+        assert!(visited < awaited.len(), "{visited} calls for {awaited:?}");
+        let Some(position) = expected else {
+            break;
+        };
+        released += 1;
+        // Later rounds wait for fewer calls, but still name a released one.
+        if released % 2 == 0 {
+            awaited.retain(|p| *p != position);
+        }
+    }
+    assert_eq!(released, 16);
 }

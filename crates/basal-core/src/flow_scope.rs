@@ -130,11 +130,7 @@ impl crate::runtime::Runtime {
             .unwrap_or_else(|p| p.into_inner());
         let live = self.store().read(|c| {
             if self.manages_flow_scopes() {
-                return Ok(source::all(c, self.config.clock.now_ms())?
-                    .into_iter()
-                    .filter(|candidate| candidate.flow == flow)
-                    .map(|candidate| candidate.route_key())
-                    .collect());
+                return source::route_keys(c, self.config.clock.now_ms(), flow);
             }
             let mut live = std::collections::HashSet::new();
             let installed = c.query_row(
