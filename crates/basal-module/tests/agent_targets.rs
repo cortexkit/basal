@@ -119,6 +119,7 @@ fn agent_owned_manifests_reject_foreign_targets_before_install_and_dry_run() {
                     basal_core::install::Validation {
                         warnings: Vec::new(),
                         tool_policies: Default::default(),
+                        changes_elsewhere: false,
                     },
                     T0,
                 )

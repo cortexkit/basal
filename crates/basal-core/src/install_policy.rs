@@ -58,6 +58,13 @@ pub(crate) struct PolicyDecision {
 }
 
 impl PolicyDecision {
+    /// The automation can do more than report to the Fonso that installs it, so
+    /// the settings can't waive its card. `reason` is for the person.
+    fn reaches_further(&mut self, reason: &str) {
+        self.facts
+            .push(json!({"label":"Why you're asked", "value":reason}));
+    }
+
     fn fail(&mut self, guard: &str, reason: &str) {
         self.facts
             .push(json!({"label":format!("Failed guard: {guard}"), "value":reason}));
@@ -100,6 +107,7 @@ impl PolicyIntake {
         conn: &Connection,
         manifest: &Manifest,
         author: &str,
+        changes_elsewhere: bool,
     ) -> Result<PolicyDecision> {
         let mut decision = PolicyDecision::default();
         if self.installer != author || manifest.secrets.as_ref().is_some_and(|s| !s.is_empty()) {
@@ -145,6 +153,23 @@ impl PolicyIntake {
                 "net_hosts",
                 "every net.fetch[].host must exactly match flow_install.net_hosts",
             );
+        }
+        let fs = manifest.fs.as_ref();
+        if fs.is_some_and(|fs| !fs.write.is_empty()) {
+            decision.reaches_further("It can write files on this computer.");
+        } else if fs.is_some_and(|fs| !fs.read.is_empty())
+            || manifest
+                .git
+                .as_ref()
+                .is_some_and(|git| !git.read.is_empty())
+        {
+            decision.reaches_further("It can read files on this computer.");
+        }
+        if manifest.model_cost_usd.is_some() {
+            decision.reaches_further("It can spend money on AI models.");
+        }
+        if changes_elsewhere {
+            decision.reaches_further("It can change something through another part of CortexKit.");
         }
         if matches!(
             manifest.audience,

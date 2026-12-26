@@ -744,6 +744,7 @@ impl DryRunner {
                 warnings: Vec::new(),
                 tool_policies: basal_core::classify_cost::snapshot(manifest, self.catalog.as_ref())
                     .map_err(DryRunError::InstallRefused)?,
+                changes_elsewhere: false,
             });
         }
         // Replay still checks current catalog authority. New manifest intake and

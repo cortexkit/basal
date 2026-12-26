@@ -1677,6 +1677,53 @@ fn second_close_returns_while_the_first_is_parked_in_the_committer() {
     });
 }
 
+/// Calls `while_closing` once, just before a run's end is committed.
+struct WhileClosing(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+impl crate::Hooks for WhileClosing {
+    fn at(&self, _: &str, boundary: &crate::Boundary) -> crate::Step {
+        if *boundary == crate::Boundary::RunStoreBuilt
+            && let Some(while_closing) = self.0.lock().unwrap().take()
+        {
+            while_closing();
+        }
+        crate::Step::Continue
+    }
+}
+
+#[test]
+fn a_run_that_the_engine_ends_at_its_deadline_is_not_a_store_failure_for_its_activation() {
+    let hooks = Arc::new(WhileClosing(Mutex::new(None)));
+    let f = Fixture::with_hooks(false, hooks.clone());
+    // Which of the two threads gets how far isn't fixed, so there are several
+    // rounds. Each way has to end without an error.
+    for round in 0..20 {
+        let id = pending_preparation(&f, &format!("late-{round}"));
+        f.catalog.fail_agent_registry(None);
+        f.clock.advance(600_001);
+        let (started, activation) = std::sync::mpsc::channel();
+        let (rt, run) = (f.rt.clone(), id.clone());
+        *hooks.0.lock().unwrap() = Some(Box::new(move || {
+            let (begins, begun) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                begins.send(()).unwrap();
+                rt.activate(&run, &mut ScriptedWorker::new(vec![]))
+            });
+            begun.recv().unwrap();
+            if round % 2 == 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            started.send(thread).unwrap();
+        }));
+        assert_eq!(f.rt.enforce_deadlines().unwrap(), vec![id.clone()]);
+        let end = activation.recv().unwrap().join().unwrap();
+        assert!(
+            matches!(end, Ok(ActivationEnd::NotRunnable { .. })),
+            "round {round}: {end:?}"
+        );
+        assert_eq!(f.rt.run(&id).unwrap().state, RunState::Failed);
+    }
+}
+
 #[test]
 fn a_run_that_the_engine_ends_at_its_deadline_is_not_a_store_failure_for_its_activation() {
     let f = Fixture::new(false);

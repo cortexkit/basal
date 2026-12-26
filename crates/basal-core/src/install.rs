@@ -726,6 +726,8 @@ pub struct Installed {
 pub struct Validation {
     pub warnings: Vec<Warning>,
     pub tool_policies: crate::classify_cost::ToolPolicies,
+    /// Whether one of its operations changes something in another module.
+    pub changes_elsewhere: bool,
 }
 
 /// Validates a parsed manifest against its author, the catalog and the shell denylist.
@@ -906,6 +908,7 @@ pub(crate) fn validate_observed(
     }
     let mut warnings = Vec::new();
     let mut tool_policies = crate::classify_cost::ToolPolicies::new();
+    let mut changes_elsewhere = false;
     let audience = agentless_audience_label(manifest);
     let mut trigger_modules = Vec::new();
     if let Some(events) = &manifest.trigger.events {
@@ -1042,6 +1045,7 @@ pub(crate) fn validate_observed(
                     );
                 }
                 if kind == OpKind::Mutate {
+                    changes_elsewhere = true;
                     if trigger_modules.iter().any(|trigger| trigger == module) && !decl.cause_echo {
                         // Only an explicit `false` exempts: the module's promise that
                         // no call to this tool makes it emit an event, so the call
@@ -1165,6 +1169,7 @@ pub(crate) fn validate_observed(
     Ok(Validation {
         warnings,
         tool_policies,
+        changes_elsewhere,
     })
 }
 
@@ -1294,6 +1299,7 @@ pub fn record(
     let Validation {
         warnings,
         tool_policies,
+        changes_elsewhere: _,
     } = validation;
     let hash = code_hash(&request.script, &request.manifest);
     let flow_id = manifest.id.clone();
@@ -2383,7 +2389,7 @@ impl Runtime {
             }
             if let Some(code_hash) = stored_hash {
                 let facts = match policy {
-                    Some(policy) => policy.decide(tx, &manifest, &request.author)?.facts,
+                    Some(policy) => policy.decide(tx, &manifest, &request.author, false)?.facts,
                     None => Vec::new(),
                 };
                 return Ok((
@@ -2400,11 +2406,13 @@ impl Runtime {
             if !came_along {
                 check_install(tx, &manifest, request)?;
             }
+            let validation = validation.expect("new bytes need validation")?;
             let decision = match policy {
-                Some(policy) => policy.decide(tx, &manifest, &request.author)?,
+                Some(policy) => {
+                    policy.decide(tx, &manifest, &request.author, validation.changes_elsewhere)?
+                }
                 None => Default::default(),
             };
-            let validation = validation.expect("new bytes need validation")?;
             let installed = record(tx, &manifest, request, validation, now)?;
             // The settings don't stand for the operator where a loop is allowed,
             // and a card may have been filed since the bytes were read.
