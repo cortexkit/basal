@@ -180,16 +180,22 @@ fn ensured_catalog_settings_move_without_looking_up_the_destination_zone() {
     }
     let reply = with_system_zone_for_test(Some("Europe/Madrid"), || ensure(&source.rt, 1)).unwrap();
     assert_eq!(reply["params"], json!({"zone":"Europe/Madrid"}));
+    // What the agent chose itself moves in the same way.
+    let set = source
+        .rt
+        .instantiate(PACKAGE, 1, AGENT, &json!({"zone":"Europe/Paris"}), "1d")
+        .unwrap();
+    assert_eq!(set["flow_id"], reply["flow_id"]);
     let moved = cut(&source.rt, CUT);
     with_system_zone_for_test(Some("Asia/Tokyo"), || {
         receive(&receiver.rt, &moved);
         assert_eq!(
             text(&receiver.rt, "SELECT params FROM catalog_copies"),
-            [r#"{"zone":"Europe/Madrid"}"#]
+            [r#"{"zone":"Europe/Paris"}"#]
         );
         let ensured = ensure(&receiver.rt, 2).unwrap();
         assert_eq!(ensured["flow_id"], reply["flow_id"]);
-        assert_eq!(ensured["params"], reply["params"]);
+        assert_eq!(ensured["params"], set["params"]);
     });
 }
 

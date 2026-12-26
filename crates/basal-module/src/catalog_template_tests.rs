@@ -253,7 +253,11 @@ fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
         assert!(row.get("expires_at_ms").is_none());
         let listed = flow_tool(&f, json!({"action":"list"})).unwrap();
         let text = listed["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains(&name), "registered={registered}: {text}");
+        let shown = format!("{name} with params {{\"zone\":\"Europe/Madrid\"}}");
+        assert!(text.contains(&shown), "registered={registered}: {text}");
+        let package = if registered { PACKAGE } else { ID };
+        let hint = format!("instantiate template {package} with the new ones");
+        assert!(text.contains(&hint), "registered={registered}: {text}");
     }
 }
 

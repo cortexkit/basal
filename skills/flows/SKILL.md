@@ -193,6 +193,9 @@ values, with no card. Each instance runs as its creator, has an expiry
 (`expires_in`, up to the template's lifetime cap), and has an id tied to the
 template, agent and validated values. Instantiating again with the same values
 returns the same id; it can extend the expiry or select a newer approved version.
+A template that allows one copy per agent works differently if your persona or an
+ability already brought that copy, like the daily check-in: instantiating it with
+other values, such as another time, changes your copy.
 Extending a `watch-github` instance doesn't extend what Service Connections does
 for it: a repository outside your projects is watched only until the expiry you
 gave at the start, at most 30 days. So don't extend it: instantiate it again when

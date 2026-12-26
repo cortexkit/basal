@@ -143,6 +143,8 @@ Creates or extends a bounded [template instance](templates.md) of an approved ve
 ```
 Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. An instance whose schedule fires once ends no earlier than [7 days after that time](templates.md#flowinstantiate). A shorter `expires_in` isn't refused: `expires_at` in the reply is the real end. `paused: true` is added while the instance is switched off, for example because a person paused it or uninstalled it before: it has its new end, but it runs only once it is switched on again. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
 
+If the template allows one copy per agent and Agent Coordination already keeps one for the calling agent, the call [sets that copy's values](templates.md#values-of-an-ensured-copy) instead of creating an instance. The reply then has `expires_at: null`. The `flow` tool's `list` text shows such a copy's values and says how to change them.
+
 After `package.supersede`, `flow.instantiate` accepts both the old name (for
 example, `remind-at`) and the catalog id (`cortexkit--flow-remind-at`). It
 checks the replacement as if named directly and follows only one move. If it
