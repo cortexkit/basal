@@ -1110,6 +1110,97 @@ fn backlog_is_bounded_overflow_is_reported_and_oldest_runs_first() {
     assert!(!flood(300), "three saturated windows auto-disable");
 }
 
+/// The clock of a computer can be corrected backwards between two events.
+#[test]
+fn waiting_events_run_in_the_order_they_arrived_after_the_clock_is_put_back() {
+    let f = Fixture::new(1);
+    f.approve("flow");
+    let draining = |on| {
+        f.rt.store()
+            .write(|tx| admission::set_draining(tx, on))
+            .unwrap()
+    };
+    draining(true);
+    f.rt.config.clock.set(3_000);
+    assert_eq!(f.rt.admit_events(&[notice(0)]).unwrap().queued, 1);
+    f.rt.config.clock.set(2_000);
+    assert_eq!(f.rt.admit_events(&[notice(1)]).unwrap().queued, 1);
+    draining(false);
+    assert_eq!(f.rt.drain_event_backlog().unwrap(), 1);
+    let trigger: String =
+        f.rt.store()
+            .read(|c| Ok(c.query_row("SELECT trigger_id FROM live_runs", [], |r| r.get(0))?))
+            .unwrap();
+    assert_eq!(trigger, notice(0).trigger_id());
+}
+
+#[test]
+fn an_expired_instance_keeps_no_waiting_event_and_takes_no_new_one() {
+    let f = Fixture::new(1);
+    let owner = "agent_47120287c700722b";
+    f.catalog.add_named_agent(owner, "Owner");
+    let request = f.request("watch");
+    let mut manifest: serde_json::Value = serde_json::from_str(&request.manifest).unwrap();
+    manifest["params"] = json!({});
+    manifest["template"] = json!({"max_per_agent":10,"max_lifetime":"1d"});
+    f.rt.register_approved_package_fixture(&request.script, &manifest.to_string())
+        .unwrap();
+    let ask = || {
+        f.rt.instantiate("watch", 1, owner, &json!({}), "1h")
+            .unwrap()
+    };
+    let expires_at = ask()["expires_at"].as_i64().unwrap();
+    let report = f.rt.admit_events(&[notice(0), notice(1)]).unwrap();
+    assert_eq!((report.admitted, report.queued), (1, 1));
+    f.approve("other");
+    let report = f.rt.admit_events(&[notice(2), notice(3)]).unwrap();
+    assert_eq!((report.admitted, report.queued), (1, 3));
+    let waiting = |flow: &str| -> i64 {
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM event_receipts e JOIN flows f USING(flow_id)
+                     WHERE e.state='backlog' AND COALESCE(f.package,f.flow_id)=?1",
+                    [flow],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!((waiting("watch"), waiting("other")), (3, 1));
+
+    // An event offered after the expiry doesn't join the ones still waiting.
+    f.rt.config.clock.set(expires_at);
+    let report = f.rt.admit_events(&[notice(4)]).unwrap();
+    assert_eq!(
+        (report.admitted, report.queued),
+        (0, 1),
+        "only the plain flow"
+    );
+    assert_eq!(waiting("watch"), 3);
+    assert_eq!(f.rt.drain_event_backlog().unwrap(), 1);
+    assert_eq!((waiting("watch"), waiting("other")), (0, 1));
+
+    ask();
+    f.rt.config.clock.set(expires_at + 60_000);
+    assert_eq!(
+        f.rt.drain_event_backlog().unwrap(),
+        1,
+        "only the plain flow"
+    );
+    let runs: i64 =
+        f.rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM live_runs r JOIN flows f USING(flow_id) WHERE f.package='watch'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(runs, 1, "the renewed instance runs no event from before");
+}
+
 /// A laptop that was off for some days gets all its events at once.
 #[test]
 fn working_off_a_burst_of_events_does_not_pause_the_flow() {
