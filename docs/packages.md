@@ -468,4 +468,5 @@ instances of packages with bounded parameters. One agent may run several
 instances with different values, so those instance ids include the canonical
 values and use a different prefix in the hash input. A persona copy keeps the
 persona instance id above even when `flow.instance.ensure` uses
-[default template settings](templates.md#instances) to set its schedule.
+[default template settings](templates.md#instances) to set its schedule, or its
+agent [gave it other values](templates.md#values-of-an-ensured-copy).

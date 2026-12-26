@@ -40,6 +40,8 @@ The regular news, the review comments and the failed checks need a repository th
 
 Describe what should happen and when: "Every Monday morning, look for open pull requests without a review and send me a list." The Fonso writes the automation and tries it out without changing anything. If it needs your approval, you get a card.
 
+A Fonso that manages others can have a daily check-in, which comes on weekdays at nine unless you want another time. Tell the Fonso another time or other days, and it changes its check-in.
+
 ### Approve an automation
 
 The request arrives as a card in the Alfonso app, and on your phone if you paired one. While something waits for you, a colored **Approvals** button stands at the top right of the window. Click it, or press ⇧⌘P on macOS and Ctrl+Shift+P on Windows and Linux. On the iPhone, tap the notification, or the bell at the top right.

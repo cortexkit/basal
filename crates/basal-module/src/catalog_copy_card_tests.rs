@@ -793,6 +793,60 @@ fn catalog_ensure_template_defaults_count_toward_later_instance_limits() {
     });
 }
 
+fn set_own_copy(f: &Fixture, at: &str) -> OpResult {
+    f.module.handle(
+        &agent_caller(AGENT),
+        "flow.instantiate",
+        json!({"template":NAME,"params":{"at":at,"zone":"Europe/Madrid"},"expires_in":"1h"}),
+    )
+}
+
+#[test]
+fn an_agent_sets_its_catalog_copy_and_the_persona_keeps_the_values() {
+    let f = Fixture::new();
+    install(&f, defaulted_cron_manifest(1), "return 1;");
+    let made = ensure(&f.module, ensure_params(1)).unwrap();
+    let set = set_own_copy(&f, "30 7 * * 6").unwrap();
+    assert_eq!(set["flow_id"], made["flow_id"]);
+    assert_eq!(set["template"], ID);
+    assert_eq!(set["new"], false);
+    assert_eq!(count(&f.module, "template_instances"), 0);
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 0);
+    for generation in [1, 2] {
+        assert_eq!(
+            ensure(&f.module, ensure_params(generation)).unwrap()["params"],
+            set["params"]
+        );
+    }
+    // The persona is switched off and on, and then its package is updated.
+    turn_off(&f.module, 3).unwrap();
+    let back = ensure(&f.module, ensure_params(4)).unwrap();
+    assert_eq!(back["params"], set["params"]);
+    f.generation(
+        2,
+        vec![f.version(NAME, "2.0.0", defaulted_cron_manifest(2), "return 1;")],
+    );
+    f.apply().unwrap();
+    let updated = ensure(&f.module, ensure_params(5)).unwrap();
+    assert_eq!(updated["version"], 2);
+    assert_eq!(updated["params"], set["params"]);
+}
+
+#[test]
+fn a_copy_that_waits_for_its_approval_takes_no_values_and_gets_no_second_one() {
+    let f = Fixture::new();
+    let mut m = defaulted_cron_manifest(1);
+    m["net"] = json!({"fetch":[{"host":"api.example.com"}]});
+    install(&f, m, "return 1;");
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(pending["state"], "pending");
+    let error = set_own_copy(&f, "30 7 * * 6").unwrap_err();
+    assert_eq!(error.code, "instance_limit_reached");
+    assert!(error.message.contains("doesn't run yet"), "{error:?}");
+    assert_eq!(count(&f.module, "template_instances"), 0);
+    assert_eq!(count(&f.module, "flows"), 0);
+}
+
 #[test]
 fn catalog_ensure_template_defaults_share_package_use_with_direct_instances() {
     use basal_core::schedule::spec::with_system_zone_for_test;

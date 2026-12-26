@@ -854,6 +854,7 @@ pub(crate) fn prepare_params(
         .optional()?
         .unwrap_or_default();
     let values = crate::templates::ensured_values(
+        flow,
         &manifest,
         stored.as_deref(),
         version == Some(manifest.version),

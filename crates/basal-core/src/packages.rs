@@ -537,6 +537,37 @@ fn record_generation(
     Ok(())
 }
 
+/// Gives the ensured copy `flow` of `package` other values for its settings. A
+/// repeated ensure is answered with its stored reply, so that reply has to name
+/// them too.
+pub(crate) fn set_copy_params(
+    tx: &Transaction<'_>,
+    flow: &str,
+    package: &str,
+    agent: &str,
+    values: &str,
+) -> crate::Result<()> {
+    // A registered copy keeps its values with the flow, one from the Catalog
+    // with the record of the copy.
+    for table in ["flows", "catalog_copies"] {
+        tx.execute(
+            &format!("UPDATE {table} SET params=?2 WHERE flow_id=?1 AND params IS NOT NULL"),
+            params![flow, values],
+        )?;
+    }
+    for table in ["instance_generations", "catalog_ensure_generations"] {
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET reply=json_set(reply,'$.params',json(?3))
+                 WHERE package=?1 AND agent_id=?2 AND operation='ensure'
+                   AND json_type(reply,'$.params') IS NOT NULL"
+            ),
+            params![package, agent, values],
+        )?;
+    }
+    Ok(())
+}
+
 fn check_new_version_text(conn: &Connection, manifest: &Manifest) -> Result<(), PackageError> {
     let has_earlier_version =
         crate::card_render::earlier_package_version(conn, &manifest.id, manifest.version)?;
@@ -1134,6 +1165,7 @@ impl Runtime {
             liveness_changed = previous != Some(version) || was_removed;
             let now = self.config().clock.now_ms();
             let values = crate::templates::ensured_values(
+                &id,
                 &manifest,
                 stored_values.as_deref(),
                 previous == Some(version),
