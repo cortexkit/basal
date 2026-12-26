@@ -25,8 +25,8 @@ What a reader has to know:
 
 `pretag` in the name says that no release has these values yet, so the files may
 still change. A script derived them from the existing samples and the description
-above before the code could be built. **They have not yet been compared with a real
-run.** The test does that byte for byte:
+above before the code could be built. The test compares them with real replies, byte
+for byte:
 
 ```sh
 cargo test --locked -p basal-module --test phone_flows phone_moved_and_expired_vectors_match_real_dispatch

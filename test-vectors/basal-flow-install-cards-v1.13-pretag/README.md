@@ -25,8 +25,8 @@ the card of an install by the Fonso (`agent.json` in
 | `moved.json` | Version 1 of a flow that was approved on another computer and came here with its Fonso. |
 
 This is a pre-tag set: a tagged one may still change it. `moved.json` was derived
-by a script from the v1.10 sample before the code could be built, and not yet
-compared with a real card. The test below does that byte for byte.
+by a script from the v1.10 sample before the code could be built. The test below
+compares it with a real card, byte for byte.
 
 The file holds one outbound `cingulate` call as `provider`, `method` and
 `params`. All ids and names are synthetic. To check it from the repository root:

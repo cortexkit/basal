@@ -23,9 +23,8 @@ v1.4 in two ways:
 | `decision-grant-lost-request.json` | An automation that lost a permission |
 
 This is a pre-tag set: a tagged one may still change it. The files were derived
-by a script from the v1.4 samples before the code could be built, and not yet
-compared with real cards. The test below does that byte for byte. The older
-corpora remain pinned.
+by a script from the v1.4 samples before the code could be built. The test below
+compares them with real cards, byte for byte. The older corpora remain pinned.
 
 To check them from the repository root:
 
