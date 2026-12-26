@@ -5,6 +5,8 @@ mod checks;
 mod common;
 #[path = "codemode/large_results.rs"]
 mod large_results;
+#[path = "codemode/plexus_pretag.rs"]
+mod plexus_pretag;
 #[path = "codemode/provider_names.rs"]
 mod provider_names;
 #[path = "codemode/script_diagnostics.rs"]
@@ -97,6 +99,7 @@ struct Core {
     hold_catalog: Mutex<Option<mpsc::Receiver<()>>>,
     dynamic_tools: AtomicBool,
     removal_catalog: Mutex<Option<provider_names::RemovalCatalog>>,
+    plexus_replay: Mutex<Option<plexus_pretag::Provider>>,
     /// A plugin that checks the calls of the session's programs.
     checker: Mutex<Option<checks::Checker>>,
 }
@@ -169,6 +172,11 @@ impl Transport for Core {
         key: &str,
         options: &basal_host::transport::RunToolOptions,
     ) -> Result<Value, WireError> {
+        if module == "plexus"
+            && let Some(provider) = self.plexus_replay.lock().unwrap().as_mut()
+        {
+            return Ok(provider.tool(run, name, input, key));
+        }
         if let Some(routing) = self.routing.lock().unwrap().as_mut() {
             return routing.send(
                 self,
@@ -267,9 +275,15 @@ impl Transport for Core {
         run: &str,
         module: &str,
         name: &str,
-        _: Value,
-        _: &basal_host::transport::RunToolOptions,
+        arguments: Value,
+        options: &basal_host::transport::RunToolOptions,
     ) -> Result<Value, WireError> {
+        if module == "plexus"
+            && let Some(provider) = self.plexus_replay.lock().unwrap().as_mut()
+        {
+            assert!(options.preset.is_none());
+            return Ok(provider.role(run, name, arguments));
+        }
         if let Some(routing) = self.routing.lock().unwrap().as_mut() {
             return routing.custody(module, name);
         }
@@ -315,6 +329,9 @@ impl Transport for Core {
         }
     }
     fn catalog(&self) -> Result<Value, WireError> {
+        if let Some(provider) = self.plexus_replay.lock().unwrap().as_ref() {
+            return Ok(provider.daemon_catalog());
+        }
         if self.abilities.lock().unwrap().is_some() {
             return Ok(abilities::catalog());
         }
@@ -417,7 +434,15 @@ impl Transport for Core {
                 if let Some(error) = self.refusal.lock().unwrap().clone() {
                     return Err(error);
                 }
-                let mut entries = if self.abilities.lock().unwrap().is_some() {
+                let plexus_entry = self
+                    .plexus_replay
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(plexus_pretag::Provider::entry);
+                let mut entries = if let Some(entry) = plexus_entry {
+                    vec![entry]
+                } else if self.abilities.lock().unwrap().is_some() {
                     abilities::entries()
                 } else if self.sidekick.load(Ordering::SeqCst) {
                     SIDEKICK_TOOLS
@@ -545,7 +570,9 @@ impl Transport for Core {
     ) -> Result<Value, WireError> {
         assert!(
             matches!(module, "mock" | "aft" | "cerebellum")
-                || (module == "plexus" && self.removal_catalog.lock().unwrap().is_some())
+                || (module == "plexus"
+                    && (self.removal_catalog.lock().unwrap().is_some()
+                        || self.plexus_replay.lock().unwrap().is_some()))
                 || (module == "prefrontal" && self.sidekick.load(Ordering::SeqCst)),
             "{module}"
         );
@@ -631,6 +658,11 @@ impl Transport for Core {
                     .lock()
                     .unwrap()
                     .push(arguments.clone());
+                if module == "plexus"
+                    && let Some(provider) = self.plexus_replay.lock().unwrap().as_ref()
+                {
+                    return Ok(provider.role_catalog());
+                }
                 if let Some(catalog) = self.removal_catalog.lock().unwrap().as_ref() {
                     assert_eq!(module, "plexus");
                     return Ok(catalog.reply.clone());

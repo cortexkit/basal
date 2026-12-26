@@ -74,8 +74,11 @@ impl Late {
     ) -> Mapped {
         match self {
             Self::NotStarted { reason, detail } => {
-                let mut mapped =
-                    Mapped::never_ran(NOT_STARTED, reason.as_deref().unwrap_or(DID_NOT_START));
+                let message = reason.map_or_else(
+                    || DID_NOT_START.to_owned(),
+                    |reason| format!("{DID_NOT_START}: {reason}"),
+                );
+                let mut mapped = Mapped::never_ran(NOT_STARTED, &message);
                 mapped.detail = detail;
                 mapped
             }
