@@ -43,6 +43,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::standing::{self, UNKNOWN_HASH};
 use crate::{CoreError, Result, catalog_use, packages::catalog_copies, schedule::SchedulerConfig};
 pub use stream::{DecodeError, FORMAT, STREAM_CAP, Staged};
 
@@ -61,11 +62,6 @@ const REPLACED_REASON: &str = "replaced_by_move";
 /// keeps that when it stops the flow itself, because the agent can start the
 /// same template here again, and the person's stop then still holds.
 const STOPPED_BY_PERSON: &str = "(state='disabled' AND COALESCE(disabled_by,'') LIKE 'operator:%')";
-
-/// What `agent_move_pending.code_hash` holds for a template instance whose
-/// sender named no code hash. Earlier builds sent none for a template from the
-/// catalog, because they looked only among registered packages.
-const UNKNOWN_HASH: [u8; 32] = [0; 32];
 
 /// A SQL condition: the agent of the flow `flow` is held, by a row of
 /// `agent_move_holds` that `which` accepts. `flow` is SQL for a flow id, and
@@ -968,38 +964,17 @@ pub fn encode(
 /// Readers have always accepted a snapshot that no run names, while a new
 /// member on the instance's record would make an older one refuse the stream.
 fn withdrawn_version(conn: &Connection, flow_id: &str) -> Result<Option<Map<String, Value>>> {
-    let instance: Option<(Option<String>, i64)> = conn
-        .query_row(
-            "SELECT f.package,t.current_version FROM template_instances t JOIN flows f USING(flow_id)
-             WHERE t.flow_id=?1 AND f.approved_version IS NULL AND t.current_version IS NOT NULL",
-            [flow_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((package, version)) = instance else {
-        return Ok(None);
-    };
-    let code: Option<(String, String)> = conn
-        .query_row(
-            "SELECT script,manifest FROM package_versions WHERE package=?1 AND version=?2
-             UNION ALL SELECT script,manifest FROM catalog_installs WHERE package=?1 AND version=?2
-             UNION ALL SELECT script,manifest FROM run_snapshots WHERE flow_id=?3 AND flow_version=?2
-             LIMIT 1",
-            params![package, version, flow_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    Ok(code.map(|(script, manifest)| {
+    Ok(standing::withdrawn_code(conn, flow_id)?.map(|code| {
         // The approval may be gone because the stored hash didn't match this
         // script and manifest. Readers check that it does, so take it from them.
-        let hash = stream::hex(&crate::ids::code_hash(&script, &manifest));
+        let hash = stream::hex(&crate::ids::code_hash(&code.script, &code.manifest));
         Map::from_iter([
             ("kind".to_owned(), json!("snapshot")),
             ("flow_id".to_owned(), json!(flow_id)),
-            ("flow_version".to_owned(), json!(version)),
+            ("flow_version".to_owned(), json!(code.version)),
             ("code_hash".to_owned(), json!(hash)),
-            ("script".to_owned(), json!(script)),
-            ("manifest".to_owned(), json!(manifest)),
+            ("script".to_owned(), json!(code.script)),
+            ("manifest".to_owned(), json!(code.manifest)),
         ])
     }))
 }
@@ -1045,15 +1020,7 @@ fn write_flow_frames(
         "FROM schedules WHERE flow_id=?1",
         &[&id],
     )?;
-    let package_hash: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT p.code_hash FROM flows f JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version WHERE f.flow_id=?1
-                 UNION ALL
-                 SELECT i.code_hash FROM flows f JOIN catalog_installs i ON i.package=f.package AND i.version=f.approved_version WHERE f.flow_id=?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
+    let package_hash = standing::stored_package_hash(conn, id)?;
     flow.insert("kind".into(), json!("flow"));
     if flow.get("params").is_some_and(Value::is_null) {
         flow.remove("params");
@@ -2050,21 +2017,7 @@ pub(crate) fn catalog_version_serves(
     version: u32,
     code_hash: &[u8; 32],
 ) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM flows f JOIN template_instances t USING(flow_id)
-           JOIN catalog_installs i ON i.package=f.package AND i.version=f.approved_version
-           WHERE f.flow_id=?1 AND f.approved_version=?2 AND (?4 OR i.code_hash=?3)
-             AND i.revoked_at IS NULL AND json_type(i.manifest,'$.params')='object'
-             AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1)
-             AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=i.version))",
-        params![
-            flow_id,
-            version,
-            code_hash.as_slice(),
-            *code_hash == UNKNOWN_HASH
-        ],
-        |r| r.get(0),
-    )?)
+    standing::catalog_serves_move(conn, flow_id, version, code_hash)
 }
 
 /// Whether `flow_id` is an instance of a template whose `version` has a file,
@@ -2431,33 +2384,10 @@ impl crate::Runtime {
                 )? {
                     continue;
                 }
-                // An instance arrives with `approved_version` equal to the
-                // version it waits for, so another version there was set by an
-                // ensure or instantiate here. Those calls now end the wait
-                // themselves, but earlier builds left such rows waiting for a
-                // version the instance no longer runs.
-                // A template from the catalog is approved by its installation.
-                let from_catalog = p.package.is_some()
-                    && catalog_version_serves(tx, &p.flow_id, p.version, &p.code_hash)?;
-                let (version, approved) = match &p.package {
-                    Some(_) if from_catalog => (p.version, true),
-                    Some(package) => tx.query_row(
-                        "SELECT f.approved_version,EXISTS(SELECT 1 FROM package_approvals a JOIN package_versions v USING(package,version)
-                           WHERE a.package=?1 AND a.version=f.approved_version AND a.state='approved'
-                             AND (a.version<>?2 OR a.code_hash=?3) AND v.code_hash=a.code_hash
-                             AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version))
-                         FROM flows f WHERE f.flow_id=?4",
-                        params![package, p.version, p.code_hash.as_slice(), p.flow_id],
-                        |row| Ok((row.get::<_, Option<u32>>(0)?.unwrap_or(p.version), row.get::<_, bool>(1)?)),
-                    )?,
-                    None => tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM installs i JOIN flows f USING(flow_id)
-                           WHERE i.flow_id=?1 AND i.version=?2 AND i.code_hash=?3 AND i.state='approved'
-                             AND i.revoked_at IS NULL AND f.approved_version=i.version)",
-                        params![p.flow_id, p.version, p.code_hash.as_slice()],
-                        |row| Ok((p.version, row.get(0)?)),
-                    )?,
-                };
+                let standing::MovementApproval { version, approved, from_catalog } =
+                    standing::movement_approval(
+                        tx, &p.flow_id, p.package.as_deref(), p.version, &p.code_hash,
+                    )?;
                 // The values that name a place need another module's answer, so
                 // the worker checks them and lets the instance go on.
                 let approved = approved

@@ -256,6 +256,13 @@ pub(crate) use status::{
 };
 mod display;
 pub(crate) use display::approved_display_manifest;
+mod movement;
+pub(crate) use movement::{
+    MovementApproval, UNKNOWN_HASH, catalog_serves_move, movement_approval, stored_package_hash,
+    withdrawn_code,
+};
+mod retirement;
+pub(crate) use retirement::live_versions;
 
 const SCOPE_ALL: &str = concat!(
     scope_facts!(all, scope_columns!(), every flow),
