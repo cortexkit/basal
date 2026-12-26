@@ -3,6 +3,7 @@
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind, PreparedStatement};
 use basal_host::core_consent::{FleetConnection, stored_fleet_connection};
 use basal_host::flow_install_keys::{Identity, Key, State, Status};
+use basal_host::transport::WireError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -364,15 +365,15 @@ impl Runtime {
                 self.finish_key_poll(seq)?;
                 continue;
             }
-            let status = self
-                .shared
-                .host
-                .flow_install_key_status(&wait.identity)
-                .ok();
+            let answer = self.shared.host.flow_install_key_status(&wait.identity);
+            let unsupported = matches!(&answer, Err(WireError::Refused { code, .. })
+                if code == basal_host::flow_install_keys::UNSUPPORTED);
+            let status = answer.ok();
             let now = self.config().clock.now_ms();
             let answered = status.is_some();
             // Only an answer of the vault may decide. A key can have been given
-            // in time although this computer can't read that yet.
+            // in time although this computer can't read that yet. A vault that
+            // can't answer at all ends the wait at its deadline.
             let (result, retry_by) = match status.as_ref() {
                 Some(status)
                     if wait
@@ -399,6 +400,7 @@ impl Runtime {
                         (None, Some(until))
                     }
                 }
+                None if unsupported && now >= wait.deadline => (Some(Some(DEADLINE)), None),
                 None => (None, None),
             };
             if status.is_some() {

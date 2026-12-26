@@ -212,6 +212,38 @@ fn fleet_key_wait_without_an_answer_goes_on_after_the_deadline() {
     }
 }
 
+/// An older vault that was put back can't say what became of the keys. One that
+/// isn't running yet will.
+#[test]
+fn fleet_key_wait_ends_at_the_deadline_if_the_vault_cannot_answer() {
+    for runs in [true, false] {
+        let (fake, f) = fleet(true);
+        f.clock.set(DEADLINE - 1);
+        let stored = file(&f, 1);
+        approve(&f, &fake, 1);
+        let mut catalog = fake.catalog.lock().unwrap().clone();
+        let modules = catalog["modules"].as_array_mut().unwrap();
+        modules.retain(|module| module["module_id"] != "claustrum");
+        if runs {
+            modules.push(json!({"module_id":"claustrum","capabilities":{"provides":[]}}));
+        }
+        *fake.cached_catalog.lock().unwrap() =
+            Some(CatalogSnapshot::from_value(catalog.clone()).unwrap());
+        *fake.catalog.lock().unwrap() = catalog;
+        poll(&f);
+        assert_eq!(status(&f, 1)["waiting_on"], "keys", "runs: {runs}");
+        f.clock.advance(60 * 60 * 1000);
+        poll(&f);
+        if runs {
+            assert_eq!(status(&f, 1)["reason"], "keys_deadline_elapsed");
+            assert_revoke(&f, &fake, &stored, 1);
+        } else {
+            assert_eq!(status(&f, 1)["waiting_on"], "keys");
+        }
+        assert!(fake.calls(STATUS).is_empty());
+    }
+}
+
 #[test]
 fn fleet_key_wait_lets_a_grant_arrive_after_a_long_sleep_past_the_deadline() {
     // Basal either looked once before the computer slept, or never.

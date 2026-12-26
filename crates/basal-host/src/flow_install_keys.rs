@@ -73,6 +73,10 @@ impl Status {
     }
 }
 
+/// The refusal that [`read`] gives for a vault that runs here but can't answer,
+/// for example an older version that was put back. Waiting doesn't help then.
+pub const UNSUPPORTED: &str = "flow_install_status_unsupported";
+
 pub(crate) fn supported(transport: &dyn Transport) -> Result<bool, WireError> {
     Ok(transport
         .catalog_snapshot()?
@@ -81,10 +85,16 @@ pub(crate) fn supported(transport: &dyn Transport) -> Result<bool, WireError> {
 }
 
 pub(crate) fn read(transport: &dyn Transport, identity: &Identity) -> Result<Status, WireError> {
-    if !supported(transport)? {
-        return Err(WireError::NeverSent(
-            "vault no longer advertises install status".into(),
-        ));
+    let snapshot = transport.catalog_snapshot()?;
+    match snapshot.module(VAULT) {
+        Some(vault) if vault.provides(CAPABILITY) => {}
+        Some(_) => {
+            return Err(WireError::Refused {
+                code: UNSUPPORTED.into(),
+                message: "the vault doesn't tell the state of an install".into(),
+            });
+        }
+        None => return Err(WireError::NeverSent("the vault isn't running".into())),
     }
     let request = serde_json::to_value(identity).expect("install status identity serializes");
     decode(transport.management(VAULT, OP, request)?)

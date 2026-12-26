@@ -389,7 +389,9 @@ An approved install whose keys are still missing waits until the vault reports
 them granted. Only an answer of the vault can end that wait: `ended`, or
 `pending` once the key approvals' deadline has passed. While the vault is locked
 or can't be reached, Basal asks again with growing delays, also after the
-deadline. After Basal's start or a long sleep, a `pending` is read again for
+deadline. A vault that runs here but doesn't provide
+`secret-flow-install-status/v1` any more, such as an older version that was put back,
+can never answer, so the wait ends at the deadline. After Basal's start or a long sleep, a `pending` is read again for
 five more minutes, because a grant from another computer can still be on its way.
 
 Secret cleanup is durable best-effort work in the outbox. A declined,
