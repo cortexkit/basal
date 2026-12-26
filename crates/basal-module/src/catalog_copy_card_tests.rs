@@ -1859,6 +1859,13 @@ fn catalog_copy_changed_events_are_ordered_inline_and_skip_replays() {
     );
     let events = copy_bus_events(&f.module);
     assert_eq!(events.len(), 1);
+    // The bus drops an id it has just seen, so the id holds the copy's own
+    // number, which goes on rising after an older store was put back.
+    assert!(
+        events[0]
+            .message_id
+            .ends_with(&format!(":{flow}:{}", event_number(1)))
+    );
     f.module.rt.bus_event_retry(&events[0]).unwrap();
     peer.answer(1, Some("decline"));
     consent.poll_once().unwrap();

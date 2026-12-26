@@ -197,9 +197,14 @@ impl Runtime {
                 } else if kind == "attribution.fact" {
                     ("attribution_fact", None, value["fact_id"].as_str().ok_or_else(|| CoreError::Corrupt("attribution fact lacks id".into()))?.to_owned(), body)
                 } else if kind == COPY_CHANGED_KIND {
-                    // Outbox order is local to this store; include its id so
-                    // JetStream cannot deduplicate another computer's event.
-                    let id = format!("{}:{COPY_CHANGED_KIND}:{seq}", self.store().store_id());
+                    // JetStream drops an id it has just seen. The store's id
+                    // keeps two computers apart, and the copy's own number goes
+                    // on rising after an older store was put back, unlike the
+                    // number of the outbox row.
+                    let (Some(flow), Some(order)) = (value["flow_id"].as_str(), value["seq"].as_i64()) else {
+                        return Err(CoreError::Corrupt("copy change lacks its flow or number".into()));
+                    };
+                    let id = format!("{}:{COPY_CHANGED_KIND}:{flow}:{order}", self.store().store_id());
                     (FLOW_COPY_CHANGED, None, id, body)
                 } else {
                     ("flow_owner_notice", None, value["notice_id"].as_str().ok_or_else(|| CoreError::Corrupt("owner notice lacks id".into()))?.to_owned(), body)

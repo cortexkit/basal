@@ -690,6 +690,14 @@ fn body_targets_run(notice: &Notice, body: &[u8], flow_id: &str) -> bool {
 }
 
 impl Runtime {
+    /// Whether an event's body may be asked for again. The record doesn't say
+    /// how long the wait was, and the provider may have named one, so only a
+    /// wait of more than an hour counts as set before the clock was put back.
+    pub(crate) fn body_retry_due(&self, at: i64, now: i64) -> bool {
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+        crate::clock::timer_due(at, now, LONGEST.max(self.config.deferral_retry_max))
+    }
+
     fn saved_event_body(&self, id: &str) -> Result<Option<SavedBody>> {
         self.staged_snapshot(id)
             .map(|s| {
@@ -799,7 +807,7 @@ impl Runtime {
         }
         if saved
             .as_ref()
-            .is_some_and(|(_, _, at, _)| at.is_some_and(|at| now < at))
+            .is_some_and(|(_, _, at, _)| at.is_some_and(|at| !self.body_retry_due(at, now)))
         {
             return Ok(Preamble::Retry);
         }

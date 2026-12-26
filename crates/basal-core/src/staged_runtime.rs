@@ -2039,7 +2039,9 @@ impl Runtime {
                 continue;
             };
             if timer.lifecycle == RunState::Pending
-                && timer.body_retry_at.is_none_or(|at| at <= now)
+                && timer
+                    .body_retry_at
+                    .is_none_or(|at| self.body_retry_due(at, now))
                 && self.gate_wait(&id).is_none()
                 && actor.routing() == crate::run_store::Routing::Open
             {

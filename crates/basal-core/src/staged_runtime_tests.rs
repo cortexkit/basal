@@ -2001,6 +2001,9 @@ fn event_body_retry_deadline_and_engine_timers_read_registry_records() {
     *f.rt.shared.retention_next.lock().unwrap() = Some(f.clock.now_ms() + 100_000);
     let retry = f.clock.now_ms() + 10;
     assert_eq!(f.rt.next_wake_at(None).unwrap(), Some(retry));
+    // A clock put back by two hours doesn't make the wait two hours long.
+    assert!(!f.rt.body_retry_due(retry, retry - 10));
+    assert!(f.rt.body_retry_due(retry, retry - 2 * 60 * 60 * 1000));
     assert_eq!(
         f.rt.event_body_deadline_failure(&id).unwrap().unwrap().0,
         "flow_audience_unavailable"
