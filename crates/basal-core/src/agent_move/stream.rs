@@ -229,7 +229,8 @@ pub(crate) fn rows(
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<Map<String, Value>>> {
     let sql = format!("SELECT {} {select}", column_list(columns, alias));
-    let mut stmt = conn.prepare(&sql)?;
+    // An encoder asks the same for each run of a history.
+    let mut stmt = conn.prepare_cached(&sql)?;
     let mut out = Vec::new();
     let mut query = stmt.query(params)?;
     while let Some(row) = query.next()? {
