@@ -1029,3 +1029,118 @@ fn a_card_accepted_after_its_run_ended_is_withdrawn() {
         .unwrap();
     assert_eq!(withdrawn, (path.key(), "late-card".into()));
 }
+
+/// A pass that has no card to raise looks once at each live run, and reads
+/// neither the runs without an unknown call nor the cards already answered.
+#[test]
+fn a_pass_without_a_due_card_reads_no_run_and_no_answered_card() {
+    use crate::run_decisions::LOOKS;
+    let steps = |runs: usize, answered: usize| {
+        let f = crate::runtime_authorization_regressions::TestRuntime::new();
+        f.rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,created_at) VALUES('flow',0)",
+                    [],
+                )?;
+                for n in 0..answered {
+                    tx.execute(
+                        "INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at,answered_at)
+                         VALUES(?1,'reenable','flow',1,?2,'{}','declined',0,0)",
+                        params![format!("answered-{n}"), n as i64 + 1],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        for n in 0..runs {
+            f.rt.fixture_run(
+                &format!("run-{n}"),
+                "flow",
+                1,
+                "return 1",
+                "{}",
+                crate::run_records::State::new(0),
+            )
+            .unwrap();
+        }
+        assert!(f.rt.decisions_due().unwrap().is_empty());
+        LOOKS.with(|looks| looks.set(0));
+        let (due, steps) =
+            f.rt.store()
+                .steps_for_test(|| f.rt.decisions_due().unwrap());
+        assert!(due.is_empty());
+        assert_eq!(
+            LOOKS.with(|looks| looks.get()),
+            runs,
+            "one look at each run"
+        );
+        steps
+    };
+    let alone = steps(0, 0);
+    assert!(steps(20, 0) <= alone + alone / 10, "runs must not be read");
+    assert!(steps(0, 500) <= alone + alone / 10, "nor answered cards");
+}
+
+/// Of many live runs, only the one that a card is about is looked at a second
+/// time before the card is raised.
+#[test]
+fn only_the_subject_of_a_due_card_is_looked_at_again() {
+    use crate::run_decisions::LOOKS;
+    let f = crate::runtime_authorization_regressions::TestRuntime::new();
+    f.rt.store()
+        .write(|tx| {
+            tx.execute("INSERT INTO flows(flow_id,created_at) VALUES('flow',0)", [])?;
+            Ok(())
+        })
+        .unwrap();
+    for n in 0..10 {
+        let id = format!("run-{n}");
+        f.rt.fixture_run(
+            &id,
+            "flow",
+            1,
+            "return 1",
+            "{}",
+            crate::run_records::State::new(0),
+        )
+        .unwrap();
+    }
+    let call = crate::run_records::CallIdentity::new(
+        basal_proto::HostCall {
+            position: 0,
+            kind: basal_proto::CallKind::Op {
+                module: "mock".into(),
+                op: "send".into(),
+            },
+            args: basal_proto::JsonText::null(),
+        },
+        crate::StoredClass::Mutation,
+    );
+    f.rt.fixture_append(
+        "run-3",
+        Body::Intent(crate::run_records::Intent {
+            call,
+            idempotency_key: Some("key".into()),
+            frozen_request: basal_proto::JsonText::null(),
+            attempts: 1,
+            dispatch_count_window: None,
+            audit_at: 0,
+            reservation: None,
+        }),
+    )
+    .unwrap();
+    f.rt.fixture_append(
+        "run-3",
+        Body::Unknown {
+            position: 0,
+            reason: "connection_lost".into(),
+        },
+    )
+    .unwrap();
+    LOOKS.with(|looks| looks.set(0));
+    let due = f.rt.decisions_due().unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].run_id.as_deref(), Some("run-3"));
+    assert_eq!(LOOKS.with(|looks| looks.get()), 11);
+}

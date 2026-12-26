@@ -583,8 +583,11 @@ mod polling_tests {
     #[test]
     fn polling_losses_are_exactly_the_polled_ones_of_all() {
         let conn = crate::runtime_authorization_regressions::connection();
-        conn.execute("INSERT INTO flows(flow_id,created_at) VALUES('b',0),('a',0)", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO flows(flow_id,created_at) VALUES('b',0),('a',0)",
+            [],
+        )
+        .unwrap();
         for flow in ["b", "a"] {
             for state in ["polling", "stopped", "restored", "cleared"] {
                 for echoable in [true, false] {
