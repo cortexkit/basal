@@ -1738,7 +1738,10 @@ While an agent is frozen, changes to its flows are refused `agent_moving`
 (detail `{agent_id, retryable: true}`): `flow.install`, `flow.instantiate`,
 `flow.enable`, `flow.disable`, `flow.uninstall`, `flow.instance.end`,
 `flow.instance.ensure`, and `flow.instance.remove`. Retry after the move is
-released or aborted; a frozen flow admits nothing meanwhile. A flow belongs to
+released or aborted; a frozen flow admits nothing meanwhile. If the end of a template
+instance passes while its agent is frozen or archived, the instance runs nothing more, but
+its stored rows stay as they are: `flow_instance_expired` is sent once the agent is
+active again, with the original `expires_at`. A flow belongs to
 an agent by the rule a move uses: its owner, or before any approval the single
 author of its versions. Once the agent has moved away the same ops are refused
 `agent_moved` (detail `{agent_id, holder_box}`, where `holder_box` is the

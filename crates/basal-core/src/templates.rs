@@ -1647,33 +1647,62 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
 #[derive(Default)]
 pub(crate) struct InstanceEnds(std::sync::Mutex<Option<KnownEnds>>);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct KnownEnds {
     /// The approvals revision, which moves with each write to `flows` and
-    /// `template_instances`, and the number of schedules started.
-    read_at: (u64, u64),
+    /// `template_instances`, the number of schedules started and the agents
+    /// that are held.
+    read_at: (u64, u64, String),
     /// The first expiry that is still to be announced.
     unannounced: Option<i64>,
     /// The first expiry of an instance whose schedule runs.
     scheduled: Option<i64>,
 }
 
-const UNANNOUNCED: &str = "FROM template_instances t JOIN flows f USING(flow_id)
-    WHERE t.expiry_notified=0 AND f.removed=0";
-/// Starts from the running schedules, because the stopped ones of ended
-/// instances pile up.
-const SCHEDULED: &str = "FROM schedules s CROSS JOIN template_instances t USING(flow_id)
-    WHERE s.state='active'";
+/// A SQL condition on the instance `t`: its end may be handled here now.
+///
+/// An agent that is being moved, lives on another computer or is archived is
+/// held, and its rows stay as they were cut. Its instances still can't run
+/// after their end, because admission checks the time itself. An end that
+/// passes meanwhile is handled once the agent is active here again.
+fn may_end() -> String {
+    crate::agent_move::not_held("t.flow_id")
+}
+
+/// The instances whose end is still to be announced.
+fn unannounced() -> String {
+    format!(
+        "FROM template_instances t JOIN flows f USING(flow_id)
+         WHERE t.expiry_notified=0 AND f.removed=0 AND {}",
+        may_end()
+    )
+}
+
+/// The instances whose schedule runs. Starts from the running schedules,
+/// because the stopped ones of ended instances pile up.
+fn scheduled() -> String {
+    format!(
+        "FROM schedules s CROSS JOIN template_instances t USING(flow_id)
+         WHERE s.state='active' AND {}",
+        may_end()
+    )
+}
 
 impl InstanceEnds {
     fn known(store: &crate::Store, conn: &rusqlite::Connection) -> crate::Result<KnownEnds> {
+        // SQLite's update hook is silent for the table of holds, so the holds
+        // themselves are compared. There are hardly ever any.
+        let held: String = conn
+            .prepare_cached("SELECT json_group_array(agent_id) FROM agent_move_holds")?
+            .query_row([], |r| r.get(0))?;
         let read_at = (
             store.overview_changes().approvals_revision(),
             crate::schedule::table::started(),
+            held,
         );
         let mut known = basal_proto::util::lock(&store.instance_ends.0);
-        if let Some(known) = known.filter(|known| known.read_at == read_at) {
-            return Ok(known);
+        if let Some(known) = known.as_ref().filter(|known| known.read_at == read_at) {
+            return Ok(known.clone());
         }
         let first = |from: &str| -> crate::Result<Option<i64>> {
             Ok(
@@ -1684,10 +1713,10 @@ impl InstanceEnds {
         };
         let read = KnownEnds {
             read_at,
-            unannounced: first(UNANNOUNCED)?,
-            scheduled: first(SCHEDULED)?,
+            unannounced: first(&unannounced())?,
+            scheduled: first(&scheduled())?,
         };
-        *known = Some(read);
+        *known = Some(read.clone());
         Ok(read)
     }
 
@@ -1717,8 +1746,10 @@ impl InstanceEnds {
         // A schedule can also have stopped since, which nothing reports.
         let due: bool = conn.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 {UNANNOUNCED} AND t.expires_at<=?1)
-                     OR EXISTS(SELECT 1 {SCHEDULED} AND t.expires_at<=?1)"
+                "SELECT EXISTS(SELECT 1 {} AND t.expires_at<=?1)
+                     OR EXISTS(SELECT 1 {} AND t.expires_at<=?1)",
+                unannounced(),
+                scheduled()
             ),
             [now],
             |r| r.get(0),
@@ -1733,7 +1764,10 @@ impl InstanceEnds {
 pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crate::Result<()> {
     crate::template_events::prune(tx, now)?;
     let ids = {
-        let mut stmt = tx.prepare("SELECT t.flow_id FROM template_instances t JOIN flows f USING(flow_id) WHERE t.expires_at<=?1 AND t.expiry_notified=0 AND f.removed=0 ORDER BY t.flow_id")?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT t.flow_id {} AND t.expires_at<=?1 ORDER BY t.flow_id",
+            unannounced()
+        ))?;
         stmt.query_map([now], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
@@ -1747,10 +1781,11 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
     }
     // Scheduler batches for other due work must leave already-disabled schedules alone.
     tx.execute(
-        "UPDATE schedules SET state='disabled',updated_at=?1
-         WHERE state<>'disabled' AND flow_id IN (
-             SELECT flow_id FROM template_instances WHERE expires_at<=?1
-         )",
+        &format!(
+            "UPDATE schedules SET state='disabled',updated_at=?1
+             WHERE flow_id IN (SELECT s.flow_id {} AND t.expires_at<=?1)",
+            scheduled()
+        ),
         [now],
     )?;
     Ok(())
