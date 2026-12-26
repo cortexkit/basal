@@ -133,6 +133,12 @@ impl RegistrySnapshot {
 /// per-run state locks nor per-flow budget-accounting locks.
 pub trait SegmentRegistry: Send + Sync + 'static {
     fn check_lease(&self, expected: u64) -> Result<()>;
+    /// Whether the store of this registry is a dry run's scratch store. Its log
+    /// is deleted with it, so it doesn't wait for the disk. This follows from the
+    /// store alone, so that no setting can take a live log's syncs away.
+    fn disposable(&self) -> bool {
+        false
+    }
     fn snapshot(&self) -> Result<RegistrySnapshot>;
     fn reserve(&self, expected: u64, sequence: u64) -> Result<()>;
     fn promote(&self, expected: u64, sequence: u64, synced: Lsn) -> Result<()>;
@@ -226,7 +232,7 @@ impl<R: LogRecord> RunLog<R> {
     ) -> Result<Self> {
         platform::mkdir(&config.directory)?;
         if let Some(parent) = config.directory.parent() {
-            platform::sync_dir(parent)?;
+            sync_dir(registry.as_ref(), parent)?;
         }
         let lock = Arc::new(platform::DirectoryLock::acquire(
             &config.directory.join(".lock"),
@@ -459,6 +465,22 @@ struct Engine {
     sync_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// Waits until the disk has the file, unless its log is disposable.
+fn sync_file(registry: &dyn SegmentRegistry, file: &File) -> std::io::Result<()> {
+    if registry.disposable() {
+        return Ok(());
+    }
+    platform::sync(file)
+}
+
+/// The same for the entries of a directory.
+fn sync_dir(registry: &dyn SegmentRegistry, path: &Path) -> std::io::Result<()> {
+    if registry.disposable() {
+        return Ok(());
+    }
+    platform::sync_dir(path)
+}
+
 fn segment_path(directory: &Path, sequence: u64) -> PathBuf {
     directory.join(format!("{sequence:016x}.seg"))
 }
@@ -488,9 +510,9 @@ impl Engine {
             sequence,
         )?;
         self.check()?;
-        platform::sync(&file)?;
+        sync_file(self.registry.as_ref(), &file)?;
         self.check()?;
-        platform::sync_dir(&self.directory)?;
+        sync_dir(self.registry.as_ref(), &self.directory)?;
         self.at(Boundary::RunLogCreated)?;
         Ok((file, header))
     }
@@ -556,7 +578,7 @@ impl Engine {
     }
     fn sync_file(&self) -> Result<()> {
         self.check()?;
-        platform::sync(&self.file)?;
+        sync_file(self.registry.as_ref(), &self.file)?;
         #[cfg(test)]
         self.sync_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -228,3 +228,85 @@ fn restart_publishes_a_stored_failure_whose_provider_code_is_not_snake_case() {
     assert_eq!(reply["errorCode"], "provider_error");
     assert_eq!(reply["structuredContent"]["error"]["code"], "Not-Found");
 }
+
+/// A start asks which callers still wait for a late result. Every `codemode`
+/// call that ever carried a call key has a row in that table, so the question
+/// must not visit them all.
+#[test]
+fn owed_results_are_found_without_reading_every_earlier_program_call() {
+    let steps = |earlier: u32| {
+        let root = std::env::temp_dir().join(format!("basal-owed-calls-{}", random_id().unwrap()));
+        let store = Arc::new(
+            Store::open(root.join("store.db"), basal_core::Durability::throwaway()).unwrap(),
+        );
+        let clock = Clock::manual(110);
+        let config = basal_core::Config {
+            clock: clock.clone(),
+            ..Default::default()
+        };
+        // The step of every start that adds missing indexes.
+        let recovered = basal_core::Runtime::recover_hosts(
+            store.clone(),
+            Arc::new(basal_core::NoHooks),
+            &config,
+        )
+        .unwrap();
+        store.write(|tx| {
+            store::insert_run(tx,&NewRun{run_id:"owed",agent_id:"agent",program:"return 1;",catalog:"[]",catalog_digest:&"a".repeat(64),description:None,limits:"{}",scope:"{}",deadline_ms:1000,admitted_at:100},None)?;
+            store::commit_terminal(tx,"owed",&Terminal{status:Status::Completed,value:Some("1".into()),value_head:None,error:None,output:String::new(),warnings:"[]".into()},110)?;
+            let scope=serde_json::to_string(&cortexkit_role_tool_provider::scope::ScopeIdentity{owner:"reserved:broca".into(),scope_ref:"scope".into(),scope_epoch:1}).unwrap();
+            tx.execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?1)
+                 INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian,published)
+                 SELECT 'reserved:broca','earlier-'||x,'earlier-'||x,?2,'reserved:broca',1 FROM n",
+                rusqlite::params![earlier, scope],
+            )?;
+            tx.execute("INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian) VALUES('reserved:broca','owed','owed',?1,'reserved:broca')",[scope])?;
+            Ok(())
+        }).unwrap();
+        let mut pool = crate::pool::PoolConfig::new("missing", crate::process::WorkerLaunch::Plain);
+        pool.warm_spares = 0;
+        let spawner = Arc::new(crate::pool::ProcessSpawner::codemode(&pool));
+        let codemode = Codemode::new(
+            store.clone(),
+            &crate::module::Hosts {
+                host: Arc::new(basal_host::mock::MockHost::new()),
+                transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
+                catalog: Arc::new(basal_host::MockCatalog::new()),
+                consent: Arc::new(basal_host::MockConsent::new()),
+                hooks: Arc::new(basal_core::NoHooks),
+            },
+            Pool::new(pool, spawner, clock, Arc::default()),
+            &config,
+        )
+        .unwrap();
+        // Construction has already published the owed result, so owe it again
+        // and count only the search for it.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE codemode_tool_calls SET published=0 WHERE call_key='owed'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (published, steps) = store.steps_for_test(|| codemode.publish_recovered());
+        published.unwrap();
+        let owed: i64 = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM codemode_tool_calls WHERE published=0",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(owed, 0, "the result was published");
+        drop((codemode, recovered, store));
+        std::fs::remove_dir_all(root).unwrap();
+        steps
+    };
+    let (few, many) = (steps(10), steps(5_000));
+    assert!(many <= few + few / 10, "{few} steps became {many}");
+}

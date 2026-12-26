@@ -131,12 +131,58 @@ impl Runtime {
             .is_none_or(|at| timer_due(at, now, self.config.retention.interval))
     }
 
-    pub(crate) fn retention_due(&self, now: i64) -> Result<()> {
+    /// Writes live runs out again and deletes the log segments that no run needs
+    /// any more. After a start this goes with the first retention pass, then it
+    /// has an hourly timer of its own: a backlog in the tables makes a pass
+    /// every second, and with each of them the state of every long-lived run
+    /// would be written once more.
+    fn maintain_log(&self, now: i64, retention_due: bool) -> Result<()> {
+        let interval = self.config.retention.interval;
+        let mut next = self
+            .shared
+            .log_next
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !next.map_or(retention_due, |at| timer_due(at, now, interval)) {
+            return Ok(());
+        }
+        let hosts = self
+            .shared
+            .staged_hosts
+            .as_ref()
+            .expect("recovered run registry");
+        let epoch = hosts.watermark.synced_lsn().log_epoch;
+        let active_segments: Vec<_> = self.store().read(|conn| {
+            Ok(crate::run_store_sql::segments(conn, epoch)?
+                .into_iter()
+                .filter(|segment| segment.state == crate::run_log::SegmentState::Active)
+                .map(|segment| segment.seq)
+                .collect())
+        })?;
+        hosts
+            .registry()
+            .snapshot_due_runs(now, &active_segments, self.shared.hooks.as_ref())?;
+        // Copy replay anchors under actors, then release them before the log
+        // writer enters SQLite. Unlinking happens after its floor commit, with
+        // neither an actor nor a SQLite connection held by maintenance.
+        let live_starts = hosts.registry().reclaim_starts();
+        hosts.log.reclaim(live_starts)?;
+        *next = Some(now.saturating_add(millis(interval).max(1)));
+        Ok(())
+    }
+
+    /// `first` runs before each group of old programs is deleted; see
+    /// [`crate::codemode::retention::sweep_between`].
+    pub(crate) fn retention_due(
+        &self,
+        now: i64,
+        first: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         self.sweep_fs_temps()?;
         // Codemode runs are pruned when they are due, not on the flow
         // retention interval: their 24-hour horizon is part of the codemode
         // contract, and `next_wake_at` wakes the engine for it.
-        crate::codemode::retention::sweep(self.store(), now)?;
+        crate::codemode::retention::sweep_between(self.store(), now, first)?;
         let due = self.retention_timer_due(now);
         let mut next = self
             .shared
@@ -145,7 +191,7 @@ impl Runtime {
             .unwrap_or_else(|p| p.into_inner());
         self.trim_backlog(now, due)?;
         if !due {
-            return Ok(());
+            return self.maintain_log(now, false);
         }
         // Before pruning, while the journal still names the directories
         // earlier writes went to.
@@ -179,27 +225,7 @@ impl Runtime {
             .store()
             .write(|tx| crate::events::prune_receipts(tx, now))?
             == BATCH;
-        let hosts = self
-            .shared
-            .staged_hosts
-            .as_ref()
-            .expect("recovered run registry");
-        let epoch = hosts.watermark.synced_lsn().log_epoch;
-        let active_segments: Vec<_> = self.store().read(|conn| {
-            Ok(crate::run_store_sql::segments(conn, epoch)?
-                .into_iter()
-                .filter(|segment| segment.state == crate::run_log::SegmentState::Active)
-                .map(|segment| segment.seq)
-                .collect())
-        })?;
-        hosts
-            .registry()
-            .snapshot_due_runs(now, &active_segments, self.shared.hooks.as_ref())?;
-        // Copy replay anchors under actors, then release them before the log
-        // writer enters SQLite. Unlinking happens after its floor commit, with
-        // neither an actor nor a SQLite connection held by maintenance.
-        let live_starts = hosts.registry().reclaim_starts();
-        hosts.log.reclaim(live_starts)?;
+        self.maintain_log(now, true)?;
         let backlog = payloads == BATCH || runs_full || history_full || events_full;
         let interval = if backlog {
             config.interval.min(Duration::from_secs(1))

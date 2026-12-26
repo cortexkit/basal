@@ -472,7 +472,9 @@ impl Engine {
         let mut report = self.advance_flows()?;
         self.raise_decisions(&mut CardRetries::default())
             .map_err(|e| self.fail(e))?;
-        report.started = self.start_runs()?;
+        report
+            .started
+            .extend(self.start_runs().map_err(|e| self.fail(e))?);
         Ok(report)
     }
 
@@ -481,7 +483,9 @@ impl Engine {
     fn flow_pass(&self) -> Result<PassReport, String> {
         self.check_alive()?;
         let mut report = self.advance_flows()?;
-        report.started = self.start_runs()?;
+        report
+            .started
+            .extend(self.start_runs().map_err(|e| self.fail(e))?);
         Ok(report)
     }
 
@@ -528,17 +532,28 @@ impl Engine {
         inner.rt.check_due_moved_flows().map_err(fatal)?;
         inner.rt.drain_event_backlog().map_err(fatal)?;
         let tick = inner.scheduler.tick().map_err(fatal)?;
-        let admitted: Vec<String> = tick.new_runs().into_iter().map(str::to_owned).collect();
-        let expired = inner.rt.enforce_deadlines().map_err(fatal)?;
+        let mut admitted: Vec<String> = tick.new_runs().into_iter().map(str::to_owned).collect();
+        let mut started = Vec::new();
+        // Deleting old programs may take many commits, so whatever is due
+        // starts before each of them.
+        let expired = inner
+            .rt
+            .enforce_deadlines_after(|| {
+                let tick = inner.scheduler.tick()?;
+                admitted.extend(tick.new_runs().into_iter().map(str::to_owned));
+                started.extend(self.start_runs()?);
+                Ok(())
+            })
+            .map_err(fatal)?;
         inner.pool.maintain();
         Ok(PassReport {
             admitted,
             expired,
-            started: Vec::new(),
+            started,
         })
     }
 
-    fn start_runs(&self) -> Result<Vec<String>, String> {
+    fn start_runs(&self) -> Result<Vec<String>, CoreError> {
         let inner = &self.inner;
         let mut started = Vec::new();
         let mut threads = inner.threads.lock().unwrap_or_else(|p| p.into_inner());
@@ -553,7 +568,7 @@ impl Engine {
                     .expect("engine thread failed outside its panic boundary");
             }
         }
-        for (run_id, flow_id) in inner.rt.startable().map_err(|e| self.fail(e))? {
+        for (run_id, flow_id) in inner.rt.startable()? {
             {
                 let mut active = self.active();
                 if active.runs.len() >= inner.config.max_concurrent_activations {

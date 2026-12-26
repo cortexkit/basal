@@ -146,6 +146,70 @@ fn third_agent_admission_waits_for_a_terminal_commit() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A call can be answered from the moment its program has a row, while core
+/// still opens its scope, and not before. A program that core then refuses still
+/// reaches the caller that was told it runs.
+#[test]
+fn a_call_can_be_answered_once_its_program_is_stored_and_not_before() {
+    let (entered, opened) = mpsc::channel();
+    let (refuse, parked) = mpsc::channel();
+    let id = run_id("agent", "setup");
+    let (store, clock, codemode, mut context, root) =
+        fixture_with_transport(Arc::new(ParkedOpens {
+            entered,
+            pauses: Mutex::new(BTreeMap::from([(id.clone(), parked)])),
+        }));
+    stamp(&mut context, false);
+    seed_running(&store, &clock, "agent", 2);
+    let waiting = codemode.admission_changes.observe_wait();
+    std::thread::scope(|threads| {
+        let (tell, stored) = mpsc::channel();
+        let (codemode, context) = (&codemode, &context);
+        let started = threads.spawn(move || {
+            codemode.begin_watched(
+                context,
+                &program("setup"),
+                || false,
+                |invocation| tell.send(invocation).unwrap(),
+            )
+        });
+        waiting.recv_timeout(GUARD).unwrap();
+        assert!(stored.try_recv().is_err(), "it still waits for a slot");
+        assert_no_admission(&store, &id, "setup");
+        assert!(codemode.supervisor.cancel_run("running-0").unwrap());
+        assert_eq!(opened.recv_timeout(GUARD).unwrap(), id);
+
+        let invocation = stored.recv_timeout(GUARD).unwrap();
+        assert_eq!(invocation.id, id);
+        assert!(matches!(
+            store.read(|conn| store::lookup(conn, &id)).unwrap(),
+            store::Lookup::Found(_)
+        ));
+        let reply = codemode.wait(&invocation, Duration::ZERO).unwrap();
+        assert!(reply.is_none(), "core has not answered: {reply:?}");
+        let running = codemode.running(&invocation, None);
+        assert!(running.to_string().contains("running"), "{running}");
+
+        // Whoever waits for the run hears of its end, too.
+        let ended = threads.spawn(|| codemode.supervisor.wait(&id, 3 * GUARD).unwrap());
+        refuse.send(()).unwrap();
+        assert_eq!(started.join().unwrap().unwrap().id, id);
+        assert_eq!(ended.join().unwrap().unwrap()["status"], "failed");
+    });
+    let owed: i64 = store
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT COUNT(*) FROM codemode_late_results", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(owed, 1);
+    drop((codemode, store));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn seed_running(store: &Store, clock: &Clock, scope: &str, count: u64) {
     store
         .write(|tx| {

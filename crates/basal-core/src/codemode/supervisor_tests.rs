@@ -117,6 +117,8 @@ struct FakeTransport {
     /// Called when core is asked to close the run's scope. An error is core's
     /// answer.
     core_close: Mutex<Option<Arc<CoreClose>>>,
+    /// The runs whose scope core was asked to close, in order.
+    closes: Mutex<Vec<String>>,
     custody_controlled: AtomicBool,
     custody_attempts: mpsc::Sender<CustodyAttempt>,
     custody_count: AtomicUsize,
@@ -274,7 +276,10 @@ impl Transport for FakeTransport {
     ) -> std::result::Result<Value, WireError> {
         assert_eq!(module, "prefrontal");
         assert_eq!(op, "codemode.run_scope.close");
-        assert_eq!(params, json!({"run_id":"r","epoch":7}));
+        let id = params["run_id"].as_str().unwrap();
+        assert_eq!(params, json!({"run_id":id,"epoch":7}));
+        assert!(id == "r" || id.starts_with("left-"), "{id}");
+        self.closes.lock().unwrap().push(id.into());
         self.events.lock().unwrap().push("core_close".into());
         let hook = self.core_close.lock().unwrap().clone();
         if let Some(hook) = hook {
@@ -595,6 +600,7 @@ impl Fixture {
             provider: Mutex::new(provider),
             scope_end: Mutex::new(None),
             core_close: Mutex::new(None),
+            closes: Mutex::new(Vec::new()),
             custody_controlled: AtomicBool::new(false),
             custody_attempts: custody_tx,
             custody_count: AtomicUsize::new(0),
@@ -3647,8 +3653,131 @@ fn restart_leaves_an_expired_leftover_scope_alone() {
         Ok(())
     }).unwrap();
     f.supervisor.recover().unwrap();
+    close_leftovers(&f);
     let events = f.host.events.lock().unwrap();
     assert!(!events.iter().any(|e| e == "core_close"), "{events:?}");
+}
+
+/// Closes what recovery left for later, and waits until that is done.
+fn close_leftovers(f: &Fixture) {
+    f.supervisor.close_leftovers();
+    join_closers(f);
+}
+
+fn join_closers(f: &Fixture) {
+    let threads = std::mem::take(&mut f.supervisor.0.drivers.lock().unwrap().threads);
+    for closer in threads {
+        closer.join().unwrap();
+    }
+}
+
+/// `count` programs that ended before this start and whose scope is open.
+fn ended_with_open_scopes(f: &Fixture, count: usize) -> Vec<String> {
+    let ids: Vec<String> = (0..count).map(|n| format!("left-{n}")).collect();
+    f.host
+        .store
+        .write(|tx| {
+            for id in &ids {
+                store::insert_run(tx, &new_run(id), None)?;
+                let completed = super::super::store::tests::completed();
+                store::commit_terminal(tx, id, &completed, 100)?;
+                tx.execute(
+                    "INSERT INTO codemode_scopes(run_id,request,opened) VALUES (?1,?2,?3)",
+                    rusqlite::params![
+                        id,
+                        json!({"expires_at_ms":2_460_100}).to_string(),
+                        json!({"scope":{"ref":id,"epoch":7},"expires_at_ms":2_460_100,"catalog":[]})
+                            .to_string()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    ids
+}
+
+/// Startup closes only the scope of the program that was under way. The others
+/// follow once it is over, a few at a time, and none is asked about twice.
+#[test]
+fn a_start_does_not_wait_for_the_scopes_of_programs_that_had_ended() {
+    let f = Fixture::new();
+    f.host
+        .store
+        .write(|tx| store::insert_run(tx, &new_run("r"), None))
+        .unwrap();
+    save_core_scope(&f);
+    let ids = ended_with_open_scopes(&f, 6);
+    *f.host.core_close.lock().unwrap() =
+        Some(Arc::new(|| Err(WireError::NeverSent("offline".into()))));
+    f.supervisor.recover().unwrap();
+    assert_eq!(*f.host.closes.lock().unwrap(), ["r"]);
+    let result = f.supervisor.result("r").unwrap().unwrap();
+    assert_eq!(result["status"], "interrupted");
+    assert_eq!(result["warnings"][0]["code"], "scope_close_failed");
+
+    let (closing, asked) = mpsc::channel();
+    let (go_on, may_close) = mpsc::channel::<()>();
+    let may_close = Mutex::new(may_close);
+    let open = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    *f.host.core_close.lock().unwrap() = Some(Arc::new({
+        let (open, most) = (open.clone(), most.clone());
+        move || {
+            let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            closing.send(()).unwrap();
+            let _ = may_close.lock().unwrap().recv();
+            open.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }));
+    f.supervisor.close_leftovers();
+    for _ in 0..LEFTOVER_CLOSERS {
+        asked.recv_timeout(TIMEOUT).unwrap();
+    }
+    // Core has answered none of them, and Basal serves.
+    assert_eq!(
+        f.supervisor.result("left-0").unwrap().unwrap()["status"],
+        "completed"
+    );
+    drop(go_on);
+    join_closers(&f);
+    assert_eq!(most.load(Ordering::SeqCst), LEFTOVER_CLOSERS);
+    let mut closes = f.host.closes.lock().unwrap().clone();
+    closes.sort();
+    assert_eq!(closes[..6], ids[..]);
+    assert_eq!(closes[6..], ["r"], "its close had just failed");
+}
+
+#[test]
+fn a_stop_begins_no_other_close_of_a_leftover_scope() {
+    let f = Fixture::new();
+    ended_with_open_scopes(&f, 9);
+    f.supervisor.recover().unwrap();
+    let (closing, asked) = mpsc::channel();
+    let (go_on, may_close) = mpsc::channel::<()>();
+    let may_close = Mutex::new(may_close);
+    *f.host.core_close.lock().unwrap() = Some(Arc::new(move || {
+        closing.send(()).unwrap();
+        let _ = may_close.lock().unwrap().recv();
+        Err(WireError::NeverSent("the connection is closing".into()))
+    }));
+    f.supervisor.close_leftovers();
+    for _ in 0..LEFTOVER_CLOSERS {
+        asked.recv_timeout(TIMEOUT).unwrap();
+    }
+    f.supervisor.stop_for_restart();
+    drop(go_on);
+    f.supervisor.shutdown().unwrap();
+    assert_eq!(f.host.closes.lock().unwrap().len(), LEFTOVER_CLOSERS);
+    // The next start finds all of them again.
+    let owed = f
+        .host
+        .store
+        .read(|conn| super::super::scope::owed(conn, 100))
+        .unwrap();
+    assert_eq!(owed.len(), 9);
 }
 
 /// Startup asks core to close a scope only while core may still hold it. An
@@ -3683,6 +3812,7 @@ fn restart_asks_core_only_about_scopes_that_can_still_be_open() {
                 })
                 .unwrap();
             f.supervisor.recover().unwrap();
+            close_leftovers(&f);
             let case = format!("running: {running}, expiry: {expiry:?}");
             let asked = f.host.events.lock().unwrap().clone();
             let asked = asked.iter().filter(|event| *event == "core_close").count();
@@ -5245,6 +5375,7 @@ fn a_scope_that_fails_to_close_doesnt_change_a_completed_result() {
     assert!(!scope_closed(&f.host.store));
     *f.host.core_close.lock().unwrap() = None;
     f.supervisor.recover().unwrap();
+    close_leftovers(&f);
     assert!(scope_closed(&f.host.store), "the next start repeats it");
 }
 

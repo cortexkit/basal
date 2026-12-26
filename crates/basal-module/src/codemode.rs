@@ -203,6 +203,20 @@ impl Codemode {
         request: &ToolCallRequest,
         cancelled: impl Fn() -> bool,
     ) -> Result<Invocation, ErrorBody> {
+        self.begin_watched(context, request, cancelled, |_| {})
+    }
+
+    /// [`Self::begin_guarded`], calling `stored` as soon as this call's program
+    /// has its row. Core and the providers are only asked after that, so it can
+    /// take much longer until the program starts. From here on the call can be
+    /// answered with [`Self::wait`] and [`Self::running`].
+    pub(crate) fn begin_watched(
+        &self,
+        context: &crate::tool::Context,
+        request: &ToolCallRequest,
+        cancelled: impl Fn() -> bool,
+        stored: impl Fn(Invocation),
+    ) -> Result<Invocation, ErrorBody> {
         let asked_at = std::time::Instant::now();
         let read_on = check_pin(request)?;
         let carrier = crate::tool::principal(&context.principal)?;
@@ -296,6 +310,7 @@ impl Codemode {
                     if tracked.is_none() {
                         newly_tracked = register(description);
                     }
+                    stored(completed_invocation());
                 },
             )
             .map_err(storage)?;
@@ -328,8 +343,9 @@ impl Codemode {
                     let tracked = tracked.or(newly_tracked);
                     if start.is_none() {
                         // Failed scope preparation commits its terminal row without
-                        // going through the supervisor's terminal hook.
-                        self.admission_changes.signal();
+                        // the supervisor. The caller may already have been told
+                        // that the program is running, and then waits for this.
+                        self.supervisor.ended_in_admission(&id).map_err(storage)?;
                     }
                     if cancelled() {
                         self.abandon(&id)?;

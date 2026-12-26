@@ -138,6 +138,10 @@ impl SegmentRegistry for SqliteRegistry {
         Ok(())
     }
 
+    fn disposable(&self) -> bool {
+        self.store.is_disposable()
+    }
+
     fn snapshot(&self) -> Result<RegistrySnapshot> {
         crate::run_store::lock_order::assert_registry_allowed();
         self.store

@@ -59,7 +59,7 @@ impl Engine {
             self.contents.remove(&seq);
         }
         self.check()?;
-        platform::sync_dir(&self.directory)?;
+        sync_dir(self.registry.as_ref(), &self.directory)?;
         self.at(Boundary::RunLogGcSynced)?;
         Ok(sequences.len())
     }

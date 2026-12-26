@@ -133,6 +133,7 @@ impl Module {
         request: cortexkit_role_tool_provider::call::ToolCallRequest,
         foreground: Duration,
     ) -> Result<serde_json::Value, subc_protocol::ErrorBody> {
+        let received = std::time::Instant::now();
         crate::tool::check_call_mode(&request.name, &context.call_mode)?;
         if request.name == "flow" {
             return self.flow_tool(context, &request);
@@ -146,7 +147,7 @@ impl Module {
         let keyed = request.call_key.is_some();
         let id = self.codemode.begin(context, &request)?;
         let timeout = if keyed {
-            foreground
+            foreground.saturating_sub(received.elapsed())
         } else {
             Duration::from_secs(42 * 60)
         };
@@ -248,6 +249,12 @@ impl Module {
                 config.dry_run.scratch_root.display()
             )
         })?;
+        // No dry run of this process has begun yet, and the lease on the store
+        // keeps every other process out, so any folder there was abandoned.
+        basal_core::remove_abandoned_scratch(
+            &config.dry_run.scratch_root,
+            crate::dryrun::is_scratch_name,
+        );
         initialize(store.clone(), recovered.clone())?;
         let codemode = crate::codemode::Codemode::new(
             store.clone(),
@@ -327,6 +334,8 @@ impl Module {
         .with_catalog_filer(catalog_card_worker.sender());
         agent_data.sweep(&rt);
         pool.replenish();
+        // Nothing below can fail, and the threads this starts hold the store.
+        codemode.supervisor().close_leftovers();
         Ok(Self {
             rt,
             pool,

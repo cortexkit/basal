@@ -132,6 +132,9 @@ pub struct Records {
     summary: Summary,
     last_lsn: Lsn,
     required_start: Option<Lsn>,
+    /// The last synced snapshot. The run has not changed since then while this
+    /// is also its last record.
+    synced_snapshot: Option<Lsn>,
     warned_oversized_snapshot: bool,
     poisoned: bool,
     identity: Option<crate::run_store_sql::RunIdentity>,
@@ -159,6 +162,7 @@ impl Records {
             summary: Summary::default(),
             last_lsn: Lsn::default(),
             required_start: None,
+            synced_snapshot: None,
             warned_oversized_snapshot: false,
             poisoned: false,
             identity: None,
@@ -430,12 +434,20 @@ impl Records {
     }
 
     /// `active_segments` is the retained sequence list, oldest first, without the spare.
+    /// The last one is still being written. A run that has not changed since its
+    /// last snapshot is due only when its start keeps an earlier segment, which
+    /// a new snapshot releases; otherwise writing it again would gain nothing.
     pub fn snapshot_due(&self, now_ms: i64, active_segments: &[u64]) -> bool {
         self.required_start.is_some_and(|start| {
-            active_segments
+            let old = active_segments
                 .get(2)
                 .is_some_and(|third| start.sequence <= *third)
-                || now_ms.saturating_sub(self.state.admitted_ms) > 10 * 60 * 1000
+                || now_ms.saturating_sub(self.state.admitted_ms) > 10 * 60 * 1000;
+            let changed = self.synced_snapshot != Some(self.last_lsn);
+            let holds_a_segment = active_segments
+                .last()
+                .is_some_and(|current| start.sequence < *current);
+            old && (changed || holds_a_segment)
         })
     }
 
@@ -463,6 +475,7 @@ impl Records {
     }
     pub(crate) fn snapshot_synced(&mut self, lsn: Lsn) {
         self.required_start = Some(self.required_start.map_or(lsn, |old| old.max(lsn)));
+        self.synced_snapshot = self.synced_snapshot.max(Some(lsn));
     }
     pub(crate) fn warn_oversized_snapshot(&mut self, bytes: usize) {
         if !self.warned_oversized_snapshot {
@@ -536,6 +549,7 @@ impl Records {
             }
             result.state = *state.clone();
             result.required_start = Some(snapshot.lsn);
+            result.synced_snapshot = Some(snapshot.lsn);
             result.last_lsn = snapshot.lsn;
             Some(*cutoff_lsn)
         } else {
