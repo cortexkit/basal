@@ -227,17 +227,18 @@ pub fn spent(conn: &Connection, kind: &str, run: &str) -> crate::Result<f64> {
         params![kind,run], |r| r.get(0))?)
 }
 
-/// Reserves the whole ceiling atomically, including concurrent in-flight calls.
-#[allow(clippy::too_many_arguments)]
+/// Reserves the whole ceiling of a program's call atomically, including
+/// concurrent in-flight calls, and lowers the ceiling in `input` to what is
+/// left. The caller sends `input` as it is afterwards. No program call is ever
+/// sent again after a restart, so the row keeps only the amount and an empty
+/// placeholder for the arguments. For the same reason a second reservation at
+/// one position is an error.
 pub fn reserve(
     tx: &Transaction<'_>,
-    kind: &str,
     run: &str,
     position: u64,
-    flow: Option<&str>,
     now: i64,
     per_run: f64,
-    window: Option<(i64, f64)>,
     input: &mut Value,
 ) -> crate::Result<Result<(), WireError>> {
     if !input.is_object() {
@@ -247,24 +248,17 @@ pub fn reserve(
         }));
     }
     let position = crate::store::sqlite_integer(position)?;
-    let saved: Option<String> = tx
-        .query_row(
-            "SELECT args FROM classify_costs WHERE kind=?1 AND run_id=?2 AND position=?3",
-            params![kind, run, position],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(saved) = saved {
-        *input =
-            serde_json::from_str(&saved).map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
-        return Ok(Ok(()));
+    let reserved_before: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM classify_costs WHERE kind='program' AND run_id=?1 AND position=?2)",
+        params![run, position],
+        |r| r.get(0),
+    )?;
+    if reserved_before {
+        return Err(crate::CoreError::Invalid(format!(
+            "call {position} of this program has already reserved its money"
+        )));
     }
-    let mut remaining = per_run - spent(tx, kind, run)?;
-    if let Some((window_ms, cap)) = window {
-        let used: f64 = tx.query_row("SELECT COALESCE(SUM(COALESCE(charged,reserved)),0) FROM classify_costs WHERE kind='flow' AND flow_id=?1 AND created_at>?2",
-            params![flow, now.saturating_sub(window_ms)], |r| r.get(0))?;
-        remaining = remaining.min(cap - used);
-    }
+    let remaining = per_run - spent(tx, "program", run)?;
     if remaining <= 0.0 {
         return Ok(Err(exhausted()));
     }
@@ -279,8 +273,10 @@ pub fn reserve(
             detail: serde_json::json!({"field":"max_cost_usd"}),
         }));
     };
-    tx.execute("INSERT INTO classify_costs(kind,run_id,position,flow_id,created_at,reserved,args) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![kind,run,position,flow,now,reserved,input.to_string()])?;
+    tx.execute(
+        "INSERT INTO classify_costs(kind,run_id,position,created_at,reserved,args) VALUES ('program',?1,?2,?3,?4,'{}')",
+        params![run, position, now, reserved],
+    )?;
     Ok(Ok(()))
 }
 
@@ -386,9 +382,24 @@ pub fn settle(
     };
     let charged = charge(reserved, value, code);
     // A settled flow call needs its input no more, and nothing else removes it.
-    // Retention clears the input of a program's calls.
+    // The row of a program's call never had it; retention clears those that
+    // older builds wrote.
     tx.execute("UPDATE classify_costs SET charged=?4,args=CASE kind WHEN 'flow' THEN '{}' ELSE args END WHERE kind=?1 AND run_id=?2 AND position=?3 AND charged IS NULL",
         params![kind,run,position,charged])?;
+    Ok(())
+}
+
+/// Charges a program's call nothing, because it provably never ran. A call that
+/// was already charged keeps its charge.
+pub(crate) fn settle_never_ran(
+    tx: &Transaction<'_>,
+    run: &str,
+    position: u64,
+) -> crate::Result<()> {
+    tx.execute(
+        "UPDATE classify_costs SET charged=0 WHERE kind='program' AND run_id=?1 AND position=?2 AND charged IS NULL",
+        params![run, crate::store::sqlite_integer(position)?],
+    )?;
     Ok(())
 }
 

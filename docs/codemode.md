@@ -11,6 +11,7 @@ For a tagged tool such as `tools.llm_classify`, `tools.llm_complete`, or
 `tools.llm_extract`, Basal supplies an omitted `max_cost_usd` from the remaining
 budget, or clamps a supplied ceiling to that remainder before sending it to Broca.
 Concurrent calls reserve their whole ceilings, so they cannot spend the same remainder.
+Basal's record of the money holds only amounts, never the request itself.
 With nothing left, the promise rejects before sending with `budget_exhausted` and
 `budget: "model_cost_usd"` in its structured error.
 
@@ -19,7 +20,10 @@ If Broca omits a field from `usage`, Basal leaves it absent in the result.
 A refusal marked `no_spend` is free, and a measured refusal charges its
 `cost_usd`. `cost_unknown`, `cost_unmeasured` and malformed spend markers charge
 the reserved ceiling. Without a marker, known pre-model refusals are still free.
-Unknown outcomes retain their reservation and are never automatically retried. Broca's
+Unknown outcomes retain their reservation and are never automatically retried. When
+a program is cancelled or ends while a provider still holds one of its calls, the
+provider's last word decides: a call that never ran is free, a completed one charges
+its reported cost, and one nobody can account for keeps the reserved ceiling. Broca's
 ceiling bounds its estimate, **not its actual bill**: reported cost can exceed the
 ceiling and run budget, and Basal records that overrun rather than clipping it.
 Result text lists dollars spent and remaining; structured results carry

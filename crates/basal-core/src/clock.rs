@@ -127,6 +127,15 @@ impl Clock {
         }
     }
 
+    /// Sets a manual clock without calling its watchers. A computer that wakes
+    /// up shows a later time too, and nothing tells a sleeping thread of it.
+    #[cfg(test)]
+    pub(crate) fn set_unnoticed(&self, ms: i64) {
+        if let Some(t) = &self.manual {
+            t.now.store(ms, Ordering::SeqCst);
+        }
+    }
+
     /// Calls `watcher` after every later move of a manual clock, until the
     /// caller drops its last reference to `watcher`. A thread that sleeps
     /// until a deadline measured on this clock uses it to wake when a test
