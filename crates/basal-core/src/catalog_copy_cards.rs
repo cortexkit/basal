@@ -290,7 +290,7 @@ pub(crate) fn finish(
 ) -> Result<()> {
     // A stale catalog attempt is discovered while applying a provider answer.
     if matches!(state, "superseded" | "withdrawn") {
-        cards::enqueue_filed_withdrawals(
+        cards::enqueue_withdrawals(
             tx,
             InstallKind::CatalogCopy,
             "card_id=?1 AND state='pending'",

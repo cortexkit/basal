@@ -1350,7 +1350,7 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
         "DELETE FROM instance_revocations WHERE flow_id=?1",
         [flow_id],
     )?;
-    crate::cards::enqueue_filed_withdrawals(
+    crate::cards::enqueue_withdrawals(
         tx,
         basal_host::consent::InstallKind::Flow,
         "flow_id=?1 AND state='pending'",

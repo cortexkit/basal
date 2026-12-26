@@ -1012,6 +1012,41 @@ fn a_refused_first_use_is_asked_again_for_a_version_installed_during_a_hold() {
     }
 }
 
+/// After an older store was put back, a card counts as uncertain until it has been
+/// sent again, but its id is known. While the agent is held it isn't sent again.
+#[test]
+fn a_card_that_waits_to_be_sent_again_is_withdrawn_when_it_ends() {
+    const WITHDRAWN: &str = "SELECT elicitation_id FROM decision_withdrawals";
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    let card = pending(rt, 1);
+    filed(rt, &card, InstallChoice::Approved, false);
+    rt.store()
+        .write(|tx| {
+            tx.execute("UPDATE catalog_copy_cards SET send_result='unknown'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    cut(rt, CUT);
+    roots(rt, 2, Some((2, 1, false)));
+    assert_eq!(
+        text(rt, "SELECT state FROM catalog_copy_cards"),
+        ["superseded"]
+    );
+    assert_eq!(text(rt, WITHDRAWN), [card.as_str()]);
+
+    // The start makes up for a card that an earlier build ended without this.
+    rt.store()
+        .write(|tx| {
+            tx.execute("DELETE FROM decision_withdrawals", [])?;
+            Ok(())
+        })
+        .unwrap();
+    rt.recover_unprepared_install_attempts().unwrap();
+    assert_eq!(text(rt, WITHDRAWN), [card.as_str()]);
+}
+
 /// The person would otherwise see an approval that changes nothing.
 #[test]
 fn an_update_that_the_catalog_took_back_during_a_hold_is_withdrawn() {

@@ -279,7 +279,7 @@ pub fn decide(
         },
     };
     if state == CardState::Stale {
-        enqueue_filed_withdrawals(
+        enqueue_withdrawals(
             tx,
             InstallKind::Flow,
             "card_id=?1 AND state='pending'",
@@ -399,8 +399,12 @@ pub(crate) fn table(kind: InstallKind) -> (&'static str, &'static str) {
     }
 }
 
-/// Keep the provider's id in the withdrawal queue even if the attempt row is replaced.
-pub(crate) fn enqueue_filed_withdrawals(
+/// Queue the withdrawal of each attempt that `condition` selects and whose card has
+/// an id at its provider. That includes a card that has to be sent again after an
+/// older store was put back: its old id can still be open there. Withdrawing a
+/// settled card has no effect. The queue keeps the id even if the attempt's row is
+/// replaced.
+pub(crate) fn enqueue_withdrawals(
     tx: &Transaction<'_>,
     kind: InstallKind,
     condition: &str,
@@ -411,7 +415,7 @@ pub(crate) fn enqueue_filed_withdrawals(
         &format!(
             "INSERT OR IGNORE INTO decision_withdrawals(consent_path,elicitation_id)
             SELECT 'consent:' || provider,request_id FROM {table}
-            WHERE send_result='filed' AND provider IS NOT NULL AND request_id IS NOT NULL
+            WHERE provider IS NOT NULL AND request_id IS NOT NULL
                 AND ({condition})"
         ),
         bindings,
@@ -825,7 +829,7 @@ impl Runtime {
                 .ok_or_else(|| CoreError::Corrupt("install attempt overflow".into()))?;
             let card_id = card_id(id, version, &stored.hash);
             if old.as_ref().is_some_and(|card| card.state == CardState::Pending) {
-                enqueue_filed_withdrawals(tx, kind, "card_id=?1", [&card_id])?;
+                enqueue_withdrawals(tx, kind, "card_id=?1", [&card_id])?;
             }
             tx.execute(&format!("INSERT INTO {table}({key},version,card_id,code_hash,author,card,state,created_at,attempt,install_id,provider) \
                  VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9,?10) \
@@ -965,7 +969,7 @@ fn note_late_receipt(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str) ->
             id
         ],
     )?;
-    enqueue_filed_withdrawals(
+    enqueue_withdrawals(
         tx,
         attempt.kind,
         &format!("{exact} AND state IN ('superseded','stale','withdrawn')"),
@@ -1041,7 +1045,7 @@ pub(crate) fn finish_attempt(
         return crate::catalog_copy_cards::finish(tx, card, state, answer_error, now);
     }
     if state == "withdrawn" {
-        enqueue_filed_withdrawals(tx, kind, "card_id=?1 AND state='pending'", [&card.card_id])?;
+        enqueue_withdrawals(tx, kind, "card_id=?1 AND state='pending'", [&card.card_id])?;
     }
     let (table, key) = table(kind);
     tx.execute(&format!("UPDATE {table} SET state=?3,decided_at=?4,decided_by='basal',sending=0,\
@@ -1215,7 +1219,7 @@ impl Runtime {
             // window can enqueue the same id again; a settled card is a no-op on the provider.
             const BACKFILL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
             for kind in [InstallKind::Flow, InstallKind::Package, InstallKind::CatalogCopy] {
-                enqueue_filed_withdrawals(
+                enqueue_withdrawals(
                     tx, kind, "state IN ('superseded','stale','withdrawn') AND decided_at >= ?1",
                     [now.saturating_sub(BACKFILL_MS)],
                 )?;
