@@ -1223,7 +1223,7 @@ fn an_expired_instance_keeps_no_waiting_event_and_takes_no_new_one() {
         f.rt.store()
             .read(|c| {
                 Ok(c.query_row(
-                    "SELECT COUNT(*) FROM live_runs r JOIN flows f USING(flow_id) WHERE f.package='watch'",
+                    "SELECT COUNT(*) FROM trigger_inbox i JOIN flows f USING(flow_id) WHERE f.package='watch'",
                     [],
                     |r| r.get(0),
                 )?)

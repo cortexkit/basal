@@ -1362,6 +1362,7 @@ impl crate::Runtime {
         })();
         let mut refusal = None;
         let mut creation = None;
+        let mut left_over = Vec::new();
         let mut reply = identity::write(
             self,
             agent,
@@ -1467,6 +1468,10 @@ impl crate::Runtime {
                 }
                 if reopen {
                     crate::events::refuse_waiting(tx, &id)?;
+                    // Only one run of a flow is under way at a time. An
+                    // expiry stops none, so a run that is left from the old
+                    // lifetime would keep every new one waiting.
+                    left_over = crate::run_removal::capture(tx, &id, now)?;
                 }
                 let expiry = existing
                     .as_ref()
@@ -1570,6 +1575,11 @@ impl crate::Runtime {
             self.register_admission(admission)?;
         }
         self.shared.signal.bump();
+        if !left_over.is_empty() {
+            self.removal_captured(&left_over)?;
+            self.settle_run_removals()?;
+            self.flush_refusals()?;
+        }
         if moved_to.is_some() {
             reply["moved_from"] = json!(requested_template);
         }

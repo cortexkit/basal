@@ -142,3 +142,45 @@ fn an_unreadable_instance_ends_by_itself_and_stops_nothing_else() {
     assert_eq!(listed, ["healthy", "taken"]);
     assert_eq!(f.rt.end_instance("open").unwrap()["ended"], true);
 }
+
+#[test]
+fn a_renewed_instance_starts_although_a_run_of_the_old_lifetime_is_left() {
+    let manifest = serde_json::json!({
+        "id":"on-create","version":1,"purpose":"Exercise a renewal.",
+        "trigger":{"on_create":true,"schedule":{"interval":"1h"}},
+        "params":{},"template":{"max_per_agent":10,"max_lifetime":"1d"}
+    })
+    .to_string();
+    for under_way in [false, true] {
+        let f = runtime();
+        crate::test_support::seed_stored_version(&f.rt, "return true;", &manifest, true).unwrap();
+        let create = || {
+            f.rt.instantiate("on-create", 1, "BASAL", &serde_json::json!({}), "1h")
+                .unwrap()
+        };
+        let startable = || -> Vec<String> {
+            f.rt.startable()
+                .unwrap()
+                .into_iter()
+                .map(|(run, _)| run)
+                .collect()
+        };
+        let first = create();
+        let old = startable();
+        assert_eq!(old.len(), 1);
+        if under_way {
+            assert!(f.rt.staged_claim(&old[0]).unwrap().is_ok());
+        }
+
+        f.rt.config()
+            .clock
+            .set(first["expires_at"].as_i64().unwrap());
+        assert_eq!(create()["flow_id"], first["flow_id"]);
+        let new = startable();
+        assert_eq!(new.len(), 1, "under_way={under_way}");
+        assert_ne!(new, old);
+        let ended = f.rt.run(&old[0]).unwrap();
+        assert_eq!(ended.state, crate::RunState::Cancelled);
+        assert_eq!(ended.error_kind.as_deref(), Some("removed"));
+    }
+}
