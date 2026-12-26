@@ -56,7 +56,7 @@ fn truncate(
     file.set_len(end)?;
     file.seek(SeekFrom::Start(end))?;
     registry.check_lease(config.lease_epoch)?;
-    platform::sync(file)?;
+    sync_file(registry, file)?;
     Ok(())
 }
 
@@ -126,7 +126,7 @@ impl Engine {
                     registry.check_lease(config.lease_epoch)?;
                     std::fs::remove_file(entry.path())?;
                     registry.check_lease(config.lease_epoch)?;
-                    platform::sync_dir(&directory)?;
+                    sync_dir(registry.as_ref(), &directory)?;
                 } else {
                     return Err(Error::RestoreRequired("unregistered segment"));
                 }
@@ -198,7 +198,7 @@ impl Engine {
                     registry.check_lease(config.lease_epoch)?;
                     std::fs::remove_file(&path)?;
                     registry.check_lease(config.lease_epoch)?;
-                    platform::sync_dir(&directory)?;
+                    sync_dir(registry.as_ref(), &directory)?;
                     let (new, header) = new_file(&config, registry.as_ref(), &directory, seq)?;
                     file = new;
                     header
@@ -265,7 +265,7 @@ impl Engine {
                             registry.check_lease(config.lease_epoch)?;
                             std::fs::remove_file(&path)?;
                             registry.check_lease(config.lease_epoch)?;
-                            platform::sync_dir(&directory)?;
+                            sync_dir(registry.as_ref(), &directory)?;
                             new_file(&config, registry.as_ref(), &directory, seq)?;
                         }
                         spare = Some(seq);

@@ -248,7 +248,7 @@ impl<R: LogRecord> RunLog<R> {
         let epoch = config.directory.join(epoch_name);
         if epoch.exists() {
             std::fs::remove_dir_all(epoch)?;
-            platform::sync_dir(&config.directory)?;
+            sync_dir(registry.as_ref(), &config.directory)?;
         }
         let (mut engine, recovered) =
             Engine::open_locked::<R>(config, registry, true, Some(lock), Keep::All)?;
