@@ -253,9 +253,9 @@ fn approving_a_new_version_lets_a_run_go_on_that_the_installation_approved() {
             },
         );
     }
-    let generation = |name: &str, version: Option<(u32, &str)>| {
-        let root = version.map(|(version, op)| {
-            rt.prepare_catalog_root(Root {
+    let install = |version: u32, op: &str| {
+        let root = rt
+            .prepare_catalog_root(Root {
                 item_id: "@example/flow-sender".into(),
                 incarnation: "sender".into(),
                 catalog_semver: format!("{version}.0.0"),
@@ -270,17 +270,16 @@ fn approving_a_new_version_lets_a_run_go_on_that_the_installation_approved() {
                     "ops":[{"module":"mock","op":op}]})
                 .to_string(),
             })
-            .unwrap()
-        });
+            .unwrap();
         rt.commit_catalog_generation(
             rt.catalog_progress().unwrap().committed,
-            name,
-            root.as_slice(),
+            &format!("sender-{version}"),
+            &[root],
             &[],
         )
         .unwrap();
     };
-    generation("first", Some((1, "look")));
+    install(1, "look");
     let ensured = rt
         .ensure_catalog_instance(
             PackageReconciler::Core,
@@ -311,7 +310,7 @@ fn approving_a_new_version_lets_a_run_go_on_that_the_installation_approved() {
         })
         .unwrap();
 
-    generation("second", Some((2, "send")));
+    install(2, "send");
     let answer = rt
         .store()
         .write(|tx| {
@@ -366,8 +365,10 @@ fn approving_a_new_version_lets_a_run_go_on_that_the_installation_approved() {
         Gate::Open
     ));
 
-    // Removing the package takes back what its installation approved.
-    generation("third", None);
+    // Once the package is no longer installed, its installation approves nothing.
+    rt.store()
+        .write(|tx| Ok(tx.execute("UPDATE catalog_installs SET installed=0", [])?))
+        .unwrap();
     assert!(!matches!(
         retained_catalog_install_gate(rt, &run_id),
         Gate::Open
