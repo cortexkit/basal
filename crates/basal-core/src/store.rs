@@ -119,6 +119,7 @@ pub struct Store {
     pub(crate) event_subscriptions: crate::events::SubscriptionDiagnostics,
     pub(crate) event_manifests: crate::events::ParsedManifests,
     pub(crate) instance_ends: crate::templates::InstanceEnds,
+    pub(crate) schedule_starts: crate::schedule::table::Starts,
     cut: AtomicBool,
     pub(crate) catalog_use_sender: AtomicBool,
     store_id: String,
@@ -199,6 +200,7 @@ impl Store {
             event_subscriptions: Default::default(),
             event_manifests: Default::default(),
             instance_ends: Default::default(),
+            schedule_starts: Default::default(),
             cut: AtomicBool::new(false),
             catalog_use_sender: AtomicBool::new(false),
             store_id: String::new(),
@@ -464,6 +466,7 @@ impl Store {
                 .unwrap_or_else(|p| p.into_inner())
                 .now_ms();
             let _time = crate::clock::WriteTime::enter(now);
+            let _starts = self.schedule_starts.during_write();
             #[cfg(feature = "test-support")]
             {
                 let hook = self.next_write_hook.lock().unwrap().take();

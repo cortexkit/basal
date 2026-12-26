@@ -1142,10 +1142,12 @@ fn worker_loop_and_preparation_never_copy_the_whole_run_state() {
     );
 }
 
-/// The driver's work for one more call must not depend on how many calls the
-/// run has made before.
+/// The activation loop looks up single calls to recover, prepare and release
+/// them. How many it looks up for one more call must not depend on how many the
+/// run has made before. This counts only those lookups on the loop's own thread
+/// (see [`visited`]). The accounting still walks all calls for each new one.
 #[test]
-fn the_calls_looked_at_per_new_call_do_not_grow_with_the_run() {
+fn the_loops_call_lookups_per_new_call_do_not_grow_with_the_run() {
     use crate::run_records::CALLS_VISITED;
     let visits = |calls: u64| {
         let f = Fixture::new();
@@ -1171,6 +1173,12 @@ fn the_calls_looked_at_per_new_call_do_not_grow_with_the_run() {
     // frame, one for the wait and one for the reply.
     for calls in [8, 80] {
         let visited = visits(calls);
+        // Releasing a reply looks up its call, so a count below this would mean
+        // that the lookups are no longer counted.
+        assert!(
+            visited >= calls as usize,
+            "only {visited} looks for {calls} calls"
+        );
         assert!(
             visited <= 8 * calls as usize,
             "{visited} looks for {calls} calls"
