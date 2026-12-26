@@ -439,6 +439,30 @@ impl Staged {
             .collect()
     }
 
+    /// The version that the instance `flow_id` was last made of. The stream
+    /// has no member for it, because an older reader refuses one it doesn't
+    /// know. An approved version is on the flow's record. Without an approval,
+    /// the schedule still names the version it belongs to, and otherwise the
+    /// flow's last snapshot does: the sender writes the instance's version after
+    /// those of the runs, and earlier builds wrote the runs' versions in
+    /// ascending order. `None` when the stream says nothing about it.
+    pub(crate) fn materialized_version(&self, flow_id: &str) -> Option<i64> {
+        let of_flow = |r: &&Map<String, Value>| r["flow_id"] == flow_id;
+        let flow = self.of_kind("flow").find(of_flow)?;
+        flow["approved_version"]
+            .as_i64()
+            .or_else(|| flow["schedule"]["version"].as_i64())
+            .or_else(|| {
+                let snapshot = self.of_kind("snapshot").filter(of_flow).last()?;
+                snapshot["flow_version"].as_i64()
+            })
+            .or_else(|| {
+                let versions = flow["versions"].as_array()?;
+                versions.iter().filter_map(|v| v["version"].as_i64()).max()
+            })
+            .filter(|version| (1..=i64::from(u32::MAX)).contains(version))
+    }
+
     /// What the move loses, as the import reply's `dropped` map: queued events
     /// left behind on the source, and `lost_copies` catalog copies whose
     /// package isn't installed on the receiver. Absent when nothing is lost.
@@ -594,10 +618,21 @@ fn belongs_to_agent(staged: &Staged) -> std::result::Result<(), String> {
             flows.insert(id);
         }
     }
+    let instances: BTreeSet<&str> = staged
+        .of_kind("instance")
+        .filter_map(|r| r["flow_id"].as_str())
+        .collect();
     for flow in staged.of_kind("flow") {
+        // An agent can have its own instances of a package beside the copy that
+        // a persona ensures. Such an instance has its own id, which the loop
+        // above checks, and a record of its values. Any other flow of the
+        // package would define the copy a second time.
         if flow["package"]
             .as_str()
             .is_some_and(|p| packages.contains(p))
+            && !flow["flow_id"]
+                .as_str()
+                .is_some_and(|id| instances.contains(id))
         {
             return Err("a catalog copy carries an ordinary flow for its package".into());
         }

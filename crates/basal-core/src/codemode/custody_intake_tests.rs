@@ -333,3 +333,33 @@ fn an_awake_provider_worker_with_no_held_targets_makes_zero_requests() {
         "awake is not permission to poll without a held target"
     );
 }
+
+#[test]
+fn a_panic_of_an_intake_worker_is_reported_and_its_end_is_not() {
+    for broken in [true, false] {
+        let custody = Arc::new(Custody::default());
+        let _receiver = target(&custody, "a");
+        let (told, reports) = mpsc::channel();
+        custody.on_panic(Arc::new(move |why: &str| {
+            told.send(why.to_owned()).unwrap();
+        }));
+        let (asked, asking) = mpsc::channel();
+        let provider = Arc::new(Provider {
+            reply: Box::new(move |_, _| {
+                let _ = asked.send(());
+                assert!(!broken, "the page can't be read");
+                Ok(page(vec![]))
+            }),
+        });
+        custody.ensure_worker("provider", provider).unwrap();
+        let timeout = Duration::from_secs(30);
+        asking.recv_timeout(timeout).unwrap();
+        if broken {
+            let why = reports.recv_timeout(timeout).unwrap();
+            assert!(why.contains("codemode:late:provider"), "{why}");
+            assert!(why.contains("the page can't be read"), "{why}");
+        }
+        custody.shutdown();
+        assert!(reports.try_recv().is_err());
+    }
+}

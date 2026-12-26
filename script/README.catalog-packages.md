@@ -15,12 +15,13 @@ To release a new flow version as a patch of an earlier catalog version, add
 `--package-version <flow-name>=<major.minor.patch>`, for example
 `--package-version board-tidy=9.0.1` for flow version 10.
 The flag takes one flow, so run the script once per flow that needs it.
-`watch-file` and `watch-git` at flow version 7 are released as minor version
-5.1.0, so personas that ask for `^5.0.0` accept them:
+`watch-file` at flow version 7 is released as minor version 5.1.0 and
+`watch-git` at flow version 8 as 5.2.0, so personas that ask for `^5.0.0` accept
+them:
 
 ```sh
 script/catalog-packages.sh <out-dir-1> --package-version watch-file=5.1.0
-script/catalog-packages.sh <out-dir-2> --package-version watch-git=5.1.0
+script/catalog-packages.sh <out-dir-2> --package-version watch-git=5.2.0
 ```
 
 Take only `flow-watch-file` from the first directory and only `flow-watch-git`
@@ -54,7 +55,7 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 | --- | ---: | --- |
 | `cortexkit--flow-remind-at` | 7 | `50b01aa20e65618f6206d6a746c24a4551194abb880d8b581462bafd33098bc5` |
 | `cortexkit--flow-watch-file` | 7 | `37d17da2e7ac3b48724ef22e8abd6e68895a8ad19e8b93b712ce88a213f12eb8` |
-| `cortexkit--flow-watch-git` | 7 | `31070d0eed12c54e45d9e0d5b1c973bc71785e33d7cc2b04918ee2ee431a0702` |
+| `cortexkit--flow-watch-git` | 8 | `e48b5c5af26dae5f67ca1d96352b7692ee1d3541b70f03fe6a0d45d34eb9aaa9` |
 | `cortexkit--flow-watch-github` | 8 | `9b75072259f2156aa37cb99a37d0883937f71ce6a5a11b06d2f98370fe7e657b` |
 | `cortexkit--flow-review-findings` | 4 | `9da6f0ae3f701165787c8a202e19dc83c3e0d9a9d2f3882599ac3908c27f49fb` |
 | `cortexkit--flow-github-repo-events` | 7 | `30d266ee2d2b355947b2b66a823d02b6ed1f938833d6e3a0213ae5791c7fff97` |

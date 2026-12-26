@@ -765,7 +765,9 @@ impl Runtime {
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
         let (module, name, version) = notice.identity()?;
         let now = self.config.clock.now_ms();
-        if run.deadline_at.is_some_and(|deadline| now >= deadline) {
+        // Asked again after the call below: the computer may sleep meanwhile.
+        let deadline = || run.deadline_at.map(|at| self.run_deadline(&run.run_id, at));
+        if deadline().is_some_and(|deadline| now >= deadline) {
             let (kind, detail) = self
                 .event_body_deadline_failure(&run.run_id)?
                 .unwrap_or_else(|| {
@@ -837,9 +839,8 @@ impl Runtime {
             }
             Err(refusal) => Err(TransportError::Refused(refusal)),
         };
-        let past_deadline = run
-            .deadline_at
-            .is_some_and(|deadline| self.config.clock.now_ms() >= deadline);
+        let past_deadline =
+            deadline().is_some_and(|deadline| self.config.clock.now_ms() >= deadline);
         let refusal = match dispatched {
             Ok(Dispatched::Completed(outcome)) => {
                 let reply: serde_json::Value = match serde_json::from_str(outcome.value.as_str()) {
@@ -946,7 +947,7 @@ impl Runtime {
             .clock
             .now_ms()
             .saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX))
-            .min(run.deadline_at.unwrap_or(i64::MAX));
+            .min(deadline().unwrap_or(i64::MAX));
         self.save_staged_event_body(
             run,
             &notice.digest,

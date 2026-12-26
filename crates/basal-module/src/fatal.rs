@@ -6,7 +6,8 @@
 //! would leave that run stuck for as long as the process lives. So the first
 //! storage error anywhere (a loop, an activation, an op, a consent decision)
 //! is raised here, logged, and the process exits non-zero; the supervisor
-//! restarts it and recovery runs before anything else.
+//! restarts it and recovery runs before anything else. A panic of a thread that
+//! the whole process depends on is raised here, too.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -73,6 +74,13 @@ impl Fatal {
             *slot = Some(why);
             self.inner.1.notify_all();
         }
+    }
+
+    /// Raises what it is told, for a thread the program can't do without; see
+    /// [`basal_host::guarded`].
+    pub(crate) fn on_panic(&self) -> impl Fn(&str) + Send + Sync + 'static + use<> {
+        let fatal = self.clone();
+        move |why: &str| fatal.raise(why)
     }
 
     pub fn get(&self) -> Option<String> {

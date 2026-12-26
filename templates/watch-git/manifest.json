@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "watch-git",
-  "version": 7,
+  "version": 8,
   "title": "Watch a Git repository",
   "purpose": "Wake a Fonso once when a Git ref exists or a new commit subject matches text.",
-  "explanation": "Wakes a Fonso once when a branch or tag appears in a Git repository, or when a matching new commit lands. It checks one repository in one of your projects on this computer at the interval the Fonso chose, using only Git reads. The first check records the current commit, so older history never counts. When the condition is met, it sends the Fonso its note, marks its board wait on this watch as met, and ends. If the history is rewritten, can't be read, or grows by 500 commits or more between checks, or if the repository no longer belongs to a project, it wakes the Fonso to say the watch stopped, and ends. It changes nothing in the repository and nothing else on any board.",
-  "changes": "The repository can now be in any of your projects on this computer. Before, it had to be under ~/Work.",
+  "explanation": "Wakes a Fonso once when a branch or tag appears in a Git repository, or when a matching new commit lands. It checks one repository in one of your projects on this computer at the interval the Fonso chose, using only Git reads. It checks once when it starts and records the current commit, so older history never counts and every later commit does. When the condition is met, it sends the Fonso its note, marks its board wait on this watch as met, and ends. If the history is rewritten, can't be read, or grows by 500 commits or more between checks, or if the repository no longer belongs to a project, it wakes the Fonso to say the watch stopped, and ends. It changes nothing in the repository and nothing else on any board.",
+  "changes": "The watch now checks as soon as it starts. Before, its first check came one interval later, and a commit that landed before that was missed.",
   "display": {
     "icon": "git-commit-horizontal",
     "name": [
@@ -15,7 +15,7 @@
       "{repo}: {condition}"
     ]
   },
-  "trigger": { "schedule": { "interval": "$params.every" } },
+  "trigger": { "schedule": { "interval": "$params.every" }, "on_create": true },
   "sinks": [{ "agent": "$self", "digest_max": "wake" }, { "kind": "wait" }],
   "git": { "read": ["$params.repo"] },
   "params": {

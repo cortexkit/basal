@@ -571,3 +571,105 @@ fn foreign_epoch_directory_reinitializes_exactly_once_even_if_old_epoch_remains(
     restore_once(&f);
     assert!(f.store.read(sql::meta).unwrap().gc_floor.first_retained > 0x30);
 }
+
+fn upcoming(store: &Store) -> i64 {
+    store.read(crate::run_admission::upcoming_sequence).unwrap()
+}
+
+fn append(f: &Fixture, records: Vec<RunFact>) {
+    let (log, _) =
+        RunLog::<RunFact>::open(f.config(Arc::new(NoHooks)), f.registry.clone()).unwrap();
+    let end = log.append(records).unwrap();
+    log.sync_through(end).unwrap();
+}
+
+#[test]
+fn an_older_database_beside_an_unrotated_log_reinitializes_exactly_once() {
+    let f = prepared();
+    let backup = f.scratch.0.join("backup.db");
+    f.store
+        .read(|c| {
+            c.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])?;
+            Ok(())
+        })
+        .unwrap();
+    let given = upcoming(&f.store);
+    let (newer, _) = f
+        .store
+        .write(|tx| crate::run_admission::next_run_id(tx, f.store.store_id()))
+        .unwrap();
+    append(&f, vec![fact(&newer)]);
+
+    // The store that gave out the number opens this log as usual, even though
+    // it has neither a row nor an end for the run.
+    let (log, _) =
+        RunLog::<RunFact>::open_restoring(f.config(Arc::new(NoHooks)), f.store.clone()).unwrap();
+    assert_eq!(f.meta().log_epoch, 3);
+    drop(log);
+
+    let mut config = f.config(Arc::new(NoHooks));
+    let Fixture {
+        scratch,
+        store,
+        registry,
+    } = f;
+    drop(registry);
+    drop(store);
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(scratch.0.join(format!("store.db{suffix}")));
+    }
+    let path = scratch.0.join("store.db");
+    fs::remove_file(&path).unwrap();
+    fs::rename(&backup, &path).unwrap();
+    let store = Arc::new(Store::open(&path, Durability::default()).unwrap());
+    config.lease_epoch = store.lease_epoch();
+    assert_eq!(upcoming(&store), given);
+
+    let (log, recovered) =
+        RunLog::<RunFact>::open_restoring(config.clone(), store.clone()).unwrap();
+    assert!(recovered.records.is_empty());
+    let meta = store.read(sql::meta).unwrap();
+    assert_eq!(meta.log_epoch, 4);
+    assert!(store.read(|c| sql::history_lost(c, "live")).unwrap());
+    assert_eq!(upcoming(&store), given + 1);
+    drop(log);
+    let (log, _) = RunLog::<RunFact>::open_restoring(config, store.clone()).unwrap();
+    assert_eq!(store.read(sql::meta).unwrap(), meta);
+    drop(log);
+}
+
+#[test]
+fn unknown_runs_whose_number_proves_nothing_are_not_a_restore() {
+    let f = prepared();
+    let id = f.store.store_id().to_owned();
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES('next_run','7')
+                 ON CONFLICT(key) DO UPDATE SET value='7'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    append(
+        &f,
+        vec![
+            fact(&format!("run-{id}-6-0123456789abcdef")),
+            // An ID from before the random part, and one of another store.
+            fact(&format!("run-{id}-900")),
+            fact("run-fedcba9876543210-900-0123456789abcdef"),
+        ],
+    );
+    let before = f.meta();
+    let (log, _) =
+        RunLog::<RunFact>::open_restoring(f.config(Arc::new(NoHooks)), f.store.clone()).unwrap();
+    assert_eq!(f.meta(), before);
+    assert!(!f.store.read(|c| sql::history_lost(c, "live")).unwrap());
+    drop(log);
+
+    // The first number this store has yet to give out is proof.
+    append(&f, vec![fact(&format!("run-{id}-7-0123456789abcdef"))]);
+    restore_once(&f);
+    assert!(upcoming(&f.store) > 7);
+}

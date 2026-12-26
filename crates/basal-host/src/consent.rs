@@ -285,6 +285,10 @@ pub trait DecisionSink: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The thread that reads the answers has panicked, so no answer arrives any
+    /// more. The owner ends the program, which then starts anew.
+    fn reader_panicked(&self, _why: &str) {}
+
     /// Whether this owner has cards on `path` whose answers still need polling.
     fn has_open_cards_on(&self, _path: &DecisionPath) -> Result<bool, SinkError> {
         Ok(false)

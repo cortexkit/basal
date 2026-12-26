@@ -60,6 +60,10 @@ pub(super) fn snapshot_of(conn: &Connection, meta: &sql::Meta) -> crate::Result<
             .filter(|(_, admit)| admit.log_epoch == meta.log_epoch)
             .map(|(run_id, admit)| (run_id, admit.lsn))
             .collect(),
+        next_run: Some(
+            u64::try_from(crate::run_admission::upcoming_sequence(conn)?)
+                .map_err(|_| CoreError::Corrupt("invalid next_run".into()))?,
+        ),
     })
 }
 

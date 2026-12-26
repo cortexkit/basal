@@ -129,7 +129,7 @@ impl Services {
         let deadline = rt
             .staged_read(&live.run_id, |s| s.claim.as_ref().map(|c| c.deadline_at))
             .flatten()
-            .unwrap_or(i64::MAX);
+            .map_or(i64::MAX, |at| rt.run_deadline(&live.run_id, at));
         Some((since, since.saturating_add(60_000).min(deadline), refusal))
     }
 
@@ -199,7 +199,7 @@ impl Services {
         let deadline = rt
             .staged_read(&live.run_id, |s| s.claim.as_ref().map(|c| c.deadline_at))
             .flatten()
-            .unwrap_or(i64::MAX);
+            .map_or(i64::MAX, |at| rt.run_deadline(&live.run_id, at));
         now.saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX))
             .min(deadline)
     }
@@ -451,7 +451,13 @@ impl run_driver::Services for Services {
     fn install(&self, live: &LiveRun) -> Result<Gate> {
         self.runtime()?.check_install_gate(live)
     }
-    fn prepare(&self, live: &LiveRun, call: &HostCall, view: &PrepareView) -> Result<Prepared> {
+    fn prepare(
+        &self,
+        live: &LiveRun,
+        call: &HostCall,
+        view: &PrepareView,
+        budgets: &run_driver::Budgets,
+    ) -> Result<Prepared> {
         let rt = self.runtime()?;
         if let Some(reason) = rt.store().read(|c| {
             if crate::run_removal::removed(c, live)? {
@@ -505,7 +511,7 @@ impl run_driver::Services for Services {
         {
             None
         } else {
-            view.deadline_at
+            view.deadline_at.map(|at| rt.run_deadline(&live.run_id, at))
         };
         let mut manifest = &pinned.manifest;
         let bound;
@@ -699,7 +705,6 @@ impl run_driver::Services for Services {
         let mut cost_micros = 0;
         if prepared.classify_cost {
             let hosts = rt.shared.staged_hosts.as_ref().unwrap();
-            let budgets = hosts.budgets_for(&live.run_id)?;
             // Whole microdollars, converted as `accounting::check` does. In
             // floating point 0.10 - 0.09 is a little more than 0.01, and the
             // check would refuse a reservation of all that seems left.
@@ -820,13 +825,7 @@ impl run_driver::Services for Services {
             }
             _ => {
                 let now = self.now_ms();
-                let mut budgets = rt
-                    .shared
-                    .staged_hosts
-                    .as_ref()
-                    .unwrap()
-                    .budgets_for(&live.run_id)?;
-                budgets.dispatch_window_ms = i64::try_from(rt.config.rate.window.as_millis())
+                let window_ms = i64::try_from(rt.config.rate.window.as_millis())
                     .map_err(|_| CoreError::Invalid("invalid rate window".into()))?;
                 let reservation = prepared
                     .classify_cost
@@ -849,8 +848,7 @@ impl run_driver::Services for Services {
                     frozen_request: prepared.request.unwrap_or_else(|| call.args.clone()),
                     attempts: 1,
                     dispatch_count_window: Some(DispatchCount {
-                        window_start: now.div_euclid(budgets.dispatch_window_ms)
-                            * budgets.dispatch_window_ms,
+                        window_start: now.div_euclid(window_ms) * window_ms,
                         count: 1,
                     }),
                     audit_at: now,
@@ -1168,6 +1166,9 @@ impl run_driver::Services for Services {
     fn now_ms(&self) -> i64 {
         self.config.clock.now_ms()
     }
+    fn slept_ms(&self) -> i64 {
+        self.config.clock.slept_ms()
+    }
     fn saturated(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -1434,6 +1435,16 @@ impl Runtime {
             .get(id)
             .map(|r| r.read_state(read))
     }
+    /// When a run's time is up, for a caller that has its id and its `stored`
+    /// deadline; see [`crate::run_store::Run::deadline`].
+    pub(crate) fn run_deadline(&self, id: &str, stored: i64) -> i64 {
+        let slept = self.config.clock.slept_ms();
+        self.shared
+            .staged_hosts
+            .as_ref()
+            .and_then(|hosts| hosts.registry().get(id))
+            .map_or(stored, |run| run.deadline(stored, slept))
+    }
     pub(crate) fn staged_run(&self, id: &str) -> Result<Run> {
         let state = self.staged_snapshot(id);
         let owner = self.shared.staged_owners.lock().unwrap().get(id).cloned();
@@ -1482,7 +1493,7 @@ impl Runtime {
         }
         if run
             .deadline_at
-            .is_some_and(|at| at <= self.config.clock.now_ms())
+            .is_some_and(|at| self.run_deadline(id, at) <= self.config.clock.now_ms())
         {
             let (kind, detail) = self.event_body_deadline_failure(id)?.unwrap_or_else(|| {
                 (

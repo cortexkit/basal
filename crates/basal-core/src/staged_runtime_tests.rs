@@ -1806,6 +1806,118 @@ fn recurring_schedule_caps_live_runs_while_core_is_unreachable() {
     );
 }
 
+const HOUR: i64 = 3_600_000;
+
+/// A run that was claimed just now, with ten minutes, and waits for a call that
+/// was accepted and never gets an answer.
+fn run_waiting_for_an_answer(f: &Fixture) -> String {
+    f.install("sleeper", 1, json!({"deadline":"10m"}));
+    let id = f.admit("sleeper", "first");
+    f.host.accept.store(true, Ordering::SeqCst);
+    let mut worker = ScriptedWorker::new(vec![
+        op(0, "query", json!({})),
+        WorkerMessage::Blocked { awaiting: vec![0] },
+        suspended(vec![0]),
+    ]);
+    assert_eq!(
+        f.rt.activate(&id, &mut worker).unwrap(),
+        ActivationEnd::Suspended { awaited: vec![0] }
+    );
+    f.rt.quiesce();
+    id
+}
+
+#[test]
+fn a_run_has_its_own_time_however_the_time_of_day_moves() {
+    // The computer sleeps, the clock is put back, and both.
+    for jumps in [vec![2 * HOUR], vec![-HOUR / 2], vec![5 * HOUR, -HOUR]] {
+        let f = Fixture::new(false);
+        let id = run_waiting_for_an_answer(&f);
+        let stored = f.rt.run(&id).unwrap().deadline_at.unwrap();
+        f.clock.advance(1_000);
+        for jump in &jumps {
+            f.clock.sleep(*jump);
+        }
+        let moved = stored + jumps.iter().sum::<i64>();
+        assert!(f.rt.enforce_deadlines().unwrap().is_empty(), "{jumps:?}");
+        assert_eq!(f.rt.run_timer(&id).unwrap().deadline_at, Some(moved));
+        assert_eq!(f.rt.unfinished_runs().unwrap()[0].deadline_at, Some(moved));
+        // The answer never comes, and the run still ends when the computer has
+        // been awake for its ten minutes.
+        f.clock.advance(599_000 - 1);
+        assert!(f.rt.enforce_deadlines().unwrap().is_empty(), "{jumps:?}");
+        f.clock.advance(1);
+        assert_eq!(f.rt.enforce_deadlines().unwrap(), vec![id.clone()]);
+        assert_eq!(
+            f.rt.run(&id).unwrap().error_kind.as_deref(),
+            Some("deadline")
+        );
+    }
+}
+
+#[test]
+fn after_a_restart_the_stored_deadline_holds() {
+    let f = Fixture::new(false);
+    let id = run_waiting_for_an_answer(&f);
+    f.clock.sleep(2 * HOUR);
+    assert!(f.rt.enforce_deadlines().unwrap().is_empty());
+    let f = f.restart();
+    assert_eq!(f.rt.enforce_deadlines().unwrap(), vec![id]);
+}
+
+#[test]
+fn a_run_goes_on_with_its_calls_after_the_computer_slept() {
+    let f = Fixture::new(false);
+    let id = pending_preparation(&f, "pending");
+    let stored = f.rt.run(&id).unwrap().deadline_at.unwrap();
+    f.catalog.fail_agent_registry(None);
+    f.clock.sleep(2 * HOUR);
+    assert_eq!(f.rt.startable().unwrap().len(), 1);
+    // The first try after the sleep gets no answer, and the computer sleeps
+    // again before the second one.
+    f.host
+        .transports
+        .lock()
+        .unwrap()
+        .push_back(Err(TransportError::Unavailable {
+            sent: basal_host::Sent::Maybe(basal_host::UnknownReason::ConnectionLost),
+            detail: "the computer slept".into(),
+        }));
+    let mut worker = ScriptedWorker::new(vec![
+        WorkerMessage::Blocked { awaiting: vec![0] },
+        suspended(vec![0]),
+    ]);
+    assert_eq!(
+        f.rt.activate(&id, &mut worker).unwrap(),
+        ActivationEnd::Suspended { awaited: vec![0] }
+    );
+    f.rt.quiesce();
+    f.clock.sleep(3 * HOUR);
+    assert_eq!(f.rt.startable().unwrap().len(), 1);
+    let mut worker = ScriptedWorker::new(vec![
+        WorkerMessage::Blocked { awaiting: vec![0] },
+        finished(),
+    ]);
+    assert!(matches!(
+        f.rt.activate(&id, &mut worker).unwrap(),
+        ActivationEnd::Succeeded { .. }
+    ));
+    // The access record for the call must last until the run's time is up, and
+    // a time that has passed would be refused.
+    let expiries: Vec<_> = f
+        .host
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            let envelope: Value = serde_json::from_str(request.args.as_str()).unwrap();
+            envelope["expires_at_ms"].as_i64().unwrap()
+        })
+        .collect();
+    assert_eq!(expiries, vec![stored + 2 * HOUR, stored + 5 * HOUR]);
+}
+
 #[test]
 fn recurring_schedule_queues_one_run_behind_a_started_run() {
     let f = Fixture::new(false);

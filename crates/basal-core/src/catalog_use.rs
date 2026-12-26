@@ -12,7 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -206,11 +206,13 @@ pub struct Worker {
 
 impl Worker {
     /// Begin delivery and the startup refresh on a background thread. The
-    /// client must bound the time it spends waiting for replies.
+    /// client must bound the time it spends waiting for replies. `panicked` is
+    /// called if the thread panics, since nothing is delivered from then on.
     pub fn start(
         store: Arc<Store>,
         client: Arc<dyn Client>,
         computer_id: String,
+        panicked: impl FnOnce(&str) + Send + 'static,
     ) -> crate::Result<Self> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|error| CoreError::Unavailable(error.to_string()))?;
@@ -223,19 +225,18 @@ impl Worker {
         let registration = Registration(store);
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
-        let thread = thread::Builder::new()
-            .name("catalog-use".into())
-            .spawn(move || {
-                run(
-                    registration,
-                    client.as_ref(),
-                    &computer_id,
-                    &stop,
-                    nonce,
-                    Instant::now,
-                )
-            })
-            .map_err(|error| {
+        let work = move || {
+            run(
+                registration,
+                client.as_ref(),
+                &computer_id,
+                &stop,
+                nonce,
+                Instant::now,
+            )
+        };
+        let thread =
+            basal_host::guarded::spawn("catalog-use", panicked, work).map_err(|error| {
                 CoreError::Unavailable(format!("starting catalog use sender: {error}"))
             })?;
         Ok(Self {

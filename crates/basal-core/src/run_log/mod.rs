@@ -106,6 +106,9 @@ pub struct RegistrySnapshot {
     /// Each live run whose records are in this log, with the end of the log at
     /// its admission. A run whose history was lost is not among them.
     pub admissions: BTreeMap<String, Lsn>,
+    /// The number the store gives its next run. `None` where the registry
+    /// belongs to no store that numbers runs.
+    pub next_run: Option<u64>,
 }
 impl RegistrySnapshot {
     fn known(&self) -> Lsn {

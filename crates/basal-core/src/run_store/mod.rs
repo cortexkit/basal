@@ -23,7 +23,7 @@ use std::{
     ops::{Bound, Deref, DerefMut},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -146,16 +146,21 @@ impl AccountingLocks {
     }
 
     /// Drops the unused among the next few locks. It looks at more locks than
-    /// are added, so the unused ones can't pile up.
+    /// are added, so the unused ones can't pile up. Behind the last flow it goes
+    /// on at the first in the same look. Otherwise flows that arrive in the order
+    /// of their IDs could keep it at the end of the map for good.
     fn drop_unused(&mut self) {
-        let next = (
-            Bound::Excluded(self.looked_at.as_str()),
-            Bound::Unbounded::<&str>,
-        );
-        let mut last = None;
-        let mut unused = Vec::new();
-        for (flow, lock) in self.locks.range_mut::<str, _>(next).take(LOCKS_LOOKED_AT) {
-            last = Some(flow.clone());
+        let from = self.looked_at.as_str();
+        let behind = (Bound::Excluded(from), Bound::Unbounded::<&str>);
+        let before = (Bound::Unbounded::<&str>, Bound::Included(from));
+        let flows: Vec<String> = self
+            .locks
+            .range::<str, _>(behind)
+            .chain(self.locks.range::<str, _>(before))
+            .take(LOCKS_LOOKED_AT)
+            .map(|(flow, _)| flow.clone())
+            .collect();
+        for flow in flows {
             #[cfg(test)]
             {
                 self.looks += 1;
@@ -163,7 +168,7 @@ impl AccountingLocks {
             // This succeeds only while the map has the one handle. A flow that
             // somebody still settles would otherwise get a second lock, and the
             // two would not exclude each other.
-            if let Some(lock) = Arc::get_mut(lock)
+            if let Some(lock) = self.locks.get_mut(&flow).and_then(Arc::get_mut)
                 && lock
                     .raw
                     .get_mut()
@@ -171,13 +176,9 @@ impl AccountingLocks {
                     .runs
                     .is_empty()
             {
-                unused.push(flow.clone());
+                self.locks.remove(&flow);
             }
-        }
-        // Behind the last flow it begins again at the first.
-        self.looked_at = last.unwrap_or_default();
-        for flow in unused {
-            self.locks.remove(&flow);
+            self.looked_at = flow;
         }
     }
 }
@@ -266,6 +267,8 @@ pub struct Run<R> {
     closers: AtomicUsize,
     /// See [`Run::time_limit_reached`].
     stretch: Mutex<Stretch>,
+    /// See [`Run::deadline`].
+    slept_at_claim: AtomicI64,
     accounting: Arc<Ordered<Accounting>>,
 }
 
@@ -336,6 +339,22 @@ impl<R: RunRecords> Run<R> {
             *stretch = Stretch { reached, idle: 0 };
         }
         stretch.idle
+    }
+    /// Notes what [`crate::Clock::slept_ms`] reads when the run gets its
+    /// deadline, or when a run that has one is recovered. This is kept in memory
+    /// only: sleep before a restart of the program doesn't count.
+    pub(crate) fn note_claim(&self, slept_ms: i64) {
+        self.slept_at_claim.store(slept_ms, Ordering::Release);
+    }
+    /// When the run's time is up: its `stored` deadline and what the computer
+    /// has slept since the run was claimed. Whoever judges a run's deadline
+    /// asks this, with `slept_ms` read from the clock that gives the present.
+    pub(crate) fn deadline(&self, stored: i64, slept_ms: i64) -> i64 {
+        crate::clock::past_sleep(
+            stored,
+            self.slept_at_claim.load(Ordering::Acquire),
+            slept_ms,
+        )
     }
     pub(crate) fn id(&self) -> &str {
         &self.id
@@ -849,6 +868,7 @@ impl<R: RunRecords> RunStore<R> {
             closer: Mutex::new(()),
             closers: AtomicUsize::new(0),
             stretch: Mutex::default(),
+            slept_at_claim: AtomicI64::new(0),
             accounting: accounting.clone(),
         });
         contribution.runs.insert(id.clone(), reservations);

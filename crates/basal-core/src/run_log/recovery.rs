@@ -374,6 +374,19 @@ impl Engine {
         if end.lsn < known {
             return Err(Error::RestoreRequired("log below durable end"));
         }
+        // Only a store older than its log can meet a run number it never gave
+        // out. A run it doesn't know that has a lower number proves nothing:
+        // older builds left the end of some runs unrecorded.
+        if let Some(next) = snapshot.next_run
+            && contents
+                .values()
+                .filter_map(|segment| segment.runs.as_ref())
+                .flatten()
+                .filter_map(|id| crate::run_admission::run_number(id, &config.identity.store_id))
+                .any(|number| number >= next)
+        {
+            return Err(Error::RestoreRequired("run number not given out yet"));
+        }
         // The valid recovered prefix is synced before a caller can depend on it.
         registry.check_lease(config.lease_epoch)?;
         sync_file(registry.as_ref(), &file)?;

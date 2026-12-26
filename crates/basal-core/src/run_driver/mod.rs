@@ -56,7 +56,15 @@ pub trait Services: CloseDriver + Send + Sync + 'static {
     /// install status. Deferred and revoked answers must not activate a worker.
     fn install(&self, run: &LiveRun) -> Result<Gate>;
     /// Runs without the actor on a view copied under it (see [`PrepareView`]).
-    fn prepare(&self, run: &LiveRun, call: &HostCall, view: &PrepareView) -> Result<Prepared>;
+    /// `budgets` are the driver's, which stay the same while the run lives. What
+    /// is left of them is read again for each call.
+    fn prepare(
+        &self,
+        run: &LiveRun,
+        call: &HostCall,
+        view: &PrepareView,
+        budgets: &Budgets,
+    ) -> Result<Prepared>;
     fn dispatch(&self, run: &LiveRun, intent: &Intent) -> Result<Reply>;
     /// Register dispatch work with the runtime's thread owner, including sends
     /// whose sibling has already ended the activation with a crash or error.
@@ -73,6 +81,8 @@ pub trait Services: CloseDriver + Send + Sync + 'static {
         Ok(false)
     }
     fn now_ms(&self) -> i64;
+    /// How long the computer has slept; see [`crate::Clock::slept_ms`].
+    fn slept_ms(&self) -> i64;
     #[cfg(test)]
     fn before_worker_release(&self) {}
     #[cfg(test)]
@@ -120,7 +130,8 @@ pub struct PrepareView {
     pub overlay: BTreeMap<String, Option<String>>,
     /// Target agents of earlier `OpFor` calls; filled only when preparing one.
     pub op_for_targets: BTreeSet<String>,
-    /// When the run's time is up, if it has been claimed.
+    /// The deadline stored at the claim, if the run has been claimed. It is
+    /// judged with `Run::deadline`, since the computer may have slept.
     pub deadline_at: Option<i64>,
 }
 
@@ -255,6 +266,8 @@ pub struct Dispatch {
     generation: u64,
     intent: Intent,
     entrant: Entrant<Records>,
+    run: Arc<Run<Records>>,
+    /// The deadline stored at the claim; see [`Run::deadline`].
     deadline_at: i64,
 }
 
@@ -426,6 +439,7 @@ impl Driver {
         );
         match inserted {
             Ok(run) => {
+                run.note_claim(self.services.slept_ms());
                 #[cfg(any(test, feature = "test-support"))]
                 if self.registry.retains_detail() {
                     run.retain_detail_for_test(self.store.clone())?;
@@ -504,6 +518,7 @@ impl Driver {
         let generation = run.claim(generation, |next, a| {
             let records = a.records();
             if records.state().claim.is_none() {
+                run.note_claim(self.services.slept_ms());
                 records.append(
                     next,
                     Body::Claimed {
@@ -559,12 +574,14 @@ impl Activation {
 
     pub fn deadline_passed(&self) -> Result<bool> {
         let now = self.driver.services.now_ms();
-        self.with_state(|state| {
-            state
-                .claim
-                .as_ref()
-                .is_some_and(|claim| now >= claim.deadline_at)
-        })
+        Ok(self.deadline()?.is_some_and(|at| now >= at))
+    }
+
+    /// When the run's time is up, if it has been claimed.
+    fn deadline(&self) -> Result<Option<i64>> {
+        let stored = self.with_state(|state| state.claim.as_ref().map(|c| c.deadline_at))?;
+        let slept = self.driver.services.slept_ms();
+        Ok(stored.map(|at| self.run.deadline(at, slept)))
     }
 
     pub fn fingerprint(&self, value: String) -> Result<bool> {
@@ -603,6 +620,11 @@ impl Activation {
         self.issue_inner(call, true)
     }
 
+    fn prepare(&self, call: &HostCall, view: &PrepareView) -> Result<Prepared> {
+        let services = &self.driver.services;
+        services.prepare(&self.live, call, view, &self.driver.budgets)
+    }
+
     fn issue_inner(&self, call: HostCall, refuse_budgets: bool) -> Result<Issued> {
         if call.kind.is_sleep()
             || call.kind.is_shell()
@@ -625,7 +647,7 @@ impl Activation {
             }
             Ok(PrepareView::of(state, records.summary(), &call))
         })??;
-        let prepared = self.driver.services.prepare(&self.live, &call, &view)?;
+        let prepared = self.prepare(&call, &view)?;
         let prepared = match prepared {
             Prepared::Kv(limits) => {
                 local::prepare(&self.driver.store, &self.live, &view, &call, limits)?
@@ -990,6 +1012,7 @@ impl Activation {
             generation: self.generation,
             intent,
             entrant,
+            run: self.run.clone(),
             deadline_at,
         }))
     }
@@ -1086,7 +1109,7 @@ impl Activation {
                 let view = self.with_records(|records| {
                     PrepareView::of(records.state(), records.summary(), &call)
                 })?;
-                let prepared = match self.driver.services.prepare(&self.live, &call, &view)? {
+                let prepared = match self.prepare(&call, &view)? {
                     Prepared::Kv(limits) => {
                         local::prepare(&self.driver.store, &self.live, &view, &call, limits)?
                     }
@@ -1200,16 +1223,22 @@ impl Activation {
                 .checked_add(1)
                 .ok_or_else(|| CoreError::Corrupt("attempts exhausted".into()))?;
             if matches!(retry.call.kind, basal_proto::CallKind::OpFor { .. }) {
-                // User arguments, target, approved version, deadline and key
-                // stay frozen. This transport control rechecks that core still
-                // includes the target in the flow's audience on replay.
+                // User arguments, target, approved version and key stay frozen.
+                // `replay` rechecks that core still includes the target in the
+                // flow's audience. The run's deadline moves when the computer
+                // sleeps. With the old one, the access record for this call
+                // would be refused as already ended.
+                let deadline = self.deadline()?;
                 let mut envelope: serde_json::Value =
                     serde_json::from_str(retry.frozen_request.as_str())
                         .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-                envelope
+                let controls = envelope
                     .as_object_mut()
-                    .ok_or_else(|| CoreError::Corrupt("target envelope is not an object".into()))?
-                    .insert("replay".into(), serde_json::Value::Bool(true));
+                    .ok_or_else(|| CoreError::Corrupt("target envelope is not an object".into()))?;
+                controls.insert("replay".into(), serde_json::Value::Bool(true));
+                if let Some(deadline) = deadline {
+                    controls.insert("expires_at_ms".into(), deadline.into());
+                }
                 retry.frozen_request = JsonText::new(envelope.to_string())
                     .map_err(|e| CoreError::Invalid(e.to_string()))?;
             }
@@ -1365,6 +1394,11 @@ impl Activation {
 }
 
 impl Dispatch {
+    fn deadline(&self) -> i64 {
+        self.run
+            .deadline(self.deadline_at, self.driver.services.slept_ms())
+    }
+
     /// Embedders may move this owned dispatch to a thread. It is already synced
     /// and counted, so close can stop the worker without racing the host reply.
     pub fn send(self) -> Result<()> {
@@ -1405,10 +1439,10 @@ impl Dispatch {
                 }
                 other => return Err(other),
             }
-        } else if self.driver.services.now_ms() >= self.deadline_at {
+        } else if self.driver.services.now_ms() >= self.deadline() {
             Reply::Deferred(crate::run_records::Deferred {
                 position: self.intent.call.position,
-                retry_not_before: self.deadline_at,
+                retry_not_before: self.deadline(),
                 cause: "run deadline elapsed before dispatch".into(),
                 audit_at: self.intent.audit_at,
                 proven_unsent: true,

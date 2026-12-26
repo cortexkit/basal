@@ -166,6 +166,69 @@ fn asks_after(consent: &CoreConsent, wire: &Wire, asked: usize, wait: Duration) 
     left_after(consent, wire, asked + 1);
 }
 
+/// A sink with an open card. Its inventory can be read once when it is
+/// attached, and the reader's own read panics if `broken`.
+struct Reports {
+    broken: bool,
+    reads: std::sync::atomic::AtomicUsize,
+    read: mpsc::Sender<()>,
+    panicked: mpsc::Sender<String>,
+}
+
+impl DecisionSink for Reports {
+    fn decision_paths(&self) -> Result<Vec<DecisionPath>, crate::SinkError> {
+        let first = self.reads.fetch_add(1, Ordering::AcqRel) == 0;
+        assert!(first || !self.broken, "the inventory is gone");
+        let _ = self.read.send(());
+        Ok(vec![cingulate()])
+    }
+    fn reader_panicked(&self, why: &str) {
+        self.panicked.send(why.to_owned()).unwrap();
+    }
+    fn has_open_cards_on(&self, _: &DecisionPath) -> Result<bool, crate::SinkError> {
+        Ok(true)
+    }
+    fn decide(&self, _: &crate::DecisionEvent) -> Result<(), crate::SinkError> {
+        panic!("no card is decided")
+    }
+    fn answer_on(&self, _: &DecisionPath, _: &DecisionAnswer) -> Result<(), crate::SinkError> {
+        panic!("no card is answered")
+    }
+}
+
+#[test]
+fn the_owner_learns_that_the_answer_reader_panicked_but_not_that_it_was_stopped() {
+    let timeout = Duration::from_secs(30);
+    for broken in [true, false] {
+        let (wire, _, _) = setup(true, false);
+        let consent = CoreConsent::new(wire).with_polling();
+        let (panicked, reports) = mpsc::channel();
+        let (read, reads) = mpsc::channel();
+        consent.attach(Arc::new(Reports {
+            broken,
+            reads: Default::default(),
+            read,
+            panicked,
+        }));
+        if broken {
+            let why = reports.recv_timeout(timeout).unwrap();
+            assert!(why.contains("consent-answers"), "{why}");
+            assert!(why.contains("the inventory is gone"), "{why}");
+            continue;
+        }
+        // Once by the attach, and once by the reader.
+        for _ in 0..2 {
+            reads.recv_timeout(timeout).unwrap();
+        }
+        drop(consent);
+        // The reader lets go of the sink when it has ended.
+        assert_eq!(
+            reports.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+}
+
 #[test]
 fn an_old_open_card_is_asked_for_ever_less_often_until_the_first_notice() {
     let (consent, wire, sink) = restarted();

@@ -9,9 +9,11 @@
 //! install path calls them in the transactions that approve, disable and
 //! enable the flow.
 
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::config::SchedulerConfig;
@@ -100,14 +102,46 @@ impl ScheduleRow {
     }
 }
 
-/// How many schedules this process has started, in any store. A schedule can
-/// start without a write to its flow, and SQLite's update hook is silent for a
-/// `WITHOUT ROWID` table like this one, so whoever keeps something that depends
-/// on which schedules run compares this number.
-static STARTED: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// The count of the store that this thread is writing to.
+    static STARTS: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
+}
 
-pub(crate) fn started() -> u64 {
-    STARTED.load(Ordering::Relaxed)
+/// How many schedules were started in one store since it was opened. A schedule
+/// can start without a write to its flow, and SQLite's update hook is silent for
+/// a `WITHOUT ROWID` table like this one, so whoever keeps something that
+/// depends on which schedules run compares this number.
+#[derive(Default)]
+pub(crate) struct Starts(Arc<AtomicU64>);
+
+impl Starts {
+    pub(crate) fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Counts here the schedules that this thread starts until the returned
+    /// value is dropped. The functions of this module get only a transaction,
+    /// which doesn't say which store it belongs to.
+    pub(crate) fn during_write(&self) -> CountingStarts {
+        CountingStarts(STARTS.replace(Some(self.0.clone())))
+    }
+}
+
+/// Holds what [`Starts::during_write`] replaced.
+pub(crate) struct CountingStarts(Option<Arc<AtomicU64>>);
+
+impl Drop for CountingStarts {
+    fn drop(&mut self) {
+        STARTS.set(self.0.take());
+    }
+}
+
+fn note_start() {
+    STARTS.with_borrow(|starts| {
+        if let Some(starts) = starts {
+            starts.fetch_add(1, Ordering::Relaxed);
+        }
+    });
 }
 
 /// What an approval did.
@@ -282,7 +316,7 @@ fn approve_inner(
                 to_ms(now)
             ],
         )?;
-        STARTED.fetch_add(1, Ordering::Relaxed);
+        note_start();
         return Ok(Approval::Created);
     };
 
@@ -370,7 +404,7 @@ pub fn enable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
             to_ms(now)
         ],
     )?;
-    STARTED.fetch_add(1, Ordering::Relaxed);
+    note_start();
     Ok(true)
 }
 
@@ -404,6 +438,105 @@ pub(crate) fn resume_from(tx: &Transaction, flow_id: &str, now: Timestamp) -> Re
         "the computer's clock was put back; the schedule goes on from the time it shows now"
     );
     Ok(())
+}
+
+/// The key in `meta` for the release of the time zone rules that the next due
+/// times of the active schedules were worked out with.
+const ZONE_DATA: &str = "schedule_zone_data";
+
+/// Two due times this close, of which only the second is one by the present
+/// rules, stand for the same time of day: a rule moves the time by an hour, or
+/// at most by a few.
+const MOVED_BY_A_RULE: SignedDuration = SignedDuration::from_hours(3);
+
+/// Works out the next due time of every active cron schedule again if it was
+/// worked out with another `release` of the time zone rules. The rules are part
+/// of this program, so they can only change between two starts. A due time that
+/// has passed stays as it is: the next tick fires it. Returns how many moved.
+pub(crate) fn follow_zone_data(
+    store: &crate::Store,
+    release: &str,
+    now: Timestamp,
+) -> Result<usize> {
+    let known: Option<String> = store.read(|c| {
+        Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [ZONE_DATA], |r| {
+            r.get(0)
+        })
+        .optional()?)
+    })?;
+    if known.as_deref() == Some(release) {
+        return Ok(0);
+    }
+    store.write(|tx| {
+        let ahead = tx
+            .prepare(
+                "SELECT flow_id, updated_at FROM schedules \
+                 WHERE state = 'active' AND next_due_ms > ?1 ORDER BY flow_id",
+            )?
+            .query_map([to_ms(now)], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut moved = 0;
+        for (flow_id, updated_at) in ahead {
+            match follow_rules(tx, &flow_id, updated_at, now) {
+                Ok(changed) => moved += usize::from(changed),
+                // The next tick finds the same fault and switches the schedule
+                // off. It must not keep the program from starting.
+                Err(error @ (CoreError::Corrupt(_) | CoreError::Invalid(_))) => {
+                    tracing::warn!(flow_id, %error, "a schedule could not follow the new time zone rules");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [ZONE_DATA, release],
+        )?;
+        Ok(moved)
+    })
+}
+
+/// Moves one schedule's next due time to where the present rules put it.
+/// Returns whether it moved.
+fn follow_rules(tx: &Transaction, flow_id: &str, updated_at: i64, now: Timestamp) -> Result<bool> {
+    let Some(row) = load(tx, flow_id)? else {
+        return Ok(false);
+    };
+    let compiled = row.compiled()?;
+    if !matches!(compiled.when, super::When::Cron { .. }) {
+        return Ok(false);
+    }
+    let next_after = |after: Timestamp| {
+        compiled
+            .next_due_after(row.anchor, after)
+            .map_err(|e| due_error(flow_id, e))
+    };
+    // The stored due time was the first one after the schedule was last
+    // written. Counted from there, a due time that the new rules put before
+    // `now` isn't lost: it becomes the next one, and the next tick fires it.
+    let written = from_ms(updated_at.min(to_ms(now)), "schedule written")?;
+    let mut next = next_after(written)?;
+    // By the old rules this version may have fired a little early what the new
+    // ones put later on the same day.
+    if let (Some(fired), Some(again)) = (row.last_fired_due, next)
+        && fired >= row.anchor
+        && again.duration_since(fired) <= MOVED_BY_A_RULE
+        && next_after(from_ms(to_ms(fired) - 1, "fired due time")?)? != Some(fired)
+    {
+        next = next_after(again)?;
+    }
+    if next == row.next_due {
+        return Ok(false);
+    }
+    // `updated_at` stays, because the due time still counts from there.
+    tx.execute(
+        "UPDATE schedules SET next_due_ms = ?2 WHERE flow_id = ?1",
+        params![flow_id, next.map(to_ms)],
+    )?;
+    crate::template_events::enqueue_rescheduled(tx, flow_id, to_ms(now))?;
+    Ok(true)
 }
 
 /// Deletes a flow's schedule and any fires planned but not yet admitted.

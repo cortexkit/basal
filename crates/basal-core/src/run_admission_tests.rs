@@ -820,6 +820,48 @@ fn fires_planned_for_a_replaced_version_keep_their_own_numbers() {
 }
 
 #[test]
+fn a_start_raises_the_counter_above_every_queued_fire() {
+    let mut f = Fixture::new("queue-ahead-of-counter");
+    f.scheduled("flow");
+    let queued = f
+        .store
+        .write(|tx| {
+            // While admission is stopped, planned fires stay queued.
+            admission::set_draining(tx, true)?;
+            // As an earlier build left it: the fire has the number that the
+            // counter gives out next.
+            let seq = upcoming_sequence(tx)?;
+            tx.execute(
+                "INSERT INTO schedule_fires(flow_id,trigger_id,version,due_ms,payload,planned_at,seq)
+                 VALUES ('flow','owed',1,1000,'{}',0,?1)",
+                [seq],
+            )?;
+            Ok(seq)
+        })
+        .unwrap();
+    let dir = f.dir.clone();
+    f.cleanup = false;
+    drop(f);
+
+    let f = Fixture::open(dir);
+    assert_eq!(f.store.read(upcoming_sequence).unwrap(), queued + 1);
+    let report = tick(&f.path(Arc::new(NoHooks)), 61_000).unwrap();
+    assert_eq!((report.planned.len(), report.waiting), (1, 2));
+
+    // A counter that is far enough is neither lowered nor written again.
+    f.store
+        .write(|tx| {
+            tx.execute("UPDATE meta SET value='100' WHERE key='next_run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let writes = f.store.write_transactions_for_test();
+    raise_sequence_above_queue(&f.store).unwrap();
+    assert_eq!(f.store.write_transactions_for_test(), writes);
+    assert_eq!(f.store.read(upcoming_sequence).unwrap(), 100);
+}
+
+#[test]
 fn draining_and_busy_flows_keep_planned_fires_without_blocking_other_flows() {
     let f = Fixture::new("held-fire");
     f.scheduled("busy");
@@ -861,8 +903,6 @@ fn draining_and_busy_flows_keep_planned_fires_without_blocking_other_flows() {
 /// the next time sync.
 #[test]
 fn schedules_go_on_after_the_clock_was_put_back() {
-    const HOUR: i64 = 3_600_000;
-    const DAY: i64 = 24 * HOUR;
     let f = Fixture::new("clock-put-back");
     f.approve("before", 1, 1, json!({"schedule":{"interval":"1h"}}));
     f.rt.config.clock.set(DAY);
@@ -913,6 +953,116 @@ fn schedules_go_on_after_the_clock_was_put_back() {
             })
             .unwrap();
     assert_eq!(runs, 3);
+}
+
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+
+/// The next due time and the state of a flow's schedule.
+fn schedule_of(f: &Fixture, flow: &str) -> (i64, String) {
+    f.rt.store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT next_due_ms,state FROM schedules WHERE flow_id=?1",
+                [flow],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap()
+}
+
+/// Stores what older time zone rules had made of the schedule.
+fn by_older_rules(f: &Fixture, flow: &str, next: i64, fired: Option<i64>, written: i64) {
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE schedules SET next_due_ms=?2,last_fired_ms=?3,updated_at=?4 WHERE flow_id=?1",
+                params![flow, next, fired, written],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_due_time_that_new_zone_rules_do_not_know_fires_once() {
+    let f = Fixture::new("older-zone-rules");
+    for flow in ["alone", "followed"] {
+        f.approve(flow, 1, 1, json!({"schedule":{"cron":"0 9 * * *"}}));
+    }
+    assert_eq!(schedule_of(&f, "alone").0, 9 * HOUR);
+    f.schema();
+    let path = f.path(Arc::new(NoHooks));
+    by_older_rules(&f, "alone", 8 * HOUR, None, 1000);
+    assert_eq!(tick(&path, 8 * HOUR + 1000).unwrap().new_runs().len(), 1);
+    assert_eq!(
+        schedule_of(&f, "alone"),
+        (9 * HOUR, "active".to_owned()),
+        "the next one comes from the present rules"
+    );
+    // After a sleep, the old due time and one of the present rules have passed.
+    by_older_rules(&f, "alone", 2 * DAY, None, 1000);
+    by_older_rules(&f, "followed", 8 * HOUR, None, 1000);
+    assert_eq!(tick(&path, 9 * HOUR + 1000).unwrap().new_runs().len(), 2);
+    assert_eq!(
+        schedule_of(&f, "followed"),
+        (DAY + 9 * HOUR, "active".to_owned())
+    );
+}
+
+#[test]
+fn new_zone_rules_move_due_times_without_firing_or_losing_one() {
+    let f = Fixture::new("new-zone-rules");
+    for flow in ["later", "passed", "fired", "owed", "replaced"] {
+        f.approve(flow, 1, 1, json!({"schedule":{"cron":"0 9 * * *"}}));
+    }
+    f.approve("interval", 1, 1, json!({"schedule":{"interval":"1h"}}));
+    // The program starts at half past nine on the second day.
+    let now = DAY + 9 * HOUR + HOUR / 2;
+    // Written after nine, so the old rules put the next one at ten tomorrow.
+    let evening = DAY + 9 * HOUR + 1000;
+    let nine = Some(DAY + 9 * HOUR);
+    by_older_rules(&f, "later", 2 * DAY + 10 * HOUR, nine, evening);
+    // The old rules expect today's at ten. By the new ones it has passed.
+    by_older_rules(&f, "passed", DAY + 10 * HOUR, Some(10 * HOUR), 10 * HOUR);
+    // The old rules fired today's at eight.
+    let eight = DAY + 8 * HOUR;
+    by_older_rules(&f, "fired", 2 * DAY + 8 * HOUR, Some(eight), eight + 1000);
+    // It was due while the program was stopped.
+    by_older_rules(&f, "owed", eight, Some(8 * HOUR), 8 * HOUR);
+    // What an earlier version of the flow fired at eight says nothing about
+    // this one's pattern.
+    by_older_rules(&f, "replaced", DAY + 10 * HOUR, Some(eight), eight + 1000);
+    by_older_rules(&f, "interval", 2 * DAY, None, 1000);
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE schedules SET anchor_ms=?1 WHERE flow_id='replaced'",
+                [eight + 1000],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let follow = |release: &str| {
+        let now = Timestamp::from_millisecond(now).unwrap();
+        schedule::table::follow_zone_data(&f.store, release, now).unwrap()
+    };
+    assert_eq!(follow(schedule::spec::zone_data_release()), 0);
+    assert_eq!(schedule_of(&f, "later").0, 2 * DAY + 10 * HOUR);
+
+    assert_eq!(follow("next"), 4);
+    let due = |flow: &str| schedule_of(&f, flow).0;
+    assert_eq!(due("later"), 2 * DAY + 9 * HOUR);
+    assert_eq!(due("passed"), DAY + 9 * HOUR, "the next tick fires it");
+    assert_eq!(due("fired"), 2 * DAY + 9 * HOUR, "not today again");
+    assert_eq!(due("owed"), eight);
+    assert_eq!(due("replaced"), DAY + 9 * HOUR);
+    assert_eq!(due("interval"), 2 * DAY, "real time has no zone");
+
+    by_older_rules(&f, "later", 2 * DAY + 10 * HOUR, None, evening);
+    assert_eq!(follow("next"), 0, "each release is followed once");
+    assert_eq!(due("later"), 2 * DAY + 10 * HOUR);
 }
 
 /// A tick reads the time before it waits for the store. A schedule written in
@@ -1134,6 +1284,88 @@ fn history_lost_holds_the_slot_and_blocks_a_new_state_epoch() {
     );
     assert_eq!(f.count("live_runs"), 1);
     assert!(f.store.read(|c| sql::history_lost(c, &run_id)).unwrap());
+}
+
+/// A planned run is in no cut, and the schedule has moved past its time.
+#[test]
+fn a_planned_run_keeps_an_agent_from_being_frozen_until_it_has_run() {
+    let f = Fixture::new("agent-move-planned");
+    f.scheduled("sched");
+    f.schema();
+    f.store
+        .write(|tx| {
+            tx.execute("UPDATE flows SET owner='agent_a'", [])?;
+            admission::set_draining(tx, true)
+        })
+        .unwrap();
+    let path = f.path(Arc::new(NoHooks));
+    assert_eq!(tick(&path, 61_000).unwrap().waiting, 1);
+    let cut = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let freeze = || {
+        f.store
+            .write(|tx| crate::agent_move::freeze(tx, "agent_a", cut, 61_000))
+            .unwrap()
+    };
+    let busy = freeze().unwrap_err();
+    assert_eq!(busy.code, "run_active");
+    assert!(
+        busy.reason.contains("sched") && busy.reason.contains("drained"),
+        "{}",
+        busy.reason
+    );
+    assert_eq!(f.count("agent_move_holds"), 0);
+    assert_eq!(f.count("schedule_fires"), 1);
+    f.store
+        .write(|tx| admission::set_draining(tx, false))
+        .unwrap();
+    assert!(freeze().unwrap_err().reason.contains("about to start"));
+
+    // The run for its original time starts here, and the move goes on after it.
+    assert_eq!(tick(&path, 62_000).unwrap().new_runs().len(), 1);
+    f.store
+        .write(|tx| Ok(tx.execute("DELETE FROM live_runs", [])?))
+        .unwrap();
+    freeze().unwrap();
+    // A repeat for the same cut finds the agent held, not busy.
+    f.planned("sched", "left-by-an-earlier-build", 61_000);
+    freeze().unwrap();
+}
+
+#[test]
+fn planned_runs_that_can_no_longer_start_do_not_hold_a_move() {
+    let f = Fixture::new("agent-move-leftover");
+    f.scheduled("sched");
+    f.schema();
+    f.planned("sched", "leftover", 1000);
+    f.store
+        .write(|tx| {
+            tx.execute("UPDATE flows SET owner='agent_a'", [])?;
+            // The next pass drops none of these while it lasts.
+            admission::set_draining(tx, true)
+        })
+        .unwrap();
+    let busy = |change: &str| {
+        let mut found = None;
+        f.store
+            .write(|tx| {
+                tx.execute_batch(change)?;
+                found = Some(crate::agent_move::cut_busy(tx, "agent_a", 1000)?);
+                Err::<(), _>(CoreError::Invalid("undo the change".into()))
+            })
+            .unwrap_err();
+        found.expect("the change was made")
+    };
+    assert!(busy("").is_some());
+    for change in [
+        "UPDATE flows SET state='disabled',disabled_by='operator:operator',disabled_reason='paused',disabled_at=1",
+        "UPDATE flows SET removed=1",
+        "UPDATE flows SET approved_version=NULL",
+        "UPDATE installs SET script='return 2;'",
+        "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES ('sched','{}','[]',1000)",
+        "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES ('agent_a','frozen','cut',NULL,1)",
+    ] {
+        assert_eq!(busy(change), None, "{change}");
+    }
 }
 
 #[test]

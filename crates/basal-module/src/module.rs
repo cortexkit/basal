@@ -263,6 +263,9 @@ impl Module {
             &runtime_config,
         )
         .map_err(|error| format!("recovering codemode runs: {error}"))?;
+        codemode
+            .supervisor()
+            .on_intake_panic(Arc::new(fatal.on_panic()));
         let rt = Runtime::new_staged(
             recovered,
             hosts.host.clone(),
@@ -372,6 +375,10 @@ struct DecisionApplier {
 }
 
 impl DecisionSink for DecisionApplier {
+    fn reader_panicked(&self, why: &str) {
+        self.fatal.raise(why);
+    }
+
     fn ack_pending(&self, path: &basal_host::DecisionPath) -> Result<bool, SinkError> {
         self.with_runtime(|rt| rt.decision_ack_pending(path))
     }

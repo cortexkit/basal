@@ -77,7 +77,7 @@ or enable operation is performed. A failed store read is an error frame.
 | --- | --- | --- | --- |
 | `event_reader` | `bus` | error | Immediately while the configured reader is disconnected or reports an error/restart. |
 | `flows_failing` | flow ID | warn / error | Enabled flow with at least 3 counted consecutive failures; any runtime auto-disable is error, even without 3 failed runs (rate saturation can disable a flow). Count is the failure streak, or 1 for an auto-disable without failures. |
-| `runs_overdue` | `deadline`, `deferred` | warn | Unfinished run at least 1 minute past its recorded deadline, or active deferred call at least 1 minute past `retry_not_before`; allows the normal engine sweep. |
+| `runs_overdue` | `deadline`, `deferred` | warn | Unfinished run at least 1 minute past its deadline, which moves by the time the computer slept, or active deferred call at least 1 minute past `retry_not_before`; allows the normal engine sweep. |
 | `reconcile_pending` | `runs`, `decisions` | warn | Reconcile run admitted at least 1 hour ago, or open decision card created at least 1 hour ago; avoids nagging during normal human response time. |
 | `grant_lost` | `disabled` | warn | Immediately for flows disabled with reason `grant_lost`. Count is disabled flows. |
 | `agent_move_frozen` | `freeze` | warn | An agent frozen for a move for at least 6 hours: its flows run nothing until the move is released or aborted. Samples name the agent and the cut. |
@@ -1150,7 +1150,9 @@ route to prefrontal for `flow.target_scope`:
 {"flow_id":"flow-id","version":1,"agent":"stable-agent-id","expires_at_ms":123456789}
 ```
 
-`expires_at_ms` is the asking run's absolute deadline. Core checks that the
+`expires_at_ms` is the asking run's absolute deadline, moved by the time the
+computer slept since the run started. A call that is sent again carries the
+deadline of that moment. Core checks that the
 version is approved and not revoked and that the agent belongs to its audience.
 It replies with `{ref, epoch, delegates, expires_at_ms}`, where the reply's
 expiry is the scope's actual lifetime. The scope is owned by core, carried by
@@ -1662,15 +1664,20 @@ before its request is read. `describe` declares ref kind `agent` and one store,
 "basal-flows/1"}, reads: ["basal-flows/1"]}`, the same format `prepare`
 names on each item.
 
-- **Source.** `busy` reports `run_active` for a live run, `reconcile_open`
+- **Source.** `busy` reports `run_active` for a live run or a planned run that
+  hasn't started yet, `reconcile_open`
   for an unsettled call outcome or open decision card, and `approval_open` for
   an install card still waiting for an answer (a version's approval can't
-  follow the move). The operator settles these on this computer first.
+  follow the move). The operator settles these on this computer first. A planned
+  run starts by itself within moments, unless basal is being drained: then the
+  move waits until the drain ends. A planned run left behind by a flow that is
+  disabled, removed, expired or unapproved doesn't count.
   `prepare` rechecks that and freezes the agent in one store transaction: its flows admit nothing, due schedule times pass
   unplanned (the schedule's `missed` policy settles them if the move is
   aborted), and matching events wait in the flow's backlog. The flows are
   encoded as a `basal-flows/1` stream (capped at 64 MiB; a larger agent is
-  refused `not_exportable`) and admitted through Engram's session door (the
+  refused `not_exportable`, and so is one whose stream basal can't read back:
+  both lift the freeze) and admitted through Engram's session door (the
   `session-door` internal service of the `engram` module, the only path an
   agent's data takes between computers).
   An agent with nothing here to carry (no flow, instance, `kv` entry, run
@@ -1707,6 +1714,14 @@ names on each item.
   `moved_flows_pending`. Moved runs keep their admission order, and runs
   admitted here afterwards come after them. A flow of the agent here that the
   incoming copy doesn't carry ends removed (`removed_by: "moved:replaced"`).
+  One case is different: the agent moved away while basal was off here, so basal
+  recorded no departure. Then `activate` leaves each flow of the agent that was
+  installed here from its own script and manifest and that the cut doesn't
+  carry: its versions, approval, schedule and enable state stay as they are, and
+  the next move takes it along. This holds for a cut with no basal item too. The
+  agent's unused instances and copies of templates and packages are replaced. If
+  one of its flows ran, stored data or waits on a card since, the cut is refused
+  `local_advanced`.
 - **Archive.** When Entorhinal saves the agent to an archive file, the source
   runs `busy`, `prepare` and `export` as for a move, then the archive form of
   `release` (`{refs, cutId, archive}`). Unlike a move's release, the flows'
@@ -1728,7 +1743,11 @@ names on each item.
   `import` stages as on a move. `activate` with the matching `sourceCutId`
   reopens the retained flows exactly as they were before the archive, with
   approvals intact and nothing waiting for approval, and clears the archived
-  mark. If they changed since the archive, it refuses `local_advanced`. On a
+  mark. If they changed since the archive, it refuses `local_advanced`. A
+  Catalog copy whose package was uninstalled during the archive ends at that
+  point with its `kv` state, even if the package was installed again. The import
+  reply counts it as `"catalog_copy": n`, or basal logs the warning if the
+  uninstall came after `import`. On a
   computer without that retained copy, `activate` writes the cut as on a move:
   approved flows arrive disabled by `move` and wait for this computer's
   approval. `abort` after `import` drops the staging only; the archived rows
@@ -1778,12 +1797,22 @@ unsupported. Exclude it from OS-level backups and the ENGRAM backup catalog.
 Back up the SQLite store using its supported backup procedure instead. A SQLite
 restore can leave the log missing, foreign, older or newer than the store. Basal
 then reinitializes the log once and marks previously live runs `history_lost`.
+It sees that the log is newer by a file the store doesn't know, or by a run whose
+number the store has yet to give out.
 A repeated boot must not advance the epoch again. A corrupt retained segment or
 broken link chain is a startup failure, not permission to discard evidence:
 preserve the files and investigate the operator diagnostic. `ck doctor` reports
 it as `run_log.damaged` and names the folder and the file. With basal stopped
 (`ck module stop basal`), move `run-log/` aside and keep it; the next start
 treats the log as missing.
+
+**After a restore, automations may do again what they did since the backup.** The
+restored store doesn't know which scheduled times and events were already handled
+after the backup was made, and basal can't work it out from the log. Such a run
+is a new one with new idempotency keys, so a service or file it writes to sees a
+second write, which can also overwrite a change made in between. Before you start
+basal on a restored store, consider what each automation has done since the
+backup.
 
 ### Resolving history_lost
 

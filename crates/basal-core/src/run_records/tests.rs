@@ -1227,6 +1227,7 @@ impl Registry {
             log_hwm: Lsn::default(),
             floor_synced: Lsn::default(),
             admissions: BTreeMap::new(),
+            next_run: None,
         }))
     }
 }
@@ -1645,11 +1646,15 @@ fn a_release_looks_only_at_the_awaited_calls_and_keeps_the_arrival_order() {
             .filter_map(|c| c.arrival.as_ref())
             .min_by_key(|a| a.arrival_seq)
             .map(|a| a.position);
+        let known = awaited
+            .iter()
+            .filter(|position| records.state().calls.contains_key(*position))
+            .count();
         CALLS_VISITED.with(|visited| visited.set(0));
         let outcome = records.release_next(1, &awaited).unwrap();
         let visited = CALLS_VISITED.with(std::cell::Cell::get);
         assert_eq!(outcome.map(|o| o.position), expected);
-        assert!(visited < awaited.len(), "{visited} calls for {awaited:?}");
+        assert_eq!(visited, known, "for {awaited:?}");
         let Some(position) = expected else {
             break;
         };
