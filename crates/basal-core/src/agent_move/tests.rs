@@ -533,6 +533,13 @@ fn an_older_cut_never_lowers_an_instances_lifetime_or_event_number() {
         numbers(&conn, incoming);
         let staged = staged_from(&conn, BACK);
         numbers(&conn, here);
+        // This computer still owed the creation run of its own lifetime. The
+        // incoming copy brings that lifetime's number, and its run is done.
+        conn.execute(
+            "INSERT INTO meta(key,value) VALUES('creation_missing:remind-at_0011223344556677',?1)",
+            [here.0.to_string()],
+        )
+        .unwrap();
         let t = tx(&mut conn);
         freeze(&t, AGENT, CUT, 1).unwrap().unwrap();
         release(&t, AGENT, CUT, "holder-b", 100).unwrap();
@@ -545,6 +552,7 @@ fn an_older_cut_never_lowers_an_instances_lifetime_or_event_number() {
             ),
             [kept]
         );
+        assert!(rows(&conn, "SELECT key FROM meta WHERE key LIKE 'creation_missing:%'").is_empty());
     }
 }
 

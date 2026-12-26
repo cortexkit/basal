@@ -1337,6 +1337,11 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
         [flow_id],
     )?;
     tx.execute("DELETE FROM template_instances WHERE flow_id=?1", [flow_id])?;
+    // The incoming copy can bring the same lifetime with its creation run done.
+    tx.execute(
+        "DELETE FROM meta WHERE key=?1",
+        [crate::templates::missing_creation_key(flow_id)],
+    )?;
     tx.execute(
         "DELETE FROM instance_revocations WHERE flow_id=?1",
         [flow_id],
@@ -2115,6 +2120,17 @@ pub(crate) fn lift_reissued(
         let now = jiff::Timestamp::from_millisecond(now_ms)
             .map_err(|e| CoreError::Invalid(e.to_string()))?;
         crate::schedule::table::disable(tx, flow_id, now)?;
+    }
+    Ok(())
+}
+
+/// Undoes the stop that a move gave a flow which the incoming copy didn't carry
+/// (`removed_by` is [`REPLACED`]), because the flow is started here again. A
+/// person's own stop stays.
+pub(crate) fn lift_replaced(tx: &Transaction, flow_id: &str) -> Result<()> {
+    let by = crate::install::flow(tx, flow_id)?.and_then(|flow| flow.disabled_by);
+    if by.as_deref() == Some(MOVE_ACTOR) {
+        crate::install::restore_enable_flag(tx, flow_id)?;
     }
     Ok(())
 }

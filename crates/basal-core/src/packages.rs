@@ -1117,11 +1117,15 @@ impl Runtime {
                 // core can resend the same generation once the registry answers.
                 Err(_) => return Err(refused(basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE)),
             }
-            let (previous, stored_values): (Option<u32>, Option<String>) = tx
+            // A move back can bring no copy of a package that ran here before.
+            // `removed_by` says so even if `removed` is 0: the stored row can be
+            // from a build that cleared only `removed` in an ensure, and left
+            // the flow stopped by the move.
+            let (previous, stored_values, replaced): (Option<u32>, Option<String>, bool) = tx
                 .query_row(
-                    "SELECT approved_version,params FROM flows WHERE flow_id=?1",
-                    [&id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "SELECT approved_version,params,removed_by IS ?2 FROM flows WHERE flow_id=?1",
+                    [id.as_str(), crate::agent_move::REPLACED],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?
                 .unwrap_or_default();
@@ -1150,7 +1154,8 @@ impl Runtime {
                 "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,persona_id,made_by,params)
                  VALUES (?1,?2,?3,?4,?5,?4,?6,?7,?8) ON CONFLICT(flow_id) DO UPDATE SET
                     approved_version=excluded.approved_version,params=excluded.params,
-                    first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at),removed=0,
+                    first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at),
+                    removed=0,removed_by=NULL,removed_at=NULL,
                     persona_id=COALESCE(excluded.persona_id, (SELECT p.persona_id FROM package_personas p
                         WHERE p.package=excluded.package AND p.version=excluded.approved_version
                           AND p.persona_id=flows.persona_id))",
@@ -1162,12 +1167,15 @@ impl Runtime {
             materialize_version(tx, &id, version, now)?;
             crate::attribution::flow_approved(tx, &id, false, now)?;
             crate::agent_move::lift_reissued(tx, &id, was_removed, now)?;
+            if replaced {
+                crate::agent_move::lift_replaced(tx, &id)?;
+            }
             // A same-version generation changes only ordering and removal.
             // In particular, a disabled schedule must not be reset by a resend.
             if previous != Some(version) {
+                let time = jiff::Timestamp::from_millisecond(now)
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
                 if let Some(spec) = manifest.trigger.schedule {
-                    let now = jiff::Timestamp::from_millisecond(self.config().clock.now_ms())
-                        .map_err(|e| CoreError::Invalid(e.to_string()))?;
                     schedule::table::approve_instance(
                         tx,
                         &ScheduledFlow {
@@ -1175,17 +1183,19 @@ impl Runtime {
                             version: u64::from(version),
                             spec,
                         },
-                        now,
+                        time,
                         &self.config().schedule,
                     )?;
-                    if install::is_disabled(tx, &id)? {
-                        schedule::table::disable(tx, &id, now)?;
-                    }
                 } else {
                     schedule::table::remove(tx, &id)?;
                 }
+                // Nothing checks for a permission that the old version lost.
+                crate::grant_loss::resume_under_new_approval(tx, &id, now)?;
+                if install::is_disabled(tx, &id)? {
+                    schedule::table::disable(tx, &id, time)?;
+                }
             }
-            if was_removed && !install::is_disabled(tx, &id)? {
+            if (was_removed || replaced) && !install::is_disabled(tx, &id)? {
                 // Removal pauses a schedule without disabling its flow. Resume
                 // after now, so time spent removed never becomes catch-up work.
                 let now = jiff::Timestamp::from_millisecond(self.config().clock.now_ms())

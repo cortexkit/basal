@@ -176,7 +176,19 @@ pub(crate) fn live_for(conn: &Connection, package: &str, agent: &str) -> Result<
     )?)
 }
 
+/// Reports that an instance which is over was the last use of its Catalog
+/// package by its agent. Call it once the instance no longer counts.
 pub(crate) fn clear_last_use(tx: &Transaction<'_>, flow: &str) -> Result<()> {
+    report_only_use(tx, flow, catalog_use::Change::Clear)
+}
+
+/// Reports that an instance which comes back is the first use of its Catalog
+/// package by its agent. Call it before the instance counts again.
+pub(crate) fn set_first_use(tx: &Transaction<'_>, flow: &str) -> Result<()> {
+    report_only_use(tx, flow, catalog_use::Change::Set)
+}
+
+fn report_only_use(tx: &Transaction<'_>, flow: &str, change: catalog_use::Change) -> Result<()> {
     let user: Option<(String, String)> = tx
         .query_row(
             "SELECT f.package,f.owner FROM flows f JOIN template_instances t USING(flow_id)
@@ -190,7 +202,7 @@ pub(crate) fn clear_last_use(tx: &Transaction<'_>, flow: &str) -> Result<()> {
         && !live_for(tx, &package, &agent)?
         && !crate::templates::ensured_live_for(tx, &package, &agent)?
     {
-        catalog_use::append(tx, catalog_use::Change::Clear, flow, &package, &agent)?;
+        catalog_use::append(tx, change, flow, &package, &agent)?;
     }
     Ok(())
 }

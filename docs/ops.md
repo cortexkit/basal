@@ -647,7 +647,7 @@ Params:
 ```json
 {"flow_id":"string"}
 ```
-The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause that Basal made and no longer checks; it cannot undo an operator or automatic disable. The answer `keep_disabled` on a `grant_lost` card is an operator disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
+The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause that Basal made and no longer checks; it cannot undo an operator or automatic disable. The answer `keep_disabled` on a `grant_lost` card is an operator disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. If a template instance still lacks its creation run because it came back while a person had it stopped, enabling it starts that run too: see [Creation runs](templates.md#creation-runs). A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
 If the flow's named persona pair is off, enabling is refused with
 `persona_off`, even for the operator and even if the flow has a different
 disable cause. A flow without a named persona is held only when its version
@@ -1617,8 +1617,9 @@ Basal module. Unanswered or negative checks back off from one second to a
 one-minute cap on the runtime clock; `yes`
 clears the lost-grant cause. The flow runs again only if no other lost grant,
 stopped restoration, retirement, or operator/owner disable remains. Removal or
-revocation stops polling, and so does a new version. When a Catalog copy starts
-to run a new version, the pause ends under the same conditions, without a check.
+revocation stops polling, and so does a new version. When an instance of a
+template or a copy of a package starts to run another version, the pause ends
+under the same conditions, without a check.
 Explicit enable clears the pause and permits the
 deferred call to retry; a fresh grant refusal can pause it again. Restoring
 access is an operator action outside basal, currently `ck-plexus-admin grant …`.
@@ -1631,7 +1632,8 @@ full UTC date and time, so refusals on different days are distinguishable.
 `check_now` schedules an immediate scoped diagnostic; `keep_disabled` stops
 polling for that grant, and the flow counts as switched off by the operator from then
 on: the stop moves with the agent, an update or an ensure keeps it, and only the
-operator's `flow.enable` lifts it. Expiry or silence applies neither choice and keeps
+operator's `flow.enable` lifts it. An answer that an earlier build took counts in the
+same way from the next start on. Expiry or silence applies neither choice and keeps
 background polling. Once the grant returns, basal marks the card stale and
 durably queues withdrawal on the card's raising provider (`consent.withdraw`),
 retrying while that provider is unavailable. An
@@ -1721,7 +1723,8 @@ names on each item.
   replacing a tombstone of the agent here. A template instance that was
   replaced and isn't in the cut can be started again with the same values. It
   then begins a new lifetime at once, or paused if a person had switched it
-  off. Against live flows of the agent
+  off. In the same way `flow.instance.ensure` brings back a copy of a package.
+  Against live flows of the agent
   here, such a cut is a fork: `diverged` answers `advanced` (it reads the
   cut only in that case, and answers `cut_not_ready` while it can't), and
   `import` refuses `local_advanced`. `activate` writes the flows in one transaction. A flow that was

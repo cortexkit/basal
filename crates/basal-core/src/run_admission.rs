@@ -477,7 +477,7 @@ impl RunAdmission {
             )?;
             if due
                 || InstanceEnds::due(&self.store, c, ctx.now_ms)?
-                || !InstanceEnds::stopped_too_early(&self.store, c, ctx.now_ms)?.is_empty()
+                || !InstanceEnds::ended_early(&self.store, c, ctx.now_ms)?.is_empty()
             {
                 return Ok((true, 0));
             }
@@ -508,6 +508,9 @@ impl RunAdmission {
             });
         }
         let report = self.batch(|tx| {
+            for flow in InstanceEnds::ended_early(&self.store, tx, ctx.now_ms)? {
+                crate::templates::undo_early_end(tx, &flow, ctx.now_ms)?;
+            }
             if InstanceEnds::due(&self.store, tx, ctx.now_ms)? {
                 crate::templates::expire_schedules(tx, ctx.now_ms)?;
             } else {
@@ -515,20 +518,13 @@ impl RunAdmission {
             }
             let mut report = TickReport::default();
             self.admit_planned(tx, &ctx, &mut report)?;
-            for flow in InstanceEnds::stopped_too_early(&self.store, tx, ctx.now_ms)? {
-                self.schedule_step(tx, &flow, &ctx, || {
-                    schedule::table::enable(tx, &flow, now)?;
-                    // The interval can count from a time that lies ahead, too.
-                    schedule::table::resume_from(tx, &flow, now)
-                })?;
-            }
             for flow in schedule::tick::flows_from_the_future(tx, now)? {
-                self.schedule_step(tx, &flow, &ctx, || {
+                schedule_step(tx, &flow, ctx.now_ms, || {
                     schedule::table::resume_from(tx, &flow, now)
                 })?;
             }
             for flow in schedule::tick::due_flows(tx, now)? {
-                let planned = self.schedule_step(tx, &flow, &ctx, || {
+                let planned = schedule_step(tx, &flow, ctx.now_ms, || {
                     schedule::tick::plan_flow_staged(tx, &flow, now, config)
                 })?;
                 report.planned.extend(planned.flatten());
@@ -541,29 +537,6 @@ impl RunAdmission {
             tracing::info!(flow_id = %fire.flow_id, due = %fire.due, "schedule fire coalesced");
         }
         Ok(report)
-    }
-
-    /// One change to one schedule. A stored schedule this build cannot use is
-    /// switched off and recorded, so that it stops none of the others.
-    fn schedule_step<T>(
-        &self,
-        tx: &Transaction<'_>,
-        flow: &str,
-        ctx: &AdmitContext,
-        step: impl FnOnce() -> Result<T>,
-    ) -> Result<Option<T>> {
-        match fire(tx, step) {
-            Ok(value) => Ok(Some(value)),
-            Err(error) if fire_error(&error) => {
-                tx.execute(
-                    "UPDATE schedules SET state='disabled',updated_at=?2 WHERE flow_id=?1",
-                    params![flow, ctx.now_ms],
-                )?;
-                fire_audit(tx, "schedule.corrupt", flow, "", &error, ctx.now_ms)?;
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
     }
 
     fn admit_planned(
@@ -680,6 +653,28 @@ impl RunAdmission {
             }
             Ok(admitted)
         })
+    }
+}
+
+/// One change to one schedule. A stored schedule this build cannot use is
+/// switched off and recorded, so that it stops none of the others.
+pub(crate) fn schedule_step<T>(
+    tx: &Transaction<'_>,
+    flow: &str,
+    now: i64,
+    step: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
+    match fire(tx, step) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if fire_error(&error) => {
+            tx.execute(
+                "UPDATE schedules SET state='disabled',updated_at=?2 WHERE flow_id=?1",
+                params![flow, now],
+            )?;
+            fire_audit(tx, "schedule.corrupt", flow, "", &error, now)?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 

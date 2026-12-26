@@ -884,6 +884,15 @@ fn catalog_templates_last_expiry_clears_use() {
             .count(),
         2
     );
+
+    // The clock ran ahead and is put right: only one of the two still lives.
+    let calls = || uses(&f).into_iter().map(|call| call.1).collect::<Vec<_>>();
+    clock.set(long["expires_at"].as_i64().unwrap() - 600_000);
+    tick();
+    assert_eq!(calls(), ["set", "clear", "set"]);
+    clock.set(long["expires_at"].as_i64().unwrap());
+    tick();
+    assert_eq!(calls(), ["set", "clear", "set", "clear"]);
 }
 
 #[test]

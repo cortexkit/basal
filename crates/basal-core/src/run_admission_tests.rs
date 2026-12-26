@@ -1013,7 +1013,7 @@ fn a_due_time_that_new_zone_rules_do_not_know_fires_once() {
 #[test]
 fn new_zone_rules_move_due_times_without_firing_or_losing_one() {
     let f = Fixture::new("new-zone-rules");
-    for flow in ["later", "passed", "fired", "owed", "replaced"] {
+    for flow in ["later", "passed", "fired", "owed", "replaced", "held"] {
         f.approve(flow, 1, 1, json!({"schedule":{"cron":"0 9 * * *"}}));
     }
     f.approve("interval", 1, 1, json!({"schedule":{"interval":"1h"}}));
@@ -1023,6 +1023,7 @@ fn new_zone_rules_move_due_times_without_firing_or_losing_one() {
     let evening = DAY + 9 * HOUR + 1000;
     let nine = Some(DAY + 9 * HOUR);
     by_older_rules(&f, "later", 2 * DAY + 10 * HOUR, nine, evening);
+    by_older_rules(&f, "held", 2 * DAY + 10 * HOUR, nine, evening);
     // The old rules expect today's at ten. By the new ones it has passed.
     by_older_rules(&f, "passed", DAY + 10 * HOUR, Some(10 * HOUR), 10 * HOUR);
     // The old rules fired today's at eight.
@@ -1039,6 +1040,11 @@ fn new_zone_rules_move_due_times_without_firing_or_losing_one() {
             tx.execute(
                 "UPDATE schedules SET anchor_ms=?1 WHERE flow_id='replaced'",
                 [eight + 1000],
+            )?;
+            tx.execute_batch(
+                "UPDATE flows SET owner='agent_a' WHERE flow_id='held';
+                 INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at)
+                     VALUES('agent_a','archived','cut','file',1);",
             )?;
             Ok(())
         })
@@ -1059,6 +1065,7 @@ fn new_zone_rules_move_due_times_without_firing_or_losing_one() {
     assert_eq!(due("owed"), eight);
     assert_eq!(due("replaced"), DAY + 9 * HOUR);
     assert_eq!(due("interval"), 2 * DAY, "real time has no zone");
+    assert_eq!(due("held"), 2 * DAY + 10 * HOUR, "a held agent's rows stay");
 
     by_older_rules(&f, "later", 2 * DAY + 10 * HOUR, None, evening);
     assert_eq!(follow("next"), 0, "each release is followed once");
