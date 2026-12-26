@@ -903,6 +903,7 @@ pub(crate) fn reconcile_copy_version(
         params![flow, target.hash.as_slice(), version, now],
     )?;
     catalog_copy_cards::arm_copy_schedule(tx, flow, prepared.manifest, now, schedule)?;
+    crate::grant_loss::resume_under_new_approval(tx, flow, now)?;
     enqueue_copy_changed(tx, flow, CopyState::Ensured(target.version), now)?;
     Ok(false)
 }

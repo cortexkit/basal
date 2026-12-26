@@ -374,6 +374,26 @@ pub(crate) fn clear(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
     Ok(())
 }
 
+/// Turns a flow on again when a new approval starts to serve it, if a lost
+/// permission is all that keeps it off. The checks for a lost permission end
+/// when another version is approved, so after them nothing would end the pause.
+/// If the permission is still missing, the first refused call pauses the flow
+/// again. The flow stays off if a person stopped it, or answered "Keep
+/// disabled" about the loss.
+pub(crate) fn resume_under_new_approval(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
+    let paused_by_loss: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND state='disabled'
+                AND disabled_by IN (?2,?3) AND disabled_reason='grant_lost' AND agent_retirement IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM flow_grant_losses WHERE flow_id=?1 AND state='stopped')",
+        params![flow_id, install::BASAL_ACTOR, install::CORE_ACTOR],
+        |r| r.get(0),
+    )?;
+    if paused_by_loss {
+        install::enable(tx, flow_id, now).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn has_polling(conn: &Connection, flow_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM flow_grant_losses WHERE flow_id=?1 AND state='polling')",

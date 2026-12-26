@@ -115,6 +115,17 @@ impl Paused {
         paused
     }
 
+    /// A copy that the Catalog install approved, and its install id.
+    fn approved_by_catalog() -> (Self, String) {
+        let mut install = String::new();
+        let paused = Self::new(bound_manifest(1), |f, _, _| {
+            let ensured = ensure(&f.module, ensure_params(1)).unwrap();
+            install = catalog_install_serving(&f.module, ensured["flow_id"].as_str().unwrap(), 1);
+            ensured
+        });
+        (paused, install)
+    }
+
     /// A copy that the person approved with a card, and its install id.
     fn approved_by_card() -> (Self, String) {
         let mut install = String::new();
@@ -166,12 +177,7 @@ fn state(flow: &str, by: Option<&str>, loss: &str) -> (String, Option<String>, S
 
 #[test]
 fn a_returned_permission_restarts_a_copy_that_the_catalog_install_approved() {
-    let mut install = String::new();
-    let paused = Paused::new(bound_manifest(1), |f, _, _| {
-        let ensured = ensure(&f.module, ensure_params(1)).unwrap();
-        install = catalog_install_serving(&f.module, ensured["flow_id"].as_str().unwrap(), 1);
-        ensured
-    });
+    let (paused, install) = Paused::approved_by_catalog();
     assert_eq!(paused.rt().poll_lost_grants().unwrap(), 1);
     assert_eq!(
         paused.asked(),
@@ -250,4 +256,78 @@ fn a_returned_permission_does_not_undo_a_persons_stop() {
         paused.state(),
         state("disabled", Some("operator:person"), "restored")
     );
+}
+
+/// The check for a lost permission ends when a new version serves, so the
+/// version itself has to turn the copy on again.
+#[test]
+fn a_new_version_restarts_a_copy_unless_a_person_stopped_it() {
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        None,
+        Person,
+        KeepDisabled,
+    }
+    for by_card in [false, true] {
+        for stop in [Stop::None, Stop::Person, Stop::KeepDisabled] {
+            // The Catalog install approves the first copy's update again. The
+            // second one's update asks for nothing new, so its card still counts.
+            let (paused, mut next) = if by_card {
+                let mut next = manifest(2);
+                next["changes"] = json!("Return another number.");
+                (Paused::approved_by_card().0, next)
+            } else {
+                (Paused::approved_by_catalog().0, bound_manifest(2))
+            };
+            next["trigger"]["schedule"]["interval"] = json!("2m");
+            let expected = match stop {
+                Stop::None => state("enabled", None, "cleared"),
+                Stop::Person => {
+                    paused
+                        .rt()
+                        .disable_flow(
+                            &paused.flow,
+                            &Actor::Operator("person".into()),
+                            "manual stop",
+                        )
+                        .unwrap();
+                    state("disabled", Some("operator:person"), "cleared")
+                }
+                Stop::KeepDisabled => {
+                    assert!(
+                        paused
+                            .rt()
+                            .stop_grant_polling(&paused.flow, "plexus", "g1")
+                            .unwrap()
+                    );
+                    state("disabled", Some("basal"), "stopped")
+                }
+            };
+            paused
+                .f
+                .generation(2, vec![paused.f.version(NAME, "2.0.0", next, "return 2;")]);
+            paused.f.apply().unwrap();
+            assert_eq!(paused.rt().poll_lost_grants().unwrap(), 0);
+            assert!(paused.asked().is_empty());
+
+            let (version, scheduled): (u32, bool) = paused
+                .rt()
+                .store()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT f.approved_version,s.version=2 AND s.state='active' FROM flows f JOIN schedules s USING(flow_id) WHERE f.flow_id=?1",
+                        [&paused.flow],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(version, 2, "by_card={by_card} {stop:?}");
+            assert_eq!(
+                scheduled,
+                expected.0 == "enabled",
+                "by_card={by_card} {stop:?}"
+            );
+            assert_eq!(paused.state(), expected, "by_card={by_card} {stop:?}");
+        }
+    }
 }
