@@ -488,6 +488,62 @@ fn catalog_fleet_key_wait_phone_vectors() {
 }
 
 #[test]
+fn a_moved_copy_shows_once_while_it_waits_for_a_key_and_when_that_ends() {
+    for (vault_state, served) in [("granted", true), ("ended", false)] {
+        let (f, peer, consent) = fixture();
+        publish(&f, 1);
+        let pending = ensure(&f.module, ensure_params(1)).unwrap();
+        filed(&f.module, &pending);
+        // The row a move leaves for a copy that nobody has approved here yet.
+        f.module
+            .rt
+            .store()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,owner,package,created_at,removed,removed_at)
+                     SELECT flow_id,agent_id,package,1,1,1 FROM catalog_copies",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let shown = || {
+            let reply = view(&f, "flow.overview", json!({"include_removed":true}));
+            let result = &reply["response"]["result"];
+            assert_eq!(result["removed_count"], 0);
+            result["flows"].as_array().unwrap().clone()
+        };
+        assert!(shown().is_empty(), "the card is still unanswered");
+
+        peer.answer(1, Some("approve"));
+        consent.poll_once().unwrap();
+        poll(&f, &peer, "pending");
+        let waiting = shown();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0]["flow_id"], pending["flow_id"]);
+        assert_eq!(waiting[0]["projected"], true);
+        assert_eq!(waiting[0]["waiting_on"], "keys");
+        assert_eq!(
+            waiting[0]["connect_needed"],
+            json!([connection(&peer, 1, "openai", &format!("{:032}", 1))])
+        );
+        assert_eq!(waiting[0]["allowed_actions"], json!([]));
+
+        f.module.rt.config().clock.advance(1000);
+        poll(&f, &peer, vault_state);
+        let ended = shown();
+        assert_eq!(ended.len(), 1);
+        if served {
+            assert_eq!(ended[0]["state"], "enabled");
+            assert!(ended[0].get("projected").is_none());
+        } else {
+            assert_eq!(ended[0]["install_decline_reason"], "keys_ended");
+            assert_eq!(ended[0]["allowed_actions"], json!([]));
+        }
+    }
+}
+
+#[test]
 fn catalog_fleet_connect_needed_phone_vectors() {
     let mut vectors = CopyVectors::default();
     let (f, peer, consent) = fixture();

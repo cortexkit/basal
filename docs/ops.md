@@ -757,6 +757,11 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   The list is empty for an archived agent's flows, whose changes are all
   refused with `agent_archived`. A move in progress doesn't shorten the list:
   the operations then refuse with the retryable `agent_moving`.
+- `projected`: true for a Catalog copy that doesn't run yet although its card was
+  approved, because it waits for a key (`waiting_on: "keys"`) or because the key
+  was declined (`install_decline_reason`). This includes a copy that moved here
+  from another computer. `allowed_actions` is empty then, and `flow.details`
+  answers `not_found`.
 - `trigger`: one plain line. Intervals render as `every 5 minutes`, cron as
   `cron */5 * * * *, Europe/Madrid` (UTC when no zone is given), one-shot
   template times as `at 2026-10-24 09:00:00 UTC`, and events as
