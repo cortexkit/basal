@@ -226,6 +226,11 @@ pub(crate) fn zones() -> &'static TimeZoneDatabase {
     DB.get_or_init(TimeZoneDatabase::bundled)
 }
 
+/// The release of the IANA data in [`zones`], such as `2026c`.
+pub(crate) fn zone_data_release() -> &'static str {
+    jiff_tzdb::VERSION.unwrap_or("unknown")
+}
+
 /// Looks a zone up by its exact canonical name. The database itself matches
 /// names case-insensitively; requiring the exact spelling keeps the name a
 /// card shows identical to the one the scheduler uses.

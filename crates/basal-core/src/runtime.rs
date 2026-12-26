@@ -547,11 +547,27 @@ impl Runtime {
             ));
         }
         crate::packages::catalog_copies::reconcile_schedules_at_startup(&rt)?;
+        rt.follow_zone_data()?;
         rt.attach_host();
         rt.flush_staged_live_refusals()?;
         rt.flush_refusals()?;
         rt.shared.ready.store(true, Ordering::Release);
         Ok(rt)
+    }
+
+    fn follow_zone_data(&self) -> Result<()> {
+        let now = jiff::Timestamp::from_millisecond(self.config.clock.now_ms())
+            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        let release = crate::schedule::spec::zone_data_release();
+        let moved = crate::schedule::table::follow_zone_data(self.store(), release, now)?;
+        if moved > 0 {
+            tracing::info!(
+                release,
+                moved,
+                "schedules follow the time zone rules of this version"
+            );
+        }
+        Ok(())
     }
 
     fn new_inner(

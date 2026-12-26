@@ -206,10 +206,10 @@ fn interval_next_after(
     Ok(timestamp_ms(anchor_ms + k * every))
 }
 
-/// The due times from `first` (itself a due time) up to `now`.
+/// The due times from `first` up to `now`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueScan {
-    /// How many due times lie in `[first, now]`. Exact unless
+    /// How many due times lie in `[first, now]`, with `first`. Exact unless
     /// `count_is_lower_bound`.
     pub count: u64,
     /// The scan stopped counting at the limit; `count` is that limit.
@@ -240,7 +240,9 @@ impl CompiledSchedule {
     /// Lists the due times in `[first, now]`, where `first` is a due time
     /// not after `now` (for an interval, one counted from the anchor, so the
     /// later ones follow from it by whole periods): how many, the newest `keep` (at least one), and the
-    /// next one after `now`. Counting a cron pattern walks every due time,
+    /// next one after `now`. A `first` that a cron pattern doesn't match counts
+    /// as well: it was worked out with an older release of the time zone rules,
+    /// and what was promised then is fired once. Counting a cron pattern walks every due time,
     /// so it stops at `count_limit` and reports the count as a lower bound;
     /// the newest due times and the next one are found directly and are
     /// exact either way.
@@ -315,14 +317,13 @@ impl CompiledSchedule {
                         _ => break,
                     }
                 }
-                let newest: Vec<Timestamp> = cron_newest_in(cron, tz, first, now, keep)?
-                    .into_iter()
-                    .collect();
-                if newest.is_empty() {
-                    return Err(DueError(format!(
-                        "{first} is not a due time of the pattern"
-                    )));
+                let mut newest = cron_newest_in(cron, tz, first, now, keep)?;
+                // With fewer than asked for, these are all that match, so only
+                // a `first` that doesn't match is missing.
+                if newest.len() < keep && newest.front() != Some(&first) {
+                    newest.push_front(first);
                 }
+                let newest = Vec::from(newest);
                 let next = cron_next_after(cron, tz, now)?;
                 Ok(DueScan {
                     count,
@@ -333,5 +334,34 @@ impl CompiledSchedule {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> Timestamp {
+        text.parse().unwrap()
+    }
+
+    /// The next due time was worked out for a country's winter time, and then
+    /// a new rule put the clock an hour ahead.
+    #[test]
+    fn a_due_time_from_older_zone_rules_counts_once() {
+        let daily = crate::schedule::spec::parse(r#"{"cron":"0 9 * * *","tz":"Europe/Madrid"}"#)
+            .unwrap();
+        let old = at("2026-07-01T08:00:00Z");
+        let (due, next) = (at("2026-07-02T07:00:00Z"), at("2026-07-03T07:00:00Z"));
+        let scan = daily.scan(old, at("2026-07-01T08:00:30Z"), 2, 100).unwrap();
+        assert_eq!((scan.count, scan.newest), (1, vec![old]));
+        assert_eq!(scan.next, Some(due));
+
+        let scan = daily.scan(old, at("2026-07-02T07:00:30Z"), 2, 100).unwrap();
+        assert_eq!((scan.count, scan.newest), (2, vec![old, due]));
+        assert_eq!(scan.next, Some(next));
+        // Asked for one, it is the newest one.
+        let scan = daily.scan(old, at("2026-07-02T07:00:30Z"), 1, 100).unwrap();
+        assert_eq!((scan.count, scan.newest), (2, vec![due]));
     }
 }

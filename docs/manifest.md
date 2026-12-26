@@ -357,7 +357,7 @@ and only queries may retry.
   | Field | Type | Default | Limits and meaning |
   |---|---|---|---|
   | `cron` | string | | A five-field pattern (minute granularity; no seconds or years field) that matches at least one date. |
-  | `tz` | string | `UTC` | With `cron` only: a canonical IANA zone name, spelt exactly (`Europe/Madrid`). A time in a spring-forward gap fires once at the transition; a time in a fall-back overlap fires once, at its first occurrence. |
+  | `tz` | string | `UTC` | With `cron` only: a canonical IANA zone name, spelt exactly (`Europe/Madrid`). A time in a spring-forward gap fires once at the transition; a time in a fall-back overlap fires once, at its first occurrence. The zone rules are part of Automations. When an update changes them, the next due time is worked out again at the start; one that passed while Automations was stopped still fires once. |
   | `interval` | duration | | `"60s"` to `"365d"`; due times are the approval instant (to the second) plus whole periods. |
   | `missed` | `"once"`, `"skip"` or `"each"` | `"once"` | What happens to due times that passed while basal was not ticking (asleep, stopped, or more than the grace period late): one catch-up fire, none, or one each. |
   | `each_cap` | integer | 3 | With `each` only: 1 to 10; the newest missed due times are kept. |
