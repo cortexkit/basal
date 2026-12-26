@@ -1616,7 +1616,7 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
     let changed = tx.execute("UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND removed=0 AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)", rusqlite::params![flow_id, now])?;
     if changed > 0 {
         crate::run_removal::capture(tx, flow_id, now)?;
-        crate::template_events::enqueue(tx, flow_id, "flow_instance_ended", now)?;
+        crate::template_events::enqueue_end(tx, flow_id, "flow_instance_ended", now)?;
         if !expired(tx, flow_id, now)? {
             crate::catalog_templates::clear_last_use(tx, flow_id)?;
         }
@@ -1725,7 +1725,7 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {
-        crate::template_events::enqueue(tx, &id, "flow_instance_expired", now)?;
+        crate::template_events::enqueue_end(tx, &id, "flow_instance_expired", now)?;
         tx.execute(
             "UPDATE template_instances SET expiry_notified=1 WHERE flow_id=?1",
             [&id],
@@ -1848,3 +1848,7 @@ pub(crate) fn effective_instance(
     }
     effective(manifest, values);
 }
+
+#[cfg(test)]
+#[path = "instance_lifetime_tests.rs"]
+mod lifetime_tests;

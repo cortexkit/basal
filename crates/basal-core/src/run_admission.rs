@@ -722,11 +722,11 @@ fn next_run_id(tx: &Transaction<'_>, store_id: &str) -> Result<(String, i64)> {
     Ok((format!("run-{store_id}-{n}-{random:016x}"), n))
 }
 
-fn fire_error(error: &CoreError) -> bool {
+pub(crate) fn fire_error(error: &CoreError) -> bool {
     matches!(error, CoreError::Corrupt(_) | CoreError::Invalid(_))
 }
 
-fn fire<T>(tx: &Transaction<'_>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn fire<T>(tx: &Transaction<'_>, f: impl FnOnce() -> Result<T>) -> Result<T> {
     tx.execute_batch("SAVEPOINT run_admission_fire")?;
     match f() {
         Ok(value) => {
@@ -740,7 +740,7 @@ fn fire<T>(tx: &Transaction<'_>, f: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
-fn fire_audit(
+pub(crate) fn fire_audit(
     tx: &Transaction<'_>,
     action: &str,
     flow: &str,

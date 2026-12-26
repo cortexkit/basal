@@ -280,7 +280,7 @@ An instance:
 - **runs as its creator:** every `$self` is the creator's `agent_id`;
 - **gets its grants with placeholders replaced** by the validated values, and is authorized against that effective manifest, so a file-watch instance reads its own path and nothing else under the template's roots;
 - **receives its values** as the activation input `params`, recorded with the run;
-- **expires** at `expires_at`: after that, no run is admitted, its schedule stops and events still waiting for it are discarded; core refuses its writes after `expires_at` too; an expired instance is kept, not deleted;
+- **expires** at `expires_at`: after that, no run is admitted, its schedule stops and events still waiting for it are discarded; core refuses its writes after `expires_at` too; an expired instance is kept, not deleted. An instance whose stored data can't be read ends in the same way, but without its `flow_instance_expired` event: Basal logs it and writes an `instance.corrupt` audit entry, and every other instance goes on;
 - **stays on the version it was created from.** If core revokes that version, the instance stops. Creating it again with the same values on a newer approved version moves it there and keeps its state, as long as the values fit the newer version's bounds. If they don't, the call is refused with `param_out_of_bounds` and the instance stays as it was.
 
 A persona supplies no values. `flow.instance.ensure` can turn on a template
@@ -368,7 +368,7 @@ Caller: prefrontal only; anyone else is refused with `not_permitted`. Request `{
                 "expires_at": 1793001600000, "seq": 3}]}
 ```
 
-It lists every template instance that hasn't ended, including expired ones that haven't been ended, with each instance's current `seq` (see the events below).
+It lists every template instance that hasn't ended, including expired ones that haven't been ended, with each instance's current `seq` (see the events below). One whose stored data can't be read is left out and logged.
 
 Each entry includes `params`, the instance's canonical, validated bound parameter
 object, including for expired instances. Core uses these values to resolve
