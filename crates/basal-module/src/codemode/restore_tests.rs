@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use subc_protocol::{BindIdentity, Principal};
 
+mod late_restore_tests;
+
 const NOW: i64 = 10_000;
 
 #[derive(Default)]

@@ -11,7 +11,7 @@ use basal_core::channel::{ChannelError, WorkerChannel, WorkerSource};
 use basal_core::codemode::admission::{self, Admission};
 use basal_core::codemode::supervisor::{Hold, Supervisor};
 use basal_core::codemode::{READ_ON, RESULT_NOT_KEPT, store};
-use basal_core::{Clock, CoreError, Store};
+use basal_core::{Clock, CoreError, RestoreHold, Store};
 use basal_host::Host;
 use cortexkit_role_tool_provider::call::ToolCallRequest;
 use cortexkit_role_tool_provider::result::MAX_MODEL_VISIBLE_BYTES;
@@ -658,27 +658,39 @@ impl Codemode {
         maintain_late(&self.store, &self.clock)
     }
 
-    fn head(&self, custodian: &str) -> Result<u64, ErrorBody> {
+    fn head(&self, custodian: &str, first_seq: i64) -> Result<u64, ErrorBody> {
         self.store.read(|conn| Ok(conn.query_row(
-            "SELECT MAX(COALESCE((SELECT MAX(seq) FROM codemode_late_results WHERE custodian=?1),0),COALESCE((SELECT MAX(through_seq) FROM codemode_late_acks WHERE custodian=?1),0))",
-            [custodian],read_late_sequence)?)).map_err(storage)
+            "SELECT MAX(
+                COALESCE((SELECT MAX(seq) FROM codemode_late_results WHERE custodian=?1 AND seq>=?2),0),
+                COALESCE((SELECT through_seq FROM codemode_late_acks WHERE custodian=?1 AND through_seq>=?2),0)
+             )",
+            rusqlite::params![custodian, first_seq],read_late_sequence)?)).map_err(storage)
     }
 
     fn late(&self, context: &crate::tool::Context, arguments: Value) -> Result<Value, ErrorBody> {
         let custodian = crate::tool::principal(&context.principal)?;
         let request: late_results::LateResultsRequest = serde_json::from_value(arguments)
             .map_err(|e| crate::tool::invalid("arguments", e.to_string()))?;
+        let floor = late_restore_floor(&self.store)?;
+        let first_seq = first_late_seq(floor);
+        if floor.is_some() {
+            // A refused pull must not publish a reply or age the copied feed.
+            let head = self.head(&custodian, first_seq)?;
+            late_results::check_since(&self.incarnation, head, request.since.as_ref())?;
+        }
         self.publish()?;
         {
             let _records = self.late_lock.lock().unwrap();
             maintain_late(&self.store, &self.clock)?;
         }
-        let head = self.head(&custodian)?;
-        late_results::check_since(&self.incarnation, head, request.since.as_ref())?;
+        if floor.is_none() {
+            let head = self.head(&custodian, first_seq)?;
+            late_results::check_since(&self.incarnation, head, request.since.as_ref())?;
+        }
         let limit = request.limit.unwrap_or(100).clamp(1, 1000) as usize;
         let since = request.since.map_or(0, |cursor| cursor.seq);
         let (rows, more) = self.store.read(|conn| {
-            let sql_since = sql_integer(since)?;
+            let sql_since = sql_integer(since)?.max(floor.unwrap_or(0));
             let sql_limit = i64::try_from(limit + 1)
                 .map_err(|_| CoreError::Invalid(format!("late result limit {limit} is too large")))?;
             // A backlog may exceed one maintenance batch. Do not return any
@@ -722,15 +734,19 @@ impl Codemode {
         let custodian = crate::tool::principal(&context.principal)?;
         let request: late_results::AckRequest = serde_json::from_value(arguments)
             .map_err(|e| crate::tool::invalid("arguments", e.to_string()))?;
+        let first_seq = first_late_seq(late_restore_floor(&self.store)?);
         late_results::check_since(
             &self.incarnation,
-            self.head(&custodian)?,
+            self.head(&custodian, first_seq)?,
             Some(&request.through),
         )?;
+        let through = sql_integer(request.through.seq).map_err(storage)?;
+        if through < first_seq {
+            return Ok(json!({}));
+        }
         self.store.write(|tx| {
-            let through = sql_integer(request.through.seq)?;
             tx.execute("INSERT INTO codemode_late_acks(custodian,through_seq) VALUES (?1,?2) ON CONFLICT(custodian) DO UPDATE SET through_seq=MAX(through_seq,excluded.through_seq)",rusqlite::params![custodian,through])?;
-            tx.execute("DELETE FROM codemode_late_results WHERE custodian=?1 AND seq<=?2",rusqlite::params![custodian,through])?;
+            tx.execute("DELETE FROM codemode_late_results WHERE custodian=?1 AND seq BETWEEN ?2 AND ?3",rusqlite::params![custodian,first_seq,through])?;
             Ok(())
         }).map_err(storage)?;
         Ok(json!({}))
@@ -1416,6 +1432,7 @@ fn publish_result(
     Settled { reply, outcome }: &Settled,
     record: Option<&CallRecord>,
 ) -> Result<(), ErrorBody> {
+    let first_seq = first_late_seq(late_restore_floor(store)?);
     let records = store.read(|conn| {
         let base = "SELECT carrier,call_key,scope,custodian FROM codemode_tool_calls WHERE run_id=?1 AND published=0
                     AND NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id=?1)";
@@ -1459,7 +1476,7 @@ fn publish_result(
                 rusqlite::params![custodian,serde_json::to_string(&entry).unwrap(),event_id,settled_at])?;
             if inserted != 0 {
                 basal_core::bus_outbox::enqueue_late_result_wake(tx, &custodian, &key, outcome, &event_id, settled_at)?;
-                trim_late(tx, &custodian, Some(&scope.owner), Some((&scope.scope_ref, scope.scope_epoch)))?;
+                trim_late(tx, &custodian, Some(&scope.owner), Some((&scope.scope_ref, scope.scope_epoch)), first_seq)?;
             }
             tx.execute("UPDATE codemode_tool_calls SET published=1 WHERE carrier=?1 AND call_key=?2",rusqlite::params![carrier,key])?;
             Ok(())
@@ -1488,19 +1505,37 @@ fn sql_integer(value: u64) -> Result<i64, CoreError> {
         .map_err(|_| CoreError::Invalid(format!("SQLite integer out of range: {value}")))
 }
 
+fn late_restore_floor(store: &Store) -> Result<Option<i64>, ErrorBody> {
+    match store.restore_hold() {
+        RestoreHold::Absent => Ok(None),
+        RestoreHold::Held(summary) => sql_integer(summary.old_rows_through.codemode_late_results)
+            .map(Some)
+            .map_err(storage),
+        RestoreHold::Invalid(reason) => Err(storage(CoreError::Invalid(reason.to_string()))),
+    }
+}
+
+fn first_late_seq(floor: Option<i64>) -> i64 {
+    // Restore validation guarantees room for a sequence above the floor.
+    floor.map_or(i64::MIN, |floor| floor + 1)
+}
+
 fn trim_late(
     tx: &rusqlite::Transaction<'_>,
     custodian: &str,
     owner: Option<&str>,
     scope: Option<(&str, u64)>,
+    first_seq: i64,
 ) -> Result<(), CoreError> {
     let expired = scope.is_none();
     let (reference, epoch) = scope.unzip();
     let epoch = epoch.map(sql_integer).transpose()?;
-    // Only this feed's affected partition can have crossed its inventory cap.
+    // Limit only the affected partition of the local feed. Copied rows are
+    // outside the cap and can only be removed by age retention.
     let mut trim = tx.prepare(
         "DELETE FROM codemode_late_results WHERE seq IN (
             SELECT seq FROM codemode_late_results WHERE custodian=?1 AND expired=?2
+              AND seq>=?7
               AND json_extract(entry,'$.owner') IS ?3
               AND (?2 OR (json_extract(entry,'$.ref')=?4 AND json_extract(entry,'$.scope_epoch')=?5))
             ORDER BY seq DESC LIMIT ?6 OFFSET 1000
@@ -1508,7 +1543,9 @@ fn trim_late(
     )?;
     let deleted = trim
         .query_map(
-            rusqlite::params![custodian, expired, owner, reference, epoch, LATE_BATCH],
+            rusqlite::params![
+                custodian, expired, owner, reference, epoch, LATE_BATCH, first_seq
+            ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1516,6 +1553,7 @@ fn trim_late(
 }
 
 fn maintain_late(store: &Store, clock: &Clock) -> Result<(), ErrorBody> {
+    let first_seq = first_late_seq(late_restore_floor(store)?);
     let cutoff = late_cutoff(clock);
     let due = store
         .read(|conn| {
@@ -1546,7 +1584,7 @@ fn maintain_late(store: &Store, clock: &Clock) -> Result<(), ErrorBody> {
                     .collect::<rusqlite::Result<_>>()?
             };
             for (custodian, owner) in affected {
-                trim_late(tx, &custodian, owner.as_deref(), None)?;
+                trim_late(tx, &custodian, owner.as_deref(), None, first_seq)?;
             }
             Ok(())
         })
@@ -1670,7 +1708,7 @@ mod tests {
                     let entry = late_results::LateEntry::new("result","reserved:prefrontal",session,7,"reserved:broca",event.clone(),event.clone(),100).with_result(json!(42));
                     tx.execute("INSERT INTO codemode_late_results(custodian,entry,event_id,settled_at) VALUES ('reserved:broca',?1,?2,100)",rusqlite::params![serde_json::to_string(&entry).unwrap(),event])?;
                 }
-                trim_late(tx, "reserved:broca", Some("reserved:prefrontal"), Some((session, 7)))?;
+                trim_late(tx, "reserved:broca", Some("reserved:prefrontal"), Some((session, 7)), i64::MIN)?;
             }
             Ok(())
         }).unwrap();
