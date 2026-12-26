@@ -1229,7 +1229,11 @@ fn entries(
             }
             if params.is_some() {
                 value["template"] = json!(package);
-                value["expires_at_ms"] = json!(expires_at);
+                if let Some(deadline) =
+                    expires_at.and_then(basal_core::templates::instance_deadline)
+                {
+                    value["expires_at_ms"] = json!(deadline);
+                }
                 if registered
                     && m.title.is_none()
                     && let Some(package) = &package

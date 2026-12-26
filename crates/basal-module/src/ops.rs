@@ -3225,7 +3225,7 @@ impl Module {
                         row["template"] = json!(package);
                         row["version"] = row["approved_version"].clone();
                         row["params"] = serde_json::from_str(&params).map_err(|e|CoreError::Corrupt(e.to_string()))?;
-                        row["expires_at"] = json!(expires_at);
+                        row["expires_at"] = json!(expires_at.and_then(basal_core::templates::instance_deadline));
                     }
                 }
                 row["grant_losses"] = json!(losses.remove(&flow_id).unwrap_or_default());
@@ -3811,6 +3811,10 @@ mod catalog_status_tests {
     use subc_protocol::scope::ScopeKind;
 
     pub(super) fn fixture(name: &str) -> (Module, std::path::PathBuf) {
+        fixture_with_config(name, Config::default())
+    }
+
+    pub(super) fn fixture_with_config(name: &str, runtime: Config) -> (Module, std::path::PathBuf) {
         let dir = basal_testkit::harness::scratch(name);
         let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
         pool.warm_spares = 0;
@@ -3819,7 +3823,7 @@ mod catalog_status_tests {
             ModuleConfig {
                 store_path: dir.join("store.db"),
                 durability: Durability::throwaway(),
-                runtime: Config::default(),
+                runtime,
                 pool,
                 engine: Default::default(),
                 dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry-run")),
@@ -4209,6 +4213,134 @@ mod catalog_status_tests {
             check_vector(name, &bytes);
         }
         check_vector("SHA256SUMS", &checksums);
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod instance_read_projection_tests {
+    use super::*;
+    use basal_core::{Clock, Config};
+    use rusqlite::params;
+
+    const NOW: i64 = 1_777_593_600_000;
+    const DATED_END: i64 = NOW + 3_600_000;
+    const BOUND: i64 = i64::MAX;
+
+    fn fixture(name: &str) -> (Module, std::path::PathBuf) {
+        let (module, dir) = super::catalog_status_tests::fixture_with_config(
+            name,
+            Config {
+                clock: Clock::manual(NOW),
+                ..Config::default()
+            },
+        );
+        for (flow_id, package, lifetime, end) in [
+            ("ongoing", "ongoing-watch", "until_stopped", BOUND),
+            ("dated", "dated-watch", "1d", DATED_END),
+        ] {
+            let manifest = json!({
+                "id":package,"version":1,"purpose":"Test deadline projections",
+                "explanation":"Show the end of a template copy only when it has a deadline.",
+                "trigger":{"events":[{"module":"plexus","name":"pull_request_review","version":1}]},
+                "params":{"note":{"type":"string","max_bytes":100}},
+                "template":{"max_per_agent":2,"max_lifetime":lifetime},
+            });
+            module
+                .rt
+                .register_package("return params.note;", &manifest.to_string())
+                .unwrap();
+            module
+                .rt
+                .store()
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO flows(flow_id,created_at,owner,package,approved_version)
+                         VALUES(?1,?2,'SYNAPSE',?3,1)",
+                        params![flow_id, NOW, package],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version)
+                         VALUES(?1,'{\"note\":\"test\"}','[]',?2,1)",
+                        params![flow_id, end],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        (module, dir)
+    }
+
+    fn row<'a>(rows: &'a Value, flow_id: &str) -> &'a Value {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["flow_id"] == flow_id)
+            .unwrap()
+    }
+
+    fn assert_no_bound(reply: &Value) {
+        assert!(!reply.to_string().contains(&BOUND.to_string()), "{reply}");
+    }
+
+    #[test]
+    fn list_and_live_snapshot_use_null_for_ongoing_copies() {
+        let (module, dir) = fixture("instance-read-projections");
+        for (caller, method, field) in [
+            (Caller::Operator, "flow.list", "flows"),
+            (Caller::Core, "flow.instance.live", "instances"),
+        ] {
+            let reply = module.handle(&caller, method, json!({})).unwrap();
+            let ongoing = row(&reply[field], "ongoing");
+            assert_eq!(ongoing.get("expires_at"), Some(&Value::Null), "{method}");
+            assert_eq!(row(&reply[field], "dated")["expires_at"], DATED_END);
+            assert_no_bound(&reply);
+        }
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn app_rows_omit_the_ongoing_deadline() {
+        let (module, dir) = fixture("instance-app-projection");
+        let reply = module
+            .handle(&Caller::Operator, "flow.overview", json!({}))
+            .unwrap();
+        let ongoing = row(&reply["flows"], "ongoing");
+        assert_eq!(ongoing["template"], "ongoing-watch");
+        assert_eq!(ongoing.get("expires_at_ms"), None);
+        assert_eq!(row(&reply["flows"], "dated")["expires_at_ms"], DATED_END);
+        assert_no_bound(&reply);
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ongoing_copy_can_be_previewed_but_the_handler_still_requires_a_duration() {
+        let (module, dir) = fixture("instance-preview-projection");
+        let reply = module
+            .handle(
+                &Caller::Operator,
+                "flow.dry_run",
+                json!({"flow_id":"ongoing"}),
+            )
+            .unwrap();
+        assert_eq!(reply["flow_id"], "ongoing");
+        assert_no_bound(&reply);
+
+        let error = module
+            .handle(
+                &Caller::Operator,
+                "flow.instantiate",
+                json!({"template":"ongoing-watch","agent_id":"SYNAPSE","params":{"note":"test"}}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert!(
+            error.message.contains("missing field `expires_in`"),
+            "{error}"
+        );
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }
