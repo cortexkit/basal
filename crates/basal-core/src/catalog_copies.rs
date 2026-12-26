@@ -1205,7 +1205,7 @@ fn ensure_copy(
             manifest,
             &target.op_kinds,
             target.has_connect_refs,
-            crate::persona::persona_grants_bound,
+            crate::persona::catalog_install_bound,
         )?
     {
         return Err(not_covered(reason));

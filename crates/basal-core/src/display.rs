@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 
 use basal_host::catalog::AgentProfile;
+use jiff::tz::TimeZone;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -283,6 +284,19 @@ pub struct Name {
     pub parts: Vec<Part>,
 }
 
+impl Name {
+    /// The name with its times in `zone`, as a decision card shows them.
+    fn text_in(&self, zone: &TimeZone) -> String {
+        self.parts
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => text.clone(),
+                Part::Time { time_ms } => crate::decisions::clock(*time_ms, zone),
+            })
+            .collect()
+    }
+}
+
 /// One piece of a [`Name`]: serialized as `{"text": …}` or `{"time_ms": …}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Part {
@@ -398,12 +412,30 @@ pub fn approved_source(
 /// stored one gives the words, or else the newest one that the flow has run: a
 /// flow that moved here brings that along, also if its package isn't installed
 /// here. `None` when none can be read. Without `agent_name`, a pattern that names
-/// the agent doesn't fit.
+/// the agent doesn't fit. Times are in UTC.
 pub(crate) fn stored_name(
     conn: &rusqlite::Connection,
     flow_id: &str,
     agent_name: Option<&str>,
 ) -> crate::Result<Option<String>> {
+    Ok(stored(conn, flow_id, agent_name)?.map(|name| name.text))
+}
+
+/// [`stored_name`] with its times in `zone`.
+pub(crate) fn stored_name_in(
+    conn: &rusqlite::Connection,
+    flow_id: &str,
+    agent_name: Option<&str>,
+    zone: &TimeZone,
+) -> crate::Result<Option<String>> {
+    Ok(stored(conn, flow_id, agent_name)?.map(|name| name.text_in(zone)))
+}
+
+fn stored(
+    conn: &rusqlite::Connection,
+    flow_id: &str,
+    agent_name: Option<&str>,
+) -> crate::Result<Option<Name>> {
     let row: Option<(Option<String>, Option<String>, Option<u32>)> = conn
         .query_row(
             &format!(
@@ -459,9 +491,13 @@ pub(crate) fn stored_name(
         .and_then(|p| serde_json::from_str(&p).ok())
         .unwrap_or(Value::Null);
     Ok(render_name(&manifest, &params, agent_name)
-        .map(|name| name.text)
-        .or(manifest.title)
-        .filter(|name| !name.is_empty()))
+        .or_else(|| {
+            manifest.title.map(|title| Name {
+                text: title.clone(),
+                parts: vec![Part::Text(title)],
+            })
+        })
+        .filter(|name| !name.text.is_empty()))
 }
 
 /// A rendered piece with its UTC text, which is what `text` is built from.

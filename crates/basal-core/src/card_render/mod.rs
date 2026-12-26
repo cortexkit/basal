@@ -4,6 +4,7 @@
 mod fact_text;
 mod facts;
 mod flow_view;
+mod growth;
 mod structure;
 mod templates;
 mod words;
@@ -252,6 +253,12 @@ pub fn growth_text(kind: &str, item: &str, catalog: &[Value]) -> Option<String> 
     }
     let (module, op) = item.split_once('.')?;
     words::operation_text(catalog, module, op, GROWTH_TEXT_MAX_CHARS)
+}
+
+/// The fact on the card for a copy's update that names one new permission, given
+/// as the `kind` and `item` of the comparison with the approved version.
+pub fn growth_fact(kind: &str, item: &str, catalog: &[Value]) -> Value {
+    json!({"label":"Permissions","value":growth::sentence(kind, item, catalog)})
 }
 
 /// Typed grant facts for the compact catalog install review. This reads the

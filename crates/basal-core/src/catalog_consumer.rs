@@ -257,13 +257,39 @@ impl StoredGrants {
     }
 }
 
-/// A retained version can cover a pinned run while its package is installed.
-/// New approvals must select the active version before calling this check.
+/// The version's manifest if installing its package also approves a copy that
+/// starts with it now, or changes to it. Select the active version before this.
 pub(crate) fn catalog_install_approval(
     conn: &Connection,
     package: &str,
     version: u32,
     hash: &[u8],
+) -> crate::Result<Option<Manifest>> {
+    install_approval(conn, package, version, hash, |manifest, kinds| {
+        crate::persona::persona_bound(manifest, kinds)?;
+        crate::persona::catalog_install_bound(manifest, kinds)
+    })
+}
+
+/// Whether a run may go on under the older version that its copy was approved
+/// with, while the package is installed. An earlier build also covered changes
+/// outside Agent Coordination; what it approved stands until the run ends.
+pub(crate) fn catalog_install_covers_run(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    hash: &[u8],
+) -> crate::Result<bool> {
+    let approval = install_approval(conn, package, version, hash, crate::persona::persona_bound)?;
+    Ok(approval.is_some())
+}
+
+fn install_approval(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    hash: &[u8],
+    check_bound: impl FnOnce(&Manifest, &OpKinds) -> Result<(), BoundViolation>,
 ) -> crate::Result<Option<Manifest>> {
     let stored: Option<(String, String)> = conn.query_row(
         "SELECT manifest,op_kinds FROM catalog_installs i
@@ -285,7 +311,7 @@ pub(crate) fn catalog_install_approval(
         &manifest,
         &kinds,
         false,
-        crate::persona::persona_bound,
+        check_bound,
     )?;
     Ok(reason.is_none().then_some(manifest))
 }

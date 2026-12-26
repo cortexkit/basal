@@ -4256,6 +4256,12 @@ fn a_program_goes_on_when_no_person_answers() {
         let error: Value = serde_json::from_str(delivery.value.as_str()).unwrap();
         assert_eq!(error["code"], code);
         assert_eq!(error["outcome"], outcome.as_str());
+        assert!(
+            error["message"].as_str().unwrap().contains(
+                "a program may wait for people for 10 minutes altogether, and they are used up"
+            ),
+            "{error}"
+        );
         assert!(f.supervisor.holds("r").is_empty());
 
         // The rest of the program works as before.

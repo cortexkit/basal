@@ -189,6 +189,33 @@ pub(crate) fn persona_grants_bound(
     Ok(())
 }
 
+/// What the person's approval of a Catalog installation covers for one copy:
+/// grants within [`persona_grants_bound`], and no change outside Agent
+/// Coordination. A copy with any other op that changes something needs a card
+/// of its own, as one that reaches a website or a file does.
+pub(crate) fn catalog_install_bound(
+    manifest: &Manifest,
+    kinds: &OpKinds,
+) -> Result<(), BoundViolation> {
+    persona_grants_bound(manifest, kinds)?;
+    let acts_elsewhere = manifest.ops.iter().any(|op| {
+        op.module != basal_host::core_identity::CORE_MODULE
+            && matches!(
+                kinds.get(&(op.module.clone(), op.op.clone())),
+                Some(OpObservation::Resolved {
+                    kind: OpKind::Mutate,
+                    ..
+                })
+            )
+    });
+    if acts_elsewhere {
+        return Err(BoundViolation {
+            code: "bound_op_mutates",
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "persona_tests.rs"]
 mod tests;

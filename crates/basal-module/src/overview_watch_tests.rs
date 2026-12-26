@@ -935,7 +935,7 @@ fn a_card_calls_a_copy_what_the_list_calls_it() {
             .unwrap();
         (
             row["name"]["text"].as_str().unwrap().to_owned(),
-            rt.shown_flow_name(flow).unwrap(),
+            rt.shown_flow_name(flow, &jiff::tz::TimeZone::UTC).unwrap(),
         )
     };
     let both = |name: &str| (name.to_owned(), name.to_owned());

@@ -184,6 +184,46 @@ fn catalog_install_approval_gate_allows_retained_bound_run() {
     });
 }
 
+/// The released version also covered copies that change something in another
+/// module. A run that it left under way still ends, or its flow would wait for it.
+#[test]
+fn a_retained_run_goes_on_under_an_approval_that_a_new_copy_would_not_get() {
+    use crate::run_driver::Gate;
+    with_retained_catalog_install_run(|rt, run| {
+        let hash: Vec<u8> = rt
+            .store()
+            .write(|tx| {
+                let changed = tx.execute(
+                    r#"UPDATE catalog_installs SET
+                         manifest=json_set(manifest,'$.ops',json('[{"module":"mock","op":"send"}]')),
+                         op_kinds='[{"module":"mock","op":"send","kind":"mutate"}]'
+                       WHERE version=1"#,
+                    [],
+                )?;
+                assert_eq!(changed, 1);
+                Ok(tx.query_row(
+                    "SELECT code_hash FROM catalog_installs WHERE version=1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(matches!(retained_catalog_install_gate(rt, run), Gate::Open));
+        let anew = rt
+            .store()
+            .read(|c| {
+                crate::catalog_consumer::catalog_install_approval(
+                    c,
+                    "example--flow-timer",
+                    1,
+                    &hash,
+                )
+            })
+            .unwrap();
+        assert!(anew.is_none());
+    });
+}
+
 #[test]
 fn catalog_install_approval_gate_refuses_revoked_retained_run() {
     use crate::run_driver::Gate;

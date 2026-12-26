@@ -747,7 +747,11 @@ impl Module {
             "package.catalog_status" => self.op_package_catalog_status(caller, params),
             "catalog_consumer.check" => self.op_catalog_consumer(caller, params, false),
             "catalog_consumer.prefetch" => self.op_catalog_consumer(caller, params, true),
-            "flow.instantiate" => self.op_instantiate(caller, params),
+            "flow.instantiate" => {
+                return self
+                    .handle_instantiate(caller, params)
+                    .map(|(reply, _)| reply);
+            }
             "flow.instance.end" => self.op_end_instance(caller, params),
             "flow.instance.live" => self.op_live_instances(caller, params),
             "events_get" => self.op_events_get(caller, params),
@@ -928,7 +932,19 @@ impl Module {
         }
     }
 
-    fn op_instantiate(&self, caller: &Caller, params: Value) -> OpResult {
+    /// The reply of `flow.instantiate`, and whether the call extended a live
+    /// instance without its setup, which only the tool's text says.
+    pub(crate) fn handle_instantiate(
+        &self,
+        caller: &Caller,
+        params: Value,
+    ) -> Result<(Value, bool), OpError> {
+        let result = self.op_instantiate(caller, params);
+        trace_refusal(caller, "flow.instantiate", &result);
+        result
+    }
+
+    fn op_instantiate(&self, caller: &Caller, params: Value) -> Result<(Value, bool), OpError> {
         if !matches!(
             caller,
             Caller::Operator | Caller::Core | Caller::Agent { .. }
@@ -2321,11 +2337,8 @@ impl InstallFiler {
                     }
                 };
                 if let (Some(growth), Some(facts)) = (growth, params["facts"].as_array_mut()) {
-                    facts.extend(growth.into_iter().map(|change| {
-                        json!({
-                            "label": "Permission growth",
-                            "value": format!("{}: {}", change.kind.replace('_', " "), change.item),
-                        })
+                    facts.extend(growth.iter().map(|change| {
+                        card_render::growth_fact(&change.kind, &change.item, &catalog)
                     }));
                 }
                 if !self

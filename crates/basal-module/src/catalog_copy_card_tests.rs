@@ -1017,6 +1017,32 @@ fn catalog_install_approval_keeps_cards_for_net_secrets_and_other_audiences() {
 }
 
 #[test]
+fn a_copy_that_changes_something_in_another_module_needs_its_own_card() {
+    for (op, covered) in [("echo", true), ("post", false)] {
+        let f = Fixture::new();
+        let mut m = bound_manifest(1);
+        m["ops"] = json!([{"module":"mock","op":op}]);
+        install(&f, m, "return 1;");
+        if !covered {
+            let refusal = ensure(&f.module, require_covered_params(1)).unwrap_err();
+            assert_eq!(refusal.code, "catalog_copy_not_covered");
+            assert_eq!(refusal.detail.unwrap()["reason"], "bound");
+        }
+        let reply = ensure(&f.module, ensure_params(1)).unwrap();
+        assert_eq!(
+            reply["state"],
+            if covered { "ensured" } else { "pending" },
+            "{op}"
+        );
+        assert_eq!(
+            count(&f.module, "catalog_copy_cards"),
+            i64::from(!covered),
+            "{op}"
+        );
+    }
+}
+
+#[test]
 fn catalog_install_approval_supersedes_a_pending_card_on_new_ensure() {
     let f = Fixture::new();
     let mut m = bound_manifest(1);

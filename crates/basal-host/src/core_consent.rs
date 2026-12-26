@@ -424,7 +424,7 @@ pub(crate) fn decision_request_for_provider(
         })
         .collect();
     let flow_decision = flow_decision_body(card);
-    let facts = decision_facts(&flow_decision);
+    let facts = decision_facts(&flow_decision, &card.time_zone);
     if let Some(problem) = facts_problem(&facts) {
         return refused(problem);
     }
@@ -583,14 +583,14 @@ pub fn flow_decision_body(card: &DecisionCard) -> Value {
 }
 
 /// Plain-text facts for display on the phone, derived only from the typed body.
-fn decision_facts(body: &Value) -> Vec<Value> {
+fn decision_facts(body: &Value, zone: &jiff::tz::TimeZone) -> Vec<Value> {
     let mut facts = Vec::with_capacity(DECISION_FACTS_MAX_COUNT);
     match body["decision"].as_str() {
         Some("reconcile") => {
             push_fact(
                 &mut facts,
                 "Run",
-                format_fact_time(body["run_admitted_at_ms"].as_i64()),
+                format_fact_time(body["run_admitted_at_ms"].as_i64(), zone),
             );
             push_fact(&mut facts, "Step", body["step"].as_str().map(str::to_owned));
             let call = body["op"]
@@ -608,7 +608,7 @@ fn decision_facts(body: &Value) -> Vec<Value> {
             push_fact(
                 &mut facts,
                 "Disabled at",
-                format_fact_time(body["disabled_at_ms"].as_i64()),
+                format_fact_time(body["disabled_at_ms"].as_i64(), zone),
             );
             let why = body["disabled_reason"]
                 .as_str()
@@ -644,7 +644,7 @@ fn decision_facts(body: &Value) -> Vec<Value> {
             push_fact(
                 &mut facts,
                 "Refused at",
-                format_fact_time(body["refused_at_ms"].as_i64()),
+                format_fact_time(body["refused_at_ms"].as_i64(), zone),
             );
         }
         _ => {}
@@ -705,14 +705,8 @@ fn facts_problem(facts: &[Value]) -> Option<&'static str> {
     None
 }
 
-fn format_fact_time(ms: Option<i64>) -> Option<String> {
-    let timestamp = jiff::Timestamp::from_millisecond(ms?).ok()?;
-    Some(
-        timestamp
-            .to_zoned(jiff::tz::TimeZone::UTC)
-            .strftime("%Y-%m-%d %H:%M UTC")
-            .to_string(),
-    )
+fn format_fact_time(ms: Option<i64>, zone: &jiff::tz::TimeZone) -> Option<String> {
+    crate::consent::card_time(ms?, zone)
 }
 
 fn format_window(ms: u64) -> String {

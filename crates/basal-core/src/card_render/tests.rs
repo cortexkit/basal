@@ -1606,3 +1606,23 @@ fn a_projects_bound_reads_as_the_persons_projects() {
         "A repository under ~/Work"
     );
 }
+
+#[test]
+fn a_templates_event_filter_says_that_it_is_set_for_each_copy() {
+    let manifest = include_str!("../../../../templates/github-repo-events/manifest.json");
+    let card = package(&input(manifest, &[provider(true)])).unwrap();
+    let triggers: Vec<_> = card["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|fact| fact["label"] == "Event trigger")
+        .map(|fact| fact["value"].as_str().unwrap())
+        .collect();
+    assert!(!triggers.is_empty());
+    for trigger in triggers {
+        assert!(
+            trigger.ends_with("runs only when repo (set for each copy)"),
+            "{trigger}"
+        );
+    }
+}

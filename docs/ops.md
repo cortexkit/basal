@@ -1719,6 +1719,15 @@ a closed one keeps its id as history. Withdrawals and answer cursors on the
 legacy path are dropped. The store then refuses any path other than
 `consent:<provider>` on decision cards, withdrawals and answer cursors.
 
+A card's title, prompt and facts show times in the computer's time zone, with the
+zone's short name or its offset (`2026-12-26 18:00 CET`), found as for a `tz`
+setting's `local` default; without one they are in UTC and say `UTC`. The times in
+the typed body stay milliseconds since the Unix epoch. The `no_answer` line of a
+reconciliation card says that the run ends after a day and that the automation's
+next run may do the same step again. For a run that comes only once it says only
+that the run ends: a run at one set time, and one of a template instance that
+starts on events alone, because it may wait for a single event such as a merge.
+
 The decision body remains core's validated v2 body;
 cingulate checks the envelope but stores that body opaquely. Flow decisions
 cannot use `consent.report_execution` under the requester contract, so basal

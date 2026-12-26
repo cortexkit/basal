@@ -1369,6 +1369,23 @@ fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bo
     )?)
 }
 
+/// Whether the creation run of the instance's current lifetime was admitted on
+/// this computer. The record of a trigger outlives its run.
+fn creation_admitted(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
+    let incarnation: i64 = conn.query_row(
+        "SELECT incarnation FROM template_instances WHERE flow_id=?1",
+        [flow],
+        |r| r.get(0),
+    )?;
+    let trigger = crate::run_admission::creation_trigger(incarnation);
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2)
+             OR EXISTS(SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?3)",
+        rusqlite::params![flow, trigger, crate::admission::trigger_key(flow, &trigger)],
+        |r| r.get(0),
+    )?)
+}
+
 fn creation_refused(
     tx: &rusqlite::Transaction<'_>,
     flow: &str,
@@ -1433,8 +1450,11 @@ impl crate::Runtime {
             expires_in,
             crate::packages::InstanceMaker::Agent { agent_id: agent },
         )
+        .map(|(reply, _)| reply)
     }
 
+    /// The reply, and whether the call extended a live instance whose creation
+    /// run was started before. The second is only for the `flow` tool's text.
     pub fn instantiate_selected(
         &self,
         requested_template: &str,
@@ -1443,7 +1463,7 @@ impl crate::Runtime {
         values: &Value,
         expires_in: &str,
         maker: crate::packages::InstanceMaker<'_>,
-    ) -> Result<Value, TemplateError> {
+    ) -> Result<(Value, bool), TemplateError> {
         self.instantiate_or_resume(
             requested_template,
             version,
@@ -1484,7 +1504,7 @@ impl crate::Runtime {
         expires_in: Option<&str>,
         maker: crate::packages::InstanceMaker<'_>,
         waiting: Option<&crate::agent_move::waiting::Waiting>,
-    ) -> Result<Value, TemplateError> {
+    ) -> Result<(Value, bool), TemplateError> {
         use crate::{agent_retirement as identity, catalog_consumer, catalog_templates, packages};
         use rusqlite::{OptionalExtension, params};
         let made_by = maker.stored();
@@ -1667,6 +1687,7 @@ impl crate::Runtime {
         })();
         let mut refusal = None;
         let mut creation = None;
+        let mut setup_kept = false;
         let mut left_over = Vec::new();
         let mut reply = identity::write(
             self,
@@ -1904,6 +1925,8 @@ impl crate::Runtime {
                          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         params![missing_creation_key(&id), id],
                     )?;
+                } else if has_creation {
+                    setup_kept = creation_admitted(tx, &id)?;
                 }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
                 let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
@@ -1928,7 +1951,7 @@ impl crate::Runtime {
         if moved_to.is_some() {
             reply["moved_from"] = json!(requested_template);
         }
-        Ok(reply)
+        Ok((reply, setup_kept))
     }
 
     /// Gives the copy of `package` that Agent Coordination keeps for `agent` the
