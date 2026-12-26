@@ -359,6 +359,13 @@ ends; the next flow attempt uses a new `install_id`. Basal does not retry
 interactive filing in the background. Secret cleanup is pinned to the old id,
 so it cannot affect a later attempt.
 
+An approved install whose keys are still missing waits until the vault reports
+them granted. Only an answer of the vault can end that wait: `ended`, or
+`pending` once the key approvals' deadline has passed. While the vault is locked
+or can't be reached, Basal asks again with growing delays, also after the
+deadline. After Basal's start or a long sleep, a `pending` is read again for
+five more minutes, because a grant from another computer can still be on its way.
+
 Secret cleanup is durable best-effort work in the outbox. A declined,
 expired, rejected or stale pending install card enqueues a version-specific
 `claustrum secret.revoke_flow_grants {flow_install_id,flow_version}` in the same
