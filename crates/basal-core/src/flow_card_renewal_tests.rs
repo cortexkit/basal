@@ -470,3 +470,63 @@ fn a_card_that_approvals_has_forgotten_is_asked_for_again() {
         assert_eq!(to_file(rt), [dedup_key(1, 2)]);
     }
 }
+
+/// The first card after a move is filed by the worker for moved flows, the next
+/// one by the worker for expired cards. Only one of them asks at any time.
+#[test]
+fn the_expired_card_of_a_moved_version_is_asked_for_by_one_worker_only() {
+    use crate::agent_move::waiting::{self, Due};
+
+    for (key, code, next) in [
+        (true, waiting::NOT_READY, vec![format!("{FLOW}:v1:a2")]),
+        (false, waiting::CARD_ENDED, Vec::new()),
+    ] {
+        let source = runtime();
+        install(&source.rt, 1, key);
+        let hash = source
+            .rt
+            .store()
+            .read(|conn| {
+                Ok(conn.query_row("SELECT code_hash FROM installs", [], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })?)
+            })
+            .unwrap();
+        source
+            .rt
+            .approve(FLOW, 1, &hash.try_into().unwrap(), "source-card")
+            .unwrap();
+        let bytes = source
+            .rt
+            .store()
+            .write(|tx| {
+                agent_move::freeze(tx, AGENT, CUT, NOW)?.unwrap();
+                Ok(agent_move::encode(tx, AGENT, CUT)?.unwrap())
+            })
+            .unwrap();
+        let staged = agent_move::stream::decode(&bytes).unwrap();
+
+        let destination = runtime();
+        let rt = &destination.rt;
+        rt.store()
+            .write(|tx| {
+                agent_move::activate(tx, AGENT, CUT, &staged, NOW)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        rt.check_due_moved_flows().unwrap();
+        let moved = || rt.waiting_after_move().unwrap().remove(0);
+        assert_eq!(moved().due, Due::Now);
+        let attempt = begin(rt, 1);
+        prepare(rt, &attempt, key);
+        send(rt, &attempt, Ok("card-1"));
+        assert_eq!(moved().reason.code, waiting::WAITS_FOR_CARD);
+
+        answer(rt, &card(rt, 1), InstallChoice::Expired);
+        assert_eq!(
+            (moved().reason.code.as_str(), moved().due),
+            (code, Due::Never)
+        );
+        assert_eq!(to_file(rt), next);
+    }
+}

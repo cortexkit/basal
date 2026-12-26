@@ -826,7 +826,7 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                         tracing::warn!(target: "catalog_use", "use-index delivery needs the daemon's machine ID");
                     }
                 }
-                module.install_settings = install_settings;
+                module.use_install_settings(install_settings);
                 let module = Arc::new(module);
                 module.fatal.when_raised(move |why| on_store_failure(why));
                 module.engine.spawn_loop();

@@ -313,7 +313,9 @@ impl AgentData {
 
     /// Also wakes the worker that files Catalog cards. It leaves out the cards of
     /// a held agent, and once it has nothing else to send, no timer starts it.
+    /// Moved flows that waited before the hold are looked at again, too.
     fn hold_ended(&self, rt: &Runtime) {
+        rt.recheck_moved_flows_after(None, None);
         rt.agent_move_changed();
         if let Some(sender) = &self.catalog_filer {
             let _ = sender.try_send(());

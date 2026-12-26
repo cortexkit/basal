@@ -1152,6 +1152,12 @@ fn clocked() -> TestRuntime {
 
 /// Installs one version of a one-shot reminder template from the catalog.
 fn install_reminder(rt: &Runtime, version: u32) {
+    let params = json!({"at":{"type":"timestamp","max_ahead":"365d"}});
+    install_reminder_taking(rt, version, params);
+}
+
+/// [`install_reminder`] with a version that takes other settings.
+fn install_reminder_taking(rt: &Runtime, version: u32, params: Value) {
     let prepared = rt
         .prepare_catalog_root(Root {
             item_id: "@example/moving-reminder".into(),
@@ -1165,7 +1171,7 @@ fn install_reminder(rt: &Runtime, version: u32) {
                 "id":REMINDER,"version":version,"purpose":"Remind once.",
                 "explanation":"Runs once at the requested time.","changes":"Another version.",
                 "trigger":{"schedule":{"at":"$params.at"}},
-                "params":{"at":{"type":"timestamp","max_ahead":"365d"}},
+                "params":params,
                 "template":{"max_per_agent":10,"max_lifetime":"30d"}
             })
             .to_string(),
@@ -1270,25 +1276,69 @@ fn a_moved_catalog_reminder_waits_for_its_template_and_then_catches_up_once() {
     assert_eq!(runs_at(rt, DUE_MS + 180_000), 0);
 }
 
+/// Does for the waiting flows what the worker does that brings them back, after
+/// the engine's check. Returns the codes of the reasons that are left.
+fn look(rt: &Runtime) -> Vec<String> {
+    rt.check_due_moved_flows().unwrap();
+    let mut left = Vec::new();
+    for moved in rt.waiting_after_move().unwrap() {
+        if moved.due != waiting::Due::Never {
+            assert!(rt.begin_look(&moved).unwrap());
+            if let Some(reason) = rt.resume_moved_instance(&moved).unwrap() {
+                rt.end_look(&moved, &reason).unwrap();
+            }
+        }
+    }
+    for moved in rt.waiting_after_move().unwrap() {
+        left.push(moved.reason.code);
+    }
+    left
+}
+
+const VERSION: &str = "SELECT f.approved_version||':'||t.current_version||':'||t.expires_at
+     FROM flows f JOIN template_instances t USING(flow_id)";
+
+/// A new computer has only the newest version of a template. Whoever moves there
+/// would lose every reminder that was set before the last update, if each waited
+/// for exactly the version it ran.
 #[test]
-fn a_moved_catalog_reminder_stays_on_its_own_version_until_it_is_set_again() {
+fn a_moved_catalog_reminder_goes_on_with_the_version_that_is_installed_here() {
     let (_source, id, staged) = moving_reminder();
+    let ends = NOW + 24 * 3_600_000;
+    for passed in [false, true] {
+        let destination = clocked();
+        let rt = &destination.rt;
+        install_reminder(rt, 2);
+        receive(rt, &staged);
+        assert_eq!(settled(rt), HELD, "the engine waits for the same version");
+        if passed {
+            // Its time comes while the Fonso is between the computers.
+            assert_eq!(runs_at(rt, DUE_MS + 60_000), 0);
+        }
+        assert!(look(rt).is_empty());
+        assert_eq!(settled(rt), LIVE);
+        assert_eq!(text(rt, "SELECT flow_id FROM flows"), [id.as_str()]);
+        assert_eq!(text(rt, VERSION), [format!("2:2:{ends}")]);
+        assert_eq!(
+            runs_at(rt, DUE_MS - 1 + if passed { 120_000 } else { 0 }),
+            usize::from(passed)
+        );
+        assert_eq!(runs_at(rt, DUE_MS + 180_000), usize::from(!passed));
+        assert_eq!(runs_at(rt, DUE_MS + 240_000), 0);
+    }
+
+    // The template can also arrive after the Fonso.
     let destination = clocked();
     let rt = &destination.rt;
-    install_reminder(rt, 2);
     receive(rt, &staged);
-    assert_eq!(settled(rt), HELD);
+    assert_eq!(look(rt), [waiting::PACKAGE_MISSING]);
+    assert_eq!(
+        rt.waiting_after_move().unwrap()[0].due,
+        waiting::Due::Never,
+        "only the package can help"
+    );
     install_reminder(rt, 3);
-    assert_eq!(
-        settled(rt),
-        HELD,
-        "no newer version replaces the one it waits for"
-    );
-    let again = remind(rt, 3);
-    assert_eq!(
-        (&again["flow_id"], &again["new"]),
-        (&json!(id), &json!(false))
-    );
+    assert!(look(rt).is_empty());
     assert_eq!(settled(rt), LIVE);
     assert_eq!(runs_at(rt, DUE_MS), 1);
 
@@ -1298,8 +1348,57 @@ fn a_moved_catalog_reminder_stays_on_its_own_version_until_it_is_set_again() {
     install_reminder(rt, 1);
     install_reminder(rt, 2);
     receive(rt, &staged);
+    assert!(look(rt).is_empty());
+    assert_eq!(settled(rt), LIVE);
+    assert_eq!(text(rt, VERSION), [format!("1:1:{ends}")]);
+    assert_eq!(runs_at(rt, DUE_MS), 1);
+}
+
+#[test]
+fn a_moved_catalog_reminder_whose_settings_no_longer_fit_waits_and_says_so() {
+    let (_source, id, staged) = moving_reminder();
+    let destination = clocked();
+    let rt = &destination.rt;
+    let mut params = json!({"at":{"type":"timestamp","max_ahead":"365d"},
+        "note":{"type":"string","max_bytes":20}});
+    install_reminder_taking(rt, 2, params.clone());
+    receive(rt, &staged);
+    assert_eq!(look(rt), [waiting::SETTINGS_DONT_FIT]);
+    assert_eq!(settled(rt), HELD);
+    assert_eq!(
+        rt.store()
+            .read(|conn| waiting::sentences(conn, None, NOW))
+            .unwrap()[&id],
+        "It came along when its Fonso moved here and doesn't run yet, because its settings don't fit on this computer: required parameter `note` is missing for moving-reminder. Put that right, and Automations tries again by itself within an hour; or start it again with other settings."
+    );
+
+    // A default gives the instance a setting that its id doesn't stand for.
+    params["note"]["default"] = json!("");
+    install_reminder_taking(rt, 3, params);
+    assert_eq!(look(rt), [waiting::SETTINGS_DONT_FIT]);
+    assert_eq!(settled(rt), HELD);
+    assert_eq!(text(rt, "SELECT flow_id FROM flows"), [id.as_str()]);
+
+    install_reminder(rt, 4);
+    assert!(look(rt).is_empty());
     assert_eq!(settled(rt), LIVE);
     assert_eq!(runs_at(rt, DUE_MS), 1);
+}
+
+/// A look can end after the instance did. It must not begin a new lifetime.
+#[test]
+fn a_moved_catalog_reminder_that_ended_during_a_look_stays_ended() {
+    let (_source, id, staged) = moving_reminder();
+    let destination = clocked();
+    let rt = &destination.rt;
+    install_reminder(rt, 2);
+    receive(rt, &staged);
+    settled(rt);
+    let listed = rt.waiting_after_move().unwrap().remove(0);
+    rt.end_instance(&id).unwrap();
+    assert_eq!(rt.resume_moved_instance(&listed).unwrap(), None);
+    assert_eq!(text(rt, "SELECT CAST(removed AS TEXT) FROM flows"), ["1"]);
+    assert_eq!(runs_at(rt, DUE_MS), 0);
 }
 
 #[test]
@@ -1431,6 +1530,8 @@ fn a_moved_catalog_reminder_whose_code_differs_here_keeps_waiting() {
     let rt = &destination.rt;
     install_reminder(rt, 1);
     receive(rt, &staged);
+    assert_eq!(settled(rt), HELD);
+    assert_eq!(look(rt), [waiting::OTHER_CODE]);
     assert_eq!(settled(rt), HELD);
     assert_eq!(runs_at(rt, DUE_MS), 0);
 }

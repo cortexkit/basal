@@ -496,11 +496,18 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                     ),
                     (None, None) => String::new(),
                 };
-                format!(
+                let mut line = format!(
                     "{id}: {}; approved version {}{instance}; last run {last}",
                     state,
                     version(&flow["approved_version"])
-                )
+                );
+                // Somebody else's stop of such a flow has a reason of its own.
+                if let Some(why) = list_text.waiting.get(id)
+                    && flow["disabled"]["reason"] == why.as_str()
+                {
+                    line.push_str(&format!(". {}", why.trim_end_matches('.')));
+                }
+                line
             })
             .collect(),
         "enable" | "disable" => vec![format!(

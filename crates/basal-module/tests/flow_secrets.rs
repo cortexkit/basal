@@ -1594,6 +1594,29 @@ fn a_card_with_a_key_that_expired_is_filed_again_without_an_install() {
     assert_eq!(status(&f), "active");
 }
 
+/// Basal files the first card of a flow that came with a move by itself, so that
+/// card names the agent without a scope, and so does the next one.
+#[test]
+fn a_renewed_card_of_a_moved_flow_still_names_its_agent_without_a_scope() {
+    let fake = Fake::new().with_consent_provider();
+    let (f, _) = card_that_expired(&fake);
+    let author = json!({"agent_id":"ag_synapse"});
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE install_cards SET card=json_set(card,'$.wire_author',json(?1))",
+                [author.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.reader.poll_once().unwrap();
+    wait_for("no new card", || fake.install_requests().len() == 2);
+    assert_eq!(fake.install_requests()[1]["flow_install"]["author"], author);
+}
+
 #[test]
 fn a_renewed_card_waits_for_the_vault_and_for_approvals() {
     let fake = Fake::new().with_consent_provider();

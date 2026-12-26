@@ -191,7 +191,7 @@ fn a_restart_resumes_an_instance_an_earlier_build_left_waiting_at_another_versio
 }
 
 #[test]
-fn moved_template_instance_waits_for_its_version_until_instantiated_at_another() {
+fn moved_template_instance_goes_on_with_the_version_that_is_approved_here() {
     let door = FakeDoor::new();
     let a = Computer::new("template-a", &door);
     let b = Computer::new("template-b", &door);
@@ -208,8 +208,20 @@ fn moved_template_instance_waits_for_its_version_until_instantiated_at_another()
     assert_eq!(
         state(&b),
         HELD,
-        "an instance stays on the version it was created from"
+        "the engine only checks for the version that the instance ran"
     );
+    b.module.wake_moved_flows();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !b.module.rt.waiting_after_move().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the instance still waits"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(state(&b), RUNNING);
+    assert_eq!(b.sql("SELECT flow_id FROM flows"), [&*id]);
+    // The agent's own call finds the same instance.
     let made = b
         .module
         .handle(

@@ -89,6 +89,12 @@ impl PolicyIntake {
         }
     }
 
+    /// Whether the workspace of the installer could not be read, so that a
+    /// decision now would ask the person although the settings may allow it.
+    pub fn workspace_unread(&self) -> bool {
+        matches!(&self.workspace, Some((_, WorkspaceCheck::Unavailable(_))))
+    }
+
     pub(crate) fn decide(
         &self,
         conn: &Connection,
@@ -166,7 +172,10 @@ impl PolicyIntake {
                     {
                         Some(Rule::Workspace)
                     }
-                    Some((checked_id, WorkspaceCheck::Refused(reason))) if checked_id == id => {
+                    Some((
+                        checked_id,
+                        WorkspaceCheck::Refused(reason) | WorkspaceCheck::Unavailable(reason),
+                    )) if checked_id == id => {
                         decision.fail("workspace_membership", reason);
                         None
                     }
@@ -220,4 +229,38 @@ pub fn check_errors_of(conn: &Connection, flows: &str) -> Result<BTreeMap<String
             .push(json!({"version":r.get::<_, u32>(1)?, "error":r.get::<_, String>(2)?}));
     }
     Ok(errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Away;
+    impl WorkspaceAuthority for Away {
+        fn verify(&self, _: &str, _: &str) -> WorkspaceCheck {
+            WorkspaceCheck::Unavailable("Agents and Projects gave no answer".into())
+        }
+    }
+
+    #[test]
+    fn an_unread_workspace_is_told_apart_only_where_the_settings_could_allow_it() {
+        let manifest = Manifest::parse_ordinary(
+            r#"{"id":"shared-watch","version":1,"purpose":"Watch over the queue",
+                "explanation":"Reports to the Fonsos of a workspace.",
+                "trigger":{"schedule":{"interval":"1h"}},
+                "audience":{"kind":"workspace","id":"ws_1"},
+                "sinks":[{"agent":"$audience","digest_max":"piggyback"}]}"#,
+        )
+        .unwrap();
+        for (mode, unread) in [(InstallMode::Allow, true), (InstallMode::Ask, false)] {
+            let settings = InstallSettings {
+                workspace: Some(mode),
+                ..InstallSettings::default()
+            };
+            let policy = PolicyIntake::read(&manifest, "agent_a", Some(settings), &Away);
+            assert_eq!(policy.workspace_unread(), unread);
+        }
+        let policy = PolicyIntake::read(&manifest, "agent_a", None, &Away);
+        assert!(!policy.workspace_unread());
+    }
 }
