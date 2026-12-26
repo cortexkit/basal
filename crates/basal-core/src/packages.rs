@@ -277,18 +277,7 @@ fn stored_manifest(
 }
 
 pub(crate) fn approved(conn: &Connection, flow_id: &str) -> crate::Result<Option<Approved>> {
-    let pair = conn.prepare_cached(
-        "SELECT package, approved_version FROM flows WHERE flow_id=?1 AND package IS NOT NULL AND approved_version IS NOT NULL AND removed=0 AND NOT EXISTS (SELECT 1 FROM instance_revocations r WHERE r.flow_id=flows.flow_id AND r.version=flows.approved_version)",
-    )?.query_row(
-        [flow_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
-    ).optional()?;
-    match pair {
-        Some((p, v)) => match get(conn, &p, v)? {
-            Some(approved) => Ok(Some(approved)),
-            None => crate::catalog_templates::approved(conn, flow_id, &p, v),
-        },
-        None => Ok(None),
-    }
+    Ok(crate::standing::serving_packaged_approval(conn, flow_id)?.map(|(_, approved)| approved))
 }
 
 pub(crate) fn is_registered(conn: &Connection, package: &str) -> rusqlite::Result<bool> {

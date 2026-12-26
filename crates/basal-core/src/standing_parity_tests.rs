@@ -7,6 +7,7 @@
 //! source query must keep matching these references.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use basal_host::flow_scope::{
@@ -14,6 +15,7 @@ use basal_host::flow_scope::{
     flow_route_key,
 };
 use basal_host::transport::{Transport, WireError};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -742,6 +744,19 @@ fn cmp_labelled<T: std::fmt::Debug>(
     Ok(())
 }
 
+fn cmp_selected_source<T>(
+    context: &str,
+    expected: &Outcome<Option<Labelled<T>>>,
+    actual: crate::Result<Option<standing::Source>>,
+) -> CmpResult {
+    let expected = expected
+        .as_ref()
+        .map(|o| o.as_ref().map(|l| l.source))
+        .map_err(|e| *e);
+    let actual = classify(actual).map(|o| o.map(Source::from));
+    cmp_opt(context, &expected, &actual, Source::eq)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MatrixStats {
     pub checks: usize,
@@ -980,7 +995,13 @@ fn compare_flow_readers(
 
     let prod_install =
         classify(install::approved(conn, flow)).map(|o| o.map(|a| ApprovalView::from_approved(&a)));
-    let ref_install = classify(reference::install_approved(conn, flow)).map(|o| o.map(|l| l.value));
+    let ref_install = classify(reference::install_approved(conn, flow));
+    cmp_selected_source(
+        &format!("standing admission source ({flow})"),
+        &ref_install,
+        standing::serving_approval(conn, flow).map(|o| o.map(|(source, _)| source)),
+    )?;
+    let ref_install = ref_install.map(|o| o.map(|l| l.value));
     stats.record_opt(&ref_install);
     cmp_opt(
         &format!("install::approved({flow})"),
@@ -991,7 +1012,13 @@ fn compare_flow_readers(
 
     let prod_pkg = classify(packages::approved(conn, flow))
         .map(|o| o.map(|a| ApprovalView::from_approved(&a)));
-    let ref_pkg = classify(reference::packages_approved(conn, flow)).map(|o| o.map(|l| l.value));
+    let ref_pkg = classify(reference::packages_approved(conn, flow));
+    cmp_selected_source(
+        &format!("standing packaged admission source ({flow})"),
+        &ref_pkg,
+        standing::serving_packaged_approval(conn, flow).map(|o| o.map(|(source, _)| source)),
+    )?;
+    let ref_pkg = ref_pkg.map(|o| o.map(|l| l.value));
     stats.record_opt(&ref_pkg);
     cmp_opt(
         &format!("packages::approved({flow})"),
@@ -1002,7 +1029,13 @@ fn compare_flow_readers(
 
     let prod_current = classify(serving_install::current(conn, flow))
         .map(|o| o.map(|s| ServingView::from_serving(&s)));
-    let ref_current = classify(reference::serving_current(conn, flow)).map(|o| o.map(|l| l.value));
+    let ref_current = classify(reference::serving_current(conn, flow));
+    cmp_selected_source(
+        &format!("standing recovery source ({flow})"),
+        &ref_current,
+        standing::serving_current(conn, flow).map(|o| o.map(|row| row.source)),
+    )?;
+    let ref_current = ref_current.map(|o| o.map(|l| l.value));
     stats.record_opt(&ref_current);
     cmp_opt(
         &format!("serving_install::current({flow})"),
@@ -4345,6 +4378,11 @@ fn matrix_controls_accept_and_reject_source_and_id_changes() {
         )
         .is_err()
     );
+    let selected = || standing::serving_approval(&c, "ov-pkg-tmpl").map(|o| o.map(|(s, _)| s));
+    cmp_selected_source("actual approval source", &Ok(Some(real_adm)), selected()).unwrap();
+    assert!(
+        cmp_selected_source("wrong expected source", &Ok(Some(swapped_adm)), selected()).is_err()
+    );
 
     // Source-only swaps on candidate and serving values, with every field equal.
     let cand = scope_candidates_for(&c, NOW, "ov-pkg-tmpl")
@@ -4473,6 +4511,122 @@ fn matrix_controls_accept_and_reject_source_and_id_changes() {
     let mut reversed = pair.clone();
     reversed.reverse();
     assert!(cmp_vec("reordered pair", &Ok(reversed), &Ok(pair), same_candidate).is_err());
+}
+
+const SERVING_FLOWS: [(&str, bool); 4] = [
+    ("own", false),
+    ("package", true),
+    ("template", true),
+    ("copy", false),
+];
+
+fn seed_serving_flows(b: &mut FixtureBuilder<'_>) {
+    seed_simple_own(b, "own");
+    seed_simple_pkg(b, "package");
+    seed_simple_template(b, "template");
+    seed_simple_copy(b, "copy");
+}
+
+type ServingReader = fn(&Connection, &str) -> bool;
+const SERVING_READERS: [ServingReader; 3] = [
+    |conn, flow| install::approved(conn, flow).unwrap().is_some(),
+    |conn, flow| packages::approved(conn, flow).unwrap().is_some(),
+    |conn, flow| serving_install::current(conn, flow).unwrap().is_some(),
+];
+
+#[test]
+fn serving_plans_do_not_read_work_tables() {
+    const WORK_TABLES: [&str; 4] = [
+        "live_runs",
+        "run_history",
+        "obligations",
+        "catalog_run_installs",
+    ];
+
+    let mut c = connection();
+    with_fixture(&c, seed_serving_flows);
+    // The authorizer sees the base table even when the plan displays an alias.
+    c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read { table_name, .. } if WORK_TABLES.contains(&table_name) => {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+    for (sql, args) in [
+        (standing::PACKAGED_KEY, params!["package"]),
+        (
+            standing::TEMPLATE_APPROVAL,
+            params!["ct-template", 1, "template"],
+        ),
+        (standing::LOCAL_APPROVAL, params!["copy"]),
+        (standing::CURRENT, params!["copy"]),
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(!plan.is_empty());
+        assert!(
+            plan.iter()
+                .all(|step| !WORK_TABLES.iter().any(|table| step.contains(*table))),
+            "{plan:?}"
+        );
+    }
+    // Exercise the entry points as well, including the package/version payload lookups.
+    for (flow, packaged) in SERVING_FLOWS {
+        assert_eq!(
+            SERVING_READERS.map(|read| read(&c, flow)),
+            [true, packaged, true],
+            "{flow}"
+        );
+    }
+}
+
+#[test]
+fn unrelated_work_adds_no_sqlite_steps_to_warmed_serving_reads() {
+    let mut c = connection();
+    with_fixture(&c, seed_serving_flows);
+    let steps = Arc::new(AtomicU64::new(0));
+    let counted = steps.clone();
+    c.progress_handler(
+        1,
+        Some(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let measure = || {
+        SERVING_FLOWS.map(|(flow, _)| {
+            [false, true].map(|_| {
+                SERVING_READERS.map(|read| {
+                    steps.store(0, Ordering::Relaxed);
+                    let _ = read(&c, flow);
+                    steps.load(Ordering::Relaxed)
+                })
+            })[1]
+        })
+    };
+    let before = measure();
+    assert!(
+        before.iter().flatten().all(|count| *count > 0),
+        "{before:?}"
+    );
+
+    with_fixture(&c, |b| {
+        seed_simple_copy(b, "unrelated-copy");
+        let pin = serv_id("unrelated-copy");
+        for n in 0..200 {
+            b.history_run(&format!("settled-{n}"), "unrelated-copy", 1, true);
+            b.history_run(&format!("open-{n}"), "unrelated-copy", 1, false);
+            b.live_run(&format!("live-{n}"), "unrelated-copy", 1, Some(&pin));
+        }
+    });
+    assert_eq!(measure(), before);
 }
 
 #[derive(Default)]
