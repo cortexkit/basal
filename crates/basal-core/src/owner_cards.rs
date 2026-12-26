@@ -127,8 +127,13 @@ pub(crate) fn drop_unsent(tx: &Transaction<'_>, agent: &str, now: i64) -> Result
 
 /// The name that the apps show for an automation. `agent_name` is what that name
 /// calls the agent.
-fn title(tx: &Transaction<'_>, flow_id: &str, agent_name: Option<&str>) -> Result<String> {
-    let name = crate::display::stored_name(tx, flow_id, agent_name)?;
+fn title(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    agent_name: Option<&str>,
+    recipient: &str,
+) -> Result<String> {
+    let name = crate::display::stored_name_for_owner(tx, flow_id, agent_name, recipient)?;
     let title = name.as_deref().unwrap_or(flow_id);
     Ok(title.chars().take(MOST_TITLE_CHARS).collect())
 }
@@ -186,7 +191,7 @@ impl CardTeller {
                 at_ms: now,
                 flows: vec![Flow {
                     flow_id: &card.flow_id,
-                    title: title(tx, &card.flow_id, self.agent_name.as_deref())?,
+                    title: title(tx, &card.flow_id, self.agent_name.as_deref(), &card.author)?,
                     reason,
                     package: None,
                 }],
@@ -206,7 +211,7 @@ fn waiting_after_move<'a>(
     for flow in arrival.waiting.iter().take(MOST_FLOWS) {
         flows.push(Flow {
             flow_id: &flow.flow_id,
-            title: title(tx, &flow.flow_id, agent_name)?,
+            title: title(tx, &flow.flow_id, agent_name, &arrival.agent)?,
             reason: Some(&flow.reason.code),
             package: flow
                 .package

@@ -560,9 +560,11 @@ replacement behavior belongs to core: within one flow, a write with the same
 key replaces that agent's earlier undelivered item; after delivery, the next
 write starts fresh.
 
-Basal adds the flow's `title` to a digest as `flow_title` when prefrontal's
+Basal adds the flow's title to a digest as `flow_title` when prefrontal's
 catalog advertises `flow-digest-title/v1`, so the reader sees a name instead of
-the flow's id. A flow without a title sends no such field.
+the flow's id. A shipped reminder or watch can use its instance title for a
+digest addressed privately to its owner. Broadcasts use only the manifest's
+title, if present. A flow without a title sends no such field.
 
 A flow may withdraw that pending item without replacing it with a placeholder:
 `await sink.digest.withdraw(agent, { replace_key })`. It uses the same digest
