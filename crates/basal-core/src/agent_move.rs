@@ -8,7 +8,7 @@
 //!
 //! - **Source.** `prepare` freezes the agent ([`freeze`]): its flows admit
 //!   nothing, schedule fires wait and events wait in the backlog. The flows
-//!   are encoded ([`encode`]) into a `basal-flows/1` stream (see [`stream`]),
+//!   are encoded ([`encode`]) into a `basal-flows/2` stream (see [`stream`]),
 //!   which the module ships through Engram's door. `abort` lifts the freeze
 //!   ([`lift`]); `release` turns it into a tombstone ([`release`]), or, when
 //!   the agent goes to an archive file, into an archive hold that keeps the
@@ -770,7 +770,7 @@ pub fn lift_with_schedule(
     Ok(())
 }
 
-/// Encodes the agent's live flows as a `basal-flows/1` stream for
+/// Encodes the agent's live flows as a `basal-flows/2` stream for
 /// `cut_id`. `Err(Ok(message))` means the agent's flows can't be carried
 /// (too large); `Err(Err(error))` is a store failure.
 pub fn encode(
