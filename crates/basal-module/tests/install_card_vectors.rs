@@ -476,7 +476,7 @@ fn filed_install_request_of_a_moved_flow_names_its_agent_without_a_scope() {
     );
     assert_eq!(author_fact(&request), AGENT_NAME);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/basal-flow-install-cards-v1.13-pretag");
+        .join("../../test-vectors/basal-flow-install-cards-v1.13");
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
     let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
     write_or_check(&dir.join("moved.json"), &bytes, write);

@@ -1652,7 +1652,7 @@ fn the_phone_fixture_vectors_with_local_times_use_the_same_engine_card_builders(
 }
 
 /// The corpus with the texts of today. Times in it are Madrid's.
-const LOCAL_TIMES: &str = "flow-decision-phone-v1.5-pretag";
+const LOCAL_TIMES: &str = "flow-decision-phone-v1.5";
 
 fn check_phone_fixture_vectors(directory: &str, card_capabilities: &[&str]) {
     let pin_historical_text = directory != LOCAL_TIMES;

@@ -1,4 +1,4 @@
-# Basal install card of a flow that came with a move, v1.13 pre-tag
+# Basal install card of a flow that came with a move, v1.13
 
 When a Fonso moves to another computer, the flows that it wrote need an approval
 there. Basal asks for it by itself. This set records that card. It differs from
@@ -24,7 +24,7 @@ the card of an install by the Fonso (`agent.json` in
 | --- | --- |
 | `moved.json` | Version 1 of a flow that was approved on another computer and came here with its Fonso. |
 
-This is a pre-tag set: a tagged one may still change it. `moved.json` was derived
+The tag is `basal-flow-install-cards-v1.13`. `moved.json` was derived
 by a script from the v1.10 sample before the code could be built. The test below
 compares it with a real card, byte for byte.
 

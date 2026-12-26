@@ -26,8 +26,7 @@ What a reader has to know:
   for an answer, it stays among the live rows. If it is started again, it is live
   again.
 
-`pretag` in the name says that no release has these values yet, so the files may
-still change. A script derived them from the existing samples and the description
+The tag is `flows-phone-v1.14`. A script derived the files from the existing samples and the description
 above before the code could be built. The test compares them with real replies, byte
 for byte:
 

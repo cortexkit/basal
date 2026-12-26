@@ -1109,7 +1109,7 @@ Approval of a fresh ordinary version clears those audit fields with removal.
 Synthetic, handler-generated examples (including refusals and SHA-256 hashes)
 are in [`test-vectors/flows-phone-v1`](../test-vectors/flows-phone-v1/), and those
 for moved flows and instances whose time is up in
-[`test-vectors/flows-phone-v1-moved-pretag`](../test-vectors/flows-phone-v1-moved-pretag/).
+[`test-vectors/flows-phone-v1-moved`](../test-vectors/flows-phone-v1-moved/).
 `phone_vectors_match_real_dispatch_and_sha256sums` checks every byte against
 real dispatch. Set `BASAL_PRINT_PHONE_VECTORS=1` for that test with `--nocapture`
 to print the generated file map when intentionally updating the contract.

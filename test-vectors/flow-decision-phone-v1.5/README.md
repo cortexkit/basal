@@ -1,4 +1,4 @@
-# Flow decision phone fixture vectors v1.5 pre-tag
+# Flow decision phone fixture vectors v1.5
 
 These `consent.request` parameters use the same engine-generated decision
 records as [v1.4](../flow-decision-phone-v1.4/README.md), filed when Cingulate
@@ -22,7 +22,7 @@ v1.4 in two ways:
 | `decision-reenable-request.json` | An automation that was stopped because it ran too often |
 | `decision-grant-lost-request.json` | An automation that lost a permission |
 
-This is a pre-tag set: a tagged one may still change it. The files were derived
+The tag is `flow-decision-phone-v1.5`. The files were derived
 by a script from the v1.4 samples before the code could be built. The test below
 compares them with real cards, byte for byte. The older corpora remain pinned.
 

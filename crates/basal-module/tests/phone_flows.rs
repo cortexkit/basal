@@ -3088,7 +3088,7 @@ fn expired_view() -> Value {
 #[test]
 fn phone_moved_and_expired_vectors_match_real_dispatch() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/flows-phone-v1-moved-pretag");
+        .join("../../test-vectors/flows-phone-v1-moved");
     let mut files = [
         ("overview-expired.json", expired_view()),
         ("overview-moved.json", moved_view()),
