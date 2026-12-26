@@ -423,6 +423,43 @@ pub(crate) fn resume_under_new_approval(tx: &Transaction, flow_id: &str, now: i6
     Ok(())
 }
 
+/// The flows that stay off because a person answered "Keep disabled" to a build
+/// that only ended the checks for the permission. Such a flow still counts as
+/// stopped by Basal, so an update or a move could turn it on again.
+fn kept_disabled_before(conn: &Connection) -> Result<Vec<String>> {
+    // Starts from the losses, because there are far fewer of them than flows.
+    let stopped: Vec<(String, String, String, i64)> = conn
+        .prepare(&format!(
+            "SELECT l.flow_id,l.provider,l.grant_key,l.revision
+             FROM flow_grant_losses l CROSS JOIN flows f USING(flow_id)
+             WHERE l.state='stopped' AND f.state='disabled' AND f.disabled_by IN (?1,?2)
+               AND f.disabled_reason='grant_lost' AND {} ORDER BY l.flow_id",
+            crate::agent_move::not_held("l.flow_id")
+        ))?
+        .query_map([install::BASAL_ACTOR, install::CORE_ACTOR], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut flows = Vec::new();
+    for (flow, provider, grant, revision) in stopped {
+        // The answer ended the checks, which counted the revision up by one. A
+        // card about an earlier loss of the same permission has a lower number.
+        let declined: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM decision_cards
+                WHERE dedup_key=?1 AND instance=?2 AND state='declined')",
+            params![
+                crate::decisions::grant_lost_key(&flow, &provider, &grant),
+                revision - 1
+            ],
+            |r| r.get(0),
+        )?;
+        if declined && !flows.contains(&flow) {
+            flows.push(flow);
+        }
+    }
+    Ok(flows)
+}
+
 pub(crate) fn has_polling(conn: &Connection, flow_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM flow_grant_losses WHERE flow_id=?1 AND state='polling')",
@@ -466,6 +503,24 @@ pub(crate) fn eligible(conn: &Connection, loss: &GrantLoss) -> Result<bool> {
 }
 
 impl Runtime {
+    /// Records the operator's stop for each flow of [`kept_disabled_before`], as
+    /// the answer itself does now. A start does this. Afterwards it finds
+    /// nothing, because the flow is no longer stopped by Basal.
+    pub(crate) fn keep_disabled_after_update(&self) -> Result<()> {
+        if self.store().read(kept_disabled_before)?.is_empty() {
+            return Ok(());
+        }
+        let now = self.config.clock.now_ms();
+        self.store().write(|tx| {
+            for flow in kept_disabled_before(tx)? {
+                let operator = install::Actor::Operator("operator".into());
+                install::disable(tx, &flow, &operator, "grant_lost", now)
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
+            }
+            Ok(())
+        })
+    }
+
     /// The best-effort stable id labelling an agent_retired refusal of
     /// `request`, resolved before the write transaction that records it so
     /// the registry's network read never holds the store's writer. A failed

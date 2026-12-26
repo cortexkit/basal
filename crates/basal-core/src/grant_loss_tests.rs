@@ -844,6 +844,40 @@ fn keeping_a_flow_disabled_is_the_persons_own_stop() {
     }
 }
 
+/// An earlier build only ended the checks for the permission at this answer. The
+/// next start makes the person's stop of it.
+#[test]
+fn an_older_answer_to_keep_a_flow_disabled_becomes_the_persons_stop_at_a_start() {
+    for declined in [true, false] {
+        let f = Fixture::new("old-agent");
+        f.lose("run", absence(json!("g1.card")), json!({}));
+        if declined {
+            f.rt.answer_decision_on(&cingulate(), &answer_for(&f, Some("keep_disabled")))
+                .unwrap();
+            f.rt.store()
+                .write(|tx| Ok(tx.execute("UPDATE flows SET disabled_by='basal'", [])?))
+                .unwrap();
+        } else {
+            // The checks ended without an answer of a person.
+            let loss = f.rt.grant_losses().unwrap().remove(0);
+            assert!(
+                f.rt.stop_grant_polling("flow", &loss.provider, &loss.grant)
+                    .unwrap()
+            );
+        }
+        assert_eq!(f.rt.grant_losses().unwrap()[0].state, "stopped");
+        let stopped_by = || f.rt.flow("flow").unwrap().unwrap().disabled_by.unwrap();
+        assert_eq!(stopped_by(), "basal");
+
+        f.rt.keep_disabled_after_update().unwrap();
+        let expected = if declined { "operator:operator" } else { "basal" };
+        assert_eq!(stopped_by(), expected);
+        let writes = f.rt.store().write_transactions_for_test();
+        f.rt.keep_disabled_after_update().unwrap();
+        assert_eq!(f.rt.store().write_transactions_for_test(), writes);
+    }
+}
+
 #[test]
 fn grant_card_check_now_schedules_an_immediate_scoped_read() {
     let f = Fixture::new("old-agent");
