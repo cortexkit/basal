@@ -1227,6 +1227,7 @@ impl Registry {
             log_hwm: Lsn::default(),
             floor_synced: Lsn::default(),
             admissions: BTreeMap::new(),
+            next_run: None,
         }))
     }
 }

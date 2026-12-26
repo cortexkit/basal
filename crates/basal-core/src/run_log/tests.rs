@@ -97,6 +97,7 @@ impl MemoryRegistry {
                 log_hwm: Lsn::default(),
                 floor_synced: Lsn::default(),
                 admissions: BTreeMap::new(),
+                next_run: None,
             }),
             fail_promotion: AtomicBool::new(false),
         })
