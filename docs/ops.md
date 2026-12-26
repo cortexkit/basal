@@ -1586,9 +1586,9 @@ one stored here, its store has gone back, for example after an update was
 undone. Basal then stores the start of the feed as its cursor, logs one warning
 and reads from there, so an answer it hasn't applied before isn't missed even if
 that read fails or Basal stops. The provider's older store may also lack cards
-that Basal has filed since. So the same write marks every card that is still open
-there, and once the answers have been read to their end again, Basal sends each of
-them once more. The provider keeps a card that it still has. An ack of the higher cursor is not sent, because
+that Basal has filed since. So the same write marks every card of that provider
+that is still open in Basal's store, and once the answers have been read to their
+end again, Basal sends each of them once more. The provider keeps a card that it still has. An ack of the higher cursor is not sent, because
 the provider would take it for answers that Basal hasn't read. Retention tombstones close only their matching owned card
 and never apply a choice.
 

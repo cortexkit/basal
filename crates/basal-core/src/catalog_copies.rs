@@ -584,7 +584,8 @@ pub(crate) fn ask_again(
     // A superseded card has a successor or isn't wanted any more. Only a new
     // version that was installed during a hold leaves one without a successor.
     // A refused first use is asked again only for another version, which may not
-    // have what it was refused for. Without a hold, `replace_first_use` does that.
+    // have what it was refused for. If the agent is neither archived nor moving
+    // when that version is installed, `replace_first_use` asks at once.
     let copies = tx
         .prepare(
             "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update'

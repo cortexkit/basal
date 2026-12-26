@@ -1036,7 +1036,8 @@ fn a_card_that_waits_to_be_sent_again_is_withdrawn_when_it_ends() {
     );
     assert_eq!(text(rt, WITHDRAWN), [card.as_str()]);
 
-    // The start makes up for a card that an earlier build ended without this.
+    // An earlier build ended such a card without queuing its withdrawal. The
+    // start queues it then.
     rt.store()
         .write(|tx| {
             tx.execute("DELETE FROM decision_withdrawals", [])?;

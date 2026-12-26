@@ -1102,8 +1102,9 @@ fn poll(state: &State, paths: &[DecisionPath]) -> Result<(), ConsentError> {
         let DecisionPath::Consent(provider) = &path;
         match poll_consent_pages(state, sink.as_ref(), &path, provider) {
             Ok(()) => {
-                // Before the debt goes: whoever asks in between must see
-                // either of the two, or it would order a second read.
+                // Enter the path in `read` before it leaves `retries`. Whoever
+                // asks in between then finds it in one of the two and doesn't
+                // order a second read.
                 let first = state
                     .read
                     .lock()
