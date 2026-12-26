@@ -1758,8 +1758,8 @@ pub(crate) struct InstanceEnds(std::sync::Mutex<Option<KnownEnds>>);
 #[derive(Clone)]
 struct KnownEnds {
     /// The approvals revision, which moves with each write to `flows` and
-    /// `template_instances`, the number of schedules started and the agents
-    /// that are held.
+    /// `template_instances`, the number of schedules started in this store and
+    /// the agents that are held.
     read_at: (u64, u64, String),
     /// The first expiry that is still to be announced.
     unannounced: Option<i64>,
@@ -1805,7 +1805,7 @@ impl InstanceEnds {
             .query_row([], |r| r.get(0))?;
         let read_at = (
             store.overview_changes().approvals_revision(),
-            crate::schedule::table::started(),
+            store.schedule_starts.count(),
             held,
         );
         let mut known = basal_proto::util::lock(&store.instance_ends.0);

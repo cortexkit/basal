@@ -219,6 +219,7 @@ fn read<R: LogRecord>(
         previous = Some(end);
         last = Some((header.lease, sealed));
     }
-    // A log that ends early is replaced by the next start, not refused.
+    // The next start replaces a log that ends early or that holds runs newer
+    // than the store. It refuses neither, so neither is damage.
     last.map(|_| ()).ok_or(Error::Corrupt("no active segment"))
 }

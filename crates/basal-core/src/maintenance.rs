@@ -8,12 +8,16 @@ use crate::{Result, Runtime};
 
 /// The earliest due time of a schedule. A flow frozen by a move waits without
 /// waking the engine.
+fn next_schedule_sql() -> String {
+    format!(
+        "SELECT MIN(next_due_ms) FROM schedules WHERE state='active' AND {}",
+        crate::agent_move::not_held("schedules.flow_id")
+    )
+}
+
 fn next_schedule(conn: &rusqlite::Connection) -> Result<Option<i64>> {
     Ok(conn
-        .prepare_cached(&format!(
-            "SELECT MIN(next_due_ms) FROM schedules WHERE state='active' AND {}",
-            crate::agent_move::not_held("schedules.flow_id")
-        ))?
+        .prepare_cached(&next_schedule_sql())?
         .query_row([], |r| r.get(0))?)
 }
 
@@ -332,7 +336,7 @@ mod tests {
     fn next_schedule_uses_the_due_index() {
         let conn = crate::runtime_authorization_regressions::connection();
         let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {NEXT_SCHEDULE}"))
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", next_schedule_sql()))
             .unwrap()
             .query_map([], |r| r.get(3))
             .unwrap()

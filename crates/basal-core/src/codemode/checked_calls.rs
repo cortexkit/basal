@@ -55,8 +55,6 @@ struct Answered {
     cost: Option<Cost>,
 }
 
-type Cost = (Option<Value>, Option<String>);
-
 /// What the tool answered with, apart from what the checks are shown.
 enum Kind {
     Result,
@@ -400,14 +398,11 @@ impl Driver {
             Decoded::Value(value) => ToolAnswer::Value(value),
             Decoded::Result(result) => ToolAnswer::Result(result),
             Decoded::Unreadable(_) | Decoded::Held { .. } => {
-                return self.settle_answer(
-                    Answer {
-                        call,
-                        result: Err(WireError::Unreadable(UNREADABLE.into())),
-                        from_tool: true,
-                    },
-                    None,
-                );
+                return self.settle_answer(Answer {
+                    call,
+                    result: Err(WireError::Unreadable(UNREADABLE.into())),
+                    from_tool: true,
+                });
             }
         };
         self.check_result(call, answer, Kind::Result, cost)
@@ -458,7 +453,7 @@ impl Driver {
                 if let Err(WireError::Unreadable(message)) = &mut answer.result {
                     *message = UNREADABLE.into();
                 }
-                return self.settle_answer(answer, None);
+                return self.settle_answer(answer);
             }
         };
         let cost = self.priced(&answer.call).then(|| cost_of(&mapped, None));
@@ -467,35 +462,46 @@ impl Driver {
 
     /// Has the late answer of a held call checked.
     pub(super) fn check_late(&mut self, call: HostCall, read: held::Late) -> Result<()> {
-        match read {
-            held::Late::Reply(answer) => self.check_answer(call, answer),
+        let unknown = match read {
+            held::Late::Reply(answer) => return self.check_answer(call, answer),
             held::Late::NotStarted { reason, detail } => {
-                let cost = self
-                    .priced(&call)
-                    .then(|| (None, Some(held::NOT_STARTED.into())));
+                let cost = self.priced(&call).then_some(Cost::NeverRan);
                 let asked = ToolAnswer::Refused {
                     message: reason.unwrap_or_else(|| held::DID_NOT_START.into()),
                     detail,
                 };
-                self.check_result(call, asked, Kind::NotStarted, cost)
+                return self.check_result(call, asked, Kind::NotStarted, cost);
             }
             // Neither has a result. What a provider says instead is left out.
-            held::Late::Reduced(_) => {
-                self.settle_late(call, held::Late::Reduced(None).map(map_answer))
-            }
-            held::Late::Expired => self.settle_late(call, held::Late::Expired.map(map_answer)),
-        }
+            held::Late::Reduced(_) => held::Late::Reduced(None),
+            held::Late::Expired => held::Late::Expired,
+        };
+        let (mapped, reported) = map_late(unknown, None);
+        self.settle(&call, mapped, reported)
     }
 
-    pub(super) fn settle_late(&mut self, call: HostCall, mapped: Mapped) -> Result<()> {
-        self.settle_answer(
-            Answer {
-                call,
-                result: Ok(Value::Null),
-                from_tool: true,
-            },
-            Some(mapped),
-        )
+    /// Ends the calls that were answered while the end of the run cuts off
+    /// their checks. Nobody may learn from an unchecked answer how the call
+    /// went, so its outcome is unknown, unless it says that the call never
+    /// started. What it cost is no part of the answer that a check decides on,
+    /// so that is charged as reported.
+    pub(super) fn end_unchecked(&mut self) {
+        let at = self.shared.clock.now_ms();
+        for (position, answered) in std::mem::take(&mut self.checking.after) {
+            let (outcome, code) = match answered.kind {
+                Kind::NotStarted => (Outcome::Withdrawn, held::NOT_STARTED),
+                _ => (Outcome::OutcomeUnknown, store::NO_OUTCOME),
+            };
+            self.unsaved.call(UnsavedCall::Settled {
+                position,
+                end: CallEnd {
+                    outcome,
+                    code: Some(code.into()),
+                    at,
+                    cost: answered.cost,
+                },
+            });
+        }
     }
 
     fn check_result(

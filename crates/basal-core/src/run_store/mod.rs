@@ -146,16 +146,21 @@ impl AccountingLocks {
     }
 
     /// Drops the unused among the next few locks. It looks at more locks than
-    /// are added, so the unused ones can't pile up.
+    /// are added, so the unused ones can't pile up. Behind the last flow it goes
+    /// on at the first in the same look. Otherwise flows that arrive in the order
+    /// of their IDs could keep it at the end of the map for good.
     fn drop_unused(&mut self) {
-        let next = (
-            Bound::Excluded(self.looked_at.as_str()),
-            Bound::Unbounded::<&str>,
-        );
-        let mut last = None;
-        let mut unused = Vec::new();
-        for (flow, lock) in self.locks.range_mut::<str, _>(next).take(LOCKS_LOOKED_AT) {
-            last = Some(flow.clone());
+        let from = self.looked_at.as_str();
+        let behind = (Bound::Excluded(from), Bound::Unbounded::<&str>);
+        let before = (Bound::Unbounded::<&str>, Bound::Included(from));
+        let flows: Vec<String> = self
+            .locks
+            .range::<str, _>(behind)
+            .chain(self.locks.range::<str, _>(before))
+            .take(LOCKS_LOOKED_AT)
+            .map(|(flow, _)| flow.clone())
+            .collect();
+        for flow in flows {
             #[cfg(test)]
             {
                 self.looks += 1;
@@ -163,7 +168,7 @@ impl AccountingLocks {
             // This succeeds only while the map has the one handle. A flow that
             // somebody still settles would otherwise get a second lock, and the
             // two would not exclude each other.
-            if let Some(lock) = Arc::get_mut(lock)
+            if let Some(lock) = self.locks.get_mut(&flow).and_then(Arc::get_mut)
                 && lock
                     .raw
                     .get_mut()
@@ -171,13 +176,9 @@ impl AccountingLocks {
                     .runs
                     .is_empty()
             {
-                unused.push(flow.clone());
+                self.locks.remove(&flow);
             }
-        }
-        // Behind the last flow it begins again at the first.
-        self.looked_at = last.unwrap_or_default();
-        for flow in unused {
-            self.locks.remove(&flow);
+            self.looked_at = flow;
         }
     }
 }

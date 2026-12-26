@@ -2,11 +2,12 @@
 //! for each call.
 use super::*;
 use crate::run_driver::{Activation, Issued};
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::Value as SqlValue;
 use std::sync::atomic::AtomicUsize;
 
-/// Statements that read a run's script, its manifest and the policies of its
-/// version, counted when SQLite compiles them.
+/// How often the store handed out a run's script, its manifest and a policy of
+/// its version, since [`Reads::of`].
 #[derive(Default)]
 struct Reads {
     script: AtomicUsize,
@@ -15,30 +16,34 @@ struct Reads {
 }
 
 impl Reads {
+    /// Puts views in front of the two tables that pass each value through a
+    /// counting function. Unlike a look at the statements that SQLite compiles,
+    /// this also counts a kept statement each time it runs.
     fn of(rt: &Runtime) -> Arc<Self> {
         let reads = Arc::new(Self::default());
         let meter = reads.clone();
         rt.store()
             .with_writer_for_test(|conn| {
-                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-                    if let AuthAction::Read {
-                        table_name,
-                        column_name,
-                        ..
-                    } = ctx.action
-                    {
-                        let read = match (table_name, column_name) {
-                            ("run_snapshots", "script") => Some(&meter.script),
-                            ("run_snapshots", "manifest") => Some(&meter.manifest),
-                            ("install_tool_policies", "policy") => Some(&meter.policies),
-                            _ => None,
-                        };
-                        if let Some(read) = read {
-                            read.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                    Authorization::Allow
-                }))
+                let flags = FunctionFlags::SQLITE_UTF8;
+                conn.create_scalar_function("counted", 2, flags, move |row| {
+                    let read = match row.get::<String>(0)?.as_str() {
+                        "script" => &meter.script,
+                        "manifest" => &meter.manifest,
+                        _ => &meter.policies,
+                    };
+                    read.fetch_add(1, Ordering::SeqCst);
+                    row.get::<SqlValue>(1)
+                })?;
+                conn.execute_batch(
+                    "CREATE TEMP VIEW run_snapshots AS
+                         SELECT snapshot_id,flow_id,flow_version,code_hash,
+                                counted('script',script) AS script,
+                                counted('manifest',manifest) AS manifest
+                         FROM main.run_snapshots;
+                     CREATE TEMP VIEW install_tool_policies AS
+                         SELECT flow_id,version,module,op,counted('policy',policy) AS policy
+                         FROM main.install_tool_policies;",
+                )
             })
             .unwrap();
         reads
@@ -80,38 +85,73 @@ fn local_calls() -> [(CallKind, Value); 3] {
     ]
 }
 
-fn query() -> (CallKind, Value) {
+fn remote(op: &str) -> (CallKind, Value) {
     let kind = CallKind::Op {
         module: "test".into(),
-        op: "query".into(),
+        op: op.into(),
     };
     (kind, json!({}))
+}
+
+fn query() -> (CallKind, Value) {
+    remote("query")
 }
 
 #[test]
 fn an_activation_reads_its_manifest_and_policies_once_and_never_its_script() {
     let f = Fixture::new(false);
-    f.install("prepared", 1, json!({}));
+    f.install(
+        "prepared",
+        1,
+        json!({
+            "ops":[{"module":"test","op":"query"},{"module":"test","op":"classify"}],
+            "model_cost_usd":{"per_run":1.0,"usd":100.0,"window":"1d"},
+        }),
+    );
     let id = f.admit("prepared", "first");
     let activation = f.rt.fixture_activation(&id).unwrap();
     let reads = Reads::of(&f.rt);
 
     issue(&activation, 0, &local_calls());
-    let [script, manifest, policies] = reads.taken();
-    assert_eq!((script, policies), (0, 0), "no local call needs them");
-    assert!(manifest > 0);
+    assert_eq!(reads.taken(), [0, 1, 0], "no local call needs policies");
     assert_eq!(answer(&activation, 2), json!(7));
 
-    issue(&activation, 3, &local_calls());
-    issue(&activation, 6, &[query()]);
-    let [script, manifest_now, policies] = reads.taken();
-    assert_eq!((script, manifest_now), (0, manifest));
+    issue(&activation, 3, &[query()]);
+    let [script, manifest, policies] = reads.taken();
+    assert_eq!((script, manifest), (0, 1), "the first remote call");
     assert!(policies > 0);
-    assert_eq!(answer(&activation, 6), json!(7));
+    assert_eq!(answer(&activation, 3), json!(7));
 
-    issue(&activation, 7, &[query(), query()]);
-    issue(&activation, 9, &local_calls());
-    assert_eq!(reads.taken(), [0, manifest, policies]);
+    // What is left of the budget is read for each model call: the first one
+    // costs 0.9 of the dollar.
+    for cost in ["0.9", "0.05"] {
+        let value = JsonText::new(format!("{{\"cost_usd\":{cost}}}")).unwrap();
+        let mut replies = f.host.replies.lock().unwrap();
+        replies.push_back(HostOutcome::fulfilled(value));
+    }
+    issue(&activation, 4, &[remote("classify"), remote("classify")]);
+    let ceilings: Vec<Value> = f.host.sent.lock().unwrap()[1..]
+        .iter()
+        .map(|sent| {
+            serde_json::from_str::<Value>(sent.args.as_str()).unwrap()["max_cost_usd"].clone()
+        })
+        .collect();
+    assert_eq!(ceilings, [json!(1.0), json!(0.1)]);
+
+    issue(&activation, 6, &[query(), query()]);
+    issue(&activation, 8, &local_calls());
+    assert_eq!(reads.taken(), [0, 1, policies]);
+
+    // A statement that is kept and run again counts as another read.
+    for _ in 0..2 {
+        f.rt.store()
+            .read(|c| {
+                let mut kept = c.prepare_cached("SELECT manifest FROM run_snapshots")?;
+                Ok(kept.query_row([], |r| r.get::<_, String>(0))?)
+            })
+            .unwrap();
+    }
+    assert_eq!(reads.taken(), [0, 3, policies]);
 }
 
 #[test]

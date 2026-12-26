@@ -694,17 +694,23 @@ fn optional_json(text: Option<String>) -> Result<Value> {
         .map(|v| v.unwrap_or(Value::Null))
 }
 
-pub(crate) fn next_sequence(tx: &Transaction<'_>) -> Result<i64> {
-    let counter: Option<String> = tx
+/// The number the next run or planned fire gets. The store never gave out
+/// this number or a higher one.
+pub(crate) fn upcoming_sequence(conn: &Connection) -> Result<i64> {
+    let counter: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key='next_run'", [], |r| {
             r.get(0)
         })
         .optional()?;
-    let n: i64 = counter
+    counter
         .as_deref()
         .unwrap_or("1")
         .parse()
-        .map_err(|_| CoreError::Store("invalid admission counter".into()))?;
+        .map_err(|_| CoreError::Store("invalid admission counter".into()))
+}
+
+pub(crate) fn next_sequence(tx: &Transaction<'_>) -> Result<i64> {
+    let n = upcoming_sequence(tx)?;
     let next = n
         .checked_add(1)
         .filter(|_| n > 0)
@@ -713,13 +719,53 @@ pub(crate) fn next_sequence(tx: &Transaction<'_>) -> Result<i64> {
     Ok(n)
 }
 
-fn next_run_id(tx: &Transaction<'_>, store_id: &str) -> Result<(String, i64)> {
+/// Raises the counter above every planned fire that still waits. Earlier builds
+/// let SQLite number some fires, which left the counter behind the queue. The
+/// next fire to be planned would then get a number that is already taken.
+pub(crate) fn raise_sequence_above_queue(store: &Store) -> Result<()> {
+    let needed = |conn: &Connection| -> Result<Option<i64>> {
+        let highest: Option<i64> =
+            conn.query_row("SELECT MAX(seq) FROM schedule_fires", [], |r| r.get(0))?;
+        let Some(highest) = highest else {
+            return Ok(None);
+        };
+        let next = highest
+            .checked_add(1)
+            .ok_or_else(|| CoreError::Store("admission counter exhausted".into()))?;
+        Ok((next > upcoming_sequence(conn)?).then_some(next))
+    };
+    if store.read(needed)?.is_none() {
+        return Ok(());
+    }
+    store.write(|tx| {
+        if let Some(next) = needed(tx)? {
+            tx.execute("INSERT INTO meta(key,value) VALUES ('next_run',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [next.to_string()])?;
+        }
+        Ok(())
+    })
+}
+
+/// The number is committed with the admission, before the run can write its
+/// first log record. So a log never holds a number its own store has yet to
+/// give out, whatever moment a crash hits; opening the log relies on that.
+pub(crate) fn next_run_id(tx: &Transaction<'_>, store_id: &str) -> Result<(String, i64)> {
     let n = next_sequence(tx)?;
     let mut random = [0u8; 8];
     getrandom::fill(&mut random)
         .map_err(|e| CoreError::Store(format!("run identity entropy: {e}")))?;
     let random = u64::from_ne_bytes(random);
     Ok((format!("run-{store_id}-{n}-{random:016x}"), n))
+}
+
+/// The number in an ID that [`next_run_id`] made for this store. IDs of other
+/// stores, and the shorter ones of older builds, give none.
+pub(crate) fn run_number(run_id: &str, store_id: &[u8]) -> Option<u64> {
+    let (rest, random) = run_id.strip_prefix("run-")?.rsplit_once('-')?;
+    let (store, number) = rest.rsplit_once('-')?;
+    if store.as_bytes() != store_id || random.len() != 16 {
+        return None;
+    }
+    number.parse().ok()
 }
 
 pub(crate) fn fire_error(error: &CoreError) -> bool {

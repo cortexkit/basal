@@ -1348,7 +1348,7 @@ the head codemode provider.
 - Without a key, a fresh OS-random run ID executes once, with no deduplication, withdrawal or late result. Its result warns that a lost reply cannot be recovered.
 - `description` is optional, at most 1,024 UTF-8 bytes, and has no line breaks.
 - `limits` may only lower wall time (1–1,800,000 ms), tool calls (1–200), and captured output (1–65,536 bytes).
-- The parent enforces 30 minutes of wall time, excluding intervals when the worker is blocked and every in-flight call is held on a person. Person wait has one cumulative 10-minute cap per run. The confined worker enforces 10 seconds of JavaScript CPU, 64 MiB heap and 1 MiB stack.
+- The parent enforces 30 minutes of wall time, excluding intervals when the worker is blocked and every in-flight call is held on a person. Person wait has one cumulative 10-minute cap per run. Both are measured on the wall clock and go on while the computer sleeps; a program whose time ran out meanwhile ends within 30 seconds after the computer wakes. The confined worker enforces 10 seconds of JavaScript CPU, 64 MiB heap and 1 MiB stack.
 - Windows runs codemode under the launcher's full worker confinement, with the codemode job commit limit rather than the larger flow limit.
 
 Basal records the run before calling core's `codemode.run_scope.open` over its own route stamped `reserved:basal` (the daemon-verified basal module principal), never by borrowing a program's agent authority:
@@ -1362,7 +1362,7 @@ Core replies:
 ```
 Expiry is fixed at admission time + 41 minutes. Basal checks the returned scope's daemon stamp for matching agent and run, and reads input schemas only from the daemon's declarations for the returned module/op. The optional preset is core's selection for the invoking agent's tool catalog: basal saves it with the opened scope reply and sends it on a program's tool call, in `ToolCallRequest.preset`, exactly when that provider's preset-less admission-time `tool.catalog` answer lists the run's preset in `presets` (tool-provider contract §4.3, `CatalogAnswer::lists_preset`). A provider that lists no presets, or lists other presets, gets no preset on its calls: the call then runs the provider's default variant, since an absent `preset` means exactly that. Basal first reads `tool.catalog` without a preset. It uses that answer for admission unless the answer is empty and lists the run's preset. Only then does Basal read again with that preset in the catalog arguments and use the second answer. A reply from core without a preset uses only the first answer. Late-result and withdraw requests do not carry a preset. The opened reply is already stored in the run-scope record, so no schema migration is needed. Core refusal codes, messages and optional details are preserved unchanged. No worker starts after a refused open or mismatched stamp.
 
-Every terminal path calls core's `codemode.run_scope.close` with `{run_id, epoch}` before exposing the result. Close replies `{closed, already_closed}`. Cancellation closes the scope before killing the worker. Startup interrupts unfinished runs, closes leftover scopes and never resends a call. If close fails, the result carries a warning and the scope's fixed expiry remains its outer bound.
+Every terminal path calls core's `codemode.run_scope.close` with `{run_id, epoch}` before exposing the result. Close replies `{closed, already_closed}`. Cancellation closes the scope before killing the worker. Startup interrupts unfinished runs, closes leftover scopes and never resends a call. If close fails, the result carries a warning, and the scope ends at its fixed expiry at the latest. Once that expiry has passed, core has ended the scope by itself: basal then sends neither a close nor an open for it, also when a program ends late or was still running at the last stop. Basal deletes its record of a scope together with the run, 24 hours after the run ended, if the scope was closed, refused or has expired. A record whose expiry isn't known stays until core confirms the close.
 
 ### Tool availability at dispatch
 
@@ -1404,7 +1404,7 @@ Basal is the onward carrier and custodian. One persistent, sleeping worker per p
 
 A transient provider/carrier/daemon reconnect does not change the run's scope epoch. Basal may reopen the same scoped route for `late_results`, `late_results.ack` and `tool.withdraw`, never to replay a tool action. Incarnation changes reset the cursor to null, including a restart during the final page's acknowledgement; already settled calls are not delivered twice. Only a definitive scope end, including a parent ending, ends held custody as unknown. Restarting basal still interrupts unfinished runs with no retry. When basal is told to stop, it ends each program as `interrupted` with code `basal_restarted` and stores that before its connection closes, so a program never sees a failure that only the restart produced; the scope is closed afterwards or at the next start. Call-key correlation and provider cursors are memory-only and are discarded on restart.
 
-Termination removes the run's custody targets before network cleanup. Cancel, budget exhaustion and deadlines withdraw held calls in parallel before closing the scope. Withdrawal cleanup has a two-second bound per call and retries transient refusals within that bound. A guaranteed not-started answer records `withdrawn`; a completed answer with a retained result records that known outcome. Started or uncertain answers remain `outcome_unknown`. Received final answers are never withdrawn. The call journal accepts `withdrawn` only when it has both send-intent and provider-call entry timestamps, plus a provider hold (`held`, any reason). These record permission to send, entry into the provider RPC, and the provider holding the call; no dispatch history is erased. `waited_on_person` is set only for a person-wait hold, and the journal refuses it on a call that was not held. Store schema 38 adds the `held` column by rebuilding `codemode_calls`; earlier holds were all counted as person waits, so existing rows start with `held` equal to `waited_on_person`. `cancelled` still means the call was never sent.
+Termination removes the run's custody targets before network cleanup. Cancel, budget exhaustion and deadlines withdraw held calls in parallel before closing the scope. Withdrawal cleanup has a two-second bound per call and retries transient refusals within that bound. A guaranteed not-started answer records `withdrawn`; a completed answer with a retained result records that known outcome. A model call's charge is stored together with that outcome: nothing if it never started, the reported cost if it completed. Started or uncertain answers remain `outcome_unknown`. Received final answers are never withdrawn. The call journal accepts `withdrawn` only when it has both send-intent and provider-call entry timestamps, plus a provider hold (`held`, any reason). These record permission to send, entry into the provider RPC, and the provider holding the call; no dispatch history is erased. `waited_on_person` is set only for a person-wait hold, and the journal refuses it on a call that was not held. Store schema 38 adds the `held` column by rebuilding `codemode_calls`; earlier holds were all counted as person waits, so existing rows start with `held` equal to `waited_on_person`. `cancelled` still means the call was never sent.
 
 A late `not_started` entry records `withdrawn` and rejects with `code: "not_started"` and the provider's `detail`. Cerebellum consent approval uses this to return `detail.consent: "approved"` without executing a potentially stale action; denial is a terminal refusal. Login handoff/capture return their real final result. The program may deliberately make a fresh call after approval, preferably after refreshing its screenshot or other state. That is a new journal position and call key, not an automatic retry by basal. See [the consent example](codemode.md#consent-then-a-fresh-call). Expired and reduced results settle as unknown outcomes, never guessed successes. Unknown entry kinds leave the call pending for its final result.
 
@@ -1667,15 +1667,20 @@ before its request is read. `describe` declares ref kind `agent` and one store,
 "basal-flows/1"}, reads: ["basal-flows/1"]}`, the same format `prepare`
 names on each item.
 
-- **Source.** `busy` reports `run_active` for a live run, `reconcile_open`
+- **Source.** `busy` reports `run_active` for a live run or a planned run that
+  hasn't started yet, `reconcile_open`
   for an unsettled call outcome or open decision card, and `approval_open` for
   an install card still waiting for an answer (a version's approval can't
-  follow the move). The operator settles these on this computer first.
+  follow the move). The operator settles these on this computer first. A planned
+  run starts by itself within moments, unless basal is being drained: then the
+  move waits until the drain ends. A planned run left behind by a flow that is
+  disabled, removed, expired or unapproved doesn't count.
   `prepare` rechecks that and freezes the agent in one store transaction: its flows admit nothing, due schedule times pass
   unplanned (the schedule's `missed` policy settles them if the move is
   aborted), and matching events wait in the flow's backlog. The flows are
   encoded as a `basal-flows/1` stream (capped at 64 MiB; a larger agent is
-  refused `not_exportable`) and admitted through Engram's session door (the
+  refused `not_exportable`, and so is one whose stream basal can't read back:
+  both lift the freeze) and admitted through Engram's session door (the
   `session-door` internal service of the `engram` module, the only path an
   agent's data takes between computers).
   An agent with nothing here to carry (no flow, instance, `kv` entry, run
@@ -1712,6 +1717,14 @@ names on each item.
   `moved_flows_pending`. Moved runs keep their admission order, and runs
   admitted here afterwards come after them. A flow of the agent here that the
   incoming copy doesn't carry ends removed (`removed_by: "moved:replaced"`).
+  One case is different: the agent moved away while basal was off here, so basal
+  recorded no departure. Then `activate` leaves each flow of the agent that was
+  installed here from its own script and manifest and that the cut doesn't
+  carry: its versions, approval, schedule and enable state stay as they are, and
+  the next move takes it along. This holds for a cut with no basal item too. The
+  agent's unused instances and copies of templates and packages are replaced. If
+  one of its flows ran, stored data or waits on a card since, the cut is refused
+  `local_advanced`.
 - **Archive.** When Entorhinal saves the agent to an archive file, the source
   runs `busy`, `prepare` and `export` as for a move, then the archive form of
   `release` (`{refs, cutId, archive}`). Unlike a move's release, the flows'
@@ -1733,7 +1746,11 @@ names on each item.
   `import` stages as on a move. `activate` with the matching `sourceCutId`
   reopens the retained flows exactly as they were before the archive, with
   approvals intact and nothing waiting for approval, and clears the archived
-  mark. If they changed since the archive, it refuses `local_advanced`. On a
+  mark. If they changed since the archive, it refuses `local_advanced`. A
+  Catalog copy whose package was uninstalled during the archive ends at that
+  point with its `kv` state, even if the package was installed again. The import
+  reply counts it as `"catalog_copy": n`, or basal logs the warning if the
+  uninstall came after `import`. On a
   computer without that retained copy, `activate` writes the cut as on a move:
   approved flows arrive disabled by `move` and wait for this computer's
   approval. `abort` after `import` drops the staging only; the archived rows
@@ -1786,12 +1803,22 @@ unsupported. Exclude it from OS-level backups and the ENGRAM backup catalog.
 Back up the SQLite store using its supported backup procedure instead. A SQLite
 restore can leave the log missing, foreign, older or newer than the store. Basal
 then reinitializes the log once and marks previously live runs `history_lost`.
+It sees that the log is newer by a file the store doesn't know, or by a run whose
+number the store has yet to give out.
 A repeated boot must not advance the epoch again. A corrupt retained segment or
 broken link chain is a startup failure, not permission to discard evidence:
 preserve the files and investigate the operator diagnostic. `ck doctor` reports
 it as `run_log.damaged` and names the folder and the file. With basal stopped
 (`ck module stop basal`), move `run-log/` aside and keep it; the next start
 treats the log as missing.
+
+**After a restore, automations may do again what they did since the backup.** The
+restored store doesn't know which scheduled times and events were already handled
+after the backup was made, and basal can't work it out from the log. Such a run
+is a new one with new idempotency keys, so a service or file it writes to sees a
+second write, which can also overwrite a change made in between. Before you start
+basal on a restored store, consider what each automation has done since the
+backup.
 
 ### Resolving history_lost
 

@@ -365,7 +365,7 @@ STAGE_DIR="$HOME/stage with spaces"
 CONTROL_DIR="$HOME/controls"
 codesign_flags() { printf '0x10000(runtime)'; }
 git() {
-  [ "$*" = "-C $ROOT show HEAD:crates/basal-core/src/schema.rs" ] || exit 90
+  [ "$*" = "-C $ROOT show HEAD:crates/basal-core/src/run_cutover/schema.rs" ] || exit 90
   /bin/cat "$HOME/schema.rs"
 }
 ''' + ('''prepare_card "$STAGE_DIR"

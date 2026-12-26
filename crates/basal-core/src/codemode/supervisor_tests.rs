@@ -143,7 +143,7 @@ impl Transport for FakeTransport {
         _: &basal_host::transport::RunToolOptions,
     ) -> std::result::Result<Value, WireError> {
         assert_eq!(run, "codemode:r");
-        assert_eq!(module, "notes");
+        assert!(matches!(module, "notes" | "broca"), "{module}");
         self.custody_count.fetch_add(1, Ordering::SeqCst);
         if self.custody_controlled.load(Ordering::SeqCst) {
             let (reply, done) = mpsc::sync_channel(1);
@@ -3175,9 +3175,10 @@ fn a_run_waiting_on_a_held_tool_sleeps_until_the_answer_wakes_it() {
     // event and counted its wake. Nothing else is due before the answer.
     f.console_handshake("idle\n");
     let idle = f.wakes();
-    // The driver reports how long it will block before every wait. The wait
-    // that follows the `idle`-th wake must run all the way to the wall
-    // deadline: a driver polling on a timer would block for less.
+    // The driver reports how long it will block before every wait. In the wait
+    // that follows the `idle`-th wake it must look at nothing but the wall
+    // clock, and at that only now and then: a driver polling on a timer would
+    // block for less.
     let wait = loop {
         let report = parked
             .recv_timeout(TIMEOUT)
@@ -3188,8 +3189,8 @@ fn a_run_waiting_on_a_held_tool_sleeps_until_the_answer_wakes_it() {
     };
     assert_eq!(
         wait,
-        Duration::from_millis((FAR_DEADLINE - 100) as u64),
-        "the driver must sleep until its deadline while the provider is held"
+        Duration::from_secs(30),
+        "the driver must sleep between two looks at the clock while the provider is held"
     );
     held.reply.send(Ok(json!(1))).unwrap();
     assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
@@ -3213,6 +3214,46 @@ fn a_manual_clock_jump_past_the_deadline_ends_a_sleeping_run() {
     assert_eq!(f.calls()[0].code.as_deref(), Some("no_outcome"));
     drop(held);
     f.assert_order();
+}
+
+/// The computer slept past the deadline: the clock shows it, but no event says
+/// so and the driver's wait has not run out.
+#[test]
+fn a_quiet_program_past_its_deadline_ends_at_the_next_look_at_the_clock() {
+    let f = Fixture::new();
+    *f.supervisor.0.look_again.lock().unwrap() = Some(Duration::from_millis(10));
+    let held = f.held_far_from_its_deadline();
+    f.console_handshake("idle\n");
+    let before = (f.wakes(), f.host.events.lock().unwrap().len());
+    let writes = f.writes_of(|| wait_until("three more looks", || f.wakes() >= before.0 + 3));
+    assert_eq!(writes, 0, "a look at the clock stores nothing");
+    assert_eq!(f.host.events.lock().unwrap().len(), before.1);
+    assert_eq!(
+        f.supervisor.result("r").unwrap().unwrap()["status"],
+        "running"
+    );
+
+    f.clock.set_unnoticed(FAR_DEADLINE);
+    assert_eq!(f.terminal()["status"], "budget_exhausted:wall");
+    drop(held);
+}
+
+/// The same for a program that waits for a person.
+#[test]
+fn a_persons_time_that_ran_out_unnoticed_ends_the_call_at_the_next_look() {
+    let f = Fixture::new();
+    *f.supervisor.0.look_again.lock().unwrap() = Some(Duration::from_millis(10));
+    let (_, pull) = f.provider_held();
+    f.clock.set_unnoticed(600_100);
+    f.custody_attempt("tool.withdraw")
+        .reply
+        .send(Ok(json!({"answer":"withdrawn"})))
+        .unwrap();
+    let delivery = f.delivery();
+    assert_eq!(delivery.settlement, Settlement::Rejected);
+    let error: Value = serde_json::from_str(delivery.value.as_str()).unwrap();
+    assert_eq!(error["code"], "person_not_answered");
+    drop(pull);
 }
 
 /// A worker that writes faster than it reads: its next frame stays unread
@@ -3608,6 +3649,66 @@ fn restart_leaves_an_expired_leftover_scope_alone() {
     f.supervisor.recover().unwrap();
     let events = f.host.events.lock().unwrap();
     assert!(!events.iter().any(|e| e == "core_close"), "{events:?}");
+}
+
+/// Startup asks core to close a scope only while core may still hold it. An
+/// expired one is neither closed nor opened again to learn its epoch: the fake
+/// core answers nothing but a close. Its row never says that it was closed.
+#[test]
+fn restart_asks_core_only_about_scopes_that_can_still_be_open() {
+    const NOW: i64 = 100;
+    for running in [false, true] {
+        for expiry in [Some(NOW), Some(NOW + 1), None] {
+            let f = Fixture::new();
+            let expired = expiry == Some(NOW);
+            f.host
+                .store
+                .write(|tx| {
+                    store::insert_run(tx, &new_run("r"), None)?;
+                    if !running {
+                        let completed = super::super::store::tests::completed();
+                        store::commit_terminal(tx, "r", &completed, NOW)?;
+                    }
+                    let request = expiry.map_or(json!({}), |at| json!({"expires_at_ms":at}));
+                    let opened = (!expired).then(|| {
+                        json!({"scope":{"ref":"scope-r","epoch":7},
+                            "expires_at_ms":expiry.unwrap_or(1),"catalog":[]})
+                        .to_string()
+                    });
+                    tx.execute(
+                        "INSERT INTO codemode_scopes(run_id,request,opened) VALUES ('r',?1,?2)",
+                        rusqlite::params![request.to_string(), opened],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            f.supervisor.recover().unwrap();
+            let case = format!("running: {running}, expiry: {expiry:?}");
+            let asked = f.host.events.lock().unwrap().clone();
+            let asked = asked.iter().filter(|event| *event == "core_close").count();
+            assert_eq!(asked, usize::from(!expired), "{case}");
+            assert_eq!(scope_closed(&f.host.store), !expired, "{case}");
+            let result = f.supervisor.result("r").unwrap().unwrap();
+            let status = if running { "interrupted" } else { "completed" };
+            assert_eq!(result["status"], status, "{case}");
+            assert_eq!(result["warnings"], json!([]), "{case}");
+        }
+    }
+}
+
+/// A computer that slept through the expiry ends the program it still has. Its
+/// scope is over, so core isn't asked, and nothing claims that it was closed.
+#[test]
+fn a_program_that_ends_after_its_scope_expired_asks_core_nothing() {
+    let f = Fixture::new();
+    f.standard();
+    save_core_scope(&f);
+    f.clock.set(2_460_100);
+    let result = f.terminal();
+    assert_eq!(result["status"], "budget_exhausted:wall");
+    assert_eq!(result["warnings"], json!([]));
+    assert!(!f.host.events.lock().unwrap().contains(&"core_close".into()));
+    assert!(!scope_closed(&f.host.store));
 }
 
 #[test]

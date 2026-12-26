@@ -88,6 +88,19 @@ const AGENT_FLOWS: &str = "SELECT flow_id FROM agent_move_flow_agents WHERE agen
 const LIVE_FLOWS: &str = "SELECT a.flow_id FROM agent_move_flow_agents a JOIN flows f USING(flow_id) \
      WHERE a.agent_id=?1 AND COALESCE(f.removed_by,'') NOT LIKE 'moved:%' AND f.removed_by IS NOT 'catalog'";
 
+/// The agent's live flows (`?1`) that exist nowhere else: each has versions of
+/// its own here, and is neither an instance of a template or package nor a copy
+/// from the catalog. An instance or copy can be made again from what it was made
+/// of.
+fn own_flows() -> String {
+    format!(
+        "SELECT o.flow_id FROM flows o WHERE o.flow_id IN ({LIVE_FLOWS}) AND o.package IS NULL
+           AND EXISTS (SELECT 1 FROM installs i WHERE i.flow_id=o.flow_id)
+           AND NOT EXISTS (SELECT 1 FROM template_instances t WHERE t.flow_id=o.flow_id)
+           AND NOT EXISTS (SELECT 1 FROM catalog_copies c WHERE c.flow_id=o.flow_id)"
+    )
+}
+
 // First-use intents have no flows row yet. Carry their last ensure generation
 // anyway so the receiver can refuse requests that replay it.
 fn live_catalog_copies() -> String {
@@ -160,7 +173,8 @@ pub fn flow_held(conn: &Connection, flow_id: &str) -> Result<bool> {
 /// Why an agent's flows can't be cut now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Busy {
-    /// `run_active`, `reconcile_open`, `approval_open` for an install card
+    /// `run_active` for a run in progress or a planned one that is about to
+    /// start, `reconcile_open`, `approval_open` for an install card
     /// still waiting for an answer, or `move_in_progress` when another
     /// cut froze the agent and hasn't been released or aborted.
     pub code: &'static str,
@@ -203,6 +217,70 @@ pub fn busy(conn: &Connection, agent: &str) -> Result<Option<Busy>> {
         ),
     })
     .or(waiting_card(conn, agent)?))
+}
+
+/// Whether the agent's flows can't be cut now: they are in use ([`busy`]), or a
+/// run is already planned. A planned run is in no cut, and the schedule has
+/// moved past its time, so the other computer would never make up for it.
+pub fn cut_busy(conn: &Connection, agent: &str, now_ms: i64) -> Result<Option<Busy>> {
+    match busy(conn, agent)? {
+        Some(busy) => Ok(Some(busy)),
+        None => planned_run(conn, agent, now_ms),
+    }
+}
+
+/// A planned run of the agent that this computer would still start. Usually the
+/// next pass of the engine does. A held agent's planned runs wait for the end of
+/// the hold, so they must not stop the cut that holds it.
+fn planned_run(conn: &Connection, agent: &str, now_ms: i64) -> Result<Option<Busy>> {
+    if hold(conn, agent)?.is_some() {
+        return Ok(None);
+    }
+    let flows: Vec<String> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT DISTINCT flow_id FROM schedule_fires WHERE flow_id IN ({LIVE_FLOWS}) ORDER BY flow_id"
+        ))?;
+        stmt.query_map([agent], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for flow in flows {
+        if starts_planned(conn, &flow, now_ms)? {
+            let reason = if crate::admission::draining(conn)? {
+                format!(
+                    "flow {flow} has a planned run that waits because Basal is being drained; end the drain, then try again"
+                )
+            } else {
+                format!("flow {flow} has a planned run that is about to start; try again shortly")
+            };
+            return Ok(Some(Busy {
+                code: "run_active",
+                reason,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether admission would start a planned run of `flow_id`, now or after a
+/// drain. It drops the planned runs of a flow that was removed, has expired, is
+/// disabled (which a pause is too) or has no approved version it can use. Such a
+/// leftover can still be stored, and it must not hold a move up for good.
+fn starts_planned(conn: &Connection, flow_id: &str, now_ms: i64) -> Result<bool> {
+    if crate::packages::removed(conn, flow_id)?
+        || crate::templates::expired(conn, flow_id, now_ms)?
+        || crate::install::is_disabled(conn, flow_id)?
+    {
+        return Ok(false);
+    }
+    match crate::install::approved(conn, flow_id) {
+        Ok(approved) => Ok(approved.is_some_and(|a| {
+            a.code_hash == crate::ids::code_hash(&a.script, &a.manifest)
+                && crate::manifest::Manifest::parse_stored(&a.manifest).is_ok()
+        })),
+        // Admission drops the planned runs of an approval it can't read.
+        Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// An install card still waiting for an answer: its version's approval
@@ -295,10 +373,14 @@ pub fn cut(conn: &Connection, cut_id: &str) -> Result<Option<Cut>> {
     .transpose()
 }
 
+/// Writes a cut's checkpoint. [`local`] takes the agent's latest cut by
+/// `updated_at`, and the clock can be put back between two cuts, so a cut always
+/// gets a later time than every cut of the agent written before it.
 pub fn save_cut(tx: &Transaction, cut: &Cut, now_ms: i64) -> Result<()> {
     tx.execute(
         "INSERT INTO agent_move_cuts(cut_id,agent_id,side,step,refs,session_ref,end_offset,digest,fingerprint,dropped,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,
+            MAX(?11,COALESCE((SELECT MAX(updated_at)+1 FROM agent_move_cuts WHERE agent_id=?2),?11)))
          ON CONFLICT(cut_id) DO UPDATE SET agent_id=excluded.agent_id,side=excluded.side,step=excluded.step,
             refs=excluded.refs,session_ref=excluded.session_ref,end_offset=excluded.end_offset,
             digest=excluded.digest,fingerprint=excluded.fingerprint,dropped=excluded.dropped,updated_at=excluded.updated_at",
@@ -412,7 +494,10 @@ pub enum Local {
     /// agent moved away without this module taking part in the move: no
     /// cut of the agent was ever recorded here, and none of the flows ran,
     /// stored `kv`, or waits on a card or call outcome. An incoming cut,
-    /// with or without an item for this module, replaces them.
+    /// with or without an item for this module, replaces the instances and
+    /// copies among them, and leaves the agent's own flows that it doesn't
+    /// carry ([`own_flows`]). Flows left that way by a cut that carried
+    /// nothing are unused again for the next cut until they change.
     Unused,
 }
 
@@ -481,19 +566,33 @@ pub fn local(conn: &Connection, agent: &str) -> Result<Local> {
     if !has_cut_history(conn, agent)? && first_use(conn, agent)?.is_none() {
         return Ok(Local::Unused);
     }
-    let last: Option<String> = conn
+    // An archived agent's rows are compared with the cut its hold names,
+    // whatever the clock said when other cuts were written.
+    let archived = match hold(conn, agent)? {
+        Some(Hold::Archived { cut_id, .. }) => Some(cut_id),
+        _ => None,
+    };
+    let last: Option<(String, bool)> = conn
         .query_row(
-            "SELECT fingerprint FROM agent_move_cuts WHERE agent_id=?1 AND fingerprint IS NOT NULL \
-             AND step IN ('exported','released','activated') ORDER BY updated_at DESC, cut_id DESC LIMIT 1",
-            [agent],
-            |r| r.get(0),
+            "SELECT fingerprint, step='activated' AND session_ref IS NULL FROM agent_move_cuts \
+             WHERE agent_id=?1 AND fingerprint IS NOT NULL \
+             AND step IN ('exported','released','activated') AND (?2 IS NULL OR cut_id=?2) \
+             ORDER BY updated_at DESC, cut_id DESC LIMIT 1",
+            params![agent, archived],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-        .flatten();
-    Ok(if last == Some(fingerprint(conn, agent)?) {
-        Local::AtCut
-    } else {
+        .optional()?;
+    let Some((last, brought_nothing)) = last else {
+        return Ok(Local::Advanced);
+    };
+    Ok(if last != fingerprint(conn, agent)? {
         Local::Advanced
+    } else if brought_nothing {
+        // All that is live was left here by that cut, and hasn't been used
+        // since: a run or a stored value would show in the fingerprint.
+        Local::Unused
+    } else {
+        Local::AtCut
     })
 }
 
@@ -589,15 +688,16 @@ pub fn collision(conn: &Connection, agent: &str, staged: &Staged) -> Result<Opti
 }
 
 /// Freezes the agent for `cut_id`, rechecking in the same transaction that
-/// none of its flows is busy. An agent already tombstoned or archived here
-/// keeps that hold (its flows are stopped already).
+/// none of its flows is busy or has a planned run ([`cut_busy`]). An agent
+/// already tombstoned or archived here keeps that hold (its flows are stopped
+/// already).
 pub fn freeze(
     tx: &Transaction,
     agent: &str,
     cut_id: &str,
     now_ms: i64,
 ) -> Result<std::result::Result<(), Busy>> {
-    if let Some(busy) = busy(tx, agent)? {
+    if let Some(busy) = cut_busy(tx, agent, now_ms)? {
         return Ok(Err(busy));
     }
     match hold(tx, agent)? {
@@ -691,6 +791,7 @@ pub fn encode(
         })
         .collect();
     let mut snapshots = BTreeSet::new();
+    let mut withdrawn = Vec::new();
     let mut history = Vec::new();
     for flow in flows {
         let id = flow["flow_id"].as_str().unwrap_or_default().to_owned();
@@ -716,6 +817,7 @@ pub fn encode(
                 }),
             )
         } else {
+            withdrawn.extend(withdrawn_version(conn, &id)?);
             write_flow_frames(conn, &mut writer, &id, flow)?
         };
         if let Err(message) = wrote {
@@ -772,6 +874,15 @@ pub fn encode(
             return Ok(Err(message));
         }
     }
+    // Each of these comes after every other snapshot of its flow, which is how
+    // the receiver knows it: see `Staged::materialized_version`.
+    for snapshot in &withdrawn {
+        snapshots.retain(|(flow_id, version, hash): &(String, i64, String)| {
+            snapshot["flow_id"] != flow_id.as_str()
+                || snapshot["flow_version"] != *version
+                || snapshot["code_hash"] != hash.as_str()
+        });
+    }
     for (flow_id, version, hash) in snapshots {
         let found = rows(
             conn,
@@ -785,6 +896,11 @@ pub fn encode(
             if let Err(message) = writer.frame(&Value::Object(snapshot)) {
                 return Ok(Err(message));
             }
+        }
+    }
+    for snapshot in withdrawn {
+        if let Err(message) = writer.frame(&Value::Object(snapshot)) {
+            return Ok(Err(message));
         }
     }
     for (run_id, hash) in history {
@@ -815,6 +931,49 @@ pub fn encode(
     }
     counts.insert("queued_event".into(), queued_events(conn, agent)?);
     Ok(writer.finish(agent, cut_id, counts))
+}
+
+/// The version of the instance `flow_id` as a run snapshot, when its approval
+/// was withdrawn: the flow's record then names no version. `None` as well when
+/// this computer no longer has that version's code.
+///
+/// Readers have always accepted a snapshot that no run names, while a new
+/// member on the instance's record would make an older one refuse the stream.
+fn withdrawn_version(conn: &Connection, flow_id: &str) -> Result<Option<Map<String, Value>>> {
+    let instance: Option<(Option<String>, i64)> = conn
+        .query_row(
+            "SELECT f.package,t.current_version FROM template_instances t JOIN flows f USING(flow_id)
+             WHERE t.flow_id=?1 AND f.approved_version IS NULL AND t.current_version IS NOT NULL",
+            [flow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((package, version)) = instance else {
+        return Ok(None);
+    };
+    let code: Option<(String, String)> = conn
+        .query_row(
+            "SELECT script,manifest FROM package_versions WHERE package=?1 AND version=?2
+             UNION ALL SELECT script,manifest FROM catalog_installs WHERE package=?1 AND version=?2
+             UNION ALL SELECT script,manifest FROM run_snapshots WHERE flow_id=?3 AND flow_version=?2
+             LIMIT 1",
+            params![package, version, flow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(code.map(|(script, manifest)| {
+        // The approval may be gone because the stored hash didn't match this
+        // script and manifest. Readers check that it does, so take it from them.
+        let hash = stream::hex(&crate::ids::code_hash(&script, &manifest));
+        Map::from_iter([
+            ("kind".to_owned(), json!("snapshot")),
+            ("flow_id".to_owned(), json!(flow_id)),
+            ("flow_version".to_owned(), json!(version)),
+            ("code_hash".to_owned(), json!(hash)),
+            ("script".to_owned(), json!(script)),
+            ("manifest".to_owned(), json!(manifest)),
+        ])
+    }))
 }
 
 fn write_catalog_frame(
@@ -1139,11 +1298,23 @@ fn sql_error(error: rusqlite::Error) -> ActivateRefusal {
 /// Deletes the rows of the agent's old copy of `flow_id` that the incoming
 /// copy replaces. The `flows` row itself is updated in place by the caller,
 /// so rows keyed to it elsewhere (event receipts, health counters) stay.
-fn clear_old_copy(tx: &Transaction, flow_id: &str) -> Result<()> {
-    tx.execute(
-        "DELETE FROM run_history WHERE flow_id=?1 AND NOT EXISTS (SELECT 1 FROM obligations o WHERE o.run_id=run_history.run_id AND o.state<>'settled')",
-        [flow_id],
-    )?;
+fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
+    const SETTLED: &str = "FROM run_history WHERE flow_id=?1 AND NOT EXISTS
+        (SELECT 1 FROM obligations o WHERE o.run_id=run_history.run_id AND o.state<>'settled')";
+    // The run log keeps a file until each run in it has provably ended, and
+    // once a run's history is gone, only a tombstone proves it. Earlier builds
+    // ended a retried run that made no write without leaving a tombstone.
+    let ended: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT run_id,trigger_id {SETTLED} ORDER BY admit_seq,run_id"
+        ))?;
+        stmt.query_map([flow_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (run_id, trigger_id) in &ended {
+        crate::run_retention::tombstone_trigger(tx, flow_id, trigger_id, run_id, now_ms)?;
+    }
+    tx.execute(&format!("DELETE {SETTLED}"), [flow_id])?;
     tx.execute(
         "DELETE FROM run_snapshots WHERE flow_id=?1 AND snapshot_id NOT IN (SELECT snapshot_id FROM run_history UNION SELECT snapshot_id FROM live_runs)",
         [flow_id],
@@ -1260,11 +1431,27 @@ pub fn copies_without_package(conn: &Connection, staged: &Staged) -> Result<Vec<
     Ok(lost)
 }
 
+/// The flow ids of the agent's catalog copies whose package was uninstalled
+/// while a hold kept them as they were. The end of the hold ends each of them
+/// and deletes its values ([`reopen`]), even if the package is back by then.
+pub fn copies_to_detach(conn: &Connection, agent: &str) -> Result<Vec<String>> {
+    // An uninstall also marks copies that had ended before. They lose nothing.
+    let mut stmt = conn.prepare(
+        "SELECT flow_id FROM catalog_copies WHERE agent_id=?1 AND removed_by IS NULL
+           AND detach_generation IS NOT NULL ORDER BY flow_id",
+    )?;
+    Ok(stmt
+        .query_map([agent], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Writes a decoded stream as the agent's flows on this computer, in the
 /// caller's transaction. The agent's tombstoned copy (a move back), its
 /// archived copy (a restore from another archive than the one it holds),
 /// a live copy that matches the last cut, or a live copy that was never used
-/// ([`Local::Unused`]) is replaced. A flow that was
+/// ([`Local::Unused`]) is replaced. When no departure was recorded here, the
+/// agent's own flows that the stream doesn't carry stay exactly as they are
+/// ([`own_flows`]): no other computer has them. A flow that was
 /// approved on the source arrives disabled by `move`, with its approved
 /// version back to `validated`, and waits in `agent_move_pending`; any
 /// other flow arrives in the source's own enable state.
@@ -1312,7 +1499,8 @@ fn write_staged(
     }
     // Settle local detaches before writing the incoming copy's values.
     let prior_hold = hold(tx, agent)?;
-    if matches!(prior_hold, Some(Hold::Moved { .. } | Hold::Archived { .. })) {
+    let departed = matches!(prior_hold, Some(Hold::Moved { .. } | Hold::Archived { .. }));
+    if departed {
         catalog_copies::finish_deferred_detaches(tx, agent, now_ms)?;
     }
     if !matches!(prior_hold, Some(Hold::Moved { .. })) {
@@ -1329,8 +1517,37 @@ fn write_staged(
             .collect::<rusqlite::Result<_>>()?
     };
     let incoming: BTreeSet<String> = staged.flow_ids().into_iter().collect();
+    // After a recorded move away or archive, the incoming copy says what the
+    // agent still has. Without one, nothing that is only here ever left.
+    let own: BTreeSet<String> = if departed {
+        BTreeSet::new()
+    } else {
+        let mut stmt = tx.prepare(&own_flows())?;
+        stmt.query_map([agent], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    // An older cut can bring an instance from an earlier lifetime. Going back to
+    // its numbers would give a later lifetime or event one that this computer
+    // has already used: the setup run would be taken for one that ran before,
+    // and readers would skip the event. A tombstone keeps its instance's row, so
+    // this covers a move back too.
+    let used: BTreeMap<String, [(&str, i64); 2]> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT flow_id,incarnation,seq FROM template_instances WHERE flow_id IN ({AGENT_FLOWS})"
+        ))?;
+        stmt.query_map([agent], |r| {
+            Ok((
+                r.get(0)?,
+                [("incarnation", r.get(1)?), ("seq", r.get(2)?)],
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
     for flow in &old {
-        clear_old_copy(tx, flow)?;
+        if own.contains(flow) && !incoming.contains(flow) {
+            continue;
+        }
+        clear_old_copy(tx, flow, now_ms)?;
         if !incoming.contains(flow) {
             // A flow of the agent here that the incoming copy doesn't carry:
             // its versions are gone with the old copy, so it ends removed
@@ -1569,19 +1786,27 @@ fn write_staged(
             {
                 continue;
             }
-            let row = match values(record, columns, &["kind"], kind) {
+            let mut row = match values(record, columns, &["kind"], kind) {
                 Ok(row) => row,
                 Err(m) => return rejected(m),
             };
+            if kind == "instance"
+                && let Some(used) = record["flow_id"].as_str().and_then(|id| used.get(id))
+            {
+                for (column, floor) in used {
+                    let at = columns
+                        .iter()
+                        .position(|(n, _)| n == column)
+                        .expect("a listed instance column");
+                    if let SqlValue::Integer(number) = &mut row[at] {
+                        *number = (*number).max(*floor);
+                    }
+                }
+            }
             let current_version = if kind == "instance" {
-                // Old move streams carry the materialized version on the
-                // flow record rather than the template instance record.
-                let flow_id = record["flow_id"].as_str();
-                let version: Option<i64> = tx.query_row(
-                    "SELECT approved_version FROM flows WHERE flow_id=?1",
-                    [flow_id],
-                    |r| r.get(0),
-                )?;
+                let version = record["flow_id"]
+                    .as_str()
+                    .and_then(|id| staged.materialized_version(id));
                 vec![(
                     "current_version",
                     version.map_or(SqlValue::Null, SqlValue::Integer),

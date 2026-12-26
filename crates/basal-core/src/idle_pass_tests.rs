@@ -66,6 +66,15 @@ fn an_idle_pass_costs_the_same_however_many_instances_are_over() {
         let f = fixture(ended);
         // The first pass finds out when the next instance ends.
         pass(&f.rt);
+        // Other tests start schedules in their own stores at the same time. That
+        // must not make this store look for its next end again.
+        let elsewhere = fixture(1);
+        let now = jiff::Timestamp::from_millisecond(NOW).unwrap();
+        elsewhere
+            .rt
+            .store()
+            .write(|tx| crate::schedule::table::enable(tx, "ended-1", now))
+            .unwrap();
         let writes = f.rt.store().write_transactions_for_test();
         let (wake, steps) = f.rt.store().steps_for_test(|| pass(&f.rt));
         assert_eq!(wake, Some(NOW + 50_000), "the end of the waiting instance");

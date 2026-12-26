@@ -74,11 +74,8 @@ impl Late {
     ) -> Mapped {
         match self {
             Self::NotStarted { reason, detail } => {
-                let mut mapped = Mapped::rejected(
-                    Outcome::Withdrawn,
-                    NOT_STARTED,
-                    reason.as_deref().unwrap_or(DID_NOT_START),
-                );
+                let mut mapped =
+                    Mapped::never_ran(NOT_STARTED, reason.as_deref().unwrap_or(DID_NOT_START));
                 mapped.detail = detail;
                 mapped
             }

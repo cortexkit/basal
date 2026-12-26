@@ -97,6 +97,7 @@ impl MemoryRegistry {
                 log_hwm: Lsn::default(),
                 floor_synced: Lsn::default(),
                 admissions: BTreeMap::new(),
+                next_run: None,
             }),
             fail_promotion: AtomicBool::new(false),
         })
@@ -418,26 +419,40 @@ fn frames_keep_their_bytes_at_every_size() {
 #[test]
 fn a_frame_is_written_and_read_in_one_buffer() {
     use crate::dry_run_text::producer_alloc::total;
-    const KEY: usize = 1024 * 1024;
-    let facts = facts_with_key(KEY);
-    let old = total(|| drop(frame_in_three_buffers(3, &facts)));
-    assert!(old > 3 * KEY, "the count misses copies: {old}");
-
-    let mut bytes = Vec::new();
-    let written = total(|| bytes = format::frame(3, &facts).unwrap());
-    assert!(written < KEY + 4096, "writing took {written} bytes");
-
+    const LONG: usize = 1024 * 1024;
+    // How a buffer grows depends on what still follows the long field.
+    let long_before_others = facts_with_key(LONG);
+    let long_near_the_end = Facts {
+        acknowledged: "a".repeat(LONG),
+        ..Facts::committed()
+    };
     let scratch = Scratch::new();
     let path = scratch.0.join("frame");
-    fs::write(&path, &bytes).unwrap();
-    let mut file = File::open(&path).unwrap();
-    let mut frame = None;
-    let read = total(|| frame = format::read_frame(&mut file).unwrap());
-    assert!(read < KEY + 4096, "reading took {read} bytes");
-    let frame = frame.unwrap();
-    assert_eq!((frame.kind, frame.end), (3, bytes.len() as u64));
-    assert!(frame.payload == bytes[9..]);
-    assert!(format::decode::<Facts>(&frame.payload).unwrap() == facts);
+    for facts in [long_before_others, long_near_the_end] {
+        let old = total(|| drop(frame_in_three_buffers(3, &facts)));
+        assert!(old > 3 * LONG, "the count misses copies: {old}");
+
+        let mut bytes = Vec::new();
+        let written = total(|| bytes = format::frame(3, &facts).unwrap());
+        // A growing buffer counts what it gains, so the returned one accounts
+        // for its capacity, however much `Vec` reserved. A second buffer for
+        // the record would add at least its length.
+        let returned = bytes.capacity();
+        assert!(
+            written < returned + LONG,
+            "writing took {written} bytes for a buffer of {returned}"
+        );
+
+        fs::write(&path, &bytes).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let mut frame = None;
+        let read = total(|| frame = format::read_frame(&mut file).unwrap());
+        assert!(read < LONG + 4096, "reading took {read} bytes");
+        let frame = frame.unwrap();
+        assert_eq!((frame.kind, frame.end), (3, bytes.len() as u64));
+        assert!(frame.payload == bytes[9..]);
+        assert!(format::decode::<Facts>(&frame.payload).unwrap() == facts);
+    }
 }
 
 #[test]

@@ -110,6 +110,7 @@ unix_tests() {
     if [[ $platform == linux && ${#args[@]} -gt 0 ]]; then
         run cargo test --locked --no-fail-fast "${args[@]}"
         if [[ " $selected " == *' basal-host '* ]]; then
+            package_args basal-core basal-host basal-launch
             run cargo test --locked --no-fail-fast "${args[@]}" --features basal-host/rig-kill-hook
         fi
     fi

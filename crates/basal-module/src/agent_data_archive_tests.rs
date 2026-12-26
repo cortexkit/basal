@@ -236,6 +236,50 @@ fn a_restore_here_still_works_after_the_history_retention_has_passed() {
     assert_eq!(sweep(), ["run-a-1"], "retention goes on after the restore");
 }
 
+/// The archive hold names the cut that its rows belong to. Another cut that this
+/// computer dated later, before its clock was put back, says nothing about them.
+#[test]
+fn a_restore_here_works_when_the_clock_was_put_back_before_the_archive() {
+    let door = FakeDoor::new();
+    let b = Computer::new("restore-clock-b", &door);
+    let a = Computer::new("restore-clock-a", &door);
+    b.seed();
+    move_agent(&door, &b, &a, CUT);
+    // The agent ran here after it arrived.
+    a.exec(
+        "INSERT INTO run_history(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,trigger,admitted_at,admit_seq,ended_at,state,result_size,call_counts,writes_sent,tokens_charged,cost_microusd,broken,activation_count,script_started,phase,deadline_exempt,history_lost,commit_seq)
+           SELECT 'run-a-2','f-alpha',1,snapshot_id,'t2','schedule','{}',20,2,21,'succeeded',0,'{}',0,0,0,0,1,1,'done',0,0,2 FROM run_snapshots",
+    );
+    let before = snapshot(&a);
+    archive_agent(&door, &a);
+    // A build that dated cuts by the clock alone left these times behind.
+    a.exec(&format!(
+        "UPDATE agent_move_cuts SET updated_at=CASE cut_id WHEN '{CUT}' THEN 1000000 ELSE 700000 END"
+    ));
+    assert_eq!(
+        a.sample("receiver", "agent_data.diverged", RESTORE)
+            .unwrap(),
+        json!({"refs": [{"state": "at_cut"}]})
+    );
+    restore(&a, Op::Import, ARCHIVE_CUT).unwrap();
+    assert_eq!(restore(&a, Op::Activate, ARCHIVE_CUT).unwrap(), json!({}));
+    assert_eq!(snapshot(&a), before);
+    assert!(a.sql(HOLDS).is_empty());
+}
+
+#[test]
+fn a_change_made_during_the_archive_still_refuses_the_restore() {
+    let door = FakeDoor::new();
+    let a = Computer::new("restore-changed", &door);
+    a.seed();
+    archive_agent(&door, &a);
+    a.exec("UPDATE kv SET value='5',revision=5");
+    assert_eq!(
+        code(restore(&a, Op::Import, ARCHIVE_CUT)),
+        RefusalCode::LocalAdvanced
+    );
+}
+
 #[test]
 fn an_archived_empty_agent_is_reopened_without_an_item() {
     let door = FakeDoor::new();
@@ -478,4 +522,142 @@ fn archive_and_restore_refusals_stay_in_each_ops_row() {
         Op::Abort,
         RefusalCode::InvalidState,
     );
+}
+
+/// Gives the agent its own instance of the package that [`catalog_copy`] uses.
+fn instance_beside_copy(a: &Computer) -> [String; 2] {
+    let copy = catalog_copy(a);
+    a.exec(&format!(
+        "INSERT INTO flows(flow_id,owner,package,created_at) VALUES ('counter-own','{AGENT}','counter',1);
+         INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES ('counter-own','{{\"zone\":\"UTC\"}}','[]',900000000);"
+    ));
+    let mut ids = [copy, "counter-own".to_owned()];
+    ids.sort();
+    ids
+}
+
+fn install_counter(a: &Computer) {
+    a.exec(
+        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+         VALUES ('counter',1,'counter','fixture',zeroblob(32),'return 1;','{}',1,'{}',1,1)",
+    );
+}
+
+/// A persona's copy and the agent's own instance of the same package.
+#[test]
+fn a_copy_and_an_instance_of_one_package_are_restored_and_moved_together() {
+    const PAIR: &str = "SELECT f.flow_id FROM flows f LEFT JOIN catalog_copies c USING(flow_id)
+         WHERE COALESCE(c.removed_by,f.removed_by) IS NULL ORDER BY f.flow_id";
+    let door = FakeDoor::new();
+    let a = Computer::new("pair-a", &door);
+    let ids = instance_beside_copy(&a);
+    archive_agent(&door, &a);
+
+    // On another computer the archive is written as on a move.
+    let b = Computer::new("pair-b", &door);
+    install_counter(&b);
+    restore(&b, Op::Import, ARCHIVE_CUT).unwrap();
+    restore(&b, Op::Activate, ARCHIVE_CUT).unwrap();
+    assert_eq!(b.sql(PAIR), ids);
+    assert_eq!(
+        b.sql("SELECT flow_id||':'||params FROM template_instances"),
+        [r#"counter-own:{"zone":"UTC"}"#]
+    );
+
+    // On this one the rows reopen, and the agent can move on afterwards.
+    restore(&a, Op::Import, ARCHIVE_CUT).unwrap();
+    restore(&a, Op::Activate, ARCHIVE_CUT).unwrap();
+    assert_eq!(a.sql(PAIR), ids);
+    let c = Computer::new("pair-c", &door);
+    install_counter(&c);
+    move_agent(&door, &a, &c, CUT);
+    assert_eq!(c.sql(PAIR), ids);
+}
+
+/// A copy that a receiver would refuse must not leave this computer, and the
+/// agent goes on working here.
+#[test]
+fn a_cut_that_cannot_be_read_back_is_refused_and_lifts_the_freeze() {
+    let door = FakeDoor::new();
+    let a = Computer::new("unreadable", &door);
+    a.flow("f-alpha");
+    // The id is not the one that the package and the agent give a copy.
+    a.exec(&format!(
+        "INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,event_seq)
+           VALUES ('counter-wrong','counter','{AGENT}','on',1,1)"
+    ));
+    let refused = allowed_refusal(
+        a.sample("source", "agent_data.prepare", ARCHIVE_CUT),
+        Op::Prepare,
+        RefusalCode::NotExportable,
+    );
+    assert!(
+        refused.message.contains("counter-wrong"),
+        "{}",
+        refused.message
+    );
+    assert!(a.sql(HOLDS).is_empty());
+    assert!(
+        !door.calls().iter().any(|c| c.starts_with("session.")),
+        "nothing was sent: {:?}",
+        door.calls()
+    );
+}
+
+/// A copy whose package was uninstalled during the archive ends when the agent
+/// comes back, and its values go with it, even if the package is back by then.
+#[test]
+fn a_restore_here_says_which_copies_lost_their_data_meanwhile() {
+    use basal_host::test_support::logs::CapturedLogs;
+
+    const LOST: &str = "a moved catalog copy was dropped";
+    // What an uninstall leaves on a held agent's copy, then the next install.
+    const REPLACED: &str = "UPDATE catalog_installs SET installed=0;
+         UPDATE catalog_copies SET detach_deferred='archived',detach_generation=2;
+         UPDATE catalog_installs SET installed=1;";
+    for (tag, before_import, after_import) in [
+        ("kept", false, false),
+        ("before", true, false),
+        ("after", false, true),
+    ] {
+        let door = FakeDoor::new();
+        let a = Computer::new(&format!("restore-copy-{tag}"), &door);
+        install_counter(&a);
+        let id = catalog_copy(&a);
+        archive_agent(&door, &a);
+        if before_import {
+            a.exec(REPLACED);
+        }
+        let imported = restore(&a, Op::Import, ARCHIVE_CUT).unwrap();
+        assert_eq!(
+            imported["items"][0].get("dropped"),
+            before_import.then(|| json!({"catalog_copy": 1})).as_ref(),
+            "{tag}"
+        );
+        if after_import {
+            a.exec(REPLACED);
+        }
+        let logs = CapturedLogs::new();
+        assert_eq!(
+            restore(&a, Op::Activate, ARCHIVE_CUT).unwrap(),
+            json!({}),
+            "{tag}"
+        );
+        let warned: Vec<String> = logs
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, fields)| fields.contains(LOST))
+            .map(|(_, fields)| fields.to_string())
+            .collect();
+        drop(logs);
+        assert_eq!(warned.len(), usize::from(after_import), "{tag}: {warned:?}");
+        assert!(warned.iter().all(|fields| fields.contains(&id)));
+        assert_eq!(
+            a.sql("SELECT value FROM kv").is_empty(),
+            before_import || after_import,
+            "{tag}"
+        );
+    }
 }

@@ -318,8 +318,7 @@ fn program_classify_cancelled_before_dispatch_releases_reservation() {
         .write(|tx| {
             store::insert_call(tx, "r", 0, "llm_classify", 1, CallStart::Queued)?;
             let mut args = input();
-            crate::classify_cost::reserve(tx, "program", "r", 0, None, 100, 0.30, None, &mut args)?
-                .unwrap();
+            crate::classify_cost::reserve(tx, "r", 0, 100, 0.30, &mut args)?.unwrap();
             assert_eq!(store::settle_pending_calls(tx, "r", 101)?, (1, 0));
             Ok(())
         })
@@ -444,6 +443,58 @@ fn program_complete_caps_dispatch_and_charges_the_reported_cost() {
     f.cleanup(false);
 }
 
+/// The ledger is no second home for what a program tells a model, not even
+/// while the call is under way.
+#[test]
+fn a_model_input_made_of_an_earlier_reply_is_sent_unchanged_and_never_stored() {
+    let f = complete_fixture();
+    let kept = || -> Vec<String> {
+        f.host
+            .store
+            .read(|c| {
+                Ok(c.prepare("SELECT args FROM classify_costs ORDER BY position")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    };
+    let reply = parse(include_str!(
+        "../../../../test-vectors/llm-complete-v1/tool-result-v1/text-answer.ok.json"
+    ))
+    .unwrap();
+    f.issue(0, "llm_complete", complete_input(0.10));
+    f.attempt().reply.send(Ok(reply.clone())).unwrap();
+    let answer = parse(f.delivery().value.as_str()).unwrap();
+
+    let mut second = complete_input(0.10);
+    second["prompt"] = json!(format!("Why {}", answer["text"]));
+    f.issue(1, "llm_complete", second.clone());
+    let attempt = f.attempt();
+    assert_eq!(attempt.input, second);
+    assert_eq!(kept(), ["{}", "{}"], "before the provider settles");
+    attempt.reply.send(Ok(reply)).unwrap();
+    f.delivery();
+    f.finish("null");
+    f.terminal();
+    assert_eq!(kept(), ["{}", "{}"]);
+}
+
+#[test]
+fn a_second_reservation_at_one_position_is_refused_and_changes_nothing() {
+    let f = Fixture::new();
+    let reserve = |ceiling: f64| {
+        let mut args = input();
+        args["max_cost_usd"] = json!(ceiling);
+        f.host
+            .store
+            .write(|tx| crate::classify_cost::reserve(tx, "r", 0, 100, 0.30, &mut args))
+    };
+    reserve(0.10).unwrap().unwrap();
+    let error = reserve(0.20).unwrap_err();
+    assert!(error.to_string().contains("already reserved"), "{error}");
+    assert_eq!(spent(&f), 0.10);
+}
+
 /// A model call can wait for a person. If nobody answers and the provider says
 /// it never ran, its money is there for the next call; if the provider can't
 /// say, the money stays spent.
@@ -546,6 +597,88 @@ fn program_complete_charges_refusals_by_the_spend_marker() {
         assert_eq!(spent(&f), cumulative_spend, "{code}");
     }
     f.cleanup(true);
+}
+
+/// Stops the fixture's Basal and opens its store again, as the next start does.
+fn reopened(mut f: Fixture) -> Fixture {
+    f.supervisor.shutdown().unwrap();
+    let dir = f.dir.clone();
+    // Dropping a fixture deletes its directory, and this one is still needed.
+    f.dir = dir.join("nothing");
+    drop(f);
+    let until = Instant::now() + TIMEOUT;
+    // A tool thread that is just ending may hold the old store a moment longer.
+    while Store::open(dir.join("core.db"), Durability::throwaway()).is_err() {
+        assert!(Instant::now() < until, "the old store was not let go");
+        thread::yield_now();
+    }
+    Fixture::at(dir)
+}
+
+/// A program can be cancelled while a provider holds its model call. What the
+/// provider then says of the call decides what it cost, and it is stored.
+#[test]
+fn a_cancelled_program_pays_for_its_held_model_call_what_the_provider_can_prove() {
+    for (answer, outcome, charged) in [
+        (json!({"answer":"withdrawn"}), Outcome::Withdrawn, 0.0),
+        (
+            json!({"answer":"completed","result_retained":true,"result":{
+                "content":[{"type":"text","text":"yes"}],
+                "structuredContent":{"answers":{},"cost_usd":0.01}}}),
+            Outcome::Ok,
+            0.01,
+        ),
+        (
+            json!({"answer":"already_started","outcome":"unknown"}),
+            Outcome::OutcomeUnknown,
+            0.10,
+        ),
+    ] {
+        let f = Fixture::new();
+        f.catalog.set_tool_contract(
+            "notes",
+            "read",
+            json!({"capabilities":[cortexkit_llm_tools::classify::TAG]}),
+        );
+        f.host.content_results.store(true, Ordering::SeqCst);
+        f.host.custody_controlled.store(true, Ordering::SeqCst);
+        f.start(
+            &[(
+                "llm_classify",
+                "notes",
+                "read",
+                cortexkit_llm_tools::classify::input_schema(),
+            )],
+            Limits {
+                model_cost_usd: 0.30,
+                ..Limits::default()
+            },
+            FAR_DEADLINE,
+        );
+        f.parent.recv_timeout(TIMEOUT).unwrap();
+        let mut args = input();
+        args["max_cost_usd"] = json!(0.10);
+        f.issue(0, "llm_classify", args);
+        f.attempt().reply.send(Ok(held_reply())).unwrap();
+        let pull = f.custody_attempt("late_results");
+        assert_eq!(spent(&f), 0.10, "before the provider settles");
+
+        let supervisor = f.supervisor.clone();
+        let cancel = spawn_bounded(move || supervisor.cancel("r").unwrap().unwrap());
+        f.custody_attempt("tool.withdraw")
+            .reply
+            .send(Ok(answer))
+            .unwrap();
+        let result = cancel.join("cancel of the run holding a model call");
+        assert_eq!(result["status"], "cancelled");
+        assert_eq!(result["budgets"]["model_cost_usd"]["spent"], charged);
+        drop(pull);
+
+        let f = reopened(f);
+        let result = f.supervisor.result("r").unwrap().unwrap();
+        assert_eq!(result["calls"][0]["outcome"], outcome.as_str());
+        assert_eq!(result["budgets"]["model_cost_usd"]["spent"], charged);
+    }
 }
 
 const EXTRACT_SUCCESS: &str =

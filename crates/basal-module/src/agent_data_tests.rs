@@ -1026,6 +1026,30 @@ fn a_live_run_makes_the_agent_busy_and_prepare_refuses() {
 }
 
 #[test]
+fn a_planned_run_makes_the_agent_busy_and_prepare_refuses() {
+    let door = FakeDoor::new();
+    let a = Computer::new("planned", &door);
+    a.flow("f-alpha");
+    a.exec(
+        "INSERT INTO meta(key,value) VALUES('draining','1') ON CONFLICT(key) DO UPDATE SET value='1';
+         INSERT INTO schedule_fires(flow_id,trigger_id,version,due_ms,payload,planned_at,seq)
+           VALUES ('f-alpha','schedule:1970-01-01T00:16:40Z',1,1000000,'{}',1000000,1)",
+    );
+    let busy = a.sample("source", "agent_data.busy", CUT).unwrap();
+    assert_eq!(busy["refs"][0]["state"], "busy");
+    assert_eq!(busy["refs"][0]["reason_code"], "run_active");
+    let refused = a.sample("source", "agent_data.prepare", CUT).unwrap_err();
+    assert_eq!(refused.code, RefusalCode::Busy);
+    assert!(refused.message.contains("f-alpha"), "{}", refused.message);
+    assert!(a.sql("SELECT agent_id FROM agent_move_holds").is_empty());
+    assert_eq!(
+        a.sql("SELECT flow_id FROM schedule_fires"),
+        ["f-alpha"],
+        "the run is still planned"
+    );
+}
+
+#[test]
 fn activate_reports_run_active_and_retries_the_same_imported_cut() {
     let door = FakeDoor::new();
     let first = Computer::new("activate-busy-first", &door);
@@ -1734,6 +1758,17 @@ const LEFTOVER_TEMPLATE: &str = "docs-proposals";
 /// the agent is recorded here, and the instance never ran or stored
 /// anything. Returns the instance's flow id.
 fn leftover_instance(a: &Computer) -> String {
+    let id = leftover_instance_beside(a);
+    assert_eq!(
+        a.sql("SELECT flow_id FROM schedules"),
+        [id.as_str()],
+        "the leftover is live and scheduled"
+    );
+    id
+}
+
+/// [`leftover_instance`], next to whatever else the agent has here.
+fn leftover_instance_beside(a: &Computer) -> String {
     let manifest = json!({"id":LEFTOVER_TEMPLATE,"version":1,
         "purpose":"Wake the agent for a project's docs proposals",
         "explanation":"Exercises a template instance left behind by a move, without other effects.",
@@ -1759,11 +1794,6 @@ fn leftover_instance(a: &Computer) -> String {
         .unwrap();
     let id = made["flow_id"].as_str().unwrap().to_owned();
     assert!(a.sql("SELECT cut_id FROM agent_move_cuts").is_empty());
-    assert_eq!(
-        a.sql("SELECT flow_id FROM schedules"),
-        [id.as_str()],
-        "the leftover is live and scheduled"
-    );
     id
 }
 
@@ -1904,4 +1934,94 @@ fn a_never_used_leftover_instance_is_retired_by_a_cut_without_an_item() {
         a.sql("SELECT flow_id FROM flows WHERE removed=0")
             .is_empty()
     );
+}
+
+/// Everything stored about the agent's own flow `f-own`, down to its bytes.
+fn own_flow(a: &Computer) -> Vec<String> {
+    a.sql(
+        "SELECT json_array(f.state,f.disabled_by,f.approved_version,f.first_approved_at,f.owner,f.removed,f.removed_by) FROM flows f WHERE flow_id='f-own'
+         UNION ALL SELECT json_array(version,hex(code_hash),script,manifest,state,approval_ref,approved_at) FROM installs WHERE flow_id='f-own'
+         UNION ALL SELECT json_array(version,spec,state,anchor_ms,next_due_ms,updated_at) FROM schedules WHERE flow_id='f-own'",
+    )
+}
+
+/// An automation that the agent wrote here exists nowhere else, so a move back
+/// that doesn't carry it leaves it alone, although it never ran.
+#[test]
+fn an_approved_automation_that_never_ran_stays_through_a_move_back() {
+    for (tag, carries) in [("empty", false), ("carrying", true)] {
+        let door = FakeDoor::new();
+        let a = Computer::new(&format!("own-{tag}-a"), &door);
+        let c = Computer::new(&format!("own-{tag}-c"), &door);
+        a.flow("f-own");
+        let leftover = leftover_instance_beside(&a);
+        let before = own_flow(&a);
+        assert_eq!(before.len(), 3);
+        if carries {
+            c.seed();
+        }
+        seal_move_from(&door, &c, BACK);
+        assert_eq!(
+            a.sample("receiver", "agent_data.diverged", BACK).unwrap(),
+            json!({"refs":[{"state":"at_cut"}]}),
+            "{tag}"
+        );
+        a.sample("receiver", "agent_data.import", BACK).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                a.sample("receiver", "agent_data.activate", BACK).unwrap(),
+                json!({}),
+                "{tag}"
+            );
+            assert_eq!(own_flow(&a), before, "{tag}");
+        }
+        assert_leftover_retired(&a, &leftover);
+
+        // The next move that basal takes part in brings it along.
+        let b = Computer::new(&format!("own-{tag}-b"), &door);
+        move_agent(&door, &a, &b, CUT);
+        assert_eq!(
+            b.sql("SELECT flow_id FROM flows WHERE flow_id='f-own' AND disabled_by='move'"),
+            ["f-own"],
+            "{tag}"
+        );
+    }
+}
+
+/// Automations can be switched off here for one departure after another.
+#[test]
+fn an_unused_automation_stays_through_a_second_move_back_with_nothing() {
+    let door = FakeDoor::new();
+    let a = Computer::new("own-twice-a", &door);
+    let c = Computer::new("own-twice-c", &door);
+    a.flow("f-own");
+    let before = own_flow(&a);
+    for cut in [BACK, CUT] {
+        seal_move_from(&door, &c, cut);
+        assert_eq!(
+            a.sample("receiver", "agent_data.diverged", cut).unwrap(),
+            json!({"refs":[{"state":"at_cut"}]})
+        );
+        a.sample("receiver", "agent_data.import", cut).unwrap();
+        a.sample("receiver", "agent_data.activate", cut).unwrap();
+        assert_eq!(own_flow(&a), before);
+        c.sample("source", "agent_data.release", cut).unwrap();
+    }
+}
+
+#[test]
+fn an_incoming_automation_replaces_the_unused_one_with_its_id() {
+    let door = FakeDoor::new();
+    let a = Computer::new("own-same-a", &door);
+    let c = Computer::new("own-same-c", &door);
+    a.flow("f-alpha");
+    c.seed();
+    seal_move_from(&door, &c, BACK);
+    a.sample("receiver", "agent_data.import", BACK).unwrap();
+    a.sample("receiver", "agent_data.activate", BACK).unwrap();
+    assert_eq!(
+        a.sql("SELECT flow_id||':'||disabled_by FROM flows ORDER BY flow_id"),
+        ["f-alpha:move", "f-beta:move"]
+    );
+    assert_eq!(a.sql("SELECT run_id FROM run_history"), ["run-a-1"]);
 }
