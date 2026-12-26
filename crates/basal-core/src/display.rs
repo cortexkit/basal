@@ -285,6 +285,14 @@ pub struct Name {
 }
 
 impl Name {
+    /// A name without a time to localize.
+    pub fn plain(text: String) -> Self {
+        Self {
+            parts: vec![Part::Text(text.clone())],
+            text,
+        }
+    }
+
     /// The name with its times in `zone`, as a decision card shows them.
     fn text_in(&self, zone: &TimeZone) -> String {
         self.parts
@@ -295,6 +303,61 @@ impl Name {
             })
             .collect()
     }
+}
+
+/// A concise title for a shipped template's copy. Pass the stored package id
+/// and bound values, not caller text, and show it only to readers allowed to
+/// see those values. `None` leaves the caller's existing fallback in place.
+pub fn instance_title(package: &str, params: &Value) -> Option<String> {
+    let package = package.strip_prefix("cortexkit--flow-").unwrap_or(package);
+    let param = |name| params.get(name).and_then(Value::as_str);
+    let leaf = |name| std::path::Path::new(param(name)?).file_name()?.to_str();
+    match package {
+        "remind-at" => {
+            let mut title = one_line(param("note")?)?;
+            if let Some((end, _)) = title.char_indices().nth(60) {
+                // Leave one scalar for the ellipsis, and no space before it.
+                let last = title[..end].char_indices().next_back()?.0;
+                title.truncate(title[..last].trim_end().len());
+                title.push(ELLIPSIS);
+            }
+            Some(title)
+        }
+        "watch-file" => one_line(leaf("path")?),
+        "watch-git" => one_line(leaf("repo")?),
+        "watch-github" => {
+            let repo = one_line(param("repo")?)?;
+            let kind = match param("kind")? {
+                "issue" => "issue",
+                "pr" => "PR",
+                "release" => return Some(format!("{repo} releases")),
+                _ => return None,
+            };
+            let number = params.get("number")?.as_u64().filter(|n| *n > 0)?;
+            Some(format!("{repo} {kind} #{number}"))
+        }
+        "github-ci-watch" | "github-repo-events" | "review-findings" => one_line(param("repo")?),
+        _ => None,
+    }
+}
+
+fn one_line(input: &str) -> Option<String> {
+    let mut line = String::new();
+    let mut space = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            space = !line.is_empty();
+        } else if !ch.is_control()
+            && !matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+        {
+            if space {
+                line.push(' ');
+                space = false;
+            }
+            line.push(ch);
+        }
+    }
+    (!line.is_empty()).then_some(line)
 }
 
 /// One piece of a [`Name`]: serialized as `{"text": …}` or `{"time_ms": …}`.
@@ -418,7 +481,24 @@ pub(crate) fn stored_name(
     flow_id: &str,
     agent_name: Option<&str>,
 ) -> crate::Result<Option<String>> {
-    Ok(stored(conn, flow_id, agent_name)?.map(|name| name.text))
+    Ok(stored(conn, flow_id, agent_name, InstanceTitleFor::Neither)?.map(|name| name.text))
+}
+
+/// The flow's name for an owner message. Only the stored owner may receive the
+/// new title: the author of an old card need not still own the flow.
+pub(crate) fn stored_name_for_owner(
+    conn: &rusqlite::Connection,
+    flow_id: &str,
+    agent_name: Option<&str>,
+    recipient: &str,
+) -> crate::Result<Option<String>> {
+    Ok(stored(
+        conn,
+        flow_id,
+        agent_name,
+        InstanceTitleFor::Owner(recipient),
+    )?
+    .map(|name| name.text))
 }
 
 /// [`stored_name`] with its times in `zone`.
@@ -428,29 +508,61 @@ pub(crate) fn stored_name_in(
     agent_name: Option<&str>,
     zone: &TimeZone,
 ) -> crate::Result<Option<String>> {
-    Ok(stored(conn, flow_id, agent_name)?.map(|name| name.text_in(zone)))
+    Ok(
+        stored(conn, flow_id, agent_name, InstanceTitleFor::Operator)?
+            .map(|name| name.text_in(zone)),
+    )
+}
+
+enum InstanceTitleFor<'a> {
+    Operator,
+    Owner(&'a str),
+    Neither,
 }
 
 fn stored(
     conn: &rusqlite::Connection,
     flow_id: &str,
     agent_name: Option<&str>,
+    recipient: InstanceTitleFor<'_>,
 ) -> crate::Result<Option<Name>> {
-    let row: Option<(Option<String>, Option<String>, Option<u32>)> = conn
+    let row = conn
         .query_row(
             &format!(
-                "SELECT f.package,{BOUND_PARAMS},f.approved_version FROM flows f \
+                "SELECT f.package,{BOUND_PARAMS},f.approved_version,f.owner FROM flows f \
                  LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1 \
-                 UNION ALL SELECT package,params,version FROM catalog_copies WHERE flow_id=?1 \
+                 UNION ALL SELECT package,params,version,agent_id FROM catalog_copies WHERE flow_id=?1 \
                  LIMIT 1"
             ),
             [flow_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<u32>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((package, params, version)) = row else {
+    let Some((package, params, version, owner)) = row else {
         return Ok(None);
     };
+    let params = params
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or(Value::Null);
+    let can_read = match recipient {
+        InstanceTitleFor::Operator => true,
+        InstanceTitleFor::Owner(id) => owner.as_deref() == Some(id),
+        InstanceTitleFor::Neither => false,
+    };
+    if can_read
+        && let Some(title) = package
+            .as_deref()
+            .and_then(|id| instance_title(id, &params))
+    {
+        return Ok(Some(Name::plain(title)));
+    }
     let approved = match &package {
         Some(package) => approved_source(conn, package, version)?,
         None => None,
@@ -487,16 +599,8 @@ fn stored(
     let Some(manifest) = text.and_then(|t| Manifest::parse_stored(&t).ok()) else {
         return Ok(None);
     };
-    let params = params
-        .and_then(|p| serde_json::from_str(&p).ok())
-        .unwrap_or(Value::Null);
     Ok(render_name(&manifest, &params, agent_name)
-        .or_else(|| {
-            manifest.title.map(|title| Name {
-                text: title.clone(),
-                parts: vec![Part::Text(title)],
-            })
-        })
+        .or_else(|| manifest.title.map(Name::plain))
         .filter(|name| !name.text.is_empty()))
 }
 

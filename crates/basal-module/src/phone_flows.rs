@@ -3,7 +3,7 @@
 
 use super::*;
 use basal_core::agent_move::waiting::Reason;
-use basal_core::display::{BOUND_PARAMS, Name, Part};
+use basal_core::display::{BOUND_PARAMS, Name, instance_title};
 use basal_core::flow_actions::FlowFacts;
 use basal_core::manifest::{Audience, Trigger};
 use basal_host::catalog::AgentProfile;
@@ -496,7 +496,7 @@ impl Module {
             Ok(c.query_row(
                 &format!("SELECT COALESCE(i.manifest,p.manifest,ct.manifest),
                          CASE WHEN ?2 IS NULL THEN {PENDING_DISPLAY_MANIFEST} END,
-                         f.approved_version IS NOT NULL
+                         f.approved_version IS NOT NULL,f.package,{BOUND_PARAMS}
                      FROM flows f
                      LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=COALESCE(?2,{DEFAULT_DISPLAY_VERSION})
                       LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
@@ -506,26 +506,35 @@ impl Module {
                           AND (?2 IS NULL OR ct.version=?2) AND json_type(ct.manifest,'$.params')='object'
                      WHERE f.flow_id=?1"),
                 rusqlite::params![p.flow_id, p.flow_version],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?)),
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?,
+                        r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?)),
             ).optional()?)
         }).map_err(|e| self.core_error(e))?;
-        let Some((manifest, pending, approved)) = row else {
+        let Some((manifest, pending, approved, package, bound)) = row else {
             return Err(OpError::new(
                 "flow_unknown",
                 format!("no flow {}", p.flow_id),
             ));
         };
+        // A stored copy can keep its bindings even when its manifest isn't
+        // available here. An explicit version still has to exist.
+        let instance_title = (manifest.is_some() || p.flow_version.is_none())
+            .then(|| instance_title(package.as_deref()?, &parse_json(bound.as_deref()?).ok()?))
+            .flatten();
         let Some(manifest) = manifest else {
             return match p.flow_version {
                 Some(version) => Err(OpError::new(
                     "flow_unknown",
                     format!("no version {version} of flow {}", p.flow_id),
                 )),
-                None => Ok(json!({"title":p.flow_id})),
+                None => Ok(json!({"title":instance_title.unwrap_or(p.flow_id)})),
             };
         };
         let manifest = Manifest::parse_stored(&manifest)
             .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
+        if let Some(title) = instance_title {
+            return Ok(json!({"title":title}));
+        }
         let title = display_title(
             &p.flow_id,
             &manifest,
@@ -587,23 +596,22 @@ impl Module {
             if let Some(icon) = display_icon(manifest) {
                 entry.value["icon"] = json!(icon);
             }
-            if let Some(name) = copy_display::copy_name(
-                manifest,
-                &entry.bound_params,
-                entry.value["owner"].as_str(),
-                agent_names,
-                agent_profile,
-            ) {
+            if entry.value.get("name").is_none()
+                && let Some(name) = copy_display::copy_name(
+                    manifest,
+                    &entry.bound_params,
+                    entry.value["owner"].as_str(),
+                    agent_names,
+                    agent_profile,
+                )
+            {
                 entry.value["name"] = json!(name);
             }
         }
         if entry.value.get("name").is_none()
             && let Some(title) = entry.family_title.take()
         {
-            entry.value["name"] = json!(Name {
-                parts: vec![Part::Text(title.clone())],
-                text: title,
-            });
+            entry.value["name"] = json!(Name::plain(title));
         }
     }
 }
@@ -1273,6 +1281,12 @@ fn entries(
             value["title"] = json!(flow_id);
             value["purpose"] = Value::Null;
             value["trigger"] = Value::Null;
+        }
+        if let (Some(package), Some(bound)) = (&package, &bound)
+            && let Some(title) = instance_title(package, bound)
+        {
+            value["title"] = json!(title);
+            value["name"] = json!(Name::plain(title));
         }
         entries.push(Entry {
             value,

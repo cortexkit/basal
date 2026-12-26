@@ -1,0 +1,91 @@
+{
+  "allowed_actions": [
+    "pause",
+    "uninstall"
+  ],
+  "audience": null,
+  "disabled": null,
+  "expires_at_ms": 1777680000000,
+  "flow_id": "remind-at_03d88b9782cb61e3",
+  "icon": "bell",
+  "installs": [],
+  "last_run": null,
+  "made_by": {
+    "agent_id": "SYNAPSE",
+    "kind": "agent"
+  },
+  "manifest": {
+    "display": {
+      "icon": "bell",
+      "name": [
+        "{at}: {note}"
+      ]
+    },
+    "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+    "id": "remind-at",
+    "ops": [
+      {
+        "module": "mock",
+        "op": "echo"
+      },
+      {
+        "module": "mock",
+        "op": "send"
+      }
+    ],
+    "params": {
+      "at": {
+        "max_ahead": "1d",
+        "type": "timestamp"
+      },
+      "note": {
+        "max_bytes": 4096,
+        "type": "string"
+      }
+    },
+    "purpose": "A test flow.",
+    "sinks": [
+      {
+        "agent": "$self",
+        "digest_max": "piggyback"
+      }
+    ],
+    "template": {
+      "max_lifetime": "1d",
+      "max_per_agent": 8
+    },
+    "title": "Reminder",
+    "trigger": {
+      "schedule": {
+        "at": "$params.at"
+      }
+    },
+    "version": 1
+  },
+  "name": {
+    "parts": [
+      {
+        "text": "Order replacement filters"
+      }
+    ],
+    "text": "Order replacement filters"
+  },
+  "owner": "SYNAPSE",
+  "params": {
+    "at": "2026-05-01T00:30:00Z",
+    "note": "  Order  replacement filters  "
+  },
+  "purpose": "A test flow.",
+  "runs": [],
+  "state": "enabled",
+  "template": "remind-at",
+  "title": "Order replacement filters",
+  "trigger": "at 2026-05-01 00:30:00 UTC",
+  "version": 1,
+  "when": {
+    "repeats": false,
+    "schedule": {
+      "at": "2026-05-01T00:30:00Z"
+    }
+  }
+}

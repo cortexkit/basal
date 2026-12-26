@@ -615,18 +615,19 @@ fn shipped_templates_name_their_copies() {
 fn a_stored_flow_has_the_name_that_the_apps_show() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE flows(flow_id,package,params,approved_version);
+        "CREATE TABLE flows(flow_id,package,params,approved_version,owner);
          CREATE TABLE template_instances(flow_id,params);
-         CREATE TABLE catalog_copies(flow_id,package,params,version);
+         CREATE TABLE catalog_copies(flow_id,package,params,version,agent_id);
          CREATE TABLE package_versions(package,version,manifest,code_hash);
          CREATE TABLE package_approvals(package,version,state,code_hash);
          CREATE TABLE catalog_installs(package,version,manifest);
          CREATE TABLE installs(flow_id,version,manifest);
          CREATE TABLE run_snapshots(snapshot_id,flow_id,flow_version,manifest);
-         INSERT INTO flows VALUES ('copy_1','pack',NULL,1),('own',NULL,NULL,1),('bare',NULL,NULL,1),
+         INSERT INTO flows(flow_id,package,params,approved_version)
+             VALUES ('copy_1','pack',NULL,1),('own',NULL,NULL,1),('bare',NULL,NULL,1),
              ('draft',NULL,NULL,NULL),('ensured','zoned','{\"zone\":\"Madrid\"}',1),
              ('catalog','zoned',NULL,1),('direct','zoned',NULL,1),('moved','elsewhere',NULL,2);
-         INSERT INTO catalog_copies VALUES ('catalog','zoned','{\"zone\":\"Paris\"}',1);
+         INSERT INTO catalog_copies VALUES ('catalog','zoned','{\"zone\":\"Paris\"}',1,'sami');
          INSERT INTO template_instances VALUES ('direct','{\"zone\":\"Rome\"}'),
              ('moved','{\"zone\":\"Oslo\"}');",
     )
@@ -693,6 +694,26 @@ fn a_stored_flow_has_the_name_that_the_apps_show() {
             "{flow} {agent:?}"
         );
     }
+
+    conn.execute_batch(
+        "INSERT INTO catalog_copies VALUES ('reminder','remind-at','{\"note\":\"A private task\"}',1,'sami');",
+    )
+    .unwrap();
+    let mut reminder = template();
+    reminder["title"] = json!("Reminder");
+    conn.execute(
+        "INSERT INTO catalog_installs VALUES ('remind-at',1,?1)",
+        [reminder.to_string()],
+    )
+    .unwrap();
+    for (recipient, expected) in [("sami", "A private task"), ("other-agent", "Reminder")] {
+        assert_eq!(
+            stored_name_for_owner(&conn, "reminder", None, recipient)
+                .unwrap()
+                .as_deref(),
+            Some(expected),
+        );
+    }
 }
 
 /// A list shows a copy's time in the app's own way, so only the text of a card
@@ -713,4 +734,99 @@ fn a_name_on_a_card_has_its_times_in_the_given_zone() {
         name.text_in(&TimeZone::UTC),
         "Remind MC at 2026-12-26 17:00 UTC: Call the office"
     );
+}
+#[test]
+fn instance_titles_use_only_the_known_bound_fields() {
+    for package in ["remind-at", "cortexkit--flow-remind-at"] {
+        assert_eq!(
+            instance_title(
+                package,
+                &json!({"note":" \nPlan\u{202e}\u{2069}\u{0000}\t the\u{2003}café\u{200f}  "})
+            )
+            .as_deref(),
+            Some("Plan the café"),
+        );
+        let boundary = "界".repeat(60);
+        let longer = format!("{boundary}🌿");
+        assert_eq!(
+            instance_title(package, &json!({"note":boundary})),
+            Some(boundary)
+        );
+        assert_eq!(
+            instance_title(package, &json!({"note":longer})),
+            Some(format!("{}…", "界".repeat(59))),
+        );
+        assert_eq!(
+            instance_title(package, &json!({"note":" \u{202e}\u{0000}"})),
+            None
+        );
+        assert_eq!(
+            instance_title(package, &json!({"input":{"note":"Not a binding"}})),
+            None
+        );
+    }
+    for (package, params, title) in [
+        (
+            "watch-file",
+            json!({"path":"/secret/notes/build.log","text":"READY"}),
+            "build.log",
+        ),
+        (
+            "watch-git",
+            json!({"repo":"/secret/team/lanterns","ref":"main"}),
+            "lanterns",
+        ),
+        (
+            "watch-github",
+            json!({"repo":"example/lanterns","kind":"pr","number":7}),
+            "example/lanterns PR #7",
+        ),
+        (
+            "watch-github",
+            json!({"repo":"example/lanterns","kind":"issue","number":12}),
+            "example/lanterns issue #12",
+        ),
+        (
+            "watch-github",
+            json!({"repo":"example/lanterns","kind":"release","number":1}),
+            "example/lanterns releases",
+        ),
+        (
+            "github-ci-watch",
+            json!({"repo":"example/lanterns","branch":"main"}),
+            "example/lanterns",
+        ),
+        (
+            "github-repo-events",
+            json!({"repo":"example/lanterns"}),
+            "example/lanterns",
+        ),
+        (
+            "review-findings",
+            json!({"repo":"example/lanterns"}),
+            "example/lanterns",
+        ),
+    ] {
+        let mut params = params;
+        params["note"] = json!("Not the title");
+        for id in [package.to_owned(), format!("cortexkit--flow-{package}")] {
+            assert_eq!(instance_title(&id, &params).as_deref(), Some(title), "{id}");
+        }
+    }
+    for (package, params) in [
+        ("watch-file", json!({"path":"/"})),
+        ("watch-git", json!({"repo":" "})),
+        (
+            "watch-github",
+            json!({"repo":"example/lanterns","kind":"issue","number":0}),
+        ),
+        (
+            "watch-github",
+            json!({"repo":"example/lanterns","kind":"pr","number":"7"}),
+        ),
+        ("remind-at-copy", json!({"note":"Not a known family"})),
+        ("docs-proposals", json!({"repo":"example/lanterns"})),
+    ] {
+        assert_eq!(instance_title(package, &params), None, "{package}");
+    }
 }

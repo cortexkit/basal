@@ -162,12 +162,13 @@ fn seed(rt: &Runtime, flow: &str, author: &str, grants: Value, instance: bool) -
     let install = format!("install-{flow}");
     rt.store().write(|tx| {
         if instance {
+            let package = grants["id"].as_str().unwrap_or("parent");
             tx.execute("INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
-                VALUES('parent',1,?1,?2,?3,0)", params![SCRIPT, manifest_text, hash.as_slice()])?;
+                VALUES(?1,1,?2,?3,?4,0)", params![package, SCRIPT, manifest_text, hash.as_slice()])?;
             tx.execute("INSERT INTO package_approvals(package,version,state,code_hash,install_id)
-                VALUES('parent',1,'approved',?1,'install-parent')", [hash.as_slice()])?;
+                VALUES(?1,1,'approved',?2,'install-parent')", params![package, hash.as_slice()])?;
             tx.execute("INSERT INTO flows(flow_id,owner,approved_version,created_at,package)
-                VALUES(?1,?2,1,0,'parent')", params![flow, author])?;
+                VALUES(?1,?2,1,0,?3)", params![flow, author, package])?;
             tx.execute("INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES(?1,1,?2)", params![flow, install])?;
             tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards) VALUES(?1,'{}',?2,'[]')", params![flow, i64::MAX])?;
         } else {
@@ -1052,4 +1053,82 @@ fn digest_names_the_flow_only_for_a_core_that_accepts_the_field() {
     rt.quiesce();
     drop(rt);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn digest_uses_the_bound_instance_title_only_for_a_private_owner_delivery() {
+    use basal_host::core_host::FLOW_DIGEST_TITLE_V1;
+
+    // A broadcast calls the sink with a concrete recipient on each delivery,
+    // even when the recipient happens to be the owner.
+    for (broadcast, grant, target, title) in [
+        (false, "$self", "$self", "Order replacement filters"),
+        (true, "$audience", AGENT, "Reminder"),
+    ] {
+        let dir = common::scratch("digest-instance-title");
+        let wire = Wire::new();
+        set_core_capability(&wire.fake, FLOW_DIGEST_TITLE_V1, true);
+        wire.fake.enqueue(
+            "sink.digest",
+            vec![Ok(
+                json!({"disposition":"stored","fire_id":"wf_1","replayed":false}),
+            )],
+        );
+        let rt = runtime(&dir, &wire);
+        let flow = "fixture-reminder-instance";
+        let mut grants = json!({
+            "id":"cortexkit--flow-remind-at","title":"Reminder",
+            "params":{"note":{"type":"string","max_bytes":100}},
+            "template":{"max_per_agent":1,"max_lifetime":"1d"},
+            "sinks":[{"agent":grant,"digest_max":"wake"}],
+        });
+        if broadcast {
+            grants["audience"] = json!({"kind":"global"});
+        }
+        seed(&rt, flow, AGENT, grants, true);
+        rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE template_instances SET params=?2 WHERE flow_id=?1",
+                    params![
+                        flow,
+                        json!({"note":" Order replacement  filters "}).to_string()
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let input =
+            JsonText::new(json!({"params":{"note":"Not the instance title"}}).to_string()).unwrap();
+        let basal_core::Admission::Admitted { run_id } =
+            rt.admit_trigger(flow, "title", input).unwrap()
+        else {
+            panic!("reminder fixture was not admitted");
+        };
+        let activation = rt.fixture_activation(&run_id).unwrap();
+        let call = HostCall {
+            position: 0,
+            kind: CallKind::Primitive(Primitive::SinkDigest),
+            args: JsonText::new(
+                json!({"agent":target,"action":"wake",
+                "item":{"title":"A digest item","body":"A synthetic message"}})
+                .to_string(),
+            )
+            .unwrap(),
+        };
+        let dispatch = match activation.issue(call).unwrap() {
+            Issued::Dispatch(dispatch) => dispatch,
+            Issued::Reply(reply) => panic!("digest was refused (broadcast={broadcast}): {reply:?}"),
+            Issued::Pending => panic!("digest unexpectedly pending (broadcast={broadcast})"),
+        };
+        dispatch.send().unwrap();
+        let sent = wire.fake.calls("sink.digest");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["params"]["flow_title"], title);
+        assert_eq!(sent[0]["params"]["item"]["title"], "A digest item");
+        drop(activation);
+        rt.quiesce();
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
