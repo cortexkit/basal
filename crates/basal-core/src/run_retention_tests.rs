@@ -49,7 +49,7 @@ fn bounded_multi_run_chunks_release_connection_and_cap_each_pass() {
     for n in 0..(BATCH + 5) {
         f.add(&format!("run-{n:03}"), 100);
     }
-    let ids = f.store.read(|c| candidates(c, 100, false)).unwrap();
+    let ids = f.store.read(|c| candidates(c, &START, 100, false)).unwrap();
     assert_eq!(ids.len(), 128);
     assert_eq!(RUN_CHUNK, 16);
     let mut sizes = Vec::new();
@@ -79,7 +79,7 @@ fn every_candidate_rechecks_cutoff_and_obligations_in_its_chunk() {
     for n in 0..35 {
         f.add(&format!("run-{n:03}"), 100);
     }
-    let ids = f.store.read(|c| candidates(c, 100, false)).unwrap();
+    let ids = f.store.read(|c| candidates(c, &START, 100, false)).unwrap();
     f.store.write(|tx| {
         // Change candidates in both chunks after the advisory scan. A single
         // fence on the first run of a chunk would miss these interior runs.
@@ -123,7 +123,7 @@ fn failed_chunk_rolls_back_all_its_runs_but_not_prior_chunks() {
 fn broca_acknowledgement_is_rechecked_and_wait_cleanup_precedes_identity_deletion() {
     let f = Fixture::new();
     f.add("broca", 100);
-    let ids = f.store.read(|c| candidates(c, 100, false)).unwrap();
+    let ids = f.store.read(|c| candidates(c, &START, 100, false)).unwrap();
     f.store.write(|tx| {
         tx.execute("INSERT INTO broca_calls VALUES('send','broca',0,'{\"acknowledged\":false}')", [])?;
         tx.execute("INSERT INTO broca_waits(send_id) VALUES('send')", [])?;
@@ -220,8 +220,8 @@ fn a_frozen_or_archived_agents_runs_stay_and_a_moved_ones_go() {
             })
             .unwrap();
     };
-    let ids = f.store.read(|c| candidates(c, 100, false)).unwrap();
-    assert_eq!(ids, ["run"]);
+    let ids = f.store.read(|c| candidates(c, &START, 100, false)).unwrap();
+    assert_eq!(ids, [(100, "run".to_owned())]);
     for kind in ["frozen", "archived"] {
         hold(kind);
         assert_eq!(
@@ -237,6 +237,176 @@ fn a_frozen_or_archived_agents_runs_stay_and_a_moved_ones_go() {
     }
     hold("moved");
     assert_eq!(prune(&f.store, 200, 100).unwrap().pruned, ["run"]);
+}
+
+/// Counts the steps SQLite takes on the store's connection.
+fn count_steps(f: &Fixture) -> Arc<std::sync::atomic::AtomicU64> {
+    let steps = Arc::<std::sync::atomic::AtomicU64>::default();
+    let counter = steps.clone();
+    f.store
+        .with_writer_for_test(|conn| {
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+        })
+        .unwrap();
+    steps
+}
+
+/// `kept` old runs with an open obligation, which must stay, then enough later
+/// runs without one for four batches.
+fn long_cleanup(kept: usize) -> Fixture {
+    let f = Fixture::new();
+    f.store
+        .write(|tx| {
+            for n in 0..kept {
+                let id = format!("kept-{n:04}");
+                add_run(tx, &id, 100)?;
+                tx.execute("INSERT INTO obligations(run_id,position,state,audit_at,detail) VALUES(?1,0,'open',50,'{}')", [&id])?;
+            }
+            for n in 0..3 * BATCH + 5 {
+                // The later a run ended, the earlier its ID sorts.
+                let ended = 200 + (n / 10) as i64;
+                add_run(tx, &format!("free-{:04}", 9999 - n), ended)?;
+            }
+            add_run(tx, "young", 1001)
+        })
+        .unwrap();
+    f
+}
+
+#[test]
+fn a_long_cleanup_passes_the_kept_runs_once() {
+    // Four batches, each with the steps it took. Now is 1100, so runs that ended
+    // by 1000 are due.
+    let batches = |f: &Fixture| -> Vec<u64> {
+        let steps = count_steps(f);
+        let mut from = None;
+        let mut taken = Vec::new();
+        for more in [true, true, true, false] {
+            let before = steps.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(prune_next(&f.store, 1100, 100, &mut from).unwrap(), more);
+            assert_eq!(from.is_some(), more);
+            taken.push(steps.load(std::sync::atomic::Ordering::Relaxed) - before);
+        }
+        taken
+    };
+    let free = batches(&long_cleanup(0));
+    let f = long_cleanup(1000);
+    let kept = batches(&f);
+    let extra: Vec<u64> = kept
+        .iter()
+        .zip(&free)
+        .map(|(a, b)| a.abs_diff(*b))
+        .collect();
+    assert!(extra[0] >= 1000, "the first batch passes them: {extra:?}");
+    assert!(
+        extra[1..].iter().all(|steps| steps * 10 < extra[0]),
+        "a later batch passed them again: {extra:?}"
+    );
+    assert_eq!(f.count("run_history WHERE run_id LIKE 'kept-%'"), 1000);
+    assert_eq!(f.count("run_history"), 1001);
+}
+
+#[test]
+fn a_cleanup_in_batches_deletes_what_one_look_at_all_runs_finds() {
+    let f = long_cleanup(BATCH + 20);
+    let every_due_run = || -> Vec<String> {
+        f.store
+            .read(|c| {
+                Ok(c.prepare(&format!("SELECT r.run_id FROM run_history r WHERE r.ended_at<=1000 AND {NOT_KEPT_FOR_A_CUT} AND NOT ({OBLIGATIONS}) ORDER BY +r.run_id"))?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    };
+    let all_runs = || -> Vec<String> {
+        f.store
+            .read(|c| {
+                Ok(c.prepare("SELECT run_id FROM run_history ORDER BY run_id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    };
+    let due = every_due_run();
+    let mut expected = all_runs();
+    expected.retain(|id| !due.contains(id));
+
+    let mut from = None;
+    assert!(prune_next(&f.store, 1100, 100, &mut from).unwrap());
+    // The cleanup has passed `kept-0000` when its obligation is settled.
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE obligations SET state='settled',value_hash=zeroblob(32),settled_at=90
+                 WHERE run_id='kept-0000'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    while prune_next(&f.store, 1100, 100, &mut from).unwrap() {}
+    assert_eq!(all_runs(), expected);
+
+    // The next cleanup looks at the kept runs again.
+    assert_eq!(every_due_run(), ["kept-0000"]);
+    assert!(!prune_next(&f.store, 1100, 100, &mut from).unwrap());
+    expected.retain(|id| id != "kept-0000");
+    assert_eq!(all_runs(), expected);
+}
+
+#[test]
+fn a_failed_batch_is_tried_again_from_where_it_began() {
+    let f = long_cleanup(3);
+    let mut from = None;
+    prune_next(&f.store, 1100, 100, &mut from).unwrap();
+    let before = from.clone();
+    assert!(before.is_some());
+    f.store.write(|tx| {
+        // The first run of the next batch.
+        tx.execute_batch("CREATE TRIGGER stop_prune BEFORE DELETE ON run_history WHEN old.run_id='free-9878' BEGIN SELECT RAISE(ABORT,'injected retention failure'); END;")?;
+        Ok(())
+    }).unwrap();
+    prune_next(&f.store, 1100, 100, &mut from).unwrap_err();
+    assert_eq!(from, before);
+    f.store
+        .write(|tx| {
+            tx.execute_batch("DROP TRIGGER stop_prune")?;
+            Ok(())
+        })
+        .unwrap();
+    while prune_next(&f.store, 1100, 100, &mut from).unwrap() {}
+    assert_eq!(f.count("run_history"), 3 + 1);
+}
+
+#[test]
+fn due_runs_are_read_oldest_first_without_a_sort() {
+    let f = Fixture::new();
+    for unsettled in [false, true] {
+        let plan: Vec<String> = f
+            .store
+            .read(|c| {
+                Ok(
+                    c.prepare(&format!("EXPLAIN QUERY PLAN {}", candidates_sql(unsettled)))?
+                        .query_map(params![0, "", 0], |r| r.get(3))?
+                        .collect::<rusqlite::Result<_>>()?,
+                )
+            })
+            .unwrap();
+        assert!(
+            plan[0].starts_with("SEARCH r USING INDEX run_history_retention"),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().all(|step| !step.contains("ORDER BY")),
+            "a sort reads every due run: {plan:?}"
+        );
+    }
 }
 
 /// Run-log reclaim finds a pruned run by the run id of any of its records.

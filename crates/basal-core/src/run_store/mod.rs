@@ -20,7 +20,7 @@ const HANDED_OFF: u8 = 2;
 use rusqlite::{Connection, Transaction};
 use std::{
     collections::BTreeMap,
-    ops::{Deref, DerefMut},
+    ops::{Bound, Deref, DerefMut},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
@@ -115,6 +115,71 @@ pub struct Reservation {
 #[derive(Default)]
 struct Accounting {
     runs: BTreeMap<String, Vec<Reservation>>,
+}
+
+/// How many entries of [`AccountingLocks`] are looked at when one is added.
+const LOCKS_LOOKED_AT: usize = 4;
+
+/// One accounting lock per flow. A flow instance that fires once never comes
+/// back, so a lock that nobody uses any more is dropped again.
+#[derive(Default)]
+struct AccountingLocks {
+    locks: BTreeMap<String, Arc<Ordered<Accounting>>>,
+    /// The last flow looked at. The next look goes on behind it.
+    looked_at: String,
+    #[cfg(test)]
+    looks: usize,
+}
+
+impl AccountingLocks {
+    /// The flow's lock. Everyone who uses it holds the returned handle, and
+    /// handles are given out only here and in [`RunStore::audit_at`], under the
+    /// mutex around this map.
+    fn of(&mut self, flow: &str) -> Arc<Ordered<Accounting>> {
+        if let Some(lock) = self.locks.get(flow) {
+            return lock.clone();
+        }
+        self.drop_unused();
+        let lock = Arc::new(Ordered::new(Accounting::default(), Lock::Accounting));
+        self.locks.insert(flow.to_owned(), lock.clone());
+        lock
+    }
+
+    /// Drops the unused among the next few locks. It looks at more locks than
+    /// are added, so the unused ones can't pile up.
+    fn drop_unused(&mut self) {
+        let next = (
+            Bound::Excluded(self.looked_at.as_str()),
+            Bound::Unbounded::<&str>,
+        );
+        let mut last = None;
+        let mut unused = Vec::new();
+        for (flow, lock) in self.locks.range_mut::<str, _>(next).take(LOCKS_LOOKED_AT) {
+            last = Some(flow.clone());
+            #[cfg(test)]
+            {
+                self.looks += 1;
+            }
+            // This succeeds only while the map has the one handle. A flow that
+            // somebody still settles would otherwise get a second lock, and the
+            // two would not exclude each other.
+            if let Some(lock) = Arc::get_mut(lock)
+                && lock
+                    .raw
+                    .get_mut()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .runs
+                    .is_empty()
+            {
+                unused.push(flow.clone());
+            }
+        }
+        // Behind the last flow it begins again at the first.
+        self.looked_at = last.unwrap_or_default();
+        for flow in unused {
+            self.locks.remove(&flow);
+        }
+    }
 }
 
 /// SQLite readers must return the committed count in the same units as amount.
@@ -645,7 +710,7 @@ pub struct RunStore<R> {
     #[cfg(any(test, feature = "test-support"))]
     rig_projection: std::sync::atomic::AtomicBool,
     registry: Mutex<BTreeMap<String, Arc<Run<R>>>>,
-    flows: Mutex<BTreeMap<String, Arc<Ordered<Accounting>>>>,
+    flows: Mutex<AccountingLocks>,
     overview_changes: Arc<crate::overview_changes::OverviewChanges>,
     committer: committer::Committer,
     log: Option<Arc<dyn crate::run_admission::AdmissionLog>>,
@@ -722,7 +787,7 @@ impl<R: RunRecords> RunStore<R> {
             #[cfg(any(test, feature = "test-support"))]
             rig_projection: std::sync::atomic::AtomicBool::new(false),
             registry: Mutex::new(BTreeMap::new()),
-            flows: Mutex::new(BTreeMap::new()),
+            flows: Mutex::default(),
             overview_changes: store.overview_changes().clone(),
             committer: committer::Committer::with_log(store, hooks, Some(log.clone())),
             log: Some(log),
@@ -735,7 +800,7 @@ impl<R: RunRecords> RunStore<R> {
             #[cfg(any(test, feature = "test-support"))]
             rig_projection: std::sync::atomic::AtomicBool::new(false),
             registry: Mutex::new(BTreeMap::new()),
-            flows: Mutex::new(BTreeMap::new()),
+            flows: Mutex::default(),
             overview_changes: store.overview_changes().clone(),
             committer: committer::Committer::new(store, hooks),
             log: None,
@@ -760,13 +825,7 @@ impl<R: RunRecords> RunStore<R> {
         reservations: Vec<Reservation>,
     ) -> Result<Arc<Run<R>>> {
         records.observe_overview(self.overview_changes.clone());
-        let accounting = self
-            .flows
-            .lock()
-            .unwrap()
-            .entry(flow.clone())
-            .or_insert_with(|| Arc::new(Ordered::new(Accounting::default(), Lock::Accounting)))
-            .clone();
+        let accounting = self.flows.lock().unwrap().of(&flow);
         let mut contribution = accounting.lock();
         let mut registry = self.registry.lock().unwrap();
         if registry.contains_key(&id) {
@@ -804,7 +863,7 @@ impl<R: RunRecords> RunStore<R> {
         self.registry.lock().unwrap().values().cloned().collect()
     }
     pub fn audit_at(&self, flow: &str) -> Vec<i64> {
-        let accounting = self.flows.lock().unwrap().get(flow).cloned();
+        let accounting = self.flows.lock().unwrap().locks.get(flow).cloned();
         accounting
             .map(|a| {
                 a.lock()
@@ -823,13 +882,7 @@ impl<R: RunRecords> RunStore<R> {
         store: &Store,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let accounting = self
-            .flows
-            .lock()
-            .unwrap()
-            .entry(flow.to_owned())
-            .or_insert_with(|| Arc::new(Ordered::new(Accounting::default(), Lock::Accounting)))
-            .clone();
+        let accounting = self.flows.lock().unwrap().of(flow);
         let _accounting = accounting.lock();
         match &self.log {
             Some(log) => crate::run_store_sql::write_synced(store, log.as_ref(), f),
@@ -842,13 +895,7 @@ impl<R: RunRecords> RunStore<R> {
         store: &Store,
         f: impl FnOnce(&rusqlite::Connection, &BTreeMap<String, Vec<Reservation>>) -> Result<T>,
     ) -> Result<T> {
-        let accounting = self
-            .flows
-            .lock()
-            .unwrap()
-            .entry(flow.into())
-            .or_insert_with(|| Arc::new(Ordered::new(Accounting::default(), Lock::Accounting)))
-            .clone();
+        let accounting = self.flows.lock().unwrap().of(flow);
         let accounting = accounting.lock();
         store.read(|conn| f(conn, &accounting.runs))
     }

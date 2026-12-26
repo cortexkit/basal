@@ -55,10 +55,10 @@ pub(super) fn snapshot_of(conn: &Connection, meta: &sql::Meta) -> crate::Result<
         predecessor: meta.gc_floor.predecessor,
         log_hwm: meta.log_hwm.lsn,
         floor_synced: meta.gc_floor.synced_lsn,
-        admit_lsns: live_admissions(conn)?
-            .into_values()
-            .filter(|lsn| lsn.log_epoch == meta.log_epoch)
-            .map(|lsn| lsn.lsn)
+        admissions: live_admissions(conn)?
+            .into_iter()
+            .filter(|(_, admit)| admit.log_epoch == meta.log_epoch)
+            .map(|(run_id, admit)| (run_id, admit.lsn))
             .collect(),
     })
 }

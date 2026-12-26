@@ -321,6 +321,65 @@ fn concurrent_budget_checks_reserve_before_unlock_and_fold_without_gap() {
 }
 
 #[test]
+fn accounting_locks_of_flows_without_a_run_are_dropped_a_few_at_a_time() {
+    const FLOWS: usize = 300;
+    let f = Fixture::new("accounting-locks");
+    let path = f.path(Arc::new(NoHooks));
+    let live = path
+        .insert("live".into(), "flow-live".into(), 1, Records::default())
+        .unwrap();
+    live.activate(1, |a| {
+        a.reserve(&f.store, &BudgetReader, reservation(1, 1), 5)
+    })
+    .unwrap();
+    // A settlement of an ended run holds the lock of a flow without a live run.
+    let settling = path.flows.lock().unwrap().of("flow-settling");
+    for n in 0..FLOWS {
+        let run = path
+            .insert(
+                format!("run-{n}"),
+                format!("flow-{n:03}"),
+                1,
+                Records::default(),
+            )
+            .unwrap();
+        path.close(&run, &Builder::default(), &Driver).unwrap();
+        drop(run);
+        let flows = path.flows.lock().unwrap();
+        assert!(
+            flows.locks.len() <= 2 + LOCKS_LOOKED_AT,
+            "{} locks after {n} flows",
+            flows.locks.len()
+        );
+        // The first two locks were added before the loop.
+        assert!(flows.looks <= (n + 3) * LOCKS_LOOKED_AT);
+    }
+    assert!(Arc::ptr_eq(
+        &settling,
+        &path.flows.lock().unwrap().of("flow-settling")
+    ));
+    assert_eq!(path.audit_at("flow-live"), [100]);
+    assert!(Arc::ptr_eq(
+        &live.accounting,
+        &path.flows.lock().unwrap().of("flow-live")
+    ));
+
+    // Once the settlement is done, its lock goes like any other.
+    drop(settling);
+    for n in 0..3 {
+        path.flows.lock().unwrap().of(&format!("later-{n}"));
+    }
+    assert!(
+        !path
+            .flows
+            .lock()
+            .unwrap()
+            .locks
+            .contains_key("flow-settling")
+    );
+}
+
+#[test]
 fn saturation_sync_precedes_sqlite_and_refusal_follows_commit() {
     let f = Fixture::new("saturation");
     let path = f.path(Arc::new(NoHooks));

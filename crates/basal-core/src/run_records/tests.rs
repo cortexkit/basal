@@ -1226,7 +1226,7 @@ impl Registry {
             predecessor: None,
             log_hwm: Lsn::default(),
             floor_synced: Lsn::default(),
-            admit_lsns: Vec::new(),
+            admissions: BTreeMap::new(),
         }))
     }
 }
