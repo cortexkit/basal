@@ -526,7 +526,7 @@ fn a_fonso_gets_one_message_about_what_waits_after_its_move() {
         json!([{"flow_id":"own-review","title":"own-review","reason":"waits_for_card"}])
     );
 
-    // Neither the person's answer nor a start leads to another one.
+    // The person's answer gets its own notice, not another waiting summary.
     assert!(b.consent.decide(
         &b.consent.cards()[0].card_id,
         CardDecision::Reject,
@@ -535,7 +535,15 @@ fn a_fonso_gets_one_message_about_what_waits_after_its_move() {
     b.module.rt.recheck_moved_flows(None, None).unwrap();
     b.module.engine.pass().unwrap();
     pass(&b, Duration::ZERO);
-    assert_eq!(messages(&b), told);
+    let messages = messages(&b);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0], told[0]);
+    assert_eq!(messages[1]["kind"], "declined");
+    assert_eq!(messages[1]["agent_id"], AGENT);
+    assert_eq!(
+        messages[1]["flows"],
+        json!([{"flow_id":"own-review","title":"own-review"}])
+    );
 }
 
 #[test]

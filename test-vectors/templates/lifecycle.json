@@ -1,60 +1,60 @@
 {
   "events": [
     {
-      "events_get_reply": "{\"body\":\"{\\\"agent_id\\\":\\\"agent_47120287c700722b\\\",\\\"expires_at\\\":1777593660000,\\\"fire_is_due\\\":false,\\\"flow_id\\\":\\\"watch_e8dbc6f4ebb6e06d\\\",\\\"next_fire_at_ms\\\":null,\\\"seq\\\":1,\\\"template\\\":\\\"watch\\\",\\\"version\\\":1}\",\"digest\":\"d0f6ef37ac45e2c79960861ddce41b4badffb788f85244e83705df505f0f506c\",\"event_key\":\"watch_e8dbc6f4ebb6e06d:1\",\"event_name\":\"flow_instance_created\",\"published_at\":1777593720000}",
-      "events_get_request": "{\"event_key\":\"watch_e8dbc6f4ebb6e06d:1\",\"event_name\":\"flow_instance_created\"}",
+      "events_get_reply": "{\"body\":\"{\\\"agent_id\\\":\\\"agent_47120287c700722b\\\",\\\"expires_at\\\":1777593660000,\\\"fire_is_due\\\":false,\\\"flow_id\\\":\\\"watch_e8dbc6f4ebb6e06d\\\",\\\"next_fire_at_ms\\\":null,\\\"seq\\\":1777593600000,\\\"template\\\":\\\"watch\\\",\\\"version\\\":1}\",\"digest\":\"039144334fd203e2822e697372fa918f11f09873dc0fa1cb6bbbbd2a7c86910c\",\"event_key\":\"watch_e8dbc6f4ebb6e06d:1777593600000\",\"event_name\":\"flow_instance_created\",\"published_at\":1777593720000}",
+      "events_get_request": "{\"event_key\":\"watch_e8dbc6f4ebb6e06d:1777593600000\",\"event_name\":\"flow_instance_created\"}",
       "headers": {
-        "Ck-Content-Digest": "d0f6ef37ac45e2c79960861ddce41b4badffb788f85244e83705df505f0f506c",
-        "Nats-Msg-Id": "watch_e8dbc6f4ebb6e06d:1",
+        "Ck-Content-Digest": "039144334fd203e2822e697372fa918f11f09873dc0fa1cb6bbbbd2a7c86910c",
+        "Nats-Msg-Id": "watch_e8dbc6f4ebb6e06d:1777593600000",
         "agent": "agent_47120287c700722b",
         "flow_id": "watch_e8dbc6f4ebb6e06d",
-        "seq": "1"
+        "seq": "1777593600000"
       },
       "payload": "",
       "subject": "ck.account.event.basal.flow_instance_created.v1"
     },
     {
-      "events_get_reply": "{\"body\":\"{\\\"agent_id\\\":\\\"agent_47120287c700722b\\\",\\\"expires_at\\\":1777593720000,\\\"fire_is_due\\\":false,\\\"flow_id\\\":\\\"watch_e8dbc6f4ebb6e06d\\\",\\\"next_fire_at_ms\\\":null,\\\"seq\\\":2,\\\"template\\\":\\\"watch\\\",\\\"version\\\":1}\",\"digest\":\"5ab8123d9f70296f570838a8498a83fa8d9ea9c0121b9878fc9bc52a19eda163\",\"event_key\":\"watch_e8dbc6f4ebb6e06d:2\",\"event_name\":\"flow_instance_extended\",\"published_at\":1777593720000}",
-      "events_get_request": "{\"event_key\":\"watch_e8dbc6f4ebb6e06d:2\",\"event_name\":\"flow_instance_extended\"}",
+      "events_get_reply": "{\"body\":\"{\\\"agent_id\\\":\\\"agent_47120287c700722b\\\",\\\"expires_at\\\":1777593720000,\\\"fire_is_due\\\":false,\\\"flow_id\\\":\\\"watch_e8dbc6f4ebb6e06d\\\",\\\"next_fire_at_ms\\\":null,\\\"seq\\\":1777593600001,\\\"template\\\":\\\"watch\\\",\\\"version\\\":1}\",\"digest\":\"f0e12a8bb4c2f6507aebb3e183d72cfc8728521d81e08de60eb35b5fd6d7e46d\",\"event_key\":\"watch_e8dbc6f4ebb6e06d:1777593600001\",\"event_name\":\"flow_instance_extended\",\"published_at\":1777593720000}",
+      "events_get_request": "{\"event_key\":\"watch_e8dbc6f4ebb6e06d:1777593600001\",\"event_name\":\"flow_instance_extended\"}",
       "headers": {
-        "Ck-Content-Digest": "5ab8123d9f70296f570838a8498a83fa8d9ea9c0121b9878fc9bc52a19eda163",
-        "Nats-Msg-Id": "watch_e8dbc6f4ebb6e06d:2",
+        "Ck-Content-Digest": "f0e12a8bb4c2f6507aebb3e183d72cfc8728521d81e08de60eb35b5fd6d7e46d",
+        "Nats-Msg-Id": "watch_e8dbc6f4ebb6e06d:1777593600001",
         "agent": "agent_47120287c700722b",
         "flow_id": "watch_e8dbc6f4ebb6e06d",
-        "seq": "2"
+        "seq": "1777593600001"
       },
       "payload": "",
       "subject": "ck.account.event.basal.flow_instance_extended.v1"
     },
     {
-      "events_get_reply": "{\"body\":\"{\\\"agent_id\\\":\\\"agent_47120287c700722b\\\",\\\"expires_at\\\":1777593720000,\\\"fire_is_due\\\":false,\\\"flow_id\\\":\\\"watch_e8dbc6f4ebb6e06d\\\",\\\"next_fire_at_ms\\\":null,\\\"params\\\":{\\\"note\\\":\\\"watch Δ\\\"},\\\"seq\\\":3,\\\"template\\\":\\\"watch\\\",\\\"version\\\":1}\",\"digest\":\"739f7f54b9c015c41ef7919eb5d9f5766a0646a8a5c72a93df38e4ac93ce99a7\",\"event_key\":\"watch_e8dbc6f4ebb6e06d:3\",\"event_name\":\"flow_instance_expired\",\"published_at\":1777593720000}",
-      "events_get_request": "{\"event_key\":\"watch_e8dbc6f4ebb6e06d:3\",\"event_name\":\"flow_instance_expired\"}",
+      "events_get_reply": "{\"body\":\"{\\\"agent_id\\\":\\\"agent_47120287c700722b\\\",\\\"expires_at\\\":1777593720000,\\\"fire_is_due\\\":false,\\\"flow_id\\\":\\\"watch_e8dbc6f4ebb6e06d\\\",\\\"next_fire_at_ms\\\":null,\\\"params\\\":{\\\"note\\\":\\\"watch Δ\\\"},\\\"seq\\\":1777593720000,\\\"template\\\":\\\"watch\\\",\\\"version\\\":1}\",\"digest\":\"652f2d962e102bae999a6a00ef629b94c3962d7e85715e79f27e8a014b311c94\",\"event_key\":\"watch_e8dbc6f4ebb6e06d:1777593720000\",\"event_name\":\"flow_instance_expired\",\"published_at\":1777593720000}",
+      "events_get_request": "{\"event_key\":\"watch_e8dbc6f4ebb6e06d:1777593720000\",\"event_name\":\"flow_instance_expired\"}",
       "headers": {
-        "Ck-Content-Digest": "739f7f54b9c015c41ef7919eb5d9f5766a0646a8a5c72a93df38e4ac93ce99a7",
-        "Nats-Msg-Id": "watch_e8dbc6f4ebb6e06d:3",
+        "Ck-Content-Digest": "652f2d962e102bae999a6a00ef629b94c3962d7e85715e79f27e8a014b311c94",
+        "Nats-Msg-Id": "watch_e8dbc6f4ebb6e06d:1777593720000",
         "agent": "agent_47120287c700722b",
         "flow_id": "watch_e8dbc6f4ebb6e06d",
-        "seq": "3"
+        "seq": "1777593720000"
       },
       "payload": "",
       "subject": "ck.account.event.basal.flow_instance_expired.v1"
     },
     {
-      "events_get_reply": "{\"body\":\"{\\\"agent_id\\\":\\\"agent_47120287c700722b\\\",\\\"expires_at\\\":1777593720000,\\\"fire_is_due\\\":false,\\\"flow_id\\\":\\\"watch_e8dbc6f4ebb6e06d\\\",\\\"next_fire_at_ms\\\":null,\\\"seq\\\":4,\\\"template\\\":\\\"watch\\\",\\\"version\\\":1}\",\"digest\":\"fe974b2e50cfc2c9de883f8e3b3baa9d7b9205289772a4446791bd5a2b47f223\",\"event_key\":\"watch_e8dbc6f4ebb6e06d:4\",\"event_name\":\"flow_instance_ended\",\"published_at\":1777593720000}",
-      "events_get_request": "{\"event_key\":\"watch_e8dbc6f4ebb6e06d:4\",\"event_name\":\"flow_instance_ended\"}",
+      "events_get_reply": "{\"body\":\"{\\\"agent_id\\\":\\\"agent_47120287c700722b\\\",\\\"expires_at\\\":1777593720000,\\\"fire_is_due\\\":false,\\\"flow_id\\\":\\\"watch_e8dbc6f4ebb6e06d\\\",\\\"next_fire_at_ms\\\":null,\\\"seq\\\":1777593720001,\\\"template\\\":\\\"watch\\\",\\\"version\\\":1}\",\"digest\":\"f2326f2520b0986cda5f3b849a3bfe0bfef538d7afd11e54e733f78405726184\",\"event_key\":\"watch_e8dbc6f4ebb6e06d:1777593720001\",\"event_name\":\"flow_instance_ended\",\"published_at\":1777593720000}",
+      "events_get_request": "{\"event_key\":\"watch_e8dbc6f4ebb6e06d:1777593720001\",\"event_name\":\"flow_instance_ended\"}",
       "headers": {
-        "Ck-Content-Digest": "fe974b2e50cfc2c9de883f8e3b3baa9d7b9205289772a4446791bd5a2b47f223",
-        "Nats-Msg-Id": "watch_e8dbc6f4ebb6e06d:4",
+        "Ck-Content-Digest": "f2326f2520b0986cda5f3b849a3bfe0bfef538d7afd11e54e733f78405726184",
+        "Nats-Msg-Id": "watch_e8dbc6f4ebb6e06d:1777593720001",
         "agent": "agent_47120287c700722b",
         "flow_id": "watch_e8dbc6f4ebb6e06d",
-        "seq": "4"
+        "seq": "1777593720001"
       },
       "payload": "",
       "subject": "ck.account.event.basal.flow_instance_ended.v1"
     }
   ],
   "live": {
-    "reply": "{\"instances\":[{\"agent_id\":\"agent_47120287c700722b\",\"expires_at\":1777593720000,\"fire_is_due\":false,\"flow_id\":\"watch_e8dbc6f4ebb6e06d\",\"next_fire_at_ms\":null,\"params\":{\"note\":\"watch Δ\"},\"seq\":3,\"template\":\"watch\",\"version\":1}]}",
+    "reply": "{\"instances\":[{\"agent_id\":\"agent_47120287c700722b\",\"expires_at\":1777593720000,\"fire_is_due\":false,\"flow_id\":\"watch_e8dbc6f4ebb6e06d\",\"next_fire_at_ms\":null,\"params\":{\"note\":\"watch Δ\"},\"seq\":1777593720000,\"template\":\"watch\",\"version\":1}]}",
     "request": "{}"
   }
 }

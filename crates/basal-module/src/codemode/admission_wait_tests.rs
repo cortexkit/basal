@@ -194,7 +194,13 @@ fn a_call_can_be_answered_once_its_program_is_stored_and_not_before() {
         let ended = threads.spawn(|| codemode.supervisor.wait(&id, 3 * GUARD).unwrap());
         refuse.send(()).unwrap();
         assert_eq!(started.join().unwrap().unwrap().id, id);
-        assert_eq!(ended.join().unwrap().unwrap()["status"], "failed");
+        let reply = ended.join().unwrap().unwrap();
+        assert_eq!(reply["status"], "fixture_refused");
+        assert_eq!(reply["error"]["code"], "fixture_refused");
+        assert_eq!(
+            reply["error"]["message"],
+            "fixture does not open run scopes"
+        );
     });
     let owed: i64 = store
         .read(|conn| {

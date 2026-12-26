@@ -382,10 +382,12 @@ struct Fixture {
     dir: TestDir,
 }
 
+const FIXTURE_START_MS: i64 = 20_000;
+
 impl Fixture {
     fn config() -> Config {
         Config {
-            clock: basal_core::Clock::manual(20_000),
+            clock: basal_core::Clock::manual(FIXTURE_START_MS),
             ..Config::default()
         }
     }
@@ -3032,12 +3034,25 @@ fn vector_checksum(directory: &str, name: &str) {
     );
 }
 
+fn flow_vector_directory(name: &str) -> &'static str {
+    match name {
+        "check-reply.json" => "catalog-flows-v1.6",
+        "ensure-catalog-install-replaced-pending.json"
+        | "ensure-catalog-install.json"
+        | "ensure-declined.json"
+        | "ensure-ensured.json"
+        | "ensure-out-of-bound-pending.json"
+        | "ensure-pending.json"
+        | "ensure-require-covered-repeat.json"
+        | "ensure-require-covered.json"
+        | "ensure-template-defaults.json" => "catalog-flows-v1.7",
+        _ if name.starts_with("flow-copy-changed-") => "catalog-flows-v1.7",
+        _ => "catalog-flows-v1",
+    }
+}
+
 fn vector(name: &str, value: &Value) {
-    let directory = if name == "check-reply.json" {
-        "catalog-flows-v1.6"
-    } else {
-        "catalog-flows-v1"
-    };
+    let directory = flow_vector_directory(name);
     vector_in(directory, name, value);
     if name == "check-reply.json" && std::env::var_os("BASAL_RECORD_CATALOG_VECTORS").is_none() {
         vector_checksum("catalog-flows-v1", name);

@@ -597,8 +597,8 @@ fn catalog_ensure_template_defaults_records_copy_and_runs_at_bound_cron() {
         Some(event_vector),
     );
     if std::env::var_os("BASAL_RECORD_CATALOG_VECTORS").is_none() {
-        vector_checksum("catalog-flows-v1", reply_vector);
-        vector_checksum("catalog-flows-v1", event_vector);
+        vector_checksum(flow_vector_directory(reply_vector), reply_vector);
+        vector_checksum(flow_vector_directory(event_vector), event_vector);
     }
     with_system_zone_for_test(Some("Asia/Tokyo"), || {
         assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), ensured);
@@ -1169,15 +1169,14 @@ fn require_covered_params(generation: i64) -> Value {
 fn require_covered_sample(f: &Fixture, name: &str) -> OpResult {
     let result = ensure_sample_with_params(f, name, require_covered_params(1));
     if std::env::var_os("BASAL_RECORD_CATALOG_VECTORS").is_none() {
-        vector_checksum("catalog-flows-v1", name);
+        vector_checksum(flow_vector_directory(name), name);
     }
     result
 }
 
-/// The number of a test's nth copy event while the fixture's clock, which
-/// starts at 20,000, stands still.
+/// The number of a test's nth copy event while the fixture clock stands still.
 pub(super) fn event_number(nth: i64) -> i64 {
-    20_000 + nth - 1
+    FIXTURE_START_MS + nth - 1
 }
 
 fn copy_row_counts(module: &Module) -> [i64; 5] {
@@ -2148,7 +2147,7 @@ impl CopyVectors {
     }
 
     fn check(self) {
-        self.check_in("flow-copy-changed-v1", "BASAL_RECORD_FLOW_COPY_VECTORS");
+        self.check_in("flow-copy-changed-v1.1", "BASAL_RECORD_FLOW_COPY_VECTORS");
     }
 
     fn check_in(self, folder: &str, record_env: &str) {

@@ -320,7 +320,7 @@ async fn self_end_and_one_shot_publish_ended() {
         Some(json!({"at":"$params.time"})),
         "throw new Error('one-shot failed');",
     );
-    create(
+    let one_shot = create(
         &g.module.rt,
         json!({"note":"one-shot","time":"2026-05-01T00:00:01Z"}),
         "1h",
@@ -337,11 +337,19 @@ async fn self_end_and_one_shot_publish_ended() {
         publish_outbox(&g.module.rt, &server.bus, "account")
             .await
             .unwrap(),
-        5
+        6
     );
     let messages = pull(&bind(&server.bus, STREAM).await.unwrap())
         .await
         .unwrap();
+    let failures = messages
+        .iter()
+        .filter(|m| m.subject.ends_with(".flow_owner_notice.v1"))
+        .map(|m| serde_json::from_slice::<Value>(&m.payload).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["flow_id"], one_shot);
+    assert_eq!(failures[0]["kind"], "failing");
     let ended = messages
         .iter()
         .filter(|m| m.subject.ends_with(".flow_instance_ended.v1"))
@@ -448,9 +456,8 @@ async fn captured_lifecycle_notices_bodies_and_snapshot_match_vectors() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/templates/lifecycle.json");
     let bytes = format!("{}\n", serde_json::to_string_pretty(&capture).unwrap());
-    if std::env::var_os("BASAL_UPDATE_TEMPLATE_VECTORS").is_some() {
+    if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
         std::fs::write(&path, &bytes).unwrap();
-        panic!("vectors rewritten, rerun without the variable");
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
 }

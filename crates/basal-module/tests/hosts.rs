@@ -305,6 +305,7 @@ fn overview_shares_registry_pages_for_copy_names_and_legacy_audiences() {
         Arc::new(CoreConsent::new(fake.clone())),
         "overview-directory",
     );
+    let expires_at = f.clock.now_ms() + 60_000;
     f.module.rt.store().write(|tx| {
         let package = "overview-copy";
         let mut copy = manifest();
@@ -315,7 +316,7 @@ fn overview_shares_registry_pages_for_copy_names_and_legacy_audiences() {
         tx.execute("INSERT INTO package_approvals(package,version,code_hash,state,install_id) VALUES (?1,1,zeroblob(32),'approved','overview-approval')", [package])?;
         for (flow, owner) in [("copy-a", "agent_a"), ("copy-b", "agent_b")] {
             tx.execute("INSERT INTO flows(flow_id,owner,state,approved_version,created_at,package) VALUES (?1,?2,'enabled',1,1,?3)", rusqlite::params![flow, owner, package])?;
-            tx.execute("INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES (?1,'{}','[]',99999)", [flow])?;
+            tx.execute("INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES (?1,'{}','[]',?2)", rusqlite::params![flow, expires_at])?;
         }
         Ok(())
     }).unwrap();
@@ -1056,9 +1057,17 @@ fn a_core_read_refused_right_after_cores_start_is_read_again() {
 
 fn read_again_after_cores_start(op: &str, code: &str) {
     let fake = Fake::new();
-    fake.catalog.lock().unwrap()["modules"].as_array_mut().unwrap().push(json!({"module_id":"prefrontal","roles":[
+    let mut core = json!({"module_id":"prefrontal","roles":[
         {"role":"management_surface","operations":[{"name":op,"kind":"query"}],"config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}
-    ],"control_ops":[]}));
+    ],"control_ops":[]});
+    // Unlike board.read, the report op must be served from a flow scope.
+    if op == "board.reports_check_in" {
+        core["capabilities"] = json!({"provides":["flow-scopes/v1"]});
+    }
+    fake.catalog.lock().unwrap()["modules"]
+        .as_array_mut()
+        .unwrap()
+        .push(core);
     let consent = Arc::new(CoreConsent::new(fake.clone()));
     let f = worker_fixture(fake.clone(), consent, &format!("core-read-retry-{code}"));
     let manifest = json!({"id":"reader","version":1,"purpose":"Read boards",

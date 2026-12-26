@@ -257,9 +257,9 @@ fn extending_an_instance_says_that_its_setup_is_not_repeated() {
     }
 }
 
-/// An ensured copy keeps its settings with the flow or the Catalog's record of
-/// the copy, and lists don't show these settings. The copy's name is worded from
-/// them all the same, and from the id of an owner without a name.
+/// A copy created by `flow.instance.ensure` keeps its settings with the flow or
+/// the Catalog's record of the copy. The apps and the tool show those settings
+/// and use them in the copy's name, falling back to the owner's ID if unnamed.
 #[test]
 fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
     const PACKAGE: &str = "zoned-report";
@@ -301,7 +301,7 @@ fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
         let row = &overview["flows"][0];
         assert_eq!(row["flow_id"], flow);
         assert_eq!(row["name"]["text"], name);
-        assert_eq!(row["params"], json!({}), "no public field changes");
+        assert_eq!(row["params"], json!({"zone":"Europe/Madrid"}));
         assert!(row.get("expires_at_ms").is_none());
         let listed = flow_tool(&f, json!({"action":"list"})).unwrap();
         let text = listed["content"][0]["text"].as_str().unwrap();
@@ -496,6 +496,7 @@ fn catalog_templates_end_on_both_revocation_paths() {
     for pinned_status in [false, true] {
         let f = Fixture::new();
         install(&f, 1);
+        let started_at = f.module.rt.config().clock.now_ms();
         let created = start(&f, TEMPLATE, 1).unwrap();
         let flow = created["flow_id"].as_str().unwrap();
         let active = f.entorhinal.generation.lock().unwrap()["ready"][0].clone();
@@ -534,7 +535,7 @@ fn catalog_templates_end_on_both_revocation_paths() {
         );
         assert_eq!(
             events(&f).last().unwrap(),
-            &(flow.into(), 2, "flow_instance_ended".into(), 1)
+            &(flow.into(), started_at + 1, "flow_instance_ended".into(), 1)
         );
         let error = start(&f, TEMPLATE, 2).unwrap_err();
         assert_eq!(error.code, "version_revoked");
@@ -1022,6 +1023,15 @@ fn catalog_templates_kind_changes_preserve_live_instances_without_creating_copie
 fn catalog_templates_use_canonical_id_and_keep_version_until_renewed() {
     let f = Fixture::new();
     install(&f, 1);
+    let started_at = f.module.rt.config().clock.now_ms();
+    let event = |flow: &str, offset, kind: &str, version| {
+        (
+            flow.to_owned(),
+            started_at + offset,
+            kind.to_owned(),
+            version,
+        )
+    };
     let mut request = params(TEMPLATE, 1);
     request.as_object_mut().unwrap().remove("agent_id");
     let caller = Caller::Agent {
@@ -1044,10 +1054,7 @@ fn catalog_templates_use_canonical_id_and_keep_version_until_renewed() {
         f.module.rt.live_instances().unwrap()["instances"][0]["version"],
         1
     );
-    assert_eq!(
-        events(&f),
-        [(first_id.into(), 1, "flow_instance_created".into(), 1)]
-    );
+    assert_eq!(events(&f), [event(first_id, 0, "flow_instance_created", 1)]);
 
     for (version, code) in [(1, "version_not_approved"), (99, "not_found")] {
         let mut request = params(TEMPLATE, 2);
@@ -1090,11 +1097,11 @@ fn catalog_templates_use_canonical_id_and_keep_version_until_renewed() {
         ]
     );
     let mut expected = [
-        (first_id.into(), 1, "flow_instance_created".into(), 1),
-        (next_id.into(), 1, "flow_instance_created".into(), 2),
-        (first_id.into(), 2, "flow_instance_extended".into(), 2),
-        (next_id.into(), 2, "flow_instance_ended".into(), 2),
-        (first_id.into(), 3, "flow_instance_ended".into(), 2),
+        event(first_id, 0, "flow_instance_created", 1),
+        event(next_id, 0, "flow_instance_created", 2),
+        event(first_id, 1, "flow_instance_extended", 2),
+        event(next_id, 1, "flow_instance_ended", 2),
+        event(first_id, 2, "flow_instance_ended", 2),
     ];
     expected.sort();
     assert_eq!(events(&f), expected);
@@ -1131,7 +1138,12 @@ fn assert_reminders_live(f: &Fixture, ids: &[String]) {
     assert_eq!(
         events(f),
         ids.iter()
-            .map(|id| (id.clone(), 1, "flow_instance_created".into(), 6))
+            .map(|id| (
+                id.clone(),
+                FIXTURE_START_MS,
+                "flow_instance_created".into(),
+                6
+            ))
             .collect::<Vec<_>>()
     );
     assert_eq!(
