@@ -57,8 +57,8 @@ and names are made up.
 
 `pretag` in the name says that no release has this message yet, so the files may
 still change. A script derived them from the description of the message before the
-code could be built. **They have not yet been compared with a real run.** The tests
-below do that byte for byte. To check the files from the repository root:
+code could be built. The tests below compare them with the messages that the code
+really queues, byte for byte. To check the files from the repository root:
 
 ```sh
 cargo test --locked -p basal-core --lib -- after_a_move twenty_automations became_of_its_card whether_the_flow_runs_again name_every_sample
