@@ -85,13 +85,10 @@ impl Runtime {
 
     /// Only the module's filing worker consumes these rows. An attempt whose
     /// send was cut off is listed again: its stored request carries the same
-    /// key, so a card that did arrive is not raised twice. If startup replaces
-    /// an interrupted first-use attempt, wait for an ensure to return the
-    /// replacement's card id before filing it.
+    /// key, so a card that did arrive is not raised twice.
     pub fn catalog_cards_to_file(&self) -> Result<Vec<(String, u32, String)>> {
         self.store().read(|conn| {
             Ok(conn.prepare(&format!("SELECT a.flow_id,a.version,a.card_id {CURRENT}
-                AND (a.origin<>'ensure' OR a.ensure_generation IS NOT NULL)
                 AND (a.request IS NOT NULL OR a.statements_requested=0)
                 AND a.send_result IS NOT 'filed'
                 AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
@@ -163,17 +160,20 @@ impl Runtime {
             if !current(tx, &attempt.card.card_id)? {
                 cleanup(tx, &attempt.card, now, had_statements)?;
             } else if retry && !had_statements {
-                // An answered refusal with no statements is safe to retry.
+                // The vault holds nothing for this attempt, so the filer may
+                // send the same request again.
                 tx.execute("UPDATE catalog_copy_cards SET statements_requested=0
                     WHERE card_id=?1 AND request IS NULL", [&attempt.card.card_id])?;
+            } else if retry {
+                // The statements already obtained must be revoked, and with
+                // them everything else under this attempt's install id.
+                replace_attempt(tx, &attempt.card.card_id, now)?;
             } else {
-                if sticky || retry {
-                    // A retryable vault refusal cannot retry this attempt if
-                    // it already obtained statements that must be revoked.
+                if sticky {
                     tx.execute("UPDATE catalog_copies SET
-                    first_use_code=CASE WHEN ?4 AND (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)<>'update' THEN ?2 ELSE first_use_code END,
+                    first_use_code=CASE WHEN (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)<>'update' THEN ?2 ELSE first_use_code END,
                     update_code=CASE WHEN (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)='update' THEN ?2 ELSE update_code END
-                    WHERE flow_id=?3", params![attempt.card.card_id,code,attempt.card.flow_id,sticky])?;
+                    WHERE flow_id=?3", params![attempt.card.card_id,code,attempt.card.flow_id])?;
                 }
                 finish(tx, &attempt.card, "refused", Some(code), now)?;
             }
@@ -196,18 +196,20 @@ impl Runtime {
         Ok(())
     }
 
+    /// Nobody knows whether the vault prepared something for this attempt.
+    /// Asking again under the same install id could leave a second request
+    /// there, so revoke that id and go on with a new attempt.
     pub fn note_uncertain_catalog_preparation(&self, attempt: &FilingAttempt) -> Result<()> {
-        // A live attempt with an unknown vault outcome is left for startup.
-        // A concurrently ended attempt will not be seen by startup recovery.
+        let now = self.config().clock.now_ms();
         self.store().write(|tx| {
-            if !current(tx, &attempt.card.card_id)? {
-                tx.execute(
-                    "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
-                    [&attempt.card.card_id],
-                )?;
-                cleanup(tx, &attempt.card, self.config().clock.now_ms(), true)?;
+            if current(tx, &attempt.card.card_id)? {
+                return replace_attempt(tx, &attempt.card.card_id, now);
             }
-            Ok(())
+            tx.execute(
+                "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
+                [&attempt.card.card_id],
+            )?;
+            cleanup(tx, &attempt.card, now, true)
         })?;
         self.shared.signal.bump();
         Ok(())
@@ -215,12 +217,11 @@ impl Runtime {
 }
 
 pub(crate) fn filing(conn: &Connection, card: CardRecord) -> Result<Filing> {
-    let (provider, request, started, sent, claimed): (Option<String>, Option<String>, bool, Option<String>, bool) = conn.query_row(
-        "SELECT provider,request,statements_requested,send_result,origin<>'ensure' OR ensure_generation IS NOT NULL
-         FROM catalog_copy_cards WHERE card_id=?1", [&card.card_id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    let (provider, request, started, sent): (Option<String>, Option<String>, bool, Option<String>) = conn.query_row(
+        "SELECT provider,request,statements_requested,send_result FROM catalog_copy_cards WHERE card_id=?1", [&card.card_id],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
     )?;
-    if !claimed || (started && request.is_none()) || !current(conn, &card.card_id)? {
+    if (started && request.is_none()) || !current(conn, &card.card_id)? {
         return Ok(Filing::Idle);
     }
     let attempt = FilingAttempt {
@@ -332,7 +333,7 @@ pub(crate) fn expire_retained(
     };
     match card.state {
         CardState::Pending if card.waiting_on_keys() => {}
-        CardState::Pending => finish(tx, &card, "expired", None, now)?,
+        CardState::Pending => lapse(tx, &card, now)?,
         CardState::Superseded => {
             tx.execute(
                 "UPDATE catalog_copy_cards SET state='stale' WHERE card_id=?1",
@@ -360,12 +361,48 @@ pub(crate) fn recover(tx: &Transaction<'_>, now: i64) -> Result<()> {
 
 /// End an attempt that can no longer reach an approval, revoke what the vault
 /// may have prepared for it, and reserve the next attempt while the copy still
-/// wants this version. A first-use attempt is filed only after an ensure has
-/// returned its new card id.
+/// wants this version.
 fn replace_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
+    let card = cards::catalog_card(tx, id)?
+        .ok_or_else(|| CoreError::Corrupt("catalog recovery card missing".into()))?;
+    tx.execute(
+        "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
+        [id],
+    )?;
+    finish_and_renew(tx, &card, "withdrawn", now)
+}
+
+/// A card waits for its answer without a deadline, except when it carries
+/// statements that Claustrum, the vault, prepared for the flow's keys. They
+/// expire after a day, and the card ends with them. The person hasn't decided
+/// anything by then, so ask again.
+fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
+    let had_statements: bool = tx.query_row(
+        "SELECT had_statements FROM catalog_copy_cards WHERE card_id=?1",
+        [&card.card_id],
+        |r| r.get(0),
+    )?;
+    if had_statements {
+        finish_and_renew(tx, card, "expired", now)
+    } else {
+        finish(tx, card, "expired", None, now)
+    }
+}
+
+/// End an attempt and, in the same commit, reserve the next one while the copy
+/// still wants this version. No ensure files the replacement of a first use:
+/// Agent Coordination repeats an ensure only with the same generation, and that
+/// is answered with the stored reply. It learns the new card id from the copy
+/// event that `reserve` queues, so the filer may send the card by itself.
+fn finish_and_renew(
+    tx: &Transaction<'_>,
+    card: &CardRecord,
+    state: &str,
+    now: i64,
+) -> Result<()> {
     let (intent_seq, origin, generation) = tx.query_row(
         "SELECT intent_seq,origin,ensure_generation FROM catalog_copy_cards WHERE card_id=?1",
-        [id],
+        [&card.card_id],
         |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -374,16 +411,14 @@ fn replace_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
             ))
         },
     )?;
-    let card = cards::catalog_card(tx, id)?
-        .ok_or_else(|| CoreError::Corrupt("catalog recovery card missing".into()))?;
-    let retry = current(tx, id)? && identity::for_agent(tx, &card.author)?.is_none();
-    tx.execute(
-        "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
-        [id],
-    )?;
-    finish(tx, &card, "withdrawn", None, now)?;
-    if retry {
-        debug_assert!(origin != "ensure" || generation.is_some());
+    let renew = current(tx, &card.card_id)? && identity::for_agent(tx, &card.author)?.is_none();
+    finish(tx, card, state, None, now)?;
+    if renew {
+        let origin = if origin == "update" {
+            "update"
+        } else {
+            "replacement"
+        };
         reserve(
             tx,
             Reservation {
@@ -392,8 +427,8 @@ fn replace_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
                 version: card.version,
                 hash: &card.code_hash,
                 intent_seq,
-                origin: &origin,
-                ensure_generation: None,
+                origin,
+                ensure_generation: generation,
                 now,
             },
         )?;
@@ -574,7 +609,7 @@ impl Runtime {
                     }
                     finish(tx, &card, "declined", None, now)
                 }
-                InstallChoice::Expired => finish(tx, &card, "expired", None, now),
+                InstallChoice::Expired => lapse(tx, &card, now),
             }
         };
         if answer.choice == InstallChoice::Approved

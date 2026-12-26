@@ -48,6 +48,9 @@ fn vault_statement_error(
             refusal.message.map(String::from),
             refusal.detail,
         ),
+        WireError::NeverSent(_) => {
+            return ConsentError::NeverSent("the vault could not be asked".into());
+        }
         _ => return ConsentError::Unavailable("vault did not return a flow statement".into()),
     };
     let vault_message = message.filter(|message| !message.is_empty());
@@ -876,10 +879,11 @@ impl Default for PollDelays {
 
 impl PollDelays {
     /// `notices` says whether this process has seen the notice that a card was
-    /// answered. Until then nothing shows that the provider sends one, or that
-    /// it reaches basal, so an old card costs a read now and then. A failed
-    /// read has nothing to do with notices and is tried again soon, so that a
-    /// restart of the provider can't hold answers back until the next notice.
+    /// answered, and the bus hasn't gone away since. Otherwise nothing shows
+    /// that the provider sends one, or that it reaches basal, so an old card
+    /// costs a read now and then. A failed read has nothing to do with notices
+    /// and is tried again soon, so that a restart of the provider can't hold
+    /// answers back until the next notice.
     fn next(&mut self, read: bool, notices: bool) -> Duration {
         if !read {
             let delay = self.retry;
@@ -1222,12 +1226,10 @@ fn poll_consent_pages(
     provider: &str,
 ) -> Result<(), ConsentError> {
     let mut since = sink.answer_cursor(path).map_err(sink_error)?;
-    // The durable cursor covers only fully applied pages. Retrying its ack is
-    // safe after a crash or a lost reply, including after the last card closed.
-    if since > 0 && sink.ack_pending(path).map_err(sink_error)? {
-        ack_consent(state, provider, since)?;
-        sink.answer_acked(path, since).map_err(sink_error)?;
-    }
+    let mut ack_owed = since > 0 && sink.ack_pending(path).map_err(sink_error)?;
+    let mut reread = false;
+    // The stored position, until a page read again from the start replaces it.
+    let mut put_back_from = None;
     loop {
         let reply = state
             .transport
@@ -1238,8 +1240,29 @@ fn poll_consent_pages(
             .ok_or_else(|| ConsentError::Unavailable("answer page has no records".into()))?;
         let cursor = reply["cursor"]
             .as_i64()
-            .filter(|c| *c >= since)
+            .filter(|c| *c >= since || !reread)
             .ok_or_else(|| ConsentError::Unavailable("answer cursor is invalid".into()))?;
+        if cursor < since {
+            // The provider's store went back, and it counts its answers from
+            // there again. Read them once from the start. Answers applied
+            // before change nothing, because an answer counts only for the
+            // exact attempt it names. If this read fails, the stored position
+            // stays, so that the next poll notices the same and starts again.
+            reread = true;
+            put_back_from = Some(since);
+            ack_owed = false;
+            since = 0;
+            continue;
+        }
+        // The durable cursor covers only fully applied pages. Retrying its ack is
+        // safe after a crash or a lost reply, including after the last card
+        // closed. Send it only now that the provider still knows this position:
+        // it would take a higher one as an ack of answers not read here yet.
+        if ack_owed {
+            ack_consent(state, provider, since)?;
+            sink.answer_acked(path, since).map_err(sink_error)?;
+            ack_owed = false;
+        }
         let continuation = reply
             .get("continuation")
             .map(|c| {
@@ -1268,9 +1291,12 @@ fn poll_consent_pages(
         }
         // An unchanged empty page must not open a write transaction just
         // because a duplicate pointer or a periodic poll woke the reader.
-        if cursor != since {
-            sink.save_answer_page(path, cursor, finding)
-                .map_err(sink_error)?;
+        if cursor != since || put_back_from.is_some() {
+            match put_back_from.take() {
+                Some(from) => sink.put_back_answer_page(path, from, cursor, finding),
+                None => sink.save_answer_page(path, cursor, finding),
+            }
+            .map_err(sink_error)?;
             // The provider's cursor can also cover withdrawals and other owners.
             ack_consent(state, provider, cursor)?;
             sink.answer_acked(path, cursor).map_err(sink_error)?;
@@ -1658,6 +1684,14 @@ impl Consent for CoreConsent {
             .insert(path);
         self.card_settled();
         self.start_polling();
+    }
+
+    fn card_notices_lost(&self) {
+        // Wake the poller out of its long wait, but only once for each loss: a
+        // bus that stays away must not start the short waits again and again.
+        if self.state.card_settled_seen.swap(false, Ordering::AcqRel) {
+            self.state.raised();
+        }
     }
 }
 

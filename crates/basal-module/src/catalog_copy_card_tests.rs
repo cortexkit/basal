@@ -6,7 +6,7 @@ use basal_host::core_consent::CoreConsent;
 use basal_host::flow_install_keys::Identity;
 use basal_host::flow_scope::ScopeSession;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordResult};
 
 #[path = "catalog_detach_tests.rs"]
@@ -65,6 +65,14 @@ struct CardPeer {
     install_status_replies: Mutex<std::collections::VecDeque<InstallStatusReply>>,
     entry_filing: Option<FilingSample>,
     split_vaults: bool,
+    /// When the vault's prepared statements end.
+    expires_at_ms: AtomicI64,
+    /// Requests that never reach the vault.
+    vault_never_sent: AtomicUsize,
+    /// Requests that reach the vault, but whose reply is lost.
+    vault_lose_reply: AtomicUsize,
+    /// The only key whose requests are cut off, or `None` for every key.
+    vault_cut_on: Option<&'static str>,
 }
 
 struct InstallStatusReply {
@@ -97,6 +105,10 @@ impl CardPeer {
             install_status_replies: Mutex::default(),
             entry_filing: None,
             split_vaults: false,
+            expires_at_ms: 120_000.into(),
+            vault_never_sent: 0.into(),
+            vault_lose_reply: 0.into(),
+            vault_cut_on: None,
         }
     }
 
@@ -279,7 +291,14 @@ impl Transport for CardPeer {
                     started,
                     "the vault call must follow the committed request mark"
                 );
+                let cut = self.vault_cut_on.is_none_or(|name| params["name"] == name);
+                if cut && consume(&self.vault_never_sent) {
+                    return Err(WireError::NeverSent("no route to the vault".into()));
+                }
                 self.vault.lock().unwrap().push(params.clone());
+                if cut && consume(&self.vault_lose_reply) {
+                    return Err(WireError::TimedOut("no reply from the vault".into()));
+                }
                 if let Some(sample) = &self.entry_filing {
                     return Ok(sample.vault_reply(&params["flow"]));
                 }
@@ -301,7 +320,7 @@ impl Transport for CardPeer {
                         statement["mode"] = json!("fleet");
                     }
                     return Ok(json!({"status":"approval_required","request_id":request_id,
-                        "statement_b64url":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string()),"expires_at_ms":120000}));
+                        "statement_b64url":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string()),"expires_at_ms":self.expires_at_ms.load(Ordering::Acquire)}));
                 }
                 if self.refuse
                     || self
@@ -313,7 +332,7 @@ impl Transport for CardPeer {
                         message: "choose a credential".into(),
                     });
                 }
-                let request_id = if self.split_vaults {
+                let request_id = if self.split_vaults || self.vault_cut_on.is_some() {
                     format!("vault-{}", params["name"].as_str().unwrap())
                 } else {
                     "vault-1".into()
@@ -329,7 +348,7 @@ impl Transport for CardPeer {
                 let statement =
                     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(statement.to_string());
                 Ok(
-                    json!({"status":"approval_required","request_id":request_id,"statement_b64url":statement,"expires_at_ms":120000}),
+                    json!({"status":"approval_required","request_id":request_id,"statement_b64url":statement,"expires_at_ms":self.expires_at_ms.load(Ordering::Acquire)}),
                 )
             }
             ("cingulate", "consent.request") => {
@@ -420,6 +439,38 @@ pub(super) fn filed<'a>(module: &Module, pending: &'a Value) -> &'a str {
     let card = pending["card_id"].as_str().unwrap();
     wait_for(|| read_state(module, card).2);
     card
+}
+
+/// The one attempt that is still open.
+fn open_card(module: &Module) -> String {
+    module
+        .rt
+        .store()
+        .read(|c| {
+            let open = c
+                .prepare("SELECT card_id FROM catalog_copy_cards WHERE state='pending'")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(open.len(), 1, "{open:?}");
+            Ok(open[0].clone())
+        })
+        .unwrap()
+}
+
+/// The state and card id last announced to Agent Coordination.
+fn announced(module: &Module) -> (String, Option<String>) {
+    module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT json_extract(event_state,'$.state'),json_extract(event_state,'$.card_id')
+                 FROM catalog_copies",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap()
 }
 
 fn count(module: &Module, table: &str) -> i64 {
@@ -1634,6 +1685,82 @@ fn catalog_copy_spanning_vaults_refused_and_revoked() {
 }
 
 #[test]
+fn catalog_copy_card_is_filed_after_a_moment_without_the_vault() {
+    let f = Fixture::new();
+    install_with_stored_secret(&f);
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    peer.vault_never_sent.store(1, Ordering::Release);
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent, host.clone(), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    filed(&f.module, &pending);
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 1, "the same attempt");
+    assert_eq!(peer.vault.lock().unwrap().len(), 1);
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    only_revokes(&f.module, &host, &[]);
+}
+
+#[test]
+fn catalog_copy_gets_a_new_card_when_nobody_knows_what_the_vault_prepared() {
+    let f = Fixture::new();
+    install_with_stored_secret(&f);
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    peer.vault_lose_reply.store(1, Ordering::Release);
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent, host.clone(), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = pending["card_id"].as_str().unwrap();
+    wait_for(|| read_state(&f.module, card).0 == "withdrawn");
+    let new = open_card(&f.module);
+    wait_for(|| read_state(&f.module, &new).2);
+    let (old, fresh) = (read_state(&f.module, card).1, read_state(&f.module, &new).1);
+    assert_ne!(old, fresh);
+    assert_eq!(announced(&f.module), ("pending".into(), Some(new)));
+    let asked: Vec<_> = peer
+        .vault
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request["flow"]["install_id"].clone())
+        .collect();
+    assert_eq!(asked, [json!(old), json!(fresh)]);
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    only_revokes(&f.module, &host, &[&old]);
+}
+
+#[test]
+fn catalog_copy_gets_a_new_card_when_the_vault_goes_away_between_two_keys() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let mut stored = stored_secret_manifest(manifest(1));
+    let mut second = stored["secrets"][0].clone();
+    second["name"] = json!("second-key");
+    stored["secrets"].as_array_mut().unwrap().push(second);
+    bind_manifest(&f, stored, "return 1;");
+    let peer = Arc::new(CardPeer {
+        vault_never_sent: 1.into(),
+        vault_cut_on: Some("second-key"),
+        ..CardPeer::new(&f.entorhinal.db)
+    });
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent, host.clone(), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = pending["card_id"].as_str().unwrap();
+    // The first key's statement exists, so its install id has to be revoked
+    // and can't be used again.
+    wait_for(|| read_state(&f.module, card).0 == "withdrawn");
+    let old = read_state(&f.module, card).1;
+    let new = open_card(&f.module);
+    wait_for(|| read_state(&f.module, &new).2);
+    assert_ne!(read_state(&f.module, &new).1, old);
+    assert_eq!(peer.vault.lock().unwrap().len(), 3);
+    only_revokes(&f.module, &host, &[&old]);
+}
+
+#[test]
 fn catalog_copy_sticky_vault_refusal_retries_after_turn_off_or_new_version() {
     for new_version in [false, true] {
         let f = Fixture::new();
@@ -2555,15 +2682,18 @@ fn catalog_copy_card_never_confirmed_before_its_statements_expire_starts_a_new_a
     wait_for(|| !peer.requests.lock().unwrap().is_empty());
     assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
 
+    peer.expires_at_ms.store(240_000, Ordering::Release);
     f.module.rt.config().clock.set(120_000);
     wait_for(|| read_state(&f.module, card).0 == "withdrawn");
     peer.lose_reply.store(0, Ordering::Release);
     only_revokes(&f.module, &host, &[&old]);
-    // The new card is sent only after an ensure has returned its id.
-    let next = ensure(&f.module, ensure_params(2)).unwrap();
-    let new = filed(&f.module, &next);
+    // The new card is sent without another ensure, which returns the same one.
+    let new = open_card(&f.module);
+    wait_for(|| read_state(&f.module, &new).2);
     assert_ne!(new, card);
-    assert_ne!(read_state(&f.module, new).1, old);
+    assert_ne!(read_state(&f.module, &new).1, old);
+    assert_eq!(announced(&f.module), ("pending".into(), Some(new.clone())));
+    assert_eq!(ensure(&f.module, ensure_params(2)).unwrap()["card_id"], new);
     assert_eq!(count(&f.module, "catalog_copy_cards"), 2);
     let requests = peer.requests.lock().unwrap();
     assert_ne!(
@@ -2573,7 +2703,7 @@ fn catalog_copy_card_never_confirmed_before_its_statements_expire_starts_a_new_a
 }
 
 #[test]
-fn catalog_copy_interrupted_ensure_waits_for_next_generation_before_refiling() {
+fn catalog_copy_interrupted_ensure_is_refiled_without_another_generation() {
     let f = Fixture::new();
     install_with_stored_secret(&f);
     wait_for(|| f.module.catalog_filer_passes() == 1);
@@ -2601,22 +2731,26 @@ fn catalog_copy_interrupted_ensure_waits_for_next_generation_before_refiling() {
     let f = reopen(f, consent.clone(), host.clone(), false);
     assert_eq!(count(&f.module, "catalog_copy_cards"), 2);
     assert_eq!(read_state(&f.module, card).0, "withdrawn");
-    wait_for(|| f.module.catalog_filer_passes() == 1);
+    // Agent Coordination repeats an ensure only with the same generation. The
+    // stored reply names the old card, so the copy event has to name the new one.
     assert_eq!(ensure(&f.module, ensure_params(1)).unwrap(), pending);
-    assert!(peer.vault.lock().unwrap().is_empty());
-    only_revokes(&f.module, &host, &[&old]);
-    let next = ensure(&f.module, ensure_params(2)).unwrap();
-    let new = filed(&f.module, &next);
+    let new = open_card(&f.module);
+    wait_for(|| read_state(&f.module, &new).2);
     assert_ne!(card, new);
-    assert_ne!(read_state(&f.module, new).1, old);
-    assert_eq!(ensure(&f.module, ensure_params(3)).unwrap()["card_id"], new);
+    assert_ne!(read_state(&f.module, &new).1, old);
+    assert_eq!(announced(&f.module), ("pending".into(), Some(new.clone())));
+    only_revokes(&f.module, &host, &[&old]);
+    for generation in [2, 3] {
+        assert_eq!(
+            ensure(&f.module, ensure_params(generation)).unwrap()["card_id"],
+            new
+        );
+    }
     peer.answer(1, Some("decline"));
     consent.poll_once().unwrap();
-    for generation in [1, 2] {
-        let declined = ensure(&f.module, ensure_params(generation)).unwrap();
-        assert_eq!(declined["state"], "declined");
-        assert_eq!(declined["card_id"], new);
-    }
+    let declined = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(declined["state"], "declined");
+    assert_eq!(declined["card_id"], new);
     assert_eq!(count(&f.module, "flows"), 0);
     let floor: i64 = f
         .module
@@ -2631,7 +2765,7 @@ fn catalog_copy_interrupted_ensure_waits_for_next_generation_before_refiling() {
         })
         .unwrap();
     assert_eq!(
-        floor, 2,
+        floor, 1,
         "a later ensure did not reserve the recovered card"
     );
 }
@@ -2794,6 +2928,50 @@ fn catalog_copy_expired_or_refused_attempt_gets_a_new_card_at_next_generation() 
         assert_ne!(card, new);
         assert_ne!(read_state(&f.module, new).1, old);
         assert_eq!(count(&f.module, "catalog_copy_cards"), 2);
+    }
+}
+
+#[test]
+fn catalog_copy_card_that_lapsed_is_asked_again_by_itself() {
+    // After its retention, Approvals keeps only the id of an expired card.
+    for tombstone in [false, true] {
+        let f = Fixture::new();
+        install_with_stored_secret(&f);
+        let host = Arc::new(RevokeHost::default());
+        let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+        let consent = Arc::new(CoreConsent::new(peer.clone()));
+        let f = reopen(f, consent.clone(), host.clone(), false);
+        let pending = ensure(&f.module, ensure_params(1)).unwrap();
+        let card = filed(&f.module, &pending);
+        let old = read_state(&f.module, card).1;
+        let expired = if tombstone {
+            json!({"elicitation_id":"card-1","state":"expired","settled_at":20_000})
+        } else {
+            peer.answer(1, None);
+            peer.answers.lock().unwrap().pop().unwrap()
+        };
+        let expire = || {
+            peer.answers.lock().unwrap().push(expired.clone());
+            consent.poll_once().unwrap();
+        };
+        expire();
+        assert_eq!(read_state(&f.module, card).0, "expired");
+        let new = open_card(&f.module);
+        assert_ne!(new, card);
+        wait_for(|| read_state(&f.module, &new).2);
+        assert_ne!(read_state(&f.module, &new).1, old);
+        assert_eq!(announced(&f.module), ("pending".into(), Some(new.clone())));
+
+        // The same answer again belongs to the card that is already closed.
+        expire();
+        assert_eq!(open_card(&f.module), new);
+        assert_eq!(count(&f.module, "catalog_copy_cards"), 2);
+        assert_eq!(peer.requests.lock().unwrap().len(), 2);
+        only_revokes(&f.module, &host, &[&old]);
+
+        peer.answer(2, Some("approve"));
+        consent.poll_once().unwrap();
+        assert_eq!(read_state(&f.module, &new).0, "approved");
     }
 }
 

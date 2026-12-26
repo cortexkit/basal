@@ -897,6 +897,45 @@ fn catalog_update_vault_gate_uses_a_card_with_or_without_target_secrets() {
 }
 
 #[test]
+fn catalog_update_card_that_lapsed_is_asked_again_by_itself() {
+    let f = Fixture::with_catalog_secrets();
+    generation(&f, 1, update_manifest(2), "return 2;");
+    bind_stored_secret(&f, update_manifest(2), "return 2;");
+    generation(&f, 2, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent.clone(), host.clone(), false);
+    let (flow, _) = approve_first(&f, &peer, &consent);
+    generation(
+        &f,
+        3,
+        stored_secret_manifest(update_manifest(2)),
+        "return 2;",
+    );
+    let card = update_card(&f.module, &flow, 2);
+
+    peer.answer(2, None);
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, &card).0, "expired");
+    let new = update_card(&f.module, &flow, 2);
+    assert_ne!(new, card);
+    assert_eq!(peer.requests.lock().unwrap().len(), 3);
+    only_revokes(&f.module, &host, &[&read_state(&f.module, &card).1]);
+    let overview = f
+        .module
+        .handle(&Caller::OperatorApp, "flow.overview", json!({}))
+        .unwrap();
+    assert_eq!(
+        overview["flows"][0]["update_pending"],
+        json!({"version":2,"card_id":new})
+    );
+
+    decision(&peer, &consent, 3, "approve");
+    assert_eq!(pointers(&f.module, &flow), (2, 2, None, None));
+}
+
+#[test]
 fn catalog_update_late_answer_to_superseded_card_cleans_up_only_its_grant() {
     use basal_host::{
         core_host::CoreHost,

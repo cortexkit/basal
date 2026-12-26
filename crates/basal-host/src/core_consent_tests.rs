@@ -254,6 +254,47 @@ fn an_old_open_card_is_asked_for_ever_less_often_until_the_first_notice() {
 }
 
 #[test]
+fn a_lost_bus_ends_the_long_wait_for_notices() {
+    let (consent, wire, sink) = restarted();
+    left_after(&consent, &wire, 1);
+    consent.card_settled();
+    assert_eq!(left_after(&consent, &wire, 2), POLL_BACKSTOP);
+    consent.raised();
+    assert_eq!(left_after(&consent, &wire, 3), POLL_BACKSTOP);
+
+    consent.card_notices_lost();
+    assert_eq!(left_after(&consent, &wire, 4), OPEN_MIN);
+    // Each failed attempt to connect again reports the same loss.
+    let epoch = consent.raised_epoch();
+    consent.card_notices_lost();
+    assert_eq!(consent.raised_epoch(), epoch);
+    asks_after(&consent, &wire, 4, OPEN_MIN);
+
+    consent.card_settled();
+    assert_eq!(left_after(&consent, &wire, 6), POLL_BACKSTOP);
+    consent.card_notices_lost();
+    assert_eq!(left_after(&consent, &wire, 7), OPEN_MIN);
+
+    // The answer comes without a notice. Nothing is read once it is applied.
+    *wire.page.lock().unwrap() = setup(true, true).0.page.lock().unwrap().clone();
+    skip(&consent, OPEN_MIN);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let wait_until = |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < deadline, "the poller did not go on");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_until(&|| !sink.open.load(Ordering::Acquire));
+    let paths = sink.path_reads.load(Ordering::Acquire);
+    consent.card_settled();
+    consent.card_notices_lost();
+    wait_until(&|| sink.path_reads.load(Ordering::Acquire) > paths);
+    skip(&consent, POLL_BACKSTOP);
+    assert_eq!(questions(&wire), 8);
+}
+
+#[test]
 fn a_new_card_before_the_first_notice_starts_the_short_waits_again() {
     let (consent, wire, _) = restarted();
     left_after(&consent, &wire, 1);
@@ -327,6 +368,121 @@ fn failed_ack_is_retried_after_the_last_card_closes() {
         *wire.calls.lock().unwrap(),
         ["answers", "apply", "ack", "answers", "apply", "ack"]
     );
+}
+
+/// A provider with its own answer feed, and basal's position in it.
+struct Feed {
+    highest: i64,
+    /// The one answer that isn't acknowledged yet.
+    answer: (i64, Value),
+    reads: Mutex<Vec<i64>>,
+    acks: Mutex<Vec<i64>>,
+    stored: Mutex<i64>,
+    store_fails: AtomicBool,
+    applied: Mutex<Vec<String>>,
+}
+
+impl Transport for Feed {
+    fn catalog(&self) -> Result<Value, WireError> {
+        panic!("unexpected catalog")
+    }
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("unexpected tool")
+    }
+    fn management(&self, _: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        match op {
+            "consent.answers" => {
+                let since = params["since"].as_i64().unwrap();
+                self.reads.lock().unwrap().push(since);
+                let (at, answer) = &self.answer;
+                let acked = self.acks.lock().unwrap().iter().any(|ack| ack >= at);
+                let records: Vec<_> = (*at > since && !acked)
+                    .then(|| answer.clone())
+                    .into_iter()
+                    .collect();
+                Ok(json!({"cursor":self.highest,"records":records}))
+            }
+            "consent.ack" => {
+                let cursor = params["cursor"].as_i64().unwrap();
+                self.acks.lock().unwrap().push(cursor);
+                Ok(json!({"ok":true}))
+            }
+            _ => panic!("unexpected management call {op}"),
+        }
+    }
+}
+
+struct Position(Arc<Feed>);
+
+impl DecisionSink for Position {
+    fn decision_paths(&self) -> Result<Vec<DecisionPath>, crate::SinkError> {
+        Ok(vec![cingulate()])
+    }
+    fn has_open_cards_on(&self, _: &DecisionPath) -> Result<bool, crate::SinkError> {
+        Ok(true)
+    }
+    fn answer_cursor(&self, _: &DecisionPath) -> Result<i64, crate::SinkError> {
+        Ok(*self.0.stored.lock().unwrap())
+    }
+    fn save_answer_cursor(&self, _: &DecisionPath, _: i64) -> Result<(), crate::SinkError> {
+        panic!("this write can't lower the position")
+    }
+    fn put_back_answer_page(
+        &self,
+        _: &DecisionPath,
+        from: i64,
+        cursor: i64,
+        _: Option<&str>,
+    ) -> Result<(), crate::SinkError> {
+        let mut stored = self.0.stored.lock().unwrap();
+        assert_eq!(*stored, from);
+        *stored = cursor;
+        Ok(())
+    }
+    fn decide(&self, _: &crate::DecisionEvent) -> Result<(), crate::SinkError> {
+        panic!("install decisions do not use the answer feed")
+    }
+    fn answer_on(&self, _: &DecisionPath, a: &DecisionAnswer) -> Result<(), crate::SinkError> {
+        if self.0.store_fails.swap(false, Ordering::AcqRel) {
+            return Err(crate::SinkError("the store is busy".into()));
+        }
+        self.0.applied.lock().unwrap().push(a.elicitation_id.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn a_feed_that_went_back_is_read_once_from_its_start() {
+    let feed = Arc::new(Feed {
+        highest: 3,
+        answer: (
+            2,
+            json!({"elicitation_id":"el", "state":"answered", "answered_choice_id":"reenable",
+                "flow_decision":{"decision":"reenable","flow_id":"flow","version":1}}),
+        ),
+        reads: Mutex::default(),
+        acks: Mutex::default(),
+        stored: Mutex::new(40),
+        store_fails: AtomicBool::new(true),
+        applied: Mutex::default(),
+    });
+    let consent = CoreConsent::new(feed.clone());
+    consent.attach(Arc::new(Position(feed.clone())));
+
+    // An answer of the page can't be applied. The old position stays, and its
+    // owed ack isn't sent: Approvals would take 40 as an ack of answer 2.
+    assert!(consent.poll_once().is_err());
+    assert_eq!(*feed.stored.lock().unwrap(), 40);
+    assert!(feed.acks.lock().unwrap().is_empty());
+
+    consent.poll_once().unwrap();
+    assert_eq!(*feed.applied.lock().unwrap(), ["el"]);
+    assert_eq!(*feed.stored.lock().unwrap(), 3);
+    assert_eq!(*feed.reads.lock().unwrap(), [40, 0, 40, 0]);
+    assert_eq!(*feed.acks.lock().unwrap(), [3]);
+
+    consent.poll_once().unwrap();
+    assert_eq!(feed.reads.lock().unwrap()[4..], [3]);
 }
 
 #[test]

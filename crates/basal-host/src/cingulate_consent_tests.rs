@@ -32,7 +32,10 @@ fn card_settled_forwards_to_the_owned_answer_poller() {
     let consent = CingulateConsent::new(Arc::new(LostReply));
     let before = consent.core.raised_epoch();
     consent.card_settled();
-    assert_ne!(consent.core.raised_epoch(), before);
+    let settled = consent.core.raised_epoch();
+    assert_ne!(settled, before);
+    consent.card_notices_lost();
+    assert_ne!(consent.core.raised_epoch(), settled);
 }
 
 fn grant_card() -> DecisionCard {

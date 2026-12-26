@@ -122,6 +122,13 @@ it includes, including dependencies, before acknowledging it. A ready omission
 by itself does not uninstall a package or detach its running copies and template
 instances.
 
+An active generation was acknowledged before, so Basal has normally committed
+it. If Basal's store went back to an earlier copy since, for example after an
+update was undone, the active generation can name packages or versions that the
+store lacks. When no generation is ready and the active one's `consumers` list
+includes `basal`, Basal installs them from it, without acknowledging it a second
+time.
+
 An active generation can omit Basal's flow packages if it was built while
 Basal was down. If the generation's recorded `consumers` list does not include
 `basal`, Basal ignores omissions from that generation, even after the startup
@@ -363,6 +370,21 @@ decline requests a fresh card. When the catalog install approval covers the
 copy, it serves without a separate card and the reply includes
 `"approval":{"kind":"catalog_install"}`. Otherwise, omitting `require_covered`
 or sending `false` keeps the normal first-use card behavior.
+
+If a first-use attempt can no longer be approved, Basal ends it, revokes what
+the vault may have prepared for it, and files a new one by itself. This happens
+when Basal stopped while it was asking the vault, when the vault's reply got
+lost, or when Approvals didn't confirm the card before the vault's prepared
+statements expired.
+`flow_copy_changed` then reports `pending` with the new `card_id`. Repeating the
+old generation still returns its stored reply with the old card id. While the
+vault can't be reached at all, the same attempt waits and asks it again.
+
+A card that carries statements of the vault ends with them, after a day. While the copy still
+wants the version, Basal reserves the next attempt in the same commit, for a
+first use and for an update. So there is always exactly one open card, and the
+copy stays `pending`, with the new card id. No attempts pile up while the
+computer is off.
 
 With `require_covered: true`, a covered or already serving copy returns the
 same `ensured` reply it normally would, including its `seq` and any resolved

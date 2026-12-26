@@ -165,29 +165,82 @@ fn fleet_key_wait_ended_or_cleaned_up_declines_and_revokes() {
 }
 
 #[test]
-fn fleet_key_wait_pending_and_refusals_back_off_then_decline_at_deadline() {
-    for unreadable in [
-        reply("pending"),
-        json!({"error":{"code":"limit_exceeded"}}),
-        json!({"error":{"code":"not_found"}}),
-    ] {
+fn fleet_key_wait_pending_backs_off_then_declines_at_deadline() {
+    let (fake, f) = fleet(true);
+    f.clock.set(DEADLINE - 1);
+    let stored = file(&f, 1);
+    approve(&f, &fake, 1);
+    fake.enqueue(STATUS, vec![Ok(reply("pending")), Ok(reply("pending"))]);
+    poll(&f);
+    poll(&f);
+    assert_eq!(fake.calls(STATUS).len(), 1);
+    assert_eq!(status(&f, 1)["waiting_on"], "keys");
+    f.clock.set(DEADLINE);
+    poll(&f);
+    assert_eq!(
+        status(&f, 1),
+        json!({"state":"declined","reason":"keys_deadline_elapsed","code_hash":stored["code_hash"]})
+    );
+    assert_eq!(fake.calls(STATUS).len(), 2);
+    assert_revoke(&f, &fake, &stored, 1);
+}
+
+#[test]
+fn fleet_key_wait_without_an_answer_goes_on_after_the_deadline() {
+    for refusal in ["vault_locked", "limit_exceeded", "not_found"] {
         let (fake, f) = fleet(true);
         f.clock.set(DEADLINE - 1);
-        let stored = file(&f, 1);
+        file(&f, 1);
         approve(&f, &fake, 1);
-        fake.enqueue(STATUS, vec![Ok(unreadable.clone()), Ok(unreadable)]);
-        poll(&f);
-        poll(&f);
-        assert_eq!(fake.calls(STATUS).len(), 1);
-        assert_eq!(status(&f, 1)["waiting_on"], "keys");
-        f.clock.set(DEADLINE);
-        poll(&f);
-        assert_eq!(
-            status(&f, 1),
-            json!({"state":"declined","reason":"keys_deadline_elapsed","code_hash":stored["code_hash"]})
+        let unreadable = || Ok(json!({"error":{"code":refusal}}));
+        fake.enqueue(
+            STATUS,
+            vec![unreadable(), unreadable(), Ok(reply("granted"))],
         );
-        assert_eq!(fake.calls(STATUS).len(), 2);
-        assert_revoke(&f, &fake, &stored, 1);
+        poll(&f);
+        f.clock.advance(1000);
+        poll(&f);
+        assert_eq!(status(&f, 1)["waiting_on"], "keys", "{refusal}");
+        poll(&f);
+        assert_eq!(fake.calls(STATUS).len(), 2, "the usual delay goes on");
+        // The key was given in time, and the vault says so once it can answer.
+        f.clock.advance(2000);
+        poll(&f);
+        assert_eq!(status(&f, 1)["state"], "active", "{refusal}");
+        f.module.rt.drain_secret_revocations().unwrap();
+        assert!(fake.calls(REVOKE).is_empty());
+    }
+}
+
+#[test]
+fn fleet_key_wait_lets_a_grant_arrive_after_a_long_sleep_past_the_deadline() {
+    // Basal either looked once before the computer slept, or never.
+    for looked in [false, true] {
+        for given in [false, true] {
+            let (fake, f) = fleet(true);
+            f.clock.set(DEADLINE - 1);
+            let stored = file(&f, 1);
+            approve(&f, &fake, 1);
+            if looked {
+                fake.enqueue(STATUS, vec![Ok(reply("pending"))]);
+                poll(&f);
+            }
+            f.clock.set(DEADLINE + 60 * 60 * 1000);
+            fake.enqueue(STATUS, vec![Ok(reply("pending"))]);
+            poll(&f);
+            assert_eq!(status(&f, 1)["waiting_on"], "keys", "looked: {looked}");
+
+            f.clock.advance(5 * 60 * 1000);
+            let answer = if given { "granted" } else { "pending" };
+            fake.enqueue(STATUS, vec![Ok(reply(answer))]);
+            poll(&f);
+            if given {
+                assert_eq!(status(&f, 1)["state"], "active");
+            } else {
+                assert_eq!(status(&f, 1)["reason"], "keys_deadline_elapsed");
+                assert_revoke(&f, &fake, &stored, 1);
+            }
+        }
     }
 }
 

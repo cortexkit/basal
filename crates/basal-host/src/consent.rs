@@ -233,6 +233,9 @@ pub enum ConsentError {
     /// It cannot be reached, or none is configured. Raising again later is
     /// safe: the card id makes it idempotent.
     Unavailable(String),
+    /// The request never left this computer, so the other side holds nothing
+    /// from it. Only preparing a vault statement reports this.
+    NeverSent(String),
     /// It refused the card.
     Refused(String),
     /// The consent provider refused a withdrawal with a code.
@@ -257,7 +260,9 @@ impl fmt::Display for ConsentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InstallRefusedWithSecrets(error) => write!(f, "{error}"),
-            Self::Unavailable(e) => write!(f, "consent plane unavailable: {e}"),
+            Self::Unavailable(e) | Self::NeverSent(e) => {
+                write!(f, "consent plane unavailable: {e}")
+            }
             Self::Refused(e) => write!(f, "consent plane refused the card: {e}"),
             Self::WithdrawalRefused { code, message } => {
                 write!(f, "consent plane refused the withdrawal: {code}: {message}")
@@ -317,6 +322,19 @@ pub trait DecisionSink: Send + Sync {
         _finding: Option<&str>,
     ) -> Result<(), SinkError> {
         self.save_answer_cursor(path, cursor)
+    }
+
+    /// Saves a page like `save_answer_page`, but may lower the position. The
+    /// provider's store went back behind `from`, the position stored here, so
+    /// its feed was read again from the start.
+    fn put_back_answer_page(
+        &self,
+        path: &DecisionPath,
+        _from: i64,
+        cursor: i64,
+        finding: Option<&str>,
+    ) -> Result<(), SinkError> {
+        self.save_answer_page(path, cursor, finding)
     }
 
     /// Returns false when no stored attempt recognizes this answer.
@@ -567,6 +585,10 @@ pub trait Consent: Send + Sync {
     fn card_settled_on(&self, _path: DecisionPath) {
         self.card_settled();
     }
+
+    /// The bus that carries the notices of [`Consent::card_settled`] is gone.
+    /// Until the next notice arrives, answers have to be looked for on a timer.
+    fn card_notices_lost(&self) {}
 }
 
 #[cfg(any(test, feature = "test-support"))]

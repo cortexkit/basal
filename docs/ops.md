@@ -352,12 +352,20 @@ filed unchanged. Approving a version that declares secrets requires a card grant
 
 An unavailable vault or Cingulate returns `consent_unavailable` with
 `detail.retryable: true`; install again to retry. If the card may have reached
-Cingulate, retrying sends the exact same attempt and prepared statements, even
-after their expiry. A grant accepted on time still approves the matched version
+Cingulate, retrying sends the exact same attempt and prepared statements until
+those statements end. A grant accepted on time still approves the matched version
 if its answer arrives late. A definitely unsent, expired or refused attempt
-ends; the next flow attempt uses a new `install_id`. Basal does not retry
+ends, and so does an unconfirmed one whose statements have ended; the next flow
+attempt uses a new `install_id`. Basal does not retry
 interactive filing in the background. Secret cleanup is pinned to the old id,
 so it cannot affect a later attempt.
+
+An approved install whose keys are still missing waits until the vault reports
+them granted. Only an answer of the vault can end that wait: `ended`, or
+`pending` once the key approvals' deadline has passed. While the vault is locked
+or can't be reached, Basal asks again with growing delays, also after the
+deadline. After Basal's start or a long sleep, a `pending` is read again for
+five more minutes, because a grant from another computer can still be on its way.
 
 Secret cleanup is durable best-effort work in the outbox. A declined,
 expired, rejected or stale pending install card enqueues a version-specific
@@ -1535,7 +1543,9 @@ an open card, and each new card, reads the feed once right away. Until basal see
 a valid Cingulate `card_settled.v1.basal` bus pointer in this process, it then
 reads again after 5 seconds, and twice as long after each read that leaves a card
 open, up to one minute. After the first pointer, the timer is a 10-minute
-backstop instead, also for new cards. A failed read is retried after 250 ms, up
+backstop instead, also for new cards. When Basal's event reader loses the
+message bus, the short intervals start again and last until the next pointer
+arrives. A failed read is retried after 250 ms, up
 to 5 seconds. Each pointer wakes an
 immediate reread from basal's own cursor; pointers in a batch coalesce into one
 wake. The pointer carries no answer and does not advance the saved cursor.
@@ -1545,8 +1555,13 @@ continuations and a durable cursor, then `consent.ack` through the fully
 processed page, including empty final pages that cover withdrawals. A failed
 apply keeps the page unacknowledged; a failed ack is retried even after the
 last card closes. After a restart, a failed ack is sent again from the durable
-cursor before the next page is read on that provider, which happens once a card
-is open there again. Retention tombstones close only their matching owned card
+cursor before the next page is applied on that provider, which happens once a
+card is open there again. If a provider answers with a lower cursor than the
+one stored here, its store has gone back, for example after an update was
+undone. Basal then reads its feed once from the start, applies the answers it
+hasn't applied before, stores the lower cursor and logs one warning. An ack of
+the higher cursor is not sent, because the provider would take it for answers
+that Basal hasn't read. Retention tombstones close only their matching owned card
 and never apply a choice.
 
 Adding or removing a `consent/v1` provider does not require changing the daemon

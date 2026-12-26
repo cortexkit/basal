@@ -623,6 +623,33 @@ pub(crate) fn filing(
     }))
 }
 
+/// [`filing`], except that an automation's card which Approvals hasn't
+/// confirmed counts as withdrawn once the vault's statements for its keys have
+/// passed `statements_expires_at_ms`. Approvals refuses the stored request from
+/// then on, so sending it again could never succeed.
+/// The next attempt ends this one and queues its clean-up at the vault.
+fn filing_at(
+    conn: &Connection,
+    kind: InstallKind,
+    id: &str,
+    version: u32,
+    now: i64,
+) -> std::result::Result<Filing, InstallError> {
+    let filing = filing(conn, kind, id, version)?;
+    if kind == InstallKind::Flow && matches!(filing, Filing::Send(_)) {
+        let ended: bool = conn.query_row(
+            "SELECT statements_expires_at_ms IS NOT NULL AND statements_expires_at_ms<=?3
+             FROM install_cards WHERE flow_id=?1 AND version=?2",
+            params![id, version, now],
+            |row| row.get(0),
+        )?;
+        if ended {
+            return Ok(Filing::New);
+        }
+    }
+    Ok(filing)
+}
+
 impl Runtime {
     pub fn install_filing(
         &self,
@@ -630,8 +657,9 @@ impl Runtime {
         id: &str,
         version: u32,
     ) -> std::result::Result<Filing, InstallError> {
+        let now = self.config().clock.now_ms();
         self.store()
-            .read(|conn| Ok(filing(conn, kind, id, version)))?
+            .read(|conn| Ok(filing_at(conn, kind, id, version, now)))?
     }
 
     /// Reserve the attempt before work that could prepare a vault grant. A
@@ -647,7 +675,7 @@ impl Runtime {
         let now = self.config().clock.now_ms();
         let (table, key) = table(kind);
         self.store().write(|tx| {
-            let current = match filing(tx, kind, id, version) {
+            let current = match filing_at(tx, kind, id, version, now) {
                 Ok(current) => current,
                 Err(InstallError::Store(error)) => return Err(error),
                 Err(error) => return Ok(Err(error)),

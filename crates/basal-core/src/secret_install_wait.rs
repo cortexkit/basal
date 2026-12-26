@@ -16,6 +16,19 @@ pub const WAITING: &str = "waiting_on_keys";
 pub const ENDED: &str = "keys_ended";
 pub const DEADLINE: &str = "keys_deadline_elapsed";
 
+/// The retry delays stay below this, so a longer time between two answers
+/// means that the computer slept or that the vault couldn't be asked.
+const LONG_GAP_MS: i64 = 10 * 60 * 1000;
+/// How long a key given on another computer may still need to arrive here
+/// after such a gap.
+const CATCH_UP_MS: i64 = 5 * 60 * 1000;
+
+pub(crate) struct KeyLook {
+    answered_at: i64,
+    /// Until then, a pending key can't end the install.
+    catch_up_until: Option<i64>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum AnswerPhase<'a> {
     Person,
@@ -308,7 +321,7 @@ impl Runtime {
     pub fn poll_flow_install_keys(&self) -> Result<()> {
         let rows = self.store().read(|c| {
             Ok(c.prepare(
-                "SELECT seq,body,attempts FROM outbox WHERE kind=?1 AND delivered_at IS NULL
+                "SELECT seq,body,attempts,at FROM outbox WHERE kind=?1 AND delivered_at IS NULL
                 AND bus_published_at IS NULL AND retry_at<=?2 ORDER BY retry_at,seq LIMIT 64",
             )?
             .query_map(params![JOB, self.config().clock.now_ms()], |r| {
@@ -316,11 +329,12 @@ impl Runtime {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, u32>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        for (seq, body, attempts) in rows {
+        for (seq, body, attempts, approved_at) in rows {
             let mut wait: Wait = match serde_json::from_str(&body) {
                 Ok(wait) => wait,
                 // Only this install is affected. Its row stays queued, so the
@@ -355,6 +369,8 @@ impl Runtime {
                 .ok();
             let now = self.config().clock.now_ms();
             let answered = status.is_some();
+            // Only an answer of the vault may decide. A key can have been given
+            // in time although this computer can't read that yet.
             let (result, retry_by) = match status.as_ref() {
                 Some(status)
                     if wait
@@ -372,10 +388,18 @@ impl Runtime {
                 {
                     (Some(None), None)
                 }
-                _ if now >= wait.deadline => (Some(Some(DEADLINE)), None),
-                _ => (None, Some(wait.deadline)),
+                Some(_) => {
+                    let catch_up = self.note_pending_keys(seq, attempts, approved_at, now);
+                    let until = wait.deadline.max(catch_up.unwrap_or(wait.deadline));
+                    if now >= until {
+                        (Some(Some(DEADLINE)), None)
+                    } else {
+                        (None, Some(until))
+                    }
+                }
+                None => (None, None),
             };
-            if status.is_some() || result.is_some() {
+            if status.is_some() {
                 self.cache_key_poll(seq, &mut wait, status, result.is_some())?;
             }
             if let Some(reason) = result {
@@ -404,6 +428,37 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    /// Records that the vault answered "pending" just now. Returns until when
+    /// a grant from another computer may still be on its way, which is so for
+    /// some minutes after basal's start or a long time without an answer.
+    fn note_pending_keys(
+        &self,
+        seq: i64,
+        attempts: u32,
+        approved_at: i64,
+        now: i64,
+    ) -> Option<i64> {
+        let mut looks = basal_proto::util::lock(&self.shared.key_looks);
+        let last = match looks.get(&seq) {
+            Some(look) => Some((look.answered_at, look.catch_up_until)),
+            // The first look follows the approval at once if basal keeps running.
+            None if attempts == 0 => Some((approved_at, None)),
+            None => None,
+        };
+        let catch_up_until = match last {
+            Some((at, until)) if now.saturating_sub(at) <= LONG_GAP_MS => until,
+            _ => Some(now.saturating_add(CATCH_UP_MS)),
+        };
+        looks.insert(
+            seq,
+            KeyLook {
+                answered_at: now,
+                catch_up_until,
+            },
+        );
+        catch_up_until
     }
 
     fn cache_key_poll(
@@ -451,6 +506,7 @@ impl Runtime {
     }
 
     fn finish_key_poll(&self, seq: i64) -> Result<()> {
+        basal_proto::util::lock(&self.shared.key_looks).remove(&seq);
         self.store().write(|tx| {
             tx.execute(
                 "UPDATE outbox SET delivered_at=?2 WHERE seq=?1 AND delivered_at IS NULL",

@@ -305,16 +305,17 @@ impl Module {
         });
         engine.stage_identity_watch(hosts.transport.clone());
         engine.stage_flow_scope_authority(hosts.transport.clone());
+        let catalog_card_worker = crate::catalog_card_worker::Worker::start(install_filer.clone());
         let decisions = Arc::new(DecisionApplier {
             rt: Mutex::new(Some(rt.clone())),
             fatal: fatal.clone(),
+            catalog_filer: catalog_card_worker.sender(),
         });
         hosts.consent.attach(decisions.clone());
         // Moved flows still waiting for approval are checked again once the
         // engine runs, in case an approval arrived while basal was down.
         rt.recheck_moved_flows(None, None)
             .map_err(|e| format!("scheduling moved-flow approval checks: {e}"))?;
-        let catalog_card_worker = crate::catalog_card_worker::Worker::start(install_filer.clone());
         let agent_data = crate::agent_data::AgentData::new(
             Arc::new(basal_host::door::TransportDoor(hosts.transport.clone())),
             hosts.transport.clone(),
@@ -363,6 +364,7 @@ struct DecisionApplier {
     // waits for any callback already using it.
     rt: Mutex<Option<Runtime>>,
     fatal: Fatal,
+    catalog_filer: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl DecisionSink for DecisionApplier {
@@ -387,12 +389,32 @@ impl DecisionSink for DecisionApplier {
         self.with_runtime(|rt| rt.save_decision_answer_page(path, cursor, finding))
     }
 
+    fn put_back_answer_page(
+        &self,
+        path: &basal_host::DecisionPath,
+        from: i64,
+        cursor: i64,
+        finding: Option<&str>,
+    ) -> Result<(), SinkError> {
+        let lowered = self
+            .with_runtime(|rt| rt.put_back_decision_answer_page(path, from, cursor, finding))?;
+        if lowered {
+            let basal_host::DecisionPath::Consent(provider) = path;
+            tracing::warn!(target: "consent", %provider, from, cursor, "the store of Approvals went back; its answers were read again from the start");
+        }
+        Ok(())
+    }
+
     fn answer_install_on(
         &self,
         path: &basal_host::DecisionPath,
         answer: &basal_host::consent::InstallAnswer,
     ) -> Result<bool, SinkError> {
-        self.with_runtime(|rt| rt.answer_install_on(path, answer))
+        let matched = self.with_runtime(|rt| rt.answer_install_on(path, answer))?;
+        if matched && answer.choice == basal_host::consent::InstallChoice::Expired {
+            self.file_renewed_card();
+        }
+        Ok(matched)
     }
 
     fn expire_install_on(
@@ -400,7 +422,11 @@ impl DecisionSink for DecisionApplier {
         path: &basal_host::DecisionPath,
         id: &str,
     ) -> Result<bool, SinkError> {
-        self.with_runtime(|rt| rt.expire_install_on(path, id))
+        let matched = self.with_runtime(|rt| rt.expire_install_on(path, id))?;
+        if matched {
+            self.file_renewed_card();
+        }
+        Ok(matched)
     }
     fn decision_paths(&self) -> Result<Vec<basal_host::DecisionPath>, SinkError> {
         self.rt
@@ -558,6 +584,13 @@ impl DecisionSink for DecisionApplier {
 }
 
 impl DecisionApplier {
+    /// A Catalog card that lapsed may have reserved the one that follows it.
+    fn file_renewed_card(&self) {
+        if let Some(filer) = &self.catalog_filer {
+            let _ = filer.try_send(());
+        }
+    }
+
     fn with_runtime<T>(
         &self,
         apply: impl FnOnce(&Runtime) -> basal_core::Result<T>,

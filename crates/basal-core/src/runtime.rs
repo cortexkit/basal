@@ -311,6 +311,9 @@ pub(crate) struct Shared {
     /// Deferred runs and when they may be checked again. In memory: a restart
     /// checks every run at once.
     pub(crate) gate_backoff: Mutex<HashMap<String, crate::gate::Backoff>>,
+    /// The vault's last answers about installs that wait for their keys, by
+    /// outbox row. In memory: after a restart, the first one is a new start.
+    pub(crate) key_looks: Mutex<HashMap<i64, crate::secret_install_wait::KeyLook>>,
     event_scope_warnings: Mutex<EventScopeWarnings>,
     // Missing-scope warnings survive retries and run closure until restart.
     warned_missing_flow_scopes: Mutex<HashSet<String>>,
@@ -607,6 +610,7 @@ impl Runtime {
             #[cfg(any(test, feature = "test-support"))]
             flow_scope_passes: Default::default(),
             gate_backoff: Mutex::new(HashMap::new()),
+            key_looks: Mutex::new(HashMap::new()),
             event_scope_warnings: Mutex::new(EventScopeWarnings::default()),
             warned_missing_flow_scopes: Mutex::new(HashSet::new()),
             project_folders: Default::default(),

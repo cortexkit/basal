@@ -12,6 +12,17 @@ use crate::ops::InstallFiler;
 
 const RETRY_MIN: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// Each try that ends in a new attempt leaves a row and a clean-up at the
+/// vault, so a vault that never answers clearly is asked less and less often.
+const REPLACED_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// When a version of a copy may be tried again. It is kept per version and not
+/// per card, so that a new attempt in place of a failed one waits as well.
+struct Retry {
+    card: String,
+    at: Instant,
+    delay: Duration,
+}
 
 pub(crate) struct Worker {
     wake: Option<mpsc::SyncSender<()>>,
@@ -32,7 +43,7 @@ impl Worker {
         let pass_count = passes.clone();
         let panicked = filer.fatal.on_panic();
         let thread = guarded::spawn("catalog-cards", panicked, move || {
-            let mut scheduled = BTreeMap::<String, (Instant, Duration)>::new();
+            let mut scheduled = BTreeMap::<(String, u32), Retry>::new();
             while !stopped.load(Ordering::Acquire) {
                 if let Err(error) = filer.rt.replace_expired_catalog_attempts() {
                     tracing::warn!(%error, "replacing catalog cards whose vault statements expired");
@@ -43,18 +54,24 @@ impl Worker {
                             if stopped.load(Ordering::Acquire) {
                                 return;
                             }
-                            let delay = match scheduled.get(&card) {
-                                Some((at, _)) if *at > Instant::now() => continue,
-                                Some((_, delay)) => (*delay * 2).min(RETRY_MAX),
+                            let key = (id.clone(), version);
+                            let delay = match scheduled.get(&key) {
+                                Some(last) if last.at > Instant::now() => continue,
+                                Some(last) => (last.delay * 2).min(if last.card == card {
+                                    RETRY_MAX
+                                } else {
+                                    REPLACED_MAX
+                                }),
                                 None => RETRY_MIN,
                             };
                             match filer.file_catalog_copy(&id, version, &card) {
                                 Ok(()) => {
-                                    scheduled.remove(&card);
+                                    scheduled.remove(&key);
                                 }
                                 Err(error) => {
                                     tracing::debug!(flow_id=%id, version, code=%error.code, "catalog card filing did not complete");
-                                    scheduled.insert(card, (Instant::now() + delay, delay));
+                                    let at = Instant::now() + delay;
+                                    scheduled.insert(key, Retry { card, at, delay });
                                 }
                             }
                         }
@@ -62,8 +79,10 @@ impl Worker {
                             // Refused or settled attempts do not need a timer.
                             match filer.rt.catalog_cards_to_file() {
                                 Ok(cards) => {
-                                    let pending: BTreeSet<_> =
-                                        cards.into_iter().map(|(_, _, card)| card).collect();
+                                    let pending: BTreeSet<_> = cards
+                                        .into_iter()
+                                        .map(|(id, version, _)| (id, version))
+                                        .collect();
                                     scheduled.retain(|key, _| pending.contains(key));
                                 }
                                 Err(error) => {
@@ -71,7 +90,7 @@ impl Worker {
                                 }
                             }
                         }
-                        scheduled.values().map(|(at, _)| *at).min()
+                        scheduled.values().map(|retry| retry.at).min()
                     }
                     Err(error) => {
                         tracing::warn!(%error, "reading catalog card filing inventory");
