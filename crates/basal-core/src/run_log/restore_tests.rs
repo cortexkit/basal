@@ -327,6 +327,79 @@ fn damage_inside_durable_log_is_not_restore() {
     assert_eq!(f.store.read(sql::meta).unwrap().log_epoch, 3);
 }
 
+fn fact(run_id: &str) -> RunFact {
+    RunFact {
+        run_id: run_id.into(),
+        facts: Facts::committed(),
+    }
+}
+
+#[test]
+fn recovery_hands_over_only_the_records_of_live_runs() {
+    const SEGMENTS: usize = 16;
+    let f = Fixture::new();
+    let log = RunLog::<RunFact>::create(f.config(Arc::new(NoHooks)), f.registry.clone()).unwrap();
+    // A run starts at its admission, so its records from before don't count.
+    log.append(vec![fact("ended"), fact("live")]).unwrap();
+    let admitted = log.append(vec![fact("live")]).unwrap();
+    f.admit("live", admitted);
+    f.admit("lost", admitted);
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE live_runs SET history_lost=1 WHERE run_id='lost'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut last = admitted;
+    for _ in 0..SEGMENTS {
+        let mut records = vec![fact("ended"); 20];
+        records.extend([fact("lost"), fact("live")]);
+        last = log.append(records).unwrap();
+        log.rotate().unwrap();
+    }
+    drop(log);
+
+    let (log, all) =
+        RunLog::<RunFact>::open(f.config(Arc::new(NoHooks)), f.registry.clone()).unwrap();
+    drop(log);
+    let (log, kept) =
+        RunLog::<RunFact>::open_restoring(f.config(Arc::new(NoHooks)), f.store.clone()).unwrap();
+    assert_eq!(kept.end, all.end);
+    assert_eq!(all.records.len(), 3 + SEGMENTS * 22);
+    assert_eq!(kept.records.len(), 1 + SEGMENTS);
+    let positions = |recovered: Recovered<RunFact>| -> Vec<_> {
+        recovered
+            .records
+            .into_iter()
+            .map(|r| (r.lsn, r.record))
+            .collect()
+    };
+    let mut needed = positions(all);
+    needed.retain(|(lsn, record)| record.run_id == "live" && *lsn >= admitted);
+    assert_eq!(positions(kept), needed);
+
+    // The log still knows the ended run, whose end nothing in the store proves.
+    assert_eq!(
+        log.reclaim(BTreeMap::from([("live".into(), last)]))
+            .unwrap(),
+        0
+    );
+    drop(log);
+
+    // It also still reads every record: this one belongs to the ended run.
+    let path = f.scratch.file(0);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[HEADER_LEN as usize + 12] ^= 0x40;
+    fs::write(path, bytes).unwrap();
+    assert!(matches!(
+        RunLog::<RunFact>::open_restoring(f.config(Arc::new(NoHooks)), f.store.clone()),
+        Err(Error::Corrupt(_))
+    ));
+}
+
 #[test]
 fn every_restore_boundary_resumes_once_including_both_sides_of_marker_clear() {
     let declared: std::collections::BTreeSet<_> = include_str!("../hooks.rs")

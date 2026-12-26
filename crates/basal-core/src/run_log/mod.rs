@@ -37,6 +37,7 @@ use crate::{Boundary, Hooks, Step};
 pub(crate) use format::MAX_RECORD;
 pub use format::SegmentEnd;
 use format::{HEADER_LEN, Header, LINK, SEAL};
+use recovery::Keep;
 pub use recovery::{Recovered, RecoveredRecord};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -102,16 +103,24 @@ pub struct RegistrySnapshot {
     pub predecessor: Option<SegmentEnd>,
     pub log_hwm: Lsn,
     pub floor_synced: Lsn,
-    pub admit_lsns: Vec<Lsn>,
+    /// Each live run whose records are in this log, with the end of the log at
+    /// its admission. A run whose history was lost is not among them.
+    pub admissions: BTreeMap<String, Lsn>,
 }
 impl RegistrySnapshot {
     fn known(&self) -> Lsn {
-        self.admit_lsns
-            .iter()
+        self.admissions
+            .values()
             .copied()
             .chain([self.log_hwm, self.floor_synced])
             .max()
             .unwrap_or_default()
+    }
+
+    /// Whether rebuilding the live runs reads the record that ends at `lsn`. A
+    /// record that names no run can't be told apart, so it counts as needed.
+    fn replays(&self, run_id: Option<&str>, lsn: Lsn) -> bool {
+        run_id.is_none_or(|id| self.admissions.get(id).is_some_and(|admit| lsn >= *admit))
     }
 }
 
@@ -232,7 +241,8 @@ impl<R: LogRecord> RunLog<R> {
             std::fs::remove_dir_all(epoch)?;
             platform::sync_dir(&config.directory)?;
         }
-        let (mut engine, recovered) = Engine::open_locked::<R>(config, registry, true, Some(lock))?;
+        let (mut engine, recovered) =
+            Engine::open_locked::<R>(config, registry, true, Some(lock), Keep::All)?;
         debug_assert!(recovered.records.is_empty());
         engine.ensure_spare()?;
         Ok(Self::spawn(engine))
@@ -258,6 +268,8 @@ impl<R: LogRecord> RunLog<R> {
         Ok(Self::spawn(engine))
     }
 
+    /// Recovers with every record of the retained segments.
+    /// [`Self::open_restoring`] keeps only those that live runs need.
     pub fn open(
         config: Config,
         registry: Arc<dyn SegmentRegistry>,

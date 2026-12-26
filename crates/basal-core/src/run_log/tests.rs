@@ -96,7 +96,7 @@ impl MemoryRegistry {
                 predecessor: None,
                 log_hwm: Lsn::default(),
                 floor_synced: Lsn::default(),
-                admit_lsns: vec![],
+                admissions: BTreeMap::new(),
             }),
             fail_promotion: AtomicBool::new(false),
         })
@@ -455,7 +455,9 @@ fn torn_tail_below_each_durable_source_fails_closed() {
             match source {
                 0 => state.log_hwm = lsn,
                 1 => state.floor_synced = lsn,
-                _ => state.admit_lsns.push(lsn),
+                _ => {
+                    state.admissions.insert("live".into(), lsn);
+                }
             }
         }
         OpenOptions::new()
