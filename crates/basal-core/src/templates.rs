@@ -10,6 +10,8 @@ use crate::manifest::{Manifest, ManifestError, duration_ms};
 use crate::project_folders::{PROJECTS, uses_projects};
 use crate::schedule::{ScheduleSpec, spec as schedule_spec};
 
+mod operator_stop;
+
 // Activation input is parsed by JavaScript, so every accepted integer must
 // remain exact when represented as a script number.
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -1775,16 +1777,14 @@ impl crate::Runtime {
                 let time = jiff::Timestamp::from_millisecond(now)
                     .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
                 undo_early_end(tx, &id, now)?;
-                let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at,t.expiry_notified FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,Option<bool>>(6)?))).optional()?;
+                let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at,t.expiry_notified,f.removed_by FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,Option<bool>>(6)?,r.get::<_,Option<String>>(7)?))).optional()?;
                 // A move back replaces an instance that the incoming copy
                 // doesn't carry. Only its flow's row stays, without its values.
                 // The id is made from the template, the agent and the values,
                 // so it still proves that the row is this instance's.
-                let replaced = existing
-                    .as_ref()
-                    .is_some_and(|(_, _, _, removed, values, _, _)| *removed && values.is_none());
+                let replaced = existing.as_ref().is_some_and(|e| e.3 && e.4.is_none());
                 if packages::is_registered(tx, &id)?
-                    || existing.as_ref().is_some_and(|(p, o, _, _, values, _, _)| {
+                    || existing.as_ref().is_some_and(|(p, o, _, _, values, ..)| {
                         p.as_deref() != Some(template)
                             || o.as_deref() != Some(agent)
                             || (!replaced && values.as_deref() != Some(&stored))
@@ -1831,6 +1831,18 @@ impl crate::Runtime {
                     }
                 }
                 let created = existing.is_none() || existing.as_ref().is_some_and(|e| e.3);
+                let starting = created || reopen;
+                let own_removal = existing
+                    .as_ref()
+                    .and_then(|e| e.7.as_deref())
+                    .filter(|by| crate::install::is_operator(by));
+                let target_removal = if !starting {
+                    None
+                } else if let Some(by) = own_removal {
+                    Some(by.to_owned())
+                } else {
+                    operator_stop::matching_removal(tx, template, agent, &values)?
+                };
                 // An expired instance starts over too: whatever its setup
                 // arranged elsewhere may have ended with the old lifetime.
                 let has_creation = effective_manifest.trigger.on_create == Some(true);
@@ -1839,11 +1851,11 @@ impl crate::Runtime {
                 // the run, and switching it on starts the run. If the run
                 // couldn't be admitted then, the next call here starts it. Any
                 // other refusal of the run leaves things as they were.
-                let stopped_by_person = existing.is_some()
-                    && crate::install::flow(tx, &id)?
-                        .and_then(|flow| flow.disabled_by)
-                        .is_some_and(|by| crate::install::is_operator(&by));
-                let starting = created || reopen;
+                let stopped_by_person = target_removal.is_some()
+                    || (existing.is_some()
+                        && crate::install::flow(tx, &id)?
+                            .and_then(|flow| flow.disabled_by)
+                            .is_some_and(|by| crate::install::is_operator(&by)));
                 let on_create =
                     has_creation && !stopped_by_person && (starting || creation_missing(tx, &id)?);
                 if on_create {
@@ -1873,7 +1885,32 @@ impl crate::Runtime {
                 expire_schedules(tx, now)?;
                 let first_catalog_use =
                     from_catalog && !catalog_templates::live_for(tx, template, agent)?;
-                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by) VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,removed_by=NULL,removed_at=NULL,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template,made_by])?;
+                // Keep the uninstall on its original copy until that copy is
+                // resumed. A different copy must not become evidence of a
+                // removal just because it was created paused.
+                tx.execute(
+                    "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by)
+                     VALUES (?1,?2,?3,?4,?5,?4,?6)
+                     ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,
+                         removed_by=CASE WHEN ?7 THEN flows.removed_by END,
+                         removed_at=CASE WHEN ?7 THEN flows.removed_at END,
+                         first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)",
+                    params![id, agent, version, now, template, made_by, own_removal.is_some()],
+                )?;
+                if let Some(by) = &target_removal {
+                    // The default operator's removal audit omits the prefix
+                    // that the disable state uses.
+                    let by = if by == "operator" {
+                        "operator:operator"
+                    } else {
+                        by
+                    };
+                    tx.execute(
+                        "UPDATE flows SET state='disabled',disabled_by=?2,disabled_reason=?3,disabled_at=?4
+                         WHERE flow_id=?1",
+                        params![id, by, operator_stop::REASON, now],
+                    )?;
+                }
                 packages::materialize_version(tx, &id, version, now)?;
                 // A lifetime's creation run and an event are known by their
                 // number, here and by readers elsewhere, so none may come

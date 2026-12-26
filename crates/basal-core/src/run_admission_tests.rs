@@ -588,6 +588,231 @@ fn seed_on_create(rt: &Runtime) -> Value {
 }
 
 #[test]
+fn operator_removal_stays_paused_across_same_id_retry_end_and_restart() {
+    let mut f = Fixture::new("operator-removal-restart");
+    let manifest = json!({
+        "id":"watch-github", "version":1, "purpose":"Watch a GitHub item.",
+        "trigger":{"on_create":true,"schedule":{"interval":"5m"}},
+        "params":{
+            "repo":{"type":"string","max_bytes":200},
+            "number":{"type":"integer","min":1,"max":1000},
+            "kind":{"type":"enum","values":["pr","issue","release"]},
+            "state":{"type":"enum","values":["closed","merged","any_change"]},
+            "note":{"type":"string","max_bytes":100}
+        },
+        "template":{"max_per_agent":10,"max_lifetime":"1d"}
+    });
+    crate::test_support::seed_stored_version(&f.rt, "return true;", &manifest.to_string(), true)
+        .unwrap();
+    let start = |f: &Fixture, repo, state, note| {
+        f.rt.instantiate(
+            "watch-github",
+            1,
+            "BASAL",
+            &json!({"repo":repo,"kind":"pr","number":7,"state":state,"note":note}),
+            "1h",
+        )
+        .unwrap()
+    };
+    let removals = |f: &Fixture, id: &str| {
+        f.store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT removed_by,removed_at FROM flows WHERE flow_id=?1",
+                    [id],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    };
+    let assert_paused = |reply: &Value| {
+        assert_eq!(reply["paused"], true);
+        assert_eq!(reply["next_fire_at_ms"], Value::Null);
+    };
+    let person = crate::install::Actor::Operator("local-direct".into());
+    let first = start(&f, "Acme/Repo", "closed", "first");
+    let id = first["flow_id"].as_str().unwrap();
+    assert_eq!(f.ids().len(), 1);
+    assert!(f.rt.uninstall_flow_as(id, &person).unwrap());
+    f.rt.config().clock.set(2000);
+    for _ in 0..2 {
+        let retry = start(&f, "Acme/Repo", "closed", "first");
+        assert_eq!(retry["flow_id"], id);
+        assert_paused(&retry);
+    }
+    assert_eq!(
+        removals(&f, id),
+        (Some("operator:local-direct".into()), Some(1000))
+    );
+    assert!(
+        f.ids().is_empty(),
+        "the original setup must not be repeated"
+    );
+    assert_eq!(f.rt.end_instance(id).unwrap()["ended"], true);
+    assert_eq!(
+        removals(&f, id),
+        (Some("operator:local-direct".into()), Some(2000))
+    );
+    let dir = f.dir.clone();
+    f.cleanup = false;
+    drop(f);
+
+    let f = Fixture::open(dir);
+    f.rt.config().clock.set(3000);
+    let changed = start(&f, "acme/REPO", "merged", "changed");
+    let changed_id = changed["flow_id"].as_str().unwrap();
+    assert_ne!(changed_id, id);
+    assert_paused(&changed);
+    let flow = f.rt.flow(changed_id).unwrap().unwrap();
+    assert_eq!(flow.disabled_by.as_deref(), Some("operator:local-direct"));
+    assert_eq!(
+        flow.disabled_reason.as_deref(),
+        Some("recreated_after_operator_removal")
+    );
+    assert_eq!(removals(&f, changed_id), (None, None));
+    assert_paused(&start(&f, "acme/REPO", "merged", "changed"));
+    assert!(
+        f.ids().is_empty(),
+        "no setup starts while the new id is paused"
+    );
+    assert!(matches!(
+        f.rt.enable_flow_as(changed_id, &crate::install::Actor::Agent("BASAL".into())),
+        Err(crate::InstallError::NotYourDisable { .. })
+    ));
+    let original = start(&f, "Acme/Repo", "closed", "first");
+    assert_paused(&original);
+    assert!(f.rt.enable_flow_as(changed_id, &person).unwrap());
+    let ids = f.ids();
+    assert_eq!(ids.len(), 1);
+    let run = f
+        .store
+        .read(|conn| sql::live(conn, &ids[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.flow_id, changed_id);
+    assert_eq!(run.trigger_kind, "created");
+    assert_eq!(run.params_input, changed["params"]);
+    assert!(
+        start(&f, "acme/REPO", "merged", "changed")
+            .get("paused")
+            .is_none()
+    );
+    assert_eq!(f.ids(), ids, "a live retry doesn't repeat setup");
+    assert_paused(&start(&f, "Acme/Repo", "closed", "first"));
+    assert_paused(&start(&f, "Acme/Repo", "any_change", "third"));
+
+    assert!(f.rt.enable_flow_as(id, &person).unwrap());
+    assert_eq!(removals(&f, id), (None, None));
+    assert!(
+        start(&f, "Acme/Repo", "any_change", "fourth")
+            .get("paused")
+            .is_none()
+    );
+    assert_paused(&start(&f, "Acme/Repo", "any_change", "third"));
+}
+
+#[test]
+fn operator_removal_matches_new_lifetimes_without_widening_the_removed_filter() {
+    let f = Fixture::new("operator-removal-filter");
+    for template in ["github-ci-watch", "review-findings", "custom-repo-watch"] {
+        let manifest = json!({
+            "id":template, "version":1, "purpose":"Watch a repository.",
+            "trigger":{"schedule":{"interval":"5m"}},
+            "params":{
+                "repo":{"type":"string","max_bytes":200},
+                "branch":{"type":"string","max_bytes":256}
+            },
+            "template":{"max_per_agent":20,"max_lifetime":"1d"}
+        });
+        crate::test_support::seed_stored_version(
+            &f.rt,
+            "return true;",
+            &manifest.to_string(),
+            true,
+        )
+        .unwrap();
+    }
+    let start = |template, agent, repo, branch, lifetime| {
+        f.rt.instantiate(
+            template,
+            1,
+            agent,
+            &json!({"repo":repo,"branch":branch}),
+            lifetime,
+        )
+        .unwrap()
+    };
+    let ci = |repo, branch, lifetime| start("github-ci-watch", "BASAL", repo, branch, lifetime);
+    let ended = ci("acme/a", "ended", "1h");
+    let expired = ci("acme/a", "expired", "1m");
+    let live = ci("acme/a", "live", "1h");
+    let removed = ci("Acme/A", "main", "1h");
+    let ordinary_end = ci("acme/b", "ended", "1h");
+    let ordinary_expiry = ci("acme/b", "expired", "1m");
+    for ended in [&ended, &ordinary_end] {
+        assert_eq!(
+            f.rt.end_instance(ended["flow_id"].as_str().unwrap())
+                .unwrap()["ended"],
+            true
+        );
+    }
+    assert!(
+        f.rt.uninstall_flow(removed["flow_id"].as_str().unwrap())
+            .unwrap()
+    );
+    f.rt.config().clock.set(70_000);
+
+    for (branch, previous) in [("ended", ended), ("expired", expired)] {
+        let reopened = ci("acme/a", branch, "1h");
+        assert_eq!(reopened["flow_id"], previous["flow_id"]);
+        assert_eq!(reopened["paused"], true, "{branch}");
+        assert_eq!(reopened["next_fire_at_ms"], Value::Null);
+    }
+    let extended = ci("acme/a", "live", "2h");
+    assert_eq!(extended["flow_id"], live["flow_id"]);
+    assert!(extended.get("paused").is_none());
+    assert_eq!(ci("ACME/*", "all branches", "1h")["paused"], true);
+    for (branch, previous) in [("ended", ordinary_end), ("expired", ordinary_expiry)] {
+        let reopened = ci("acme/b", branch, "1h");
+        assert_eq!(reopened["flow_id"], previous["flow_id"]);
+        assert!(reopened.get("paused").is_none(), "{branch}");
+    }
+
+    let manual_pause = ci("acme/c", "main", "1h");
+    f.rt.disable_flow(
+        manual_pause["flow_id"].as_str().unwrap(),
+        &crate::install::Actor::Operator("operator".into()),
+        "recreated_after_operator_removal",
+    )
+    .unwrap();
+    assert!(ci("acme/c", "other", "1h").get("paused").is_none());
+    assert!(
+        start("github-ci-watch", "ALF", "acme/a", "main", "1h")
+            .get("paused")
+            .is_none()
+    );
+    assert!(
+        start("review-findings", "BASAL", "acme/a", "main", "1h")
+            .get("paused")
+            .is_none()
+    );
+
+    let custom = |branch| start("custom-repo-watch", "BASAL", "acme/a", branch, "1h");
+    let exact = custom("main");
+    assert!(
+        f.rt.uninstall_flow(exact["flow_id"].as_str().unwrap())
+            .unwrap()
+    );
+    assert_eq!(custom("main")["paused"], true);
+    assert!(custom("other").get("paused").is_none());
+}
+
+#[test]
 fn on_create_refusal_rolls_back_creation_and_reopen() {
     let f = Fixture::new("on-create-gated");
     let values = seed_on_create(&f.rt);
