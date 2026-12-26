@@ -498,8 +498,15 @@ impl Module {
                 .expect("install arguments");
         }
         let params = Value::Object(params);
+        let mut setup_kept = false;
         let (result, list_text) = if action == "list" {
             self.handle_flow_list(caller, params, true)
+        } else if action == "instantiate" {
+            self.handle_instantiate(caller, params)
+                .map(|(result, kept)| {
+                    setup_kept = kept;
+                    (result, FlowListText::default())
+                })
         } else {
             self.handle(caller, method, params)
                 .map(|result| (result, FlowListText::default()))
@@ -510,6 +517,9 @@ impl Module {
             body
         })?;
         let mut summary = text::summary(action, &result, &list_text);
+        if setup_kept {
+            summary.push_str(" Its setup ran at the start and isn't repeated.");
+        }
         if action == "instantiate" && result["paused"] == true {
             let flow = result["flow_id"].as_str().unwrap_or_default();
             let words = self

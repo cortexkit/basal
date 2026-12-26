@@ -180,11 +180,9 @@ fn catalog_update_compares_each_copy_after_decline_and_approval() {
     assert_eq!(count(&f.module, "catalog_use_calls"), 2);
     let request = peer.requests.lock().unwrap()[4].clone();
     assert_eq!(request["binding"]["flow_id"], alice);
-    assert!(
-        request["facts"].as_array().unwrap().contains(
-            &json!({"label":"Permission growth","value":"web host added: api.example.com"})
-        )
-    );
+    assert!(request["facts"].as_array().unwrap().contains(
+        &json!({"label":"Permissions","value":"Can contact another site: api.example.com"})
+    ));
 
     turn_off(&f.module, 2).unwrap();
     decision(&peer, &consent, 5, "approve");
@@ -295,7 +293,9 @@ fn catalog_update_rearms_schedule_and_preserves_a_suspended_run() {
         peer.requests.lock().unwrap()[1]["facts"]
             .as_array()
             .unwrap()
-            .contains(&json!({"label":"Permission growth","value":"op added: mock.long"}))
+            .contains(
+                &json!({"label":"Permissions","value":"Can use a new operation of mock: long"})
+            )
     );
 }
 
@@ -546,9 +546,12 @@ fn catalog_update_uses_each_versions_recorded_kind_and_tool_policy() {
     assert_eq!(pointers(&f.module, flow), (1, 1, Some(2), None));
     let request = peer.requests.lock().unwrap()[1].clone();
     let facts = request["facts"].as_array().unwrap();
-    for change in ["op mutate: mock.get", "op model spend: mock.get"] {
+    for change in [
+        "Can now change data with mock: get",
+        "Can spend money on model calls with mock: get",
+    ] {
         assert!(
-            facts.contains(&json!({"label":"Permission growth","value":change})),
+            facts.contains(&json!({"label":"Permissions","value":change})),
             "{facts:?}"
         );
     }
@@ -601,7 +604,10 @@ fn a_catalog_copy_has_one_name_until_an_update_is_approved() {
             .unwrap();
         (
             listed["flows"][0]["name"]["text"].clone(),
-            f.module.rt.shown_flow_name(&flow).unwrap(),
+            f.module
+                .rt
+                .shown_flow_name(&flow, &jiff::tz::TimeZone::UTC)
+                .unwrap(),
         )
     };
     let both = |name: &str| (json!(name), name.to_owned());

@@ -368,7 +368,12 @@ does not change a cached `pending` reply: use a higher generation to see
 the card and for lower ensure generations. A higher generation after the
 decline requests a fresh card. When the catalog install approval covers the
 copy, it serves without a separate card and the reply includes
-`"approval":{"kind":"catalog_install"}`. Otherwise, omitting `require_covered`
+`"approval":{"kind":"catalog_install"}`. The approval covers a copy whose grants
+stay within [the persona bound](#the-persona-bound), and whose only ops that
+change something (declared `mutate`) belong to `prefrontal`. A changing op of any
+other module needs the copy's own card. If an
+earlier version of Basal served such a copy without a card, the copy keeps the
+version that it runs, and the next version asks. Otherwise, omitting `require_covered`
 or sending `false` keeps the normal first-use card behavior.
 
 If a first-use attempt can no longer be approved, Basal ends it, revokes what
@@ -413,7 +418,7 @@ first applicable `reason` in this order:
 | `revoked` | The installed or previously approved version has been revoked. |
 | `secrets` | The installed manifest declares secrets. |
 | `connect_ref` | The install carries a connection reference selected at install time. |
-| `bound` | The flow is not limited to the agent's own scope. |
+| `bound` | The flow is not limited to the agent's own scope, or it has an op outside `prefrontal` that its module declares as `mutate`. |
 | `template` | The template settings cannot be resolved by ensure (`package_has_params` without the flag). |
 
 This refusal creates no intent, card, event, or catalog-use report. It leaves

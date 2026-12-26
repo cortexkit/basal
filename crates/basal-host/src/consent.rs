@@ -157,6 +157,20 @@ pub struct DecisionCard {
     /// How long the card stays open. Expiry never applies a choice in basal.
     pub expires_in_ms: u64,
     pub require_presence: bool,
+    /// The zone in which the card's texts show times. The typed context keeps
+    /// them in ms since the Unix epoch.
+    pub time_zone: jiff::tz::TimeZone,
+}
+
+/// A time as a decision card shows it: in `zone`, with the zone's short name, or
+/// its offset if it has none. `None` for a time that no calendar has.
+pub fn card_time(ms: i64, zone: &jiff::tz::TimeZone) -> Option<String> {
+    let time = jiff::Timestamp::from_millisecond(ms).ok()?;
+    Some(
+        time.to_zoned(zone.clone())
+            .strftime("%Y-%m-%d %H:%M %Z")
+            .to_string(),
+    )
 }
 
 impl DecisionCard {

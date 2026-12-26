@@ -60,6 +60,11 @@ fn planned_flow_state_busy(conn: &Connection, flow: &str, now: i64) -> Result<bo
     )
 }
 
+/// The trigger id of an instance's creation run in its `incarnation`th lifetime.
+pub(crate) fn creation_trigger(incarnation: i64) -> String {
+    format!("created:{incarnation}")
+}
+
 impl RunAdmission {
     /// Bind admission to the recovered log's published watermark.
     pub fn new_staged(
@@ -130,7 +135,7 @@ impl RunAdmission {
         self.current(
             tx,
             flow,
-            &format!("created:{incarnation}"),
+            &creation_trigger(incarnation),
             JsonText::new(trigger.to_string()).expect("creation trigger serializes"),
             "created",
             ctx,

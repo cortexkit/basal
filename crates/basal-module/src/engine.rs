@@ -741,8 +741,10 @@ impl Engine {
             if record.consent_path.is_some() && !inner.consent.answers_read(&path) {
                 continue;
             }
-            let name = inner.rt.shown_flow_name(&record.flow_id)?;
-            let card = match record.to_card(&name, |module| {
+            let zone = basal_core::schedule::spec::system_zone();
+            let name = inner.rt.shown_flow_name(&record.flow_id, &zone)?;
+            let once = inner.rt.decides_about_one_time_run(&record)?;
+            let card = match record.to_card(&name, once, &zone, |module| {
                 catalog
                     .as_ref()
                     .and_then(|catalog| catalog.module_display_name(module))

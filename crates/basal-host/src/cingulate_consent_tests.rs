@@ -67,6 +67,7 @@ fn grant_card() -> DecisionCard {
         ],
         expires_in_ms: 60_000,
         require_presence: false,
+        time_zone: jiff::tz::TimeZone::UTC,
     }
 }
 

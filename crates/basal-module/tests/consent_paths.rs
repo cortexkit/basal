@@ -588,6 +588,7 @@ fn vector_card(kind: DecisionKind) -> DecisionCard {
             .collect(),
         expires_in_ms: 60_000,
         require_presence: false,
+        time_zone: jiff::tz::TimeZone::UTC,
     }
 }
 
@@ -990,7 +991,12 @@ fn lost_replacement_reply_recovers_only_the_current_cingulate_grant_answer() {
 }
 
 fn grant_answer(record: &decisions::DecisionRecord, id: &str) -> basal_host::DecisionAnswer {
-    let mut body = decision_request(&record.to_card("flow-x", |_| None).unwrap()).unwrap();
+    let mut body = decision_request(
+        &record
+            .to_card("flow-x", true, &jiff::tz::TimeZone::UTC, |_| None)
+            .unwrap(),
+    )
+    .unwrap();
     body["elicitation_id"] = json!(id);
     body["state"] = json!("answered");
     body["answered_choice_id"] = json!("check_now");

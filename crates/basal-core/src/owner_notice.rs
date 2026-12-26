@@ -266,6 +266,29 @@ fn repeats(tx: &Transaction, run_id: &str, flow: &str) -> Result<Option<bool>> {
             |r| r.get(0),
         )
         .optional()?;
+    trigger_repeats(tx, manifest, flow)
+}
+
+/// Whether nothing makes up for a run that hasn't ended yet, or has ended, by
+/// the same rule as [`repeats`].
+pub(crate) fn comes_once(conn: &Connection, run_id: &str, flow: &str) -> Result<bool> {
+    let manifest: Option<String> = conn
+        .query_row(
+            "SELECT manifest FROM run_snapshots WHERE snapshot_id=COALESCE(
+                 (SELECT snapshot_id FROM live_runs WHERE run_id=?1),
+                 (SELECT snapshot_id FROM run_history WHERE run_id=?1))",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(trigger_repeats(conn, manifest, flow)? == Some(false))
+}
+
+fn trigger_repeats(
+    conn: &Connection,
+    manifest: Option<String>,
+    flow: &str,
+) -> Result<Option<bool>> {
     let Some(manifest) = manifest.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
         return Ok(None);
     };
@@ -274,7 +297,7 @@ fn repeats(tx: &Transaction, run_id: &str, flow: &str) -> Result<Option<bool>> {
         return Ok(Some(trigger["schedule"]["at"].is_null()));
     }
     if trigger["events"].is_array() {
-        return Ok(crate::templates::is_instance(tx, flow)?.then_some(false));
+        return Ok(crate::templates::is_instance(conn, flow)?.then_some(false));
     }
     Ok(Some(true))
 }

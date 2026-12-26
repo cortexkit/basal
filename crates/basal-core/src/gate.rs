@@ -365,10 +365,9 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
                 && installed
                 && !revoked
                 && (serving
-                    || crate::catalog_consumer::catalog_install_approval(
+                    || crate::catalog_consumer::catalog_install_covers_run(
                         conn, package, version, &hash,
-                    )?
-                    .is_some());
+                    )?);
             let approved = by_card || by_install;
             catalog_approval_lost = replaced && !approved;
             Some((hash, approved, install_pin && revoked, false))

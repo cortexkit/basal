@@ -89,7 +89,7 @@ These settings decide which automations need no card from you. In the Alfonso ap
 
 ### `/flow_install/persona`
 
-**Persona automations.** A persona sets a Fonso's instructions and tools, and it can bring automations along. This setting decides whether you're asked before they start. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`. Even then you're asked about one that may do more than the [limit for personas](https://github.com/cortexkit/basal/blob/main/docs/packages.md#persona-approval) allows. What you approved before stays approved.
+**Persona automations.** A persona sets a Fonso's instructions and tools, and it can bring automations along. This setting decides whether you're asked before they start. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`. Even then you're asked about one that may do more than the [limit for personas](https://github.com/cortexkit/basal/blob/main/docs/packages.md#persona-approval) allows. What you approved before stays approved. An automation that a persona from the Catalog brings is approved with the persona's installation, whatever you choose here. You're asked separately for each Fonso only if it uses a key, reads a website or files, uses AI models, reaches other Fonsos, or changes something outside Agent Coordination, for example on GitHub.
 
 ### `/flow_install/net_hosts`
 
@@ -125,9 +125,9 @@ Its Fonso gets a message about the ones that still wait after a few minutes. You
 - **Send the call again,** only when you're sure that it didn't happen;
 - **Continue as applied,** when it did happen;
 - **Cancel the run,** to end this one run;
-- **Leave it unresolved,** if you don't want to decide. The run waits until the day is over, then it ends.
+- **Leave it unresolved,** if you don't want to decide. This has the same effect as no answer.
 
-If you don't answer within a day, the run ends, its Fonso gets a message, and the automation goes on with its next run; the interrupted step isn't repeated.
+If nobody decides within a day, this run ends, its Fonso gets a message, and the automation goes on. Its next run may do the same step again. Something that comes only once, such as a reminder, just ends.
 
 **An automation doesn't react to GitHub.** Check that:
 
@@ -190,7 +190,7 @@ An automation that was in the middle of a run doesn't run again by itself. Check
 }
 ```
 
-**The `codemode` tool.** A Fonso sends a short JavaScript program that calls the Fonso's own tools with `await tools.<name>(...)` and returns one result. A program has 30 minutes, of which 10 seconds may be processor time, 200 tool calls and $0.50 for model calls. The first 50 KB of a result are shown at once, and the rest can be read afterwards.
+**The `codemode` tool.** A Fonso sends a short JavaScript program that calls the Fonso's own tools with `await tools.<name>(...)` and returns one result. A program has 30 minutes, of which 10 seconds may be processor time, 200 tool calls and $0.50 for model calls. If it asks you something, it waits for your answers, for 10 minutes altogether. After that, it goes on without the steps that you haven't approved. The first 50 KB of a result are shown at once, and the rest can be read afterwards, up to 1 MB. Of a larger result, nothing is kept.
 
 **Settings in the file.** These are the defaults:
 

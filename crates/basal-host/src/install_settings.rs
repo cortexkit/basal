@@ -146,7 +146,7 @@ fn settings_schema() -> Value {
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "persona":{"title":"Persona automations",
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"allow",
-                    "description":"Whether you're asked before the automations a Fonso's persona names start, within a fixed limit.",
+                    "description":"Whether you're asked before the automations a Fonso's persona names start, within a fixed limit. An automation that a persona from the Catalog brings is approved with the persona's installation.",
                     "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
                     "x-ck-safety":{
                         "open":{"value":"allow","line":"Persona automations can start without asking you, up to a limit."},
@@ -386,6 +386,13 @@ mod tests {
         }
         assert_eq!(fields["net_hosts"]["x-ck-bound"], "subset_only");
         assert_eq!(fields["persona"]["default"], "allow");
+        // The setting has no say over what comes with a persona from the Catalog.
+        assert!(
+            fields["persona"]["description"]
+                .as_str()
+                .unwrap()
+                .ends_with("is approved with the persona's installation.")
+        );
         Schema::new(schema).expect("the pinned config schema accepts the safety bounds");
     }
 

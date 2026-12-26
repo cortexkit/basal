@@ -4,6 +4,7 @@ use basal_core::{
     Config, Durability, NoHooks, Runtime, Store, card_render,
     catalog_consumer::Root,
     ids::{code_hash, hex},
+    packages::{PackageError, PackageReconciler},
     test_support::timestamp_scratch,
 };
 use basal_host::{
@@ -35,6 +36,7 @@ fn mock_catalog() -> MockCatalog {
     for (module, op, kind) in [
         ("cerebellum", "mail_address_new", OpKind::Query),
         ("magic-context", "events_get", OpKind::Query),
+        ("magic-context", "docs_proposals.state", OpKind::Query),
         ("plexus", "events_get", OpKind::Query),
         ("plexus", "github_read", OpKind::Query),
         ("plexus", "github_watch", OpKind::Mutate),
@@ -89,21 +91,23 @@ fn mock_catalog() -> MockCatalog {
             );
         }
     }
-    catalog.set_event(
-        "magic-context",
-        "memory_keeper_list",
-        1,
-        EventDecl {
-            headers: ["agent", "event_key", "project_id"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            origin: EventOrigin::External,
-            body: EventBody::Resolved {
-                resolve_op: "events_get".into(),
+    for event in ["memory_keeper_list", "docs_proposal"] {
+        catalog.set_event(
+            "magic-context",
+            event,
+            1,
+            EventDecl {
+                headers: ["agent", "event_key", "project_id"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                origin: EventOrigin::External,
+                body: EventBody::Resolved {
+                    resolve_op: "events_get".into(),
+                },
             },
-        },
-    );
+        );
+    }
     catalog
 }
 
@@ -375,4 +379,110 @@ fn memory_keeper_list_package_matches_basal_catalog_intake() {
         "{package} v{version} did not review as a per-Fonso flow: {section}"
     );
     println!("{package} {version} {}", hex(&review.code_hash));
+}
+
+/// Every shipped flow that a persona can switch on runs without a card of its
+/// own once the person has approved the installation. The others are templates
+/// that a Fonso starts with its own settings.
+#[test]
+fn an_installation_covers_every_shipped_flow_that_a_persona_can_switch_on() {
+    const AGENT: &str = "agent_0123456789abcdef";
+    let scratch = Scratch(timestamp_scratch("catalog-packages", "covered"));
+    let catalog = mock_catalog();
+    catalog.add_agent(AGENT);
+    let rt = Runtime::new(
+        Arc::new(Store::open(scratch.0.join("basal.db"), Durability::throwaway()).unwrap()),
+        Arc::new(MockHost::new()),
+        Arc::new(catalog),
+        Arc::new(NoHooks),
+        None,
+        Config::default(),
+    )
+    .unwrap();
+
+    let mut covered = Vec::new();
+    let mut roots = Vec::new();
+    for folder in ["templates", "packages"] {
+        for entry in fs::read_dir(root().join(folder)).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            // Service Connections registers its bot's flow itself.
+            if !entry.file_type().unwrap().is_dir() || name == "github-bot" {
+                continue;
+            }
+            let read = |file| fs::read_to_string(entry.path().join(file)).unwrap();
+            let mut manifest: Value = serde_json::from_str(&read("manifest.json")).unwrap();
+            let item_id = format!("@cortexkit/flow-{}", name.trim_start_matches("flow-"));
+            // The template and the package for proposals share one published name.
+            let item_id = if name == "docs-proposals" {
+                format!("{item_id}-template")
+            } else {
+                item_id
+            };
+            let package = map_name(&item_id).unwrap();
+            manifest["id"] = json!(package);
+            let version = u32::try_from(manifest["version"].as_u64().unwrap()).unwrap();
+            let settings = manifest["params"].as_object();
+            covered.push((
+                package.clone(),
+                settings.is_none_or(|settings| {
+                    settings
+                        .values()
+                        .all(|setting| setting.get("default").is_some())
+                }),
+            ));
+            roots.push(
+                rt.prepare_catalog_root(Root {
+                    item_id,
+                    catalog_semver: format!("{version}.0.0"),
+                    package: package.clone(),
+                    version,
+                    incarnation: package,
+                    archive_sha256: "00".repeat(32),
+                    script: read("flow.js"),
+                    manifest: manifest.to_string(),
+                })
+                .unwrap_or_else(|error| panic!("{name} failed catalog intake: {error:?}")),
+            );
+        }
+    }
+    rt.commit_catalog_generation(
+        rt.catalog_progress().unwrap().committed,
+        "shipped",
+        &roots,
+        &[],
+    )
+    .unwrap();
+
+    for (package, switchable) in &covered {
+        let ensured = rt.ensure_catalog_instance(
+            PackageReconciler::Core,
+            package,
+            AGENT,
+            1,
+            Default::default(),
+        );
+        if *switchable {
+            let ensured = ensured.unwrap_or_else(|error| panic!("{package}: {error:?}"));
+            assert_eq!(ensured["state"], "ensured", "{package}");
+            assert_eq!(
+                ensured["approval"],
+                json!({"kind":"catalog_install"}),
+                "{package}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    ensured,
+                    Err(PackageError::Refused {
+                        code: "package_has_params",
+                        ..
+                    })
+                ),
+                "{package}: {ensured:?}"
+            );
+        }
+    }
+    let switchable = covered.iter().filter(|(_, switchable)| *switchable).count();
+    assert_eq!((covered.len(), switchable), (13, 5));
 }

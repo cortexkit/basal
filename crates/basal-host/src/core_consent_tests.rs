@@ -594,6 +594,7 @@ fn grant_lost_request_has_closed_body_and_choice_ids() {
         args_digest: None,
         expires_in_ms: 60_000,
         require_presence: false,
+        time_zone: jiff::tz::TimeZone::UTC,
         options: vec![
             crate::DecisionOption {
                 id: "check_now".into(),
@@ -675,6 +676,7 @@ fn flow_decision_card(context: crate::DecisionContext) -> crate::DecisionCard {
         args_digest: None,
         expires_in_ms: 60_000,
         require_presence: false,
+        time_zone: jiff::tz::TimeZone::UTC,
         options,
     }
 }
