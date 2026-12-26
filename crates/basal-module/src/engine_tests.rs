@@ -1095,6 +1095,70 @@ fn a_schedule_wakes_at_its_due_time_before_the_fallback() {
     cleanup(engine, path);
 }
 
+/// A computer that wakes up may have a day of programs to delete. The run that
+/// is due then doesn't wait for those commits.
+#[test]
+fn a_due_run_starts_before_old_programs_are_deleted() {
+    use basal_core::codemode::store::{self, NewRun, Status, Terminal};
+    let (engine, path) = engine(false);
+    let rt = &engine.inner.rt;
+    let installed = rt.install(&scheduled_request("scheduled")).unwrap();
+    rt.approve("scheduled", 1, &installed.code_hash, "operator")
+        .unwrap();
+    let digest = "a".repeat(64);
+    rt.store()
+        .write(|tx| {
+            for n in 0..40 {
+                let id = format!("old-{n:02}");
+                store::insert_run(
+                    tx,
+                    &NewRun {
+                        run_id: &id,
+                        agent_id: "agent",
+                        program: "return 1;",
+                        catalog: "[]",
+                        catalog_digest: &digest,
+                        description: None,
+                        limits: "{}",
+                        scope: "{}",
+                        deadline_ms: 1,
+                        admitted_at: 0,
+                    },
+                    None,
+                )?;
+                let ended = Terminal {
+                    status: Status::Completed,
+                    value: Some("1".into()),
+                    value_head: None,
+                    error: None,
+                    output: String::new(),
+                    warnings: "[]".into(),
+                };
+                store::commit_terminal(tx, &id, &ended, 0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    rt.config().clock.set(25 * 60 * 60 * 1000);
+    // This is the part of a pass that comes before the engine starts whatever
+    // is startable, so a run in the report started ahead of the deletions.
+    let report = engine.advance_flows().unwrap();
+    assert!(!report.admitted.is_empty());
+    assert!(
+        report.started.contains(&report.admitted[0]),
+        "started {:?} of {:?}",
+        report.started,
+        report.admitted
+    );
+    let left: i64 = rt
+        .store()
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM codemode_runs", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(left, 0);
+    engine.wait_quiet();
+    cleanup(engine, path);
+}
+
 #[test]
 fn retention_wakes_on_its_own_cadence_before_the_fallback() {
     let (engine, path) = engine_with_spawner(

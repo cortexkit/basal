@@ -1186,6 +1186,16 @@ impl Runtime {
     /// decided about, then services durable provider
     /// acknowledgements and retention on the runtime's own cadence.
     pub fn enforce_deadlines(&self) -> Result<Vec<String>> {
+        self.enforce_deadlines_after(|| Ok(()))
+    }
+
+    /// [`Self::enforce_deadlines`], calling `due_runs` before each transaction
+    /// that deletes old programs. A computer that wakes up may have a day's
+    /// programs to delete, and the runs that are due then go first.
+    pub fn enforce_deadlines_after(
+        &self,
+        due_runs: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<String>> {
         if let Some(error) = lock(&self.shared.close_failure).take() {
             return Err(error);
         }
@@ -1228,7 +1238,7 @@ impl Runtime {
         }
         self.end_undecided_runs(&timers, now, retention_due)?;
         self.flush_refusals()?;
-        self.retention_due(now)?;
+        self.retention_due(now, due_runs)?;
         self.reap_threads();
         Ok(expired)
     }

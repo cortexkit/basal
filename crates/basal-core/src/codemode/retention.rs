@@ -4,9 +4,12 @@
 //!
 //! The sweep runs from the runtime's deadline pass (see
 //! `Runtime::retention_due`), on the engine's own thread, never on an async
-//! executor. Each pruned run is its own short transaction; a full run batch
-//! leaves the next one due at once. Uncollected late results are also swept
-//! in bounded batches, without scheduling a separate wake.
+//! executor. A few overdue runs share a transaction, so that a computer waking
+//! up with a day's programs to delete doesn't make one durable commit for each.
+//! Between these groups the engine starts the flow runs that are due
+//! ([`sweep_between`]). A full run batch leaves the next one due at once.
+//! Uncollected late results are also swept in bounded batches, without
+//! scheduling a separate wake.
 //!
 //! Runs share their tool lists, so a list outlives each of its runs until no
 //! stored run names it. Every sweep checks for such lists once, which also
@@ -30,6 +33,18 @@ pub const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const LATE_RESULT_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 const BATCH: usize = 128;
+
+/// The most runs one transaction prunes, and the most stored text it deletes,
+/// so that no group holds the store's only writer for long. A run larger than
+/// the limit goes alone.
+const GROUP: usize = 16;
+const GROUP_BYTES: u64 = 1024 * 1024;
+
+/// About how much deleting a run's rows takes, without reading its texts. A
+/// stored call has a tool name, a key and a few numbers.
+const RUN_BYTES: &str = "octet_length(program) + octet_length(catalog) + octet_length(output) \
+     + octet_length(warnings) + ifnull(octet_length(value), 0) \
+     + ifnull(octet_length(value_head), 0) + 256 * tool_call_count";
 
 /// The candidate test, shared by the candidate scan and the re-check under the
 /// write transaction so the two can never disagree: `?1` is the cutoff. A
@@ -65,26 +80,62 @@ pub fn next_sweep_at(conn: &Connection) -> Result<Option<i64>> {
 /// never pruned. Also prunes up to one batch each of tool lists no run names
 /// any more and of overdue late results.
 pub fn sweep(store: &Store, now_ms: i64) -> Result<Vec<String>> {
+    sweep_between(store, now_ms, || Ok(()))
+}
+
+/// [`sweep`], calling `first` before each group of runs, outside its
+/// transaction, for work that must not wait until the whole batch is gone.
+/// `first` is not called when no run is due.
+pub(crate) fn sweep_between(
+    store: &Store,
+    now_ms: i64,
+    mut first: impl FnMut() -> Result<()>,
+) -> Result<Vec<String>> {
     let cutoff = now_ms.saturating_sub(RETENTION_MS);
-    let ids: Vec<String> = store.read(|c| {
+    let due: Vec<(String, u64)> = store.read(|c| {
         let mut stmt = c.prepare(&format!(
-            "SELECT run_id FROM codemode_runs WHERE {PRUNABLE} \
+            "SELECT run_id, {RUN_BYTES} FROM codemode_runs WHERE {PRUNABLE} \
              ORDER BY ended_at, run_id LIMIT {BATCH}"
         ))?;
         Ok(stmt
-            .query_map([cutoff], |r| r.get(0))?
+            .query_map([cutoff], |r| {
+                Ok((r.get(0)?, crate::store::read_unsigned(r, 1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
-    let mut pruned = Vec::with_capacity(ids.len());
-    for id in ids {
-        if store.write(|tx| prune(tx, &id, cutoff, now_ms))? {
-            pruned.push(id);
-        }
+    let mut pruned = Vec::with_capacity(due.len());
+    let mut rest = due.as_slice();
+    while !rest.is_empty() {
+        let (group, later) = rest.split_at(group_len(rest));
+        rest = later;
+        first()?;
+        pruned.extend(store.write(|tx| {
+            let mut gone = Vec::with_capacity(group.len());
+            for (id, _) in group {
+                if prune(tx, id, cutoff, now_ms)? {
+                    gone.push(id.clone());
+                }
+            }
+            Ok(gone)
+        })?);
     }
     sweep_unused_catalogs(store)?;
     sweep_pruned_payloads(store)?;
     sweep_late_results(store, now_ms)?;
     Ok(pruned)
+}
+
+/// How many of the oldest `due` runs go in one transaction: at least one.
+fn group_len(due: &[(String, u64)]) -> usize {
+    let mut bytes = 0_u64;
+    due.iter()
+        .take(GROUP)
+        .take_while(|(_, size)| {
+            bytes = bytes.saturating_add(*size);
+            bytes <= GROUP_BYTES
+        })
+        .count()
+        .max(1)
 }
 
 /// Tool lists no stored run names. Both sides are read from indexes alone: the

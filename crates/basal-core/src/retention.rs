@@ -129,12 +129,18 @@ impl Runtime {
             .is_none_or(|at| timer_due(at, now, self.config.retention.interval))
     }
 
-    pub(crate) fn retention_due(&self, now: i64) -> Result<()> {
+    /// `first` runs before each group of old programs is deleted; see
+    /// [`crate::codemode::retention::sweep_between`].
+    pub(crate) fn retention_due(
+        &self,
+        now: i64,
+        first: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         self.sweep_fs_temps()?;
         // Codemode runs are pruned when they are due, not on the flow
         // retention interval: their 24-hour horizon is part of the codemode
         // contract, and `next_wake_at` wakes the engine for it.
-        crate::codemode::retention::sweep(self.store(), now)?;
+        crate::codemode::retention::sweep_between(self.store(), now, first)?;
         let due = self.retention_timer_due(now);
         let mut next = self
             .shared

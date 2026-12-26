@@ -210,6 +210,88 @@ fn the_sweep_prunes_oldest_first_in_bounded_batches() {
     );
 }
 
+/// Runs that all ended more than a day before `now`, the first one first.
+fn overdue_runs(f: &Fixture, programs: &[String]) -> i64 {
+    f.rt.store()
+        .write(|tx| {
+            for (n, program) in programs.iter().enumerate() {
+                let id = format!("run-{n:04}");
+                let run = NewRun {
+                    program,
+                    admitted_at: 0,
+                    ..new_run(&id)
+                };
+                insert_run(tx, &run, None)?;
+                commit_terminal(tx, &id, &completed(), n as i64)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    DAY_MS + 1_000
+}
+
+const TOMBSTONES: &str = "SELECT COUNT(*) FROM codemode_tombstones";
+
+#[test]
+fn overdue_runs_go_in_groups_and_due_work_goes_between_them() {
+    let f = fixture(0);
+    let now = overdue_runs(&f, &vec!["return 1;".to_owned(); 40]);
+    let writes = f.rt.store().write_transactions_for_test();
+    let mut gone_before = Vec::new();
+    let pruned = sweep_between(f.rt.store(), now, || {
+        gone_before.push(count(&f, TOMBSTONES));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(gone_before, [0, 16, 32]);
+    assert_eq!(f.rt.store().write_transactions_for_test(), writes + 3);
+    let oldest_first: Vec<String> = (0..40).map(|n| format!("run-{n:04}")).collect();
+    assert_eq!(pruned, oldest_first);
+    assert_eq!(count(&f, TOMBSTONES), 40);
+}
+
+#[test]
+fn a_group_holds_no_more_text_than_its_limit() {
+    let f = fixture(0);
+    let half = "x".repeat(usize::try_from(GROUP_BYTES).unwrap() / 2);
+    let over = half.repeat(3);
+    // The two halves are just over the limit with their other columns.
+    let now = overdue_runs(
+        &f,
+        &[over, half.clone(), half, "return 1;".into(), "return 2;".into()],
+    );
+    let mut gone_before = Vec::new();
+    sweep_between(f.rt.store(), now, || {
+        gone_before.push(count(&f, TOMBSTONES));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(gone_before, [0, 1, 2]);
+    assert_eq!(count(&f, TOMBSTONES), 5);
+}
+
+#[test]
+fn an_interrupted_sweep_leaves_each_run_whole_or_gone() {
+    let f = fixture(0);
+    let now = overdue_runs(&f, &vec!["return 1;".to_owned(); 20]);
+    let mut groups = 0;
+    sweep_between(f.rt.store(), now, || {
+        groups += 1;
+        if groups == 2 {
+            return Err(crate::CoreError::Invalid("stopped".into()));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(count(&f, TOMBSTONES), 16);
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM codemode_runs"), 4);
+    for n in 0..20 {
+        let found = lookup_in(&f, &format!("run-{n:04}"));
+        assert_eq!(matches!(found, Lookup::Pruned), n < 16, "{n}");
+    }
+    assert_eq!(sweep(f.rt.store(), now).unwrap().len(), 4);
+}
+
 #[test]
 fn deadline_pass_prunes_uncollected_late_results_after_seven_days() {
     let now = ENDED_AT + 7 * DAY_MS;
