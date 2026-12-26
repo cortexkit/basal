@@ -4,13 +4,14 @@ use serde_json::Value;
 use crate::manifest::Audience;
 
 use super::agent_names::one_line;
-use super::{Author, Fact, FlowDetails, RenderError, fact_text, templates, words};
+use super::{AgentNames, Author, Fact, FlowDetails, RenderError, fact_text, templates, words};
 
 pub(super) fn manifest_facts(
     raw: &Value,
     hash: &str,
     flow: Option<&FlowDetails<'_>>,
     ordinary_flow: bool,
+    names: &AgentNames,
     catalog_self_audience: Option<&str>,
 ) -> Result<Vec<Fact>, RenderError> {
     let mut facts = Vec::new();
@@ -30,10 +31,9 @@ pub(super) fn manifest_facts(
                 let name = name.map(one_line).filter(|name| !name.is_empty());
                 format!("Every Fonso in the workspace {}", name.unwrap_or(id))
             }
-            // The id already carries the Fonso's name if it has one.
             Audience::Agent { id } if ordinary_flow => match id.as_str() {
                 "$self" => "This Fonso".into(),
-                _ => id,
+                _ => names.label(&id),
             },
             Audience::Global {} => {
                 "every Fonso in every workspace (global); only with your explicit approval".into()
@@ -136,7 +136,7 @@ pub(super) fn manifest_facts(
     push(
         &mut facts,
         "Sends digests to",
-        fact_text::digests(raw.get("sinks")),
+        fact_text::digests(raw.get("sinks"), names),
     );
     for sink in raw["sinks"].as_array().into_iter().flatten() {
         if sink["kind"] == "notice" {
@@ -157,11 +157,17 @@ pub(super) fn manifest_facts(
         );
     }
     for (label, value) in [
-        ("Can set status for", fact_text::agents(raw.get("status"))),
-        ("Can claim", fact_text::claims(raw.get("claims"))),
-        ("Can read", fact_text::facts_access(raw.get("facts"))),
-        ("Can post to board", fact_text::board(raw.get("board"))),
-        ("Board reads", fact_text::board_reads(raw)),
+        (
+            "Can set status for",
+            fact_text::agents(raw.get("status"), names),
+        ),
+        ("Can claim", fact_text::claims(raw.get("claims"), names)),
+        ("Can read", fact_text::facts_access(raw.get("facts"), names)),
+        (
+            "Can post to board",
+            fact_text::board(raw.get("board"), names),
+        ),
+        ("Board reads", fact_text::board_reads(raw, names)),
     ] {
         push(&mut facts, label, value);
     }

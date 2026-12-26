@@ -701,11 +701,14 @@ fn facts_access_wording_names_the_targets_and_explains_the_text_limit() {
         ),
     ] {
         assert_eq!(
-            fact_text::facts_access(Some(&facts)).as_deref(),
+            fact_text::facts_access(Some(&facts), no_names()).as_deref(),
             Some(expected)
         );
     }
-    assert_eq!(fact_text::facts_access(Some(&json!({"targets":[]}))), None);
+    assert_eq!(
+        fact_text::facts_access(Some(&json!({"targets":[]})), no_names()),
+        None
+    );
 }
 
 #[test]
@@ -1816,7 +1819,15 @@ fn fonsos_that_could_be_mistaken_for_each_other_keep_their_id() {
         ("ag_4".into(), None),
         ("ag_5".into(), Some("$self".into())),
         ("ag_6".into(), Some("Basil".into())),
-        ("ag_7".into(), Some(String::new())),
+        ("ag_7".into(), Some("\u{200b}".into())),
+        // The label that the second name gets because the first is the same.
+        ("ag_8".into(), Some("Alba (ag_1)".into())),
+        ("ag_9".into(), Some("This Fonso".into())),
+        ("ag_10".into(), Some("A Fonso in its audience".into())),
+        ("ag_11".into(), Some("Cleo, waking it".into())),
+        ("ag_12".into(), Some("Dora".into())),
+        ("ag_13".into(), Some("do\u{200b}ra".into())),
+        ("ag_14".into(), Some("Edda (north)".into())),
     ]);
     for (id, expected) in [
         ("ag_1", "Alba (ag_1)"),
@@ -1826,6 +1837,13 @@ fn fonsos_that_could_be_mistaken_for_each_other_keep_their_id() {
         ("ag_5", "$self (ag_5)"),
         ("ag_6", "Basil"),
         ("ag_7", "ag_7"),
+        ("ag_8", "Alba (ag_1) (ag_8)"),
+        ("ag_9", "This Fonso (ag_9)"),
+        ("ag_10", "A Fonso in its audience (ag_10)"),
+        ("ag_11", "Cleo, waking it (ag_11)"),
+        ("ag_12", "Dora (ag_12)"),
+        ("ag_13", "do\u{200b}ra (ag_13)"),
+        ("ag_14", "Edda (north)"),
         // A name is not an id, so it is never matched against the registry.
         ("Basil", "Basil"),
     ] {
@@ -1836,6 +1854,123 @@ fn fonsos_that_could_be_mistaken_for_each_other_keep_their_id() {
     registry = registry.for_card(Author::Operator, [listed.as_str()].into_iter());
     assert_eq!(registry.label("ag_6"), "Basil (ag_6)");
     assert_eq!(registry.label("Basil"), "Basil");
+}
+
+#[test]
+fn the_verified_author_name_fills_in_for_one_that_the_registry_lacks() {
+    let registry = AgentNames::new([
+        ("ag_alba".into(), None),
+        ("ag_basil".into(), Some("Basil".into())),
+    ]);
+    let author = |agent_id, name| Author::Moved { agent_id, name };
+    let listed = json!({"status":["ag_alba","ag_basil"]}).to_string();
+    let card = registry.for_card(author("ag_alba", "Alba"), [listed.as_str()].into_iter());
+    assert_eq!(card.label("ag_alba"), "Alba");
+    // An author without a name is given by its id.
+    let card = registry.for_card(
+        author("ag_basil", "ag_basil"),
+        [listed.as_str()].into_iter(),
+    );
+    assert_eq!(card.label("ag_basil"), "Basil");
+}
+
+/// An update's `Notifies` rows for the change from one digest recipient to
+/// another, as `(before, after)`.
+fn recipient_change(registry: &AgentNames, from: &str, to: &str) -> (String, String) {
+    let prior = sinks_manifest(1, json!([{"agent":from,"digest_max":"wake"}]));
+    let next = sinks_manifest(2, json!([{"agent":to,"digest_max":"wake"}]));
+    let mut input = input(&next, &[]);
+    input.history = History {
+        has_earlier_version: true,
+        approved: Some(Version {
+            manifest_json: &prior,
+            script: SCRIPT,
+        }),
+    };
+    let details = FlowDetails {
+        agent_names: registry,
+        ..details()
+    };
+    let card = flow(&input, &details).unwrap();
+    let rows = card["comparison"]["rows"].as_array().unwrap();
+    let [removed, added] = rows.as_slice() else {
+        panic!("{from} to {to}: {rows:?}");
+    };
+    assert_eq!(removed["change"], "removed");
+    assert_eq!(added["change"], "added");
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    (text(&removed["before"]), text(&added["after"]))
+}
+
+#[test]
+fn an_update_shows_every_change_of_recipient_whatever_the_names_are() {
+    // The third is called what the first is shown as.
+    let registry = names(&[
+        ("ag_a", "Twin"),
+        ("ag_b", "Twin"),
+        ("ag_c", "Twin (ag_a)"),
+        ("ag_d", "$self"),
+        ("ag_e", "This Fonso"),
+        ("ag_f", "A Fonso in its audience"),
+        ("ag_g", "Gone"),
+    ]);
+    for (from, to, before, after) in [
+        ("ag_a", "ag_c", "Twin (ag_a)", "Twin (ag_a) (ag_c)"),
+        ("ag_c", "ag_a", "Twin (ag_a) (ag_c)", "Twin (ag_a)"),
+        ("ag_a", "ag_b", "Twin (ag_a)", "Twin (ag_b)"),
+        ("$self", "ag_d", "This Fonso", "$self (ag_d)"),
+        ("$self", "ag_e", "This Fonso", "This Fonso (ag_e)"),
+        (
+            "$audience",
+            "ag_f",
+            "A Fonso in its audience",
+            "A Fonso in its audience (ag_f)",
+        ),
+        // The approved version lists an id that nobody has any more.
+        ("Gone", "ag_g", "Gone", "Gone (ag_g)"),
+    ] {
+        assert_eq!(
+            recipient_change(&registry, from, to),
+            (
+                format!("{before}, waking it"),
+                format!("{after}, waking it")
+            )
+        );
+    }
+}
+
+/// The same recipients stay as they were while one that reads like them is added
+/// and another is dropped.
+#[test]
+fn an_update_keeps_overlapping_recipients_apart() {
+    let registry = names(&[("ag_a", "Twin"), ("ag_b", "Twin"), ("ag_c", "Twin (ag_a)")]);
+    let sinks = |agents: &[&str]| {
+        agents
+            .iter()
+            .map(|agent| json!({"agent":agent,"digest_max":"wake"}))
+            .collect::<Value>()
+    };
+    let prior = sinks_manifest(1, sinks(&["ag_a", "ag_b"]));
+    let next = sinks_manifest(2, sinks(&["ag_a", "ag_c"]));
+    let mut input = input(&next, &[]);
+    input.history = History {
+        has_earlier_version: true,
+        approved: Some(Version {
+            manifest_json: &prior,
+            script: SCRIPT,
+        }),
+    };
+    let details = FlowDetails {
+        agent_names: &registry,
+        ..details()
+    };
+    assert_eq!(
+        flow(&input, &details).unwrap()["comparison"]["rows"],
+        json!([
+            {"label":"Notifies","change":"removed","before":"Twin (ag_b), waking it"},
+            {"label":"Notifies","change":"added","after":"Twin (ag_a) (ag_c), waking it"}
+        ])
+    );
 }
 
 #[test]

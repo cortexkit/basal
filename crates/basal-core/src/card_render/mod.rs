@@ -536,14 +536,18 @@ fn prepare(
         .as_str()
         .filter(|text| !text.is_empty())
         .or_else(|| raw["purpose"].as_str().filter(|text| !text.is_empty()));
-    let shown = names.map(|names| names.label_agents(&raw));
-    let shown = shown.as_ref().unwrap_or(&raw);
-    let shown_prior = prior.as_ref().map(|(_, raw)| match names {
-        Some(names) => names.label_agents(raw),
-        None => raw.clone(),
-    });
+    let ordinary_flow = names.is_some();
+    let ids_only = AgentNames::default();
+    let names = names.unwrap_or(&ids_only);
     let mut presentation = Presentation {
-        facts: facts::manifest_facts(shown, &hash, flow, names.is_some(), catalog_self_audience)?,
+        facts: facts::manifest_facts(
+            &raw,
+            &hash,
+            flow,
+            ordinary_flow,
+            names,
+            catalog_self_audience,
+        )?,
         explanation: explanation.map(|text| Preview {
             label: "What it does",
             text: text.into(),
@@ -552,12 +556,15 @@ fn prepare(
     };
     structure::attach(
         &mut presentation,
-        shown,
+        &raw,
         version.script,
         update,
-        shown_prior.as_ref(),
-        history.approved.as_ref().map(|prior| prior.script),
+        prior
+            .as_ref()
+            .zip(history.approved.as_ref())
+            .map(|((_, raw), version)| (raw, version.script)),
         catalog,
+        names,
     );
     if catalog_install
         && let (Some(comparison), Some((prior, _))) = (&mut presentation.comparison, &prior)
@@ -572,14 +579,11 @@ fn prepare(
         .as_ref()
         .is_some_and(|(prior, _)| prior.state_epoch != manifest.state_epoch);
     if let Some(flow) = flow {
-        facts::observed(&mut presentation.facts, flow, names.is_some());
+        facts::observed(&mut presentation.facts, flow, ordinary_flow);
         if reset {
             facts::reset(&mut presentation.facts, raw["template"].is_object());
         }
-        let agents = flow
-            .deferred_digest_agents
-            .iter()
-            .map(|id| names.map_or_else(|| (*id).to_owned(), |names| names.label(id)));
+        let agents = flow.deferred_digest_agents.iter().map(|id| names.label(id));
         facts::delivery(&mut presentation.facts, agents);
     } else {
         if reset {

@@ -1,8 +1,8 @@
 //! The names an install card shows for the Fonsos that its manifest lists.
 //!
-//! Only the manifest members that hold an agent's id are read or replaced, and
-//! only on a copy that is used for the card's display text. The manifest bytes
-//! on the card, the code hash and every id beside them stay as installed.
+//! A name is looked up only when a line of the card is written. What a flow may
+//! do, and what an update changes, is worked out from the manifest's own ids, so
+//! no name can hide a change.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +13,26 @@ use super::{Author, structure::clean};
 /// The agent registry's names by stable id. An agent without a name is kept, so
 /// that another agent can't take its id as a name.
 #[derive(Clone, Default)]
-pub struct AgentNames(BTreeMap<String, Option<String>>);
+pub struct AgentNames(BTreeMap<String, Option<Name>>);
+
+#[derive(Clone)]
+struct Name {
+    text: String,
+    /// `text` reduced to what tells it apart from another name at a glance.
+    look: String,
+}
+
+/// How the card's own phrases begin that stand where a name can stand, such as
+/// "this Fonso" for `$self`.
+const PHRASES: [&str; 6] = [
+    "$",
+    "this fonso",
+    "a fonso",
+    "any fonso",
+    "every fonso",
+    "the room",
+];
+const WHOLE_PHRASES: [&str; 2] = ["you", "its owner"];
 
 impl AgentNames {
     /// `entries` pairs each agent's stable id with its registered name.
@@ -25,9 +44,16 @@ impl AgentNames {
         names
     }
 
+    /// The first name given for an id stays. A missing name never replaces one.
     fn add(&mut self, id: String, name: Option<&str>) {
-        let name = name.map(one_line).filter(|name| !name.is_empty());
-        self.0.entry(id).or_insert(name);
+        let known = self.0.entry(id).or_default();
+        if known.is_none() {
+            *known = name.and_then(|name| {
+                let text = one_line(name);
+                let look = look(&text);
+                (!look.is_empty()).then_some(Name { text, look })
+            });
+        }
     }
 
     /// Adds the author, whose name was verified when the card was requested, and
@@ -53,29 +79,32 @@ impl AgentNames {
     }
 
     /// The registered name of the agent with exactly this id, or else the id.
-    /// The id follows a name that could mean another agent too, or that looks
-    /// like one of the manifest's `$` placeholders.
+    /// The id follows a name that could be mistaken for another agent or for a
+    /// phrase of the card, so two agents never have the same label.
     pub(super) fn label(&self, id: &str) -> String {
         let Some(name) = self.0.get(id).and_then(Option::as_ref) else {
             return id.to_owned();
         };
-        let shared = name.starts_with('$')
-            || self.0.iter().any(|(other, other_name)| {
-                other != id && (other == name || other_name.as_ref() == Some(name))
-            });
-        if shared {
-            format!("{name} ({id})")
+        if self.ambiguous(id, &name.look) {
+            format!("{} ({id})", name.text)
         } else {
-            name.clone()
+            name.text.clone()
         }
     }
 
-    /// A copy of `manifest` for display, with each agent's label in place of its
-    /// id. `$self` and `$audience` keep their meaning.
-    pub(super) fn label_agents(&self, manifest: &Value) -> Value {
-        let mut shown = manifest.clone();
-        for_each_agent(&mut shown, &mut |id| *id = self.label(id));
-        shown
+    fn ambiguous(&self, id: &str, name: &str) -> bool {
+        PHRASES.iter().any(|phrase| name.starts_with(phrase))
+            || WHOLE_PHRASES.contains(&name)
+            // The card puts these between a name and what follows it.
+            || name.contains([',', ';'])
+            || self.0.iter().any(|(other, other_name)| {
+                let other_id = look(other);
+                other != id
+                    && (other_id == name
+                        // The label of another agent whose own name is shared.
+                        || name.ends_with(&format!("({other_id})"))
+                        || other_name.as_ref().is_some_and(|other| other.look == name))
+            })
     }
 }
 
@@ -87,44 +116,44 @@ pub(super) fn one_line(name: &str) -> String {
         .join(" ")
 }
 
-/// Adds to `ids` every agent that `manifest_json` lists by id. Text that isn't
-/// a manifest lists none.
-pub fn collect_agent_ids(manifest_json: &str, ids: &mut BTreeSet<String>) {
-    if let Ok(mut manifest) = serde_json::from_str(manifest_json) {
-        for_each_agent(&mut manifest, &mut |id| {
-            ids.insert(id.clone());
-        });
-    }
+/// Lower case and without characters that take no space on the screen.
+fn look(name: &str) -> String {
+    let unseen = |c: char| {
+        matches!(
+            c,
+            '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'
+        )
+    };
+    let seen: String = name.chars().filter(|&c| !unseen(c)).collect();
+    one_line(&seen).to_lowercase()
 }
 
-/// Visits every agent id in the manifest members that hold one, but not the
-/// `$` placeholders there.
-fn for_each_agent(manifest: &mut Value, visit: &mut impl FnMut(&mut String)) {
-    let mut visit = |agent: Option<&mut Value>| {
-        if let Some(Value::String(id)) = agent
-            && !id.starts_with('$')
-        {
-            visit(id);
+/// Adds to `ids` every agent that `manifest_json` lists by id, but not the `$`
+/// placeholders. Text that isn't a manifest lists none.
+pub fn collect_agent_ids(manifest_json: &str, ids: &mut BTreeSet<String>) {
+    let Ok(manifest) = serde_json::from_str::<Value>(manifest_json) else {
+        return;
+    };
+    let mut add = |agent: &Value| {
+        if let Some(id) = agent.as_str().filter(|id| !id.starts_with('$')) {
+            ids.insert(id.to_owned());
         }
     };
     if manifest["audience"]["kind"] == "agent" {
-        visit(manifest.pointer_mut("/audience/id"));
+        add(&manifest["audience"]["id"]);
     }
-    for list in ["/sinks", "/claims", "/board"] {
-        for grant in items(manifest.pointer_mut(list)) {
-            visit(grant.get_mut("agent"));
-            for agent in items(grant.get_mut("mentions")) {
-                visit(Some(agent));
-            }
+    for list in ["sinks", "claims", "board"] {
+        for grant in items(&manifest[list]) {
+            add(&grant["agent"]);
+            items(&grant["mentions"]).for_each(&mut add);
         }
     }
-    for list in ["/status", "/board_read", "/facts/targets"] {
-        for agent in items(manifest.pointer_mut(list)) {
-            visit(Some(agent));
-        }
+    for list in ["status", "board_read"] {
+        items(&manifest[list]).for_each(&mut add);
     }
+    items(&manifest["facts"]["targets"]).for_each(&mut add);
 }
 
-fn items(list: Option<&mut Value>) -> impl Iterator<Item = &mut Value> {
-    list.and_then(Value::as_array_mut).into_iter().flatten()
+fn items(list: &Value) -> impl Iterator<Item = &Value> {
+    list.as_array().into_iter().flatten()
 }
