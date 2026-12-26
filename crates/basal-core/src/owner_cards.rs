@@ -33,6 +33,10 @@ pub(crate) const UNSENT: &str =
 const WAITING_AFTER_MOVE: &str = "waiting_after_move";
 /// The most automations that one message names. It counts the rest.
 const MOST_FLOWS: usize = 20;
+/// The largest event body that prefrontal reads from the bus.
+const MOST_BYTES: usize = 4096;
+/// How much of a title prefrontal shows.
+const MOST_TITLE_CHARS: usize = 80;
 
 /// One automation in a message.
 #[derive(Serialize)]
@@ -48,7 +52,7 @@ struct Flow<'a> {
     package: Option<String>,
 }
 
-/// The body on the bus, with its members in this order.
+/// The body on the bus.
 #[derive(Serialize)]
 struct Message<'a> {
     /// Agent Coordination drops an id that it has seen, so it must name the
@@ -61,8 +65,24 @@ struct Message<'a> {
     more: usize,
 }
 
-fn queue(tx: &Transaction<'_>, message: &Message<'_>) -> Result<()> {
-    let body = serde_json::to_string(message).map_err(|e| CoreError::Invalid(e.to_string()))?;
+impl Message<'_> {
+    /// The canonical JSON, with sorted members, which is all that prefrontal
+    /// takes. A message that is too large names fewer automations and counts more.
+    fn body(&mut self) -> Result<String> {
+        loop {
+            let body = serde_json::to_value(&*self)
+                .map_err(|e| CoreError::Invalid(e.to_string()))?
+                .to_string();
+            if body.len() <= MOST_BYTES || self.flows.pop().is_none() {
+                return Ok(body);
+            }
+            self.more += 1;
+        }
+    }
+}
+
+fn queue(tx: &Transaction<'_>, message: &mut Message<'_>) -> Result<()> {
+    let body = message.body()?;
     tx.execute(
         "INSERT INTO outbox(at,kind,flow_id,body,bus_retry_at) VALUES (?1,?2,'',?3,?1)",
         params![message.at_ms, KIND, body],
@@ -94,9 +114,10 @@ fn waiting_after_move<'a>(
     let mut flows = Vec::new();
     for flow in arrival.waiting.iter().take(MOST_FLOWS) {
         let name = crate::display::stored_name(tx, &flow.flow_id, agent_name)?;
+        let title = name.as_deref().unwrap_or(&flow.flow_id);
         flows.push(Flow {
             flow_id: &flow.flow_id,
-            title: name.unwrap_or_else(|| flow.flow_id.clone()),
+            title: title.chars().take(MOST_TITLE_CHARS).collect(),
             reason: Some(&flow.reason.code),
             package: flow
                 .package
@@ -143,7 +164,7 @@ impl Runtime {
             if readable {
                 queue(
                     tx,
-                    &waiting_after_move(tx, &current, agent_name.as_deref(), now)?,
+                    &mut waiting_after_move(tx, &current, agent_name.as_deref(), now)?,
                 )?;
             }
             waiting::mark_told(tx, &current)?;
@@ -158,6 +179,41 @@ impl Runtime {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_that_is_too_large_names_fewer_automations() {
+        let ids: Vec<_> = (0..MOST_FLOWS)
+            .map(|n| format!("cortexkit--flow-github-repo-events_{n:016x}"))
+            .collect();
+        let mut message = Message {
+            notice_id: "agent:move:waiting_after_move".into(),
+            agent_id: "agent",
+            kind: WAITING_AFTER_MOVE,
+            at_ms: 1,
+            flows: ids
+                .iter()
+                .map(|id| Flow {
+                    flow_id: id,
+                    title: "é".repeat(MOST_TITLE_CHARS),
+                    reason: Some(PACKAGE_MISSING),
+                    package: Some("@cortexkit/flow-github-repo-events".into()),
+                })
+                .collect(),
+            more: 3,
+        };
+        let body = message.body().unwrap();
+        assert!(body.len() <= MOST_BYTES, "{}", body.len());
+        assert!(body.starts_with(r#"{"agent_id":"#), "sorted: {body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let named = body["flows"].as_array().unwrap().len();
+        assert!(named > 5 && named < MOST_FLOWS, "{named}");
+        assert_eq!(body["more"], MOST_FLOWS - named + 3);
     }
 }
 

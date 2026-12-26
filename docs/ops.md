@@ -1191,7 +1191,8 @@ A second kind of message tells an agent about approvals of its own automations t
 basal asked for without it. It leaves through the same outbox, on
 `ck.<account>.event.basal.flow_owner_cards.v1`, without a reader token, with
 `notice_id` as `Nats-Msg-Id` and the same retries. It is sent only if prefrontal
-provides `flow-owner-cards/v1`. The body has these members:
+provides `flow-owner-cards/v1`. The body is canonical JSON of at most 4,096 bytes,
+which is all that prefrontal reads, with these members:
 
 - `notice_id`: `<agent_id>:<occasion>:<kind>`. The same occasion always gives the
   same id.
@@ -1202,7 +1203,9 @@ provides `flow-owner-cards/v1`. The body has these members:
   can be added. With `package_missing` and `other_code`, `package` is the name in the
   Catalog of the package that has to be installed or updated here, such as
   `@cortexkit/flow-watch-file`. It is left out for a package that isn't from there.
-- `more`: how many automations are not named.
+  A `title` is cut after 80 characters.
+- `more`: how many automations are not named: those beyond 20, and those that don't
+  fit into the 4,096 bytes.
 
 So far `kind` is always `waiting_after_move`, and the occasion is the move's
 `cutId`: see [Moving an agent's flows](#moving-an-agents-flows-agent-datav1) for

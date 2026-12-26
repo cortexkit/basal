@@ -21,7 +21,9 @@ What a reader has to know:
 
 - `notice_id` is `<agent id>:<id of the move>:<kind>`. An id that was seen before
   is the same message again. Nothing more follows about the same move.
-- `flows` has at least one automation and at most 20.
+- The body is canonical JSON (sorted members) of at most 4,096 bytes.
+- `flows` has at most 20 automations, and fewer if they would make the body too large.
+  `more` counts all that aren't named. A `title` has at most 80 characters.
 - `reason` is one of `waits_for_card`, `waits_for_key`, `key_missing`, `declined`,
   `card_ended`, `not_ready`, `cant_run_here`, `settings_dont_fit`, `other_code`
   and `package_missing`. More can be added.
