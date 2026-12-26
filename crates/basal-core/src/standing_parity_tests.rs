@@ -4499,7 +4499,14 @@ fn serving_plans_do_not_read_work_tables() {
 #[test]
 fn unrelated_work_adds_no_sqlite_steps_to_warmed_serving_reads() {
     let mut c = connection();
-    with_fixture(&c, seed_serving_flows);
+    with_fixture(&c, |b| {
+        seed_serving_flows(b);
+        // Start with nonempty revocation indexes: an empty tree can skip a
+        // comparison even when both plans use the same point lookup.
+        seed_simple_template(b, "revoked");
+        b.revoke_instance("revoked", 1, "test");
+        b.revoke_id(&pin_id("revoked", 1));
+    });
     let steps = Arc::new(AtomicU64::new(0));
     let counted = steps.clone();
     c.progress_handler(
@@ -4511,7 +4518,7 @@ fn unrelated_work_adds_no_sqlite_steps_to_warmed_serving_reads() {
     )
     .unwrap();
     let measure = || {
-        SERVING_FLOWS.map(|(flow, _)| {
+        ["own", "package", "template", "copy", "revoked", "missing"].map(|flow| {
             [false, true].map(|_| {
                 SERVING_READERS.map(|read| {
                     steps.store(0, Ordering::Relaxed);
@@ -4534,6 +4541,21 @@ fn unrelated_work_adds_no_sqlite_steps_to_warmed_serving_reads() {
             b.history_run(&format!("settled-{n}"), "unrelated-copy", 1, true);
             b.history_run(&format!("open-{n}"), "unrelated-copy", 1, false);
             b.live_run(&format!("live-{n}"), "unrelated-copy", 1, Some(&pin));
+        }
+    });
+    assert_eq!(measure(), before);
+
+    // A scan of approvals or of the template and its pins costs nothing
+    // extra in the work-only case above. Grow those tables independently.
+    with_fixture(&c, |b| {
+        for n in 0..200 {
+            seed_simple_own(b, &format!("other-own-{n}"));
+            seed_simple_pkg(b, &format!("other-package-{n}"));
+            seed_simple_copy(b, &format!("other-copy-{n}"));
+            let id = format!("other-template-{n}");
+            seed_simple_template(b, &id);
+            b.revoke_id(&pin_id(&id, 1));
+            b.revoke_instance(&id, 1, "test");
         }
     });
     assert_eq!(measure(), before);
