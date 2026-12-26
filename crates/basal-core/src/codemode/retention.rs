@@ -42,10 +42,13 @@ const GROUP: usize = 16;
 const GROUP_BYTES: u64 = 1024 * 1024;
 
 /// About how much deleting a run's rows takes, without reading its texts. A
-/// stored call has a tool name, a key and a few numbers.
+/// stored call has a tool name, a key and a few numbers. Older builds also kept
+/// the model requests of a program, which go with it.
 const RUN_BYTES: &str = "octet_length(program) + octet_length(catalog) + octet_length(output) \
      + octet_length(warnings) + ifnull(octet_length(value), 0) \
-     + ifnull(octet_length(value_head), 0) + 256 * tool_call_count";
+     + ifnull(octet_length(value_head), 0) + 256 * tool_call_count \
+     + (SELECT ifnull(sum(octet_length(c.args)), 0) FROM classify_costs c \
+        WHERE c.kind = 'program' AND c.run_id = codemode_runs.run_id)";
 
 /// The candidate test, shared by the candidate scan and the re-check under the
 /// write transaction so the two can never disagree: `?1` is the cutoff. A
