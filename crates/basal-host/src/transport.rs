@@ -3758,11 +3758,12 @@ pub(crate) mod tests {
         let (release, paused) = tokio::sync::oneshot::channel();
         with_paused_open(Some((entered, paused)), |transport, _, calls, _| {
             let (finished, done) = std::sync::mpsc::sync_channel(1);
+            let reader = transport.clone();
             let read = std::thread::spawn(move || {
-                let reply = transport.management_with_timeout(
+                let reply = reader.management_with_timeout(
                     "entorhinal",
                     "agent.fleet_identity",
-                    json!({}),
+                    json!({"read":"blocked"}),
                     Duration::from_millis(250),
                 );
                 finished.send(reply).unwrap();
@@ -3772,20 +3773,32 @@ pub(crate) mod tests {
             release.send(()).unwrap();
             read.join().unwrap();
             opened.expect("the fleet read started opening its route");
-            // Either our outer deadline fires or the client's route deadline
-            // fires first. In the latter case the client knows it sent no read.
+            // The daemon saw the open and never answered it before the read
+            // ended. Either our deadline fired or the client abandoned the open.
             assert!(
-                matches!(&result, Ok(Err(WireError::TimedOut(_))))
-                    || matches!(&result, Ok(Err(WireError::NeverSent(message)))
-                        if message.contains("route.open reply deadline elapsed")),
+                matches!(
+                    &result,
+                    Ok(Err(WireError::TimedOut(_) | WireError::NeverSent(_)))
+                ),
                 "fleet identity read must time out before the daemon opens its route: {result:?}"
             );
-            assert!(
+            // Wait for a complete exchange on the same connection. Merely
+            // inspecting the queue while the daemon is paused proves nothing.
+            let after = json!({"read":"after"});
+            assert_eq!(
+                transport
+                    .management("entorhinal", "agent.fleet_identity", after.clone())
+                    .unwrap(),
+                after
+            );
+            let calls = calls.lock().unwrap();
+            assert_eq!(
                 calls
-                    .lock()
-                    .unwrap()
                     .iter()
-                    .all(|(_, body)| body["method"] != "agent.fleet_identity")
+                    .filter(|(_, body)| body["method"] == "agent.fleet_identity")
+                    .map(|(_, body)| &body["params"])
+                    .collect::<Vec<_>>(),
+                [&after]
             );
         });
     }
