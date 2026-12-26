@@ -372,6 +372,12 @@ lost, or when Approvals didn't confirm the card before its key approvals ended.
 old generation still returns its stored reply with the old card id. While the
 vault can't be reached at all, the same attempt waits and asks it again.
 
+A card with key approvals ends with them, after a day. While the copy still
+wants the version, Basal reserves the next attempt in the same commit, for a
+first use and for an update. So there is always exactly one open card, and the
+copy stays `pending`, with the new card id. No attempts pile up while the
+computer is off.
+
 With `require_covered: true`, a covered or already serving copy returns the
 same `ensured` reply it normally would, including its `seq` and any resolved
 settings in `params`. A previously consumed generation replays an `ensured`

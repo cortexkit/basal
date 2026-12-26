@@ -2932,6 +2932,50 @@ fn catalog_copy_expired_or_refused_attempt_gets_a_new_card_at_next_generation() 
 }
 
 #[test]
+fn catalog_copy_card_that_lapsed_is_asked_again_by_itself() {
+    // After its retention, Approvals keeps only the id of an expired card.
+    for tombstone in [false, true] {
+        let f = Fixture::new();
+        install_with_stored_secret(&f);
+        let host = Arc::new(RevokeHost::default());
+        let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+        let consent = Arc::new(CoreConsent::new(peer.clone()));
+        let f = reopen(f, consent.clone(), host.clone(), false);
+        let pending = ensure(&f.module, ensure_params(1)).unwrap();
+        let card = filed(&f.module, &pending);
+        let old = read_state(&f.module, card).1;
+        let expired = if tombstone {
+            json!({"elicitation_id":"card-1","state":"expired","settled_at":20_000})
+        } else {
+            peer.answer(1, None);
+            peer.answers.lock().unwrap().pop().unwrap()
+        };
+        let expire = || {
+            peer.answers.lock().unwrap().push(expired.clone());
+            consent.poll_once().unwrap();
+        };
+        expire();
+        assert_eq!(read_state(&f.module, card).0, "expired");
+        let new = open_card(&f.module);
+        assert_ne!(new, card);
+        wait_for(|| read_state(&f.module, &new).2);
+        assert_ne!(read_state(&f.module, &new).1, old);
+        assert_eq!(announced(&f.module), ("pending".into(), Some(new.clone())));
+
+        // The same answer again belongs to the card that is already closed.
+        expire();
+        assert_eq!(open_card(&f.module), new);
+        assert_eq!(count(&f.module, "catalog_copy_cards"), 2);
+        assert_eq!(peer.requests.lock().unwrap().len(), 2);
+        only_revokes(&f.module, &host, &[&old]);
+
+        peer.answer(2, Some("approve"));
+        consent.poll_once().unwrap();
+        assert_eq!(read_state(&f.module, &new).0, "approved");
+    }
+}
+
+#[test]
 fn catalog_copy_interrupted_update_refiles_without_an_ensure() {
     let f = Fixture::with_catalog_secrets();
     let mut v2 = manifest(2);

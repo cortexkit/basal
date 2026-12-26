@@ -332,7 +332,7 @@ pub(crate) fn expire_retained(
     };
     match card.state {
         CardState::Pending if card.waiting_on_keys() => {}
-        CardState::Pending => finish(tx, &card, "expired", None, now)?,
+        CardState::Pending => lapse(tx, &card, now)?,
         CardState::Superseded => {
             tx.execute(
                 "UPDATE catalog_copy_cards SET state='stale' WHERE card_id=?1",
@@ -369,6 +369,22 @@ fn replace_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
         [id],
     )?;
     finish_and_renew(tx, &card, "withdrawn", now)
+}
+
+/// A card waits for its answer without a deadline, except when it carries key
+/// approvals: the vault ends those after a day, and the card with them. The
+/// person hasn't decided anything by then, so ask again.
+fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
+    let had_statements: bool = tx.query_row(
+        "SELECT had_statements FROM catalog_copy_cards WHERE card_id=?1",
+        [&card.card_id],
+        |r| r.get(0),
+    )?;
+    if had_statements {
+        finish_and_renew(tx, card, "expired", now)
+    } else {
+        finish(tx, card, "expired", None, now)
+    }
 }
 
 /// End an attempt and, in the same commit, reserve the next one while the copy
@@ -591,7 +607,7 @@ impl Runtime {
                     }
                     finish(tx, &card, "declined", None, now)
                 }
-                InstallChoice::Expired => finish(tx, &card, "expired", None, now),
+                InstallChoice::Expired => lapse(tx, &card, now),
             }
         };
         if answer.choice == InstallChoice::Approved
