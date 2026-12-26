@@ -852,7 +852,10 @@ pub(crate) mod producer_alloc {
     use std::cell::Cell;
 
     struct Alloc;
-    std::thread_local! { static MAX: Cell<Option<usize>> = const { Cell::new(None) }; }
+    std::thread_local! {
+        static MAX: Cell<Option<usize>> = const { Cell::new(None) };
+        static TOTAL: Cell<usize> = const { Cell::new(0) };
+    }
     fn record(size: usize) {
         let _ = MAX.try_with(|max| {
             if let Some(old) = max.get() {
@@ -860,13 +863,18 @@ pub(crate) mod producer_alloc {
             }
         });
     }
+    fn add(size: usize) {
+        let _ = TOTAL.try_with(|total| total.set(total.get().wrapping_add(size)));
+    }
     unsafe impl GlobalAlloc for Alloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             record(layout.size());
+            add(layout.size());
             unsafe { System.alloc(layout) }
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             record(layout.size());
+            add(layout.size());
             unsafe { System.alloc_zeroed(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -874,6 +882,7 @@ pub(crate) mod producer_alloc {
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
             record(size);
+            add(size.saturating_sub(layout.size()));
             unsafe { System.realloc(ptr, layout, size) }
         }
     }
@@ -884,6 +893,14 @@ pub(crate) mod producer_alloc {
         MAX.with(|max| max.set(Some(0)));
         f();
         MAX.with(|max| max.replace(None).unwrap())
+    }
+
+    /// The bytes `f` allocates on this thread. Growing a buffer counts only what
+    /// it gains.
+    pub(crate) fn total(f: impl FnOnce()) -> usize {
+        let before = TOTAL.with(Cell::get);
+        f();
+        TOTAL.with(Cell::get).wrapping_sub(before)
     }
 }
 

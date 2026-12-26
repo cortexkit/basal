@@ -346,6 +346,100 @@ fn segment_format_crc_and_invalid_frames() {
     }
 }
 
+/// The encoder that wrote the logs already on disk. It built the payload, a copy
+/// for the checksum and the frame one after the other.
+fn frame_in_three_buffers<T: Serialize>(kind: u8, value: &T) -> Result<Vec<u8>> {
+    let payload = postcard::to_allocvec(value).unwrap();
+    let len = payload.len() + 1;
+    if len > format::MAX_RECORD {
+        return Err(Error::RecordTooLarge { bytes: len });
+    }
+    let mut covered = (len as u32).to_le_bytes().to_vec();
+    covered.push(kind);
+    covered.extend_from_slice(&payload);
+    let crc = format::crc32c(&covered);
+    let mut bytes = covered[..4].to_vec();
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes.extend_from_slice(&covered[4..]);
+    Ok(bytes)
+}
+
+fn facts_with_key(length: usize) -> Facts {
+    Facts {
+        key: "k".repeat(length),
+        ..Facts::committed()
+    }
+}
+
+#[test]
+fn frames_keep_their_bytes_at_every_size() {
+    let link = SegmentEnd {
+        lsn: Lsn {
+            sequence: 7,
+            offset: 1 << 40,
+        },
+        crc: u32::MAX,
+    };
+    assert_eq!(
+        format::frame(LINK, &link),
+        frame_in_three_buffers(LINK, &link)
+    );
+    assert_eq!(format::frame(SEAL, &()), frame_in_three_buffers(SEAL, &()));
+
+    // The longest key whose record is still accepted. The length of the key
+    // takes equally many bytes at both sizes.
+    let near = format::MAX_RECORD - 1024;
+    let short = frame_in_three_buffers(3, &facts_with_key(near)).unwrap();
+    let longest = near + format::MAX_RECORD + 8 - short.len();
+    for length in [0, 1, 200, 512 * 1024, near, longest] {
+        let facts = facts_with_key(length);
+        assert!(
+            format::frame(3, &facts) == frame_in_three_buffers(3, &facts),
+            "a key of {length} bytes"
+        );
+    }
+    assert_eq!(
+        format::frame(3, &facts_with_key(longest)).unwrap().len(),
+        format::MAX_RECORD + 8
+    );
+    let too_long = facts_with_key(longest + 1);
+    assert_eq!(
+        format::frame(3, &too_long),
+        Err(Error::RecordTooLarge {
+            bytes: format::MAX_RECORD + 1
+        })
+    );
+    assert_eq!(
+        format::frame(3, &too_long),
+        frame_in_three_buffers(3, &too_long)
+    );
+}
+
+#[test]
+fn a_frame_is_written_and_read_in_one_buffer() {
+    use crate::dry_run_text::producer_alloc::total;
+    const KEY: usize = 1024 * 1024;
+    let facts = facts_with_key(KEY);
+    let old = total(|| drop(frame_in_three_buffers(3, &facts)));
+    assert!(old > 3 * KEY, "the count misses copies: {old}");
+
+    let mut bytes = Vec::new();
+    let written = total(|| bytes = format::frame(3, &facts).unwrap());
+    assert!(written < KEY + 4096, "writing took {written} bytes");
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("frame");
+    fs::write(&path, &bytes).unwrap();
+    let mut file = File::open(&path).unwrap();
+    let mut frame = None;
+    let read = total(|| frame = format::read_frame(&mut file).unwrap());
+    assert!(read < KEY + 4096, "reading took {read} bytes");
+    let frame = frame.unwrap();
+    assert_eq!((frame.kind, frame.end), (3, bytes.len() as u64));
+    assert!(frame.payload == bytes[9..]);
+    assert!(format::decode::<Facts>(&frame.payload).unwrap() == facts);
+}
+
 #[test]
 fn torn_tail_below_each_durable_source_fails_closed() {
     for source in 0..3 {
