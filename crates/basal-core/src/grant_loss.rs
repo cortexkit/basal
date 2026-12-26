@@ -403,9 +403,10 @@ pub(crate) fn clear(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Turns a flow on again when another version starts to serve it, if a lost
-/// permission is all that keeps it off. The checks for a lost permission end
-/// when another version is approved, so after them nothing would end the pause.
+/// Turns a flow on again when another version starts to serve it, or when it is
+/// approved on the computer it moved to, if a lost permission is all that keeps
+/// it off. The checks for a lost permission end when another version is approved,
+/// and don't move, so after them nothing would end the pause.
 /// If the permission is still missing, the first refused call pauses the flow
 /// again. The flow stays off if a person stopped it, or answered "Keep
 /// disabled" about the loss.
@@ -426,14 +427,16 @@ pub(crate) fn resume_under_new_approval(tx: &Transaction, flow_id: &str, now: i6
 /// The flows that a lost permission keeps off although another version than the
 /// one that lost it serves now, and nothing checks for a permission of that one.
 /// If the checks were stopped instead of ended, the flow stays off. With
-/// `only_flow`, only that flow. Earlier builds stopped the whole flow when a run
-/// of a replaced version was refused, and kept the stop when a new version was
-/// approved. They ended the checks in both cases, so nothing would turn the flow
-/// on again. The flows of an agent that is being moved or is archived are left
-/// out, because their rows must not change.
+/// `only_flow`, only that flow, and with `only_agent`, only the flows of that
+/// agent. Earlier builds stopped the whole flow when a run of a replaced version
+/// was refused, and kept the stop when a new version was approved. They ended the
+/// checks in both cases, so nothing would turn the flow on again. The flows of an
+/// agent that is being moved or is archived are left out, because their rows must
+/// not change.
 fn stopped_for_a_replaced_version(
     conn: &Connection,
     only_flow: Option<&str>,
+    only_agent: Option<&str>,
 ) -> Result<Vec<String>> {
     // Starts from the losses, because there are far fewer of them than flows.
     Ok(conn
@@ -444,13 +447,20 @@ fn stopped_for_a_replaced_version(
                AND f.disabled_by IN (?1,?2) AND f.disabled_reason='grant_lost'
                AND f.agent_retirement IS NULL AND f.removed=0
                AND (?3 IS NULL OR l.flow_id=?3) AND {}
+               AND (?4 IS NULL OR EXISTS(SELECT 1 FROM agent_move_flow_agents a
+                   WHERE a.flow_id=l.flow_id AND a.agent_id=?4))
                AND NOT EXISTS(SELECT 1 FROM flow_grant_losses o WHERE o.flow_id=l.flow_id
                    AND (o.state='stopped' OR o.state='polling' AND o.version=f.approved_version))
              ORDER BY l.flow_id",
             crate::agent_move::not_held("l.flow_id")
         ))?
         .query_map(
-            params![install::BASAL_ACTOR, install::CORE_ACTOR, only_flow],
+            params![
+                install::BASAL_ACTOR,
+                install::CORE_ACTOR,
+                only_flow,
+                only_agent
+            ],
             |r| r.get(0),
         )?
         .collect::<rusqlite::Result<_>>()?)
@@ -458,9 +468,16 @@ fn stopped_for_a_replaced_version(
 
 /// Turns on the flows of [`stopped_for_a_replaced_version`]. If the permission is
 /// still missing, the first refused call stops the flow again, and that stop has
-/// checks that can end it. Returns whether there was such a flow.
-fn resume_replaced_versions(tx: &Transaction, only_flow: Option<&str>, now: i64) -> Result<bool> {
-    let flows = stopped_for_a_replaced_version(tx, only_flow)?;
+/// checks that can end it. Returns whether there was such a flow. The start does
+/// this for every agent without a hold, and the end of a hold for its agent, each
+/// time after [`keep_disabled`].
+pub(crate) fn resume_replaced_versions(
+    tx: &Transaction,
+    only_flow: Option<&str>,
+    only_agent: Option<&str>,
+    now: i64,
+) -> Result<bool> {
+    let flows = stopped_for_a_replaced_version(tx, only_flow, only_agent)?;
     for flow in &flows {
         match resume_under_new_approval(tx, flow, now) {
             // One flow with unreadable data must not keep Basal from starting, or
@@ -590,14 +607,14 @@ impl Runtime {
     pub(crate) fn resume_replaced_versions_after_update(&self) -> Result<()> {
         if self
             .store()
-            .read(|conn| stopped_for_a_replaced_version(conn, None))?
+            .read(|conn| stopped_for_a_replaced_version(conn, None, None))?
             .is_empty()
         {
             return Ok(());
         }
         let now = self.config.clock.now_ms();
         self.store()
-            .write(|tx| resume_replaced_versions(tx, None, now))?;
+            .write(|tx| resume_replaced_versions(tx, None, None, now))?;
         Ok(())
     }
 
@@ -663,7 +680,7 @@ impl Runtime {
                 if !eligible(tx, &loss)? {
                     tx.execute("UPDATE flow_grant_losses SET state='cleared',revision=revision+1 WHERE flow_id=?1 AND provider=?2 AND grant_key=?3", params![loss.flow_id,loss.provider,loss.grant])?;
                     crate::decisions::close_stale_grants(tx, &loss.flow_id, now)?;
-                    resumed |= resume_replaced_versions(tx, Some(&loss.flow_id), now)?;
+                    resumed |= resume_replaced_versions(tx, Some(&loss.flow_id), None, now)?;
                     continue;
                 }
                 if !loss.echoable || !loss.poll_due(now) { continue; }

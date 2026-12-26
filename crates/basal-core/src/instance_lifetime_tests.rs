@@ -515,6 +515,88 @@ fn a_start_begins_the_creation_run_that_an_earlier_builds_resume_left_out() {
     }
 }
 
+/// An instance that an earlier build switched on without its creation run.
+fn owes_its_creation(f: &TestRuntime) -> String {
+    store_template(f);
+    let flow = create(f)["flow_id"].as_str().unwrap().to_owned();
+    f.rt.uninstall_flow(&flow).unwrap();
+    assert_eq!(create(f)["paused"], true);
+    f.rt.store()
+        .write(|tx| {
+            crate::install::enable(tx, &flow, NOW)
+                .map_err(|error| crate::CoreError::Invalid(error.to_string()))
+        })
+        .unwrap();
+    assert_eq!(creations(f), ["created:1"]);
+    assert_eq!(owed(f), ["2"]);
+    flow
+}
+
+/// The start leaves the instances of a held agent alone.
+#[test]
+fn the_end_of_a_hold_begins_the_creation_run_that_a_start_left_out() {
+    let f = runtime();
+    owes_its_creation(&f);
+    sql(
+        &f,
+        "INSERT INTO agent_move_holds(agent_id,kind,cut_id,at) VALUES('BASAL','frozen','cut',1)",
+    );
+    let f = f.restart();
+    f.rt.agent_move_changed();
+    assert_eq!(creations(&f), ["created:1"], "the hold is still on");
+
+    f.rt.store()
+        .write(|tx| crate::agent_move::lift(tx, "BASAL", "cut", NOW))
+        .unwrap();
+    for _ in 0..2 {
+        f.rt.agent_move_changed();
+        assert_eq!(creations(&f), ["created:1", "created:2"]);
+        assert!(owed(&f).is_empty());
+        assert_eq!(f.rt.startable().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_start_writes_nothing_for_a_creation_run_that_cannot_start() {
+    let writes_of_a_start = |f: &TestRuntime| {
+        let writes = f.rt.store().write_transactions_for_test();
+        f.rt.start_owed_creations().unwrap();
+        f.rt.store().write_transactions_for_test() - writes
+    };
+    let f = runtime();
+    let flow = owes_its_creation(&f);
+    let full = format!(
+        "INSERT INTO rate_windows(flow_id,window_ms,window_start,runs) VALUES('{flow}',60000,{},60)
+         ON CONFLICT DO UPDATE SET runs=60",
+        crate::rate::window_start(NOW, 60_000)
+    );
+    for (keep_waiting, let_go) in [
+        (
+            "INSERT INTO meta(key,value) VALUES('draining','1')",
+            "DELETE FROM meta WHERE key='draining'",
+        ),
+        (full.as_str(), "UPDATE rate_windows SET runs=0"),
+    ] {
+        sql(&f, keep_waiting);
+        assert_eq!(writes_of_a_start(&f), 0, "{keep_waiting}");
+        assert_eq!(owed(&f), ["2"]);
+        sql(&f, let_go);
+    }
+    assert!(writes_of_a_start(&f) > 0);
+    assert_eq!(creations(&f), ["created:1", "created:2"]);
+    assert!(owed(&f).is_empty());
+
+    // The version that the instance runs now has no such run any more.
+    let f = runtime();
+    owes_its_creation(&f);
+    let trigger = serde_json::json!({"trigger":{"schedule":{"interval":"1h"}}});
+    store_version(&f, 2, trigger);
+    f.rt.instantiate("on-create", 2, "BASAL", &serde_json::json!({}), "1h")
+        .unwrap();
+    assert_eq!(owed(&f), ["2"]);
+    assert_eq!(writes_of_a_start(&f), 0);
+}
+
 #[test]
 fn a_resume_starts_no_creation_run_of_a_version_without_one() {
     let f = runtime();

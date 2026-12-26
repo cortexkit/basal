@@ -2199,9 +2199,10 @@ fn start_schedule(tx: &Transaction, flow_id: &str, since_ms: i64, now_ms: i64) -
 }
 
 /// A moved flow is approved here: put it back in the source's own enable
-/// state, with its schedule as [`start_schedule`] says. Nothing changes when
-/// the flow isn't waiting, or when someone else has disabled or enabled it
-/// since it arrived.
+/// state, with its schedule as [`start_schedule`] says. A pause for a lost
+/// permission ends instead, because the permission belongs to one computer and
+/// nothing would check for it here. Nothing changes when the flow isn't waiting,
+/// or when someone else has disabled or enabled it since it arrived.
 pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
     let waiting: Option<(String, i64)> = tx
         .query_row(
@@ -2252,6 +2253,12 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
                     .unwrap_or(now_ms)
             ],
         )?;
+        match crate::grant_loss::resume_under_new_approval(tx, flow_id, now_ms) {
+            // One flow with unreadable data must not fail the check of all the
+            // others.
+            Ok(()) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(true)
 }
@@ -2530,12 +2537,17 @@ impl crate::Runtime {
         Ok(released)
     }
 
-    /// Wakes the engine after a freeze lifts or moved flows arrive, so
-    /// waiting fires and queued events are admitted without delay. The
-    /// overview's watches read again too, because reopening an archived agent
-    /// gives its flows their actions back. So does the bus publisher, because
-    /// messages to the agent waited for the end of the freeze.
+    /// Starts the creation runs that a hold held back, and wakes the engine
+    /// after a freeze lifts or moved flows arrive, so waiting fires and queued
+    /// events are admitted without delay. The overview's watches read again
+    /// too, because reopening an archived agent gives its flows their actions
+    /// back. So does the bus publisher, because messages to the agent waited
+    /// for the end of the freeze.
     pub fn agent_move_changed(&self) {
+        if let Err(error) = self.start_owed_creations() {
+            // The move has already committed, and the next start tries again.
+            tracing::warn!(target: "agent_move", %error, "starting the first runs that waited for the end of a move or archive failed");
+        }
         self.shared.signal.bump();
         self.store().overview_changes().publish();
         self.store().overview_changes().publish_outbox();

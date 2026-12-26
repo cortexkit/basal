@@ -162,7 +162,8 @@ New issues, new pull requests, and comments by people wake the creating agent.
 Pushes, bot comments, and releases appear in the digest without waking it.
 Comment lines name the author and show GitHub's comment time in UTC, using the
 edit time for edited comments. If the flow saw the comment more than ten minutes
-later, it also shows when it saw it. If GitHub's comment time is unavailable,
+later, it also shows when it saw it, and the comment's date if that was on
+another day (UTC). If GitHub's comment time is unavailable,
 it shows only when the flow saw the comment. A first-line excerpt is included
 when available, except for excerpts containing only a hidden marker.
 

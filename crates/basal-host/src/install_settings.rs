@@ -146,7 +146,7 @@ fn settings_schema() -> Value {
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "persona":{"title":"Persona automations",
                     "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"allow",
-                    "description":"Whether you're asked before the automations a Fonso's persona names start, within a fixed limit. An automation that a persona from the Catalog brings is approved with the persona's installation.",
+                    "description":"Whether you're asked before the automations a Fonso's persona names start, within a fixed limit. An automation that a persona from the Catalog brings is approved with the persona's installation, unless it changes something outside Agent Coordination or needs more than the limit.",
                     "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
                     "x-ck-safety":{
                         "open":{"value":"allow","line":"Persona automations can start without asking you, up to a limit."},
@@ -391,7 +391,10 @@ mod tests {
             fields["persona"]["description"]
                 .as_str()
                 .unwrap()
-                .ends_with("is approved with the persona's installation.")
+                .ends_with(
+                    "is approved with the persona's installation, unless it changes something \
+                     outside Agent Coordination or needs more than the limit."
+                )
         );
         Schema::new(schema).expect("the pinned config schema accepts the safety bounds");
     }

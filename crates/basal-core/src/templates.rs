@@ -466,9 +466,16 @@ fn ensured_copy(
     let flow = crate::packages::instance_id(package, agent);
     // A copy that came with a move keeps its schedule until it is approved here.
     // Then the schedule decides which of the runs missed since the move are made
-    // up for.
+    // up for. A copy from the Catalog comes switched off and without a version,
+    // but with its values, until Agent Coordination asks for it here. That request
+    // stores the first reply on this computer.
     let moved: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_move_pending WHERE flow_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM agent_move_pending WHERE flow_id=?1)
+             OR EXISTS(SELECT 1 FROM catalog_copies c
+                 JOIN catalog_ensure_generations g USING(package,agent_id)
+                 WHERE c.flow_id=?1 AND c.intent='off' AND c.version IS NULL
+                   AND c.params IS NOT NULL AND c.removed_by IS NULL
+                   AND g.operation='ensure' AND g.reply IS NULL)",
         [&flow],
         |r| r.get(0),
     )?;
@@ -1407,6 +1414,10 @@ fn creation_admitted(conn: &rusqlite::Connection, flow: &str) -> crate::Result<b
     )?)
 }
 
+fn creation_failed(flow: &str, error: &crate::CoreError) {
+    tracing::warn!(flow_id = %flow, %error, "an automation is switched on, but its first run can't be started");
+}
+
 fn creation_refused(
     tx: &rusqlite::Transaction<'_>,
     flow: &str,
@@ -2112,7 +2123,7 @@ impl crate::Runtime {
     /// switches the flow on, so that the run comes before any that the schedule
     /// starts, and give the result to [`Self::creation_committed`] after the
     /// commit. If the run can't be admitted, the flow stays on, and the next
-    /// `flow.instantiate` or the next start of Basal tries again.
+    /// `flow.instantiate`, the next start of Basal or the end of a hold tries again.
     pub(crate) fn start_owed_creation(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -2127,7 +2138,7 @@ impl crate::Runtime {
         let admission = match self.owed_creation(tx, flow, now) {
             Ok(admission) => admission,
             Err(error) if crate::run_admission::fire_error(&error) => {
-                tracing::warn!(flow_id = %flow, %error, "an automation is switched on, but its first run can't be started");
+                creation_failed(flow, &error);
                 None
             }
             Err(error) => return Err(error),
@@ -2154,16 +2165,60 @@ impl crate::Runtime {
 
     /// Starts the creation run of each instance of [`owing_creation`]. A start
     /// does this once the runtime can take runs, and before the first pass of the
-    /// schedules.
-    pub(crate) fn start_owed_creations_after_update(&self) -> crate::Result<()> {
+    /// schedules. The end of a hold does it too, because until then the flows of
+    /// that agent are left out. It writes only for a run that can start.
+    pub(crate) fn start_owed_creations(&self) -> crate::Result<()> {
         let now = self.config().clock.now_ms();
-        for flow in self.store().read(|conn| owing_creation(conn, now))? {
+        let ready = self.store().read(|conn| {
+            let mut ready = Vec::new();
+            for flow in owing_creation(conn, now)? {
+                match self.creation_can_start(conn, &flow, now) {
+                    Ok(true) => ready.push(flow),
+                    Ok(false) => {}
+                    // One flow with unreadable data must not keep Basal from
+                    // starting.
+                    Err(error) if crate::run_admission::fire_error(&error) => {
+                        creation_failed(&flow, &error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(ready)
+        })?;
+        for flow in ready {
             let creation = self
                 .store()
                 .write(|tx| self.start_owed_creation(tx, &flow, now))?;
             self.creation_committed(creation.as_ref())?;
         }
         Ok(())
+    }
+
+    /// Whether [`Self::start_owed_creation`] would change anything for `flow`. It
+    /// asks the same conditions as the admission, but only reads.
+    fn creation_can_start(
+        &self,
+        conn: &rusqlite::Connection,
+        flow: &str,
+        now: i64,
+    ) -> crate::Result<bool> {
+        let Some(approved) = crate::install::approved(conn, flow)? else {
+            return Ok(false);
+        };
+        let manifest = Manifest::parse_stored(&approved.manifest)
+            .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+        if manifest.trigger.on_create != Some(true) {
+            return Ok(false);
+        }
+        // Then only the note that the run is missing is left to delete.
+        if creation_admitted(conn, flow)? {
+            return Ok(true);
+        }
+        let ctx = crate::admission::AdmitContext {
+            now_ms: now,
+            ..self.admit_context()?
+        };
+        crate::run_admission::admits_creation(conn, flow, &approved, &ctx)
     }
 
     /// Asks for the creation run of the current lifetime. `None` if the version

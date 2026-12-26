@@ -720,6 +720,30 @@ fn comment_timestamps_show_late_arrivals_and_edits() {
     }
 }
 
+/// News can be a week late. A time alone would read like one of last night.
+#[test]
+fn a_comment_of_another_day_names_its_day() {
+    for (written, byline) in [
+        ("2026-08-17T21:40:00Z", "2026-08-17 21:40Z (seen 12:02Z)"),
+        ("2026-08-19T23:59:59Z", "2026-08-19 23:59Z (seen 12:02Z)"),
+        ("2026-08-20T00:00:00Z", "00:00Z (seen 12:02Z)"),
+    ] {
+        let t = Test::new(REPO, false);
+        let mut late = sample(ISSUE_SAMPLE);
+        late["comment_created_at"] = json!(written);
+        late["comment_updated_at"] = json!(written);
+        t.run(ISSUE, REPO, late);
+        assert_eq!(
+            t.writes()[0]["item"]["body"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .nth(1),
+            Some(format!("New comment by elliot at {byline}: \"I can reproduce this.\"").as_str())
+        );
+    }
+}
+
 #[test]
 fn another_repos_notice_is_filtered_before_admission() {
     let t = Test::new("fixture-org/other", false);

@@ -40,6 +40,10 @@ const SETTINGS_WAIT: Duration = Duration::from_secs(5 * 60);
 /// that can follow it.
 const TELL_WAIT: Duration = Duration::from_secs(10 * 60);
 
+/// The longest pause between two looks while an agent hasn't been told about an
+/// arrival, because prefrontal can't read the message.
+const UNTOLD_MAX: Duration = Duration::from_secs(60 * 60);
+
 struct Retry {
     at: Instant,
     delay: Duration,
@@ -201,9 +205,11 @@ impl Looks {
                 }
             }
             // As long as nobody can read about the arrival, a start and each
-            // change of the daemon's list of modules lead here again.
+            // change of the daemon's list of modules lead here again. A wake can
+            // come before the shared copy of that list has the change, so the
+            // pause until the next look has an end of its own.
             if let Some(left) = filer.rt.tell_of_arrival(&arrival, readable)? {
-                let until = Instant::now() + Duration::from_millis(left);
+                let until = Instant::now() + Duration::from_millis(left).min(UNTOLD_MAX);
                 next = Some(next.map_or(until, |next: Instant| next.min(until)));
             }
         }

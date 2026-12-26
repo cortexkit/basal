@@ -884,6 +884,36 @@ fn a_flow_that_an_earlier_build_paused_for_a_replaced_version_goes_on() {
     assert_eq!(f.rt.grant_losses().unwrap()[0].state, "cleared");
 }
 
+/// The start leaves the flows of a held agent alone, so the end of the hold does
+/// the same for that agent.
+#[test]
+fn a_flow_paused_for_a_replaced_version_goes_on_when_a_hold_ends() {
+    for (state, goes_on) in [("cleared", true), ("stopped", false)] {
+        let f = paused_for_the_replaced_version(state);
+        f.rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO agent_move_holds(agent_id,kind,cut_id,at)
+                     VALUES('old-agent','frozen','cut',1),('other-agent','frozen','other',1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let enabled = || f.rt.flow("flow").unwrap().unwrap().enabled;
+        let lift = |agent: &str, cut: &str| {
+            f.rt.store()
+                .write(|tx| crate::agent_move::lift(tx, agent, cut, 1))
+                .unwrap();
+        };
+        f.rt.resume_replaced_versions_after_update().unwrap();
+        lift("other-agent", "other");
+        assert!(!enabled());
+        lift("old-agent", "cut");
+        assert_eq!(enabled(), goes_on, "{state}");
+    }
+}
+
 #[test]
 fn a_flow_that_something_else_keeps_off_stays_off_after_an_update() {
     for change in [

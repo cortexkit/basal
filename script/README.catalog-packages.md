@@ -46,7 +46,7 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 | `cortexkit--flow-watch-git` | 8 | 5.2.0 | `e48b5c5af26dae5f67ca1d96352b7692ee1d3541b70f03fe6a0d45d34eb9aaa9` |
 | `cortexkit--flow-watch-github` | 9 | 7.0.2 | `f3862cdee3242e082fe2200a30670e11861ebf440ff29ec83bcfe354ea26fe9b` |
 | `cortexkit--flow-review-findings` | 5 | 2.0.3 | `1f81dbe21f3c87afb45842bf582e54d650eea68b7a3f8456ea6faf57cb13020e` |
-| `cortexkit--flow-github-repo-events` | 8 | 5.2.1 | `cd6645778b5685771ca53ec761802a8edc98ae2ea7ad2c1f154bc261eb881a76` |
+| `cortexkit--flow-github-repo-events` | 8 | 5.2.1 | `68c74146a19f8aa5b48d9edb46493f12fdbbabc5027a244641cf57771964f4c6` |
 | `cortexkit--flow-github-ci-watch` | 5 | 3.0.2 | `eac1fe0a9663c48cc69b26ef0afaefacaa0103a5e9a61bafc2278fce64def01d` |
 | `cortexkit--flow-board-tidy` | 13 | 9.0.4 | `1266af7a5868b12a12685be78f96458944d7687af55eb85bd7fefebdbe3a1b62` |
 | `cortexkit--flow-daily-check-in` | 4 | 2.0.2 | `0c07b8f5e789f1eb0ea2e7c807e0c26fa6f89c05eccf8d816800ba2e966d45dc` |

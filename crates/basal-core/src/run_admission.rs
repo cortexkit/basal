@@ -65,6 +65,38 @@ pub(crate) fn creation_trigger(incarnation: i64) -> String {
     format!("created:{incarnation}")
 }
 
+/// Whether the creation run of `flow` would be admitted now under `approved`. It
+/// only reads, so it doesn't count against the limit of runs.
+pub(crate) fn admits_creation(
+    conn: &Connection,
+    flow: &str,
+    approved: &install::Approved,
+    ctx: &AdmitContext,
+) -> Result<bool> {
+    use crate::rate::{Take, run_fits};
+    let gate = admission::gate_with_slots(
+        conn,
+        flow,
+        Some(approved),
+        ctx,
+        || {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM live_runs WHERE flow_id=?1)",
+                [flow],
+                |r| r.get(0),
+            )?)
+        },
+        || {
+            Ok(if run_fits(conn, flow, ctx.now_ms, &ctx.rate)? {
+                Take::Allowed
+            } else {
+                Take::Refused { disabled: false }
+            })
+        },
+    )?;
+    Ok(gate.is_ok())
+}
+
 impl RunAdmission {
     /// Bind admission to the recovered log's published watermark.
     pub fn new_staged(

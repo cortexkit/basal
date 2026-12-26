@@ -256,6 +256,34 @@ fn a_generation_push_triggers_exactly_one_reread_and_feeds_change_subscribers() 
     assert_eq!(changes.load(Ordering::SeqCst), changes_before + 1);
 }
 
+/// A request can read a new catalog before the daemon's push about it arrives.
+/// The push then has a known generation and wakes nobody again, so the copy has
+/// to be there at the first wake.
+#[test]
+fn a_change_that_a_request_reads_first_wakes_after_the_shared_copy_has_it() {
+    let wire = wire(true);
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let seen = found.clone();
+    let transport = Arc::downgrade(&wire.transport);
+    wire.transport.on_catalog_change(Arc::new(move || {
+        let copy = transport
+            .upgrade()
+            .and_then(|transport| transport.cached_catalog_snapshot());
+        seen.lock()
+            .unwrap()
+            .push(copy.map(|snapshot| snapshot.generation));
+    }));
+    watching(&wire);
+    let first = wire.transport.catalog_changes.clone();
+    eventually("the first wake", || {
+        *first.generation.lock().unwrap() == Some(json!(1))
+    });
+
+    wire.daemon.generation.store(2, Ordering::SeqCst);
+    wire.transport.read_catalog_snapshot(false).unwrap();
+    assert_eq!(found.lock().unwrap().last(), Some(&Some(2)));
+}
+
 #[test]
 fn requests_between_pushes_make_no_catalog_reads() {
     let wire = wire(true);

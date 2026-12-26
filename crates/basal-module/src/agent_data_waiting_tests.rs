@@ -93,6 +93,21 @@ fn reasons(on: &Computer) -> Vec<String> {
     all
 }
 
+/// Waits until a card about `id` waits for the person, and approves it.
+fn approved_by_card(on: &Computer, id: &str) {
+    let waits = format!("{id}:waits_for_card");
+    wait_for("the card is filed", || reasons(on) == [waits.as_str()]);
+    let cards = on.consent.cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].flow_id, id);
+    assert!(
+        on.consent
+            .decide(&cards[0].card_id, CardDecision::Approve, "operator")
+    );
+    assert!(reasons(on).is_empty());
+    assert_eq!(flow_state(on, id), "enabled:-:1");
+}
+
 fn flow_state(on: &Computer, id: &str) -> String {
     on.sql(&format!(
         "SELECT state||':'||COALESCE(disabled_by,'-')||':'||COALESCE(approved_version,'-') FROM flows WHERE flow_id='{id}'"
@@ -305,9 +320,9 @@ fn a_moved_flow_whose_folder_is_missing_says_so_and_goes_on_once_it_is_there() {
     assert!(why.contains(&expected), "{why}");
     assert!(b.consent.cards().is_empty());
 
+    // The settings can't waive the card of a flow that reads files.
     std::fs::create_dir(&folder).unwrap();
-    wait_for("the flow is approved", || reasons(&b).is_empty());
-    assert_eq!(flow_state(&b, "own-notes"), "enabled:-:1");
+    approved_by_card(&b, "own-notes");
 }
 
 /// A module that isn't there can be on its way, so nothing is wrong with the flow.
@@ -348,10 +363,25 @@ fn a_moved_flow_names_the_module_that_is_missing_and_goes_on_once_it_is_there() 
     });
 
     b.catalog.set_module_missing("plexus", false);
-    std::fs::create_dir(&folder).unwrap();
-    wait_for("all three are approved", || reasons(&b).is_empty());
-    pass(&b, Duration::ZERO);
+    wait_for("two are approved by the settings", || {
+        reasons(&b) == ["own-notes:cant_run_here"]
+    });
+    assert!(b.consent.cards().is_empty());
     assert!(messages(&b).is_empty());
+    // The settings can't waive the card of a flow that reads files, so the Fonso
+    // hears about this one.
+    std::fs::create_dir(&folder).unwrap();
+    wait_for("the card is filed", || {
+        reasons(&b) == ["own-notes:waits_for_card"]
+    });
+    wait_for("the message is queued", || !messages(&b).is_empty());
+    let told = messages(&b);
+    assert_eq!(told.len(), 1);
+    assert_eq!(
+        told[0]["flows"],
+        json!([{"flow_id":"own-notes","title":"own-notes","reason":"waits_for_card"}])
+    );
+    approved_by_card(&b, "own-notes");
 }
 
 #[test]
@@ -583,6 +613,11 @@ fn a_message_goes_out_when_prefrontal_is_updated_later() {
     // The ten minutes are over, and nobody can read the message.
     let next = pass(&b, Duration::ZERO).unwrap();
     assert!(next > Instant::now() + TEN_MINUTES, "it stays untold");
+    // The wake for a change of the list can come before the change can be read.
+    assert!(
+        next <= Instant::now() + Duration::from_secs(60 * 60),
+        "it looks again within an hour"
+    );
     assert!(messages(&b).is_empty());
     assert_eq!(b.module.rt.untold_arrivals().unwrap().len(), 1);
 
