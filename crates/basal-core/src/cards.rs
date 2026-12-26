@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 pub use crate::catalog_copy_cards::supersede_catalog_attempt;
 use crate::error::{CoreError, Result};
 use crate::install::{self, InstallError};
+use crate::owner_cards::CardOutcome;
 use crate::runtime::Runtime;
 use crate::schedule::SchedulerConfig;
 use crate::secret_install_wait::{self, AnswerPhase};
@@ -1117,7 +1118,8 @@ pub(crate) fn current_card_attempt(conn: &Connection, attempt: &FilingAttempt) -
 }
 
 /// End an open attempt without an approval: declined, expired, refused,
-/// withdrawn or superseded. The author isn't told; `flow.list` shows the state.
+/// withdrawn or superseded. This tells nobody: a caller that ends the card of a
+/// Fonso's own automation for good does that (see [`crate::owner_cards`]).
 pub(crate) fn finish_attempt(
     tx: &Transaction<'_>,
     kind: InstallKind,
@@ -1428,7 +1430,15 @@ impl Runtime {
             Default::default()
         };
         let resolved = crate::grant_loss::resolve_agents(self.catalog(), &targets);
+        // An answer that was applied before tells nobody anything new.
+        let teller = (answer.kind == InstallKind::Flow && initial.state == CardState::Pending)
+            .then(|| self.card_teller(&initial))
+            .flatten();
         let (matched, changed, approved) = self.store().write(|tx| {
+            let tell = |card: &CardRecord, outcome| match &teller {
+                Some(teller) => teller.tell(tx, card, outcome, now),
+                None => Ok(()),
+            };
             let Some(card) = matched_card(tx, provider, answer)? else { return Ok((false, false, false)); };
             if !phase.applies_to(&card) { return Ok((true, false, false)); }
             let Some((binding, require_presence)) = matched_open_attempt(tx, provider, answer, &card)? else { return Ok((true, false, false)); };
@@ -1439,15 +1449,21 @@ impl Runtime {
             if let Some(reason) = phase.decline_reason() {
                 secret_install_wait::set_reason(tx, answer.kind, &card, reason)?;
                 finish_attempt(tx, answer.kind, &card, "declined", None, now)?;
+                tell(&card, CardOutcome::KeyMissing)?;
                 return Ok((true, true, false));
             }
             if answer.choice != InstallChoice::Approved {
                 if answer.kind == InstallKind::Flow && answer.choice == InstallChoice::Expired {
-                    crate::flow_card_renewal::lapse(tx, &card, now)?;
+                    if crate::flow_card_renewal::lapse(tx, &card, now)? {
+                        tell(&card, CardOutcome::Ended)?;
+                    }
                     return Ok((true, true, false));
                 }
                 let state = if answer.choice == InstallChoice::Declined { "declined" } else { "expired" };
                 finish_attempt(tx, answer.kind, &card, state, None, now)?;
+                if answer.choice == InstallChoice::Declined {
+                    tell(&card, CardOutcome::Declined)?;
+                }
                 return Ok((true, true, false));
             }
             if require_presence && !answer.presence_verified {
@@ -1478,6 +1494,7 @@ impl Runtime {
             }
             tx.execute(&format!("UPDATE {table} SET state='approved',decided_by='basal',decided_at=?3,sending=0,send_result='filed',request_id=?4 WHERE {key}=?1 AND version=?2"),
                 params![card.flow_id,card.version,now,answer.elicitation_id])?;
+            tell(&card, CardOutcome::Approved)?;
             Ok((true, true, true))
         })?;
         if changed {

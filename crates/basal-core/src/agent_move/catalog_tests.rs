@@ -596,6 +596,35 @@ fn a_copy_that_a_person_kept_disabled_stays_off_after_a_move() {
     assert_eq!(count(rt, active), 1);
 }
 
+/// Those messages are about automations that the agent wrote itself.
+#[test]
+fn an_answer_about_a_copy_from_the_catalog_is_no_message_about_cards() {
+    for choice in [InstallChoice::Declined, InstallChoice::Approved] {
+        let host = basal_host::mock::MockHost::new();
+        host.provide_core_capability("flow-owner-cards/v1");
+        let f = TestRuntime::with_host(std::sync::Arc::new(host));
+        f.catalog.add_agent(AGENT);
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        let card = pending(rt, 1);
+        answer(rt, &filed(rt, &card, choice, false));
+        assert_eq!(
+            count(
+                rt,
+                "SELECT count(*) FROM catalog_copy_cards WHERE state='pending'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                rt,
+                "SELECT count(*) FROM outbox WHERE kind='flow.owner_cards'"
+            ),
+            0
+        );
+    }
+}
+
 #[test]
 fn first_use_after_move_targets_the_wider_local_version_and_honors_the_answer() {
     let source = runtime();

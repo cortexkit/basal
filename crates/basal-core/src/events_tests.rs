@@ -25,6 +25,9 @@ struct Source {
     readiness_refusal: Mutex<Option<basal_host::flow_refusal::FlowRefusal>>,
     /// Whether core reads the messages of `owner_cards`.
     reads_owner_cards: AtomicBool,
+    /// What the vault answers about the keys of an install. Without it, no vault
+    /// tracks them.
+    key_status: Mutex<Option<serde_json::Value>>,
 }
 impl Host for Source {
     fn supports_core_capability(&self, capability: &str) -> bool {
@@ -32,6 +35,19 @@ impl Host for Source {
     }
     fn core_capability_at_hand(&self, capability: &str) -> bool {
         self.supports_core_capability(capability)
+    }
+    fn supports_flow_install_status(
+        &self,
+    ) -> std::result::Result<bool, basal_host::transport::WireError> {
+        Ok(self.key_status.lock().unwrap().is_some())
+    }
+    fn flow_install_key_status(
+        &self,
+        _: &basal_host::flow_install_keys::Identity,
+    ) -> std::result::Result<basal_host::flow_install_keys::Status, basal_host::transport::WireError>
+    {
+        let status = self.key_status.lock().unwrap().clone().unwrap();
+        Ok(serde_json::from_value(status).unwrap())
     }
     fn classify(&self, _: &CallKind) -> CallClass {
         CallClass::Query
@@ -81,6 +97,7 @@ impl Fixture {
             on_call: Mutex::new(None),
             readiness_refusal: Mutex::new(None),
             reads_owner_cards: AtomicBool::new(false),
+            key_status: Mutex::new(None),
         });
         let catalog = MockCatalog::new();
         catalog.set_event(

@@ -136,7 +136,7 @@ impl Runtime {
     pub fn next_bus_event_at(&self) -> Result<Option<i64>> {
         let now = self.config().clock.now_ms();
         let next: Option<i64> = self.store().read(|c| {
-            let (eligible, cards) = (publishable(), owner_cards::UNSENT);
+            let (eligible, cards) = (publishable(), owner_cards::sendable());
             let mut stmt = c.prepare_cached(&format!(
                 "SELECT MIN(at) FROM (SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {eligible} \
                  UNION ALL SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {cards} \
@@ -158,7 +158,7 @@ impl Runtime {
     pub fn pending_bus_events(&self, limit: usize) -> Result<Vec<BusEvent>> {
         let now = self.config().clock.now_ms();
         let rows = self.store().read(|c| {
-            let (eligible, cards) = (publishable(), owner_cards::UNSENT);
+            let (eligible, cards) = (publishable(), owner_cards::sendable());
             let mut stmt = c.prepare_cached(&format!(
                 "SELECT seq,kind,recipient,body,bus_retry_at FROM outbox WHERE {eligible} \
                  AND (bus_retry_at<=?1 OR bus_retry_at>?3) \

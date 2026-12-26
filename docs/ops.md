@@ -1224,8 +1224,8 @@ install card status and operator decision cards remain authoritative.
 
 ### Messages about cards (`flow.owner_cards`)
 
-A second kind of message tells an agent about approvals of its own automations that
-basal asked for without it. It leaves through the same outbox, on
+A second kind of message tells an agent about the approvals of its own automations.
+It leaves through the same outbox, on
 `ck.<account>.event.basal.flow_owner_cards.v1`, without a reader token, with
 `notice_id` as `Nats-Msg-Id` and the same retries. It is sent only if prefrontal
 provides `flow-owner-cards/v1`. The body is canonical JSON of at most 4,096 bytes,
@@ -1240,13 +1240,45 @@ which is all that prefrontal reads, with these members:
   can be added. With `package_missing` and `other_code`, `package` is the name in the
   Catalog of the package that has to be installed or updated here, such as
   `@cortexkit/flow-watch-file`. It is left out for a package that isn't from there.
+  `paused` comes only with `approved`.
   A `title` is cut after 80 characters.
 - `more`: how many automations are not named: those beyond 20, and those that don't
   fit into the 4,096 bytes.
 
-So far `kind` is always `waiting_after_move`, and the occasion is the move's
+With the `kind` `waiting_after_move`, the occasion is the move's
 `cutId`: see [Moving an agent's flows](#moving-an-agents-flows-agent-datav1) for
-when it is sent and for the codes. When the broker has a message, its row gets
+when it is sent and for the codes. The other three kinds say what became of one
+approval card. `flows` then has only that automation, and the occasion is the
+`install_id` of the card's attempt, so a later card of the same version has a
+message of its own:
+
+- `approved`: the person approved the card, and the version serves. If the flow is
+  disabled at that moment, `reason` is `paused`: the version runs once the flow is
+  resumed. If the vault still has to grant keys, the message comes only once it has.
+- `declined`: the person declined the card. `reason` is `key_missing` if the person
+  approved it but the vault didn't grant a key.
+- `card_ended`: the card ended without an answer, and basal doesn't ask again by
+  itself. While a card with `secrets` is being renewed, nothing is sent. If the
+  renewal ends because the vault refuses the key for good, the message comes then.
+
+**Whether a message wakes the agent is decided by the reader, by `kind`. These three
+don't wake: they ride along the next time the agent is awake for something else,** and
+the reader drops them after a week.
+
+They are sent only about a version that the agent installed with `flow.install`, or
+that came along with a move and was asked for again here. Packages, Catalog copies and
+template instances have none, and neither has a version that the operator installed,
+also if it was in the agent's name. Nothing is sent about an approval by the settings,
+which the reply to the install already reports, or about a card that was withdrawn or that
+a newer version replaced. The message is queued in the transaction that ends the
+card, so there is at most one for each card. If prefrontal doesn't provide
+the capability at that moment, the agent isn't told about this card later either.
+
+While a move is being prepared, messages to its agent wait. If the move is given up,
+or if the agent is archived, they go out then. If the agent moves away, they aren't
+sent any more, because the next computer asks for its own approvals.
+
+When the broker has a message, its row gets
 `delivered_at` besides `bus_published_at`, because an earlier build that opens this
 store goes by the first. Samples are in
 [`test-vectors/flow-owner-cards-v1-pretag`](../test-vectors/flow-owner-cards-v1-pretag/README.md).
