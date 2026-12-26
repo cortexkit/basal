@@ -56,7 +56,15 @@ pub trait Services: CloseDriver + Send + Sync + 'static {
     /// install status. Deferred and revoked answers must not activate a worker.
     fn install(&self, run: &LiveRun) -> Result<Gate>;
     /// Runs without the actor on a view copied under it (see [`PrepareView`]).
-    fn prepare(&self, run: &LiveRun, call: &HostCall, view: &PrepareView) -> Result<Prepared>;
+    /// `budgets` are the driver's, which stay the same while the run lives. What
+    /// is left of them is read again for each call.
+    fn prepare(
+        &self,
+        run: &LiveRun,
+        call: &HostCall,
+        view: &PrepareView,
+        budgets: &Budgets,
+    ) -> Result<Prepared>;
     fn dispatch(&self, run: &LiveRun, intent: &Intent) -> Result<Reply>;
     /// Register dispatch work with the runtime's thread owner, including sends
     /// whose sibling has already ended the activation with a crash or error.
@@ -603,6 +611,11 @@ impl Activation {
         self.issue_inner(call, true)
     }
 
+    fn prepare(&self, call: &HostCall, view: &PrepareView) -> Result<Prepared> {
+        let services = &self.driver.services;
+        services.prepare(&self.live, call, view, &self.driver.budgets)
+    }
+
     fn issue_inner(&self, call: HostCall, refuse_budgets: bool) -> Result<Issued> {
         if call.kind.is_sleep()
             || call.kind.is_shell()
@@ -625,7 +638,7 @@ impl Activation {
             }
             Ok(PrepareView::of(state, records.summary(), &call))
         })??;
-        let prepared = self.driver.services.prepare(&self.live, &call, &view)?;
+        let prepared = self.prepare(&call, &view)?;
         let prepared = match prepared {
             Prepared::Kv(limits) => {
                 local::prepare(&self.driver.store, &self.live, &view, &call, limits)?
@@ -1086,7 +1099,7 @@ impl Activation {
                 let view = self.with_records(|records| {
                     PrepareView::of(records.state(), records.summary(), &call)
                 })?;
-                let prepared = match self.driver.services.prepare(&self.live, &call, &view)? {
+                let prepared = match self.prepare(&call, &view)? {
                     Prepared::Kv(limits) => {
                         local::prepare(&self.driver.store, &self.live, &view, &call, limits)?
                     }

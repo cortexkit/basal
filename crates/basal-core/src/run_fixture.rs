@@ -376,7 +376,13 @@ impl Runtime {
             audit_actor: None,
             pinned: Default::default(),
         };
-        crate::run_driver::Services::prepare(&services, &live, call, &view)
+        let budgets = self
+            .shared
+            .staged_hosts
+            .as_ref()
+            .expect("recovered registry")
+            .budgets_for(id)?;
+        crate::run_driver::Services::prepare(&services, &live, call, &view, &budgets)
     }
     /// Recover and send only calls whose durable identities authorize a retry.
     pub fn fixture_dispatch_pending(&self, id: &str) -> Result<()> {

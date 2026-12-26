@@ -157,7 +157,13 @@ impl Services for Service {
         lock_order::assert_lock_free();
         Ok(self.gate.lock().unwrap().clone())
     }
-    fn prepare(&self, _: &LiveRun, call: &HostCall, _: &PrepareView) -> Result<Prepared> {
+    fn prepare(
+        &self,
+        _: &LiveRun,
+        call: &HostCall,
+        _: &PrepareView,
+        _: &Budgets,
+    ) -> Result<Prepared> {
         lock_order::assert_lock_free();
         if crate::kv::is_kv(&call.kind) {
             return Ok(Prepared::Kv(crate::kv::KvLimits::default()));
