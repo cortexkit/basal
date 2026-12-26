@@ -1076,6 +1076,56 @@ async fn real_route_running_held_reply_uses_bind_capabilities_and_retains_final_
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The time in which a caller hears that its program still runs counts from the
+/// call, so it can end while core has not opened the program's scope yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_is_answered_in_time_while_its_program_is_still_being_set_up() {
+    let root = common::scratch("answer-during-setup");
+    let subject = Subject {
+        foreground: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    let live = subject.spawn(&root).await.unwrap();
+    let route = content_route(&subject, &live, principals().stamp("reserved:broca")).await;
+    live.core.scopes.hold_next_open();
+    let reply = tokio::time::timeout(
+        HARNESS_WAIT,
+        response(
+            &route,
+            json!({"name":"codemode","arguments":{"code":"return 42;"},"call_key":"setup"}),
+        ),
+    )
+    .await;
+    // Core parks this open until it is released below.
+    let core = live.core.clone();
+    tokio::task::spawn_blocking(move || core.scopes.await_held())
+        .await
+        .unwrap();
+    live.core.scopes.release();
+    let reply = reply.expect("the reply waited for core to open the scope");
+    assert_eq!(reply["structuredContent"]["status"], "running", "{reply}");
+
+    // The program goes on, and its result is owed like any other late one.
+    let deadline = tokio::time::Instant::now() + HARNESS_WAIT;
+    let entry = loop {
+        let page = response(
+            &route,
+            json!({"name":"late_results","arguments":{"since":null}}),
+        )
+        .await;
+        if let Some(entry) = page["entries"].as_array().unwrap().first() {
+            break entry.clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no late result");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(entry["call_key"], "setup");
+    assert_eq!(entry["result"]["structuredContent"]["value"], 42, "{entry}");
+    drop((route, live));
+    subject.join_stopped().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 async fn response(route: &Route, body: Value) -> Value {
     let exchange = route.request(body).await.unwrap();
     match cortexkit_role_tool_provider_conformance::single_terminal(&exchange).unwrap() {

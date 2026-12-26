@@ -253,6 +253,9 @@ accounting fields, not a separate CPU or token measurement.
 
 A keyed call that exceeds the 25-second foreground wait returns an interim content
 result with `structuredContent: {"status": "running", "run_id": "codemode:..."}`.
+The 25 seconds count from the receipt of the call, so waiting for a free slot and
+setting the program up are part of them. The reply never comes before the program
+is stored.
 On a route that declared both `tool-result/v1` and `held-reply/v1`, it also carries
 `held: {"reason": "running"}` so the custodian retrieves the final answer through
 `late_results`. When person-held calls have provider reasons, basal instead mirrors

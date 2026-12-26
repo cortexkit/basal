@@ -133,6 +133,7 @@ impl Module {
         request: cortexkit_role_tool_provider::call::ToolCallRequest,
         foreground: Duration,
     ) -> Result<serde_json::Value, subc_protocol::ErrorBody> {
+        let received = std::time::Instant::now();
         crate::tool::check_call_mode(&request.name, &context.call_mode)?;
         if request.name == "flow" {
             return self.flow_tool(context, &request);
@@ -146,7 +147,7 @@ impl Module {
         let keyed = request.call_key.is_some();
         let id = self.codemode.begin(context, &request)?;
         let timeout = if keyed {
-            foreground
+            foreground.saturating_sub(received.elapsed())
         } else {
             Duration::from_secs(42 * 60)
         };

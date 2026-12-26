@@ -843,6 +843,12 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Tells everyone who waits for run `id` that admission stored its end, for
+    /// example because core refused its scope. Such a run never had a driver.
+    pub fn ended_in_admission(&self, id: &str) -> Result<()> {
+        announce_end(&self.0, id)
+    }
+
     // Construction is the only production caller: there can be no live driver
     // yet. There is deliberately no call recovery or re-send, even for queries.
     fn recover(&self) -> Result<()> {
@@ -3327,6 +3333,11 @@ fn store_end(
         tracing::error!(run_id = %id, %error, "a program's last calls could not be recorded");
         end(None)?;
     }
+    announce_end(shared, id)
+}
+
+/// Tells everyone who waits for a run that its end is stored.
+fn announce_end(shared: &Shared, id: &str) -> Result<()> {
     // Clone the hook out of its lock before calling it, so no other run waits
     // for this one's hook.
     let hook = shared.terminal_hook.lock().unwrap().clone();

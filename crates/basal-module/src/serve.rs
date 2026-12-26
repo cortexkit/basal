@@ -558,20 +558,57 @@ impl BasalHandler {
         let mut abort_admission = module.codemode.admission_cancellation();
         let abandoned = abort_admission.flag();
         let codemode = module.codemode.clone();
-        let mut start = tokio::task::spawn_blocking(move || {
-            codemode.begin_guarded(&context, &request, || {
-                cancellation.is_cancelled() || abandoned.load(std::sync::atomic::Ordering::Acquire)
-            })
+        // The caller hears within this time whether its program still runs. The
+        // time counts from the receipt of the call, because waiting for a slot
+        // and asking the providers for their tools can take most of it.
+        let deadline = tokio::time::Instant::from_std(start + self.tool_foreground);
+        let (tell_stored, stored) = tokio::sync::oneshot::channel();
+        let tell_stored = Mutex::new(Some(tell_stored));
+        // Set once the program goes on without this request.
+        let detached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let on_its_own = detached.clone();
+        let mut starting = tokio::task::spawn_blocking(move || {
+            use std::sync::atomic::Ordering::Acquire;
+            codemode.begin_watched(
+                &context,
+                &request,
+                || {
+                    abandoned.load(Acquire)
+                        || (cancellation.is_cancelled() && !on_its_own.load(Acquire))
+                },
+                |invocation| {
+                    if let Some(tell) = lock(&tell_stored).take() {
+                        let _ = tell.send(invocation);
+                    }
+                },
+            )
         });
-        let start = tokio::select! {
-            outcome = &mut start => outcome,
+        // A program that has no row yet can't be called running, and a call
+        // without a key only takes the final result.
+        let overdue = async {
+            let invocation = if keyed { stored.await.ok() } else { None };
+            match invocation {
+                Some(invocation) => {
+                    tokio::time::sleep_until(deadline).await;
+                    invocation
+                }
+                None => std::future::pending().await,
+            }
+        };
+        let started = tokio::select! {
+            biased;
+            outcome = &mut starting => outcome,
+            id = overdue => {
+                detached.store(true, std::sync::atomic::Ordering::Release);
+                Ok(Ok(id))
+            }
             _ = ctx.cancelled() => {
                 abort_admission.cancel();
-                start.await
+                starting.await
             }
         };
         abort_admission.disarm();
-        let id = match start {
+        let id = match started {
             Ok(Ok(id)) => id,
             Ok(Err(error)) => return finish(Err(error), None),
             Err(error) => {
@@ -584,7 +621,7 @@ impl BasalHandler {
         let codemode = module.codemode.clone();
         let waiting_id = id.clone();
         let timeout = if keyed {
-            self.tool_foreground
+            deadline.saturating_duration_since(tokio::time::Instant::now())
         } else {
             Duration::from_secs(42 * 60)
         };
