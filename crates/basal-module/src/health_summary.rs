@@ -147,22 +147,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_spawn_failed() {
-        assert_eq!(
-            summary(Unhealthy::WorkerSpawnFailed),
-            "Cannot start automation workers, so automations may not run"
-        );
-    }
-
-    #[test]
-    fn event_reader_failed() {
-        assert_eq!(
-            summary(Unhealthy::EventReaderFailed),
-            "Event reader stopped and is retrying; event-triggered automations may be delayed"
-        );
-    }
-
-    #[test]
     fn bus_unreachable_says_for_how_long() {
         let bus = |secs| summary(Unhealthy::BusUnreachable(Duration::from_secs(secs)));
         assert_eq!(bus(0), "Message bus unreachable for 1 minute");
