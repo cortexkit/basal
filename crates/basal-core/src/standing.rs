@@ -21,11 +21,37 @@ macro_rules! own_rows {
     };
 }
 
+macro_rules! registered_approval_matches {
+    ($approval:literal, $version:literal) => {
+        concat!(
+            $approval,
+            ".package=",
+            $version,
+            ".package AND ",
+            $approval,
+            ".version=",
+            $version,
+            ".version AND ",
+            $approval,
+            ".code_hash=",
+            $version,
+            ".code_hash"
+        )
+    };
+}
+
 macro_rules! package_rows {
     ($from:literal, $at:literal) => {
-        concat!(" FROM ", $from, " JOIN instance_install_ids pin ON pin.flow_id=f.flow_id", $at, "
+        concat!(
+            " FROM ",
+            $from,
+            " JOIN instance_install_ids pin ON pin.flow_id=f.flow_id",
+            $at,
+            "
     JOIN package_versions v ON v.package=f.package AND v.version=pin.version
-    JOIN package_approvals a ON a.package=v.package AND a.version=v.version AND a.code_hash=v.code_hash")
+    JOIN package_approvals a ON ",
+            registered_approval_matches!("a", "v")
+        )
     };
 }
 
@@ -100,6 +126,24 @@ macro_rules! id_revoked {
     };
 }
 
+macro_rules! own_previously_approved {
+    () => {
+        "i.approved_at IS NOT NULL"
+    };
+}
+
+macro_rules! retained_work {
+    ($live:literal, $history:literal) => {
+        concat!(
+            "SELECT flow_id,flow_version AS version FROM live_runs l",
+            $live,
+            " UNION SELECT h.flow_id,h.flow_version FROM run_history h JOIN obligations o USING(run_id)
+    WHERE o.state<>'settled'",
+            $history
+        )
+    };
+}
+
 // The predicates for one flow belong inside each source and work lookup, not
 // just on the final result. The unary plus makes SQLite start the history
 // lookup at the open obligations and look up their runs by run_id.
@@ -112,15 +156,9 @@ macro_rules! work_ctes {
     };
     ($projection:ident, $live:literal, $history:literal) => {
         concat!(
-            "work AS (
-    SELECT flow_id,flow_version AS version FROM live_runs l",
-            $live,
-            "
-    UNION SELECT h.flow_id,h.flow_version FROM run_history h JOIN obligations o USING(run_id)
-    WHERE o.state<>'settled'",
-            $history,
-            "
-), catalog_work AS (
+            "work AS (",
+            retained_work!($live, $history),
+            "), catalog_work AS (
     SELECT l.flow_id,l.flow_version AS version,p.install_id
     FROM live_runs l JOIN catalog_run_installs p USING(run_id,flow_id)",
             $live,
@@ -171,7 +209,7 @@ macro_rules! scope_facts {
     own_rows!("flows", ""), "
     LEFT JOIN work w ON w.flow_id=i.flow_id AND w.version=i.version
     WHERE f.removed=0", $flow, " AND f.package IS NULL AND i.revoked_at IS NULL AND i.install_id IS NOT NULL
-      AND (i.state='approved' OR (i.state='superseded' AND i.approved_at IS NOT NULL))
+      AND (i.state='approved' OR (i.state='superseded' AND ", own_previously_approved!(), "))
       AND ", projected!($projection, "f.approved_version=i.version", "w.version IS NOT NULL"), "
     UNION ALL
     SELECT f.flow_id,pin.version,v.code_hash,pin.install_id,f.owner,v.manifest,t.params,
@@ -211,6 +249,11 @@ macro_rules! scope_columns {
         "flow_id,version,code_hash,install_id,owner,manifest,bindings,incarnation,current,required,approved,held,revoked,source"
     };
 }
+
+mod status;
+pub(crate) use status::{
+    History, VersionStatus, instance_version, own_status, package_status, visit_holds,
+};
 
 const SCOPE_ALL: &str = concat!(
     scope_facts!(all, scope_columns!(), every flow),
