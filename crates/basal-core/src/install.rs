@@ -2731,7 +2731,19 @@ pub fn enable_as(
             }
         }
     }
-    enable(tx, flow_id, now_ms)
+    let changed = enable(tx, flow_id, now_ms)?;
+    if changed && matches!(actor, Actor::Operator(_)) {
+        // A recreated instance keeps the uninstall as evidence while it
+        // waits for the person. Only its own Resume clears that removal.
+        tx.execute(
+            "UPDATE flows SET removed_by=NULL, removed_at=NULL
+             WHERE flow_id=?1 AND removed=0
+               AND (removed_by='operator' OR removed_by GLOB 'operator:*')
+               AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)",
+            [flow_id],
+        )?;
+    }
+    Ok(changed)
 }
 
 /// Enables a disabled flow again (operator only). Its saturation history

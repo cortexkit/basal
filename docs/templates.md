@@ -333,6 +333,27 @@ Reply:
 
 `params` is echoed in canonical form, and `expires_at`, the real end, is in Unix milliseconds. Calling again with the same template, agent and values is idempotent: it moves the instance to the given version, extends `expires_at` to the new `expires_in` without ever shortening it, and answers `new: false`. If the instance is switched off, it stays off and the reply has `paused: true`; the `flow` tool also says why and what starts it again.
 
+After a person uninstalls a watch, a new or reopened instance for the same
+owning agent, resolved template, and target also comes back with `paused: true`,
+even if its settings produce a different flow ID. It has no scheduled fires or
+creation run until the person presses **Resume** on that instance. Resuming
+one copy doesn't resume another. The uninstall puts matching requests on hold
+until the original instance itself is resumed. A request to extend a still-live
+copy is unchanged. An ordinary pause, expiry, or end does not put other copies
+on hold.
+
+Basal compares the validated settings for the target, not the spelling of the
+request. `watch-file` compares the resolved path; `watch-git` compares the
+resolved repository, not the ref. `watch-github` compares the repository
+without regard to ASCII case and the kind and number of the issue or pull
+request; for releases the number is ignored. `github-ci-watch`,
+`github-repo-events`, and `review-findings` compare repositories without regard
+to ASCII case or branch. Two repository filters overlap if a repository could
+match both; `*` matches any sequence, including `/`. Pausing an overlapping
+request does not put additional repositories on hold. `remind-at` compares
+both the normalized instant and the exact note. Other templates continue to
+compare all settings. These rules apply to both built-in and catalog forms.
+
 A default and the same explicitly supplied canonical value identify the same
 instance. When a local zone default falls back to `UTC`, the reply includes
 `"warnings": [{"code": "local_zone_unresolved", "param": "zone", "used": "UTC"}]`
