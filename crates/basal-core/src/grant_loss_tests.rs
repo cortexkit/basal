@@ -276,6 +276,69 @@ fn grant_absence_disables_and_keeps_one_durable_subject() {
     assert_eq!(cards[0].revision, 2);
 }
 
+/// A run goes on under its own version after an update. What it is refused then
+/// says nothing about the version that serves now.
+#[test]
+fn a_refusal_of_a_replaced_version_ends_its_wait_and_leaves_the_new_one_alone() {
+    let refused = |f: &Fixture| {
+        f.rt.staged_snapshot("run").unwrap().calls[&0]
+            .arrival
+            .as_ref()
+            .map(|arrival| arrival.settlement)
+    };
+    for update_first in [false, true] {
+        for stopped in [false, true] {
+            let f = Fixture::new("old-agent");
+            let stop = || {
+                if stopped {
+                    f.rt.disable_flow(
+                        "flow",
+                        &crate::Actor::Operator("op".into()),
+                        "manual stop",
+                    )
+                    .unwrap();
+                }
+            };
+            if update_first {
+                f.approve("old-agent", json!([]));
+                stop();
+                f.lose("run", absence(json!("g1.opaque")), json!({}));
+            } else {
+                f.lose("run", absence(json!("g1.opaque")), json!({}));
+                assert_eq!(refused(&f), None, "the serving version's call waits");
+                assert!(!f.rt.flow("flow").unwrap().unwrap().enabled);
+                f.approve("old-agent", json!([]));
+                // The new version ends the wait, and the old call is sent again.
+                f.rt.startable().unwrap();
+                stop();
+                f.rt.fixture_dispatch_pending("run").unwrap();
+            }
+            assert_eq!(refused(&f), Some(basal_proto::Settlement::Rejected));
+
+            f.rt.poll_lost_grants().unwrap();
+            let flow = f.rt.flow("flow").unwrap().unwrap();
+            assert_eq!(flow.approved_version, Some(2));
+            assert_eq!(flow.enabled, !stopped, "update_first={update_first}");
+            assert_eq!(
+                flow.disabled_by.as_deref(),
+                stopped.then_some("operator:op")
+            );
+            assert!(
+                f.rt.grant_losses()
+                    .unwrap()
+                    .iter()
+                    .all(|loss| loss.state == "cleared")
+            );
+            assert!(f.rt.decisions_due().unwrap().is_empty());
+            assert_eq!(
+                f.rt.decision_cards().unwrap().len(),
+                usize::from(!update_first),
+                "only the refusal under the serving version raised a card"
+            );
+        }
+    }
+}
+
 #[test]
 fn structured_grants_have_stable_keys_and_oversized_grants_are_not_echoed() {
     let f = Fixture::new("old-agent");

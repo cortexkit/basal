@@ -281,19 +281,31 @@ pub fn grant_key(grant: &Value) -> Result<(String, bool)> {
     }
 }
 
+/// Stops the flow because a call of `run_id` was refused for a permission that
+/// is gone, and starts to check for that permission.
+///
+/// Returns false and changes nothing if the run's version doesn't serve any
+/// more. Such a run goes on after an update, on the access of its own version.
+/// Its refusal says nothing about the version that replaced it, and nothing
+/// would turn that one on again: the checks only cover the serving version.
 pub(crate) fn record_staged(
     tx: &Transaction,
     flow_id: &str,
     run_id: &str,
     refusal: &FlowRefusal,
     now: i64,
-) -> Result<()> {
-    let version = tx.query_row(
+) -> Result<bool> {
+    let version: u32 = tx.query_row(
         "SELECT flow_version FROM run_identities WHERE run_id=?1",
         [run_id],
         |r| r.get(0),
     )?;
-    record_version(tx, flow_id, run_id, refusal, now, version)
+    let serving = install::flow(tx, flow_id)?.and_then(|flow| flow.approved_version);
+    if serving != Some(version) {
+        return Ok(false);
+    }
+    record_version(tx, flow_id, run_id, refusal, now, version)?;
+    Ok(true)
 }
 
 fn record_version(

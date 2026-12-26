@@ -1580,7 +1580,9 @@ They retain this evidence even when an operator or owner takes over the disable,
 so automatic restoration cannot hide a manual stop.
 
 A `module_grant_absent` or `agent_grant_absent` refusal records `grant_lost` and
-pauses the flow. Each `(flow_id, provider, grant)` has one durable subject:
+pauses the flow, if the refused run's version is the one now serving. A run that an
+update left on a replaced version gets the refusal as its call's result instead: it
+doesn't wait for the permission, and the flow stays as it is. Each `(flow_id, provider, grant)` has one durable subject:
 `flow_id`, `provider`, `grant`, `grant_label`, `echoable`, `run_id`, `version`,
 `revision`, `state`, `failures`, `next_poll_at_ms`, and `lost_at_ms`. Repeated loss
 updates the subject and revision. `state` in visible evidence is `polling` or
