@@ -180,6 +180,44 @@ fn ensure_maps_pull_requests_and_omits_release_number() {
     }
 }
 
+#[test]
+fn a_renewal_after_the_expiry_asks_plexus_again_and_one_before_it_does_not() {
+    let t = test_v6();
+    let ask = |now: i64| {
+        set_clocks(&t, now);
+        json!({"action":"ensure","repository":"outside/repo","kind":"issue","number":7,"expires_at_ms":now+60_000})
+    };
+    let watched = || HostOutcome::fulfilled(text(json!({"result":{"watch":"outside"}})));
+    let args = ask(NOW);
+    reply(&t, &args, watched());
+    let (first, _) = create(&t, &args, "60s");
+
+    let args = ask(NOW + 30_000);
+    let extended =
+        t.f.module
+            .handle(
+                &agent(OWNER),
+                "flow.instantiate",
+                json!({
+                    "template":"watch-github","version":8,"expires_in":"60s",
+                    "params":{"repo":"outside/repo","kind":"issue","number":7,
+                              "state":"any_change","note":"Keep me posted."}
+                }),
+            )
+            .unwrap();
+    assert_eq!(extended["flow_id"], first["flow_id"]);
+    assert_eq!(extended["expires_at"], args["expires_at_ms"]);
+    assert!(t.f.module.rt.startable().unwrap().is_empty());
+
+    let args = ask(NOW + 90_000);
+    reply(&t, &args, watched());
+    let (renewed, run) = create(&t, &args, "60s");
+    assert_eq!(renewed["flow_id"], first["flow_id"]);
+    assert_eq!(t.f.module.rt.run(&run).unwrap().state, RunState::Succeeded);
+    t.live(&renewed, true);
+    assert!(t.items().is_empty());
+}
+
 fn assert_failed(t: &Test, instance: &Value, run: &str, code: &str, words: &str) {
     let items = t.items();
     assert_eq!(items.len(), 1, "{code}: {items:?}");
