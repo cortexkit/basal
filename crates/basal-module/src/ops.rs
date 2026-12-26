@@ -2766,18 +2766,41 @@ impl Module {
         let ids = p.flow_ids.map(|ids| serde_json::json!(ids).to_string());
         let (entries, over_instances, displays) = self.rt.store().read(|c| {
             let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
-            let mut stmt = c.prepare(
-                { "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
+            // The flows that are over pile up, so they are only counted here,
+            // before anything more is read or built for the listed ones.
+            let mut over_instances = 0;
+            let ids = if leave_out_over {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT f.flow_id,{FLOW_OVER},f.package IS NOT NULL AND t.params IS NOT NULL
+                     FROM flows f LEFT JOIN template_instances t ON t.flow_id=f.flow_id
+                     WHERE {}",
+                    listed_flows(ids.is_some())
+                ))?;
+                let mut rows = stmt.query(rusqlite::params![ids, owner, as_of])?;
+                let mut listed = Vec::new();
+                while let Some(r) = rows.next()? {
+                    if r.get::<_, Option<String>>(1)?.is_none() {
+                        listed.push(r.get::<_, String>(0)?);
+                    } else if r.get(2)? {
+                        over_instances += 1;
+                    }
+                }
+                Some(json!(listed).to_string())
+            } else {
+                ids
+            };
+            let mut stmt = c.prepare(&format!(
+                "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
-                    r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,f.removed,
-                    f.package,t.params,t.expires_at,EXISTS(SELECT 1 FROM instance_revocations v WHERE v.flow_id=t.flow_id),f.owner,
-                    a.approval_kind,a.approval_rule,f.removed_by
+                    r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,{FLOW_OVER},
+                    f.package,t.params,t.expires_at,f.owner,a.approval_kind,a.approval_rule
                     FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
                     LEFT JOIN template_instances t ON t.flow_id=f.flow_id
                     LEFT JOIN installs a ON a.flow_id=f.flow_id AND a.version=f.approved_version
-                    WHERE (?1 IS NULL OR f.flow_id IN (SELECT value FROM json_each(?1)))
-                    AND (?2 IS NULL OR f.owner=?2 OR (f.owner IS NULL AND EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author=?2) AND NOT EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author<>?2))) ORDER BY f.flow_id" })?;
-            let rows = stmt.query_map(rusqlite::params![ids, owner], |r| {
+                    WHERE {} ORDER BY f.flow_id",
+                listed_flows(ids.is_some())
+            ))?;
+            let rows = stmt.query_map(rusqlite::params![ids, owner, as_of], |r| {
                 let flow_id: String = r.get(0)?;
                 let approved: Option<u32> = r.get(1)?;
                 let disabled_by: Option<String> = r.get(3)?;
@@ -2809,16 +2832,15 @@ impl Module {
                     "needs_reconcile": reconcile.contains(&flow_id),
                     "agent_retirement": r.get::<_, Option<String>>(10)?,
                     "state_epoch": r.get::<_, u32>(11)?,
-                    "over": null,
+                    "over": r.get::<_, Option<String>>(14)?,
                 });
-                let removed = r.get::<_, bool>(14)?.then(|| r.get::<_, Option<String>>(22)).transpose()?;
                 let instance = r.get::<_, Option<String>>(15)?.map(|package| Ok::<_, rusqlite::Error>((
-                    package,r.get::<_,Option<String>>(16)?,r.get::<_,Option<i64>>(17)?,r.get::<_,bool>(18)?,r.get::<_,Option<String>>(19)?,
+                    package,r.get::<_,Option<String>>(16)?,r.get::<_,Option<i64>>(17)?,r.get::<_,Option<String>>(18)?,
                 ))).transpose()?;
                 let approval = approved.map(|_| Ok::<_, rusqlite::Error>(
-                    basal_core::install_policy::approval_view(r.get(20)?, r.get(21)?),
+                    basal_core::install_policy::approval_view(r.get(19)?, r.get(20)?),
                 )).transpose()?;
-                Ok((row, instance, approval, removed))
+                Ok((row, instance, approval))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
             // One read for all listed flows, not one for each: ended template
             // instances stay listed, so their number keeps growing.
@@ -2830,24 +2852,9 @@ impl Module {
             let mut display_cache = copy_display::ApprovedDisplays::default();
             let mut displays = BTreeMap::new();
             let mut entries = Vec::with_capacity(rows.len());
-            let mut over_instances = 0;
-            for (mut row, instance, approval, removed) in rows {
+            for (mut row, instance, approval) in rows {
                 let flow_id = row["flow_id"].as_str().expect("flow id from store").to_owned();
-                let template_instance = instance.as_ref().is_some_and(|(_, params, ..)| params.is_some());
-                let over = match (&removed, &instance) {
-                    (Some(None), _) if template_instance => Some("ended"),
-                    (Some(_), _) => Some("removed"),
-                    // A revocation of an older version does not stop a replacement.
-                    (None, Some((_, Some(_), _, true, _))) if approval.is_none() => Some("revoked"),
-                    (None, Some((_, Some(_), Some(at), ..))) if *at <= as_of => Some("expired"),
-                    _ => None,
-                };
-                if over.is_some() && leave_out_over {
-                    over_instances += usize::from(template_instance);
-                    continue;
-                }
-                row["over"] = json!(over);
-                if let Some((package, params, expires_at, _, owner)) = instance {
+                if let Some((package, params, expires_at, owner)) = instance {
                     let version = row["approved_version"].as_u64().map(|version| version as u32);
                     if tool_text
                         && let Some(manifest) = display_cache.get(c, &package, version)?
@@ -3328,6 +3335,32 @@ fn dry_run_version(
     Ok(None)
 }
 
+/// A SQL condition on the flow `f`: `flow.list` lists it. It takes the JSON array
+/// of the chosen flow ids as `?1`, which is `NULL` if none are `chosen`, and as
+/// `?2` the agent the flow must belong to, or `NULL` for anyone's.
+fn listed_flows(chosen: bool) -> String {
+    // Its own text for chosen flows, so that SQLite looks up only those.
+    let chosen = if chosen {
+        "f.flow_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        "?1 IS NULL"
+    };
+    format!(
+        "{chosen} AND (?2 IS NULL OR f.owner=?2 OR (f.owner IS NULL
+             AND EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author=?2)
+             AND NOT EXISTS(SELECT 1 FROM installs WHERE flow_id=f.flow_id AND author<>?2)))"
+    )
+}
+
+/// Why a flow `f` with the template instance `t`, if it has one, is over at
+/// `?3`, or `NULL`. Revoking an older version does not stop a replacement.
+const FLOW_OVER: &str = "CASE
+     WHEN f.removed<>0 AND f.removed_by IS NULL AND f.package IS NOT NULL AND t.params IS NOT NULL THEN 'ended'
+     WHEN f.removed<>0 THEN 'removed'
+     WHEN f.package IS NULL OR t.params IS NULL THEN NULL
+     WHEN f.approved_version IS NULL AND EXISTS(SELECT 1 FROM instance_revocations v WHERE v.flow_id=f.flow_id) THEN 'revoked'
+     WHEN t.expires_at<=?3 THEN 'expired' END";
+
 /// The install cards of each flow in a JSON array of flow ids, oldest version
 /// first, as `flow.list` shows them. A flow without any is left out.
 fn install_cards_of(
@@ -3403,7 +3436,7 @@ mod catalog_status_tests {
     use std::sync::Arc;
     use subc_protocol::scope::ScopeKind;
 
-    fn fixture(name: &str) -> (Module, std::path::PathBuf) {
+    pub(super) fn fixture(name: &str) -> (Module, std::path::PathBuf) {
         let dir = basal_testkit::harness::scratch(name);
         let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
         pool.warm_spares = 0;
@@ -3802,6 +3835,124 @@ mod catalog_status_tests {
             check_vector(name, &bytes);
         }
         check_vector("SHA256SUMS", &checksums);
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod flow_list_tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn list(module: &Module, tool_text: bool) -> (Vec<Value>, usize) {
+        let (reply, text) = module
+            .handle_flow_list(&Caller::Operator, json!({}), tool_text)
+            .unwrap();
+        let flows = reply["flows"].as_array().unwrap().clone();
+        (flows, text.over_instances)
+    }
+
+    /// Every combination of what decides whether a flow is over.
+    #[test]
+    fn the_tool_lists_the_flows_that_are_not_over_and_counts_the_others() {
+        let (module, dir) = super::catalog_status_tests::fixture("flow-list-over");
+        let mut expected = BTreeMap::new();
+        module
+            .rt
+            .store()
+            .write(|tx| {
+                for n in 0..96 {
+                    let (removed, by, package) = (n & 1 != 0, n & 2 != 0, n & 4 != 0);
+                    let (approved, revoked) = (n & 8 != 0, n & 16 != 0);
+                    let expires_at = [None, Some(1), Some(i64::MAX)][n / 32];
+                    let flow = format!("flow-{n:02}");
+                    tx.execute(
+                        "INSERT INTO flows(flow_id,created_at,removed,removed_by,package,approved_version)
+                         VALUES(?1,0,?2,?3,?4,?5)",
+                        params![
+                            flow,
+                            removed,
+                            by.then_some("operator:x"),
+                            package.then_some("pack"),
+                            approved.then_some(1)
+                        ],
+                    )?;
+                    if let Some(at) = expires_at {
+                        tx.execute(
+                            "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at)
+                             VALUES(?1,'{}','[]',?2)",
+                            params![flow, at],
+                        )?;
+                    }
+                    if revoked {
+                        tx.execute(
+                            "INSERT INTO instance_revocations(flow_id,version,reason,revoked_at)
+                             VALUES(?1,1,'test',0)",
+                            [&flow],
+                        )?;
+                    }
+                    let instance = package && expires_at.is_some();
+                    let over = if removed {
+                        Some(if instance && !by { "ended" } else { "removed" })
+                    } else if instance && revoked && !approved {
+                        Some("revoked")
+                    } else if instance && expires_at == Some(1) {
+                        Some("expired")
+                    } else {
+                        None
+                    };
+                    expected.insert(flow, (over, instance));
+                }
+                Ok(())
+            })
+            .unwrap();
+        let (all, _) = list(&module, false);
+        assert_eq!(all.len(), expected.len());
+        for row in &all {
+            let (over, _) = expected[row["flow_id"].as_str().unwrap()];
+            assert_eq!(row["over"].as_str(), over, "{row}");
+        }
+        let (listed, over_instances) = list(&module, true);
+        let current: Vec<_> = all
+            .into_iter()
+            .filter(|row| row["over"].is_null())
+            .collect();
+        assert!(!current.is_empty());
+        assert_eq!(listed, current);
+        let over = expected
+            .values()
+            .filter(|(over, instance)| over.is_some() && *instance);
+        assert_eq!(over_instances, over.count());
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_ended_instance_costs_the_tool_much_less_than_a_listed_one() {
+        let (module, dir) = super::catalog_status_tests::fixture("flow-list-ended");
+        let steps = |tool_text| {
+            let list = || list(&module, tool_text);
+            module.rt.store().steps_for_test(list).1
+        };
+        let (tool, raw) = (steps(true), steps(false));
+        module
+            .rt
+            .store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO flows(flow_id,created_at,removed,package,approved_version)
+                         WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000)
+                         SELECT 'ended-'||x,0,1,'pack',1 FROM n;
+                     INSERT INTO template_instances(flow_id,params,grant_guards,expires_at)
+                         SELECT flow_id,'{}','[]',1 FROM flows;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(list(&module, true), (vec![], 1000));
+        let (tool, raw) = (steps(true) - tool, steps(false) - raw);
+        assert!(tool * 2 < raw, "{tool} steps for the tool, {raw} for all");
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }
