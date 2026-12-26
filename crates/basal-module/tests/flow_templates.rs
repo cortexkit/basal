@@ -336,7 +336,8 @@ impl Test {
         let version = match template {
             "watch-github" => 5,
             "remind-at" => 7,
-            "watch-file" | "watch-git" => 7,
+            "watch-file" => 7,
+            "watch-git" => 8,
             "github-ci-watch" => 5,
             _ => 2,
         };
@@ -350,6 +351,12 @@ impl Test {
                 }),
             )
             .unwrap()
+    }
+
+    /// Lets the creation run of a new instance end before anything else happens.
+    fn started(&self) {
+        self.f.module.engine.run_until_idle(100).unwrap();
+        assert!(self.f.module.rt.unfinished_runs().unwrap().is_empty());
     }
 
     fn live(&self, instance: &Value, expected: bool) {
@@ -718,6 +725,7 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
             "watch-github" => 5,
             "remind-at" => 7,
             "github-ci-watch" => 5,
+            "watch-git" => 8,
             _ => 7,
         };
         assert_eq!(m["version"], expected_version);
@@ -782,6 +790,8 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
                 json!({"type":"duration","min":"5m","max":"1d","title":"Check every"})
             );
             assert_eq!(m["trigger"]["schedule"]["interval"], "$params.every");
+            let on_create = (name == "watch-git").then_some(json!(true));
+            assert_eq!(m["trigger"].get("on_create"), on_create.as_ref());
             let parameter = if name == "watch-file" { "path" } else { "repo" };
             assert_eq!(m["params"][parameter]["under"], json!(["$projects"]));
         }
@@ -946,6 +956,61 @@ fn git_existing_match_is_baselined_and_complete_nonmatches_advance_it() {
 }
 
 #[test]
+fn git_commit_before_the_first_interval_wakes_the_fonso() {
+    let t = Test::new();
+    let repo = repo(&t);
+    let start = git(&repo, &["rev-parse", "HEAD"]);
+    let instance = t.create(
+        "watch-git",
+        git_params(&repo, "commit_matching", "", "Release"),
+    );
+    t.started();
+    assert_eq!(baseline(&t, &instance), start);
+    assert!(t.items().is_empty());
+    git(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "Release at last"],
+    );
+    t.f.clock.advance(301_000);
+    let tick = t.f.module.rt.scheduler().unwrap().tick().unwrap();
+    assert_eq!(tick.new_runs().len(), 1);
+    let run = tick.new_runs()[0].to_owned();
+    t.finish(&run);
+    let item = t.notified(&instance, &run, "Matching Git commit landed");
+    assert_eq!(item["data"]["observed"]["subject"], "Release at last");
+    assert_eq!(item["data"]["observed"]["baseline"], start);
+}
+
+#[test]
+fn git_watch_set_again_begins_at_the_present_commit() {
+    // Its Git read may fail just then. The old commit must not count either.
+    for readable in [true, false] {
+        let t = Test::new();
+        let repo = repo(&t);
+        let params = git_params(&repo, "commit_matching", "", "Release");
+        let instance = t.create("watch-git", params.clone());
+        t.started();
+        let flow = instance["flow_id"].as_str().unwrap();
+        t.f.module.rt.end_instance(flow).unwrap();
+        git(
+            &repo,
+            &["commit", "-q", "--allow-empty", "-m", "Release in between"],
+        );
+        if !readable {
+            t.host.reject(Primitive::GitRevParse, "timeout");
+        }
+        assert_eq!(t.create("watch-git", params)["flow_id"], flow);
+        t.started();
+        if !readable {
+            t.run(&instance, "first-interval");
+        }
+        assert_eq!(baseline(&t, &instance), git(&repo, &["rev-parse", "HEAD"]));
+        assert!(t.items().is_empty());
+        t.live(&instance, true);
+    }
+}
+
+#[test]
 fn git_transient_failure_retries_without_setting_a_baseline() {
     let t = Test::new();
     let repo = repo(&t);
@@ -953,6 +1018,9 @@ fn git_transient_failure_retries_without_setting_a_baseline() {
         "watch-git",
         git_params(&repo, "commit_matching", "", "Release"),
     );
+    // The creation run finds no Git either.
+    t.host.reject(Primitive::GitRevParse, "timeout");
+    t.started();
     t.host.reject(Primitive::GitRevParse, "timeout");
     t.run(&instance, "timeout");
     assert!(t.items().is_empty());
@@ -978,7 +1046,11 @@ fn git_transient_failure_retries_without_setting_a_baseline() {
 fn git_disappeared_repository_writes_stopped_and_ends() {
     let t = Test::new();
     let repo = repo(&t);
-    let instance = t.create("watch-git", git_params(&repo, "ref_exists", "", ""));
+    let instance = t.create(
+        "watch-git",
+        git_params(&repo, "ref_exists", "refs/heads/ready", ""),
+    );
+    t.started();
     std::fs::remove_dir_all(&repo).unwrap();
     let run = t.run(&instance, "gone");
     let item = t.notified(&instance, &run, "stopped: denied");
@@ -1567,14 +1639,16 @@ fn published_file_and_git_templates_refuse_values_outside_every_project() {
     let outside = t.f.dir.join("outside");
     std::fs::create_dir(&outside).unwrap();
     git(&outside, &["init", "-q"]);
-    for (template, values, param) in [
+    for (template, version, values, param) in [
         (
             "watch-file",
+            7,
             file_params(&outside.join("future"), "exists", ""),
             "path",
         ),
         (
             "watch-git",
+            8,
             git_params(&outside, "ref_exists", "", ""),
             "repo",
         ),
@@ -1585,7 +1659,7 @@ fn published_file_and_git_templates_refuse_values_outside_every_project() {
                     &agent(OWNER),
                     "flow.instantiate",
                     json!({
-                        "template":template,"version":7,"params":values,"expires_in":"1d",
+                        "template":template,"version":version,"params":values,"expires_in":"1d",
                     }),
                 )
                 .unwrap_err();

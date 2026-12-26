@@ -65,6 +65,7 @@ pub(crate) fn lifecycle(state: &State, active: bool) -> RunState {
 
 pub(crate) struct RunTimer {
     pub(crate) lifecycle: RunState,
+    /// When the run's time is up; see [`crate::run_store::Run::deadline`].
     pub(crate) deadline_at: Option<i64>,
     pub(crate) deferral_retry_at: Option<i64>,
     pub(crate) body_retry_at: Option<i64>,
@@ -200,6 +201,7 @@ pub struct UnfinishedRun {
     pub flow_id: String,
     pub state: RunState,
     pub admitted_at: i64,
+    /// When the run's time is up, with what the computer slept since its claim.
     pub deadline_at: Option<i64>,
 }
 
@@ -527,7 +529,10 @@ impl crate::Runtime {
             .map(|(generation, _)| *generation);
         let actor = self.shared.staged_hosts.as_ref()?.registry().get(id)?;
         let (failed, closing) = (actor.deadline_close_failed(), actor.close_in_progress());
-        Some(actor.read_state(|state| RunTimer::of(state, owner, failed, closing)))
+        let mut timer = actor.read_state(|state| RunTimer::of(state, owner, failed, closing));
+        let slept = self.config.clock.slept_ms();
+        timer.deadline_at = timer.deadline_at.map(|at| actor.deadline(at, slept));
+        Some(timer)
     }
     pub fn classify_cost_spent(&self, id: &str) -> Result<f64> {
         {}
@@ -642,11 +647,14 @@ impl crate::Runtime {
             .read(|c| reported_runs(c, reports, None))?
             .into_iter()
             .map(|run| UnfinishedRun {
+                deadline_at: run
+                    .report
+                    .deadline_at
+                    .map(|at| self.run_deadline(&run.run_id, at)),
                 run_id: run.run_id,
                 flow_id: run.flow_id,
                 state: run.report.state,
                 admitted_at: run.admitted_at,
-                deadline_at: run.report.deadline_at,
             })
             .collect();
         runs.sort_by_key(|run| run.state.as_str());

@@ -45,7 +45,7 @@ A flow is a script plus a manifest. The manifest says everything the flow may do
 The optional boolean `template.fire_is_due` is permitted only in a template package's `template` block, defaults to `false` when absent, and declares whether its next fire time is the awaited due date rather than a poll; ordinary flow intake refuses the block with `params_require_package`.
 | `placement` | string | no | none | Where the flow runs, such as `"machine:studio"`. 1 to 128 bytes, no control characters. Shown on the card. |
 | `concurrency` | integer | no | `1` | Only `1`: runs of a flow run one at a time, in trigger order. |
-| `deadline` | duration | no | the runtime's default (10 minutes) | The per-run wall-clock deadline, from `"1s"` to `"24h"`; an audience limits it to `"12h"`. A run fails earlier, with kind `worker`, when it gets no further for about four minutes because one call or the script's own work takes that long. |
+| `deadline` | duration | no | the runtime's default (10 minutes) | How long a run may take from its first start, from `"1s"` to `"24h"`; an audience limits it to `"12h"`. Waiting counts, but the time the computer sleeps doesn't: a run that a closed laptop interrupts goes on after the wake with the time it had left. After a restart of Automations, the end is the time of day it was given at the start. A run fails earlier, with kind `worker`, when it gets no further for about four minutes because one call or the script's own work takes that long. |
 
 Names: module ids use `a-z`, `0-9`, `-`, `_`; op names add `A-Z` and `.` (`browser.read_page`; the module id and complete op name identify the op, without splitting the op name at dots); event names are 1–4 nonempty dot-separated NATS subject tokens (for example, `run.started`), each using `a-z`, `0-9`, `_`, with no token consisting of `v` followed only by digits (`v2`); source kinds are one token using `a-z`, `0-9`, `_`; agent names use letters, digits, `-` and `_`. Every name is 1 to 128 bytes, including the dots in an event name.
 
@@ -340,7 +340,9 @@ limit. When a later run needs a scope that lasts longer, core registers a new
 one (a new ref) instead of extending the old one, and the old one stays valid
 until it expires, so no run loses its scope because another run asked. Basal
 reuses a scope only if its expiry covers the asking run's deadline, and a run
-keeps using the first scope it got for each target. A scope that ends is never
+keeps using the first scope it got for each target. A computer that sleeps
+longer than a scope lasts moves the run's deadline but not the scope's end: the
+next call after the wake gets a new scope. A scope that ends is never
 reused; if it ends while a call is in flight, a mutation needs reconciliation
 and only queries may retry.
 
@@ -355,7 +357,7 @@ and only queries may retry.
   | Field | Type | Default | Limits and meaning |
   |---|---|---|---|
   | `cron` | string | | A five-field pattern (minute granularity; no seconds or years field) that matches at least one date. |
-  | `tz` | string | `UTC` | With `cron` only: a canonical IANA zone name, spelt exactly (`Europe/Madrid`). A time in a spring-forward gap fires once at the transition; a time in a fall-back overlap fires once, at its first occurrence. |
+  | `tz` | string | `UTC` | With `cron` only: a canonical IANA zone name, spelt exactly (`Europe/Madrid`). A time in a spring-forward gap fires once at the transition; a time in a fall-back overlap fires once, at its first occurrence. The zone rules are part of Automations. When an update changes them, the next due time is worked out again at the start; one that passed while Automations was stopped still fires once. |
   | `interval` | duration | | `"60s"` to `"365d"`; due times are the approval instant (to the second) plus whole periods. |
   | `missed` | `"once"`, `"skip"` or `"each"` | `"once"` | What happens to due times that passed while basal was not ticking (asleep, stopped, or more than the grace period late): one catch-up fire, none, or one each. |
   | `each_cap` | integer | 3 | With `each` only: 1 to 10; the newest missed due times are kept. |

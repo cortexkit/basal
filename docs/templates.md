@@ -264,6 +264,8 @@ Basal admits this run in the same transaction as the new or reopened instance an
 
 For example, `watch-github` v8 uses the creation run to ask Plexus to watch one public GitHub item outside the fleet. A successful registration is silent; a failed registration wakes the creating agent, resolves the wait as failed, and ends the instance. Outside watches can start with at most 30 days to expiry. Extending a live template instance does not extend its existing watch in Plexus. The operator must [approve the v8 package version](packages.md#packageregister) separately before agents can create v8 instances.
 
+`watch-git` v8 combines a creation run with a schedule: the creation run records the commit the watch begins at, and the schedule compares with it. A Fonso that sets a watch while its creation run can't be admitted reads, for example, "Could not start the instance because Basal is draining runs. Try again when that changes." An instance that can start waits for a free worker like any other run, and that isn't a refusal.
+
 ## Instances
 
 An instance's flow id covers its template, its agent and its parameter values, so asking twice for the same watch returns the same instance:

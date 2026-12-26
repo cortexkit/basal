@@ -921,6 +921,7 @@ fn catalog_consumer_status_watch_rereads_and_resumes_without_looping_blocked_ack
         f.entorhinal.clone(),
         f.module.catalog_findings.clone(),
         None,
+        &f.module.fatal,
     );
     let timeout = Duration::from_secs(5);
     let wait = |reads, acks| {
@@ -1005,6 +1006,7 @@ async fn catalog_consumer_install_marker_wakes_ready_generation_and_reattach() {
         f.entorhinal.clone(),
         f.module.catalog_findings.clone(),
         None,
+        &f.module.fatal,
     );
     let timeout = Duration::from_secs(5);
     let wait = async |reads, acks, phase| {
@@ -2329,6 +2331,7 @@ fn catalog_consumer_transients_back_off_then_commit_without_findings() {
         f.entorhinal.clone(),
         f.module.catalog_findings.clone(),
         f.module.catalog_filer_sender(),
+        &f.module.fatal,
     );
     while rt.catalog_progress().unwrap().acked != 1 {
         assert!(
@@ -2568,6 +2571,7 @@ fn catalog_consumer_startup_installs_a_new_ready_id_at_the_stored_journal_genera
         f.entorhinal.clone(),
         f.module.catalog_findings.clone(),
         None,
+        &f.module.fatal,
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while rt.catalog_progress().unwrap().acked != 1034 {
@@ -2591,6 +2595,45 @@ fn catalog_consumer_startup_installs_a_new_ready_id_at_the_stored_journal_genera
 }
 
 #[test]
+fn a_panic_of_either_catalog_thread_ends_the_program() {
+    for thread in ["catalog-status", "catalog-installs"] {
+        let f = Fixture::new();
+        let entorhinal = f.entorhinal.clone();
+        if thread == "catalog-status" {
+            // The peer has no stream to hand out, and panics when it is asked.
+            *entorhinal.status_watch.lock().unwrap() = Some(StatusWatchPeer {
+                opens: std::sync::mpsc::channel().0,
+                streams: VecDeque::new(),
+            });
+        } else {
+            // A poisoned lock makes the peer panic when the set is read.
+            let _ = std::thread::spawn(move || {
+                let _held = entorhinal.generation.lock().unwrap();
+                panic!("poisoning the install set");
+            })
+            .join();
+        }
+        let worker = Worker::start(
+            f.module.rt.clone(),
+            f.entorhinal.clone(),
+            f.module.catalog_findings.clone(),
+            None,
+            &f.module.fatal,
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let why = loop {
+            if let Some(why) = f.module.fatal.get() {
+                break why;
+            }
+            assert!(Instant::now() < deadline, "nobody noticed the panic");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(why.contains(thread), "{why}");
+        drop(worker);
+    }
+}
+
+#[test]
 fn catalog_consumer_startup_recovers_from_a_pending_ack_for_a_non_consumer() {
     let f = Fixture::new();
     seed_stale_ack(&f, "caller_forbidden");
@@ -2599,6 +2642,7 @@ fn catalog_consumer_startup_recovers_from_a_pending_ack_for_a_non_consumer() {
         f.entorhinal.clone(),
         f.module.catalog_findings.clone(),
         None,
+        &f.module.fatal,
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while f.module.rt.catalog_progress().unwrap().acked != 1026 {
@@ -2609,6 +2653,7 @@ fn catalog_consumer_startup_recovers_from_a_pending_ack_for_a_non_consumer() {
         std::thread::sleep(Duration::from_millis(5));
     }
     drop(worker);
+    assert_eq!(f.module.fatal.get(), None, "a stopped worker didn't panic");
     assert_eq!(f.installed(), [(ID.into(), 2)]);
     let requests = f.entorhinal.requests.lock().unwrap();
     let sequence: Vec<_> = requests

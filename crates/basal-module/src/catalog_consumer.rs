@@ -7,6 +7,7 @@ use basal_core::catalog_consumer::{
 };
 use basal_core::{Clock, Runtime, card_render, clock::Watcher};
 use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
+use basal_host::guarded;
 use basal_host::transport::{Transport, WireError};
 use basal_proto::util::lock;
 use cortexkit_bus_trait::{
@@ -1415,6 +1416,7 @@ impl Worker {
         transport: Arc<dyn Transport>,
         findings: Arc<Mutex<Findings>>,
         filer: Option<std::sync::mpsc::SyncSender<()>>,
+        fatal: &crate::fatal::Fatal,
     ) -> Self {
         let clock = rt.config().clock.clone();
         let hold_until_ms = Some(clock.now_ms().saturating_add(STARTUP_OMISSION_HOLD_MS));
@@ -1428,10 +1430,11 @@ impl Worker {
         let status_wake = wake.clone();
         let status_transport = transport.clone();
         let (status_stop, stop) = tokio::sync::watch::channel(false);
-        let status_thread = std::thread::spawn(move || {
+        let status_thread = guarded::spawn("catalog-status", fatal.on_panic(), move || {
             follow_status(status_transport.as_ref(), &status_wake, stop);
-        });
-        let thread = std::thread::spawn(move || {
+        })
+        .expect("failed to spawn thread");
+        let thread = guarded::spawn("catalog-installs", fatal.on_panic(), move || {
             let clock_wake = thread_wake.clone();
             let clock_watcher: Watcher = Arc::new(move || clock_wake.clock_moved());
             thread_wake.clock.watch(&clock_watcher);
@@ -1452,7 +1455,8 @@ impl Worker {
                     delay = (delay * 2).min(Duration::from_secs(30));
                 }
             }
-        });
+        })
+        .expect("failed to spawn thread");
         Self {
             wake,
             thread: Some(thread),

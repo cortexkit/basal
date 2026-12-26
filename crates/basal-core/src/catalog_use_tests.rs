@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{Mutex, mpsc},
+    thread,
 };
 
 const PACKAGE: &str = "example--flow";
@@ -939,15 +940,38 @@ fn startup_worker_runs_sync_off_thread_and_enforces_single_sender() {
         resume_sync.recv_timeout(Duration::from_secs(5)).unwrap();
         Ok(())
     });
-    let worker = Worker::start(store.clone(), index.clone(), COMPUTER.into()).unwrap();
+    let (told, reports) = mpsc::channel();
+    let start = || {
+        let told = told.clone();
+        let panicked = move |why: &str| told.send(why.to_owned()).unwrap();
+        Worker::start(store.clone(), index.clone(), COMPUTER.into(), panicked)
+    };
+    let worker = start().unwrap();
     assert_eq!(
         wait_for_sync.recv_timeout(Duration::from_secs(5)).unwrap(),
         0
     );
-    assert!(Worker::start(store.clone(), index.clone(), COMPUTER.into()).is_err());
+    assert!(start().is_err());
     allow.send(()).unwrap();
     drop(worker);
+    assert!(reports.try_recv().is_err(), "a stopped sender didn't panic");
     assert_order(&index, &[(COMPUTER, 0, "sync")]);
+    assert!(!store.catalog_use_sender.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_sender_that_panics_is_reported() {
+    let f = Fixture::new("panic");
+    let store = f.open();
+    let index = Arc::new(Index::default());
+    index.before(|_| panic!("the reply can't be read"));
+    let (told, reports) = mpsc::channel();
+    let panicked = move |why: &str| told.send(why.to_owned()).unwrap();
+    let worker = Worker::start(store.clone(), index, COMPUTER.into(), panicked).unwrap();
+    let why = reports.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(why.contains("catalog-use"), "{why}");
+    assert!(why.contains("the reply can't be read"), "{why}");
+    drop(worker);
     assert!(!store.catalog_use_sender.load(Ordering::Acquire));
 }
 

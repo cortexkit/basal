@@ -129,13 +129,15 @@ impl RecoveredHosts {
             records.bind_identity(identity);
             records.bind_budgets(run_budgets.clone());
             let rows = accounting::rows(records.state(), &run_budgets)?;
-            registry.insert_accounted(
-                live.run_id,
-                live.flow_id,
-                records.state().generation,
-                records,
-                rows,
-            )?;
+            registry
+                .insert_accounted(
+                    live.run_id,
+                    live.flow_id,
+                    records.state().generation,
+                    records,
+                    rows,
+                )?
+                .note_claim(clock.slept_ms());
         }
         let hosts = Self {
             store,

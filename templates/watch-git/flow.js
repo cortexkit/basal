@@ -96,6 +96,8 @@ async function finishResolvedWatch(title, observed, links = [], outcome = 'met',
   }
 }
 
+// The run that starts the watch, right after it was created.
+const created = trigger?.kind === 'created';
 const ref = params.ref || 'HEAD';
 let head;
 try {
@@ -105,7 +107,9 @@ try {
   if (code === 'denied' || code === 'invalid_arguments') {
     await finishResolvedWatch(`Git watch stopped: ${code}`, { reason: code }, [], 'failed', 'The watched Git ref cannot be read.');
   }
-  // A ref may appear later; unavailable Git and captured reads retry too.
+  // A ref may appear later; unavailable Git and captured reads retry too. A
+  // watch that is set again must not go on from where it once stopped.
+  if (created) await kv.delete('baseline');
   return;
 }
 if (params.condition === 'ref_exists') {
@@ -113,9 +117,9 @@ if (params.condition === 'ref_exists') {
   return;
 }
 
-const baseline = await kv.get('baseline');
+const baseline = created ? null : await kv.get('baseline');
 if (baseline === null) {
-  // Pin the first successful read, rather than waking for existing history.
+  // Begin at the present commit, rather than waking for existing history.
   await kv.set('baseline', head);
   return;
 }

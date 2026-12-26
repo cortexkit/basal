@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use basal_host::guarded;
 
 use crate::ops::InstallFiler;
 
@@ -28,7 +30,8 @@ impl Worker {
         let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
         let pass_count = passes.clone();
-        let thread = thread::spawn(move || {
+        let panicked = filer.fatal.on_panic();
+        let thread = guarded::spawn("catalog-cards", panicked, move || {
             let mut scheduled = BTreeMap::<String, (Instant, Duration)>::new();
             while !stopped.load(Ordering::Acquire) {
                 if let Err(error) = filer.rt.replace_expired_catalog_attempts() {
@@ -88,7 +91,8 @@ impl Worker {
                     None => {}
                 }
             }
-        });
+        })
+        .expect("failed to spawn thread");
         Self {
             wake: Some(wake),
             thread: Some(thread),

@@ -61,7 +61,8 @@ pub struct RunLimits {
     /// The largest result of one call; a larger one is recorded as a
     /// rejection with code `result_too_large` before anything parses it.
     pub max_result_bytes: usize,
-    /// The wall-clock deadline of a run whose manifest sets none.
+    /// How long a run may take whose manifest sets no deadline. The time the
+    /// computer sleeps doesn't count.
     pub default_deadline: Duration,
 }
 
@@ -550,11 +551,27 @@ impl Runtime {
             ));
         }
         crate::packages::catalog_copies::reconcile_schedules_at_startup(&rt)?;
+        rt.follow_zone_data()?;
         rt.attach_host();
         rt.flush_staged_live_refusals()?;
         rt.flush_refusals()?;
         rt.shared.ready.store(true, Ordering::Release);
         Ok(rt)
+    }
+
+    fn follow_zone_data(&self) -> Result<()> {
+        let now = jiff::Timestamp::from_millisecond(self.config.clock.now_ms())
+            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        let release = crate::schedule::spec::zone_data_release();
+        let moved = crate::schedule::table::follow_zone_data(self.store(), release, now)?;
+        if moved > 0 {
+            tracing::info!(
+                release,
+                moved,
+                "schedules follow the time zone rules of this version"
+            );
+        }
+        Ok(())
     }
 
     fn new_inner(
@@ -660,11 +677,13 @@ impl Runtime {
         &self,
         transport: Arc<dyn basal_host::transport::Transport>,
         computer_id: String,
+        panicked: impl FnOnce(&str) + Send + 'static,
     ) -> Result<crate::catalog_use::Worker> {
         crate::catalog_use::Worker::start(
             self.shared.store.clone(),
             Arc::new(crate::catalog_use::EntorhinalClient(transport)),
             computer_id,
+            panicked,
         )
     }
 

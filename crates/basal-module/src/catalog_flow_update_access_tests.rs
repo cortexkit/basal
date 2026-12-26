@@ -475,9 +475,10 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
         flow["id"] = json!(wire::map_name(id).unwrap());
         flow
     };
-    for (package, setting, manifest, script, words) in [
+    for (package, version, setting, manifest, script, words) in [
         (
             "@cortexkit/flow-watch-file",
+            7,
             "path",
             include_str!("../../../templates/watch-file/manifest.json"),
             include_str!("../../../templates/watch-file/flow.js"),
@@ -485,6 +486,7 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
         ),
         (
             "@cortexkit/flow-watch-git",
+            8,
             "repo",
             include_str!("../../../templates/watch-git/manifest.json"),
             include_str!("../../../templates/watch-git/flow.js"),
@@ -492,9 +494,9 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
         ),
     ] {
         let after = release(manifest, package);
-        assert_eq!(after["version"], 7);
+        assert_eq!(after["version"], version);
         let mut before = after.clone();
-        before["version"] = json!(6);
+        before["version"] = json!(version - 1);
         before["params"][setting]["under"] = json!(["~/Work"]);
         let fixture = Fixture::new();
         install_versions(

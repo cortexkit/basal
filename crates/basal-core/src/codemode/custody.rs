@@ -75,10 +75,14 @@ impl Stream {
     }
 }
 
+/// Told why an intake worker panicked.
+pub(in crate::codemode::supervisor) type PanicHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Default)]
 pub(in crate::codemode::supervisor) struct Custody {
     state: Mutex<State>,
     streams: Mutex<BTreeMap<String, Arc<Stream>>>,
+    panicked: Mutex<Option<PanicHook>>,
     /// Called by a provider's intake worker each time it finds nothing held
     /// and is about to sleep until custody changes.
     #[cfg(test)]
@@ -118,6 +122,10 @@ impl Custody {
     #[cfg(test)]
     pub(in crate::codemode::supervisor) fn on_idle(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.idle.lock().unwrap() = Some(hook);
+    }
+    /// Without its worker, a provider's late results never arrive again.
+    pub(in crate::codemode::supervisor) fn on_panic(&self, hook: PanicHook) {
+        *self.panicked.lock().unwrap() = Some(hook);
     }
     fn stream(&self, module: &str) -> Arc<Stream> {
         self.streams
@@ -290,14 +298,22 @@ impl Custody {
         let mut thread = stream.thread.lock().unwrap();
         if thread.is_none() {
             let weak = Arc::downgrade(self);
+            let custody = weak.clone();
+            let panicked = move |why: &str| {
+                // With the custody gone, nobody waits for a late result.
+                let hook = custody
+                    .upgrade()
+                    .and_then(|custody| custody.panicked.lock().unwrap().clone());
+                if let Some(hook) = hook {
+                    hook(why);
+                }
+            };
+            let name = format!("codemode:late:{module}");
             let module = module.to_owned();
             let worker_stream = stream.clone();
+            let work = move || Self::work(weak, worker_stream, module, transport);
             *thread = Some(
-                std::thread::Builder::new()
-                    .name(format!("codemode:late:{module}"))
-                    .spawn(move || {
-                        Self::work(weak, worker_stream, module, transport);
-                    })
+                basal_host::guarded::spawn(name, panicked, work)
                     .map_err(|e| CoreError::Invalid(e.to_string()))?,
             );
         }

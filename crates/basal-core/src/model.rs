@@ -374,10 +374,12 @@ pub struct Run {
     pub flow_version: Option<u32>,
     /// The run's place in its flow's trigger order.
     pub admit_seq: Option<i64>,
-    /// The run's wall-clock budget, from its manifest or the default.
+    /// How long the run may take while the computer is awake, from its
+    /// manifest or the default.
     pub deadline_ms: Option<i64>,
     /// The time (on the runtime's clock) after which the run fails for
-    /// running too long, set when the run is first claimed.
+    /// running too long, set when the run is first claimed. It is moved by what
+    /// the computer has slept since; `run_store::Run::deadline` judges it.
     pub deadline_at: Option<i64>,
 }
 

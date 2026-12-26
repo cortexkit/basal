@@ -598,6 +598,12 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
+    /// Tells the hook when a thread that takes in the late results of a provider
+    /// has panicked. The caller ends the program, which then starts anew.
+    pub fn on_intake_panic(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.0.custody.on_panic(hook);
+    }
+
     /// Notify the hook of a run's durable end without assembling its result.
     pub fn on_terminal(&self, hook: Arc<TerminalHook>) {
         *self.0.terminal_hook.lock().unwrap() = Some(hook);
