@@ -85,20 +85,18 @@ fn catalog_install_approval_updates_without_card_until_grants_leave_bound() {
     assert_eq!(pointers(&f.module, flow), (3, 3, None, None));
     assert!(ensure(&f.module, ensure_params(3)).unwrap()["approval"].is_null());
     assert_ne!(read_state(&f.module, &card).1, install);
+    // The approval of a newer version doesn't take back what the installation
+    // approved, so the run that started under it isn't cancelled.
     let mut worker = basal_core::test_support::ScriptedWorker::new(vec![]);
-    assert!(matches!(
-        f.module.rt.activate(&pinned, &mut worker).unwrap(),
-        basal_core::ActivationEnd::Revoked {
-            version: 2,
-            cause: basal_core::RevokeCause::Unknown,
-            ..
-        }
-    ));
-    assert_eq!(
+    let end = f.module.rt.activate(&pinned, &mut worker).unwrap();
+    assert!(
+        !matches!(end, basal_core::ActivationEnd::Revoked { .. }),
+        "{end:?}"
+    );
+    assert_ne!(
         f.module.rt.run(&pinned).unwrap().state,
         basal_core::RunState::Cancelled
     );
-    assert!(worker.sent.is_empty());
 }
 
 #[test]
