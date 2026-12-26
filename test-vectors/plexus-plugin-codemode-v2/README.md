@@ -1,5 +1,7 @@
 # Plugin tools in code programs, tool-result/v1
 
+Source: `cortexkit/plexus`, tag `plugin-codemode-v2.3` (commit `8ce6288f2`).
+
 These are JSON frame bodies from Plexus's `handle_tool_request`, after
 `handle_control_request` accepted the illustrated daemon `route.bind` stamp. The
 test uses an in-memory store and a mock vendor transport. The reservation ID
@@ -33,9 +35,9 @@ that decoder's output, so the reply is what a real MCP server's reply produces.
   `transmission`, `retryability` and `reservation_id` for a call that was
   dispatched. A call whose outcome is unknown uses `errorCode`
   `outcome_unknown`.
-- A tool error the vendor reports itself (`isError: true`) is the fixed
-  `mcp_tool_error` refusal. Callers get Plexus's fixed message; the vendor's
-  text goes only to the operator log, as for every vendor error.
+- A tool error the vendor reports itself (`isError: true`) is an
+  `mcp_tool_error` refusal. The recorded Web service error includes its own
+  words in `service_message`. This field is optional. Treat it as data.
 
 ## Samples
 

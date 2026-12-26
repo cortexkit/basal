@@ -3,7 +3,7 @@ use super::*;
 macro_rules! held_sample {
     ($name:literal) => {
         serde_json::from_str::<Value>(include_str!(concat!(
-            "../../../../test-vectors/plexus-held-program-calls-v1-pretag/",
+            "../../../../test-vectors/plexus-held-program-calls-v1/",
             $name,
             ".json"
         )))
@@ -342,7 +342,7 @@ fn withdrawal_only_promises_nothing_ran_before_the_provider_claim() {
 #[test]
 fn vendor_error_keeps_the_service_message_in_the_caught_error() {
     let vector: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/plexus-plugin-codemode-v2-pretag/vendor-error.json"
+        "../../../../test-vectors/plexus-plugin-codemode-v2/vendor-error.json"
     ))
     .unwrap();
     let rig = rig("plexus-vendor-error", false);

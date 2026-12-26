@@ -5,8 +5,8 @@ mod checks;
 mod common;
 #[path = "codemode/large_results.rs"]
 mod large_results;
-#[path = "codemode/plexus_pretag.rs"]
-mod plexus_pretag;
+#[path = "codemode/plexus_replies.rs"]
+mod plexus_replies;
 #[path = "codemode/provider_names.rs"]
 mod provider_names;
 #[path = "codemode/script_diagnostics.rs"]
@@ -99,7 +99,7 @@ struct Core {
     hold_catalog: Mutex<Option<mpsc::Receiver<()>>>,
     dynamic_tools: AtomicBool,
     removal_catalog: Mutex<Option<provider_names::RemovalCatalog>>,
-    plexus_replay: Mutex<Option<plexus_pretag::Provider>>,
+    plexus_replay: Mutex<Option<plexus_replies::Provider>>,
     /// A plugin that checks the calls of the session's programs.
     checker: Mutex<Option<checks::Checker>>,
 }
@@ -439,7 +439,7 @@ impl Transport for Core {
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(plexus_pretag::Provider::entry);
+                    .map(plexus_replies::Provider::entry);
                 let mut entries = if let Some(entry) = plexus_entry {
                     vec![entry]
                 } else if self.abilities.lock().unwrap().is_some() {

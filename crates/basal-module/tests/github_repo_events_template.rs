@@ -459,7 +459,7 @@ fn creation_cleans_and_shortens_an_unknown_reason() {
 #[test]
 fn creation_stays_quiet_when_several_projects_are_covered() {
     let vector = sample(include_str!(
-        "../../../test-vectors/plexus-github-repository-coverage-v1-pretag/several-projects.json"
+        "../../../test-vectors/plexus-github-repository-coverage-v1.1/several-projects.json"
     ));
     let arguments = &vector["request"]["arguments"];
     let repo = arguments["repository"].as_str().unwrap();
@@ -481,7 +481,7 @@ fn creation_stays_quiet_when_several_projects_are_covered() {
 #[test]
 fn creation_tells_of_a_renamed_repository_whether_or_not_it_is_covered() {
     let vector = sample(include_str!(
-        "../../../test-vectors/plexus-github-repository-coverage-v1-pretag/renamed.json"
+        "../../../test-vectors/plexus-github-repository-coverage-v1.1/renamed.json"
     ));
     let arguments = &vector["request"]["arguments"];
     let repo = arguments["repository"].as_str().unwrap();

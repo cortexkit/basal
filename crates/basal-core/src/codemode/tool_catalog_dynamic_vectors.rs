@@ -34,7 +34,7 @@ const UNGRANTED: &[u8] = include_bytes!(
 );
 const SUMS: &[u8] =
     include_bytes!("../../../../test-vectors/plexus-tool-catalog-dynamic-v1.1/SHA256SUMS");
-const PLUGIN_SUMS_SHA256: &str = "1f1bc632e2015300ee6ddcd004a55cb638848914c7690bca48794437f38ff1f3";
+const PLUGIN_SUMS_SHA256: &str = "a4c471592379ba6fcecc25e9501aefa8049449c2ca2206f85fdb1acfbf7bd33e";
 const PLUGIN_CATALOG_JSON: &[u8] =
     include_bytes!("../../../../test-vectors/plexus-plugin-codemode-v2/catalog.json");
 const PLUGIN_SUMS: &[u8] =

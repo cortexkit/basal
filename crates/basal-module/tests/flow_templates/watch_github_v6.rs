@@ -279,7 +279,7 @@ fn ensure_refusals_from_plexus_wake_once_and_end_the_instance() {
 #[test]
 fn a_renamed_repository_is_named_only_by_what_could_be_a_repository() {
     let vector: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/plexus-github-watch-renamed-v1-pretag/refused.json"
+        "../../../../test-vectors/plexus-github-watch-renamed-v1/refused.json"
     ))
     .unwrap();
     let mut args = vector["request"]["arguments"].clone();
