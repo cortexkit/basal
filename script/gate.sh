@@ -156,7 +156,7 @@ remote_lane() {
         linux)
             run python3 script/check-path-deps.py
             run python3 -m unittest script.tests.check_path_deps -v
-            run cargo run --locked -p basal-module --example doctor-log-manifest -- --crate crates/basal-module --check
+            run cargo run --locked -p basal-module --example doctor-log-manifest -- --crate crates/basal-module --crate crates/basal-core --crate crates/basal-host --out crates/basal-module/doctor-manifest.json --check
             run cargo fmt --all --check
             run cargo clippy --workspace --all-targets --locked -- -D warnings
             run cargo clippy --workspace --all-targets --locked --features basal-module/rig-kill-hook -- -D warnings

@@ -58,7 +58,7 @@ jobs:
           python3 script/check-path-deps.py
           python3 -m unittest script.tests.check_path_deps -v
       - name: Check generated doctor log manifest
-        run: cargo run --locked -p basal-module --example doctor-log-manifest -- --crate crates/basal-module --check
+        run: cargo run --locked -p basal-module --example doctor-log-manifest -- --crate crates/basal-module --crate crates/basal-core --crate crates/basal-host --out crates/basal-module/doctor-manifest.json --check
       - name: Check development executable names
         run: |
           python3 script/check-ckdev-names.py
