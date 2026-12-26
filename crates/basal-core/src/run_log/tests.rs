@@ -265,26 +265,6 @@ pub(crate) fn crash_case(boundary: Boundary) {
 }
 
 #[test]
-fn crash_append_before_sync_preserves_invariant_c() {
-    crash_case(Boundary::RunLogAppended);
-}
-#[test]
-fn crash_rotation_reserve_preserves_invariant_c() {
-    crash_case(Boundary::RunLogReserved);
-}
-#[test]
-fn crash_rotation_create_preserves_invariant_c() {
-    crash_case(Boundary::RunLogCreated);
-}
-#[test]
-fn crash_rotation_link_preserves_invariant_c() {
-    crash_case(Boundary::RunLogLinked);
-}
-#[test]
-fn crash_rotation_promote_preserves_invariant_c() {
-    crash_case(Boundary::RunLogPromoted);
-}
-#[test]
 fn closed_boundary_set_has_crash_cases() {
     let cases = [
         Boundary::RunLogAppended,
