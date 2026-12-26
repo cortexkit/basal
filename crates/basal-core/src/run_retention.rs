@@ -23,6 +23,12 @@ const OBLIGATIONS: &str = "EXISTS (SELECT 1 FROM obligations o WHERE o.run_id=r.
     OR EXISTS (SELECT 1 FROM broca_calls b WHERE b.run_id=r.run_id AND COALESCE(json_extract(b.snapshot,'$.acknowledged'),0)=0) \
     OR EXISTS (SELECT 1 FROM outbox o WHERE o.kind='refusal_committed' AND CAST(json_extract(o.body,'$.run_id') AS TEXT)=r.run_id)";
 
+// A frozen or archived agent's flows are compared with the copy that was made of
+// them, and a run missing here would count as a local change that stops the
+// agent from being restored. An agent that moved away needs no such care.
+const NOT_KEPT_FOR_A_CUT: &str =
+    "r.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows WHERE kind<>'moved')";
+
 const HISTORY_PREDICATES: &[(&str, &str)] = &[
     (
         "quarantine",
@@ -58,7 +64,7 @@ const RATE_WINDOWS_PREDICATE: &str = "window_start + window_ms<=?1 AND NOT EXIST
 fn candidates(conn: &Connection, cutoff: i64, unsettled: bool) -> Result<Vec<String>> {
     let predicate = if unsettled { "" } else { "NOT" };
     let mut stmt = conn.prepare(&format!(
-        "SELECT r.run_id FROM run_history r WHERE r.ended_at<=?1 AND {predicate} ({OBLIGATIONS}) ORDER BY +r.run_id LIMIT {BATCH}"
+        "SELECT r.run_id FROM run_history r WHERE r.ended_at<=?1 AND {NOT_KEPT_FOR_A_CUT} AND {predicate} ({OBLIGATIONS}) ORDER BY +r.run_id LIMIT {BATCH}"
     ))?;
     Ok(stmt
         .query_map([cutoff], |r| r.get(0))?
@@ -140,27 +146,33 @@ pub(crate) fn trim_receipts(store: &Store, cutoff: i64) -> Result<bool> {
 }
 
 /// Records the run's trigger for good, so that it can never start a run again.
-/// Returns whether the record names this run. After a retry it names the first
-/// run of the trigger, and the retried run needs another record. The cleanup of
-/// the run log deletes a file only once every run in it has provably ended, and
-/// when a run's history is gone, a record with its id is the only proof.
+/// After a retry the trigger's record names its first run, so the retried run
+/// gets one of its own. The cleanup of the run log deletes a file only once
+/// every run in it has provably ended, and when a run's history is gone, a
+/// record with its id is the only proof. That holds for a run that made no call
+/// as well: it still wrote to the log.
 pub(crate) fn tombstone_trigger(
     tx: &Transaction<'_>,
     flow_id: &str,
     trigger_id: &str,
     run_id: &str,
     at: i64,
-) -> Result<bool> {
+) -> Result<()> {
     let key = trigger_key(flow_id, trigger_id);
     tx.execute(
         "INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('trigger',?1,?2,?3)",
         params![key, run_id, at],
     )?;
-    Ok(tx.query_row(
-        "SELECT run_id=?2 FROM tombstones WHERE kind='trigger' AND key=?1",
-        params![key, run_id],
-        |r| r.get(0),
-    )?)
+    // The table takes no third kind without a schema change. Earlier builds
+    // recorded a retried run's write keys under this one, and a write key never
+    // looks like a run id.
+    tx.execute(
+        "INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) \
+         SELECT 'idempotency_key',?2,?2,?3 \
+         WHERE (SELECT run_id FROM tombstones WHERE kind='trigger' AND key=?1)<>?2",
+        params![key, run_id, at],
+    )?;
+    Ok(())
 }
 
 // A snapshot belongs to one flow, so only that flow's runs can still use it.
@@ -172,24 +184,12 @@ const DELETE_UNUSED_SNAPSHOT: &str = "DELETE FROM run_snapshots WHERE snapshot_i
     AND (SELECT 1 FROM run_history INDEXED BY run_history_flow_order
          WHERE flow_id=?2 AND snapshot_id=?1 ORDER BY admit_seq,run_id LIMIT 1) IS NULL";
 
-fn tombstone_calls(tx: &Transaction<'_>, run_id: &str, now: i64) -> Result<()> {
-    // The end of the run already recorded its write keys if it needed them.
-    // Backfill from retained call detail before its history cascade removes it.
-    tx.execute(
-        "INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) \
-         SELECT 'idempotency_key',json_extract(detail,'$.intent.idempotency_key'),run_id,?2 \
-         FROM run_calls WHERE run_id=?1 AND class IN ('mutation','keyed_mutation') \
-         AND json_extract(detail,'$.intent.idempotency_key') IS NOT NULL",
-        params![run_id, now],
-    )?;
-    Ok(())
-}
-
 fn prune_in(tx: &Transaction<'_>, cutoff: i64, now: i64, run_id: &str) -> Result<PruneReport> {
-    // Candidates are advisory: both age and every obligation are rechecked in
-    // the chunk's transaction, including runs changed after the candidate scan.
+    // Candidates are advisory: age, every obligation and the agent's hold are
+    // rechecked in the chunk's transaction, including runs changed after the
+    // candidate scan.
     let candidate = tx.query_row(
-        &format!("SELECT r.flow_id,r.trigger_id,({OBLIGATIONS}),i.snapshot_id FROM run_history r JOIN run_identities i USING(run_id) WHERE r.ended_at<=?1 AND r.run_id=?2"),
+        &format!("SELECT r.flow_id,r.trigger_id,({OBLIGATIONS}),i.snapshot_id FROM run_history r JOIN run_identities i USING(run_id) WHERE r.ended_at<=?1 AND r.run_id=?2 AND {NOT_KEPT_FOR_A_CUT}"),
         params![cutoff, run_id],
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,i64>(3)?)),
     ).optional()?;
@@ -202,9 +202,7 @@ fn prune_in(tx: &Transaction<'_>, cutoff: i64, now: i64, run_id: &str) -> Result
             ..PruneReport::default()
         });
     }
-    if !tombstone_trigger(tx, &flow, &trigger, run_id, now)? {
-        tombstone_calls(tx, run_id, now)?;
-    }
+    tombstone_trigger(tx, &flow, &trigger, run_id, now)?;
     // Only acknowledged Broca snapshots pass the pruning check. Deleting their
     // broca_calls rows fires a trigger that removes waits and wakes before the
     // run identity is deleted.

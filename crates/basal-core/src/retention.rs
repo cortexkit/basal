@@ -12,10 +12,11 @@
 //! window a live call could refund. Closed decision cards retain the latest
 //! re-enable episode per flow forever, because its number allocates the next episode.
 //! Trigger tombstones stay forever: a source may deliver a trigger again after
-//! any length of time, and without its tombstone it would run twice. Earlier
-//! builds also kept one for each call that changed something. Those stay too,
-//! but only a retried run still adds them (see
-//! `run_retention::tombstone_trigger`).
+//! any length of time, and without its tombstone it would run twice. A retried
+//! run adds one for itself (see `run_retention::tombstone_trigger`). Earlier
+//! builds also kept one for each call that changed something. Those stay too.
+//! The runs of a flow whose agent is frozen for a move or archived are kept
+//! until that ends.
 //! Full batches schedule another bounded pass after one second rather than
 //! limiting cleanup throughput to one batch per normal maintenance interval.
 //!

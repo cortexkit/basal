@@ -388,7 +388,7 @@ impl Projection {
         // that moved to another computer returns to this one, the histories of
         // its flows here are deleted without writing tombstones. Without this
         // one, reclaim would then stop at the run's segment forever.
-        let named = crate::run_retention::tombstone_trigger(
+        crate::run_retention::tombstone_trigger(
             tx,
             &history.flow_id,
             &history.trigger_id,
@@ -399,20 +399,6 @@ impl Projection {
         let mut obligations = Vec::new();
         let mut unobserved = Vec::new();
         for call in self.state.calls.values() {
-            // Nothing looks a write key up. Only a retried run, which the
-            // trigger's record does not name, needs them to prove its end.
-            if !named
-                && matches!(
-                    call.identity.class,
-                    StoredClass::Mutation | StoredClass::KeyedMutation
-                )
-                && let Some(key) = call
-                    .intent
-                    .as_ref()
-                    .and_then(|i| i.idempotency_key.as_ref())
-            {
-                tx.execute("INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('idempotency_key',?1,?2,?3)", params![key,id,history.ended_at])?;
-            }
             if history.state != RunState::Succeeded {
                 sql::insert_call(
                     tx,

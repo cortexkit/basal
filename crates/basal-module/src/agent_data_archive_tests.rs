@@ -222,6 +222,21 @@ fn a_restore_on_the_archiving_computer_reopens_the_flows_as_they_were() {
 }
 
 #[test]
+fn a_restore_here_still_works_after_the_history_retention_has_passed() {
+    const RETENTION: i64 = 90 * 24 * 3_600_000;
+    let door = FakeDoor::new();
+    let a = Computer::new("restore-late", &door);
+    a.seed();
+    archive_agent(&door, &a);
+    let sweep = || a.module.rt.prune(2 * RETENTION, RETENTION).unwrap().pruned;
+    assert!(sweep().is_empty(), "the archived agent keeps its runs");
+    restore(&a, Op::Import, ARCHIVE_CUT).unwrap();
+    assert!(sweep().is_empty());
+    assert_eq!(restore(&a, Op::Activate, ARCHIVE_CUT).unwrap(), json!({}));
+    assert_eq!(sweep(), ["run-a-1"], "retention goes on after the restore");
+}
+
+#[test]
 fn an_archived_empty_agent_is_reopened_without_an_item() {
     let door = FakeDoor::new();
     let a = Computer::new("restore-empty", &door);

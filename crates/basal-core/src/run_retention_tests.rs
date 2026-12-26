@@ -200,33 +200,73 @@ fn receipts_calls_tombstones_and_last_snapshot_follow_history_lifetime() {
     assert_eq!(f.count("tombstones"), 3);
 }
 
+#[test]
+fn a_frozen_or_archived_agents_runs_stay_and_a_moved_ones_go() {
+    let f = Fixture::new();
+    f.add("run", 100);
+    let hold = |kind: &str| {
+        f.store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO flows(flow_id,owner,created_at) VALUES('flow','agent',1)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO agent_move_holds(agent_id,kind,cut_id,holder,at)
+                     VALUES('agent',?1,'cut',CASE WHEN ?1<>'frozen' THEN 'elsewhere' END,1)",
+                    [kind],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let ids = f.store.read(|c| candidates(c, 100, false)).unwrap();
+    assert_eq!(ids, ["run"]);
+    for kind in ["frozen", "archived"] {
+        hold(kind);
+        assert_eq!(
+            f.store.write(|tx| prune_chunk(tx, &ids, 100, 200)).unwrap(),
+            PruneReport::default(),
+            "{kind} after the candidate scan"
+        );
+        assert_eq!(
+            prune(&f.store, 200, 100).unwrap(),
+            PruneReport::default(),
+            "{kind}"
+        );
+    }
+    hold("moved");
+    assert_eq!(prune(&f.store, 200, 100).unwrap().pruned, ["run"]);
+}
+
 /// Run-log reclaim finds a pruned run by the run id of any of its records.
 #[test]
-fn a_retried_run_keeps_a_record_that_names_it() {
+fn a_retried_run_keeps_one_record_that_names_it_however_much_it_wrote() {
     let f = Fixture::new();
     f.add("first", 100);
     f.add("retry", 100);
+    f.add("quiet-retry", 100);
     f.store
         .write(|tx| {
             tx.execute(
-                "UPDATE run_history SET trigger_id='first' WHERE run_id='retry'",
+                "UPDATE run_history SET trigger_id='first' WHERE run_id<>'first'",
                 [],
             )?;
-            for id in ["first", "retry"] {
-                tx.execute("INSERT INTO run_calls(run_id,position,kind,class,module,op,args_digest,outcome,issued_at,detail) VALUES(?1,0,0,'mutation','test','write',zeroblob(32),'fulfilled',50,json_object('intent',json_object('idempotency_key',?1||'-key')))", [id])?;
+            for (id, position) in [("first", 0), ("retry", 0), ("retry", 1)] {
+                tx.execute("INSERT INTO run_calls(run_id,position,kind,class,module,op,args_digest,outcome,issued_at,detail) VALUES(?1,?2,0,'mutation','test','write',zeroblob(32),'fulfilled',50,json_object('intent',json_object('idempotency_key',?1||'-key-'||?2)))", params![id, position])?;
             }
             Ok(())
         })
         .unwrap();
     assert_eq!(
         prune(&f.store, 200, 100).unwrap().pruned,
-        ["first", "retry"]
+        ["first", "quiet-retry", "retry"]
     );
     let records: Vec<(String, String)> = f
         .store
         .read(|c| {
             Ok(
-                c.prepare("SELECT kind,run_id FROM tombstones ORDER BY kind")?
+                c.prepare("SELECT kind,run_id FROM tombstones ORDER BY kind,run_id")?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?,
             )
@@ -235,6 +275,7 @@ fn a_retried_run_keeps_a_record_that_names_it() {
     assert_eq!(
         records,
         [
+            ("idempotency_key".into(), "quiet-retry".into()),
             ("idempotency_key".into(), "retry".into()),
             ("trigger".into(), "first".into())
         ]
