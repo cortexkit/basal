@@ -557,7 +557,7 @@ fn claim(rt: &Runtime) -> FilingAttempt {
 fn a_move_waits_only_for_a_card_that_the_person_can_answer() {
     let f = runtime();
     let rt = &f.rt;
-    // The same decides whether the Fonso may come to this computer.
+    // An open card also keeps a Fonso from moving to this computer.
     let local = || rt.store().read(|c| agent_move::local(c, AGENT)).unwrap();
     let old = filed(rt, 1, true);
     let busy = freeze(rt).unwrap_err();

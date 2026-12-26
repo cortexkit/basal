@@ -370,7 +370,8 @@ impl Runtime {
     }
 
     /// Asking again can't succeed, because the vault said so, for example that it
-    /// no longer has the key. The version stays without a card until somebody installs it again.
+    /// no longer has the key. The version stays without a card until somebody
+    /// installs it again.
     pub fn end_flow_card_renewal(&self, attempt: &FilingAttempt, code: &str) -> Result<()> {
         let now = self.config().clock.now_ms();
         self.store().write(|tx| {

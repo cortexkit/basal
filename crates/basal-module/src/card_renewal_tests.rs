@@ -73,8 +73,9 @@ impl Consent for Peers {
     fn attach(&self, _: Arc<dyn DecisionSink>) {}
 }
 
-/// The module's filing worker asks other peers than these tests do, so let it
-/// finish before there is a card for it.
+/// The module has a filing worker of its own, whose vault and Approvals are other
+/// stand-ins than [`Peers`]. It looks for cards once at its start. Wait for that,
+/// so that it doesn't take the card of a test.
 fn wait_for_the_worker(on: &Computer) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while on.module.catalog_filer_passes() == 0 {
