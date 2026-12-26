@@ -791,6 +791,35 @@ fn store_failure_aborts_entire_tick_including_schedule_advancement() {
 }
 
 #[test]
+fn fires_planned_for_a_replaced_version_keep_their_own_numbers() {
+    let f = Fixture::new("replaced-version-numbers");
+    f.scheduled("kept");
+    f.scheduled("replaced");
+    f.schema();
+    let path = f.path(Arc::new(NoHooks));
+    // Fires that stay queued are what a number could be shared with.
+    f.rt.store()
+        .write(|tx| admission::set_draining(tx, true))
+        .unwrap();
+    assert_eq!(tick(&path, 61_000).unwrap().planned.len(), 2);
+    // Approving a new version plans what the old one still owes this way.
+    let owed = f
+        .rt
+        .store()
+        .write(|tx| {
+            crate::schedule::tick::plan_flow(
+                tx,
+                "replaced",
+                Timestamp::from_millisecond(121_000).unwrap(),
+                &SchedulerConfig::default(),
+            )
+        })
+        .unwrap();
+    assert_eq!(owed.unwrap().fires.len(), 1);
+    assert_eq!(tick(&path, 181_000).unwrap().planned.len(), 2);
+}
+
+#[test]
 fn draining_and_busy_flows_keep_planned_fires_without_blocking_other_flows() {
     let f = Fixture::new("held-fire");
     f.scheduled("busy");

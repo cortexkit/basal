@@ -147,7 +147,9 @@ pub struct Planned {
 
 /// Plans one schedule up to `now`, in the caller's transaction: stores its
 /// fires and advances it. Does nothing (returns `None`) when the schedule
-/// does not exist, is disabled, or is not due.
+/// does not exist, is disabled, or is not due. Used where a new version is
+/// about to replace the schedule, so the next due time it leaves behind is
+/// not announced.
 pub fn plan_flow(
     tx: &Transaction,
     flow_id: &str,
@@ -171,7 +173,7 @@ fn plan_flow_in(
     flow_id: &str,
     now: Timestamp,
     config: &SchedulerConfig,
-    staged: bool,
+    announce_next_due: bool,
 ) -> Result<Option<Planned>> {
     let Some(row) = table::load(tx, flow_id)? else {
         return Ok(None);
@@ -198,11 +200,10 @@ fn plan_flow_in(
     let fires = plan_fires(&scan, compiled.missed, now, config)?;
     let at = to_ms(now);
     for fire in &fires {
-        let seq = if staged {
-            Some(crate::run_admission::next_sequence(tx)?)
-        } else {
-            None
-        };
+        // Every fire takes its number from the shared counter. A number that
+        // SQLite picked itself would leave the counter behind, and the next
+        // fire planned while this one is still queued would get the same one.
+        let seq = crate::run_admission::next_sequence(tx)?;
         tx.execute(
             "INSERT INTO schedule_fires (flow_id, trigger_id, version, due_ms, payload, \
              planned_at, seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
@@ -232,7 +233,7 @@ fn plan_flow_in(
     )?;
     // Version replacement reports its final schedule in the extended event,
     // rather than announcing the old version's intermediate due time.
-    if staged && scan.next != row.next_due {
+    if announce_next_due && scan.next != row.next_due {
         crate::template_events::enqueue_rescheduled(tx, flow_id, at)?;
     }
     Ok(Some(Planned {
