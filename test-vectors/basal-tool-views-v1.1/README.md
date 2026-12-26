@@ -2,8 +2,9 @@
 
 These are synthetic captures from the `tool_display_` tests in Basal's
 `tool_provider_conformance` integration test, the same tests and layout as
-`../basal-tool-views-v1`. Basal now builds on cortexkit-role-tool-provider
-0.15.38 and cortexkit-role-tool-display 0.1.19.
+`test-vectors/basal-tool-views-v1/` in commit
+`74759ba8860ad6a45f8046a81f86c3b00791dca5`. Basal now builds on
+cortexkit-role-tool-provider 0.15.38 and cortexkit-role-tool-display 0.1.19.
 
 What changed from v1:
 

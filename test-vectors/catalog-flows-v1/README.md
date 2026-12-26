@@ -53,6 +53,7 @@ retains the ordinary event shape; it carries no settings. The
 records both samples from the real handler and checks them against this directory.
 
 `check-reply.json` is checksum-only for the current renderer; its card section
-does not include the structured built-in grant rows. The current-renderer
-capture is [`catalog-flows-v1.1/check-reply.json`](../catalog-flows-v1.1/check-reply.json).
+does not include the structured built-in grant rows. See the `catalog-flows-v1.1`
+tag for the next capture, or commit `74759ba8860ad6a45f8046a81f86c3b00791dca5`
+for the exact later `test-vectors/catalog-flows-v1.1/check-reply.json`.
 The other samples in this directory retain their existing handler comparisons.
