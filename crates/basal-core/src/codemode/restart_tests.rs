@@ -436,6 +436,7 @@ fn crash_between_a_completed_end_and_its_scope_close_keeps_the_result_and_closes
         assert!(!scope_closed(&store));
     }
     let f = Fixture::at_with_provider(dir, None);
+    close_leftovers(&f);
     let result = f.supervisor.result("r").unwrap().unwrap();
     assert_eq!(result["status"], "completed");
     assert_eq!(result["value"], 42);

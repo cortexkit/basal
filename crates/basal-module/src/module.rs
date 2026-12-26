@@ -323,6 +323,8 @@ impl Module {
         .with_catalog_filer(catalog_card_worker.sender());
         agent_data.sweep(&rt);
         pool.replenish();
+        // Nothing below can fail, and the threads this starts hold the store.
+        codemode.supervisor().close_leftovers();
         Ok(Self {
             rt,
             pool,

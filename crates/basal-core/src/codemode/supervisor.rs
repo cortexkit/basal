@@ -91,6 +91,13 @@ const START_DELAY: Duration = Duration::from_millis(5);
 /// the sleep would keep its slot for as long as it had left before it.
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
+/// How many scopes of earlier programs are closed at the same time.
+const LEFTOVER_CLOSERS: usize = 4;
+/// How long a thread that closes them waits after a failure, before it asks
+/// about the next scope. The wait doubles up to the limit.
+const LEFTOVER_PAUSE: Duration = Duration::from_secs(1);
+const LEFTOVER_PAUSE_MAX: Duration = Duration::from_secs(30);
+
 /// Everything that can wake a run's driver, in the order it happened.
 enum Event {
     /// The worker this run asked for, or why there is none, and how long
@@ -173,6 +180,11 @@ struct Shared {
     active: Mutex<BTreeMap<String, mpsc::Sender<Event>>>,
     /// Set once basal is stopping. Every driver ends its run at its next step.
     restarting: AtomicBool,
+    /// Wakes a thread that pauses between two closes once `restarting` is set.
+    stopping: (Mutex<()>, Condvar),
+    /// Runs that had ended before this start and whose scope is still to be
+    /// closed, until [`Supervisor::close_leftovers`] takes them.
+    leftovers: Mutex<VecDeque<String>>,
     drivers: Mutex<Drivers>,
     custody: Arc<held::Custody>,
     /// Calls each live run is awaiting while a person decides, so a reply
@@ -348,6 +360,8 @@ impl Supervisor {
             prelude_hash,
             active: Mutex::new(BTreeMap::new()),
             restarting: AtomicBool::new(false),
+            stopping: (Mutex::new(()), Condvar::new()),
+            leftovers: Mutex::new(VecDeque::new()),
             drivers: Mutex::new(Drivers::default()),
             custody: Arc::new(held::Custody::default()),
             holds: Mutex::new(BTreeMap::new()),
@@ -398,6 +412,33 @@ impl Supervisor {
         }));
         supervisor.recover()?;
         Ok(supervisor)
+    }
+
+    /// Closes the scopes that ended programs of earlier processes left open, on
+    /// threads of its own. Call it once startup can no longer fail. Each scope is
+    /// tried once: if that fails, the next start tries again, unless the scope
+    /// has expired by then. [`Self::shutdown`] waits for these threads, which
+    /// begin no other close once basal is stopping.
+    pub fn close_leftovers(&self) {
+        let left = std::mem::take(&mut *self.0.leftovers.lock().unwrap());
+        let closers = left.len().min(LEFTOVER_CLOSERS);
+        let left = Arc::new(Mutex::new(left));
+        let mut drivers = self.0.drivers.lock().unwrap();
+        if drivers.stopped {
+            return;
+        }
+        for _ in 0..closers {
+            let (shared, left) = (self.0.clone(), left.clone());
+            match thread::Builder::new()
+                .name("codemode-closer".into())
+                .spawn(move || close_leftovers(&shared, &left))
+            {
+                Ok(handle) => drivers.threads.push(handle),
+                Err(error) => {
+                    tracing::warn!(%error, "leftover run scopes stay open until the next start");
+                }
+            }
+        }
     }
 
     /// Lets go of the threads that have ended since the last program started.
@@ -526,6 +567,10 @@ impl Supervisor {
     /// wait; [`Self::shutdown`] does.
     pub fn stop_for_restart(&self) {
         self.0.restarting.store(true, Ordering::SeqCst);
+        // Whoever read the flag before it was set holds this lock until it
+        // waits, and so hears the notification.
+        drop(self.0.stopping.0.lock().unwrap());
+        self.0.stopping.1.notify_all();
         for events in self.0.active.lock().unwrap().values() {
             let _ = events.send(Event::Restart(None));
         }
@@ -805,8 +850,8 @@ impl Supervisor {
             return Err(CoreError::Invalid("cannot recover live supervisors".into()));
         }
         let runs = self.0.store.read(store::running_runs)?;
-        for id in runs {
-            let Lookup::Found(run) = self.0.store.read(|conn| store::lookup(conn, &id))? else {
+        for id in &runs {
+            let Lookup::Found(run) = self.0.store.read(|conn| store::lookup(conn, id))? else {
                 continue;
             };
             let mut terminal = restarted();
@@ -814,15 +859,15 @@ impl Supervisor {
             terminal.warnings = run.warnings;
             terminate(&self.0, &run.run_id, None, terminal, None)?;
         }
-        // An expired scope isn't among these. Core has ended it already, and
-        // one whose close keeps failing (its invoking session is gone) would be
-        // retried, and warned about, at every restart.
+        // The programs that had ended have nothing left to stop, so their scopes
+        // are closed once basal serves. One whose close just failed isn't tried
+        // again before the next start. An expired scope isn't among them. Core
+        // has ended it already, and one whose close keeps failing (its invoking
+        // session is gone) would be retried, and warned about, at every restart.
         let now = self.0.clock.now_ms();
-        for id in self.0.store.read(|conn| super::scope::owed(conn, now))? {
-            if let Err(error) = close_scope(&self.0, &id) {
-                tracing::warn!(run_id = %id, %error, "leftover run scope relies on its fixed expiry");
-            }
-        }
+        let mut owed = self.0.store.read(|conn| super::scope::owed(conn, now))?;
+        owed.retain(|id| !runs.contains(id));
+        *self.0.leftovers.lock().unwrap() = owed.into();
         Ok(())
     }
 }
@@ -3300,6 +3345,33 @@ fn release(shared: &Shared, id: &str) {
         .configure_flow(&format!("codemode:{id}"), None);
     if let Err(error) = close_scope(shared, id) {
         tracing::warn!(run_id = %id, %error, "the scope of an ended run is still open");
+    }
+}
+
+/// Closes the scopes of `left` one after another. After a failure the thread
+/// pauses, because core may be starting too.
+fn close_leftovers(shared: &Shared, left: &Mutex<VecDeque<String>>) {
+    let mut pause = LEFTOVER_PAUSE;
+    while !shared.restarting.load(Ordering::SeqCst) {
+        let Some(id) = left.lock().unwrap().pop_front() else {
+            return;
+        };
+        let Err(error) = close_scope(shared, &id) else {
+            pause = LEFTOVER_PAUSE;
+            continue;
+        };
+        if shared.restarting.load(Ordering::SeqCst) {
+            return;
+        }
+        tracing::warn!(run_id = %id, %error, "leftover run scope relies on its fixed expiry");
+        if left.lock().unwrap().is_empty() {
+            return;
+        }
+        let (lock, wake) = &shared.stopping;
+        let _ = wake.wait_timeout_while(lock.lock().unwrap(), pause, |()| {
+            !shared.restarting.load(Ordering::SeqCst)
+        });
+        pause = (pause * 2).min(LEFTOVER_PAUSE_MAX);
     }
 }
 
