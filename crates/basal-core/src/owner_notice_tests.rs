@@ -850,7 +850,8 @@ fn a_notice_does_not_promise_runs_of_a_flow_that_is_stopped_or_over() {
     let run = drive(&f, 1, None, false);
     let end = 1000 + 60 * 60 * 1000;
     assert_eq!(says(&f, &run, &watch, end - 1), Some(false));
-    assert_eq!(says(&f, &run, &watch, end), None);
+    // Its event is gone, whatever becomes of the watch.
+    assert_eq!(says(&f, &run, &watch, end), Some(false));
 }
 
 /// After its message, a watch still tidies up, and a module that is away can hold

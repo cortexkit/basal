@@ -26,9 +26,9 @@ What a reader has to know:
   `card_ended`, `not_ready`, `cant_run_here`, `settings_dont_fit`, `other_code`
   and `package_missing`. More can be added.
 - `repeats` is only in `failing`, and only if the capability above is there. It is
-  left out when Automations can't tell: if the automation is paused, removed or past
-  its end, or if it starts on events only and isn't a template instance. `recovered`, `auto_disabled` and
-  `undecided` stay as they are.
+  left out when Automations can't tell: if an automation that would run again is
+  paused, removed or past its end, or if it starts on events only and isn't a
+  template instance. `recovered`, `auto_disabled` and `undecided` stay as they are.
 
 The files hold the exact bytes of the bodies, without a newline at the end. All ids
 and names are made up.

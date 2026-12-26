@@ -277,21 +277,24 @@ fn repeats(tx: &Transaction, run_id: &str, flow: &str) -> Result<Option<bool>> {
     Ok(Some(true))
 }
 
-/// [`repeats`] for the notice: `None` too if the flow is disabled, removed or
-/// past its end, because then its trigger doesn't say what comes next.
+/// [`repeats`] for the notice. A flow that would run again, but is disabled,
+/// removed or past its end, gives `None`: its trigger doesn't say what comes next.
+/// What came only once is lost either way.
 pub(crate) fn goes_on(
     tx: &Transaction,
     run_id: &str,
     flow: &str,
     now: i64,
 ) -> Result<Option<bool>> {
-    if crate::install::is_disabled(tx, flow)?
-        || crate::packages::removed(tx, flow)?
-        || crate::templates::expired(tx, flow, now)?
+    let repeats = repeats(tx, run_id, flow)?;
+    if repeats == Some(true)
+        && (crate::install::is_disabled(tx, flow)?
+            || crate::packages::removed(tx, flow)?
+            || crate::templates::expired(tx, flow, now)?)
     {
         return Ok(None);
     }
-    repeats(tx, run_id, flow)
+    Ok(repeats)
 }
 
 fn finish(

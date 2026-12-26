@@ -1158,8 +1158,8 @@ failures, `error_kind` `undecided`, a null `failing_since_ms`, and the id and
 version of the ended run. If prefrontal provides `flow-owner-cards/v1`, a `failing`
 notice also has `repeats`: true if the flow runs again by itself, false if the
 version runs on a one-time schedule or the flow is a template instance that starts
-on events only. It is left out if the flow is disabled, removed or past its end,
-and for any other flow that starts on events only, because its next event may be
+on events only. It is left out for a flow that would run again but is disabled,
+removed or past its end, and for any other flow that starts on events only, because its next event may be
 about something else. The other kinds never have it. An older prefrontal refuses a
 member that it doesn't know, so without that capability, or while basal doesn't
 know what prefrontal provides, the member is left out. Auto-disable uses the
