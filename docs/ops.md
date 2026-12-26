@@ -707,6 +707,13 @@ If the flow's named persona pair is off, enabling is refused with
 disable cause. A flow without a named persona is held only when its version
 has bindings and all of them are off.
 
+If an unfired one-shot `remind-at` reminder fell due while paused and the
+instance has not ended, Resume makes it due immediately. It keeps its original
+due time and can start at most one run for that time, even across restarts.
+Future reminders keep their date. Repeating schedules and event triggers do
+not catch up on work missed while paused. Other re-enables, such as a restore
+or routine approval, do not catch up an overdue reminder.
+
 Reply:
 ```json
 {"flow_id":"string","state":"enabled","changed":"boolean"}

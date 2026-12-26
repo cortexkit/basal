@@ -2676,7 +2676,8 @@ fn facts(conn: &Connection, flow_id: &str) -> std::result::Result<FlowFacts, Ins
 /// protection for a flow whose limits saturated, so letting the owner undo
 /// either would let a flow's own author override its brakes. The runtime
 /// never enables a flow. Enabling a flow that is not disabled changes
-/// nothing and is allowed for its owner.
+/// nothing and is allowed for its owner. An authorized Resume makes a live,
+/// unfired one-shot reminder due again at its original time.
 pub fn enable_as(
     tx: &Transaction,
     flow_id: &str,
@@ -2732,6 +2733,9 @@ pub fn enable_as(
         }
     }
     let changed = enable(tx, flow_id, now_ms)?;
+    if changed {
+        schedule::table::resume_reminder(tx, flow_id, timestamp(now_ms)?)?;
+    }
     if changed && matches!(actor, Actor::Operator(_)) {
         // A recreated instance keeps the uninstall as evidence while it
         // waits for the person. Only its own Resume clears that removal.
