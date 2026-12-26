@@ -1676,51 +1676,43 @@ fn second_close_returns_while_the_first_is_parked_in_the_committer() {
     });
 }
 
-/// Calls `while_closing` once, just before a run's end is committed.
-struct WhileClosing(Mutex<Option<Box<dyn FnOnce() + Send>>>);
-impl crate::Hooks for WhileClosing {
-    fn at(&self, _: &str, boundary: &crate::Boundary) -> crate::Step {
-        if *boundary == crate::Boundary::RunStoreBuilt
-            && let Some(while_closing) = self.0.lock().unwrap().take()
-        {
-            while_closing();
-        }
-        crate::Step::Continue
-    }
-}
-
 #[test]
 fn a_run_that_the_engine_ends_at_its_deadline_is_not_a_store_failure_for_its_activation() {
-    let hooks = Arc::new(WhileClosing(Mutex::new(None)));
-    let f = Fixture::with_hooks(false, hooks.clone());
-    // Which of the two threads gets how far isn't fixed, so there are several
-    // rounds. Each way has to end without an error.
-    for round in 0..20 {
+    let f = Fixture::new(false);
+    let mut engine_was_first = 0;
+    // The activation has to look at the run before the engine's loop ends it, and
+    // to go on after that. No hook lies between, so the activation starts a
+    // little later in each round.
+    for round in 0..300_u32 {
         let id = pending_preparation(&f, &format!("late-{round}"));
         f.catalog.fail_agent_registry(None);
+        // The engine offers the run again shortly before its deadline.
+        f.clock.advance(11);
+        let offered = f.rt.startable().unwrap();
+        assert!(offered.iter().any(|(run, _)| *run == id), "{offered:?}");
         f.clock.advance(600_001);
-        let (started, activation) = std::sync::mpsc::channel();
-        let (rt, run) = (f.rt.clone(), id.clone());
-        *hooks.0.lock().unwrap() = Some(Box::new(move || {
-            let (begins, begun) = std::sync::mpsc::channel();
-            let thread = std::thread::spawn(move || {
-                begins.send(()).unwrap();
-                rt.activate(&run, &mut ScriptedWorker::new(vec![]))
+        let together = std::sync::Barrier::new(2);
+        let (ended, end) = std::thread::scope(|scope| {
+            let activation = scope.spawn(|| {
+                together.wait();
+                let later =
+                    std::time::Instant::now() + Duration::from_micros(u64::from(round) * 10);
+                while std::time::Instant::now() < later {
+                    std::hint::spin_loop();
+                }
+                f.rt.activate(&id, &mut ScriptedWorker::new(vec![]))
             });
-            begun.recv().unwrap();
-            if round % 2 == 0 {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            started.send(thread).unwrap();
-        }));
-        assert_eq!(f.rt.enforce_deadlines().unwrap(), vec![id.clone()]);
-        let end = activation.recv().unwrap().join().unwrap();
+            together.wait();
+            (f.rt.enforce_deadlines(), activation.join().unwrap())
+        });
+        engine_was_first += u32::from(ended.unwrap() == [id.clone()]);
         assert!(
             matches!(end, Ok(ActivationEnd::NotRunnable { .. })),
             "round {round}: {end:?}"
         );
         assert_eq!(f.rt.run(&id).unwrap().state, RunState::Failed);
     }
+    assert!(engine_was_first > 0);
 }
 
 #[test]
