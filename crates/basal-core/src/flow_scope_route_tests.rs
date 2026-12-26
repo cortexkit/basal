@@ -215,6 +215,7 @@ fn other_flows_add_no_step_to_the_queries_for_one() {
     .unwrap();
     let asked = [
         ("own-replaced", 1, None),
+        ("own-owed", 1, None),
         ("instance-bound", 1, None),
         ("template-moved", 1, None),
         ("copy-card", 1, Some("card-a")),
@@ -240,6 +241,105 @@ fn other_flows_add_no_step_to_the_queries_for_one() {
     c.execute_batch(OTHER_FLOWS).unwrap();
     assert_eq!(source::all(&c, 10).unwrap().len(), 18 + 3 * 200);
     assert_eq!(measure(), few);
+
+    // Grow the queried flow's history without adding any open obligations.
+    c.execute_batch(
+        "INSERT INTO run_history(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,trigger,admitted_at,admit_seq,ended_at,state,
+              result_size,call_counts,writes_sent,tokens_charged,cost_microusd,broken,activation_count,script_started,phase,deadline_exempt,history_lost,commit_seq)
+         SELECT 'old-owed-'||n,'own-owed',1,1,'t','manual','{}',0,n,1,'failed',0,'{}',1,0,0,0,1,1,'closed',0,0,n
+         FROM (WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<4000) SELECT n FROM seq)",
+    )
+    .unwrap();
+    assert_eq!(measure(), few);
+}
+
+#[test]
+fn standing_projections_keep_independent_current_and_required_flags() {
+    use crate::standing::{self, SCOPE_KEPT, SCOPE_SERVING};
+
+    let c = connection();
+    c.execute_batch(EVERY_KIND).unwrap();
+    c.execute_batch(OTHER_FLOWS).unwrap();
+    c.execute_batch(
+        "UPDATE package_approvals SET catalog_held=1 WHERE package='pack' AND version=1",
+    )
+    .unwrap();
+    let read = |sql: &str, flow: &str| {
+        c.prepare_cached(sql)
+            .unwrap()
+            .query_map(rusqlite::params![10, flow], standing::scope_row)
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+
+    let serving = read(SCOPE_SERVING, "copy-card");
+    assert_eq!(serving.len(), 1);
+    assert_eq!(serving[0].install, "card-b");
+    assert!(serving[0].current);
+
+    let kept = read(SCOPE_KEPT, "copy-card");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].install, "card-a");
+    assert!(kept[0].required && !kept[0].current);
+
+    let all = standing::scope_all(&c, 10).unwrap();
+    let mut matching = all.iter().filter(|row| row.flow == "more-copy-1");
+    let both = matching.next().unwrap();
+    assert!(both.current && both.required);
+    assert!(matching.next().is_none());
+
+    let held = read(SCOPE_SERVING, "instance");
+    assert_eq!(held.len(), 1);
+    assert!(held[0].held && held[0].approved && !held[0].revoked);
+
+    assert!(read(SCOPE_SERVING, "instance-pending").is_empty());
+    let pending = read(SCOPE_KEPT, "instance-pending");
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].required && !pending[0].approved);
+}
+
+#[test]
+fn scope_reads_no_script_and_serving_reads_no_work() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let mut c = connection();
+    c.execute_batch(EVERY_KIND).unwrap();
+    c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            column_name: "script",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+    assert_eq!(source::all(&c, 10).unwrap().len(), 18);
+    assert!(source::one(&c, 10, "own", 1, None).unwrap().is_some());
+    assert!(
+        source::for_run(&c, 10, "copy-card", 1, "live-copy-card")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(source::route_keys(&c, 10, "copy-card").unwrap().len(), 2);
+
+    c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "live_runs" | "run_history" | "obligations" | "catalog_run_installs",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+    for flow in ["own", "instance", "template", "copy"] {
+        let rows = c
+            .prepare_cached(crate::standing::SCOPE_SERVING)
+            .unwrap()
+            .query_map(rusqlite::params![10, flow], crate::standing::scope_row)
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{flow}");
+    }
 }
 
 #[test]

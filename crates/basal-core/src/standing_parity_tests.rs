@@ -24,7 +24,7 @@ use crate::packages;
 use crate::rate::{RateLimits, Take};
 use crate::runtime_authorization_regressions::{TestRuntime, connection};
 use crate::serving_install;
-use crate::{CoreError, Runtime};
+use crate::{CoreError, Runtime, standing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Source {
@@ -32,6 +32,17 @@ pub(super) enum Source {
     Package,
     CatalogCopy,
     CatalogTemplate,
+}
+
+impl From<standing::Source> for Source {
+    fn from(source: standing::Source) -> Self {
+        match source {
+            standing::Source::Own => Self::Own,
+            standing::Source::Package => Self::Package,
+            standing::Source::CatalogCopy => Self::CatalogCopy,
+            standing::Source::CatalogTemplate => Self::CatalogTemplate,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -910,8 +921,26 @@ fn compare_flow_readers(
                 flow,
                 *version,
                 install.as_deref(),
+            ));
+            let actual_label = classify(standing::scope_one(
+                conn,
+                now,
+                flow,
+                *version,
+                install.as_deref(),
             ))
-            .map(|o| o.map(|l| l.value));
+            .map(|o| o.map(|row| Source::from(row.source)));
+            let expected_label = refr
+                .as_ref()
+                .map(|o| o.as_ref().map(|l| l.source))
+                .map_err(|e| *e);
+            cmp_opt(
+                &format!("standing scope_one source ({flow}, {version}, {install:?}, now={now})"),
+                &expected_label,
+                &actual_label,
+                Source::eq,
+            )?;
+            let refr = refr.map(|o| o.map(|l| l.value));
             stats.record_opt(&refr);
             cmp_opt(
                 &format!("source::one({flow}, {version}, {install:?}, now={now})"),
@@ -925,8 +954,21 @@ fn compare_flow_readers(
     for (version, run) in query_run_probes(conn, flow, extra_runs)? {
         let prod = classify(source::for_run(conn, now, flow, version, &run))
             .map(|o| o.map(|c| CandidateView::from_source(&c)));
-        let refr = classify(reference::scope_for_run(conn, now, flow, version, &run))
-            .map(|o| o.map(|l| l.value));
+        let refr = classify(reference::scope_for_run(conn, now, flow, version, &run));
+        let selected = source::catalog_run_install(conn, flow, &run)
+            .and_then(|pin| standing::scope_one(conn, now, flow, version, pin.as_deref()));
+        let actual_label = classify(selected).map(|o| o.map(|row| Source::from(row.source)));
+        let expected_label = refr
+            .as_ref()
+            .map(|o| o.as_ref().map(|l| l.source))
+            .map_err(|e| *e);
+        cmp_opt(
+            &format!("standing scope_for_run source ({flow}, {version}, {run}, now={now})"),
+            &expected_label,
+            &actual_label,
+            Source::eq,
+        )?;
+        let refr = refr.map(|o| o.map(|l| l.value));
         stats.record_opt(&refr);
         cmp_opt(
             &format!("source::for_run({flow}, {version}, {run}, now={now})"),
@@ -984,6 +1026,18 @@ pub(super) fn compare_readers(
 ) -> std::result::Result<MatrixStats, String> {
     let mut stats = MatrixStats::default();
     let ref_all = classify(reference::scope_all(conn, now));
+    let ref_labels = ref_all
+        .as_ref()
+        .map(|v| v.iter().map(|l| l.source).collect())
+        .map_err(|e| *e);
+    let actual_labels = classify(standing::scope_all(conn, now))
+        .map(|v| v.into_iter().map(|row| Source::from(row.source)).collect());
+    cmp_vec(
+        &format!("standing scope_all sources (now={now})"),
+        &ref_labels,
+        &actual_labels,
+        Source::eq,
+    )?;
     let ref_all_views: Outcome<Vec<CandidateView>> = ref_all
         .as_ref()
         .map(|v| v.iter().map(|l| l.value.clone()).collect())
