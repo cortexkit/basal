@@ -3,12 +3,14 @@ use serde_json::Value;
 
 use crate::manifest::Audience;
 
+use super::agent_names::one_line;
 use super::{Author, Fact, FlowDetails, RenderError, fact_text, templates, words};
 
 pub(super) fn manifest_facts(
     raw: &Value,
     hash: &str,
     flow: Option<&FlowDetails<'_>>,
+    ordinary_flow: bool,
     catalog_self_audience: Option<&str>,
 ) -> Result<Vec<Fact>, RenderError> {
     let mut facts = Vec::new();
@@ -20,7 +22,19 @@ pub(super) fn manifest_facts(
         .map_err(|err| RenderError::new("elicitation_invalid_request", err.to_string()))?
     {
         let name = flow.and_then(|details| details.audience_name);
+        // A single Fonso needs no limit on how many a run acts for.
+        let single = ordinary_flow && matches!(audience, Audience::Agent { .. });
         let text = match audience {
+            Audience::Global {} if ordinary_flow => "Every Fonso in every workspace".into(),
+            Audience::Workspace { id } if ordinary_flow => {
+                let name = name.map(one_line).filter(|name| !name.is_empty());
+                format!("Every Fonso in the workspace {}", name.unwrap_or(id))
+            }
+            // The id already carries the Fonso's name if it has one.
+            Audience::Agent { id } if ordinary_flow => match id.as_str() {
+                "$self" => "This Fonso".into(),
+                _ => id,
+            },
             Audience::Global {} => {
                 "every Fonso in every workspace (global); only with your explicit approval".into()
             }
@@ -38,7 +52,12 @@ pub(super) fn manifest_facts(
                 _ => format!("Fonso {}", name.unwrap_or(&id)),
             },
         };
-        push(&mut facts, "Audience", text);
+        let label = if ordinary_flow {
+            "Works for"
+        } else {
+            "Audience"
+        };
+        push(&mut facts, label, text);
         let delegates = raw["ops"]
             .as_array()
             .into_iter()
@@ -55,16 +74,22 @@ pub(super) fn manifest_facts(
         if !delegates.is_empty() {
             push(
                 &mut facts,
-                "Can act as each Fonso in the audience for",
+                if ordinary_flow {
+                    "Can act for each of these Fonsos with"
+                } else {
+                    "Can act as each Fonso in the audience for"
+                },
                 delegates.join(", "),
             );
         }
-        let max_targets = raw["max_targets"].as_u64().unwrap_or(64);
-        push(
-            &mut facts,
-            "Acts for at most",
-            format!("{max_targets} Fonsos per run"),
-        );
+        if !single {
+            let max_targets = raw["max_targets"].as_u64().unwrap_or(64);
+            push(
+                &mut facts,
+                "Acts for at most",
+                format!("{max_targets} Fonsos per run"),
+            );
+        }
     }
     push(
         &mut facts,
@@ -176,18 +201,21 @@ pub(super) fn manifest_facts(
     Ok(facts)
 }
 
-pub(super) fn observed(facts: &mut Vec<Fact>, details: &FlowDetails<'_>) {
-    push(
-        facts,
-        "Workspace name (core-observed)",
-        details.workspace_name_error.map(str::to_owned),
-    );
+pub(super) fn observed(facts: &mut Vec<Fact>, details: &FlowDetails<'_>, ordinary_flow: bool) {
+    if let Some(error) = details.workspace_name_error {
+        let (label, value) = if ordinary_flow {
+            ("Workspace name", "couldn't be read")
+        } else {
+            ("Workspace name (core-observed)", error)
+        };
+        push(facts, label, value.to_owned());
+    }
     for room in details.room_titles {
         push(facts, "Room", format!("Posts in #{room}"));
     }
 }
 
-pub(super) fn delivery(facts: &mut Vec<Fact>, deferred_agents: &[&str]) {
+pub(super) fn delivery(facts: &mut Vec<Fact>, deferred_agents: impl Iterator<Item = String>) {
     for agent in deferred_agents {
         push(
             facts,

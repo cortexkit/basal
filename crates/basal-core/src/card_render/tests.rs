@@ -3,6 +3,7 @@ use crate::manifest::Manifest;
 use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{InstallError, InstallRequest, cards};
 use basal_host::consent::CarriedApproval;
+use std::collections::BTreeSet;
 
 const SCRIPT: &str = "return 1;";
 const INSTALL_ID: &str = "0123456789abcdef0123456789abcdef";
@@ -29,12 +30,18 @@ fn input<'a>(manifest_json: &'a str, catalog: &'a [Value]) -> CardInput<'a> {
     }
 }
 
+fn no_names() -> &'static AgentNames {
+    static NONE: std::sync::LazyLock<AgentNames> = std::sync::LazyLock::new(AgentNames::default);
+    &NONE
+}
+
 fn details() -> FlowDetails<'static> {
     FlowDetails {
         author: Author::Operator,
         removed_before: false,
         came_along: false,
         session_ref: None,
+        agent_names: no_names(),
         audience_name: None,
         workspace_name_error: None,
         room_titles: &[],
@@ -88,8 +95,8 @@ fn approval_card_names_its_author_in_words_and_by_verified_agent_id() {
         assert_eq!(rendered["flow_install"]["author"], member);
         assert!(rendered["flow_install"].get("token_usage").is_none());
         assert!(facts.contains(&json!({
-            "label":"Audience",
-            "value":"every Fonso in every workspace (global); only with your explicit approval"
+            "label":"Works for",
+            "value":"Every Fonso in every workspace"
         })));
     }
 }
@@ -1625,4 +1632,234 @@ fn a_templates_event_filter_says_that_it_is_set_for_each_copy() {
             "{trigger}"
         );
     }
+}
+
+fn names(entries: &[(&str, &str)]) -> AgentNames {
+    AgentNames::new(
+        entries
+            .iter()
+            .map(|(id, name)| ((*id).to_owned(), Some((*name).to_owned()))),
+    )
+}
+
+fn fact_value<'a>(card: &'a Value, label: &str) -> Option<&'a str> {
+    let facts = card["facts"].as_array().unwrap();
+    let fact = facts.iter().find(|fact| fact["label"] == label)?;
+    fact["value"].as_str()
+}
+
+#[test]
+fn a_flow_card_says_for_whom_the_flow_works() {
+    let registry = names(&[("ag_alba", "Alba")]);
+    let home = Some("Home");
+    let failed = Some("workspace display name unavailable");
+    let limit = Some("7 Fonsos per run");
+    let agent = |id: &str| json!({"kind":"agent","id":id});
+    let workspace = json!({"kind":"workspace","id":"ws_1"});
+    for (audience, name, error, expected, expected_limit) in [
+        (agent("ag_alba"), None, None, "Alba", None),
+        (agent("ag_unknown"), None, None, "ag_unknown", None),
+        (agent("$self"), None, None, "This Fonso", None),
+        (
+            workspace.clone(),
+            home,
+            None,
+            "Every Fonso in the workspace Home",
+            limit,
+        ),
+        (
+            workspace.clone(),
+            Some(" \n"),
+            None,
+            "Every Fonso in the workspace ws_1",
+            limit,
+        ),
+        (
+            workspace,
+            None,
+            failed,
+            "Every Fonso in the workspace ws_1",
+            limit,
+        ),
+        (
+            json!({"kind":"global"}),
+            None,
+            None,
+            "Every Fonso in every workspace",
+            limit,
+        ),
+    ] {
+        let mut raw = manifest(1);
+        raw["audience"] = audience;
+        raw["max_targets"] = json!(7);
+        raw["ops"] = json!([{"module":"mail","op":"send","for_target":"delegate"}]);
+        let bytes = raw.to_string();
+        let details = FlowDetails {
+            agent_names: &registry,
+            audience_name: name,
+            workspace_name_error: error,
+            ..details()
+        };
+        let card = flow(&input(&bytes, &[]), &details).unwrap();
+        assert_eq!(fact_value(&card, "Works for"), Some(expected), "{raw}");
+        assert_eq!(
+            fact_value(&card, "Acts for at most"),
+            expected_limit,
+            "{raw}"
+        );
+        assert_eq!(
+            fact_value(&card, "Can act for each of these Fonsos with"),
+            Some("mail send")
+        );
+        assert_eq!(
+            fact_value(&card, "Workspace name"),
+            error.map(|_| "couldn't be read")
+        );
+        for old in [
+            "Audience",
+            "Can act as each Fonso in the audience for",
+            "Workspace name (core-observed)",
+        ] {
+            assert_eq!(fact_value(&card, old), None, "{raw}");
+        }
+        assert_eq!(card["flow_install"]["manifest_json"], bytes);
+    }
+}
+
+#[test]
+fn a_flow_card_names_every_listed_fonso_and_changes_only_display_text() {
+    let mut raw = manifest(1);
+    raw["purpose"] = json!("Tell ag_basil about ag_alba.");
+    raw["explanation"] = json!("Sends ag_basil a digest.");
+    raw["sinks"] = json!([
+        {"agent":"ag_basil","digest_max":"wake"},
+        {"agent":"$self","digest_max":"silent"},
+        {"agent":"ag_gone","digest_max":"piggyback"},
+        {"kind":"room","room_id":"ag_basil","mentions":["ag_basil"]}
+    ]);
+    raw["status"] = json!(["ag_basil", "$self"]);
+    raw["claims"] = json!([{"agent":"ag_basil","source_kind":"idleness"}]);
+    raw["facts"] = json!({"targets":["ag_alba","ag_basil"]});
+    raw["board"] = json!([{"agent":"ag_basil","title":"ag_basil"}]);
+    raw["board_read"] = json!(["ag_basil"]);
+    let bytes = raw.to_string();
+    let registry = names(&[("ag_basil", "Basil")]);
+    let warnings = json!([{"code":"note","detail":"ag_basil is busy"}]);
+    let details = FlowDetails {
+        // The author is named from its own verified name, not the registry read.
+        author: Author::Scope {
+            reference: "scope-ref",
+            agent_id: "ag_alba",
+            verified_name: "Alba",
+        },
+        agent_names: &registry,
+        warnings: &warnings,
+        ..details()
+    };
+    let card = flow(&input(&bytes, &[provider(true)]), &details).unwrap();
+    for (label, expected) in [
+        (
+            "Sends digests to",
+            "Basil, may wake it; this Fonso, kept silent, never wakes it; ag_gone, delivered with its next turn",
+        ),
+        ("Can set status for", "Basil, this Fonso"),
+        ("Can claim", "Basil, when it is idle"),
+        ("Can post to board", "Basil, lane ag_basil"),
+        ("Board reads", "What's on Basil's board"),
+        ("Author", "Alba (verified)"),
+        ("Warnings", "Ag_basil is busy."),
+    ] {
+        assert_eq!(fact_value(&card, label), Some(expected), "{label}");
+    }
+    assert!(
+        fact_value(&card, "Can read")
+            .unwrap()
+            .starts_with("How busy Alba and Basil are")
+    );
+    let notifies: BTreeSet<_> = capability_row(&card, "Notifies").lines().collect();
+    assert_eq!(
+        notifies,
+        BTreeSet::from([
+            "Basil, waking it",
+            "Basil, by a mention in the room ag_basil",
+            "This Fonso, quietly",
+            "ag_gone",
+            "The room ag_basil",
+        ])
+    );
+    assert_eq!(card["explanation"]["text"], raw["explanation"]);
+    assert_eq!(card["flow_install"]["manifest_json"], bytes);
+    assert_eq!(card["flow_install"]["author"]["agent_id"], "ag_alba");
+    let hash = hex(&code_hash(SCRIPT, &bytes));
+    assert_eq!(card["binding"]["code_hash"], hash);
+    assert_eq!(fact_value(&card, "Code hash"), Some(hash.as_str()));
+
+    // Reviews and copies of catalog packages keep their wording.
+    for card in [
+        package(&input(&bytes, &[])).unwrap(),
+        catalog_copy(&input(&bytes, &[]), &details, "copy-id", "Alba").unwrap(),
+    ] {
+        assert!(
+            fact_value(&card, "Sends digests to")
+                .unwrap()
+                .starts_with("ag_basil, may wake it")
+        );
+    }
+}
+
+#[test]
+fn fonsos_that_could_be_mistaken_for_each_other_keep_their_id() {
+    let mut registry = AgentNames::new([
+        ("ag_1".into(), Some("Alba".into())),
+        ("ag_2".into(), Some(" Al\u{202e}ba\n".into())),
+        ("ag_3".into(), Some("ag_4".into())),
+        ("ag_4".into(), None),
+        ("ag_5".into(), Some("$self".into())),
+        ("ag_6".into(), Some("Basil".into())),
+        ("ag_7".into(), Some(String::new())),
+    ]);
+    for (id, expected) in [
+        ("ag_1", "Alba (ag_1)"),
+        ("ag_2", "Alba (ag_2)"),
+        ("ag_3", "ag_4 (ag_3)"),
+        ("ag_4", "ag_4"),
+        ("ag_5", "$self (ag_5)"),
+        ("ag_6", "Basil"),
+        ("ag_7", "ag_7"),
+        // A name is not an id, so it is never matched against the registry.
+        ("Basil", "Basil"),
+    ] {
+        assert_eq!(registry.label(id), expected);
+    }
+    // An id on the card that isn't registered can read like a Fonso's name.
+    let listed = json!({"status":["Basil"]}).to_string();
+    registry = registry.for_card(Author::Operator, [listed.as_str()].into_iter());
+    assert_eq!(registry.label("ag_6"), "Basil (ag_6)");
+    assert_eq!(registry.label("Basil"), "Basil");
+}
+
+#[test]
+fn an_update_names_the_fonsos_that_a_version_no_longer_reaches() {
+    let prior = sinks_manifest(1, json!([{"agent":"ag_basil","digest_max":"wake"}]));
+    let next = sinks_manifest(2, json!([{"agent":"ag_alba","digest_max":"wake"}]));
+    let mut input = input(&next, &[]);
+    input.history = History {
+        has_earlier_version: true,
+        approved: Some(Version {
+            manifest_json: &prior,
+            script: SCRIPT,
+        }),
+    };
+    let registry = names(&[("ag_alba", "Alba"), ("ag_basil", "Basil")]);
+    let details = FlowDetails {
+        agent_names: &registry,
+        ..details()
+    };
+    assert_eq!(
+        flow(&input, &details).unwrap()["comparison"]["rows"],
+        json!([
+            {"label":"Notifies","change":"removed","before":"Basil, waking it"},
+            {"label":"Notifies","change":"added","after":"Alba, waking it"}
+        ])
+    );
 }

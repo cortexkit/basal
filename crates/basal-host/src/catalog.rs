@@ -90,6 +90,12 @@ pub struct AgentDirectory {
 }
 
 impl AgentDirectory {
+    /// Every registered agent's stable id with its name, or `None` if the scan
+    /// ended early: names that weren't read could repeat one that was.
+    pub fn into_names(self) -> Option<Vec<(String, Option<String>)>> {
+        self.error.is_none().then_some(self.entries)
+    }
+
     /// Stable IDs already seen remain usable even if a later page failed.
     pub fn profile(&self, id: &str) -> Option<AgentProfile> {
         self.entries

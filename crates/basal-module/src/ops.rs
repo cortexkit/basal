@@ -49,7 +49,7 @@ use std::{
     time::Duration,
 };
 
-use basal_core::card_render;
+use basal_core::card_render::{self, AgentNames};
 use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::display::BOUND_PARAMS;
 use basal_core::install_policy::PersonaIntake;
@@ -330,6 +330,15 @@ pub(crate) const REMOVED_BEFORE_NOTE: &str = "The operator removed this automati
 /// removed its flow doesn't run, although the reply calls it approved.
 pub(crate) const STAYS_REMOVED_NOTE: &str = "The operator removed this automation, and this version stays removed. Install a new version to ask them for it again.";
 
+/// The registered names that an install card shows.
+#[derive(Clone, Copy)]
+enum CardNames<'a> {
+    /// The agents that an automation's manifest lists by id.
+    Flow(&'a AgentNames),
+    /// The one agent that a catalog copy runs as.
+    Copy(&'a str),
+}
+
 struct CardVersions {
     manifest: String,
     script: String,
@@ -405,6 +414,13 @@ impl CardVersions {
             catalog,
         }
     }
+}
+
+/// The agent that a stored install card names as the flow's author, if any.
+fn writing_agent(card: &basal_core::cards::CardRecord) -> Option<&str> {
+    let fields: Value = serde_json::from_str(&card.card).ok()?;
+    let wire = &fields["wire_author"];
+    (wire["scope"].is_string() || wire["agent_id"].is_string()).then_some(card.author.as_str())
 }
 
 fn invalid_params(e: impl std::fmt::Display) -> OpError {
@@ -1583,9 +1599,26 @@ impl Module {
         policy_facts: Vec<Value>,
     ) -> OpResult {
         let filer = &self.install_filer;
+        // A version that needs no new card needs no names either.
+        let names = if matches!(
+            self.rt
+                .install_filing(InstallKind::Flow, &installed.flow_id, installed.version)
+                .map_err(|e| self.install_error(e))?,
+            Filing::New | Filing::Send(FilingAttempt { request: None, .. })
+        ) {
+            filer.recipient_names(&installed.flow_id, installed.version, author.agent_id())?
+        } else {
+            AgentNames::default()
+        };
         let _filing = basal_proto::util::lock(&filer.serial);
-        let filing =
-            filer.prepare_flow_filing(author, manifest, request, &installed, policy_facts)?;
+        let filing = filer.prepare_flow_filing(
+            author,
+            manifest,
+            request,
+            &installed,
+            policy_facts,
+            &names,
+        )?;
         let reply = filer.finish_filing(
             InstallKind::Flow,
             &installed.flow_id,
@@ -1735,6 +1768,7 @@ impl InstallFiler {
         request: &InstallRequest,
         installed: &basal_core::Installed,
         policy_facts: Vec<Value>,
+        names: &AgentNames,
     ) -> Result<Filing, OpError> {
         let id = &installed.flow_id;
         let version = installed.version;
@@ -1787,7 +1821,7 @@ impl InstallFiler {
                 && attempt.request.is_none()
                 && !renewal
             {
-                let prepared = self.prepare_flow_card(author, manifest, attempt, &catalog);
+                let prepared = self.prepare_flow_card(author, manifest, attempt, &catalog, names);
                 let (params, statements) = match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -1806,7 +1840,7 @@ impl InstallFiler {
         }
         if renewal && let Filing::Send(attempt) = &filing {
             filing = Filing::Send(
-                self.prepare_flow_renewal(attempt)
+                self.prepare_flow_renewal(attempt, names)
                     .map_err(|failure| failure.error)?,
             );
         }
@@ -1817,7 +1851,11 @@ impl InstallFiler {
     /// that the install stored. If the vault or Approvals can't be asked now, the
     /// reservation stays and the filing worker tries again. After the vault was
     /// asked, only its permanent answer about the key ends the renewal.
-    fn prepare_flow_renewal(&self, attempt: &FilingAttempt) -> Result<FilingAttempt, SendFailure> {
+    fn prepare_flow_renewal(
+        &self,
+        attempt: &FilingAttempt,
+        names: &AgentNames,
+    ) -> Result<FilingAttempt, SendFailure> {
         let card = &attempt.card;
         let fields: Value = serde_json::from_str(&card.card)
             .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
@@ -1882,7 +1920,7 @@ impl InstallFiler {
             &manifest,
             &claimed,
             &statements,
-            None,
+            CardNames::Flow(names),
         ) {
             Ok(params) => params,
             Err(error) => {
@@ -1918,6 +1956,54 @@ impl InstallFiler {
             .unwrap_or_else(|| agent.to_owned()))
     }
 
+    /// Names for the agents other than the `author` that a card for this version
+    /// shows by id, including those of the approved version it is compared with.
+    /// Call this before taking the `serial` lock, because it can wait for the
+    /// agent registry. All names come from one read of the registry. If that read
+    /// fails, there are no names and the card shows ids.
+    pub(crate) fn recipient_names(
+        &self,
+        flow_id: &str,
+        version: u32,
+        author: Option<&str>,
+    ) -> Result<AgentNames, OpError> {
+        let manifests = self
+            .rt
+            .store()
+            .read(|conn| {
+                let mut statement = conn.prepare_cached(
+                    "SELECT manifest FROM installs WHERE flow_id=?1 AND (version=?2 OR version=(
+                        SELECT MAX(version) FROM installs WHERE flow_id=?1 AND version<?2
+                        AND state='approved' AND revoked_at IS NULL))",
+                )?;
+                let rows = statement
+                    .query_map(rusqlite::params![flow_id, version], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .map_err(|e| self.core_error(e))?;
+        let mut ids = BTreeSet::new();
+        for manifest in &manifests {
+            card_render::collect_agent_ids(manifest, &mut ids);
+        }
+        if let Some(author) = author {
+            ids.remove(author);
+        }
+        if ids.is_empty() {
+            return Ok(AgentNames::default());
+        }
+        Ok(match self.catalog.agent_directory() {
+            Some(directory) => AgentNames::new(directory.into_names().unwrap_or_default()),
+            // A catalog without a directory answers from memory.
+            None => AgentNames::new(ids.into_iter().filter_map(|id| {
+                let profile = self.catalog.agent_profile(&id).ok().flatten()?;
+                Some((id, profile.name))
+            })),
+        })
+    }
+
     fn abandon_flow_preparation(&self, attempt: &FilingAttempt) -> Result<(), OpError> {
         self.rt
             .abandon_prepared_secret_install(
@@ -1937,6 +2023,7 @@ impl InstallFiler {
         manifest: &Manifest,
         attempt: &FilingAttempt,
         catalog: &[Value],
+        names: &AgentNames,
     ) -> Result<(Value, Vec<PreparedStatement>), OpError> {
         let card = &attempt.card;
         let stored = self.card_versions(attempt.kind, &card.flow_id, card.version)?;
@@ -1949,7 +2036,7 @@ impl InstallFiler {
             manifest,
             attempt,
             &statements,
-            None,
+            CardNames::Flow(names),
         )?;
         Ok((request, statements))
     }
@@ -1995,7 +2082,7 @@ impl InstallFiler {
         manifest: &Manifest,
         attempt: &FilingAttempt,
         statements: &[PreparedStatement],
-        agent_name: Option<&str>,
+        names: CardNames<'_>,
     ) -> OpResult {
         use base64::Engine as _;
         let members = statements
@@ -2088,8 +2175,13 @@ impl InstallFiler {
                 .collect::<Vec<_>>()
         );
         let dry_run_text = basal_core::dry_run_text::render(manifest, &fields["dry_run_summary"]);
+        let no_names = AgentNames::default();
         let details = card_render::FlowDetails {
             author,
+            agent_names: match names {
+                CardNames::Flow(names) => names,
+                CardNames::Copy(_) => &no_names,
+            },
             removed_before: attempt.kind == InstallKind::Flow
                 && self.removed_by_operator(&attempt.card.flow_id)?,
             came_along: attempt.kind == InstallKind::Flow
@@ -2114,9 +2206,11 @@ impl InstallFiler {
             dry_run_text: Some(&dry_run_text),
             secrets: &secrets,
         };
-        let mut params = match agent_name {
-            Some(name) => card_render::catalog_copy(input, &details, &attempt.card.flow_id, name),
-            None => card_render::flow(input, &details),
+        let mut params = match names {
+            CardNames::Copy(name) => {
+                card_render::catalog_copy(input, &details, &attempt.card.flow_id, name)
+            }
+            CardNames::Flow(_) => card_render::flow(input, &details),
         }
         .map_err(|e| OpError::new(e.code, e.message))?;
         // The vault's batch approval is already the person's check for a card
@@ -2199,6 +2293,14 @@ impl InstallFiler {
         if kind == InstallKind::CatalogCopy {
             return self.file_catalog_copy(id, version, card_id);
         }
+        // Only a renewal is rendered here, and the names it shows are read before
+        // the lock is taken.
+        let names = match self.rt.install_filing(kind, id, version) {
+            Ok(Filing::Send(attempt)) if kind == InstallKind::Flow && attempt.request.is_none() => {
+                self.recipient_names(id, version, writing_agent(&attempt.card))?
+            }
+            _ => AgentNames::default(),
+        };
         let _serial = basal_proto::util::lock(&self.serial);
         match self.rt.install_filing(kind, id, version) {
             // Only the stored request goes out again. An install does the rest.
@@ -2208,7 +2310,7 @@ impl InstallFiler {
             }
             // An automation's card without a request is a reserved renewal.
             Ok(Filing::Send(attempt)) if kind == InstallKind::Flow => {
-                let attempt = self.prepare_flow_renewal(&attempt)?;
+                let attempt = self.prepare_flow_renewal(&attempt, &names)?;
                 self.send_filing(Filing::Send(attempt))?;
                 Ok(())
             }
@@ -2319,7 +2421,7 @@ impl InstallFiler {
                     &manifest,
                     attempt,
                     &statements,
-                    Some(&name),
+                    CardNames::Copy(&name),
                 );
                 let mut params = match params {
                     Ok(params) => params,

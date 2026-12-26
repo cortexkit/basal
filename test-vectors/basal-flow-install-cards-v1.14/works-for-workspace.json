@@ -1,0 +1,132 @@
+{
+  "method": "consent.request",
+  "params": {
+    "args_digest": "fdb9e4c9b75158d720b9b98eb2a1233b976267405962a442097a5786f784f095",
+    "binding": {
+      "attempt": 1,
+      "code_hash": "fdb9e4c9b75158d720b9b98eb2a1233b976267405962a442097a5786f784f095",
+      "flow_id": "workspace-queue",
+      "version": 1
+    },
+    "capabilities": {
+      "rows": [
+        {
+          "label": "Runs",
+          "value": "Every hour"
+        },
+        {
+          "label": "Can read",
+          "value": "Nothing"
+        },
+        {
+          "label": "Can change",
+          "value": "Nothing"
+        },
+        {
+          "label": "Notifies",
+          "value": "A Fonso in its audience"
+        }
+      ]
+    },
+    "dedup_key": "flow_install:workspace-queue:1:1:fdb9e4c9b75158d720b9b98eb2a1233b976267405962a442097a5786f784f095",
+    "default": "decline",
+    "dry_run_text": {
+      "problems": [],
+      "summary": "In the last 24 hours it would have run 24 times, every hour; the dry run tried the newest 0.",
+      "would": []
+    },
+    "explanation": {
+      "label": "What it does",
+      "text": "Checks the queue once an hour."
+    },
+    "facts": [
+      {
+        "label": "Code hash",
+        "value": "fdb9e4c9b75158d720b9b98eb2a1233b976267405962a442097a5786f784f095"
+      },
+      {
+        "label": "Works for",
+        "value": "Every Fonso in the workspace Home"
+      },
+      {
+        "label": "Acts for at most",
+        "value": "64 Fonsos per run"
+      },
+      {
+        "label": "Flow",
+        "value": "workspace-queue"
+      },
+      {
+        "label": "Version",
+        "value": "1"
+      },
+      {
+        "label": "Sends digests to",
+        "value": "A Fonso in that audience, chosen per write, delivered with its next turn"
+      },
+      {
+        "label": "Author",
+        "value": "Sample Agent (verified)"
+      }
+    ],
+    "flow_install": {
+      "author": {
+        "agent_id": "ag_vector_sample",
+        "scope": "scope-of-ag_vector_sample"
+      },
+      "code_hash": "fdb9e4c9b75158d720b9b98eb2a1233b976267405962a442097a5786f784f095",
+      "dry_run_summary": {
+        "mode": "capture",
+        "partial": false,
+        "runs": [],
+        "warnings": [],
+        "window": {
+          "capped": true,
+          "covered": null,
+          "due_times_in_window": 24,
+          "due_times_is_lower_bound": false,
+          "kind": "schedule",
+          "replayed": 0,
+          "requested": {
+            "from": "2026-04-30T00:00:00Z",
+            "to": "2026-05-01T00:00:00Z"
+          }
+        }
+      },
+      "flow_id": "workspace-queue",
+      "manifest_json": "{\"audience\":{\"id\":\"ws_sample\",\"kind\":\"workspace\"},\"explanation\":\"Checks the queue once an hour.\",\"id\":\"workspace-queue\",\"purpose\":\"Review the queue\",\"sinks\":[{\"agent\":\"$audience\",\"digest_max\":\"piggyback\"}],\"trigger\":{\"schedule\":{\"interval\":\"1h\"}},\"version\":1}",
+      "placement": null,
+      "script": "return 1;",
+      "version": 1,
+      "warnings": []
+    },
+    "kind": "flow_install",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Approve"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "prompt": "Install workspace queue?",
+    "source": {
+      "language": "javascript",
+      "text": "return 1;"
+    },
+    "target": {
+      "kind": "flow",
+      "label": "workspace-queue v1"
+    },
+    "title": "New flow",
+    "urgency": "normal"
+  },
+  "provider": "cingulate"
+}
