@@ -37,7 +37,7 @@ Call Broca’s completion tool as
 `demand` is `{iq, eq?}` on routing’s 0–100 scale. Broca uses the stamped run
 scope to select the routing profile for program completions, `broca.complete.basal.run`.
 
-A keyed call derives its run ID from the stamped agent and call key; retries attach without replay. A keyless call executes once under an OS-random ID and warns that its reply cannot be recovered. Basal's parent process (outside the confined worker) caps wall time at 30 minutes plus a separate cumulative 10 minutes waiting only on people: the worker must be blocked and every in-flight tool call waiting for a person's approval or decision. It closes the scope before cancellation kills its worker, and interrupts leftover runs at startup. Long keyed calls can return before the program finishes; `late_results` lets the caller retrieve the finished result later, and `tool.withdraw` cancels the run. Codemode runs on macOS, Linux and Windows under each OS's full worker confinement. See [the tool and role operations](ops.md#codemode).
+A keyed call derives its run ID from the stamped agent and call key; retries attach without replay. A keyless call executes once under an OS-random ID and warns that its reply cannot be recovered. Basal's parent process (outside the confined worker) caps wall time at 30 minutes plus a separate cumulative 10 minutes waiting only on people: the worker must be blocked and every in-flight tool call waiting for a person's approval or decision. When those 10 minutes are used up, only the calls still waiting for a person end (see [When nobody answers](#when-nobody-answers)); the program goes on. It closes the scope before cancellation kills its worker, and interrupts leftover runs at startup. Long keyed calls can return before the program finishes; `late_results` lets the caller retrieve the finished result later, and `tool.withdraw` cancels the run. Codemode runs on macOS, Linux and Windows under each OS's full worker confinement. See [the tool and role operations](ops.md#codemode).
 
 ## Worker runs
 
@@ -472,6 +472,23 @@ stays `outcome_unknown`; basal never resends it. Held replies are interim, not v
 the program resumes only on a final late result. Onward content results return
 `structuredContent` when present, otherwise their joined text parts; `isError: true`
 rejects the promise.
+
+## When nobody answers
+
+A run waits for people for 10 minutes altogether. After that basal takes back the
+calls that still wait for one (`tool.withdraw`), and the provider's word decides
+what the program reads:
+
+| The provider says | What the program gets |
+| --- | --- |
+| The call never ran | An error with `code: "person_not_answered"` and outcome `withdrawn` |
+| The call was done after all | Its result |
+| It can't say | An error with `code: "outcome_unknown"`: look before calling again |
+
+A program can catch the error and go on with the rest. A later call that needs a
+person ends the same way at once. The provider may leave the question open for the
+person; a yes then counts for the next call, if the provider keeps it. Runs before
+this rule ended with the status `budget_exhausted:person_wait`.
 
 ## Consent, then a fresh call
 

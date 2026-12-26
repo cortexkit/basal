@@ -226,6 +226,24 @@ pub fn package(input: &CardInput<'_>) -> Result<Value, RenderError> {
     render(input, None, None)
 }
 
+/// The most characters Entorhinal takes in a growth entry's `text`.
+const GROWTH_TEXT_MAX_CHARS: usize = 200;
+
+/// The provider's own words for a grant that an update adds or widens, or
+/// `None` for a kind that isn't about one operation. `item` is `<module>.<op>`;
+/// a module that each copy chooses (`$params.<name>`) has no words yet.
+pub fn growth_text(kind: &str, item: &str, catalog: &[Value]) -> Option<String> {
+    if !matches!(
+        kind,
+        "op_added" | "op_mutate" | "op_model_spend" | "delegate_added"
+    ) || item.starts_with('$')
+    {
+        return None;
+    }
+    let (module, op) = item.split_once('.')?;
+    words::operation_text(catalog, module, op, GROWTH_TEXT_MAX_CHARS)
+}
+
 /// Typed grant facts for the compact catalog install review. This reads the
 /// same validated manifest bytes and daemon catalog as the structured card.
 pub fn catalog_install_flow_view(

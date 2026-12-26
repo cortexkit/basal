@@ -1,7 +1,20 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const DIRECTORY: &str = "catalog-flow-update-access-v1.1";
+const DIRECTORY: &str = "catalog-flow-update-access-v1.2";
+const PREVIOUS_DIRECTORY: &str = "catalog-flow-update-access-v1.1";
+// Only these two replies change with the card wording; the other samples keep
+// their bytes in v1.1.
+const UPDATED_SAMPLES: &[&str] = &["clearing.json", "spend-events-templates.json"];
+
+fn sample_directory(name: &str) -> &'static str {
+    if UPDATED_SAMPLES.contains(&name) {
+        DIRECTORY
+    } else {
+        PREVIOUS_DIRECTORY
+    }
+}
+const GROWTH_TEXT_DIRECTORY: &str = "catalog-flow-growth-text-v1";
 const SCRIPT: &str = "return null;";
 const ROOTS_SAMPLE: &str = "roots.json";
 #[cfg(not(windows))]
@@ -46,7 +59,7 @@ fn record_update(name: &str, fixture: &Fixture, packages: &[Value]) {
             2
         );
     }
-    flow_vector_for(DIRECTORY, name, &reply);
+    flow_vector_for(sample_directory(name), name, &reply);
 }
 
 fn record_pair(name: &str, package: &str, fixture: &Fixture, before: Value, after: Value) {
@@ -355,6 +368,106 @@ fn spend_events_templates() {
     );
 }
 
+/// The provider's own words for new access go only to a caller that asks.
+#[test]
+fn new_operations_carry_their_providers_words_for_a_caller_that_reads_them() {
+    const PACKAGE: &str = "@example/repository-watch";
+    let description = format!(
+        "Read {} on Example Forge. Technical details follow.",
+        "issues, ".repeat(30)
+    );
+    let fixture = with_install_catalog(
+        Fixture::new(),
+        vec![json!({
+            "module_id":"example-forge", "display_name":"Example Forge",
+            "roles":[{"role":"management_surface","operations":[
+                {"name":"events_get","kind":"query","description":"Read one event."},
+                {"name":"issues.read","kind":"query",
+                 "description":"Read issues\u{202e} and comments\non Example Forge. Uses the module's grants."},
+                {"name":"long_read","kind":"query","description":description},
+                {"name":"plain_read","kind":"query"}
+            ]}]
+        })],
+    );
+    fixture.catalog.mock.set_flow_capable("example-forge", true);
+    for op in ["events_get", "issues.read", "long_read", "plain_read"] {
+        fixture.catalog.mock.set_op(
+            "example-forge",
+            op,
+            OpDecl {
+                kind: Some(OpKind::Query),
+                cause_echo: false,
+                shell_capable: false,
+            },
+        );
+    }
+    let watch = |version, ops: &[&str]| {
+        let ops: Vec<_> = ops
+            .iter()
+            .map(|op| json!({"module":"example-forge","op":op}))
+            .collect();
+        grants(
+            version,
+            "Repository watch",
+            "Watch one repository.",
+            json!({"ops":ops}),
+        )
+    };
+    install_versions(
+        &fixture,
+        vec![fixture.version(PACKAGE, "1.0.0", watch(1, &["events_get"]), SCRIPT)],
+    );
+    let packages = [fixture.version(
+        PACKAGE,
+        "2.0.0",
+        watch(2, &["events_get", "issues.read", "long_read", "plain_read"]),
+        SCRIPT,
+    )];
+    let check = |accepts: Option<Value>| {
+        let mut params = check_params(&packages);
+        params["review"] = json!("compact/v2");
+        if let Some(accepts) = accepts {
+            params["accepts"] = accepts;
+        }
+        fixture
+            .module
+            .handle(&caller(), "catalog_consumer.check", params)
+            .unwrap()
+    };
+    let growth = |reply: &Value| reply["card_facts"][PACKAGE]["update"]["growth"].clone();
+
+    let without = check(None);
+    assert_eq!(
+        growth(&without),
+        json!([
+            {"kind":"op_added","item":"example-forge.issues.read"},
+            {"kind":"op_added","item":"example-forge.long_read"},
+            {"kind":"op_added","item":"example-forge.plain_read"}
+        ])
+    );
+    assert_eq!(check(Some(json!(["something.else"]))), without);
+
+    let with = check(Some(json!(["something.else", "flow.growth_text"])));
+    let entries = growth(&with);
+    assert_eq!(
+        entries[0]["text"],
+        "Example Forge: Read issues and comments on Example Forge."
+    );
+    let long = entries[1]["text"].as_str().unwrap();
+    assert_eq!(long.chars().count(), 200, "{long}");
+    assert!(long.starts_with("Example Forge: Read issues, ") && long.ends_with('…'));
+    assert!(entries[2].get("text").is_none(), "{entries}");
+    // The comparison names an operation as the review's own list does.
+    let rows = with["flows"][0]["flow"]["update"]["rows"].to_string();
+    assert!(
+        rows.contains("Example Forge: Read issues"),
+        "the technical name is still shown: {rows}"
+    );
+    assert!(!rows.contains("issues.read on"), "{rows}");
+    flow_vector_for(GROWTH_TEXT_DIRECTORY, "without-text.json", &without);
+    flow_vector_for(GROWTH_TEXT_DIRECTORY, "with-text.json", &with);
+}
+
 #[test]
 fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
     let release = |text: &str, id: &str| {
@@ -461,7 +574,7 @@ fn notice_refusal() {
         "sinks.notice: notices require an ordinary flow install with per-instance approval"
     );
     assert_eq!(reply, check_notice("attention"));
-    flow_vector_for(DIRECTORY, "notice-refused.json", &reply);
+    flow_vector_for(PREVIOUS_DIRECTORY, "notice-refused.json", &reply);
 }
 
 #[cfg(not(windows))]
@@ -521,19 +634,19 @@ fn record_roots_in_scratch_home() {
 }
 
 fn assert_coverage() {
-    let committed = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors")
-        .join(DIRECTORY);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors");
     let recording = flow_vector_record_dir();
     let mut items = BTreeSet::new();
     for name in SAMPLE_FILES {
         // Windows resolves ~ through the OS profile, not HOME, so it checks
         // the committed roots sample without creating folders in that profile.
         let directory = if cfg!(windows) && *name == ROOTS_SAMPLE {
-            vector_checksum(DIRECTORY, name);
-            &committed
+            vector_checksum(sample_directory(name), name);
+            root.join(sample_directory(name))
+        } else if let Some(recording) = &recording {
+            recording.clone()
         } else {
-            recording.as_ref().unwrap_or(&committed)
+            root.join(sample_directory(name))
         };
         let reply: Value =
             serde_json::from_slice(&std::fs::read(directory.join(name)).unwrap()).unwrap();

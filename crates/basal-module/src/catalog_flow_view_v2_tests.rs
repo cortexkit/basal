@@ -3,9 +3,14 @@ use super::*;
 use crate::ops::OpError;
 
 const VECTOR_DIRECTORY: &str = "catalog-flow-view-v2";
+const UPDATED_VECTOR_DIRECTORY: &str = "catalog-flow-view-v2.6";
 
 fn vector(name: &str, reply: &Value) {
     flow_vector_for(VECTOR_DIRECTORY, name, reply);
+}
+
+fn updated_vector(name: &str, reply: &Value) {
+    flow_vector_for(UPDATED_VECTOR_DIRECTORY, name, reply);
 }
 
 fn error_vector(name: &str, error: &OpError) {
@@ -93,7 +98,7 @@ fn catalog_flow_view_compact_v2_cto_templates_and_legacy_samples() {
     assert_eq!(legacy["flows"][0]["name"], REMIND_AT);
     assert!(contains_script(&legacy, BOARD_TIDY_SCRIPT));
     assert!(contains_script(&legacy, REMIND_AT_SCRIPT));
-    vector("cto-added-legacy.json", &legacy);
+    updated_vector("cto-added-legacy.json", &legacy);
 
     let reply = check_compact_v2(&fixture, &packages);
     assert_eq!(reply["ok"], true, "{reply}");
@@ -110,7 +115,7 @@ fn catalog_flow_view_compact_v2_cto_templates_and_legacy_samples() {
     assert_no_script(&reply, &[BOARD_TIDY_SCRIPT, REMIND_AT_SCRIPT]);
     assert_eq!(reply["card_facts"][BOARD_TIDY]["version"], 5);
     assert_eq!(reply["card_facts"][REMIND_AT]["version"], 6);
-    vector("cto-added.json", &reply);
+    updated_vector("cto-added.json", &reply);
 }
 
 #[test]

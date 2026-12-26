@@ -174,7 +174,7 @@ pub(super) fn observed(facts: &mut Vec<Fact>, details: &FlowDetails<'_>) {
         details.workspace_name_error.map(str::to_owned),
     );
     for room in details.room_titles {
-        push(facts, "Room sink", format!("Posts in #{room}"));
+        push(facts, "Room", format!("Posts in #{room}"));
     }
 }
 
@@ -190,18 +190,18 @@ pub(super) fn delivery(facts: &mut Vec<Fact>, deferred_agents: &[&str]) {
 
 pub(super) fn reset(facts: &mut Vec<Fact>, has_instances: bool) {
     let value = if has_instances {
-        "Upgrading clears stored values for every instance whose epoch differs."
+        "This update clears what copies of the old version have stored."
     } else {
-        "Upgrading clears this flow's stored values."
+        "This update clears what the automation has stored."
     };
-    push(facts, "Upgrade warning", value.to_owned());
+    push(facts, "Before you update", value.to_owned());
 }
 
 pub(super) fn package_runs_as(facts: &mut Vec<Fact>, catalog_install: bool) {
     let value = if catalog_install {
         "nothing runs until you turn it on for a Fonso"
     } else {
-        "This flow runs as each Fonso whose persona lists it. Fonso-scoped grants apply to this Fonso's own data only."
+        "Each Fonso whose persona lists it, with that Fonso's own data only."
     };
     push(facts, "Runs as", value.to_owned());
 }

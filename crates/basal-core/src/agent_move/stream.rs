@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+pub(crate) use basal_proto::util::hex;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Map, Value, json};
@@ -195,10 +196,6 @@ pub(crate) const CALL: Columns = &[
     ("released_at", Int),
     ("detail", Text),
 ];
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 /// Lowercase hex back to bytes; `None` for anything else.
 pub fn unhex(text: &str) -> Option<Vec<u8>> {

@@ -89,8 +89,3 @@ fn debug_lock_order_assertions_are_active() {
     drop(sqlite);
     lock_order::assert_lock_free();
 }
-
-#[test]
-fn callbacks_during_closing_retry_without_losing_the_outcome() {
-    crate::run_host::tests::closing_and_missing_obligations_are_retryable_q5_e();
-}

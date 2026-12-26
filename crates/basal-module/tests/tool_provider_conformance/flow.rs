@@ -501,9 +501,9 @@ async fn install_reads_exact_head_bytes_on_stamped_scope_and_deduplicates() {
     assert_eq!(
         text,
         format!(
-            "Install requested for head-flow v1. The approval card is on the operator's phone ({}).\n\
+            "Install requested for head-flow v1. The approval card is waiting in Alfonso ({}).\n\
          Code hash (full): {expected}.\n\
-         Dry run (capture mode): event window; no events were replayed because event replay needs the event plane. No replay window was covered.",
+         Dry run, nothing was called or sent: it starts on events, so there was no run to try. The action dry_run with a sample trigger tries one.",
             result["card_id"].as_str().unwrap()
         )
     );
@@ -556,11 +556,10 @@ async fn install_summarizes_captured_replays_but_keeps_the_full_structured_repor
     assert_eq!(
         reply["content"][0]["text"],
         format!(
-            "Install requested for head-flow v1. The approval card is on the operator's phone ({}).\n\
+            "Install requested for head-flow v1. The approval card is waiting in Alfonso ({}).\n\
          Code hash (full): {}.\n\
-         Dry run (capture mode): 10 of 288 scheduled runs in the last 24 h replayed. Replay capped.\n\
-         Partial: captured results may leave later behavior untested.\n\
-         10 runs: stopped at mock echo, which the dry run captured and did not execute; partial.",
+         Dry run, nothing was called or sent: 10 of the 288 runs due in the last 24 h were tried, because one dry run tries only a few.\n\
+         10 runs: stopped at mock echo, because a dry run doesn't make that call. What comes after it is untested.",
             result["card_id"].as_str().unwrap(),
             result["code_hash"].as_str().unwrap()
         )
@@ -984,7 +983,7 @@ async fn all_flow_actions_reuse_ops_and_return_tool_result_v1() {
     assert_eq!(
         dry["content"][0]["text"],
         "Preview for head-flow v1.\n\
-         Dry run (capture mode): no replay window; 1 sample-trigger run replayed.\n\
+         Dry run, nothing was called or sent: 1 run with the sample trigger was tried.\n\
          1 run: succeeded; 0 calls."
     );
     assert_eq!(
@@ -1259,7 +1258,7 @@ async fn instantiate_without_version_refuses_when_no_local_approval_exists() {
     assert!(
         missing
             .message
-            .contains("comes with the package @cortexkit/flow-watch-file"),
+            .contains("it's the package @cortexkit/flow-watch-file,"),
         "{}",
         missing.message
     );

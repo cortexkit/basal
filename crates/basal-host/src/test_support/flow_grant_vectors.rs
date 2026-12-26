@@ -17,12 +17,6 @@ pub const VECTORS: &str = include_str!(
 /// The computer every recorded grant row is held on.
 pub const MACHINE_ID: &str = "deadbeef100000000000000000000000";
 
-/// The computer used by the vault's pre-tag Connect recordings.
-pub const CONNECT_FLOW_MACHINE_ID: &str = "0000000000000000000000000000000a";
-
-const CONNECT_FLOW_CASES: &str =
-    include_str!("../../../../test-vectors/claustrum-connect-flow-v2-pretag/cases.json");
-
 /// The daemon's ID in the v2.1 recordings, distinct from the vault member.
 pub const CONNECT_FLOW_V21_MACHINE_ID: &str = "0000000000000000000000000000000b";
 
@@ -30,10 +24,6 @@ pub const CONNECT_FLOW_V21_CASES: &str =
     include_str!("../../../../test-vectors/claustrum-connect-flow-v2.1-pretag/cases.json");
 
 /// The vault's Connect approval requests, without the subsequent device approvals.
-pub fn connect_flow_calls(case: &str) -> Vec<Call> {
-    connect_flow_calls_from(CONNECT_FLOW_CASES, case)
-}
-
 pub fn connect_flow_v21_calls(case: &str) -> Vec<Call> {
     connect_flow_calls_from(CONNECT_FLOW_V21_CASES, case)
 }

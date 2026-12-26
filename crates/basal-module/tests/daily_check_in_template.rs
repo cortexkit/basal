@@ -230,7 +230,7 @@ impl Test {
                     .handle(
                         &common::agent(OWNER),
                         "flow.instantiate",
-                        json!({"template":"daily-check-in","version":3,"expires_in":"365d"}),
+                        json!({"template":"daily-check-in","version":4,"expires_in":"365d"}),
                     )
                     .unwrap()
             });
@@ -526,7 +526,7 @@ fn failed_digest_does_not_save_the_cursor_or_memberships() {
 }
 
 #[test]
-fn unavailable_and_not_permitted_report_the_refusal_without_saving() {
+fn a_check_in_that_cannot_read_the_reports_fails_and_saves_nothing() {
     let mut t = Test::new();
     t.check();
     for refusal in [
@@ -534,14 +534,12 @@ fn unavailable_and_not_permitted_report_the_refusal_without_saving() {
         sample("not_permitted"),
     ] {
         t.reports(Err(refusal.clone()));
-        let run = t.check();
+        let run = t.run(NOW, DUE, RunState::Failed);
         assert_eq!(
             run.requests.len(),
             1,
             "called another service after refusal"
         );
-        assert_eq!(run.result["refusal"], refusal["code"]);
-        assert_eq!(run.result["message"], refusal["message"]);
         assert!(run.saves().is_empty());
     }
     t.reports(Ok(quiet_delta("recovered")));
@@ -552,6 +550,19 @@ fn unavailable_and_not_permitted_report_the_refusal_without_saving() {
     );
     assert!(recovered.digest().is_none());
     assert_eq!(recovered.saves()[0]["value"]["cursor"], "recovered");
+}
+
+#[test]
+fn a_check_in_that_cannot_read_its_own_board_fails_and_saves_nothing() {
+    let mut t = Test::new();
+    let mut unreadable = board_read(&[]);
+    let own = &mut unreadable["boards"][1];
+    let agent = own["agent_id"].clone();
+    *own = json!({"agent_id":agent,"error":{"code":"board_read_too_large"}});
+    *t.host.board.lock().unwrap() = unreadable;
+    let run = t.run(NOW, DUE, RunState::Failed);
+    assert!(run.digest().is_none());
+    assert!(run.saves().is_empty());
 }
 
 #[test]

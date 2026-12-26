@@ -32,6 +32,8 @@ pub(crate) const INSTALL_MARKER_KEY: &str = "catalog.install";
 /// The `check` skip code for a flow that needs a module the operator turned
 /// off on this computer.
 const MODULE_OFF: &str = "module_off";
+/// The name in `accepts` that asks for `text` in growth entries.
+const GROWTH_TEXT: &str = "flow.growth_text";
 
 #[derive(Debug, Serialize)]
 struct Refusal {
@@ -266,6 +268,12 @@ impl Module {
                 .get("skip_codes")
                 .and_then(Value::as_array)
                 .is_some_and(|codes| codes.iter().any(|code| code == MODULE_OFF));
+        // Entorhinal's older versions refuse a member they don't know, so this
+        // text goes only to a caller that names it.
+        let growth_text = params
+            .get("accepts")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name == GROWTH_TEXT));
         #[derive(Deserialize)]
         struct Params {
             packages: Vec<Value>,
@@ -294,7 +302,13 @@ impl Module {
                 "status must be \"added\" or \"present\"",
             ));
         }
-        match self.check_catalog(p.packages, prefetch, compact_v2, skip_module_off) {
+        match self.check_catalog(
+            p.packages,
+            prefetch,
+            compact_v2,
+            skip_module_off,
+            growth_text,
+        ) {
             Ok(reply) => Ok(reply),
             Err(Failure::Content(refusal)) => {
                 let accepted = if prefetch { "ready" } else { "ok" };
@@ -326,6 +340,7 @@ impl Module {
         prefetch: bool,
         compact_v2: bool,
         skip_module_off: bool,
+        growth_text: bool,
     ) -> Result<Value, Failure> {
         let mut flows = Vec::new();
         let mut skipped = Vec::new();
@@ -500,7 +515,21 @@ impl Module {
                         flow_facts["asks"] = json!(false);
                     }
                     if let Some(update) = review.update {
-                        flow_facts["update"] = json!(update);
+                        let texts: Vec<_> = update
+                            .growth
+                            .iter()
+                            .map(|entry| {
+                                card_render::growth_text(&entry.kind, &entry.item, &catalog)
+                                    .filter(|_| growth_text)
+                            })
+                            .collect();
+                        let mut update = json!(update);
+                        for (index, text) in texts.into_iter().enumerate() {
+                            if let Some(text) = text {
+                                update["growth"][index]["text"] = json!(text);
+                            }
+                        }
+                        flow_facts["update"] = update;
                     }
                     facts.insert(root.item_id.clone(), flow_facts);
                 }

@@ -221,12 +221,6 @@ pub fn point_name(boundary: &Boundary) -> String {
     format!("{boundary:?}")
 }
 
-/// Worker-message timing points were retired; no remaining boundary gets a
-/// blanket exemption from the crash campaign's reached-point assertion.
-pub fn is_repeat_prone(_point: &Point) -> bool {
-    false
-}
-
 /// Records every boundary passed, and crashes (or runs an action) at one.
 #[derive(Default)]
 pub struct Probe {

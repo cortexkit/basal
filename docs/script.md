@@ -505,6 +505,11 @@ the approved audience at delivery time. A refusal such as
 `sink_target_not_in_audience` reaches the script unchanged, so it can catch the
 rejection. Membership is not cached at install or decided by the script.
 
+`self` holds `{agent_id}` only in a template or package instance. In every other
+flow it is null, so a script that reads `self.agent_id` ends with a `TypeError`,
+and only in a run that has something to send. Name the recipient's agent id
+there. The `flow` tool's install reply points out such a script.
+
 A placeholder is never a recipient. When a digest, digest withdrawal, status,
 board or facts call names `$audience`, or any other `$`-prefixed name that basal
 did not resolve (`$self` outside a template or package instance), basal refuses

@@ -43,6 +43,7 @@ use basal_core::agent_move::{self, ActivateRefusal, Cut, DecodeError, FORMAT, Lo
 use basal_core::{CoreError, Runtime};
 use basal_host::door::{CHUNK, Door};
 use basal_host::transport::{Transport, WireError};
+use basal_proto::util::hex;
 use cortexkit_role_agent_data::{
     EmptyReply, Op,
     busy::{BusyEntry, BusyReply, BusyState},
@@ -253,10 +254,6 @@ fn source_door_refusal(action: &str, error: WireError) -> Refusal {
 fn store_error(error: CoreError) -> Refusal {
     note_cause(store_cause(&error));
     unavailable(format!("basal's store: {error}"))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The `sessionRef` of an agent's stream for one cut: stable across a

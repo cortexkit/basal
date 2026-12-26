@@ -83,6 +83,9 @@ await sink.digest('agent_0000000000000000', {
 }, 'wake');
 ```
 
+Write your agent id as text, as above. `self.agent_id` works only in copies of a
+template: in your own automation `self` is null, and reading from it ends the run.
+
 Then: `flow(action="install", script_path="flow.js", manifest_path="manifest.json")`,
 `flow(action="dry_run", flow_id="weekday-standup", version=1, window="7d")`,
 and `flow(action="list")` to check approval.

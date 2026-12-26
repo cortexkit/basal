@@ -1269,7 +1269,7 @@ fn provider_restart_wall_budget_ends_without_send_or_person_wait() {
     assert_eq!(result["status"], "budget_exhausted:wall");
     assert_eq!(
         result["error"]["message"],
-        "run budget exhausted; read (call 1) was not sent while waiting for notes to reconnect"
+        "the program used up its running time, so it ended; read (call 1) was not sent while waiting for notes to reconnect"
     );
     assert_eq!(result["person_wait_ms"], 0);
     assert_eq!(result["calls"][0]["outcome"], "tool_unavailable");
@@ -3410,7 +3410,7 @@ fn save_core_scope(f: &Fixture) {
 }
 
 #[test]
-fn person_wait_hook_exhausts_one_accumulated_run_budget() {
+fn waits_for_people_add_up_and_the_call_past_the_limit_ends() {
     let f = Fixture::new();
     f.start(
         &[("read", "notes", "read", json!({}))],
@@ -3432,8 +3432,12 @@ fn person_wait_hook_exhausts_one_accumulated_run_budget() {
     block_worker(&f);
     f.supervisor.held("r", 1, true).unwrap();
     f.clock.advance(400_000);
+    let delivery = f.delivery();
+    assert_eq!(delivery.position, 1);
+    assert_eq!(delivery.settlement, Settlement::Rejected);
+    f.finish("42");
     let result = f.terminal();
-    assert_eq!(result["status"], "budget_exhausted:person_wait");
+    assert_eq!(result["status"], "completed");
     assert_eq!(result["person_wait_ms"], 600_000);
     assert_eq!(result["calls"][0]["outcome"], "ok");
     assert_eq!(result["calls"][1]["outcome"], "outcome_unknown");
@@ -3986,21 +3990,94 @@ fn cancel_while_provider_held_withdraws_before_closing_scope() {
     );
 }
 
+/// The person's time is used up: the call ends as an error the program can
+/// catch, and the program goes on. What the error says depends on what the
+/// provider answers, because the person may have said yes at the last moment.
 #[test]
-fn provider_held_person_budget_withdraws_and_keeps_started_outcome_unknown() {
+fn a_program_goes_on_when_no_person_answers() {
+    for (answer, code, outcome) in [
+        (
+            json!({"answer":"withdrawn"}),
+            "person_not_answered",
+            Outcome::Withdrawn,
+        ),
+        (
+            json!({"answer":"already_started","outcome":"unknown"}),
+            "outcome_unknown",
+            Outcome::OutcomeUnknown,
+        ),
+    ] {
+        let f = Fixture::new();
+        let (_, pull) = f.provider_held();
+        f.clock.set(600_099);
+        assert!(f.custody_attempts.try_recv().is_err(), "still time left");
+        f.clock.set(600_100);
+        f.custody_attempt("tool.withdraw")
+            .reply
+            .send(Ok(answer))
+            .unwrap();
+        let delivery = f.delivery();
+        assert_eq!(delivery.position, 0);
+        assert_eq!(delivery.settlement, Settlement::Rejected);
+        let error: Value = serde_json::from_str(delivery.value.as_str()).unwrap();
+        assert_eq!(error["code"], code);
+        assert_eq!(error["outcome"], outcome.as_str());
+        assert!(f.supervisor.holds("r").is_empty());
+
+        // The rest of the program works as before.
+        f.issue(1, "read", json!({}));
+        f.attempt()
+            .reply
+            .send(Ok(json!({"content":[{"type":"text","text":"more"}]})))
+            .unwrap();
+        assert_eq!(f.delivery().settlement, Settlement::Fulfilled);
+
+        // No time is left for a second question.
+        f.issue(2, "read", json!({}));
+        f.attempt().reply.send(Ok(held_reply())).unwrap();
+        loop {
+            let custody = f.custody_attempts.recv_timeout(TIMEOUT).unwrap();
+            if custody.name == "tool.withdraw" {
+                custody
+                    .reply
+                    .send(Ok(json!({"answer":"withdrawn"})))
+                    .unwrap();
+                break;
+            }
+        }
+        let delivery = f.delivery();
+        assert_eq!(delivery.position, 2);
+        assert_eq!(delivery.settlement, Settlement::Rejected);
+
+        // The run ends only once no request for late answers is under way.
+        drop(pull);
+        f.finish("42");
+        let result = f.terminal();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["person_wait_ms"], 600_000);
+        assert_eq!(f.calls()[0].outcome, outcome);
+        assert_eq!(f.calls()[2].outcome, Outcome::Withdrawn);
+    }
+}
+
+/// The person answered just before the call was taken back.
+#[test]
+fn an_answer_at_the_last_moment_still_reaches_the_program() {
     let f = Fixture::new();
     let (_, pull) = f.provider_held();
     f.clock.set(600_100);
-    let withdraw = f.custody_attempt("tool.withdraw");
-    withdraw
+    f.custody_attempt("tool.withdraw")
         .reply
-        .send(Ok(json!({"answer":"already_started","outcome":"unknown"})))
+        .send(Ok(json!({"answer":"completed","result_retained":true,"result":{"content":[{"type":"text","text":"done"}],"structuredContent":{"n":42}}})))
         .unwrap();
-    let result = f.terminal();
-    assert_eq!(result["status"], "budget_exhausted:person_wait");
-    assert_eq!(result["person_wait_ms"], 600_000);
-    assert_eq!(f.calls()[0].outcome, Outcome::OutcomeUnknown);
+    let delivery = f.delivery();
+    assert_eq!(delivery.settlement, Settlement::Fulfilled);
+    let value: Value = serde_json::from_str(delivery.value.as_str()).unwrap();
+    assert_eq!(value, json!({"n":42}));
     drop(pull);
+    f.finish("42");
+    assert_eq!(f.terminal()["status"], "completed");
+    assert_eq!(f.calls()[0].outcome, Outcome::Ok);
 }
 
 #[test]
