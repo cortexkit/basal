@@ -173,23 +173,23 @@ fn approved_terms(text: &str, default_deadline_ms: i64) -> Result<Terms> {
 /// approval as read in this transaction, or `None` if it has none. The callers
 /// select the slot lookup and how the admission is counted.
 pub(crate) fn gate_with_slots(
-    tx: &Transaction,
+    conn: &rusqlite::Connection,
     flow: &str,
     approved: Option<&install::Approved>,
     ctx: &AdmitContext,
     holds_slot: impl FnOnce() -> Result<bool>,
     count_admission: impl FnOnce() -> Result<Take>,
 ) -> Result<std::result::Result<Grant, Admission>> {
-    if draining(tx)? {
+    if draining(conn)? {
         return Ok(Err(Admission::Draining));
     }
-    if crate::agent_move::flow_held(tx, flow)? {
+    if crate::agent_move::flow_held(conn, flow)? {
         return Ok(Err(Admission::Frozen));
     }
-    if crate::packages::removed(tx, flow)? || crate::templates::expired(tx, flow, ctx.now_ms)? {
+    if crate::packages::removed(conn, flow)? || crate::templates::expired(conn, flow, ctx.now_ms)? {
         return Ok(Err(Admission::NotApproved));
     }
-    match install::flow(tx, flow)? {
+    match install::flow(conn, flow)? {
         None => return Ok(Err(Admission::NotApproved)),
         Some(flow) if !flow.enabled => return Ok(Err(Admission::Disabled)),
         Some(_) => {}
@@ -200,7 +200,7 @@ pub(crate) fn gate_with_slots(
         return Ok(Err(Admission::NotApproved));
     };
     let terms = approved_terms(&approved.manifest, ctx.default_deadline_ms)?;
-    if !crate::state_epoch::matches(tx, flow, terms.state_epoch)? && holds_slot()? {
+    if !crate::state_epoch::matches(conn, flow, terms.state_epoch)? && holds_slot()? {
         return Ok(Err(Admission::StateBusy));
     }
     if let Take::Refused { .. } = count_admission()? {

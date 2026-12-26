@@ -331,9 +331,10 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
     )?;
     let mut catalog_approval_lost = false;
     let stored = if let (true, Some(package)) = (catalog, package.as_deref()) {
-        // Card approvals attest older versions in history. A run pinned to
-        // the serving catalog install id still needs its older version's own
-        // manifest and op kinds to qualify for install approval.
+        // Card approvals attest older versions in history. A run whose pinned
+        // id is on no card started under the approval of the installation, even
+        // if a card has approved the version that serves now. It still needs its
+        // older version's own manifest and op kinds to qualify for that approval.
         let row = conn.query_row(
             "SELECT i.code_hash, c.intent='on' AND c.detach_generation IS NULL
                     AND (c.approved_card_id IS NOT NULL OR c.approved_via IS 'catalog_install')
@@ -343,9 +344,11 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
                         WHERE pin.run_id=?3 AND pin.flow_id=c.flow_id AND h.version=i.version
                           AND h.code_hash=i.code_hash AND h.state='approved'
                      )),
-                     c.intent='on' AND c.detach_generation IS NULL AND c.approved_via IS 'catalog_install'
+                     c.intent='on' AND c.detach_generation IS NULL
+                     AND (c.approved_card_id IS NOT NULL OR c.approved_via IS 'catalog_install')
                      AND EXISTS (SELECT 1 FROM catalog_run_installs pin WHERE pin.run_id=?3
-                        AND pin.flow_id=c.flow_id AND pin.install_id=c.serving_install_id),
+                        AND pin.flow_id=c.flow_id AND NOT EXISTS (SELECT 1 FROM catalog_copy_cards a
+                            WHERE a.flow_id=pin.flow_id AND a.install_id=pin.install_id)),
                      c.version IS i.version, i.revoked_at IS NOT NULL,
                      EXISTS (SELECT 1 FROM catalog_installs active WHERE active.package=c.package AND active.installed=1),
                      c.intent='on' AND c.detach_generation IS NULL AND c.detach_deferred IS NULL

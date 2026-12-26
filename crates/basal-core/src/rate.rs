@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::error::{CoreError, Result};
 use crate::install::{self, Actor};
@@ -231,6 +231,26 @@ fn check_with_notice(
         return Ok(Take::Allowed);
     }
     saturate(tx, flow_id, kind, now_ms, limits, notice)
+}
+
+/// Whether the window that contains `now_ms` can take one more run. It only
+/// reads: a window without a row hasn't had a run yet.
+pub(crate) fn run_fits(
+    conn: &Connection,
+    flow_id: &str,
+    now_ms: i64,
+    limits: &RateLimits,
+) -> Result<bool> {
+    let window_ms = limits.window_ms()?;
+    let used: Option<i64> = conn
+        .query_row(
+            "SELECT runs FROM rate_windows WHERE flow_id = ?1 AND window_ms = ?2 \
+             AND window_start = ?3",
+            params![flow_id, window_ms, window_start(now_ms, window_ms)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(used.unwrap_or(0) < i64::from(limits.max_runs))
 }
 
 /// Whether the window that contains `now_ms` can take one more. Creates the

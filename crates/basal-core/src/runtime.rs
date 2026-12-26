@@ -571,7 +571,7 @@ impl Runtime {
         rt.flush_staged_live_refusals()?;
         rt.flush_refusals()?;
         rt.shared.ready.store(true, Ordering::Release);
-        rt.start_owed_creations_after_update()?;
+        rt.start_owed_creations()?;
         Ok(rt)
     }
 

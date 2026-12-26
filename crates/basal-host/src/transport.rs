@@ -1199,9 +1199,11 @@ impl SubcTransport {
             .handle
             .block_on(consumer.catalog_list())
             .map_err(map_error)?;
-        self.catalog_changes.observe(json!(catalog.generation));
         let snapshot = crate::catalog_snapshot::CatalogSnapshot::new(catalog);
         self.shared_catalog.offer(&snapshot, replace);
+        // A listener looks at the shared copy, and later reads of the same
+        // generation don't wake it again.
+        self.catalog_changes.observe(json!(snapshot.generation));
         Ok(snapshot)
     }
     fn call(&self, target: RouteTarget, body: Value, management: bool) -> Result<Value, WireError> {

@@ -583,6 +583,11 @@ fn a_message_goes_out_when_prefrontal_is_updated_later() {
     // The ten minutes are over, and nobody can read the message.
     let next = pass(&b, Duration::ZERO).unwrap();
     assert!(next > Instant::now() + TEN_MINUTES, "it stays untold");
+    // The wake for a change of the list can come before the change can be read.
+    assert!(
+        next <= Instant::now() + Duration::from_secs(60 * 60),
+        "it looks again within an hour"
+    );
     assert!(messages(&b).is_empty());
     assert_eq!(b.module.rt.untold_arrivals().unwrap().len(), 1);
 

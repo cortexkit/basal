@@ -224,6 +224,156 @@ fn a_retained_run_goes_on_under_an_approval_that_a_new_copy_would_not_get() {
     });
 }
 
+/// The released version let the installation cover such a copy. Its next version
+/// needs a card, and the person's approval must not cost them the run under way.
+#[test]
+fn approving_a_new_version_lets_a_run_go_on_that_the_installation_approved() {
+    use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
+    use basal_host::{OpDecl, OpKind};
+    use basal_proto::JsonText;
+    use serde_json::json;
+
+    use crate::packages::PackageReconciler;
+    use crate::{Admission, catalog_consumer::Root, run_driver::Gate};
+
+    const AGENT: &str = "agent_0123456789abcdef";
+    const PACKAGE: &str = "example--flow-sender";
+    let fixture = crate::runtime_authorization_regressions::TestRuntime::new();
+    let rt = &fixture.rt;
+    fixture.catalog.add_agent(AGENT);
+    fixture.catalog.set_flow_capable("mock", true);
+    for (op, kind) in [("look", OpKind::Query), ("send", OpKind::Mutate)] {
+        fixture.catalog.set_op(
+            "mock",
+            op,
+            OpDecl {
+                kind: Some(kind),
+                cause_echo: false,
+                shell_capable: false,
+            },
+        );
+    }
+    let generation = |name: &str, version: Option<(u32, &str)>| {
+        let root = version.map(|(version, op)| {
+            rt.prepare_catalog_root(Root {
+                item_id: "@example/flow-sender".into(),
+                incarnation: "sender".into(),
+                catalog_semver: format!("{version}.0.0"),
+                archive_sha256: format!("{version:064x}"),
+                package: PACKAGE.into(),
+                version,
+                script: format!("return {version};"),
+                manifest: json!({"id":PACKAGE,"version":version,"purpose":"Test a catalog copy.",
+                    "explanation":"Sends something on a schedule.",
+                    "changes":"The latest version sends the same.",
+                    "trigger":{"schedule":{"interval":"1m"}},
+                    "ops":[{"module":"mock","op":op}]})
+                .to_string(),
+            })
+            .unwrap()
+        });
+        rt.commit_catalog_generation(
+            rt.catalog_progress().unwrap().committed,
+            name,
+            root.as_slice(),
+            &[],
+        )
+        .unwrap();
+    };
+    generation("first", Some((1, "look")));
+    let ensured = rt
+        .ensure_catalog_instance(
+            PackageReconciler::Core,
+            PACKAGE,
+            AGENT,
+            1,
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(ensured["state"], "ensured");
+    let flow = ensured["flow_id"].as_str().unwrap();
+    let Admission::Admitted { run_id } = rt.admit_trigger(flow, "first", JsonText::null()).unwrap()
+    else {
+        panic!("the catalog copy did not admit its trigger");
+    };
+    // The installation doesn't cover a changing op any more, so version 1 gets
+    // its op only after it serves.
+    rt.store()
+        .write(|tx| {
+            let changed = tx.execute(
+                r#"UPDATE catalog_installs SET
+                     manifest=json_set(manifest,'$.ops',json('[{"module":"mock","op":"send"}]')),
+                     op_kinds='[{"module":"mock","op":"send","kind":"mutate"}]'"#,
+                [],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .unwrap();
+
+    generation("second", Some((2, "send")));
+    let answer = rt
+        .store()
+        .write(|tx| {
+            Ok(tx.query_row(
+                "UPDATE catalog_copy_cards SET provider='cingulate',request_id=card_id,
+                     binding='{}',send_result='filed'
+                 WHERE origin='update' AND state='pending'
+                 RETURNING card_id,flow_id,version,lower(hex(code_hash)),attempt",
+                [],
+                |r| {
+                    Ok(InstallAnswer {
+                        kind: InstallKind::Flow,
+                        elicitation_id: r.get(0)?,
+                        dedup_key: None,
+                        subject: r.get(1)?,
+                        version: r.get(2)?,
+                        code_hash: r.get(3)?,
+                        binding: json!({}),
+                        attempt: r.get(4)?,
+                        choice: InstallChoice::Approved,
+                        presence_verified: true,
+                    })
+                },
+            )?)
+        })
+        .unwrap();
+    assert!(matches!(
+        retained_catalog_install_gate(rt, &run_id),
+        Gate::Open
+    ));
+    assert!(
+        rt.answer_install_on(
+            &basal_host::DecisionPath::Consent("cingulate".into()),
+            &answer
+        )
+        .unwrap()
+    );
+    let by_card: bool = rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT version=2 AND approved_card_id IS NOT NULL AND approved_via IS NULL
+                 FROM catalog_copies",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(by_card);
+    assert!(matches!(
+        retained_catalog_install_gate(rt, &run_id),
+        Gate::Open
+    ));
+
+    // Removing the package takes back what its installation approved.
+    generation("third", None);
+    assert!(!matches!(
+        retained_catalog_install_gate(rt, &run_id),
+        Gate::Open
+    ));
+}
+
 #[test]
 fn catalog_install_approval_gate_refuses_revoked_retained_run() {
     use crate::run_driver::Gate;

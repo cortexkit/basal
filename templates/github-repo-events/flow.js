@@ -110,6 +110,13 @@ function utcHHMM(ms) {
   return new Date(ms).toISOString().slice(11, 16) + 'Z';
 }
 
+// News can be a week late, so an activity on another UTC day than the one it was
+// seen on names its day.
+function activityTime(activity, seen) {
+  const day = ms => new Date(ms).toISOString().slice(0, 10);
+  return (day(activity) === day(seen) ? '' : `${day(activity)} `) + utcHHMM(activity);
+}
+
 function commentTimestamp(text) {
   if (typeof text !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$/.test(text)) return;
   const ms = Date.parse(text);
@@ -148,7 +155,7 @@ function render(repo, kind, number, action, state, history, summary) {
     if (activity == null) {
       suffix += ` seen at ${utcHHMM(time)}`;
     } else {
-      suffix += ` at ${utcHHMM(activity)}`;
+      suffix += ` at ${activityTime(activity, time)}`;
       if (time - activity > COMMENT_DELAY_MS) suffix += ` (seen ${utcHHMM(time)})`;
     }
     suffix += excerpt ? `: "${excerpt}"` : '.';

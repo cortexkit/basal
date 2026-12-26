@@ -194,9 +194,27 @@ fn ensured_catalog_settings_move_without_looking_up_the_destination_zone() {
             text(&receiver.rt, "SELECT params FROM catalog_copies"),
             [r#"{"zone":"Europe/Paris"}"#]
         );
+        // A change that comes before the first ensure here must not start a
+        // second copy beside the one that the ensure turns on.
+        let change = || {
+            receiver
+                .rt
+                .instantiate(PACKAGE, 1, AGENT, &json!({"zone":"Europe/Lisbon"}), "1d")
+        };
+        let Err(crate::templates::TemplateError::Refused(refusal)) = change() else {
+            panic!("the copy that came with the move doesn't run yet");
+        };
+        assert_eq!(refusal.code, "instance_limit_reached");
+        assert_eq!(
+            count(&receiver.rt, "SELECT count(*) FROM template_instances"),
+            0
+        );
         let ensured = ensure(&receiver.rt, 2).unwrap();
         assert_eq!(ensured["flow_id"], reply["flow_id"]);
         assert_eq!(ensured["params"], set["params"]);
+        let changed = change().unwrap();
+        assert_eq!(changed["flow_id"], reply["flow_id"]);
+        assert_eq!(changed["params"], json!({"zone":"Europe/Lisbon"}));
     });
 }
 
@@ -594,6 +612,79 @@ fn a_copy_that_a_person_kept_disabled_stays_off_after_a_move() {
             .unwrap()
     );
     assert_eq!(count(rt, active), 1);
+}
+
+/// The permission belongs to one computer, and nothing checks for it on the new
+/// one, so there the pause would never end. A person's stop moves along.
+#[test]
+fn a_flow_paused_for_a_lost_permission_goes_on_after_a_move() {
+    const TICKER: &str = "moving-ticker";
+    let schedule = json!({"schedule":{"interval":"1h"}});
+    let install = |rt: &Runtime| {
+        install_template(
+            rt,
+            TICKER,
+            1,
+            json!({
+                "id":TICKER,"version":1,"purpose":"Look every hour.",
+                "explanation":"Runs every hour.","trigger":schedule,"params":{},
+                "template":{"max_per_agent":10,"max_lifetime":"30d"}
+            }),
+        );
+    };
+    for (stopped_by, after) in [
+        ("basal", "enabled:-:active"),
+        ("core", "enabled:-:active"),
+        ("operator:operator", "disabled:operator:operator:disabled"),
+    ] {
+        let source = clocked();
+        let rt = &source.rt;
+        install(rt);
+        rt.instantiate(TICKER, 1, AGENT, &json!({}), "30d").unwrap();
+        let own = rt
+            .install_for_owner(&crate::InstallRequest {
+                script: "return 1;".into(),
+                manifest: json!({"id":"own","version":1,"purpose":"Move test.",
+                    "explanation":"Runs every hour.","trigger":schedule})
+                .to_string(),
+                author: AGENT.into(),
+                loop_override: false,
+            })
+            .unwrap();
+        rt.approve("own", 1, &own.code_hash, "card").unwrap();
+        rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE flows SET state='disabled',disabled_by=?1,disabled_reason='grant_lost',disabled_at=1",
+                    [stopped_by],
+                )?;
+                tx.execute_batch(
+                    "UPDATE schedules SET state='disabled';
+                     INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at)
+                     SELECT flow_id,'plexus','g1','Read access',1,'run',1,'polling',0,0 FROM flows;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let staged = cut(rt, CUT);
+
+        let destination = clocked();
+        let rt = &destination.rt;
+        install(rt);
+        receive(rt, &staged);
+        assert_eq!(count(rt, "SELECT count(*) FROM agent_move_pending"), 2);
+        settled(rt);
+        rt.approve("own", 1, &own.code_hash, "card").unwrap();
+        assert_eq!(
+            text(
+                rt,
+                "SELECT f.state||':'||COALESCE(f.disabled_by,'-')||':'||s.state
+                 FROM flows f JOIN schedules s USING(flow_id)"
+            ),
+            [after, after],
+            "{stopped_by}"
+        );
+    }
 }
 
 #[test]
