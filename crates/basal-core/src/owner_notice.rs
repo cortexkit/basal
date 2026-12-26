@@ -14,7 +14,7 @@ struct Streak {
     count: u64,
     since: Option<i64>,
     latest: Option<Failure>,
-    /// What a `failing` notice says about [`repeats`]. `None` leaves it out.
+    /// What a `failing` notice says about [`goes_on`]. `None` leaves it out.
     repeats: Option<bool>,
 }
 struct Failure {
@@ -169,14 +169,16 @@ fn next_episode(tx: &Transaction, flow: &str, now: i64) -> Result<i64> {
 }
 
 /// `tells_repeats` says that prefrontal takes the member `repeats`. An older one
-/// refuses a notice with it.
+/// refuses a notice with it. `delivered` says that the run got a message through
+/// that wakes a Fonso.
 pub(crate) fn finish_run_staged(
     tx: &Transaction,
     run_id: &str,
     now: i64,
     tells_repeats: bool,
+    delivered: bool,
 ) -> Result<()> {
-    finish(tx, run_id, now, tells_repeats)
+    finish(tx, run_id, now, tells_repeats, delivered)
 }
 
 fn counted(conn: &Connection, id: &str, state: &str, kind: Option<&str>) -> Result<bool> {
@@ -191,24 +193,37 @@ fn to_tell(
     state: &str,
     kind: Option<&str>,
     now: i64,
+    delivered: bool,
 ) -> Result<Option<Streak>> {
+    let one_time = repeats(tx, run_id, flow)? == Some(false);
+    // Only something after the message didn't settle in time, such as ending the
+    // watch. The owner has what the run was for.
+    if one_time && delivered && kind == Some("deadline") {
+        return Ok(None);
+    }
     if counted(tx, run_id, state, kind)? {
         let streak = streak(tx, flow)?;
         let lasts_long = streak
             .since
             .is_some_and(|since| since <= now.saturating_sub(LONG_STREAK_MS));
-        let tell = streak.count >= 3
-            || (streak.count == 2 && lasts_long)
-            || repeats(tx, run_id, flow)? == Some(false);
+        let tell = streak.count >= 3 || (streak.count == 2 && lasts_long) || one_time;
         return Ok(tell.then_some(streak));
     }
     // A run that ended because something it needs wasn't ready doesn't count
     // against the flow: the next run finds it ready. If there is no next run,
-    // the owner has lost it all the same.
-    if state != "failed"
-        || !matches!(kind, Some("readiness_rejection" | "deadline"))
-        || repeats(tx, run_id, flow)? != Some(false)
-    {
+    // the owner has lost it all the same. The same holds for a run that still
+    // waited for its start when its instance reached its end. An instance that
+    // somebody ended is marked as removed.
+    let lost = match state {
+        "failed" => matches!(kind, Some("readiness_rejection" | "deadline")),
+        "cancelled" => {
+            kind == Some("removed")
+                && crate::templates::expired(tx, flow, now)?
+                && !crate::packages::removed(tx, flow)?
+        }
+        _ => false,
+    };
+    if !(one_time && lost) {
         return Ok(None);
     }
     let (since, latest) = tx.query_row(
@@ -237,8 +252,9 @@ fn to_tell(
 /// Whether the flow does something by itself that makes up for this failed run.
 /// A one-time schedule doesn't come again. An event is used up with the run it
 /// started, and an instance that listens to events alone, such as one that waits
-/// for a merge, may never get another. `None` if the manifest can't be read: a
-/// notice must never keep a run from ending.
+/// for a merge, may never get another. `None` for any other flow that starts on
+/// events alone, because its next event may be about something else, and if the
+/// manifest can't be read: a notice must never keep a run from ending.
 fn repeats(tx: &Transaction, run_id: &str, flow: &str) -> Result<Option<bool>> {
     let manifest: Option<String> = tx
         .query_row(
@@ -255,16 +271,36 @@ fn repeats(tx: &Transaction, run_id: &str, flow: &str) -> Result<Option<bool>> {
     if !trigger["schedule"].is_null() {
         return Ok(Some(trigger["schedule"]["at"].is_null()));
     }
-    let used_up = trigger["events"].is_array()
-        && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)",
-            [flow],
-            |r| r.get(0),
-        )?;
-    Ok(Some(!used_up))
+    if trigger["events"].is_array() {
+        return Ok(crate::templates::is_instance(tx, flow)?.then_some(false));
+    }
+    Ok(Some(true))
 }
 
-fn finish(tx: &Transaction, run_id: &str, now: i64, tells_repeats: bool) -> Result<()> {
+/// [`repeats`] for the notice: `None` too if the flow is disabled, removed or
+/// past its end, because then its trigger doesn't say what comes next.
+pub(crate) fn goes_on(
+    tx: &Transaction,
+    run_id: &str,
+    flow: &str,
+    now: i64,
+) -> Result<Option<bool>> {
+    if crate::install::is_disabled(tx, flow)?
+        || crate::packages::removed(tx, flow)?
+        || crate::templates::expired(tx, flow, now)?
+    {
+        return Ok(None);
+    }
+    repeats(tx, run_id, flow)
+}
+
+fn finish(
+    tx: &Transaction,
+    run_id: &str,
+    now: i64,
+    tells_repeats: bool,
+    delivered: bool,
+) -> Result<()> {
     let (flow, state, version, kind): (String, String, u32, Option<String>) = tx.query_row(
         "SELECT flow_id,state,flow_version,error_kind FROM run_history WHERE run_id=?1",
         [run_id],
@@ -320,9 +356,11 @@ fn finish(tx: &Transaction, run_id: &str, now: i64, tells_repeats: bool) -> Resu
         // success, so later failures skip the history scan. A flow that keeps
         // failing would otherwise rescan its whole streak on every run, inside
         // the write transaction.
-        if let Some(mut streak) = to_tell(tx, run_id, &flow, &state, kind.as_deref(), now)? {
+        if let Some(mut streak) =
+            to_tell(tx, run_id, &flow, &state, kind.as_deref(), now, delivered)?
+        {
             if tells_repeats {
-                streak.repeats = repeats(tx, run_id, &flow)?;
+                streak.repeats = goes_on(tx, run_id, &flow, now)?;
             }
             let episode = next_episode(tx, &flow, now)?;
             let owner = owner(tx, &flow)?;

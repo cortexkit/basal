@@ -300,6 +300,10 @@ fn starts_planned(conn: &Connection, flow_id: &str, now_ms: i64) -> Result<bool>
 /// The card of a version that itself came with a move holds nothing up. Basal
 /// asked for it by itself, so the person may not even know of it, and the next
 /// computer asks again. `release` withdraws it.
+///
+/// Neither does a renewal that hasn't reached Approvals, for example because the
+/// vault is locked: there is no card that the person could answer. The end of a
+/// hold goes on with it.
 fn waiting_card(conn: &Connection, agent: &str) -> Result<Option<Busy>> {
     let card: Option<(String, u32)> = conn
         .query_row(
@@ -307,7 +311,8 @@ fn waiting_card(conn: &Connection, agent: &str) -> Result<Option<Busy>> {
                 "SELECT flow_id,version FROM install_cards c WHERE state='pending' \
                  AND NOT EXISTS (SELECT 1 FROM agent_move_pending p \
                                  WHERE p.flow_id=c.flow_id AND p.version=c.version) \
-                 AND flow_id IN ({LIVE_FLOWS}) ORDER BY flow_id,version LIMIT 1"
+                 AND NOT {} AND flow_id IN ({LIVE_FLOWS}) ORDER BY flow_id,version LIMIT 1",
+                crate::flow_card_renewal::NOT_OUT
             ),
             [agent],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -316,7 +321,8 @@ fn waiting_card(conn: &Connection, agent: &str) -> Result<Option<Busy>> {
     Ok(card.map(|(flow, version)| Busy {
         code: "approval_open",
         reason: format!(
-            "flow {flow} version {version} waits for an install card's answer on this computer"
+            "flow {flow} version {version} waits for an install card's answer on this computer. \
+             Answer the card under Approvals, or uninstall the automation, then try again"
         ),
     }))
 }
@@ -540,8 +546,8 @@ fn has_cut_history(conn: &Connection, agent: &str) -> Result<bool> {
 
 /// What a live flow of the agent holds that a move could lose, checked in
 /// this order: `local_runs` (a finished or live run), `local_data` (`kv`)
-/// or `open_card` (an unsettled call outcome, an open decision card or a
-/// pending install card). `None` when no flow holds any of them.
+/// or `open_card` (an unsettled call outcome, an open decision card or an
+/// install card that the person may have). `None` when no flow holds any of them.
 fn first_use(conn: &Connection, agent: &str) -> Result<Option<(&'static str, String)>> {
     let ids = live_flow_ids();
     for (code, sql) in [
@@ -562,8 +568,9 @@ fn first_use(conn: &Connection, agent: &str) -> Result<Option<(&'static str, Str
                 "SELECT flow_id FROM (
                     SELECT r.flow_id FROM obligations o JOIN run_history r USING(run_id) WHERE o.state<>'settled'
                     UNION SELECT flow_id FROM decision_cards WHERE state='open'
-                    UNION SELECT flow_id FROM install_cards WHERE state='pending')
-                 WHERE flow_id IN ({ids}) ORDER BY flow_id LIMIT 1"
+                    UNION SELECT flow_id FROM install_cards c WHERE state='pending' AND NOT {})
+                 WHERE flow_id IN ({ids}) ORDER BY flow_id LIMIT 1",
+                crate::flow_card_renewal::NOT_OUT
             ),
         ),
     ] {

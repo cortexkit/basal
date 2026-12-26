@@ -530,3 +530,134 @@ fn the_expired_card_of_a_moved_version_is_asked_for_by_one_worker_only() {
         assert_eq!(to_file(rt), next);
     }
 }
+
+fn freeze(rt: &Runtime) -> Result<(), agent_move::Busy> {
+    rt.store()
+        .write(|tx| agent_move::freeze(tx, AGENT, CUT, NOW))
+        .unwrap()
+}
+
+/// The move is given up.
+fn lift(rt: &Runtime) {
+    let now = rt.config().clock.now_ms();
+    rt.store()
+        .write(|tx| agent_move::lift(tx, AGENT, CUT, now))
+        .unwrap();
+}
+
+fn claim(rt: &Runtime) -> FilingAttempt {
+    rt.claim_flow_card_renewal(&reserved(rt, 1), PROVIDER)
+        .unwrap()
+        .unwrap()
+}
+
+/// Vault and Approvals can be away for days. Until a new card reaches Approvals,
+/// the person has nothing to answer that would let the Fonso leave.
+#[test]
+fn a_move_waits_only_for_a_card_that_the_person_can_answer() {
+    let f = runtime();
+    let rt = &f.rt;
+    // The same decides whether the Fonso may come to this computer.
+    let local = || rt.store().read(|c| agent_move::local(c, AGENT)).unwrap();
+    let old = filed(rt, 1, true);
+    let busy = freeze(rt).unwrap_err();
+    assert_eq!(busy.code, "approval_open");
+    for words in [
+        "flow weekly-report version 1 waits",
+        "Answer the card under Approvals, or uninstall the automation",
+    ] {
+        assert!(busy.reason.contains(words), "{}", busy.reason);
+    }
+    assert_eq!(local(), agent_move::Local::Advanced);
+    answer(rt, &old, InstallChoice::Expired);
+
+    // The vault is locked.
+    rt.retry_flow_card_renewal(&claim(rt), false).unwrap();
+    assert_eq!(local(), agent_move::Local::Unused);
+    freeze(rt).unwrap();
+    assert!(to_file(rt).is_empty());
+    lift(rt);
+    assert_eq!(to_file(rt), [dedup_key(1, 2)]);
+
+    // Approvals is off.
+    let attempt = claim(rt);
+    prepare(rt, &attempt, true);
+    send(rt, &attempt, Err(WireError::NeverSent("off".into())));
+    freeze(rt).unwrap();
+    assert!(to_file(rt).is_empty());
+    assert_eq!(rt.mark_install_sending(&attempt).unwrap(), None);
+    lift(rt);
+    assert_eq!(to_file(rt), [dedup_key(1, 2)]);
+
+    // The card is under way, and then nobody knows whether it arrived.
+    assert!(rt.mark_install_sending(&attempt).unwrap().is_some());
+    assert_eq!(freeze(rt).unwrap_err().code, "approval_open");
+    rt.finish_install_send(&attempt, &Err(WireError::TimedOut("no reply".into())))
+        .unwrap();
+    assert_eq!(freeze(rt).unwrap_err().code, "approval_open");
+}
+
+#[test]
+fn a_new_card_goes_on_after_a_move_that_began_while_the_vault_was_asked() {
+    type Outcome = fn(&Runtime, &FilingAttempt);
+    let outcomes: [(&str, Outcome); 4] = [
+        ("vault locked", |rt, attempt| {
+            rt.retry_flow_card_renewal(attempt, false).unwrap();
+        }),
+        ("no clear answer", |rt, attempt| {
+            rt.retry_flow_card_renewal(attempt, true).unwrap();
+        }),
+        ("key gone", |rt, attempt| {
+            rt.end_flow_card_renewal(attempt, "not_found").unwrap();
+        }),
+        ("prepared", |rt, attempt| {
+            let request = json!({"dedup_key":"late","binding":{}});
+            assert!(!rt.store_install_request(attempt, &request, &[]).unwrap());
+            rt.abandon_prepared_secret_install(FLOW, 1, &attempt.install_id)
+                .unwrap();
+        }),
+    ];
+    for (what, outcome) in outcomes {
+        let f = runtime();
+        let rt = &f.rt;
+        let old = filed(rt, 1, true);
+        answer(rt, &old, InstallChoice::Expired);
+        let asked = claim(rt);
+        freeze(rt).unwrap();
+        outcome(rt, &asked);
+        assert!(revoked(rt).contains(&asked.install_id), "{what}");
+        assert!(to_file(rt).is_empty(), "{what}");
+        lift(rt);
+        assert_eq!(to_file(rt), [dedup_key(1, 3)], "{what}");
+        claim(rt);
+    }
+}
+
+/// Approvals refuses, for example, while it has too many open cards. Nobody else
+/// would ask for the version again.
+#[test]
+fn a_refusal_of_approvals_does_not_end_the_attempts() {
+    let f = runtime();
+    let rt = &f.rt;
+    let refusal = || WireError::Refused {
+        code: "elicitation_too_many_open".into(),
+        message: "try again later".into(),
+    };
+    let old = filed(rt, 1, true);
+    answer(rt, &old, InstallChoice::Expired);
+    let attempt = claim(rt);
+    prepare(rt, &attempt, true);
+    send(rt, &attempt, Err(refusal()));
+    assert_eq!(to_file(rt), [dedup_key(1, 3)]);
+    assert!(revoked(rt).contains(&attempt.install_id));
+
+    // Whoever installs is told, and asks again.
+    let f = runtime();
+    let rt = &f.rt;
+    install(rt, 1, true);
+    let attempt = begin(rt, 1);
+    prepare(rt, &attempt, true);
+    send(rt, &attempt, Err(refusal()));
+    assert_eq!(card(rt, 1).state, CardState::Refused);
+    assert!(to_file(rt).is_empty());
+}

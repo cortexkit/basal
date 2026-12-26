@@ -16,9 +16,23 @@ use crate::ops::InstallFiler;
 
 const RETRY_MIN: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(30);
-/// Each try that ends in a new attempt leaves a row and a clean-up at the
-/// vault, so a vault that never answers clearly is asked less and less often.
+/// The longest wait after a try that asked the vault in vain, or that ended in a
+/// new attempt. Each such try writes to the store, and a new attempt leaves a row
+/// and a clean-up at the vault as well. The vault can stay locked for days.
 const REPLACED_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// How long to wait after a try of `card` that failed. `last` is the card of the
+/// failed try before it and the wait that followed that one.
+fn wait_after(last: Option<(&str, Duration)>, card: &str, at_vault: bool) -> Duration {
+    let Some((last_card, waited)) = last else {
+        return RETRY_MIN;
+    };
+    (waited * 2).min(if at_vault || last_card != card {
+        REPLACED_MAX
+    } else {
+        RETRY_MAX
+    })
+}
 
 /// When the card of a version may be tried again. It is kept per version and not
 /// per card, so that a new attempt in place of a failed one waits as well.
@@ -67,21 +81,21 @@ impl Worker {
                                 return;
                             }
                             let key = (kind, id.clone(), version);
-                            let delay = match scheduled.get(&key) {
-                                Some(last) if last.at > Instant::now() => continue,
-                                Some(last) => (last.delay * 2).min(if last.card == card {
-                                    RETRY_MAX
-                                } else {
-                                    REPLACED_MAX
-                                }),
-                                None => RETRY_MIN,
-                            };
+                            let last = scheduled.get(&key);
+                            if last.is_some_and(|last| last.at > Instant::now()) {
+                                continue;
+                            }
                             match filer.send_card(kind, &id, version, &card) {
                                 Ok(()) => {
                                     scheduled.remove(&key);
                                 }
-                                Err(error) => {
-                                    tracing::debug!(flow_id=%id, version, code=%error.code, "catalog card filing did not complete");
+                                Err(failure) => {
+                                    tracing::debug!(flow_id=%id, version, code=%failure.error.code, "catalog card filing did not complete");
+                                    let delay = wait_after(
+                                        last.map(|last| (last.card.as_str(), last.delay)),
+                                        &card,
+                                        failure.at_vault,
+                                    );
                                     let at = Instant::now() + delay;
                                     scheduled.insert(key, Retry { card, at, delay });
                                 }
@@ -164,5 +178,30 @@ impl Drop for Worker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The longest wait between the tries of one card.
+    fn longest(at_vault: bool) -> Duration {
+        let mut wait = wait_after(None, "card:a2", at_vault);
+        assert_eq!(wait, RETRY_MIN);
+        for _ in 0..30 {
+            wait = wait_after(Some(("card:a2", wait)), "card:a2", at_vault);
+        }
+        wait
+    }
+
+    #[test]
+    fn a_locked_vault_is_asked_every_five_minutes_at_most() {
+        assert_eq!(longest(true), Duration::from_secs(5 * 60));
+        assert_eq!(longest(false), Duration::from_secs(30));
+        assert_eq!(
+            wait_after(Some(("card:a2", REPLACED_MAX)), "card:a3", false),
+            REPLACED_MAX
+        );
     }
 }

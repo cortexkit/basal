@@ -193,7 +193,7 @@ returns the same id; it can extend the expiry or select a newer approved version
 
 | Template | Params | Use |
 |---|---|---|
-| `cortexkit--flow-remind-at` | `note`, `at` (RFC 3339 UTC, up to 365 d ahead) | One-shot reminder. Set the expiry to cover the reminder time. |
+| `cortexkit--flow-remind-at` | `note`, `at` (RFC 3339 UTC, up to 365 d ahead) | One-shot reminder. Set the expiry at least 12 hours after the reminder time, so that a late one still arrives. |
 | `cortexkit--flow-watch-file` | `note`, `path` in a project on this computer, `condition` (`exists`, `contains`, `lacks`), `text`, `every` (`5m` to `1d`) | Wake once when a file matches. |
 | `cortexkit--flow-watch-git` | `note`, `repo` in a project on this computer, `condition` (`ref_exists`, `commit_matching`), `ref`, `pattern`, `every` (`5m` to `1d`) | Wake once when a ref exists or a commit after the watch began has the pattern in its subject. |
 | `cortexkit--flow-watch-github` | `note`, `repo`, `kind` (`pr`, `issue`, `release`), `number`, `state` (`merged`, `closed`, `any_change`) | Wake once for a matching PR, issue or release. Outside watches may start with at most 30 d to expiry. |
@@ -209,7 +209,7 @@ template, for up to 365 days each. `board-tidy`, also checked in under
 `templates/`, has no parameters: it is a persona package, not an `instantiate`
 template.
 
-Example (choose a future UTC time within the next two days):
+Example (choose a future UTC time within the next day):
 
 ```
 flow(action="instantiate", template="cortexkit--flow-remind-at",

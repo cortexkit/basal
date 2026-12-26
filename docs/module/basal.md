@@ -110,7 +110,9 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 
 Its Fonso gets a message about the ones that wait. You can also open one under **Flows**: it says why. Often something is missing on the new computer, such as a folder or a program. Put it there, and Automations tries again by itself within an hour. A file watch keeps the full path of its file, with every folder in it. If the file is somewhere else on the new computer, tell the Fonso: "Please set up that file watch again for the new place."
 
-**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. For an automation that runs about once a day, the message comes after the second. For something that comes only once, such as a reminder or a merged pull request, it comes after the first. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
+**A Fonso can't be moved or archived because of an automation.** If the message says that a flow waits for an install card's answer, an automation of this Fonso has a card that you haven't answered. Press **Approvals**, answer the card, and try again. Or open the automation under **Flows** and press **Uninstall**.
+
+**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. For an automation that runs about once a day, the message comes after the second. For something that comes only once, such as a reminder or a merged pull request, it comes after the first, also if a reminder's lifetime ended before it could be delivered. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
 
 **An automation was paused without you.** That happens to one that runs far too often. Its Fonso gets a message, and you get a card to turn it on again. You can also press **Resume** under **Flows**. Find out first why it ran so often.
 
