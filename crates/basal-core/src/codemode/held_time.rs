@@ -76,6 +76,8 @@ impl PersonTime {
         }
     }
 
+    /// The time spent waiting only for people, up to what a run may spend. It
+    /// extends the run's deadline, and the run's scope lives no longer than that.
     pub fn total(&self) -> i64 {
         self.slices
             .iter()
@@ -83,6 +85,7 @@ impl PersonTime {
             .fold(0i64, |total, s| {
                 total.saturating_add(s.to.saturating_sub(s.from))
             })
+            .min(basal_host::run_scope::PERSON_WAIT_MS)
     }
 }
 

@@ -545,12 +545,14 @@ fn validate_wait_reply(value: Value) -> Result<Value, WireError> {
 
 /// Core answers `sink_store_failed` when it wrote nothing: its store failed
 /// before the receipt was recorded, or it has just started and hasn't loaded
-/// the revoked installs yet. Core's flow reads give the second answer too.
+/// the revoked installs yet. Core's flow reads give the second answer too, and
+/// `board.reports_check_in` says `unavailable` while core is still starting.
 /// The typed refusal makes the runner wait and send the same request again.
 pub(crate) fn store_failed_refusal(error: WireError, op: &str) -> WireError {
     match &error {
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
-            if code == "sink_store_failed" =>
+            if code == "sink_store_failed"
+                || (code == "unavailable" && op == "board.reports_check_in") =>
         {
             WireError::Typed(crate::flow_refusal::FlowRefusal::new(
                 crate::flow_refusal::RefusalReason::SinkStoreFailed,

@@ -59,7 +59,7 @@ fn parameter_name(manifest: &Value, parameter: &str) -> String {
 
 fn runs(manifest: &Value, facts: &FlowCardFacts, catalog: &[Value]) -> String {
     let on_create = (manifest["trigger"]["on_create"].as_bool() == Some(true)).then(|| {
-        let mut created = "When a Fonso creates an instance".to_owned();
+        let mut created = "When a Fonso starts a copy".to_owned();
         let parameters = manifest["params"]
             .as_object()
             .into_iter()
@@ -542,7 +542,7 @@ mod tests {
         let view = render(&manifest, "return 1;", &catalog());
         assert_eq!(
             view["runs"],
-            "When an item is ready; When a Fonso creates an instance with settings: Service host, Input folder"
+            "When an item is ready; When a Fonso starts a copy with settings: Service host, Input folder"
         );
         assert_eq!(
             view["can_read"],

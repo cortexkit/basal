@@ -54,11 +54,10 @@ fn install_groups_identical_captured_runs_and_omits_empty_warnings() {
     assert_eq!(
         summary("install", &result),
         format!(
-            "Install requested for board-hygiene v15. The approval card is on the operator's phone (card:board-hygiene:v15:{HASH}).\n\
+            "Install requested for board-hygiene v15. The approval card is waiting in Alfonso (card:board-hygiene:v15:{HASH}).\n\
          Code hash (full): {HASH}.\n\
-         Dry run (capture mode): 10 of 288 scheduled runs in the last 24 h replayed. Replay capped.\n\
-         Partial: captured results may leave later behavior untested.\n\
-         10 runs: stopped at prefrontal board.read, which the dry run captured and did not execute; partial."
+         Dry run, nothing was called or sent: 10 of the 288 runs due in the last 24 h were tried, because one dry run tries only a few.\n\
+         10 runs: stopped at prefrontal board.read, because a dry run doesn't make that call. What comes after it is untested."
         )
     );
 }
@@ -80,12 +79,11 @@ fn dry_run_lists_distinct_outcomes_with_counts_and_does_not_hide_real_errors() {
     assert_eq!(
         summary("dry_run", &result),
         "Preview for board-hygiene v15.\n\
-         Dry run (capture mode): 7 of 288 scheduled runs in the last 24 h replayed. Replay capped.\n\
-         Partial: captured results may leave later behavior untested.\n\
-         2 runs: stopped at prefrontal board.read, which the dry run captured and did not execute; partial.\n\
-         1 run: stopped at other-module items.read, which the dry run captured and did not execute; partial.\n\
+         Dry run, nothing was called or sent: 7 of the 288 runs due in the last 24 h were tried, because one dry run tries only a few.\n\
+         2 runs: stopped at prefrontal board.read, because a dry run doesn't make that call. What comes after it is untested.\n\
+         1 run: stopped at other-module items.read, because a dry run doesn't make that call. What comes after it is untested.\n\
          2 runs: succeeded; 0 calls.\n\
-         1 run: failed (script): TypeError: real failure after catching capture; 1 call: 1 captured prefrontal board.read (not executed); partial.\n\
+         1 run: failed (script): TypeError: real failure after catching capture; 1 call: 1 captured prefrontal board.read (not executed); what comes after a call that wasn't executed is untested.\n\
          1 run: not admitted: Coalesced."
     );
 }
@@ -95,7 +93,7 @@ fn event_trigger_dry_run_explains_why_nothing_was_replayed() {
     assert_eq!(
         summary("dry_run", &events()),
         "Preview for board-hygiene v15.\n\
-         Dry run (capture mode): event window; no events were replayed because event replay needs the event plane. No replay window was covered."
+         Dry run, nothing was called or sent: it starts on events, so there was no run to try. The action dry_run with a sample trigger tries one."
     );
 }
 
@@ -110,7 +108,7 @@ fn warnings_are_plain_lines_with_context_and_duplicates_are_omitted() {
     assert_eq!(
         summary("dry_run", &result),
         "Preview for board-hygiene v15.\n\
-         Dry run (capture mode): event window; no events were replayed because event replay needs the event plane. No replay window was covered.\n\
+         Dry run, nothing was called or sent: it starts on events, so there was no run to try. The action dry_run with a sample trigger tries one.\n\
          Warning: private_text_with_outbound_op; mail send: the flow reads private text and holds an op that can send data out\n\
          Warning: protected_root; ~/Documents/notes: On macOS, the first access to ~/Documents asks the operator for permission.\n\
          Warning: protected_root; ~/Documents/notes: On Windows, writes under ~/Documents are blocked while Controlled Folder Access is on."
@@ -140,7 +138,7 @@ fn lower_bound_schedule_count_is_not_reported_as_exact() {
     report["window"]["due_times_in_window"] = json!(20_000);
     report["window"]["due_times_is_lower_bound"] = json!(true);
     assert!(summary("install", &install(report)).ends_with(
-        "Dry run (capture mode): 0 of at least 20000 scheduled runs in the last 24 h replayed. Replay capped. Schedule scan capped; the due count is a lower bound."));
+        "Dry run, nothing was called or sent: 0 of at least 20000 runs due in the last 24 h were tried, because one dry run tries only a few."));
 }
 
 #[test]
@@ -148,8 +146,10 @@ fn no_due_runs_and_uncapped_window_are_explicit() {
     let mut report = schedule(vec![]);
     report["window"]["due_times_in_window"] = json!(0);
     report["window"]["capped"] = json!(false);
-    assert!(summary("install", &install(report)).ends_with(
-        "Dry run (capture mode): 0 of 0 scheduled runs in the last 24 h replayed. Replay not capped."));
+    assert!(
+        summary("install", &install(report))
+            .ends_with("Dry run, nothing was called or sent: no run was due in the last 24 h.")
+    );
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn preview_names_sample_trigger_and_state_reset_without_dumping_result() {
     assert_eq!(
         summary("dry_run", &result),
         "Preview for watch v2.\n\
-         Dry run (capture mode): no replay window; 1 sample-trigger run replayed.\n\
+         Dry run, nothing was called or sent: 1 run with the sample trigger was tried.\n\
          1 run: succeeded; 0 calls.\n\
          The declared state epoch changed; a live run would reset state. This preview did not clear it."
     );
@@ -188,7 +188,7 @@ fn install_of_a_removed_flow_says_why_the_card_was_filed() {
     assert_eq!(
         summary("install", &result).lines().next().unwrap(),
         format!(
-            "Install requested for board-hygiene v15. The approval card is on the operator's phone (card:board-hygiene:v15:{HASH}). \
+            "Install requested for board-hygiene v15. The approval card is waiting in Alfonso (card:board-hygiene:v15:{HASH}). \
              The operator removed this automation before, so it runs again only if they approve this card. Don't install it under another id."
         )
     );
@@ -303,5 +303,5 @@ fn successful_runs_still_show_captured_and_refused_call_outcomes() {
     let result = json!({"flow_id":"board-hygiene","version":15,"state_reset":false,"warnings":[],
         "summary":schedule(vec![run])});
     assert!(summary("dry_run", &result).ends_with(
-        "1 run: succeeded; 4 calls: 1 captured prefrontal board.read (not executed), 3 refused mail send (rejected: denied); partial."));
+        "1 run: succeeded; 4 calls: 1 captured prefrontal board.read (not executed), 3 refused mail send (rejected: denied); what comes after a call that wasn't executed is untested."));
 }

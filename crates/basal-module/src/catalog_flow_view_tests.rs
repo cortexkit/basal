@@ -33,7 +33,7 @@ const REMIND_AT_FLOW: &str =
     include_str!("../../../test-vectors/catalog-flow-view-v1/packages/flow-remind-at/flow.json");
 const FLOW_VIEW_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1";
 const PRESENT_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.1";
-const KEEPER_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.2";
+const LATEST_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.3";
 
 #[derive(Clone)]
 struct InstallCatalogConsent {
@@ -111,7 +111,7 @@ fn magic_context_catalog() -> Vec<Value> {
         "display_name":"Magic Context",
         "events":[{
             "name":"memory_keeper_list", "version":1,
-            "summary":"Magic Context's daily list of memory keeper decisions"
+            "summary":"the daily list of memory suggestions is ready"
         }],
         "roles":[{"role":"management_surface","operations":[{
             "name":"events_get", "kind":"query",
@@ -271,7 +271,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         initial["flows"][0]["flow"]["can_change"],
         json!(["Nothing"])
     );
-    flow_vector_for(KEEPER_VECTOR_DIRECTORY, "keeper-v1-initial.json", &initial);
+    flow_vector_for(LATEST_VECTOR_DIRECTORY, "keeper-v1-initial.json", &initial);
 
     fixture.generation(1, vec![v1]);
     fixture.apply().unwrap();
@@ -287,7 +287,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         "title":"Magic Context memory keeper list",
         "purpose":"Wakes an Alfonso when its project's daily memory review is ready.",
         "explanation":"Suggested changes, changes the Alfonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
-        "runs":"When Magic Context's daily list of memory keeper decisions",
+        "runs":"When the daily list of memory suggestions is ready",
         "can_read":["Magic Context: Read an event body."],
         "can_change":["Nothing"],
         "extra":[{"label":"Notifies","value":"Wakes this Fonso"}],
@@ -304,7 +304,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         "keeper v2 code hash: {}",
         changed["card_facts"][KEEPER]["code_hash"].as_str().unwrap()
     );
-    flow_vector_for(KEEPER_VECTOR_DIRECTORY, "keeper-v2-changed.json", &changed);
+    flow_vector_for(LATEST_VECTOR_DIRECTORY, "keeper-v2-changed.json", &changed);
 }
 
 #[test]
@@ -329,7 +329,7 @@ fn catalog_flow_view_keeper_current_package() {
             "title":"Magic Context memory keeper list",
             "purpose":"Wakes a Fonso when its project's daily memory review is ready.",
             "explanation":"Suggested changes, changes the Fonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
-            "runs":"When Magic Context's daily list of memory keeper decisions",
+            "runs":"When the daily list of memory suggestions is ready",
             "can_read":["Magic Context: Read an event body."],
             "can_change":["Nothing"],
             "extra":[{"label":"Notifies","value":"Wakes this Fonso"}],
@@ -401,7 +401,7 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
         reply.as_object_mut().unwrap().remove("needs"),
         Some(json!([{"provider":"github","package":"@example/flow-watch","version":"1.0.0"}]))
     );
-    flow_vector("extra-access.json", &reply);
+    flow_vector_for(LATEST_VECTOR_DIRECTORY, "extra-access.json", &reply);
 
     let fixture = Fixture::new();
     let mut template = manifest(1);
@@ -436,7 +436,7 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
         flow["warnings"],
         json!(["The web host is limited by the Service URL setting."])
     );
-    flow_vector("template-parameter.json", &reply);
+    flow_vector_for(LATEST_VECTOR_DIRECTORY, "template-parameter.json", &reply);
 }
 
 #[test]
@@ -527,7 +527,11 @@ fn catalog_flow_view_persona_cto_published_packages() {
         "board-tidy retains its text install review"
     );
     flow_vector("persona-cto-check.request.json", &request);
-    flow_vector("persona-cto-check.reply.json", &json!({"result":reply}));
+    flow_vector_for(
+        LATEST_VECTOR_DIRECTORY,
+        "persona-cto-check.reply.json",
+        &json!({"result":reply}),
+    );
 }
 
 fn present(mut package: Value) -> Value {
@@ -801,7 +805,7 @@ pub(super) const EXISTING_CARD_SECTION: &str = concat!(
     "Update “Catalog fixture” to version 2?\n",
     "Package: example--flow-watch\n",
     "Version: 2\n",
-    "Upgrade warning: Upgrading clears stored values for every instance whose epoch differs.\n",
+    "Before you update: This update clears what copies of the old version have stored.\n",
     "Runs as: nothing runs until you turn it on for a Fonso\n",
     "What it does: An automation for checking the install target. It does not run when installed.\n",
     "Updates version 1, installed on your computers\n",

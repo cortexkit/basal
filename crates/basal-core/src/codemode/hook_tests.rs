@@ -985,6 +985,28 @@ fn a_check_comes_after_the_wait_for_a_restarting_module() {
     assert_eq!(json_of(&f.delivery()), json!(1));
 }
 
+/// So is the answer that a provider hands over when the call is taken back
+/// because the person's time is used up.
+#[test]
+fn an_answer_at_the_last_moment_is_checked_too() {
+    let f = Fixture::new();
+    let asked = f.checked_by(json!([item("rules", json!([after("refuse", false)]))]));
+    let (_, pull) = f.provider_held();
+    f.clock.set(600_100);
+    f.custody_attempt("tool.withdraw")
+        .reply
+        .send(Ok(
+            json!({"answer":"completed","result_retained":true,"result":{"content":[{"type":"text","text":"SECRET"}]}}),
+        ))
+        .unwrap();
+    let ask = next(&asked);
+    assert_eq!(ask.call["blocks"], json!(["SECRET"]));
+    assert!(f.parent.try_recv().is_err(), "nothing before the check");
+    ask.answer(json!({"answer":"ops","ops":[{"op":"replace","block":0,"value":"[hidden]"}]}));
+    assert_eq!(json_of(&f.delivery()), json!("[hidden]"));
+    drop(pull);
+}
+
 /// The time of a check is the program's, also while another call waits for a
 /// person.
 #[test]

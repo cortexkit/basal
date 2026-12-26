@@ -44,6 +44,23 @@ fn escaped_excerpt(bytes: &[u8]) -> String {
     excerpt
 }
 
+/// A hint for a script that reads `self.agent_id` although the manifest has no
+/// `params`, so that `self` is null in every run. Such a script fails only once
+/// it has something to report: a dry run and all quiet runs succeed.
+fn missing_self(script: &str, manifest: &str) -> Option<String> {
+    let manifest: Value = serde_json::from_str(manifest).ok()?;
+    if !manifest["params"].is_null() || !script.contains("self.agent_id") {
+        return None;
+    }
+    let id = match manifest["audience"]["id"].as_str() {
+        Some(id) if manifest["audience"]["kind"] == "agent" => format!("\"{id}\""),
+        _ => "the recipient's agent id".into(),
+    };
+    Some(format!(
+        "Check the script: it reads self.agent_id, but self is null in an automation without params, and reading from it ends the run. Write {id} there instead."
+    ))
+}
+
 fn malformed_file_read_reply(reply: &Value) -> ErrorBody {
     let encoded = serde_json::to_vec(reply).expect("JSON values always serialize");
     ErrorBody::new(
@@ -466,6 +483,7 @@ impl Module {
             _ => return Err(crate::tool::invalid("action", "unknown flow action")),
         };
         let mut params = action_params(arguments, allowed)?;
+        let mut note = None;
         if action == "install" {
             let path = |field: &str| {
                 params
@@ -475,6 +493,7 @@ impl Module {
             };
             let script = self.read_flow_file(context, path("script_path")?, 1_048_576)?;
             let manifest = self.read_flow_file(context, path("manifest_path")?, 65_536)?;
+            note = missing_self(&script, &manifest);
             params = serde_json::from_value(json!({"script":script,"manifest":manifest}))
                 .expect("install arguments");
         }
@@ -490,7 +509,12 @@ impl Module {
             body.detail = error.detail;
             body
         })?;
-        reply(text::summary(action, &result, &list_text), result)
+        let mut summary = text::summary(action, &result, &list_text);
+        if let Some(note) = note {
+            summary.push('\n');
+            summary.push_str(&note);
+        }
+        reply(summary, result)
     }
 }
 
@@ -537,6 +561,21 @@ mod tests {
     #[test]
     fn file_read_excerpt_escapes_binary_bytes() {
         assert_eq!(escaped_excerpt(b"reply:\0\xff\n"), r"reply:\x00\xff\n");
+    }
+
+    #[test]
+    fn an_install_hints_at_a_script_that_has_no_self() {
+        let script = "await sink.digest(self.agent_id, {title: 'x', body: 'y'}, 'wake');";
+        let own = r#"{"audience":{"kind":"agent","id":"agent_1"}}"#;
+        let note = missing_self(script, own).unwrap();
+        assert!(note.contains(r#"Write "agent_1" there"#), "{note}");
+        let wide = r#"{"audience":{"kind":"workspace","id":"ws_1"}}"#;
+        let note = missing_self(script, wide).unwrap();
+        assert!(note.contains("the recipient's agent id"), "{note}");
+
+        let template = r#"{"params":{"self":{}},"audience":{"kind":"agent","id":"$self"}}"#;
+        assert_eq!(missing_self(script, template), None);
+        assert_eq!(missing_self("await sink.digest('agent_1', x);", own), None);
     }
 
     fn head_context() -> Context {

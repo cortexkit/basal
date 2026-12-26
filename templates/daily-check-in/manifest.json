@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "daily-check-in",
-  "version": 3,
+  "version": 4,
   "title": "Daily check-in",
   "purpose": "Give this Fonso one short check-in when something changes for its direct reports or on its own overdue list.",
   "explanation": "Reads the boards and open questions of this Fonso's direct reports, and checks its own board for overdue work. The first check-in gives a summary; later check-ins wake only this Fonso when there is a change to report. It changes nothing on any board.",
-  "changes": "A shorter name without a placeholder. How it runs doesn't change.",
+  "changes": "A check-in that can't read the reports is shown as failed, with the reason. Until now it ended as if nothing had changed.",
   "display": {
     "icon": "list-checks",
     "name": ["Daily check-in on {agent}'s reports"]

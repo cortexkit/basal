@@ -494,11 +494,7 @@ enum Member {
 impl Member {
     fn words(&self, facts: &FlowCardFacts, catalog: &[Value]) -> Vec<String> {
         vec![match self {
-            Self::Op(op) if dynamic_operation(catalog, &op.module, &op.name).is_some() => {
-                return words::operation_lines(facts, catalog, [op]);
-            }
-            Self::Op(op) => words::op(op),
-            Self::UnclassifiedOp(op) => {
+            Self::Op(op) | Self::UnclassifiedOp(op) => {
                 return words::operation_lines(facts, catalog, [op]);
             }
             Self::File(root) => words::file(root),
@@ -602,8 +598,13 @@ impl FlowCardFacts {
     }
 }
 
+/// Text from a provider or publisher, safe to show on a card: control
+/// characters become spaces, and characters that change the writing direction go,
+/// because they could make a line read as something else than it says.
 pub(super) fn clean(text: &str, newline: bool) -> String {
+    let turns_direction = |c: &char| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     text.chars()
+        .filter(|c| !turns_direction(c))
         .map(|c| {
             if c.is_control() && !(newline && c == '\n') {
                 ' '

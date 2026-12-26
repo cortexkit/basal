@@ -406,13 +406,22 @@ fn cron_template_bounds_are_plain_words_on_the_card_and_both_catalog_views() {
         let card = package(&input(&text, &[])).unwrap();
         let facts = card["facts"].as_array().unwrap();
         for expected in [
-            json!({"label":"Parameter at","value":bound}),
-            json!({"label":"Parameter zone","value":zone_bound}),
-            json!({"label":"Set per instance","value":"at sets the time and days it runs, at most once an hour"}),
-            json!({"label":"Set per instance","value":"zone sets the time zone"}),
+            json!({"label":"Setting: at","value":bound}),
+            json!({"label":"Setting: zone","value":zone_bound}),
         ] {
             assert!(facts.contains(&expected), "missing {expected} in {facts:?}");
         }
+        // Schedule settings have no per-copy row: the Runs row says each Fonso sets them.
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact["label"] != "Set for each copy"),
+            "unexpected per-copy row in {facts:?}"
+        );
+        assert_eq!(
+            capability_row(&card, "Runs"),
+            "on a schedule each Fonso sets"
+        );
         for view in [
             catalog_install_flow_view(input(&text, &[]).version, &[]).unwrap(),
             catalog_install_flow_view_v2(input(&text, &[]).version, "flow.js", &[]).unwrap(),
@@ -426,6 +435,101 @@ fn cron_template_bounds_are_plain_words_on_the_card_and_both_catalog_views() {
             );
         }
     }
+}
+
+#[test]
+fn approval_cards_use_clear_words_for_settings_copies_rooms_and_updates() {
+    let template = json!({
+        "id":"watch-repo", "version":2, "state_epoch":2,
+        "purpose":"Watch a repository.", "explanation":"Watches files and git.",
+        "trigger":{"schedule":{"interval":"$params.every"}},
+        "params":{
+            "every":{"type":"duration","min":"5m","max":"1h"},
+            "path":{"type":"path","under":["/work"]},
+            "repo":{"type":"repo","under":["/work"]},
+            "site":{"type":"url","hosts":["example.com"]}
+        },
+        "template":{"max_per_agent":2,"max_live":3,"max_lifetime":"1h"},
+        "fs":{"read":["$params.path"],"write":["$params.path"]},
+        "git":{"read":["$params.repo"]},
+        "net":{"fetch":[{"host":"$params.site"}]}
+    });
+    let mut prior_template = template.clone();
+    prior_template["version"] = json!(1);
+    prior_template["state_epoch"] = json!(1);
+    let template_text = template.to_string();
+    let prior_template_text = prior_template.to_string();
+    let mut template_input = input(&template_text, &[]);
+    template_input.history.approved = Some(Version {
+        manifest_json: &prior_template_text,
+        script: SCRIPT,
+    });
+    let card = package(&template_input).unwrap();
+    let facts = card["facts"].as_array().unwrap();
+    for name in ["every", "path", "repo", "site"] {
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact["label"] == format!("Setting: {name}")),
+            "missing Setting: {name} in {facts:?}"
+        );
+    }
+    for expected in [
+        json!({"label":"Copies per Fonso","value":"At most 2"}),
+        json!({"label":"Copies on this computer","value":"At most 3"}),
+        json!({"label":"How long a copy lives","value":"Up to 1 hour"}),
+        json!({"label":"Set for each copy","value":"path is the one file it may read"}),
+        json!({"label":"Set for each copy","value":"path is the one file it may write"}),
+        json!({"label":"Set for each copy","value":"repo is the one Git repository it may read"}),
+        json!({"label":"Set for each copy","value":"site names the website it may load from, any page there"}),
+        json!({"label":"Runs as","value":"Each Fonso whose persona lists it, with that Fonso's own data only."}),
+        json!({"label":"Before you update","value":"This update clears what copies of the old version have stored."}),
+    ] {
+        assert!(facts.contains(&expected), "missing {expected} in {facts:?}");
+    }
+    assert!(
+        facts
+            .iter()
+            .all(|fact| !fact["label"].as_str().unwrap().starts_with("Parameter ")),
+        "old Parameter label still present in {facts:?}"
+    );
+    // An update card shows comparison rows instead of capabilities; a new
+    // install card for the same manifest carries the Runs row.
+    let fresh_card = package(&input(&template_text, &[])).unwrap();
+    assert_eq!(
+        capability_row(&fresh_card, "Runs"),
+        "on an interval each Fonso sets"
+    );
+
+    let flow_manifest = json!({
+        "id":"room-flow", "version":2, "state_epoch":2,
+        "purpose":"Post room updates.", "explanation":"Posts updates.",
+        "trigger":{"schedule":{"interval":"1h"}},
+        "sinks":[{"kind":"room","room_id":"rm_general"}]
+    });
+    let prior_flow = json!({
+        "id":"room-flow", "version":1, "state_epoch":1,
+        "purpose":"Post room updates.", "explanation":"Posts updates.",
+        "trigger":{"schedule":{"interval":"1h"}}
+    });
+    let flow_text = flow_manifest.to_string();
+    let prior_flow_text = prior_flow.to_string();
+    let mut flow_input = input(&flow_text, &[]);
+    flow_input.history.approved = Some(Version {
+        manifest_json: &prior_flow_text,
+        script: SCRIPT,
+    });
+    let room_details = FlowDetails {
+        room_titles: &["general"],
+        ..details()
+    };
+    let card = flow(&flow_input, &room_details).unwrap();
+    let facts = card["facts"].as_array().unwrap();
+    assert!(facts.contains(&json!({"label":"Room","value":"Posts in #general"})));
+    assert!(facts.contains(&json!({
+        "label":"Before you update",
+        "value":"This update clears what the automation has stored."
+    })));
 }
 
 #[test]
@@ -529,6 +633,10 @@ fn package_capture_with_fonso_wording(capture: String) -> String {
         (
             "This flow runs as each agent whose persona lists it. Agent-scoped grants apply to this agent's own data only.",
             "This flow runs as each Fonso whose persona lists it. Fonso-scoped grants apply to this Fonso's own data only.",
+        ),
+        (
+            "This flow runs as each Fonso whose persona lists it. Fonso-scoped grants apply to this Fonso's own data only.",
+            "Each Fonso whose persona lists it, with that Fonso's own data only.",
         ),
     ];
     WORDING.iter().fold(capture, |capture, (old, new)| {
@@ -987,8 +1095,8 @@ fn missing_events_and_op_effects_come_from_the_daemon_catalog() {
             .as_str()
             .unwrap()
     };
-    assert!(row("Can read").contains("module-1"));
-    assert!(!row("Can read").contains("module-2"));
+    assert!(row("Can read").contains("module 1: "));
+    assert!(!row("Can read").contains("module 2"));
     assert_eq!(row("Can call"), "module 2: list");
 }
 

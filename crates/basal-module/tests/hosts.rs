@@ -993,33 +993,38 @@ fn stored_prefrontal_approval_dispatches_without_changing_manifest_bytes() {
     assert!(fake.install_requests().is_empty());
 }
 
-/// Core refuses flow reads with `sink_store_failed` for a few seconds after it
-/// starts. The run must wait and read again instead of failing: a flow that
-/// runs once a day would otherwise lose that day.
+/// Core refuses flow reads for a few seconds after it starts. The run must wait
+/// and read again instead of failing: a flow that runs once a day would
+/// otherwise lose that day.
 #[test]
 fn a_core_read_refused_right_after_cores_start_is_read_again() {
+    read_again_after_cores_start("board.read", "sink_store_failed");
+    read_again_after_cores_start("board.reports_check_in", "unavailable");
+}
+
+fn read_again_after_cores_start(op: &str, code: &str) {
     let fake = Fake::new();
     fake.catalog.lock().unwrap()["modules"].as_array_mut().unwrap().push(json!({"module_id":"prefrontal","roles":[
-        {"role":"management_surface","operations":[{"name":"board.read","kind":"query"}],"config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}
+        {"role":"management_surface","operations":[{"name":op,"kind":"query"}],"config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}
     ],"control_ops":[]}));
     let consent = Arc::new(CoreConsent::new(fake.clone()));
-    let f = worker_fixture(fake.clone(), consent, "core-read-retry");
+    let f = worker_fixture(fake.clone(), consent, &format!("core-read-retry-{code}"));
     let manifest = json!({"id":"reader","version":1,"purpose":"Read boards",
         "trigger":{"schedule":{"interval":"1h"}},"board_read":["SYNAPSE"],
-        "ops":[{"module":"prefrontal","op":"board.read"}]})
+        "ops":[{"module":"prefrontal","op":op}]})
     .to_string();
     basal_core::test_support::seed_stored_version(
         &f.module.rt,
-        "return await ops.call('prefrontal','board.read',{});",
+        &format!("return await ops.call('prefrontal','{op}',{{}});"),
         &manifest,
         false,
     )
     .unwrap();
     fake.enqueue(
-        "board.read",
+        op,
         vec![
             Err(WireError::RefusedDetails {
-                code: "sink_store_failed".into(),
+                code: code.into(),
                 message: "revocations not loaded; nothing was written, retry".into(),
                 detail: json!({"reason":"sink_revocations_unavailable"}),
             }),
@@ -1029,7 +1034,7 @@ fn a_core_read_refused_right_after_cores_start_is_read_again() {
     let run = common::admit(&f, "reader", "after-core-start");
     let rt = &f.module.rt;
     f.module.engine.run_until_idle(50).unwrap();
-    assert_eq!(fake.calls_to("prefrontal", "board.read").len(), 1);
+    assert_eq!(fake.calls_to("prefrontal", op).len(), 1);
     assert_eq!(
         rt.calls(&run).unwrap()[0].dispatch,
         basal_core::DispatchState::Deferred
@@ -1040,7 +1045,7 @@ fn a_core_read_refused_right_after_cores_start_is_read_again() {
     let done = rt.run(&run).unwrap();
     assert_eq!(done.state, RunState::Succeeded, "{done:?}");
     assert_eq!(done.result.as_deref(), Some(r#"{"read":true}"#));
-    let reads = fake.calls_to("prefrontal", "board.read");
+    let reads = fake.calls_to("prefrontal", op);
     assert_eq!(reads.len(), 2);
     assert_eq!(reads[0]["params"], reads[1]["params"]);
 }

@@ -182,17 +182,6 @@ pub fn fixture_with_store(
     o: Options,
     initialize: impl FnOnce(Arc<basal_core::Store>) -> Result<(), String>,
 ) -> Fixture {
-    fixture_with_recovered(tag, o, move |store, _| initialize(store))
-}
-
-pub fn fixture_with_recovered(
-    tag: &str,
-    o: Options,
-    initialize: impl FnOnce(
-        Arc<basal_core::Store>,
-        Arc<basal_core::run_host::RecoveredHosts>,
-    ) -> Result<(), String>,
-) -> Fixture {
     let dir = scratch(tag);
     let clock = Clock::manual(T0);
     let mock = MockHost::new();
@@ -239,9 +228,9 @@ pub fn fixture_with_recovered(
             hooks: o.hooks.clone(),
         }),
         spawner,
-        |opened, recovered| {
+        |opened, _| {
             store = Some(Arc::downgrade(&opened));
-            initialize(opened, recovered)
+            initialize(opened)
         },
     )
     .expect("module starts");

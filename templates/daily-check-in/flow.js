@@ -143,16 +143,15 @@ async function run() {
       await kv.set(key, true);
       return {woke: true, refusal: code};
     }
-    if (code === 'unavailable' || code === 'not_permitted') {
-      return {woke: false, refusal: code, message: error.message};
-    }
+    // A day without a message means that nothing has changed. A check that
+    // couldn't read the reports must not look like that, so the run fails.
     throw error;
   }
 
   const page = await ops.call('prefrontal', 'board.read', {limit: 1});
   const board = page.boards.find(entry => entry.agent_id === agent);
   if (board?.error) {
-    return {woke: false, refusal: board.error.code, message: 'Could not read your board.'};
+    throw new Error(`Could not read this Fonso's own board (${board.error.code}).`);
   }
   const own = ownOverdue(board?.board, now);
   const ids = memberships(reply.reports, own);

@@ -1229,6 +1229,10 @@ impl Driver {
             if self.stopping {
                 break;
             }
+            self.give_up_on_people()?;
+            if self.stopping {
+                break;
+            }
             if self.ready_due() {
                 self.start_ready()?;
                 // A refused call frees its slot for one that waits.
@@ -1680,24 +1684,57 @@ impl Driver {
         }
     }
 
+    /// Takes back every held call of a run that ends, and notes what became
+    /// of each.
     fn withdraw_held(&mut self) -> Result<()> {
         if self.scope_lost {
             return Ok(());
         }
-        let mut calls = Vec::new();
-        for position in &self.held_positions {
-            let Some(tool) = self.tool_calls.get(position) else {
-                continue;
+        let positions = self.held_positions.iter().copied().collect::<Vec<_>>();
+        for (position, answer) in self.withdraw(&positions)? {
+            let mapped = match answer {
+                held::Withdrawal::NotRun => Mapped::rejected(
+                    Outcome::Withdrawn,
+                    "withdrawn",
+                    "provider confirmed the action never started",
+                ),
+                held::Withdrawal::Completed(result) => {
+                    let format = self
+                        .tool_calls
+                        .get(&position)
+                        .and_then(|tool| self.result_format(&tool.call));
+                    held::Late::Reply(held::decode(result, format.as_ref())).map(map_answer)
+                }
+                held::Withdrawal::Unknown(message) => {
+                    Mapped::rejected(Outcome::OutcomeUnknown, "no_outcome", message)
+                }
             };
-            calls.push((
-                *position,
-                self.custody_provider(tool)?,
-                self.result_format(&tool.call),
-            ));
+            self.shared.store.write(|tx| {
+                store::record_outcome(
+                    tx,
+                    &self.run.run_id,
+                    position,
+                    mapped.outcome,
+                    mapped.code.as_deref(),
+                    self.shared.clock.now_ms(),
+                )
+            })?;
         }
-        let results = thread::scope(|threads| {
+        Ok(())
+    }
+
+    /// Asks the providers of these held calls to take them back, all at the
+    /// same time.
+    fn withdraw(&self, positions: &[u64]) -> Result<Vec<(u64, held::Withdrawal)>> {
+        let mut calls = Vec::new();
+        for position in positions {
+            if let Some(tool) = self.tool_calls.get(position) {
+                calls.push((*position, self.custody_provider(tool)?));
+            }
+        }
+        Ok(thread::scope(|threads| {
             let mut pending = Vec::new();
-            for (position, module, format) in calls {
+            for (position, module) in calls {
                 let transport = self.shared.transport.clone();
                 let custody_route = self.key();
                 let options = self.custody_options();
@@ -1714,38 +1751,74 @@ impl Driver {
                             &module,
                             request,
                             options,
-                            format.as_ref(),
                         )
                     }),
                 ));
             }
             pending
                 .into_iter()
-                .map(|(position, reply)| {
+                .map(|(position, answer)| {
                     (
                         position,
-                        reply.join().unwrap_or_else(|_| {
-                            Mapped::rejected(
-                                Outcome::OutcomeUnknown,
-                                "no_outcome",
-                                "withdrawal worker failed",
-                            )
-                        }),
+                        answer
+                            .join()
+                            .unwrap_or(held::Withdrawal::Unknown("withdrawal worker failed")),
                     )
                 })
-                .collect::<Vec<_>>()
-        });
-        for (position, mapped) in results {
-            self.shared.store.write(|tx| {
-                store::record_outcome(
-                    tx,
-                    &self.run.run_id,
-                    position,
-                    mapped.outcome,
-                    mapped.code.as_deref(),
-                    self.shared.clock.now_ms(),
-                )
-            })?;
+                .collect()
+        }))
+    }
+
+    /// Once the run has waited for people as long as it may, takes back the
+    /// calls that still wait for one. Each ends as an error the program can
+    /// catch, so it keeps what it has done so far and goes on. A call that a
+    /// person has to answer after that ends the same way at once.
+    ///
+    /// The provider's word is needed before the program hears anything: if the
+    /// person answered at the last moment, the call may be done.
+    fn give_up_on_people(&mut self) -> Result<()> {
+        if self.person_wait_ms < basal_host::run_scope::PERSON_WAIT_MS || self.scope_lost {
+            return Ok(());
+        }
+        let positions = self
+            .held_positions
+            .iter()
+            .copied()
+            .filter(|position| self.waits_on_person(*position))
+            .collect::<Vec<_>>();
+        if positions.is_empty() {
+            return Ok(());
+        }
+        for (position, answer) in self.withdraw(&positions)? {
+            if self.stopping {
+                break;
+            }
+            let Some(tool) = self.tool_calls.get(&position) else {
+                continue;
+            };
+            let call = tool.call.clone();
+            let mapped = match answer {
+                held::Withdrawal::NotRun => Mapped::rejected(
+                    Outcome::Withdrawn,
+                    PERSON_NOT_ANSWERED,
+                    "the person hasn't answered yet, and nothing was done; go on without it, or call again later",
+                ),
+                held::Withdrawal::Completed(result) => {
+                    let format = self.result_format(&call);
+                    let late = held::Late::Reply(held::decode(result, format.as_ref()));
+                    if self.checks_result(&call) {
+                        self.check_late(call, late)?;
+                        continue;
+                    }
+                    late.map(|result| map_tool_answer(result, Some(tool), true))
+                }
+                held::Withdrawal::Unknown(_) => Mapped::rejected(
+                    Outcome::OutcomeUnknown,
+                    Outcome::OutcomeUnknown.as_str(),
+                    "the person didn't answer in time, and the tool can't say whether the call was done; look before you call again",
+                ),
+            };
+            self.settle_late(call, mapped)?;
         }
         Ok(())
     }
@@ -2053,17 +2126,14 @@ impl Driver {
         // driver's next pass: its event wait never outlasts the deadline, and
         // a manual clock's move wakes it.
         let now = self.last_tick_ms;
-        if !self.stopping {
-            if self.person_wait_ms >= basal_host::run_scope::PERSON_WAIT_MS {
-                self.end(exhausted(Budget::PersonWait))?;
-            } else if now
+        if !self.stopping
+            && now
                 >= self
                     .start
                     .wall_deadline_ms
                     .saturating_add(self.person_wait_ms)
-            {
-                self.end(exhausted(Budget::Wall))?;
-            }
+        {
+            self.end(exhausted(Budget::Wall))?;
         }
         Ok(self.stopping)
     }
@@ -3781,7 +3851,18 @@ fn exhausted(budget: Budget) -> Terminal {
         None,
         Some(RunError {
             code: status.as_str().into(),
-            message: "run budget exhausted".into(),
+            message: match budget {
+                Budget::JsCpu => "the program used up its JavaScript computing time, so it ended",
+                Budget::Memory => "the program used up its memory, so it ended",
+                Budget::Stack => "the program nested its calls too deeply, so it ended",
+                Budget::Wall => "the program used up its running time, so it ended",
+                // Only older runs ended this way; now just the call ends.
+                Budget::PersonWait => {
+                    "the person didn't answer within 10 minutes, so the program ended"
+                }
+                Budget::ToolCalls => "the program used up its number of tool calls, so it ended",
+            }
+            .into(),
         }),
     )
 }
@@ -3791,6 +3872,9 @@ fn exhausted(budget: Budget) -> Terminal {
 fn too_deep(error: &serde_json::Error) -> bool {
     error.to_string().starts_with("recursion limit exceeded")
 }
+
+/// The error code of a call that ended because no person answered in time.
+const PERSON_NOT_ANSWERED: &str = "person_not_answered";
 
 const INPUT_TOO_DEEP: &str = "arguments are nested deeper than 127 levels";
 

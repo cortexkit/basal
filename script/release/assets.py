@@ -23,6 +23,8 @@ VC_RUNTIME_PREFIXES = ("vcruntime", "msvcp", "concrt", "vcomp", "vccorlib")
 # The public module page is published beside the binaries under this name.
 MODULE_PAGE = Path(__file__).resolve().parents[2] / "docs" / "module" / "basal.md"
 MODULE_PAGE_ASSET = "module-basal.md"
+MANIFEST = "release-manifest.json"
+WORKFLOW = ".github/workflows/release.yml"
 SCHEMA = Path(__file__).resolve().parents[2] / "crates/basal-core/src/run_cutover/schema.rs"
 CHECKOUT = Path(__file__).resolve().parents[2]
 # Trailing separators keep /home/runnership and similarly prefixed sibling folders
@@ -354,60 +356,121 @@ def validate_revision(revision):
         raise ValueError("expected a full 40-character Git commit SHA")
 
 
-def core_floor(dry_run):
+def core_floor():
     floor = os.environ.get("BASAL_REQUIRES_CORE", "")
-    if not floor and dry_run:
-        return None
     if not re.fullmatch(TRIPLET, floor):
-        raise ValueError("BASAL_REQUIRES_CORE must be set to the confirmed MAJOR.MINOR.PATCH floor before publishing")
+        raise ValueError("BASAL_REQUIRES_CORE must be set to the confirmed MAJOR.MINOR.PATCH floor")
     return floor
+
+
+def release_archives(directory):
+    return [archive_path(directory, target, binary) for target in TARGETS for binary in BINARIES]
+
+
+def check_archives(directory, beside=()):
+    """Check that a folder holds every ZIP with its checksum, the files named in `beside`, and nothing else."""
+    archives = release_archives(directory)
+    files = {path.name for path in archives} | {f"{path.name}.sha256" for path in archives} | set(beside)
+    actual = {path.name for path in directory.iterdir()}
+    if actual != files:
+        raise ValueError(f"wrong asset inventory: missing {sorted(files - actual)}; unexpected {sorted(actual - files)}")
+    for path in archives:
+        sidecar = path.with_suffix(".zip.sha256")
+        if sidecar.read_bytes() != checksum(path):
+            raise ValueError(f"{sidecar}: checksum does not match the ZIP")
+        with ZipFile(path) as archive:
+            if archive.testzip() is not None:
+                raise ValueError(f"{path}: ZIP integrity check failed")
+    return archives
 
 
 def assemble(args):
     validate_revision(args.revision)
-    floor = core_floor(args.dry_run)
-    archives = [archive_path(args.directory, target, binary) for target in TARGETS for binary in BINARIES]
-    files = {path.name for path in archives} | {f"{path.name}.sha256" for path in archives}
-    actual = {path.name for path in args.directory.iterdir()}
-    if actual != files:
-        raise ValueError(f"wrong asset inventory: missing {sorted(files - actual)}; unexpected {sorted(actual - files)}")
+    manifest = release_manifest(args.revision)
+    archives = check_archives(args.directory)
     args.output.mkdir(parents=True)
     for target in TARGETS:
         for binary in BINARIES:
             path = archive_path(args.directory, target, binary)
-            sidecar = path.with_suffix(".zip.sha256")
-            if sidecar.read_bytes() != checksum(path):
-                raise ValueError(f"{sidecar}: checksum does not match the ZIP")
             with ZipFile(path) as archive:
                 archive_member(archive, target, binary, macos_app=args.macos_app)
-                if archive.testzip() is not None:
-                    raise ValueError(f"{path}: ZIP integrity check failed")
-            # All targets are verified even when Windows is not yet released.
-            if not target.startswith("windows-") or args.dry_run or args.publish_windows:
-                shutil.copyfile(path, args.output / path.name)
-                shutil.copyfile(sidecar, args.output / sidecar.name)
+            sidecar = path.with_suffix(".zip.sha256")
+            shutil.copyfile(path, args.output / path.name)
+            shutil.copyfile(sidecar, args.output / sidecar.name)
 
     # The page comes from the checked-out revision, not from the build jobs, and
     # gets the same checksum sidecar format as each ZIP.
     page = args.output / MODULE_PAGE_ASSET
     shutil.copyfile(MODULE_PAGE, page)
     (args.output / f"{MODULE_PAGE_ASSET}.sha256").write_bytes(checksum(page))
+    (args.output / MANIFEST).write_text(manifest, encoding="utf-8")
+    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(list(args.output.iterdir()))} files in {args.output}")
 
+
+def release_manifest(revision):
+    """The text of this commit's release manifest."""
     # `ck upgrade` compares a binary's first --version token with the release
     # version whenever `reports` is set. The worker prints its own crate
     # version, which need not match, so it publishes `reports: null`: upgrade
     # then checks only that it runs, and its provenance is the archive's sha256.
     manifest: dict[str, object] = {"binaries": {
-        "ck-basal": {"reports": args.revision},
+        "ck-basal": {"reports": revision},
         "ck-basal-worker": {"reports": None},
     }}
     # `ck upgrade` copies the stores named here before it replaces a program,
     # so an undo can put back the store that the older build understands.
     manifest["stores"] = {"store.db": store_schema()}
-    if floor is not None:
-        manifest["requires_core"] = floor
-    (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(list(args.output.iterdir()))} files in {args.output}")
+    manifest["requires_core"] = core_floor()
+    return json.dumps(manifest, indent=2) + "\n"
+
+
+def check_release(args):
+    """Check that a finished folder holds this commit's release and nothing else."""
+    validate_revision(args.revision)
+    page = args.directory / MODULE_PAGE_ASSET
+    sidecar = args.directory / f"{MODULE_PAGE_ASSET}.sha256"
+    manifest = args.directory / MANIFEST
+    archives = check_archives(args.directory, (page.name, sidecar.name, manifest.name))
+    if page.read_bytes() != MODULE_PAGE.read_bytes():
+        raise ValueError(f"{page}: differs from {MODULE_PAGE} at {args.revision}")
+    if sidecar.read_bytes() != checksum(page):
+        raise ValueError(f"{sidecar}: checksum does not match the page")
+    if manifest.read_text(encoding="utf-8") != release_manifest(args.revision):
+        raise ValueError(f"{manifest}: isn't the manifest of {args.revision}")
+    for path in (manifest, *archives):
+        print(checksum(path).decode("ascii"), end="")
+
+
+def github(path):
+    return json.loads(subprocess.run(["gh", "api", path], check=True, stdout=subprocess.PIPE).stdout)
+
+
+def tested_run(args):
+    """Print the id of the one run that made this commit's packages.
+
+    People install and test the packages of a run that was started by hand, and a
+    tag publishes exactly those. With two such runs nobody could tell which files
+    were tested, so that stops the release.
+    """
+    validate_revision(args.revision)
+    actions = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+    artifacts = github(f"{actions}/artifacts?name=release-assets&per_page=100")["artifacts"]
+    ids = {
+        artifact["workflow_run"]["id"]
+        for artifact in artifacts
+        if not artifact["expired"] and artifact["workflow_run"]["head_sha"] == args.revision
+    }
+    runs = []
+    for run_id in sorted(ids):
+        run = github(f"{actions}/runs/{run_id}")
+        workflow = run["path"].partition("@")[0]
+        if (run["event"], run["conclusion"], workflow) == ("workflow_dispatch", "success", WORKFLOW):
+            runs.append(run_id)
+    if not runs:
+        raise ValueError(f"no finished run made packages from {args.revision}; start this workflow by hand and test its files first")
+    if len(runs) > 1:
+        raise ValueError(f"runs {runs} all made packages from {args.revision}; delete those whose files weren't tested")
+    print(runs[0])
 
 
 def store_schema() -> int:
@@ -442,9 +505,12 @@ def main():
     assembly.add_argument("directory", type=Path)
     assembly.add_argument("output", type=Path)
     assembly.add_argument("revision")
-    assembly.add_argument("--dry-run", action="store_true")
-    assembly.add_argument("--publish-windows", action="store_true")
     assembly.add_argument("--macos-app", action="store_true", help=f"the darwin ck-basal must be inside {MACOS_APP}")
+    finished = commands.add_parser("check-release")
+    finished.add_argument("directory", type=Path)
+    finished.add_argument("revision")
+    tested = commands.add_parser("tested-run")
+    tested.add_argument("revision")
     commands.add_parser("check-floor")
     args = parser.parse_args()
     try:
@@ -461,7 +527,11 @@ def main():
         elif args.command == "assemble":
             assemble(args)
         elif args.command == "check-floor":
-            print(f"requires_core: {core_floor(dry_run=False)}")
+            print(f"requires_core: {core_floor()}")
+        elif args.command == "check-release":
+            check_release(args)
+        elif args.command == "tested-run":
+            tested_run(args)
     except (BadZipFile, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"release assets: {error}\n")
 
