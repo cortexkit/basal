@@ -615,12 +615,14 @@ fn shipped_templates_name_their_copies() {
 fn a_stored_flow_has_the_name_that_the_apps_show() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE flows(flow_id,package,params);
+        "CREATE TABLE flows(flow_id,package,params,approved_version);
          CREATE TABLE template_instances(flow_id,params);
-         CREATE TABLE catalog_copies(flow_id,package,params);
-         CREATE TABLE package_versions(package,version,manifest);
+         CREATE TABLE catalog_copies(flow_id,package,params,version);
+         CREATE TABLE package_versions(package,version,manifest,code_hash);
+         CREATE TABLE package_approvals(package,version,state,code_hash);
+         CREATE TABLE catalog_installs(package,version,manifest);
          CREATE TABLE installs(flow_id,version,manifest);
-         INSERT INTO flows VALUES ('copy_1','pack',NULL),('own',NULL,NULL),('bare',NULL,NULL);",
+         INSERT INTO flows VALUES ('copy_1','pack',NULL,1),('own',NULL,NULL,1),('bare',NULL,NULL,1);",
     )
     .unwrap();
     let mut package = template();
@@ -629,7 +631,7 @@ fn a_stored_flow_has_the_name_that_the_apps_show() {
     let mut own = template();
     own["title"] = json!("Weekly report");
     conn.execute(
-        "INSERT INTO package_versions VALUES ('pack',1,?1)",
+        "INSERT INTO package_versions VALUES ('pack',1,?1,x'01')",
         [package.to_string()],
     )
     .unwrap();

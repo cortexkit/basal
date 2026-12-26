@@ -767,7 +767,8 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   ensured copy of that package. Plain flows omit it too.
 - Copies also have `icon` when declared and `name: {text, parts}` when a
   display pattern fits. Both come from the newest approved template or package
-  version, even if the copy runs an older version. The patterns use the copy's
+  version, even if the copy runs an older version. A copy from the Catalog
+  takes them from the version approved for it. The patterns use the copy's
   stored `params`. `{agent}` uses the owner's display name, or the stable id
   for a known agent with no display name. If the owner can't be looked up,
   patterns needing `{agent}` are skipped; the read still succeeds. The `text`

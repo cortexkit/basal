@@ -2848,8 +2848,9 @@ impl Module {
                 }
                 row["over"] = json!(over);
                 if let Some((package, params, expires_at, _, owner)) = instance {
+                    let version = row["approved_version"].as_u64().map(|version| version as u32);
                     if tool_text
-                        && let Some(manifest) = display_cache.get(c, &package)?
+                        && let Some(manifest) = display_cache.get(c, &package, version)?
                     {
                         displays.insert(flow_id.clone(), (manifest, owner));
                     }

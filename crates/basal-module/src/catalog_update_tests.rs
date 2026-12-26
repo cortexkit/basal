@@ -578,6 +578,48 @@ fn approve_first(f: &Fixture, peer: &CardPeer, consent: &CoreConsent) -> (String
 }
 
 #[test]
+fn a_catalog_copy_has_one_name_until_an_update_is_approved() {
+    let named = |mut manifest: Value, name: &str| {
+        manifest["display"] = json!({"name":[name]});
+        manifest
+    };
+    let wider = |version, name| {
+        let mut manifest = named(update_manifest(version), name);
+        manifest["net"] = json!({"fetch":[{"host":"api.example.com"}]});
+        manifest
+    };
+    let f = Fixture::new();
+    install(&f, named(manifest(1), "First words"), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let (flow, _) = approve_first(&f, &peer, &consent);
+    let names = || {
+        let listed = f
+            .module
+            .handle(&Caller::OperatorApp, "flow.overview", json!({}))
+            .unwrap();
+        (
+            listed["flows"][0]["name"]["text"].clone(),
+            f.module.rt.shown_flow_name(&flow).unwrap(),
+        )
+    };
+    let both = |name: &str| (json!(name), name.to_owned());
+    assert_eq!(names(), both("First words"));
+
+    generation(&f, 2, wider(2, "Second words"), "return 2;");
+    update_card(&f.module, &flow, 2);
+    assert_eq!(names(), both("First words"), "v2 is waiting");
+    decision(&peer, &consent, 2, "decline");
+    assert_eq!(names(), both("First words"), "v2 is declined");
+
+    generation(&f, 3, wider(3, "Third words"), "return 3;");
+    update_card(&f.module, &flow, 3);
+    decision(&peer, &consent, 3, "approve");
+    assert_eq!(names(), both("Third words"), "v3 is approved");
+}
+
+#[test]
 fn catalog_update_vault_refusal_keeps_serving_and_retries_the_next_version() {
     let f = Fixture::with_catalog_secrets();
     for version in [2, 3] {

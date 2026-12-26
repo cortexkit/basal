@@ -847,6 +847,73 @@ async fn overview_watch_change_reports_template_trigger_and_maker() {
     harness.shutdown().await;
 }
 
+#[test]
+fn a_card_calls_a_copy_what_the_list_calls_it() {
+    let f = Fixture::new();
+    let rt = &f.module.rt;
+    let template = "watch-synthetic-copy";
+    let version = |version: u32, pattern: &str| {
+        let mut manifest = json!({
+            "id":template,"version":version,"title":"Synthetic copy","purpose":"A test flow.",
+            "explanation":"Exercises copy names on cards.",
+            "trigger":{"events":[{"module":"plexus","name":"pull_request_review","version":1}]},
+            "params":{"limit":{"type":"integer","min":1,"max":5}},
+            "template":{"max_per_agent":2,"max_lifetime":"1d"},
+            "display":{"name":[pattern]}
+        });
+        if version > 1 {
+            manifest["changes"] = json!("Change the copy wording.");
+        }
+        manifest.to_string()
+    };
+    rt.register_approved_package_fixture("return 1;", &version(1, "Watch {agent} ({limit})"))
+        .unwrap();
+    let created = f
+        .module
+        .handle(
+            &Caller::Operator,
+            "flow.instantiate",
+            json!({"template":template,"agent_id":"agent_watch","params":{"limit":2},"expires_in":"1h"}),
+        )
+        .unwrap();
+    let flow = created["flow_id"].as_str().unwrap();
+    let names = || {
+        let listed = f.read(&Caller::OperatorApp, json!({}));
+        let row = listed["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["flow_id"] == flow)
+            .unwrap();
+        (
+            row["name"]["text"].as_str().unwrap().to_owned(),
+            rt.shown_flow_name(flow).unwrap(),
+        )
+    };
+    let both = |name: &str| (name.to_owned(), name.to_owned());
+
+    rt.register_package("return 1;", &version(2, "Watching {agent} ({limit})"))
+        .unwrap();
+    assert_eq!(names(), both("Watch Synthetic agent (2)"), "v2 is waiting");
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE package_approvals SET state='declined' WHERE package=?1 AND version=2",
+                [template],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(names(), both("Watch Synthetic agent (2)"), "v2 is declined");
+    rt.register_approved_package_fixture("return 1;", &version(3, "Eye on {agent} ({limit})"))
+        .unwrap();
+    assert_eq!(
+        names(),
+        both("Eye on Synthetic agent (2)"),
+        "v3 is approved"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     let f = Fixture::new();
