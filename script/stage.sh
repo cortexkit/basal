@@ -411,9 +411,7 @@ update_control_of() {
 # Read the committed build input, not a possibly changed working file. SQLite's
 # read-only URI sees committed WAL data without opening the running store for writes.
 store_versions() {
-  # The run-log cutover moved the migration chain into run_cutover/.
-  schema=$(git -C "$ROOT" show HEAD:crates/basal-core/src/run_cutover/schema.rs 2>/dev/null) \
-    || schema=$(git -C "$ROOT" show HEAD:crates/basal-core/src/schema.rs) \
+  schema=$(git -C "$ROOT" show HEAD:crates/basal-core/src/run_cutover/schema.rs) \
     || die "cannot read the schema at HEAD"
   versions=$(printf '%s\n' "$schema" | python3 -c '
 import pathlib, re, sqlite3, sys
