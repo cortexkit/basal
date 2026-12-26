@@ -398,7 +398,7 @@ fn read_unsigned(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64>
 
 fn measure_reads(store: &Store) -> Result<Value> {
     let mut reads = json!({
-        "flow.list": {"status":"skipped","reason":"basal-module op_list performs listing SQL inline; reconciliation needs Runtime::flow_health, whose Store query helper basal_core::ops::flow_health_staged is crate-private"},
+        "flow.list": {"status":"skipped","reason":"basal-module op_list performs listing SQL inline; reconciliation needs Runtime::flow_health, whose Store query helper basal_core::ops::flow_health is crate-private"},
         "flow.overview": {"status":"skipped","reason":"basal-module phone_flows::entries is private; the handler also needs runtime reconciliation and catalog decoration"},
         "flow.details": {"status":"skipped","reason":"basal-module phone_flows::entries and installs are private; the history page uses Runtime::runs_for_flow, not a public Store-only reader"},
         "diagnostics.findings": {"status":"skipped","reason":"basal-module diagnostics_findings::store_findings_with is private and requires runtime-derived LogFindings; the handler also reads runtime, event reader and worker pool state"}

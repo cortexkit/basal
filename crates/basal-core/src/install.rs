@@ -1997,6 +1997,12 @@ pub struct FlowRecord {
     pub disabled_reason: Option<String>,
 }
 
+/// The approved version as a column of a query on `flows`: `NULL` for a package
+/// instance whose approval of that version was revoked.
+pub(crate) const STANDING_VERSION: &str = "CASE WHEN package IS NOT NULL AND EXISTS \
+     (SELECT 1 FROM instance_revocations r WHERE r.flow_id=flows.flow_id AND r.version=flows.approved_version) \
+     THEN NULL ELSE approved_version END";
+
 pub fn flow(conn: &Connection, flow_id: &str) -> Result<Option<FlowRecord>> {
     type Row = (
         Option<String>,
@@ -2007,10 +2013,10 @@ pub fn flow(conn: &Connection, flow_id: &str) -> Result<Option<FlowRecord>> {
     );
     let row: Option<Row> = conn
         .query_row(
-            "SELECT owner, state, CASE WHEN package IS NOT NULL AND EXISTS \
-             (SELECT 1 FROM instance_revocations r WHERE r.flow_id=flows.flow_id AND r.version=flows.approved_version) \
-             THEN NULL ELSE approved_version END, disabled_by, disabled_reason FROM flows \
-             WHERE flow_id = ?1",
+            &format!(
+                "SELECT owner, state, {STANDING_VERSION}, disabled_by, disabled_reason FROM flows \
+                 WHERE flow_id = ?1"
+            ),
             [flow_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )

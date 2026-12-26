@@ -75,17 +75,7 @@ impl crate::module::Module {
         let codemode_pool = self.codemode_pool.stats();
         let log = {
             let read = || -> basal_core::Result<LogFindings> {
-                let health = self.rt.health()?;
-                let runs = health
-                    .unfinished
-                    .values()
-                    .flatten()
-                    .map(|id| self.rt.run(id))
-                    .collect::<basal_core::Result<Vec<_>>>()?;
                 Ok(LogFindings {
-                    flows: self.rt.flow_health()?,
-                    runs,
-                    deferred: self.rt.deferred_calls()?,
                     catalog: self
                         .catalog_findings
                         .lock()
@@ -93,6 +83,7 @@ impl crate::module::Module {
                         .entries()
                         .cloned()
                         .collect(),
+                    ..LogFindings::read(&self.rt)?
                 })
             };
             read()
@@ -126,10 +117,22 @@ fn reply(
 
 #[derive(Default)]
 struct LogFindings {
-    flows: Vec<basal_core::ops::FlowHealth>,
-    runs: Vec<basal_core::Run>,
+    flows: Vec<basal_core::ops::FlowFailures>,
+    runs: Vec<basal_core::UnfinishedRun>,
     deferred: Vec<(String, String, u64, i64)>,
     catalog: Vec<crate::catalog_consumer::Finding>,
+}
+
+impl LogFindings {
+    /// What the runtime knows; the caller adds the catalog's findings.
+    fn read(rt: &basal_core::Runtime) -> basal_core::Result<Self> {
+        Ok(Self {
+            flows: rt.flow_failures()?,
+            runs: rt.unfinished_runs()?,
+            deferred: rt.deferred_calls()?,
+            catalog: Vec::new(),
+        })
+    }
 }
 
 fn reply_with(
@@ -360,14 +363,12 @@ fn store_findings_with(
                 |r| { let at: i64 = r.get(0)?; Ok((at, json!({"at_ms":at,"flow_id":r.get::<_,String>(1)?,"run_id":r.get::<_,String>(2)?,"position":r.get::<_,i64>(3)?}))) }, Some(now))?);
         }
         for flow in &log.flows {
-            if flow.auto_disabled || (flow.enabled && flow.consecutive_failures >= FAILURE_THRESHOLD as u64) {
-                let disabled_at: Option<i64> = conn.query_row("SELECT disabled_at FROM flows WHERE flow_id=?1",
-                    [&flow.flow_id], |r| r.get(0))?;
+            if flow.auto_disabled || flow.consecutive_failures >= FAILURE_THRESHOLD as u64 {
                 findings.push(Finding {
                     check: "flows_failing", key: flow.flow_id.clone(),
                     severity: if flow.auto_disabled { "error" } else { "warn" },
                     count: flow.consecutive_failures.max(1),
-                    first_seen_ms: flow.failure_first_seen_ms.or(disabled_at).unwrap_or(now), last_seen_ms: now,
+                    first_seen_ms: flow.failure_first_seen_ms.or(flow.disabled_at).unwrap_or(now), last_seen_ms: now,
                     summary: if flow.auto_disabled { "A flow was auto-disabled by the runtime." }
                         else { "An enabled flow has repeated consecutive failures." },
                     samples: vec![json!({"flow_id":flow.flow_id, "consecutive_failures":flow.consecutive_failures,
@@ -377,7 +378,7 @@ fn store_findings_with(
             }
         }
         {
-            let sample = |at, r: &basal_core::Run| json!({"at_ms":at,"flow_id":r.flow_id,"run_id":r.run_id});
+            let sample = |at, r: &basal_core::UnfinishedRun| json!({"at_ms":at,"flow_id":r.flow_id,"run_id":r.run_id});
             let deadline = log.runs.iter().filter(|r| !r.state.is_terminal()).filter_map(|r|r.deadline_at.filter(|at|*at<=now.saturating_sub(OVERDUE_GRACE_MS)).map(|at|(at,r)));
             let deferred = log.deferred.iter().filter(|(_,_,_,at)|*at<=now.saturating_sub(OVERDUE_GRACE_MS)).map(|r|(r.3,r));
             let reconcile = log.runs.iter().filter(|r|r.state==basal_core::RunState::NeedsReconcile && r.admitted_at<=now.saturating_sub(STUCK_MS)).map(|r|(r.admitted_at,r));
@@ -573,18 +574,7 @@ mod tests {
 
     fn read(store: &Fixture) -> Value {
         let changes = store.read(|c| Ok(c.total_changes())).unwrap();
-        let health = store.rt.health().unwrap();
-        let log = LogFindings {
-            flows: store.rt.flow_health().unwrap(),
-            runs: health
-                .unfinished
-                .values()
-                .flatten()
-                .map(|id| store.rt.run(id).unwrap())
-                .collect(),
-            deferred: store.rt.deferred_calls().unwrap(),
-            catalog: Vec::new(),
-        };
+        let log = LogFindings::read(&store.rt).unwrap();
         let result = reply_with(store, NOW, DEFAULT_WINDOW_MS, None, &[], &log).unwrap();
         assert_eq!(store.read(|c| Ok(c.total_changes())).unwrap(), changes);
         assert_contract(&json!({"result":result}));

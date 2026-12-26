@@ -1336,7 +1336,7 @@ fn catalog_history(c: &rusqlite::Connection, flow_id: &str) -> basal_core::Resul
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn runs(limit: u32, log_runs: &[basal_core::Run]) -> basal_core::Result<Vec<Value>> {
+fn runs(limit: u32, log_runs: &[basal_core::RunSummary]) -> basal_core::Result<Vec<Value>> {
     log_runs.iter().rev().take(limit as usize).map(|run| {
         let trigger=parse_json(run.trigger.as_str())?;
         let label=if trigger["kind"]=="schedule" {"schedule".to_owned()} else if let Some(subject)=trigger["event_notice"]["subject"].as_str(){basal_core::events::parse_subject_identity(subject)?.1.to_owned()}else{"manual".to_owned()};

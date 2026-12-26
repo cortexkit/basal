@@ -1115,10 +1115,13 @@ impl Runtime {
     pub fn run_ages(&self) -> Result<crate::ops::RunAges> {
         let now = self.config.clock.now_ms();
 
-        let runs = self.log_live_runs()?;
+        let reports = self.live_reports(None);
+        let runs = self
+            .store()
+            .read(|c| crate::run_readers::reported_runs(c, reports, None))?;
         let oldest = |state| {
             runs.iter()
-                .filter(|r| r.state == state)
+                .filter(|r| r.report.state == state)
                 .map(|r| now.saturating_sub(r.admitted_at).max(0))
                 .max()
         };
@@ -1131,12 +1134,30 @@ impl Runtime {
 
     /// Every flow's health, on the runtime's clock.
     pub fn flow_health(&self) -> Result<Vec<crate::ops::FlowHealth>> {
-        let now = self.config.clock.now_ms();
+        self.health_of(None)
+    }
 
-        let runs = self.log_live_runs()?;
-        let states = self.log_states();
-        self.store()
-            .read(|c| crate::ops::flow_health_staged(c, now, &runs, &states))
+    /// The health of the flows with these ids, in the order of their ids. A
+    /// flow that is not stored is left out.
+    pub fn flow_health_of(&self, flows: &[String]) -> Result<Vec<crate::ops::FlowHealth>> {
+        self.health_of(Some(flows))
+    }
+
+    fn health_of(&self, flows: Option<&[String]>) -> Result<Vec<crate::ops::FlowHealth>> {
+        let now = self.config.clock.now_ms();
+        let reports = self.live_reports(flows);
+        let flows = flows.map(|flows| serde_json::json!(flows).to_string());
+        let flows = flows.as_deref();
+        self.store().read(|c| {
+            let runs = crate::run_readers::reported_runs(c, reports, flows)?;
+            crate::ops::flow_health(c, now, flows, runs)
+        })
+    }
+
+    /// The failures of every flow that can run or that the runtime stopped, for
+    /// a caller that needs nothing else of their health.
+    pub fn flow_failures(&self) -> Result<Vec<crate::ops::FlowFailures>> {
+        self.store().read(crate::ops::flow_failures)
     }
 
     /// Pending runs no earlier run of their flow holds back, as (run,

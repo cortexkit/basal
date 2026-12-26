@@ -2936,18 +2936,17 @@ impl Module {
         };
         let now = self.rt.config().clock.now_ms();
         let as_of = rfc3339(now)?;
-        let wanted = |flow_id: &str| {
-            p.flow_ids
-                .as_ref()
-                .is_none_or(|ids| ids.iter().any(|id| id == flow_id))
-        };
-        let flows: Vec<_> = self
+        let flows = match &p.flow_ids {
+            Some(ids) => self.rt.flow_health_of(ids),
+            None => self.rt.flow_health(),
+        }
+        .map_err(|e| self.core_error(e))?;
+        let listed = json!(flows.iter().map(|f| &f.flow_id).collect::<Vec<_>>()).to_string();
+        let mut cards = self
             .rt
-            .flow_health()
-            .map_err(|e| self.core_error(e))?
-            .into_iter()
-            .filter(|f| wanted(&f.flow_id))
-            .collect();
+            .store()
+            .read(|c| install_cards_of(c, &listed))
+            .map_err(|e| self.core_error(e))?;
         let ages = self.rt.run_ages().map_err(|e| self.core_error(e))?;
         let health = self.rt.health().map_err(|e| self.core_error(e))?;
         let mut entries = Vec::with_capacity(flows.len());
@@ -2991,7 +2990,7 @@ impl Module {
                 "last_state_reset_at": f.last_state_reset_at.map(rfc3339).transpose()?,
                 "approval": f.approval,
                 "install_checks": f.install_checks,
-                "install_cards": self.rt.cards(&f.flow_id).map_err(|e| self.core_error(e))?.iter().map(|card| json!({"version":card.version,"attempt":card.attempt,"state":card.state.as_str(),"rejected_reason":card.rejected_reason,"disposition":card.disposition})).collect::<Vec<_>>(),
+                "install_cards": cards.remove(&f.flow_id).unwrap_or_default(),
                 "disabled_by": f.disabled_by,
                 // Who disabled the flow, by kind (operator, the owning
                 // agent, or auto for the runtime's own saturation
