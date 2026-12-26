@@ -67,6 +67,10 @@
       {
         "label": "Author",
         "value": "Sample Agent (verified)"
+      },
+      {
+        "label": "Why you're asked",
+        "value": "Automations couldn't read your approval settings."
       }
     ],
     "flow_install": {
