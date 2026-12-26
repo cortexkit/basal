@@ -1387,6 +1387,23 @@ fn write_staged(
         stmt.query_map([agent], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
+    // An older cut can bring an instance from an earlier lifetime. Going back to
+    // its numbers would give a later lifetime or event one that this computer
+    // has already used: the setup run would be taken for one that ran before,
+    // and readers would skip the event. A tombstone keeps its instance's row, so
+    // this covers a move back too.
+    let used: BTreeMap<String, [(&str, i64); 2]> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT flow_id,incarnation,seq FROM template_instances WHERE flow_id IN ({AGENT_FLOWS})"
+        ))?;
+        stmt.query_map([agent], |r| {
+            Ok((
+                r.get(0)?,
+                [("incarnation", r.get(1)?), ("seq", r.get(2)?)],
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
     for flow in &old {
         if own.contains(flow) && !incoming.contains(flow) {
             continue;
@@ -1630,10 +1647,23 @@ fn write_staged(
             {
                 continue;
             }
-            let row = match values(record, columns, &["kind"], kind) {
+            let mut row = match values(record, columns, &["kind"], kind) {
                 Ok(row) => row,
                 Err(m) => return rejected(m),
             };
+            if kind == "instance"
+                && let Some(used) = record["flow_id"].as_str().and_then(|id| used.get(id))
+            {
+                for (column, floor) in used {
+                    let at = columns
+                        .iter()
+                        .position(|(n, _)| n == column)
+                        .expect("a listed instance column");
+                    if let SqlValue::Integer(number) = &mut row[at] {
+                        *number = (*number).max(*floor);
+                    }
+                }
+            }
             let current_version = if kind == "instance" {
                 // Old move streams carry the materialized version on the
                 // flow record rather than the template instance record.

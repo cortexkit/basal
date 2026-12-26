@@ -512,6 +512,42 @@ fn release_tombstones_the_agent_and_a_move_back_replaces_it() {
     );
 }
 
+/// The trigger of a lifetime's setup run and the id of a lifecycle event are
+/// made of these numbers, so neither may come twice on one computer.
+#[test]
+fn an_older_cut_never_lowers_an_instances_lifetime_or_event_number() {
+    for (here, incoming, kept) in [
+        ((3, 7), (1, 2), "3:7"),
+        ((1, 2), (3, 7), "3:7"),
+        ((3, 2), (1, 7), "3:7"),
+    ] {
+        let mut conn = migrated();
+        populate(&conn);
+        let numbers = |conn: &Connection, (incarnation, seq): (i64, i64)| {
+            conn.execute(
+                "UPDATE template_instances SET incarnation=?1,seq=?2",
+                [incarnation, seq],
+            )
+            .unwrap();
+        };
+        numbers(&conn, incoming);
+        let staged = staged_from(&conn, BACK);
+        numbers(&conn, here);
+        let t = tx(&mut conn);
+        freeze(&t, AGENT, CUT, 1).unwrap().unwrap();
+        release(&t, AGENT, CUT, "holder-b", 100).unwrap();
+        activate(&t, AGENT, BACK, &staged, 300).unwrap().unwrap();
+        t.commit().unwrap();
+        assert_eq!(
+            rows(
+                &conn,
+                "SELECT incarnation||':'||seq FROM template_instances"
+            ),
+            [kept]
+        );
+    }
+}
+
 #[test]
 fn a_flow_owned_by_someone_else_here_is_a_collision() {
     let source = migrated();
