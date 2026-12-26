@@ -913,8 +913,17 @@ impl AgentData {
                 ))
             })
             .map_err(store_error)?;
+        // Read the stream back before anything seals it: an archive that no
+        // computer can read is worth nothing, and nobody would notice until the
+        // agent is needed again.
+        let encoded = encoded.and_then(|bytes| {
+            let staged = read_back(&bytes)?;
+            Ok((bytes, staged.records.is_empty()))
+        });
         let bytes = match encoded {
-            Ok(bytes) if carries_nothing(&bytes) => {
+            // No flow, instance, `kv` entry, run history or instance
+            // generation: such a cut ships no item.
+            Ok((_, true)) => {
                 let cut = Cut {
                     cut_id: cut_id.into(),
                     agent: Some(agent.to_owned()),
@@ -930,7 +939,7 @@ impl AgentData {
                 self.save_source_cut(rt, agent, &cut, now)?;
                 return Ok(cut);
             }
-            Ok(bytes) => bytes,
+            Ok((bytes, false)) => bytes,
             Err(message) => {
                 // The agent can't move: give its flows back before refusing.
                 let reserved = rt
@@ -1630,10 +1639,16 @@ impl AgentData {
     }
 }
 
-/// Whether an encoded stream holds no record at all: no flow, instance,
-/// `kv` entry, run history or instance generation. Such a cut ships no item.
-fn carries_nothing(bytes: &[u8]) -> bool {
-    agent_move::stream::decode(bytes).is_ok_and(|staged| staged.records.is_empty())
+/// Decodes a stream this computer has just encoded, as a receiver will.
+fn read_back(bytes: &[u8]) -> Result<agent_move::stream::Staged, String> {
+    agent_move::stream::decode(bytes).map_err(|error| {
+        note_cause("unreadable_cut");
+        let why = match error {
+            DecodeError::Incompatible { found } => format!("its format is {found:?}"),
+            DecodeError::Damaged(message) => message,
+        };
+        format!("basal can't read back the copy it made of the flows: {why}")
+    })
 }
 
 fn op_name(op: Op) -> &'static str {

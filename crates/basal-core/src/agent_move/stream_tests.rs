@@ -136,3 +136,46 @@ fn records_of_another_agent_or_flow_are_refused() {
     let bytes = edited(&sample(), at, |r| r["agent_id"] = json!("agent_other"));
     assert!(matches!(decode(&bytes), Err(DecodeError::Damaged(m)) if m.contains("agent_other")));
 }
+
+/// An agent can have its own instance of a package beside the copy a persona
+/// ensures. The copy itself still can't be defined twice.
+#[test]
+fn an_instance_beside_the_ensured_copy_of_its_package_is_read() {
+    const INSTANCE_ID: &str = "remind-at_0011223344556677";
+    let conn = migrated();
+    populate(&conn);
+    let copy = crate::packages::instance_id("remind-at", AGENT);
+    conn.execute_batch(&format!(
+        "INSERT INTO flows(flow_id,owner,package,created_at) VALUES ('{copy}','{AGENT}','remind-at',1);
+         INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,event_seq,kv_epoch)
+           VALUES ('{copy}','remind-at','{AGENT}','on',1,1,1);"
+    ))
+    .unwrap();
+    let bytes = crate::agent_move::encode(&conn, AGENT, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .unwrap()
+        .unwrap();
+    let staged = decode(&bytes).unwrap();
+    let mut ids = staged.flow_ids();
+    ids.sort();
+    let mut expected = vec!["f-alpha", "f-beta", INSTANCE_ID, copy.as_str()];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+
+    let records: Vec<Value> = frames(&bytes)
+        .unwrap()
+        .into_iter()
+        .map(|b| serde_json::from_slice(b).unwrap())
+        .collect();
+    let at = |kind: &str| {
+        records
+            .iter()
+            .position(|r| r["kind"] == kind && r["flow_id"] == INSTANCE_ID)
+            .unwrap()
+    };
+    let twice = edited(&bytes, at("flow"), |r| r["flow_id"] = json!(copy));
+    assert!(matches!(decode(&twice), Err(DecodeError::Damaged(m)) if m.contains("twice")));
+    let no_instance = edited(&bytes, at("instance"), |r| r["flow_id"] = json!("f-alpha"));
+    assert!(
+        matches!(decode(&no_instance), Err(DecodeError::Damaged(m)) if m.contains("ordinary flow"))
+    );
+}

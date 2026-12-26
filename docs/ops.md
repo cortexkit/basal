@@ -1670,7 +1670,8 @@ names on each item.
   unplanned (the schedule's `missed` policy settles them if the move is
   aborted), and matching events wait in the flow's backlog. The flows are
   encoded as a `basal-flows/1` stream (capped at 64 MiB; a larger agent is
-  refused `not_exportable`) and admitted through Engram's session door (the
+  refused `not_exportable`, and so is one whose stream basal can't read back:
+  both lift the freeze) and admitted through Engram's session door (the
   `session-door` internal service of the `engram` module, the only path an
   agent's data takes between computers).
   An agent with nothing here to carry (no flow, instance, `kv` entry, run

@@ -594,10 +594,21 @@ fn belongs_to_agent(staged: &Staged) -> std::result::Result<(), String> {
             flows.insert(id);
         }
     }
+    let instances: BTreeSet<&str> = staged
+        .of_kind("instance")
+        .filter_map(|r| r["flow_id"].as_str())
+        .collect();
     for flow in staged.of_kind("flow") {
+        // An agent can have its own instances of a package beside the copy that
+        // a persona ensures. Such an instance has its own id, which the loop
+        // above checks, and a record of its values. Any other flow of the
+        // package would define the copy a second time.
         if flow["package"]
             .as_str()
             .is_some_and(|p| packages.contains(p))
+            && !flow["flow_id"]
+                .as_str()
+                .is_some_and(|id| instances.contains(id))
         {
             return Err("a catalog copy carries an ordinary flow for its package".into());
         }

@@ -523,3 +523,83 @@ fn archive_and_restore_refusals_stay_in_each_ops_row() {
         RefusalCode::InvalidState,
     );
 }
+
+/// Gives the agent its own instance of the package that [`catalog_copy`] uses.
+fn instance_beside_copy(a: &Computer) -> [String; 2] {
+    let copy = catalog_copy(a);
+    a.exec(&format!(
+        "INSERT INTO flows(flow_id,owner,package,created_at) VALUES ('counter-own','{AGENT}','counter',1);
+         INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES ('counter-own','{{\"zone\":\"UTC\"}}','[]',900000000);"
+    ));
+    let mut ids = [copy, "counter-own".to_owned()];
+    ids.sort();
+    ids
+}
+
+fn install_counter(a: &Computer) {
+    a.exec(
+        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+         VALUES ('counter',1,'counter','fixture',zeroblob(32),'return 1;','{}',1,'{}',1,1)",
+    );
+}
+
+/// A persona's copy and the agent's own instance of the same package.
+#[test]
+fn a_copy_and_an_instance_of_one_package_are_restored_and_moved_together() {
+    const PAIR: &str = "SELECT f.flow_id FROM flows f LEFT JOIN catalog_copies c USING(flow_id)
+         WHERE COALESCE(c.removed_by,f.removed_by) IS NULL ORDER BY f.flow_id";
+    let door = FakeDoor::new();
+    let a = Computer::new("pair-a", &door);
+    let ids = instance_beside_copy(&a);
+    archive_agent(&door, &a);
+
+    // On another computer the archive is written as on a move.
+    let b = Computer::new("pair-b", &door);
+    install_counter(&b);
+    restore(&b, Op::Import, ARCHIVE_CUT).unwrap();
+    restore(&b, Op::Activate, ARCHIVE_CUT).unwrap();
+    assert_eq!(b.sql(PAIR), ids);
+    assert_eq!(
+        b.sql("SELECT flow_id||':'||params FROM template_instances"),
+        [r#"counter-own:{"zone":"UTC"}"#]
+    );
+
+    // On this one the rows reopen, and the agent can move on afterwards.
+    restore(&a, Op::Import, ARCHIVE_CUT).unwrap();
+    restore(&a, Op::Activate, ARCHIVE_CUT).unwrap();
+    assert_eq!(a.sql(PAIR), ids);
+    let c = Computer::new("pair-c", &door);
+    install_counter(&c);
+    move_agent(&door, &a, &c, CUT);
+    assert_eq!(c.sql(PAIR), ids);
+}
+
+/// A copy that a receiver would refuse must not leave this computer, and the
+/// agent goes on working here.
+#[test]
+fn a_cut_that_cannot_be_read_back_is_refused_and_lifts_the_freeze() {
+    let door = FakeDoor::new();
+    let a = Computer::new("unreadable", &door);
+    a.flow("f-alpha");
+    // The id is not the one that the package and the agent give a copy.
+    a.exec(&format!(
+        "INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,event_seq)
+           VALUES ('counter-wrong','counter','{AGENT}','on',1,1)"
+    ));
+    let refused = allowed_refusal(
+        a.sample("source", "agent_data.prepare", ARCHIVE_CUT),
+        Op::Prepare,
+        RefusalCode::NotExportable,
+    );
+    assert!(
+        refused.message.contains("counter-wrong"),
+        "{}",
+        refused.message
+    );
+    assert!(a.sql(HOLDS).is_empty());
+    assert!(
+        !door.calls().iter().any(|c| c.starts_with("session.")),
+        "nothing was sent: {:?}",
+        door.calls()
+    );
+}
