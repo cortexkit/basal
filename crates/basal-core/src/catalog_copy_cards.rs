@@ -160,17 +160,19 @@ impl Runtime {
             if !current(tx, &attempt.card.card_id)? {
                 cleanup(tx, &attempt.card, now, had_statements)?;
             } else if retry && !had_statements {
-                // An answered refusal with no statements is safe to retry.
+                // The vault holds nothing for this attempt, so it can ask again.
                 tx.execute("UPDATE catalog_copy_cards SET statements_requested=0
                     WHERE card_id=?1 AND request IS NULL", [&attempt.card.card_id])?;
+            } else if retry {
+                // The statements already obtained must be revoked, and with
+                // them everything else under this attempt's install id.
+                replace_attempt(tx, &attempt.card.card_id, now)?;
             } else {
-                if sticky || retry {
-                    // A retryable vault refusal cannot retry this attempt if
-                    // it already obtained statements that must be revoked.
+                if sticky {
                     tx.execute("UPDATE catalog_copies SET
-                    first_use_code=CASE WHEN ?4 AND (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)<>'update' THEN ?2 ELSE first_use_code END,
+                    first_use_code=CASE WHEN (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)<>'update' THEN ?2 ELSE first_use_code END,
                     update_code=CASE WHEN (SELECT origin FROM catalog_copy_cards WHERE card_id=?1)='update' THEN ?2 ELSE update_code END
-                    WHERE flow_id=?3", params![attempt.card.card_id,code,attempt.card.flow_id,sticky])?;
+                    WHERE flow_id=?3", params![attempt.card.card_id,code,attempt.card.flow_id])?;
                 }
                 finish(tx, &attempt.card, "refused", Some(code), now)?;
             }
@@ -193,18 +195,20 @@ impl Runtime {
         Ok(())
     }
 
+    /// Nobody knows whether the vault prepared something for this attempt.
+    /// Asking again under the same install id could leave a second request
+    /// there, so revoke that id and go on with a new attempt.
     pub fn note_uncertain_catalog_preparation(&self, attempt: &FilingAttempt) -> Result<()> {
-        // A live attempt with an unknown vault outcome is left for startup.
-        // A concurrently ended attempt will not be seen by startup recovery.
+        let now = self.config().clock.now_ms();
         self.store().write(|tx| {
-            if !current(tx, &attempt.card.card_id)? {
-                tx.execute(
-                    "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
-                    [&attempt.card.card_id],
-                )?;
-                cleanup(tx, &attempt.card, self.config().clock.now_ms(), true)?;
+            if current(tx, &attempt.card.card_id)? {
+                return replace_attempt(tx, &attempt.card.card_id, now);
             }
-            Ok(())
+            tx.execute(
+                "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
+                [&attempt.card.card_id],
+            )?;
+            cleanup(tx, &attempt.card, now, true)
         })?;
         self.shared.signal.bump();
         Ok(())

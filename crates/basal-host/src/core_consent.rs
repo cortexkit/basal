@@ -48,6 +48,9 @@ fn vault_statement_error(
             refusal.message.map(String::from),
             refusal.detail,
         ),
+        WireError::NeverSent(_) => {
+            return ConsentError::NeverSent("the vault could not be asked".into());
+        }
         _ => return ConsentError::Unavailable("vault did not return a flow statement".into()),
     };
     let vault_message = message.filter(|message| !message.is_empty());

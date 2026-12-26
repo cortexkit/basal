@@ -1960,25 +1960,29 @@ impl InstallFiler {
                         return Ok(());
                     }
                     if let Err(error) = self.prepare_statements(attempt, &stored, &mut statements) {
-                        if let ConsentError::Secret {
-                            code, retryable, ..
-                        } = &error
-                        {
-                            let retry = *retryable && code != "secret_vault_choice_required";
-                            self.rt
-                                .fail_catalog_preparation(
+                        match &error {
+                            ConsentError::Secret {
+                                code, retryable, ..
+                            } => {
+                                let retry = *retryable && code != "secret_vault_choice_required";
+                                self.rt.fail_catalog_preparation(
                                     attempt,
                                     code,
                                     !retry,
                                     retry,
                                     !statements.is_empty() || code == "secret_statement_mismatch",
                                 )
-                                .map_err(|e| self.core_error(e))?;
-                        } else {
-                            self.rt
-                                .note_uncertain_catalog_preparation(attempt)
-                                .map_err(|e| self.core_error(e))?;
+                            }
+                            ConsentError::NeverSent(_) => self.rt.fail_catalog_preparation(
+                                attempt,
+                                "vault_unavailable",
+                                false,
+                                true,
+                                !statements.is_empty(),
+                            ),
+                            _ => self.rt.note_uncertain_catalog_preparation(attempt),
                         }
+                        .map_err(|e| self.core_error(e))?;
                         return Err(consent_refusal(error));
                     }
                 }

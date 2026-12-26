@@ -67,6 +67,12 @@ struct CardPeer {
     split_vaults: bool,
     /// When the vault's prepared statements end.
     expires_at_ms: AtomicI64,
+    /// Requests that never reach the vault.
+    vault_never_sent: AtomicUsize,
+    /// Requests that reach the vault, but whose reply is lost.
+    vault_lose_reply: AtomicUsize,
+    /// The only key whose requests are cut off, or `None` for every key.
+    vault_cut_on: Option<&'static str>,
 }
 
 struct InstallStatusReply {
@@ -100,6 +106,9 @@ impl CardPeer {
             entry_filing: None,
             split_vaults: false,
             expires_at_ms: 120_000.into(),
+            vault_never_sent: 0.into(),
+            vault_lose_reply: 0.into(),
+            vault_cut_on: None,
         }
     }
 
@@ -282,7 +291,14 @@ impl Transport for CardPeer {
                     started,
                     "the vault call must follow the committed request mark"
                 );
+                let cut = self.vault_cut_on.is_none_or(|name| params["name"] == name);
+                if cut && consume(&self.vault_never_sent) {
+                    return Err(WireError::NeverSent("no route to the vault".into()));
+                }
                 self.vault.lock().unwrap().push(params.clone());
+                if cut && consume(&self.vault_lose_reply) {
+                    return Err(WireError::TimedOut("no reply from the vault".into()));
+                }
                 if let Some(sample) = &self.entry_filing {
                     return Ok(sample.vault_reply(&params["flow"]));
                 }
@@ -316,7 +332,7 @@ impl Transport for CardPeer {
                         message: "choose a credential".into(),
                     });
                 }
-                let request_id = if self.split_vaults {
+                let request_id = if self.split_vaults || self.vault_cut_on.is_some() {
                     format!("vault-{}", params["name"].as_str().unwrap())
                 } else {
                     "vault-1".into()
@@ -1666,6 +1682,82 @@ fn catalog_copy_spanning_vaults_refused_and_revoked() {
         revoker.calls.lock().unwrap()[0]["flow_install_id"],
         install_id
     );
+}
+
+#[test]
+fn catalog_copy_card_is_filed_after_a_moment_without_the_vault() {
+    let f = Fixture::new();
+    install_with_stored_secret(&f);
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    peer.vault_never_sent.store(1, Ordering::Release);
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent, host.clone(), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    filed(&f.module, &pending);
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 1, "the same attempt");
+    assert_eq!(peer.vault.lock().unwrap().len(), 1);
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    only_revokes(&f.module, &host, &[]);
+}
+
+#[test]
+fn catalog_copy_gets_a_new_card_when_nobody_knows_what_the_vault_prepared() {
+    let f = Fixture::new();
+    install_with_stored_secret(&f);
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    peer.vault_lose_reply.store(1, Ordering::Release);
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent, host.clone(), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = pending["card_id"].as_str().unwrap();
+    wait_for(|| read_state(&f.module, card).0 == "withdrawn");
+    let new = open_card(&f.module);
+    wait_for(|| read_state(&f.module, &new).2);
+    let (old, fresh) = (read_state(&f.module, card).1, read_state(&f.module, &new).1);
+    assert_ne!(old, fresh);
+    assert_eq!(announced(&f.module), ("pending".into(), Some(new)));
+    let asked: Vec<_> = peer
+        .vault
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request["flow"]["install_id"].clone())
+        .collect();
+    assert_eq!(asked, [json!(old), json!(fresh)]);
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    only_revokes(&f.module, &host, &[&old]);
+}
+
+#[test]
+fn catalog_copy_gets_a_new_card_when_the_vault_goes_away_between_two_keys() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let mut stored = stored_secret_manifest(manifest(1));
+    let mut second = stored["secrets"][0].clone();
+    second["name"] = json!("second-key");
+    stored["secrets"].as_array_mut().unwrap().push(second);
+    bind_manifest(&f, stored, "return 1;");
+    let peer = Arc::new(CardPeer {
+        vault_never_sent: 1.into(),
+        vault_cut_on: Some("second-key"),
+        ..CardPeer::new(&f.entorhinal.db)
+    });
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let host = Arc::new(RevokeHost::default());
+    let f = reopen(f, consent, host.clone(), false);
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    let card = pending["card_id"].as_str().unwrap();
+    // The first key's statement exists, so its install id has to be revoked
+    // and can't be used again.
+    wait_for(|| read_state(&f.module, card).0 == "withdrawn");
+    let old = read_state(&f.module, card).1;
+    let new = open_card(&f.module);
+    wait_for(|| read_state(&f.module, &new).2);
+    assert_ne!(read_state(&f.module, &new).1, old);
+    assert_eq!(peer.vault.lock().unwrap().len(), 3);
+    only_revokes(&f.module, &host, &[&old]);
 }
 
 #[test]

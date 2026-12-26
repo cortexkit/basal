@@ -233,6 +233,9 @@ pub enum ConsentError {
     /// It cannot be reached, or none is configured. Raising again later is
     /// safe: the card id makes it idempotent.
     Unavailable(String),
+    /// The request never left this computer, so the other side holds nothing
+    /// from it. Only preparing a vault statement reports this.
+    NeverSent(String),
     /// It refused the card.
     Refused(String),
     /// The consent provider refused a withdrawal with a code.
@@ -257,7 +260,9 @@ impl fmt::Display for ConsentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InstallRefusedWithSecrets(error) => write!(f, "{error}"),
-            Self::Unavailable(e) => write!(f, "consent plane unavailable: {e}"),
+            Self::Unavailable(e) | Self::NeverSent(e) => {
+                write!(f, "consent plane unavailable: {e}")
+            }
             Self::Refused(e) => write!(f, "consent plane refused the card: {e}"),
             Self::WithdrawalRefused { code, message } => {
                 write!(f, "consent plane refused the withdrawal: {code}: {message}")
