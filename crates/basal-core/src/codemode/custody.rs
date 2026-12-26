@@ -13,6 +13,8 @@ pub(in crate::codemode::supervisor) struct Target {
     pub events: mpsc::Sender<Event>,
     pub options: RunToolOptions,
     pub held: bool,
+    /// The call is held because a person has to answer.
+    pub person: bool,
 }
 impl Target {
     fn is_held(&self) -> bool {
@@ -63,15 +65,43 @@ impl Stream {
         let _guard = self.wake.lock().unwrap();
         self.changed.notify_all();
     }
-    fn backoff_cap(&self) -> Duration {
-        Duration::from_secs(if self.bus_seen.load(Ordering::SeqCst) {
-            30
-        } else {
-            2
+    /// The longest pause between two looks. A provider whose notices arrive
+    /// tells when a result is ready. If a notice is missing, a person who has
+    /// just answered still shouldn't wait for half a minute.
+    fn backoff_cap(&self, person: bool) -> Duration {
+        Duration::from_secs(match (self.bus_seen.load(Ordering::SeqCst), person) {
+            (false, _) => 2,
+            (true, true) => 5,
+            (true, false) => 30,
         })
     }
     fn ready(&self, wait: Duration) -> bool {
         self.bus_pending.swap(false, Ordering::SeqCst) || wait.is_zero()
+    }
+}
+
+/// When a provider is asked for late results again.
+struct Pace {
+    due: Instant,
+    backoff: Duration,
+}
+impl Pace {
+    fn new() -> Self {
+        Self {
+            due: Instant::now(),
+            backoff: Duration::from_millis(25),
+        }
+    }
+    fn later(&mut self, cap: Duration) {
+        self.due = Instant::now() + self.backoff.min(cap);
+        self.backoff = (self.backoff * 2).min(cap);
+    }
+    /// How long until the next look. A cap that has become shorter since the
+    /// last look counts from now on.
+    fn wait(&mut self, cap: Duration) -> Duration {
+        let now = Instant::now();
+        self.due = self.due.min(now + cap);
+        self.due.saturating_duration_since(now)
     }
 }
 
@@ -102,7 +132,7 @@ impl Custody {
             self.streams.lock().unwrap().get(module).cloned()
         }?;
         Some((
-            stream.backoff_cap().as_secs(),
+            stream.backoff_cap(false).as_secs(),
             stream.bus_pending.load(Ordering::SeqCst),
         ))
     }
@@ -166,6 +196,33 @@ impl Custody {
             target.held = held;
         }
         self.notify(module);
+    }
+    /// Whether the held call waits for a person.
+    pub(in crate::codemode::supervisor) fn mark_person(
+        &self,
+        module: &str,
+        run: &str,
+        position: u64,
+        person: bool,
+    ) {
+        if let Some(target) = self
+            .state
+            .lock()
+            .unwrap()
+            .calls
+            .get_mut(&(module.into(), store::call_key(run, position)))
+        {
+            target.person = person;
+        }
+        self.notify(module);
+    }
+    fn person_waits(&self, module: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|((provider, _), target)| provider == module && target.held && target.person)
     }
     pub(in crate::codemode::supervisor) fn has_held(&self, route: &str, module: &str) -> bool {
         self.state
@@ -322,8 +379,7 @@ impl Custody {
         Ok(())
     }
     fn work(weak: Weak<Self>, stream: Arc<Stream>, module: String, transport: Arc<dyn Transport>) {
-        let mut due = Instant::now();
-        let mut backoff = Duration::from_millis(25);
+        let mut pace = Pace::new();
         loop {
             let mut wake = stream.wake.lock().unwrap();
             let target = loop {
@@ -334,6 +390,7 @@ impl Custody {
                     return;
                 };
                 let target = custody.candidate(&module, &stream);
+                let cap = stream.backoff_cap(custody.person_waits(&module));
                 #[cfg(test)]
                 if target.is_none() {
                     let hook = custody.idle.lock().unwrap().clone();
@@ -343,14 +400,16 @@ impl Custody {
                 }
                 drop(custody);
                 if let Some(target) = target {
-                    let wait = due.saturating_duration_since(Instant::now());
+                    let wait = pace.wait(cap);
                     if stream.ready(wait) {
                         break target;
                     }
                     wake = stream.changed.wait_timeout(wake, wait).unwrap().0;
                 } else {
                     wake = stream.changed.wait(wake).unwrap();
-                    due = Instant::now();
+                    // The next held call has nothing to do with the last one,
+                    // so its pauses start short again.
+                    pace = Pace::new();
                 }
             };
             drop(wake);
@@ -364,14 +423,8 @@ impl Custody {
                 &target.options,
             );
             match result {
-                Ok(true) => {
-                    due = Instant::now();
-                    backoff = Duration::from_millis(25);
-                }
-                Ok(false) => {
-                    due = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(stream.backoff_cap());
-                }
+                Ok(true) => pace = Pace::new(),
+                Ok(false) => pace.later(stream.backoff_cap(custody.person_waits(&module))),
                 Err(error) => {
                     let answered = matches!(
                         error,
@@ -387,8 +440,7 @@ impl Custody {
                     } else {
                         tracing::warn!(provider = module, ?error, "late result intake will retry");
                     }
-                    due = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(stream.backoff_cap());
+                    pace.later(stream.backoff_cap(custody.person_waits(&module)));
                 }
             }
         }
@@ -658,7 +710,7 @@ mod bus_tests {
         let other = custody.stream("cerebellum");
         let future = Duration::from_secs(30);
         assert!(!aft.ready(future));
-        assert_eq!(aft.backoff_cap(), Duration::from_secs(2));
+        assert_eq!(aft.backoff_cap(false), Duration::from_secs(2));
         assert!(!custody.late_result_ready("absent"));
         assert!(custody.late_result_ready("aft"));
         assert!(
@@ -666,7 +718,23 @@ mod bus_tests {
             "a recorded bus wake bypasses the polling deadline"
         );
         assert!(!aft.ready(future), "one wake requests one immediate pass");
-        assert_eq!(aft.backoff_cap(), Duration::from_secs(30));
-        assert_eq!(other.backoff_cap(), Duration::from_secs(2));
+        assert_eq!(aft.backoff_cap(false), Duration::from_secs(30));
+        assert_eq!(other.backoff_cap(false), Duration::from_secs(2));
+        assert_eq!(aft.backoff_cap(true), Duration::from_secs(5));
+        assert_eq!(other.backoff_cap(true), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_person_who_begins_to_be_waited_for_shortens_a_long_pause() {
+        let (long, short) = (Duration::from_secs(30), Duration::from_secs(5));
+        let mut pace = Pace::new();
+        assert!(pace.wait(long).is_zero(), "the first look is at once");
+        for _ in 0..12 {
+            pace.later(long);
+        }
+        assert!(pace.wait(long) > short);
+        assert!(pace.wait(short) <= short);
+        pace.later(short);
+        assert!(pace.wait(long) <= short);
     }
 }

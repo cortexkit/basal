@@ -55,6 +55,7 @@ fn target(custody: &Custody, run: &str) -> mpsc::Receiver<Event> {
             events,
             options: options(),
             held: false,
+            person: false,
         },
     );
     custody.mark_held("provider", run, 0, true);

@@ -287,7 +287,9 @@ As a custodian, basal consumes providers' `late_result_ready.v1.basal` notices
 on its existing `m_basal` durable. It immediately notifies that provider's live
 intake stream, then acknowledges the notice; absent streams are ignored without
 creating one. Polling remains a backstop: its 25 ms initial backoff caps at 2 s
-until that provider sends its first wake in this process, and at 30 s afterward.
+until that provider sends its first wake in this process, and at 30 s afterward,
+or at 5 s while one of its calls waits for a person. Each new wait starts short
+again.
 Wakes from one provider never raise another provider's cap.
 
 ## Errors and refusals

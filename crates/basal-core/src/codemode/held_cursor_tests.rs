@@ -72,6 +72,7 @@ fn custodian_page_reaches_both_runs_before_ack_and_rechecks_held_eligibility() {
                 call,
                 events,
                 held: false,
+                person: false,
                 options: basal_host::transport::RunToolOptions {
                     routed: false,
                     identity: subc_protocol::BindIdentity::new("basal", "test"),

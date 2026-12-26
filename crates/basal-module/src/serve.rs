@@ -197,6 +197,7 @@ pub struct BasalHandler {
     daemon_capabilities: Arc<basal_host::subc_catalog::DaemonCapabilities>,
     install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
     install_settings_file: Option<String>,
+    settings_retry: Arc<SettingsRetry>,
     tool_foreground: Duration,
     display: Arc<crate::display::Publisher>,
     on_store_failure: Arc<OnStoreFailure>,
@@ -209,6 +210,45 @@ pub struct BasalHandler {
     /// Set when a drain ran out of time, so the process exits rather than
     /// waiting on the shutdown thread it left running.
     drain_overran: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Asks for the settings again after a failed read. The SDK asks at the start
+/// and when somebody changes a setting, so without this a daemon that answers
+/// the first question too late would leave the person's choices unread until
+/// the next restart.
+struct SettingsRetry {
+    ask: Box<dyn Fn() + Send + Sync>,
+    failures: std::sync::atomic::AtomicU32,
+    waiting: std::sync::atomic::AtomicBool,
+}
+
+impl Default for SettingsRetry {
+    fn default() -> Self {
+        Self {
+            ask: Box::new(|| {}),
+            failures: Default::default(),
+            waiting: Default::default(),
+        }
+    }
+}
+
+impl SettingsRetry {
+    /// Asks once more after 5 seconds, then after twice as long each time, up to
+    /// a minute. If that fails as well, the SDK reports it and this runs again.
+    fn failed(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.waiting.swap(true, SeqCst) {
+            return;
+        }
+        let failures = self.failures.fetch_add(1, SeqCst).min(4);
+        let delay = Duration::from_secs((5 << failures).min(60));
+        let retry = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            retry.waiting.store(false, SeqCst);
+            (retry.ask)();
+        });
+    }
 }
 
 /// How long basal's drain may take once its daemon connection ends. The
@@ -255,6 +295,7 @@ impl BasalHandler {
             daemon_capabilities: Arc::new(basal_host::subc_catalog::DaemonCapabilities::default()),
             install_settings: Arc::default(),
             install_settings_file: None,
+            settings_retry: Arc::default(),
             tool_foreground: Duration::from_secs(25),
             display: Arc::default(),
             on_store_failure: Arc::new(Box::new(crate::fatal::exit_after_store_failure)),
@@ -268,6 +309,18 @@ impl BasalHandler {
 
     pub fn with_install_settings_file(mut self, path: String) -> Self {
         self.install_settings_file = Some(path);
+        self
+    }
+
+    /// Ask for the settings again over `connection` after a failed read.
+    pub fn with_settings_connection(
+        mut self,
+        connection: crate::scope_connection::ScopeConnection,
+    ) -> Self {
+        self.settings_retry = Arc::new(SettingsRetry {
+            ask: Box::new(move || connection.refresh_config()),
+            ..SettingsRetry::default()
+        });
         self
     }
 
@@ -1005,6 +1058,9 @@ impl ModuleHandler for BasalHandler {
         &self,
         view: subc_client_rs::config::ConfigView,
     ) -> Result<(), Vec<String>> {
+        self.settings_retry
+            .failures
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         self.install_settings
             .apply_view(&view)
             .map_err(|reason| vec![reason])
@@ -1027,6 +1083,7 @@ impl ModuleHandler for BasalHandler {
     async fn on_config_error(&self, error: subc_client_rs::config::ConfigError) {
         self.install_settings.unavailable();
         tracing::warn!(%error, "cannot read daemon install settings");
+        self.settings_retry.failed();
     }
 
     async fn on_hello_ack(&self, ack: &ModuleHelloAckBody) {
@@ -1693,5 +1750,40 @@ mod shutdown_tests {
         drop(handler);
         drop(transport);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod settings_retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    #[tokio::test(start_paused = true)]
+    async fn settings_that_could_not_be_read_are_asked_for_again() {
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = asked.clone();
+        let retry = Arc::new(SettingsRetry {
+            ask: Box::new(move || {
+                count.fetch_add(1, SeqCst);
+            }),
+            ..SettingsRetry::default()
+        });
+        let after = async |seconds| {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            asked.load(SeqCst)
+        };
+        retry.failed();
+        // A second failure while the first one waits asks no second time.
+        retry.failed();
+        assert_eq!(after(4).await, 0);
+        assert_eq!(after(2).await, 1);
+        assert_eq!(after(60).await, 1);
+        retry.failed();
+        assert_eq!(after(9).await, 1);
+        assert_eq!(after(2).await, 2);
+        for asked_before in 2..8 {
+            retry.failed();
+            assert_eq!(after(61).await, asked_before + 1);
+        }
     }
 }

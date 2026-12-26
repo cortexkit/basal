@@ -1682,6 +1682,14 @@ impl Driver {
                         since_ms: self.shared.clock.now_ms(),
                     });
                 let person = self.waits_on_person(position);
+                if let Some(tool) = self.tool_calls.get(&position) {
+                    self.shared.custody.mark_person(
+                        &tool.provider,
+                        &self.run.run_id,
+                        position,
+                        person,
+                    );
+                }
                 self.shared.store.write(|tx| {
                     tx.execute("UPDATE codemode_calls SET held=1, waited_on_person=MAX(waited_on_person, ?3) WHERE run_id=?1 AND position=?2 AND outcome='pending'", rusqlite::params![self.run.run_id, crate::store::sqlite_integer(position)?, person])?;
                     Ok(())
@@ -2990,6 +2998,7 @@ impl Driver {
                 events: events.clone(),
                 options: options.clone(),
                 held: false,
+                person: false,
             },
         );
         self.tool_calls.insert(

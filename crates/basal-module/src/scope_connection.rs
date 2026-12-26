@@ -35,6 +35,14 @@ impl ScopeConnection {
         self.0.1.notify_all();
     }
 
+    /// Asks the daemon for the module's settings again, on the connection that
+    /// is attached now. The answer comes to the module's handler.
+    pub fn refresh_config(&self) {
+        if let Some((handle, _)) = &self.0.0.lock().unwrap().connection {
+            handle.refresh_config();
+        }
+    }
+
     /// Build hosts on the module's startup thread, never on a Tokio worker.
     pub fn module_ops(
         &self,

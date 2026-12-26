@@ -304,6 +304,7 @@ fn serve() -> ExitCode {
             handler
         }
     };
+    let handler = handler.with_settings_connection(scope_connection.clone());
     match run(handler, scope_connection, attach_transport) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
