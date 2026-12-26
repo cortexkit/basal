@@ -1259,7 +1259,8 @@ message of its own:
   approved it but the vault didn't grant a key.
 - `card_ended`: the card ended without an answer, and basal doesn't ask again by
   itself. While a card with `secrets` is being renewed, nothing is sent. If the
-  renewal ends because the vault refuses the key for good, the message comes then.
+  renewal ends because the vault refuses the key for good, the message comes then,
+  except for a version that came along with a move: basal submits that one again.
 
 **Whether a message wakes the agent is decided by the reader, by `kind`. These three
 don't wake: they ride along the next time the agent is awake for something else,** and

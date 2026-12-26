@@ -89,8 +89,8 @@ fn needs_statements(conn: &Connection, flow: &str, version: u32) -> Result<bool>
 }
 
 /// The card expired without a decision. It gets a successor in the same commit
-/// if it carried statements of the vault. Returns whether nobody asks again,
-/// although the version could still be asked for.
+/// if it carried statements of the vault. Returns true if the version still has
+/// no decision and is still wanted, but Basal files no other card for it.
 pub(crate) fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<bool> {
     cards::finish_attempt(tx, InstallKind::Flow, card, "expired", None, now)?;
     if needs_statements(tx, &card.flow_id, card.version)? {
