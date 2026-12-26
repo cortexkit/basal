@@ -426,6 +426,99 @@ fn turned_off_copy_moves_back_with_its_kv_epoch_and_next_admission_keeps_values(
     );
 }
 
+const COPY_STATE: &str =
+    "SELECT f.state||':'||COALESCE(f.disabled_by,'-')||':'||f.removed||':'||s.state
+     FROM flows f JOIN schedules s USING(flow_id)";
+
+/// Moves the agent away and back with a cut that carries nothing.
+fn come_back_with_nothing(rt: &Runtime) {
+    cut(rt, CUT);
+    leave(rt, CUT);
+    let nothing = Staged {
+        agent: AGENT.into(),
+        cut_id: BACK.into(),
+        counts: Default::default(),
+        records: Vec::new(),
+    };
+    receive(rt, &nothing);
+    assert_eq!(
+        text(rt, "SELECT removed_by FROM flows"),
+        [REPLACED],
+        "only the row of the flow is left"
+    );
+}
+
+#[test]
+fn a_copy_that_a_move_back_did_not_bring_runs_again_once_it_is_approved() {
+    for (stopped, after) in [
+        (false, "enabled:-:0:active"),
+        (true, "disabled:operator:operator:0:disabled"),
+    ] {
+        let f = runtime();
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        approve(rt, 1, false);
+        if stopped {
+            let operator = crate::Actor::Operator("operator".into());
+            rt.disable_flow(&instance_id(PACKAGE, AGENT), &operator, "paused")
+                .unwrap();
+        }
+        come_back_with_nothing(rt);
+
+        approve(rt, 5, false);
+        assert_eq!(text(rt, COPY_STATE), [after]);
+    }
+}
+
+/// An earlier build approved such a copy again without lifting the stop that the
+/// move had given it.
+#[test]
+fn the_start_lifts_the_stop_that_a_move_left_on_a_copy_that_is_back() {
+    const LEFT: &str = "disabled:move:0:disabled";
+    const RUNS: &str = "enabled:-:0:active";
+    for (change, after) in [
+        ("", RUNS),
+        (
+            "UPDATE flows SET disabled_by='operator:operator'",
+            "disabled:operator:operator:0:disabled",
+        ),
+        (
+            "UPDATE flows SET disabled_reason='moved_pending_approval'",
+            LEFT,
+        ),
+        (
+            "INSERT INTO agent_move_holds(agent_id,kind,cut_id,at) SELECT owner,'frozen','cut',1 FROM flows",
+            LEFT,
+        ),
+        (
+            "INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
+             SELECT flow_id,owner,'cut',1,zeroblob(32),'{}',1 FROM flows",
+            LEFT,
+        ),
+    ] {
+        let f = runtime();
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        approve(rt, 1, false);
+        rt.store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "UPDATE flows SET state='disabled',disabled_by='move',
+                         disabled_reason='replaced_by_move',disabled_at=1;
+                     UPDATE schedules SET state='disabled';",
+                )?;
+                Ok(tx.execute_batch(change)?)
+            })
+            .unwrap();
+        rt.lift_replaced_after_update().unwrap();
+        assert_eq!(text(rt, COPY_STATE), [after], "{change}");
+
+        let writes = rt.store().write_transactions_for_test();
+        rt.lift_replaced_after_update().unwrap();
+        assert_eq!(rt.store().write_transactions_for_test(), writes);
+    }
+}
+
 /// "Keep disabled" on the card about a lost permission is a stop by the person,
 /// which the copy takes along. The permission itself belongs to one computer.
 #[test]

@@ -862,11 +862,14 @@ pub(crate) fn serve(
         [copy.flow],
         |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
     ).optional()?;
-    let was_live = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND removed=0)",
-        [copy.flow],
-        |r| r.get::<_, bool>(0),
-    )?;
+    let (was_live, replaced) = tx
+        .query_row(
+            "SELECT removed=0,removed_by IS ?2 FROM flows WHERE flow_id=?1",
+            [copy.flow, crate::agent_move::REPLACED],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
     let made_by = crate::packages::InstanceMaker::Module {
         module: basal_host::core_identity::CORE_MODULE,
     }
@@ -878,6 +881,11 @@ pub(crate) fn serve(
          params![copy.flow,copy.agent,version,now,copy.package,made_by])?;
     if !was_live {
         crate::events::refuse_waiting(tx, copy.flow)?;
+    }
+    if replaced {
+        // A move back can bring no copy of a package that ran here before. The
+        // stop that the move gave the flow ends now that the copy is approved.
+        crate::agent_move::lift_replaced(tx, copy.flow)?;
     }
     let (card, approved_via, had_statements) = match copy.approval {
         CopyApproval::Card(id, had_statements) => (Some(id), None, had_statements),

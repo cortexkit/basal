@@ -1734,7 +1734,9 @@ names on each item.
   replacing a tombstone of the agent here. A template instance that was
   replaced and isn't in the cut can be started again with the same values. It
   then begins a new lifetime at once, or paused if a person had switched it
-  off. In the same way `flow.instance.ensure` brings back a copy of a package.
+  off. In the same way `flow.instance.ensure` brings back a copy of a package,
+  and a copy from the Catalog once it is approved again. A copy that an earlier
+  build brought back switched off runs again from the next start on.
   Against live flows of the agent
   here, such a cut is a fork: `diverged` answers `advanced` (it reads the
   cut only in that case, and answers `cut_not_ready` while it can't), and
