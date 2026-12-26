@@ -491,6 +491,46 @@ fn an_instance_loses_its_record_when_it_expires_and_nothing_else_happens() {
 }
 
 #[test]
+fn scope_expiry_ignores_ongoing_copies_but_keeps_finite_copies_and_leases() {
+    let mut fixture = TestRuntime::new();
+    let clock = on_manual_clock(&mut fixture, 1_000);
+    let rt = &fixture.rt;
+    seed_bound_instance(rt);
+    write(
+        rt,
+        &format!(
+            "UPDATE template_instances SET expires_at={} WHERE flow_id='instance'",
+            crate::templates::NO_INSTANCE_END
+        ),
+    );
+    let daemon = ScopeDaemon::new(rt);
+    let mut publisher = ScopePublisher::default();
+    let mut next = || {
+        assert!(!publisher.reconcile(rt, daemon.as_ref()));
+        publisher.next_expiry_for_test()
+    };
+    assert_eq!(next(), None);
+
+    seed(rt, "finite", "{}", true);
+    write(
+        rt,
+        "INSERT INTO template_instances(flow_id,params,expires_at,grant_guards)
+         VALUES('finite','{}',9000,'[]')",
+    );
+    assert_eq!(next(), Some(9_000));
+    write(
+        rt,
+        "INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation,agent_id,expires_at_ms)
+         VALUES('target',100,'finite',1,'install-finite',0,'ALF',6000)",
+    );
+    assert_eq!(next(), Some(6_000));
+    clock.set(6_000);
+    assert_eq!(next(), Some(9_000));
+    write(rt, "UPDATE flows SET removed=1 WHERE flow_id='finite'");
+    assert_eq!(next(), None);
+}
+
+#[test]
 fn a_target_lease_wakes_the_publisher_when_it_starts_ends_and_expires() {
     use basal_host::{CallRequest, target_scope::TargetCall};
     let mut fixture = TestRuntime::new();

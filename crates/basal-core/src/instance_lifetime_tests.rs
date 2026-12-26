@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use rusqlite::params;
 
+use super::{InstanceEnds, NO_INSTANCE_END};
 use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{Clock, InstallGate};
 
@@ -1016,6 +1017,267 @@ fn repeating_template(version: u32, max_lifetime: &str) -> String {
 fn store_ongoing_template(f: &TestRuntime) {
     f.rt.register_approved_package_fixture("return true;", &repeating_template(1, "until_stopped"))
         .unwrap();
+}
+
+fn seed_no_end(f: &TestRuntime, flow: &str) {
+    f.rt.store()
+        .write(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE template_instances SET expires_at=?2 WHERE flow_id=?1",
+                    params![flow, NO_INSTANCE_END],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn ongoing_copy_has_a_fire_but_no_expiry_and_runs_after_a_year() {
+    use serde_json::json;
+
+    let f = runtime();
+    store_ongoing_template(&f);
+    let repeating =
+        f.rt.instantiate("repeating", 1, "BASAL", &json!({}), "1d")
+            .unwrap();
+    let flow = repeating["flow_id"].as_str().unwrap();
+    seed_no_end(&f, flow);
+    let expiry = || {
+        f.rt.store()
+            .read(|c| InstanceEnds::next_expiry(f.rt.store(), c))
+            .unwrap()
+    };
+    let next_fire = || {
+        f.rt.store()
+            .read(|c| {
+                crate::template_events::next_fire_at_ms(c, flow, f.rt.config().clock.now_ms())
+            })
+            .unwrap()
+    };
+    let runs = || f.rt.scheduler().unwrap().tick().unwrap().new_runs().len();
+    assert_eq!(expiry(), None);
+    assert_eq!(next_fire(), Some(NOW + HOUR));
+
+    store_version(&f, 1, json!({"trigger":{"schedule":{"interval":"1h"}}}));
+    let finite =
+        f.rt.instantiate("on-create", 1, "BASAL", &json!({}), "30m")
+            .unwrap();
+    let finite = finite["flow_id"].as_str().unwrap();
+    assert_eq!(expiry(), Some(NOW + HOUR / 2));
+    f.rt.config().clock.advance(HOUR / 2);
+    assert_eq!(runs(), 0);
+    assert_eq!(announced(&f), [format!("{finite} {}", NOW + HOUR / 2)]);
+    assert_eq!(expiry(), None);
+    assert_eq!(
+        texts(&f, "SELECT flow_id FROM schedules WHERE state='active'"),
+        [flow]
+    );
+
+    let after_year = NOW + 366 * 24 * HOUR;
+    f.rt.config().clock.set(after_year);
+    assert!(runs() > 0);
+    assert_eq!(next_fire(), Some(after_year + HOUR));
+    assert_eq!(expiry(), None);
+    assert_eq!(announced(&f), [format!("{finite} {}", NOW + HOUR / 2)]);
+
+    let operator = crate::Actor::Operator("operator".into());
+    assert!(
+        f.rt.disable_flow(flow, &operator, "paused by operator")
+            .unwrap()
+    );
+    f.rt.config().clock.advance(HOUR);
+    assert_eq!(runs(), 0);
+    assert_eq!(next_fire(), None);
+    assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+    assert_eq!(next_fire(), Some(after_year + 2 * HOUR));
+    assert!(f.rt.uninstall_flow(flow).unwrap());
+    f.rt.config().clock.advance(HOUR);
+    assert_eq!(runs(), 0);
+    assert_eq!(next_fire(), None);
+}
+
+#[test]
+fn ongoing_copy_uses_its_missed_policy_after_downtime() {
+    use serde_json::json;
+
+    for (policy, expected) in [("skip", 0), ("once", 1), ("each", 2)] {
+        let f = runtime();
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&repeating_template(1, "until_stopped")).unwrap();
+        manifest["trigger"]["schedule"]["missed"] = json!(policy);
+        if policy == "each" {
+            manifest["trigger"]["schedule"]["each_cap"] = json!(2);
+        }
+        f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+            .unwrap();
+        let reply =
+            f.rt.instantiate("repeating", 1, "BASAL", &json!({}), "1h")
+                .unwrap();
+        seed_no_end(&f, reply["flow_id"].as_str().unwrap());
+        f.rt.config().clock.advance(3 * HOUR + HOUR / 2);
+        let report = f.rt.scheduler().unwrap().tick().unwrap();
+        assert_eq!(report.new_runs().len(), expected, "{policy}");
+        assert!(announced(&f).is_empty());
+        assert_eq!(
+            texts(&f, "SELECT CAST(next_due_ms AS TEXT) FROM schedules"),
+            [(NOW + 4 * HOUR).to_string()]
+        );
+    }
+}
+
+#[test]
+fn ongoing_copy_is_ignored_even_by_expiry_clock_repair() {
+    let f = runtime();
+    instance(&f, "ongoing", "agent_a", NO_INSTANCE_END);
+    let ends = || {
+        f.rt.store()
+            .read(|c| InstanceEnds::known(f.rt.store(), c))
+            .unwrap()
+    };
+    assert_eq!((ends().unannounced, ends().scheduled), (None, None));
+
+    // An expiry flag on an ongoing row is not evidence that the clock ran ahead.
+    sql(
+        &f,
+        "UPDATE template_instances SET expiry_notified=1 WHERE flow_id='ongoing'",
+    );
+    assert_eq!(ends().announced, None);
+    f.rt.store()
+        .write(|tx| super::undo_early_end(tx, "ongoing", NOW))
+        .unwrap();
+    assert_eq!(
+        texts(
+            &f,
+            "SELECT CAST(expiry_notified AS TEXT) FROM template_instances"
+        ),
+        ["1"]
+    );
+}
+
+#[test]
+fn ongoing_copy_keeps_its_quota_until_ended_or_removed() {
+    use crate::templates::TemplateError;
+    use serde_json::json;
+
+    for (scope, second_owner) in [("agent", "BASAL"), ("template", "agent_second")] {
+        let f = runtime();
+        f.catalog.add_named_agent("agent_second", "Second");
+        let register = |version| {
+            let mut manifest: serde_json::Value =
+                serde_json::from_str(&repeating_template(version, "until_stopped")).unwrap();
+            manifest["params"]["label"] = json!({"type":"string","max_bytes":16});
+            manifest["template"]["max_per_agent"] = json!(1);
+            manifest["template"]["max_live"] = json!(1);
+            f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+                .unwrap();
+        };
+        register(1);
+        let create = |version, agent, label| {
+            f.rt.instantiate("repeating", version, agent, &json!({"label":label}), "1d")
+        };
+        let refused = |error, expected_scope| {
+            let TemplateError::Refused(refusal) = error else {
+                panic!("expected a quota refusal, got {error:?}");
+            };
+            assert_eq!(refusal.code, "instance_limit_reached");
+            assert_eq!(refusal.detail, json!({"limit":1,"scope":expected_scope}));
+        };
+        let first = create(1, "BASAL", "first").unwrap();
+        let first = first["flow_id"].as_str().unwrap();
+        seed_no_end(&f, first);
+        f.rt.config().clock.advance(366 * 24 * HOUR);
+
+        let operator = crate::Actor::Operator("operator".into());
+        assert!(
+            f.rt.disable_flow(first, &operator, "paused by operator")
+                .unwrap()
+        );
+        refused(create(1, second_owner, "second").unwrap_err(), scope);
+        assert!(f.rt.enable_flow_as(first, &operator).unwrap());
+        assert!(
+            f.rt.store()
+                .write(|tx| crate::install::revoke(tx, first, 1, "revoked", NOW))
+                .unwrap()
+        );
+        refused(create(1, second_owner, "second").unwrap_err(), scope);
+
+        // Seed the states of an imported copy before and after the move hold is lifted.
+        sql(&f, &format!(
+            "UPDATE flows SET state='disabled',disabled_by='move',disabled_reason='moved_pending_approval'
+                 WHERE flow_id='{first}';
+             INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
+                 VALUES('{first}','BASAL','incoming',1,zeroblob(32),'{{}}',{NOW});"
+        ));
+        refused(create(1, second_owner, "second").unwrap_err(), scope);
+        sql(&f, &format!(
+            "DELETE FROM agent_move_pending WHERE flow_id='{first}';
+             DELETE FROM instance_revocations WHERE flow_id='{first}';
+             UPDATE flows SET approved_version=1,state='enabled',disabled_by=NULL,disabled_reason=NULL
+                 WHERE flow_id='{first}';"
+        ));
+        refused(create(1, second_owner, "second").unwrap_err(), scope);
+        register(2);
+        sql(
+            &f,
+            &format!(
+                "UPDATE flows SET approved_version=2 WHERE flow_id='{first}';
+                 UPDATE template_instances SET current_version=2 WHERE flow_id='{first}';"
+            ),
+        );
+        refused(create(2, second_owner, "second").unwrap_err(), scope);
+
+        if scope == "agent" {
+            assert_eq!(f.rt.end_instance(first).unwrap()["ended"], true);
+        } else {
+            assert!(f.rt.uninstall_flow(first).unwrap());
+        }
+        let second = create(2, second_owner, "second").unwrap();
+        let second = second["flow_id"].as_str().unwrap();
+        assert_ne!(second, first);
+        refused(create(2, "BASAL", "first").unwrap_err(), scope);
+    }
+}
+
+#[test]
+fn persona_copy_is_marked_in_notes_without_an_instance_row() {
+    use crate::packages::InstanceMaker;
+    use serde_json::json;
+
+    let f = runtime();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&repeating_template(1, "1d")).unwrap();
+    manifest["template"]["max_per_agent"] = json!(1);
+    manifest["params"]["label"] = json!({"type":"string","max_bytes":16,"default":"initial"});
+    f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+        .unwrap();
+    let copy = f.rt.ensure_instance("repeating", 1, "BASAL", 1).unwrap();
+    let flow = copy["flow_id"].as_str().unwrap();
+    let (reply, notes) =
+        f.rt.instantiate_selected(
+            "repeating",
+            Some(1),
+            "BASAL",
+            &json!({"label":"updated"}),
+            "1h",
+            InstanceMaker::Agent { agent_id: "BASAL" },
+        )
+        .unwrap();
+    assert_eq!(reply["flow_id"], flow);
+    assert_eq!(reply["params"]["label"], "updated");
+    assert_eq!(reply.get("expires_at"), Some(&serde_json::Value::Null));
+    assert!(reply.get("persona_managed").is_none());
+    assert!(notes.persona_managed);
+
+    let facts =
+        f.rt.store()
+            .read(|c| crate::flow_actions::FlowFacts::load(c, flow))
+            .unwrap()
+            .unwrap();
+    assert!(!facts.is_instance());
+    assert!(facts.managed_by_core());
 }
 
 #[test]

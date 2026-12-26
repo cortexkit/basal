@@ -14,6 +14,15 @@ use crate::schedule::{ScheduleSpec, spec as schedule_spec};
 // remain exact when represented as a script number.
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
+/// SQLite stores an ongoing instance in the same integer column as a deadline.
+/// The bound lies outside the range of real instance deadlines.
+pub(crate) const NO_INSTANCE_END: i64 = i64::MAX;
+
+/// Decodes the stored end of an existing instance. An ongoing instance has no deadline.
+pub fn instance_deadline(stored_end: i64) -> Option<i64> {
+    (stored_end != NO_INSTANCE_END).then_some(stored_end)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Parameter {
@@ -1490,6 +1499,7 @@ fn creation_refused(
 pub struct InstanceNotes {
     pub setup_kept: bool,
     pub extended_for_catch_up: bool,
+    pub persona_managed: bool,
 }
 
 impl crate::Runtime {
@@ -1672,7 +1682,13 @@ impl crate::Runtime {
             if moved_to.is_some() {
                 reply["moved_from"] = json!(requested_template);
             }
-            return Ok((reply, InstanceNotes::default()));
+            return Ok((
+                reply,
+                InstanceNotes {
+                    persona_managed: true,
+                    ..InstanceNotes::default()
+                },
+            ));
         }
         let seen = identity::before_read(self, agent)?;
         // The registry read pages core's agent list over the network, so it
@@ -2005,7 +2021,8 @@ impl crate::Runtime {
                     notes.setup_kept = creation_admitted(tx, &id)?;
                 }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
-                let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
+                let deadline = instance_deadline(expiry);
+                let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":deadline,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
                 if !warnings.is_empty() {
                     reply["warnings"] = json!(warnings);
                 }
@@ -2407,7 +2424,8 @@ fn early_ends(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<(Strin
     let mut stmt = conn.prepare(&format!(
         "SELECT t.flow_id,t.expires_at,f.created_at,{at},COALESCE({},{})
          FROM schedules s CROSS JOIN template_instances t USING(flow_id) JOIN flows f USING(flow_id)
-         WHERE f.removed=0 AND f.agent_retirement IS NULL AND t.expiry_notified=0 AND t.expires_at>?1
+         WHERE f.removed=0 AND f.agent_retirement IS NULL AND t.expiry_notified=0
+           AND t.expires_at>?1 AND t.expires_at<>?2
            AND {at} IS NOT NULL AND {}
            AND (s.next_due_ms IS NOT NULL
                 OR EXISTS(SELECT 1 FROM schedule_fires p WHERE p.flow_id=t.flow_id)
@@ -2417,7 +2435,7 @@ fn early_ends(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<(Strin
         max_lifetime("catalog_installs"),
         crate::agent_move::not_held("t.flow_id")
     ))?;
-    let mut rows = stmt.query([now])?;
+    let mut rows = stmt.query([now, NO_INSTANCE_END])?;
     let mut early = Vec::new();
     while let Some(r) = rows.next()? {
         let (expires_at, created_at): (i64, i64) = (r.get(1)?, r.get(2)?);
@@ -2484,14 +2502,17 @@ struct KnownEnds {
     announced: Option<i64>,
 }
 
-/// A SQL condition on the instance `t`: its end may be handled here now.
+/// A SQL condition on the instance `t`: it has a deadline that may be handled here.
 ///
 /// An agent that is being moved, lives on another computer or is archived is
 /// held, and its rows stay unchanged. Its instances still can't run
 /// after their end, because admission checks the time itself. An end that
 /// passes meanwhile is handled once the agent is active here again.
 fn may_end() -> String {
-    crate::agent_move::not_held("t.flow_id")
+    format!(
+        "t.expires_at<>{NO_INSTANCE_END} AND {}",
+        crate::agent_move::not_held("t.flow_id")
+    )
 }
 
 /// The instances whose end is still to be announced.

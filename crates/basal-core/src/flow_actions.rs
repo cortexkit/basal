@@ -23,7 +23,8 @@ pub struct FlowFacts {
     retirement: Option<String>,
     disabled_by: Option<String>,
     is_copy: bool,
-    /// When a template instance ends; `None` for any other flow.
+    is_instance: bool,
+    /// The deadline of a dated template instance.
     expires_at: Option<i64>,
     persona_off: bool,
     /// The flow's agent is archived or lives on another computer.
@@ -60,6 +61,7 @@ pub fn columns() -> String {
         "f.state='enabled',f.approved_version IS NOT NULL,f.removed,f.removed_by,
          COALESCE(f.agent_retirement,CASE WHEN f.disabled_reason='agent_retired' THEN '{{}}' END),
          f.disabled_by,f.package IS NOT NULL,
+         EXISTS(SELECT 1 FROM template_instances i WHERE i.flow_id=f.flow_id),
          (SELECT i.expires_at FROM template_instances i WHERE i.flow_id=f.flow_id),
          {},{away}",
         persona_off::instance_is_off_sql()
@@ -77,9 +79,12 @@ impl FlowFacts {
             retirement: row.get(first + 4)?,
             disabled_by: row.get(first + 5)?,
             is_copy: row.get(first + 6)?,
-            expires_at: row.get(first + 7)?,
-            persona_off: row.get(first + 8)?,
-            away: row.get(first + 9)?,
+            is_instance: row.get(first + 7)?,
+            expires_at: row
+                .get::<_, Option<i64>>(first + 8)?
+                .and_then(crate::templates::instance_deadline),
+            persona_off: row.get(first + 9)?,
+            away: row.get(first + 10)?,
         })
     }
 
@@ -94,7 +99,7 @@ impl FlowFacts {
     }
 
     pub(crate) fn is_instance(&self) -> bool {
-        self.expires_at.is_some()
+        self.is_instance
     }
 
     /// Prefrontal keeps this copy in place, so only it can remove the copy.
