@@ -566,19 +566,33 @@ if (jobEvent && !quiet && !mergeQueueRepeat && !contributorBranch && !notStarted
     });
     if (answer?.error) throw { data: answer.error };
     if (typeof answer?.result?.text !== 'string') throw new Error('github_actions_job_log_unreadable');
-    run.failingTests[jobKey] = failingTests(answer.result.text);
+    const tests = failingTests(answer.result.text);
+    // The provider may return less than requested. Keep that fact through
+    // later job and run notices, which reuse the first read of this log.
+    tests.partial = answer.result.truncated !== false || answer.result.text.length > 65536;
+    run.failingTests[jobKey] = tests;
   } catch (error) {
     refusals.push({repo, owner, code: error.data?.code ?? error.data?.error?.code ?? String(error)});
   }
 }
+const omitted = 'Some test summaries didn\'t fit. Check the full run.';
+const summaryStart = bodyLines.length;
 for (const id of bodyJobIds) {
   const tests = run.failingTests?.[id];
-  if (!tests?.names.length) continue;
+  if (!tests?.names.length && !tests?.partial) continue;
   const label = endedGreen ? 'Previously failing tests' : 'Failing tests';
-  const line = `${label}: ${tests.names.join(', ')}${tests.more ? ` (+${tests.more} more)` : ''}`;
+  // Cached names from older versions carry no evidence of a complete log.
+  const source = tests.partial === false ? '' : ' (partial log)';
+  const line = tests.names.length ?
+    `${label}${source}: ${tests.names.join(', ')}${tests.more ? ` (+${tests.more} more)` : ''}` :
+    'Partial log. Check the full job for failures.';
   const entry = bodyJobIds.length > 1 ? `${run.jobs[id]}\n${line}` : line;
   // Keep whole per-job summaries rather than cutting a test name mid-line.
-  if (bytes([...bodyLines, entry].join('\n')) > 4096) break;
+  if (bytes([...bodyLines, entry].join('\n')) > 4096) {
+    while (bodyLines.length > summaryStart && bytes([...bodyLines, omitted].join('\n')) > 4096) bodyLines.pop();
+    bodyLines.push(omitted);
+    break;
+  }
   bodyLines.push(entry);
 }
 item.body = bodyLines.join('\n');
