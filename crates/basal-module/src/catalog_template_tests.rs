@@ -990,6 +990,7 @@ fn start_catalog_worker(f: &Fixture) -> Worker {
         f.entorhinal.clone(),
         f.module.catalog_findings.clone(),
         None,
+        &f.module.fatal,
     )
 }
 

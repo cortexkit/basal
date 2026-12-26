@@ -1675,7 +1675,18 @@ impl CoreConsent {
             return;
         }
         let state = self.state.clone();
-        std::thread::spawn(move || {
+        let failed = self.state.clone();
+        let panicked = move |why: &str| {
+            let sink = failed
+                .sink
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(sink) = sink {
+                sink.reader_panicked(why);
+            }
+        };
+        crate::guarded::spawn("consent-answers", panicked, move || {
             let mut delays = PollDelays::default();
             loop {
                 let (seen, stopped) = *state.wake.lock().unwrap_or_else(|p| p.into_inner());
@@ -1718,7 +1729,8 @@ impl CoreConsent {
                     delays = PollDelays::default();
                 }
             }
-        });
+        })
+        .expect("failed to spawn thread");
     }
 }
 

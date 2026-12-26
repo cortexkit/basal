@@ -673,11 +673,13 @@ impl Runtime {
         &self,
         transport: Arc<dyn basal_host::transport::Transport>,
         computer_id: String,
+        panicked: impl FnOnce(&str) + Send + 'static,
     ) -> Result<crate::catalog_use::Worker> {
         crate::catalog_use::Worker::start(
             self.shared.store.clone(),
             Arc::new(crate::catalog_use::EntorhinalClient(transport)),
             computer_id,
+            panicked,
         )
     }
 

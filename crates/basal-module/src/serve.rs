@@ -711,6 +711,7 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                         module.flow_transport.clone(),
                         module.catalog_findings.clone(),
                         module.catalog_filer_sender(),
+                        &module.fatal,
                     );
                     *lock(&module.event_reader) = Some(crate::events::Reader::start_with_catalog(
                         module.rt.clone(),
@@ -721,10 +722,11 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                     ));
                     *lock(&module.catalog_worker) = Some(catalog);
                     if let Some(machine_id) = machine_id.filter(|id| !id.is_empty()) {
-                        match module
-                            .rt
-                            .start_catalog_use(module.flow_transport.clone(), machine_id)
-                        {
+                        match module.rt.start_catalog_use(
+                            module.flow_transport.clone(),
+                            machine_id,
+                            module.fatal.on_panic(),
+                        ) {
                             Ok(worker) => *lock(&module.catalog_use_worker) = Some(worker),
                             Err(error) => {
                                 tracing::error!(target: "catalog_use", %error, "starting use-index delivery")
