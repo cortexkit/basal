@@ -3610,6 +3610,66 @@ fn restart_leaves_an_expired_leftover_scope_alone() {
     assert!(!events.iter().any(|e| e == "core_close"), "{events:?}");
 }
 
+/// Startup asks core to close a scope only while core may still hold it. An
+/// expired one is neither closed nor opened again to learn its epoch: the fake
+/// core answers nothing but a close. Its row never says that it was closed.
+#[test]
+fn restart_asks_core_only_about_scopes_that_can_still_be_open() {
+    const NOW: i64 = 100;
+    for running in [false, true] {
+        for expiry in [Some(NOW), Some(NOW + 1), None] {
+            let f = Fixture::new();
+            let expired = expiry == Some(NOW);
+            f.host
+                .store
+                .write(|tx| {
+                    store::insert_run(tx, &new_run("r"), None)?;
+                    if !running {
+                        let completed = super::super::store::tests::completed();
+                        store::commit_terminal(tx, "r", &completed, NOW)?;
+                    }
+                    let request = expiry.map_or(json!({}), |at| json!({"expires_at_ms":at}));
+                    let opened = (!expired).then(|| {
+                        json!({"scope":{"ref":"scope-r","epoch":7},
+                            "expires_at_ms":expiry.unwrap_or(1),"catalog":[]})
+                        .to_string()
+                    });
+                    tx.execute(
+                        "INSERT INTO codemode_scopes(run_id,request,opened) VALUES ('r',?1,?2)",
+                        rusqlite::params![request.to_string(), opened],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            f.supervisor.recover().unwrap();
+            let case = format!("running: {running}, expiry: {expiry:?}");
+            let asked = f.host.events.lock().unwrap().clone();
+            let asked = asked.iter().filter(|event| *event == "core_close").count();
+            assert_eq!(asked, usize::from(!expired), "{case}");
+            assert_eq!(scope_closed(&f.host.store), !expired, "{case}");
+            let result = f.supervisor.result("r").unwrap().unwrap();
+            let status = if running { "interrupted" } else { "completed" };
+            assert_eq!(result["status"], status, "{case}");
+            assert_eq!(result["warnings"], json!([]), "{case}");
+        }
+    }
+}
+
+/// A computer that slept through the expiry ends the program it still has. Its
+/// scope is over, so core isn't asked, and nothing claims that it was closed.
+#[test]
+fn a_program_that_ends_after_its_scope_expired_asks_core_nothing() {
+    let f = Fixture::new();
+    f.standard();
+    save_core_scope(&f);
+    f.clock.set(2_460_100);
+    let result = f.terminal();
+    assert_eq!(result["status"], "budget_exhausted:wall");
+    assert_eq!(result["warnings"], json!([]));
+    assert!(!f.host.events.lock().unwrap().contains(&"core_close".into()));
+    assert!(!scope_closed(&f.host.store));
+}
+
 #[test]
 fn tool_provider_migration_preserves_calls_and_schedules_legacy_scope_close() {
     let mut conn = crate::sqlite::open_in_memory().unwrap();

@@ -3,34 +3,70 @@
 
 use basal_host::run_scope::{self, Close, Open, Opened};
 use basal_host::transport::{Transport, WireError};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension, named_params};
 use serde_json::{Value, json};
 
 use crate::{CoreError, Store};
 
-pub fn close(store: &Store, transport: &dyn Transport, id: &str) -> crate::error::Result<()> {
+/// What a `codemode_scopes` row says of its scope at `:now`, as an SQL
+/// expression. The end of a program, startup and retention all decide by it:
+///
+/// - `refused`: core never opened the scope, so there is nothing to close;
+/// - `closed`: core confirmed the close;
+/// - `expired`: core has ended the scope by itself at its fixed expiry. Nothing
+///   is asked of core any more, and the row still doesn't say `closed`;
+/// - `owed`: core may still hold the scope open.
+///
+/// The expiry is known only from the request that Basal sent. A row from before
+/// Basal stored that request stays owed, and so does one whose open was
+/// answered with an expiry that hasn't passed.
+pub(super) const STATE: &str = "CASE
+    WHEN refused<>0 THEN 'refused'
+    WHEN closed<>0 THEN 'closed'
+    WHEN json_type(request,'$.expires_at_ms')='integer'
+        AND json_extract(request,'$.expires_at_ms')<=:now
+        AND (opened IS NULL OR (json_type(opened,'$.expires_at_ms')='integer'
+            AND json_extract(opened,'$.expires_at_ms')<=:now))
+        THEN 'expired'
+    ELSE 'owed' END";
+
+/// The runs whose scope is still to be closed.
+pub(super) fn owed(conn: &Connection, now_ms: i64) -> crate::error::Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT run_id FROM codemode_scopes WHERE {STATE}='owed'"
+    ))?;
+    Ok(stmt
+        .query_map(named_params! {":now": now_ms}, |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Closes the scope of a run, if that is still owed.
+pub fn close(
+    store: &Store,
+    transport: &dyn Transport,
+    id: &str,
+    now_ms: i64,
+) -> crate::error::Result<()> {
     let saved = store.read(|conn| {
         Ok(conn
             .query_row(
-                "SELECT request,opened,refused,closed FROM codemode_scopes WHERE run_id=?1",
-                [id],
+                &format!(
+                    "SELECT request,opened,{STATE}='owed' FROM codemode_scopes WHERE run_id=:run_id"
+                ),
+                named_params! {":run_id": id, ":now": now_ms},
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, bool>(2)?,
-                        row.get::<_, bool>(3)?,
                     ))
                 },
             )
             .optional()?)
     })?;
-    let Some((request, opened, refused, closed)) = saved else {
+    let Some((request, opened, true)) = saved else {
         return Ok(());
     };
-    if closed || refused {
-        return Ok(());
-    }
     let opened: Opened = match opened {
         Some(opened) => {
             serde_json::from_str(&opened).map_err(|e| CoreError::Corrupt(e.to_string()))?
@@ -66,7 +102,7 @@ pub fn close(store: &Store, transport: &dyn Transport, id: &str) -> crate::error
     store.write(|tx| {
         tx.execute("UPDATE codemode_scopes SET closed=1 WHERE run_id=?1", [id])?;
         // Retention may have pruned the run while this close was owed.
-        super::retention::delete_settled_scope(tx, id)
+        super::retention::delete_settled_scope(tx, id, now_ms)
     })
 }
 

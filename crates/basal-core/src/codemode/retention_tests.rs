@@ -613,10 +613,10 @@ fn a_settled_scope_goes_with_its_run_and_an_owed_one_waits_for_its_close() {
         assert_eq!(lookup_in(&f, run), Lookup::Pruned);
     }
 
-    crate::codemode::scope::close(store, &ClosingCore, "owed").unwrap();
+    crate::codemode::scope::close(store, &ClosingCore, "owed", ENDED_AT).unwrap();
     assert!(scopes(store).is_empty());
     // Closing a scope that is gone asks core nothing.
-    crate::codemode::scope::close(store, &NoCore, "closed").unwrap();
+    crate::codemode::scope::close(store, &NoCore, "closed", ENDED_AT).unwrap();
 }
 
 #[test]
@@ -709,12 +709,79 @@ fn pruning_a_run_leaves_the_scope_sweep_nothing_to_write() {
             Ok(())
         })
         .unwrap();
-    assert!(!sweep_settled_scopes(store).unwrap());
+    assert!(!sweep_settled_scopes(store, ENDED_AT).unwrap());
     ended_run(&f, "r1");
     sweep(store, ENDED_AT + DAY_MS + 1).unwrap();
     let writes = store.write_transactions_for_test();
-    assert!(!sweep_settled_scopes(store).unwrap());
+    assert!(!sweep_settled_scopes(store, ENDED_AT).unwrap());
     assert_eq!(store.write_transactions_for_test(), writes);
+}
+
+/// Core never confirmed the close of any of these. A row still goes with its run
+/// once the expiry that Basal asked for has passed.
+#[test]
+fn an_expired_scope_goes_with_its_run_and_any_other_unclosed_one_stays() {
+    let f = fixture(ENDED_AT);
+    let store = f.rt.store();
+    let pruned_at = ENDED_AT + DAY_MS + 1;
+    let known = |at: i64| format!(r#"{{"expires_at_ms":{at}}}"#);
+    for (run, request, opened) in [
+        ("expired", known(pruned_at), None),
+        ("expired-open", known(pruned_at), Some(known(pruned_at))),
+        ("later", known(pruned_at + 1), None),
+        ("later-as-core-says", known(pruned_at), Some(known(pruned_at + 1))),
+        ("unknown", "{}".into(), Some(known(1))),
+    ] {
+        ended_run(&f, run);
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO codemode_scopes(run_id,request,opened) VALUES (?1,?2,?3)",
+                    params![run, request, opened],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    sweep(store, pruned_at - 1).unwrap();
+    assert_eq!(scopes(store).len(), 5, "the runs are still readable");
+    assert_eq!(sweep(store, pruned_at).unwrap().len(), 5);
+    assert_eq!(scopes(store), ["later", "later-as-core-says", "unknown"]);
+}
+
+/// An older build pruned these runs, kept the rows of their expired scopes and
+/// went on past them.
+#[test]
+fn expired_scopes_that_an_older_build_passed_over_go_once_and_for_all() {
+    let f = fixture(ENDED_AT);
+    let store = f.rt.store();
+    store
+        .write(|tx| {
+            tx.execute(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1)
+                 INSERT INTO codemode_tombstones(run_id,pruned_at) SELECT printf('cm-%05d',n),1 FROM seq",
+                [crate::store::sqlite_integer(TOMBSTONE_PAGE + 5)?],
+            )?;
+            tx.execute(
+                "INSERT INTO codemode_scopes(run_id,request) SELECT run_id,
+                    CASE run_id WHEN 'cm-00002' THEN '{}' ELSE '{\"expires_at_ms\":1}' END
+                 FROM codemode_tombstones WHERE rowid IN (1,2,?1)",
+                [crate::store::sqlite_integer(TOMBSTONE_PAGE + 4)?],
+            )?;
+            sql::set_meta_position(tx, "codemode_scopes_swept", &(TOMBSTONE_PAGE + 5))
+        })
+        .unwrap();
+    assert!(sweep_settled_scopes(store, ENDED_AT).unwrap(), "one page a pass");
+    assert_eq!(scopes(store), ["cm-00002", "cm-04100"]);
+    assert!(!sweep_settled_scopes(store, ENDED_AT).unwrap());
+    assert_eq!(scopes(store), ["cm-00002"]);
+
+    // The end is reached for good: later passes find no tombstone to look at.
+    let writes = store.write_transactions_for_test();
+    assert!(!sweep_settled_scopes(store, i64::MAX).unwrap());
+    assert_eq!(store.write_transactions_for_test(), writes);
+    let position = store.read(scopes_swept).unwrap();
+    assert_eq!(position, count(&f, "SELECT MAX(rowid) FROM codemode_tombstones"));
 }
 
 /// What an older build left behind: finished flow runs with receipts, and scope

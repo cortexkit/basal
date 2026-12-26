@@ -799,23 +799,12 @@ impl Supervisor {
             terminal.warnings = run.warnings;
             terminate(&self.0, &run.run_id, None, terminal, None)?;
         }
-        // A scope past its fixed expiry has already ended in core, so there is
-        // nothing left to close. Skipping it also stops a scope whose close
-        // keeps failing (its invoking session is gone) from being retried, and
-        // warned about, at every restart.
+        // An expired scope isn't among these. Core has ended it already, and
+        // one whose close keeps failing (its invoking session is gone) would be
+        // retried, and warned about, at every restart.
         let now = self.0.clock.now_ms();
-        let leftover = self.0.store.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT run_id FROM codemode_scopes WHERE closed=0 AND refused=0 \
-                 AND (json_extract(request,'$.expires_at_ms') IS NULL \
-                      OR json_extract(request,'$.expires_at_ms') > ?1)",
-            )?;
-            Ok(statement
-                .query_map([now], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
-        for id in leftover {
-            if let Err(error) = super::scope::close(&self.0.store, self.0.transport.as_ref(), &id) {
+        for id in self.0.store.read(|conn| super::scope::owed(conn, now))? {
+            if let Err(error) = close_scope(&self.0, &id) {
                 tracing::warn!(run_id = %id, %error, "leftover run scope relies on its fixed expiry");
             }
         }
@@ -3218,7 +3207,7 @@ fn terminate(
     // parent-initiated. Cancel calls not yet sent, mark unanswered attempts as
     // unknown, then release the registered scope before making the run terminal.
     // Admission counts running rows, so the terminal commit frees its slot.
-    if let Err(error) = super::scope::close(&shared.store, shared.transport.as_ref(), id) {
+    if let Err(error) = close_scope(shared, id) {
         let mut warnings: Vec<Value> = serde_json::from_str(&terminal.warnings)
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
         tracing::warn!(run_id = %id, %error, "a run's scope could not be closed");
@@ -3285,9 +3274,18 @@ fn release(shared: &Shared, id: &str) {
     shared
         .transport
         .configure_flow(&format!("codemode:{id}"), None);
-    if let Err(error) = super::scope::close(&shared.store, shared.transport.as_ref(), id) {
+    if let Err(error) = close_scope(shared, id) {
         tracing::warn!(run_id = %id, %error, "the scope of an ended run is still open");
     }
+}
+
+fn close_scope(shared: &Shared, id: &str) -> Result<()> {
+    super::scope::close(
+        &shared.store,
+        shared.transport.as_ref(),
+        id,
+        shared.clock.now_ms(),
+    )
 }
 
 /// Starts the thread that gets run `id`'s worker and hands it over on

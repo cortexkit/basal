@@ -110,7 +110,7 @@ impl Runtime {
             self.store(),
             now.saturating_sub(millis(config.payloads)),
         )?;
-        let scopes = crate::codemode::retention::sweep_settled_scopes(self.store())?;
+        let scopes = crate::codemode::retention::sweep_settled_scopes(self.store(), now)?;
         let requests = crate::codemode::retention::sweep_saved_requests(self.store())?;
         let replies = crate::run_retention::clear_flow_replies(
             self.store(),

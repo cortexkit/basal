@@ -12,10 +12,11 @@
 //! stored run names it. Every sweep checks for such lists once, which also
 //! finds those whose runs an older build pruned.
 //!
-//! A run's `codemode_scopes` row goes with the run once its scope is settled.
-//! Older builds left those rows behind; [`sweep_settled_scopes`] removes them.
+//! A run's `codemode_scopes` row goes with the run once core no longer holds the
+//! scope (see [`super::scope`]). Older builds left some of those rows behind;
+//! [`sweep_settled_scopes`] removes them.
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Transaction, named_params, params};
 
 use crate::error::Result;
 use crate::run_store_sql as sql;
@@ -36,15 +37,16 @@ const BATCH: usize = 128;
 /// running run has no `ended_at` and never matches.
 const PRUNABLE: &str = "ended_at IS NOT NULL AND ended_at < ?1";
 
-/// A scope core closed, or refused to open so that there is nothing to close.
-/// Any other row still owes core a close, which startup recovery reads it for.
-const SETTLED_SCOPE: &str = "(closed<>0 OR refused<>0)";
-
 /// The `meta` key of the last tombstone, by rowid, whose scope row was
 /// considered for removal. Tombstones are only ever appended, so their rowids
 /// grow without gaps, and those an older build adds after a rollback come after
-/// this position too.
-const SCOPES_SWEPT: &str = "codemode_scopes_swept";
+/// this position too. Older builds passed over the rows of expired scopes and
+/// noted their position as `codemode_scopes_swept`. This key is another one, so
+/// that all tombstones are looked at once more.
+const SCOPES_SWEPT: &str = "codemode_ended_scopes_swept";
+
+/// Tombstones one pass reads to find those that still have a scope row.
+const TOMBSTONE_PAGE: usize = 4_096;
 
 /// Pruned runs whose scope rows one transaction considers.
 const SCOPE_CHUNK: usize = 64;
@@ -178,28 +180,49 @@ fn sweep_withdrawal_results(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the settled scope rows of runs an older build pruned, one batch of
-/// tombstones per call. Returns whether a full batch was read, so more may
-/// wait. With no tombstone past the saved position, this only reads.
-pub(crate) fn sweep_settled_scopes(store: &Store) -> Result<bool> {
-    let pruned = store.read(|conn| {
+/// Deletes the scope rows that older builds left of runs they pruned, unless
+/// their close is still owed: at most one batch per call, among at most one
+/// page of tombstones. Returns whether more may wait. With no tombstone past
+/// the saved position, this only looks for one.
+pub(crate) fn sweep_settled_scopes(store: &Store, now_ms: i64) -> Result<bool> {
+    let (found, last, more) = store.read(|conn| {
         let mut stmt = conn.prepare(&format!(
-            "SELECT rowid,run_id FROM codemode_tombstones WHERE rowid>?1 ORDER BY rowid LIMIT {BATCH}"
+            "SELECT t.rowid,t.run_id,
+                    EXISTS(SELECT 1 FROM codemode_scopes s WHERE s.run_id=t.run_id)
+             FROM codemode_tombstones t WHERE t.rowid>?1 ORDER BY t.rowid LIMIT {TOMBSTONE_PAGE}"
         ))?;
-        Ok(stmt
-            .query_map([scopes_swept(conn)?], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?)
+        let mut rows = stmt.query([scopes_swept(conn)?])?;
+        let mut found: Vec<(i64, String)> = Vec::new();
+        let (mut last, mut seen) = (None, 0);
+        while found.len() < BATCH
+            && let Some(row) = rows.next()?
+        {
+            let at: i64 = row.get(0)?;
+            if row.get(2)? {
+                found.push((at, row.get(1)?));
+            }
+            last = Some(at);
+            seen += 1;
+        }
+        let more = found.len() == BATCH || seen == TOMBSTONE_PAGE;
+        Ok((found, last, more))
     })?;
-    for chunk in pruned.chunks(SCOPE_CHUNK) {
+    for chunk in found.chunks(SCOPE_CHUNK) {
         store.write(|tx| {
             for (_, run_id) in chunk {
-                delete_settled_scope(tx, run_id)?;
+                delete_settled_scope(tx, run_id, now_ms)?;
             }
-            let (last, _) = chunk.last().expect("a chunk is never empty");
-            sql::set_meta_position(tx, SCOPES_SWEPT, last)
+            let (at, _) = chunk.last().expect("a chunk is never empty");
+            sql::set_meta_position(tx, SCOPES_SWEPT, at)
         })?;
     }
-    Ok(pruned.len() == BATCH)
+    // Tombstones without a scope row can follow the last one that has one.
+    if let Some(last) = last
+        && found.last().is_none_or(|(at, _)| *at < last)
+    {
+        store.write(|tx| sql::set_meta_position(tx, SCOPES_SWEPT, &last))?;
+    }
+    Ok(more)
 }
 
 fn scopes_swept(conn: &Connection) -> Result<i64> {
@@ -208,12 +231,13 @@ fn scopes_swept(conn: &Connection) -> Result<i64> {
 
 /// Deletes the scope row of a pruned run, unless its close is still owed.
 /// Closing the scope calls this again, so an owed row goes once it is closed.
-pub(super) fn delete_settled_scope(tx: &Transaction, run_id: &str) -> Result<()> {
+pub(super) fn delete_settled_scope(tx: &Transaction, run_id: &str, now_ms: i64) -> Result<()> {
     tx.prepare_cached(&format!(
-        "DELETE FROM codemode_scopes WHERE run_id=?1 AND {SETTLED_SCOPE}
-         AND EXISTS (SELECT 1 FROM codemode_tombstones WHERE run_id=?1)"
+        "DELETE FROM codemode_scopes WHERE run_id=:run_id AND {STATE}<>'owed'
+         AND EXISTS (SELECT 1 FROM codemode_tombstones WHERE run_id=:run_id)",
+        STATE = super::scope::STATE
     ))?
-    .execute([run_id])?;
+    .execute(named_params! {":run_id": run_id, ":now": now_ms})?;
     Ok(())
 }
 
@@ -280,7 +304,7 @@ fn prune(tx: &Transaction, run_id: &str, cutoff: i64, now_ms: i64) -> Result<boo
         params![run_id, now_ms],
     )?;
     let tombstone = tx.last_insert_rowid();
-    delete_settled_scope(tx, run_id)?;
+    delete_settled_scope(tx, run_id, now_ms)?;
     // This tombstone needs no visit from the backlog sweep. Skipping it keeps
     // that sweep read-only once the older tombstones are done.
     if scopes_swept(tx)? == tombstone - 1 {
