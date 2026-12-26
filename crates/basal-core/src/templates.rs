@@ -1491,7 +1491,8 @@ impl crate::Runtime {
                 // The later of two ends counts, so this keeps the instance's own.
                 None => 0,
             };
-            if lifetime > duration_ms(&limits.max_lifetime).unwrap() {
+            let max_lifetime = duration_ms(&limits.max_lifetime).unwrap();
+            if lifetime > max_lifetime {
                 return Err(refused("lifetime_too_long", Value::Null));
             }
             let expires_at = now
@@ -1512,6 +1513,16 @@ impl crate::Runtime {
             let grant_guards = serde_json::to_string(&guards).expect("guards serialize");
             let mut effective_manifest = manifest;
             effective(&mut effective_manifest, &values);
+            let once_at = effective_manifest
+                .trigger
+                .schedule
+                .as_ref()
+                .and_then(|schedule| timestamp(schedule.at.as_deref()?));
+            // A shorter lifetime is raised instead of refused. The reply and the
+            // event name the real end.
+            let expires_at = once_at.map_or(expires_at, |at| {
+                expires_at.max(earliest_end(at.as_millisecond(), now, max_lifetime))
+            });
             let stored = canonical_params(&values);
             Ok((
                 values,
@@ -1943,6 +1954,99 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
         crate::schedule::table::disable(tx, flow_id, now)?;
     }
     Ok(changed > 0)
+}
+
+/// How long an instance that runs only once lives on after its time, at least.
+/// A computer that sleeps or is off at that time starts the run when it is back.
+/// If the lifetime is over by then, the run never comes.
+const LATE_RUN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The earliest end of an instance whose only run is due at `at`. The template's
+/// longest lifetime, counted from `begun_at`, limits it.
+fn earliest_end(at: i64, begun_at: i64, max_lifetime_ms: i64) -> i64 {
+    at.saturating_add(LATE_RUN_MS)
+        .min(begun_at.saturating_add(max_lifetime_ms))
+}
+
+/// The live instances with their only run still ahead or owed that end before
+/// [`earliest_end`], each with that end. Earlier builds took any lifetime.
+///
+/// The longest lifetime counts from the creation of the flow, so the result
+/// doesn't depend on `now` and a raised instance isn't found again. The time of
+/// the run is one of the settings that make up the id, so it can't be further
+/// from the creation than the template allows, also after a second start.
+///
+/// The rows of an agent that is being moved or is archived must not change. An
+/// instance whose template isn't on this computer has no known longest lifetime.
+fn early_ends(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<(String, i64)>> {
+    // One unreadable text must not fail the query for all the others.
+    let text = |json: &str, path: &str| {
+        format!("CASE WHEN json_valid({json}) THEN CAST(json_extract({json},'{path}') AS TEXT) END")
+    };
+    let at = text("s.spec", "$.at");
+    let max_lifetime = |table: &str| {
+        format!(
+            "(SELECT {} FROM {table} p WHERE p.package=f.package
+                AND p.version=COALESCE(t.current_version,f.approved_version))",
+            text("p.manifest", "$.template.max_lifetime")
+        )
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT t.flow_id,t.expires_at,f.created_at,{at},COALESCE({},{})
+         FROM schedules s CROSS JOIN template_instances t USING(flow_id) JOIN flows f USING(flow_id)
+         WHERE f.removed=0 AND f.agent_retirement IS NULL AND t.expiry_notified=0 AND t.expires_at>?1
+           AND {at} IS NOT NULL AND {}
+           AND (s.next_due_ms IS NOT NULL
+                OR EXISTS(SELECT 1 FROM schedule_fires p WHERE p.flow_id=t.flow_id)
+                OR EXISTS(SELECT 1 FROM live_runs r WHERE r.flow_id=t.flow_id))
+         ORDER BY t.flow_id",
+        max_lifetime("package_versions"),
+        max_lifetime("catalog_installs"),
+        crate::agent_move::not_held("t.flow_id")
+    ))?;
+    let mut rows = stmt.query([now])?;
+    let mut early = Vec::new();
+    while let Some(r) = rows.next()? {
+        let (expires_at, created_at): (i64, i64) = (r.get(1)?, r.get(2)?);
+        let at = r.get::<_, Option<String>>(3)?;
+        let max_lifetime = r.get::<_, Option<String>>(4)?;
+        if let (Some(at), Some(max_lifetime)) = (
+            at.as_deref().and_then(timestamp),
+            max_lifetime.as_deref().and_then(duration_ms),
+        ) {
+            let end = earliest_end(at.as_millisecond(), created_at, max_lifetime);
+            if end > expires_at {
+                early.push((r.get(0)?, end));
+            }
+        }
+    }
+    Ok(early)
+}
+
+/// Moves the end of each instance of [`early_ends`] and announces it, because
+/// Agent Coordination keeps the end too and refuses messages after it.
+pub(crate) fn raise_early_ends(tx: &rusqlite::Transaction<'_>, now: i64) -> crate::Result<()> {
+    for (id, end) in early_ends(tx, now)? {
+        tx.execute(
+            "UPDATE template_instances SET expires_at=?2 WHERE flow_id=?1",
+            rusqlite::params![id, end],
+        )?;
+        crate::template_events::enqueue_if_readable(tx, &id, "flow_instance_extended", now)?;
+    }
+    Ok(())
+}
+
+impl crate::Runtime {
+    /// [`raise_early_ends`] for a start. It writes only if there is something to
+    /// raise. It has to come before the first pass of the schedules, which ends
+    /// what is over before it looks at what is due.
+    pub(crate) fn raise_early_ends_after_update(&self) -> crate::Result<()> {
+        let now = self.config().clock.now_ms();
+        if self.store().read(|conn| early_ends(conn, now))?.is_empty() {
+            return Ok(());
+        }
+        self.store().write(|tx| raise_early_ends(tx, now))
+    }
 }
 
 /// When the first instance ends by itself, kept from one engine pass to the

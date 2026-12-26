@@ -70,6 +70,24 @@ impl TestRuntime {
             _dir: ScratchDir(path),
         }
     }
+
+    /// Stops Basal and starts it again with the same store and settings.
+    pub fn restart(self) -> Self {
+        let Self { rt, catalog, _dir } = self;
+        let store = rt.shared.store.clone();
+        let config = Config::clone(&rt.config);
+        drop(rt);
+        let rt = Runtime::new(
+            store,
+            Arc::new(MockHost::new()),
+            catalog.clone(),
+            Arc::new(NoHooks),
+            None,
+            config,
+        )
+        .expect("runtime restart");
+        Self { rt, catalog, _dir }
+    }
 }
 
 #[test]

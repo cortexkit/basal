@@ -2,12 +2,14 @@
 //! registry decoration and reach filtering happen after the snapshot is released.
 
 use super::*;
+use basal_core::agent_move::waiting::Reason;
 use basal_core::display::{BOUND_PARAMS, Name, Part};
 use basal_core::flow_actions::FlowFacts;
 use basal_core::manifest::{Audience, Trigger};
 use basal_host::catalog::AgentProfile;
 use basal_host::core_identity::CORE_MODULE;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::types::Null;
 use serde::Serialize;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -211,11 +213,11 @@ impl Module {
                     entries(c, Rows::Current, &reconcile, now)?
                 };
                 if filtered {
-                    removed_flows = removed_reach(c)?;
+                    removed_flows = removed_reach(c, now)?;
                 } else {
-                    removed_count = count_removed(c)?;
+                    removed_count = count_removed(c, now)?;
                     if p.include_removed {
-                        removed_page = newest_removed(c, cursor.as_ref(), removed_limit + 1)?;
+                        removed_page = newest_removed(c, cursor.as_ref(), removed_limit + 1, now)?;
                         let shown = page_ids(&removed_page, removed_limit);
                         rows.extend(entries(c, Rows::Flows(&shown), &reconcile, now)?);
                     }
@@ -833,16 +835,40 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
     Ok(templates)
 }
 
+/// A SQL condition on the flow `f` with the template instance `t`, if it has
+/// one: the overview shows it as removed at `?3`. That is also an instance whose
+/// time is up, like one that ended by itself, although its row isn't marked as
+/// removed. While a run of it is under way or waits for the person's answer, it
+/// stays among the live flows. If it is started again, it gets a later end and
+/// is live again. The result is never `NULL`.
+fn gone() -> String {
+    format!(
+        "(f.removed=1 OR COALESCE(({FLOW_OVER}) IN ('expired','revoked') AND t.expires_at<=?3
+            AND NOT EXISTS (SELECT 1 FROM live_runs r WHERE r.flow_id=f.flow_id),0))"
+    )
+}
+
+/// When a flow for which [`gone`] holds was removed, or its time was up.
+const GONE_AT: &str = "CASE WHEN f.removed=1 THEN f.removed_at ELSE t.expires_at END";
+
 /// Removed flows the overview counts. Copies from the catalog are left out,
 /// because a copy that is turned off isn't listed as removed.
-const REMOVED: &str = "f.removed=1 AND NOT EXISTS (SELECT 1 FROM catalog_copies cc
-    WHERE cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner)";
-const NEWEST_REMOVED: &str = "ORDER BY f.removed_at DESC,f.flow_id DESC";
+fn removed_condition() -> String {
+    format!(
+        "{} AND NOT EXISTS (SELECT 1 FROM catalog_copies cc
+            WHERE cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner)",
+        gone()
+    )
+}
 
-fn count_removed(c: &rusqlite::Connection) -> basal_core::Result<u64> {
+fn count_removed(c: &rusqlite::Connection, now: i64) -> basal_core::Result<u64> {
     let count: i64 = c.query_row(
-        &format!("SELECT COUNT(*) FROM flows f WHERE {REMOVED}"),
-        [],
+        &format!(
+            "SELECT COUNT(*) FROM flows f LEFT JOIN template_instances t ON t.flow_id=f.flow_id
+             WHERE {}",
+            removed_condition()
+        ),
+        rusqlite::params![Null, Null, now],
         |r| r.get(0),
     )?;
     Ok(count.unsigned_abs())
@@ -853,19 +879,23 @@ fn newest_removed(
     c: &rusqlite::Connection,
     cursor: Option<&RemovedKey>,
     limit: usize,
+    now: i64,
 ) -> basal_core::Result<Vec<RemovedKey>> {
     // Rows without a removal time come last, as in RemovedKey's own order.
     let mut statement = c.prepare(&format!(
-        "SELECT f.removed_at,f.flow_id FROM flows f WHERE {REMOVED}
-         AND (?2 IS NULL OR f.removed_at<?1 OR (f.removed_at IS NULL AND ?1 IS NOT NULL)
-              OR (f.removed_at IS ?1 AND f.flow_id<?2))
-         {NEWEST_REMOVED} LIMIT ?3"
+        "SELECT {GONE_AT} AS gone_at,f.flow_id
+         FROM flows f LEFT JOIN template_instances t ON t.flow_id=f.flow_id WHERE {}
+         AND (?2 IS NULL OR {GONE_AT}<?1 OR ({GONE_AT} IS NULL AND ?1 IS NOT NULL)
+              OR ({GONE_AT} IS ?1 AND f.flow_id<?2))
+         ORDER BY gone_at DESC,f.flow_id DESC LIMIT ?4",
+        removed_condition()
     ))?;
     Ok(statement
         .query_map(
             rusqlite::params![
                 cursor.and_then(|key| key.0),
                 cursor.map(|key| &key.1),
+                now,
                 limit as i64
             ],
             |r| Ok(RemovedKey(r.get(0)?, r.get(1)?)),
@@ -879,15 +909,16 @@ fn page_ids(keys: &[RemovedKey], limit: usize) -> Vec<String> {
 
 /// Every removed flow with its reach, newest first. Instances of one template
 /// version share its manifest, so each version is read only once.
-fn removed_reach(c: &rusqlite::Connection) -> basal_core::Result<Vec<RemovedFlow>> {
+fn removed_reach(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<RemovedFlow>> {
     type Version = (Option<String>, Option<u32>, Option<u32>);
     let mut statement = c.prepare(&format!(
-        "SELECT f.removed_at,f.flow_id,COALESCE(i.author,f.owner),i.version,
+        "SELECT {GONE_AT} AS gone_at,f.flow_id,COALESCE(i.author,f.owner),i.version,
                 f.package,f.approved_version,t.current_version
          FROM flows f
          LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
          LEFT JOIN template_instances t ON t.flow_id=f.flow_id
-         WHERE {REMOVED} {NEWEST_REMOVED}"
+         WHERE {} ORDER BY gone_at DESC,f.flow_id DESC",
+        removed_condition()
     ))?;
     let mut own = c.prepare("SELECT manifest FROM installs WHERE flow_id=?1 AND version=?2")?;
     let mut shared = c.prepare(
@@ -905,7 +936,7 @@ fn removed_reach(c: &rusqlite::Connection) -> basal_core::Result<Vec<RemovedFlow
     };
     let mut versions = BTreeMap::<Version, Arc<Reach>>::new();
     let mut removed = Vec::new();
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(rusqlite::params![Null, Null, now])?;
     while let Some(r) = rows.next()? {
         let key = RemovedKey(r.get(0)?, r.get(1)?);
         let reach = if let Some(version) = r.get::<_, Option<u32>>(3)? {
@@ -945,7 +976,8 @@ fn entries(
             Some(json!(ids).to_string()),
         ),
     };
-    let moved = basal_core::agent_move::waiting::sentences(c, flows.as_deref(), now)?;
+    let moved = basal_core::agent_move::waiting::reasons(c, flows.as_deref(), now)?;
+    let gone = gone();
     let reconcile_sql = { "0" };
     let action_facts = basal_core::flow_actions::columns();
     // An agent can also instantiate its own copies of the package. Only the
@@ -970,7 +1002,7 @@ fn entries(
             SELECT flow_id,approved_version,state,removed,owner,disabled_by,disabled_reason,package,made_by,removed_at,persona_id,removed_by,agent_retirement,params FROM flows
             WHERE {scope}
             UNION ALL SELECT flow_id,NULL,'enabled',0,agent_id,NULL,NULL,package,
-                json_object('kind','module','module',?3),NULL,NULL,NULL,NULL,NULL FROM first_use
+                json_object('kind','module','module',?4),NULL,NULL,NULL,NULL,NULL FROM first_use
          )
          SELECT f.flow_id,f.approved_version,f.state,f.removed,f.owner,f.disabled_by,f.disabled_reason,
             COALESCE(ci.manifest,i.manifest,p.manifest,ct.manifest,fu.manifest),i.author,COALESCE(cc.version,i.version,f.approved_version,fu.version),f.package,t.params,t.expires_at,
@@ -985,7 +1017,8 @@ fn entries(
                 CASE WHEN cc.flow_id IS NULL AND local_card.state='declined' THEN local_card.rejected_reason
                      WHEN latest.state='declined' THEN latest.rejected_reason END,
                   fu.flow_id IS NOT NULL, local_card.install_id, latest.card_id, latest.install_id, a.install_id,
-                  p.version IS NOT NULL,{action_facts},{BOUND_PARAMS} AS bound_params
+                  p.version IS NOT NULL,{action_facts},{BOUND_PARAMS} AS bound_params,
+                  {gone} AS gone
           FROM flow_rows f
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
@@ -1019,31 +1052,37 @@ fn entries(
             AND g.operation='ensure' AND json_extract(g.reply,'$.flow_id')=f.flow_id
          LEFT JOIN package_owners pkg_owner ON pkg_owner.package=g.package
            WHERE (cc.flow_id IS NULL OR fu.flow_id IS NOT NULL OR (cc.intent='on' AND cc.version=f.approved_version AND f.removed=0))
-          ORDER BY f.removed, CASE WHEN f.removed=1 THEN f.removed_at END DESC,
-                   CASE WHEN f.removed=1 THEN f.flow_id END DESC, f.flow_id"))?;
-    let rows = statement.query_map(rusqlite::params![flows, basal_core::cards::WAITING_ON_KEYS, CORE_MODULE], |r| {
+             AND (?1 IS NOT NULL OR NOT {gone})
+          ORDER BY {gone}, CASE WHEN {gone} THEN {GONE_AT} END DESC,
+                   CASE WHEN {gone} THEN f.flow_id END DESC, f.flow_id"))?;
+    let rows = statement.query_map(rusqlite::params![flows, basal_core::cards::WAITING_ON_KEYS, now, CORE_MODULE], |r| {
         let flow_id: String = r.get(0)?;
         let approved: Option<u32> = r.get(1)?;
         let state: String = r.get(2)?;
-        let removed: bool = r.get(3)?;
+        let removed: bool = r.get("gone")?;
         let author: Option<String> = r.get::<_, Option<String>>(8)?.or(r.get(4)?);
         let owner = author.filter(|a| a != "operator" && a != LOCAL_AUTHOR);
         let disabled_by: Option<String> = r.get(5)?;
         let disabled_reason: Option<String> = r.get(6)?;
         let reconcile: bool = log_reconcile.contains(&flow_id);
+        // The released apps look for the stored code to say that the flow waits for
+        // the person's approval. They get it only where that is the reason.
+        let waits = moved.get(&flow_id).filter(|reason| !reason.waits_for_approval());
         let state = if removed { "removed" } else if approved.is_none() { "pending_approval" } else if state == "disabled" { "disabled" } else if reconcile { "needs_reconcile" } else { "enabled" };
         let package: Option<String> = r.get(10)?;
         let mut value = json!({
             "flow_id":flow_id,"owner":owner,"version":r.get::<_,Option<u32>>(9)?,"state":state,
             "disabled":disabled_by.map(|by| json!({
                 "by":disabled_kind(&by),
-                "reason":super::disabled_reason(&by, disabled_reason, moved.get(&flow_id)),
+                "reason":super::disabled_reason(&by, disabled_reason, waits.map(Reason::sentence)),
             })),
             "audience":null,"last_run":null,
         });
         if r.get::<_, bool>(38)? {
             value["projected"] = json!(true);
             // Nothing under this id can be acted on until its first approval.
+            value["allowed_actions"] = json!([]);
+        } else if removed {
             value["allowed_actions"] = json!([]);
         } else {
             value["allowed_actions"] = json!(FlowFacts::read(r, 44)?.allowed(now));

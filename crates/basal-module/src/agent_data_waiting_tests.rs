@@ -108,6 +108,20 @@ fn listed(on: &Computer, id: &str) -> Value {
     reply["flows"][0].clone()
 }
 
+/// `disabled` of the flow `id` in the reads of the apps: the overview and the
+/// details.
+fn shown_disabled(on: &Computer, id: &str) -> [Value; 2] {
+    let read =
+        |method: &str, params: Value| on.module.handle(&Caller::Operator, method, params).unwrap();
+    let overview = read("flow.overview", json!({}));
+    let rows = overview["flows"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["flow_id"] == id).unwrap();
+    [
+        row["disabled"].clone(),
+        read("flow.details", json!({"flow_id":id}))["disabled"].clone(),
+    ]
+}
+
 #[test]
 fn a_moved_flow_goes_on_by_itself_where_the_settings_allow_it() {
     let (door, a, b) = two("own-allowed");
@@ -174,15 +188,10 @@ fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
     // The Fonso reads the same reason in the list and when it tries to help.
     let why = "It came along when its Fonso moved here and doesn't run yet, because its approval card has no answer yet. The person finds the card under Approvals.";
     assert_eq!(listed(&b, "own-review")["disabled"]["reason"], why);
-    let details = b
-        .module
-        .handle(
-            &Caller::Operator,
-            "flow.details",
-            json!({"flow_id":"own-review"}),
-        )
-        .unwrap();
-    assert_eq!(details["disabled"]["reason"], why);
+    assert_eq!(listed(&b, "own-review")["disabled"]["by"], "move");
+    // The released apps look for this code to say "Waits for your approval".
+    let waits = json!({"by":"move","reason":"moved_pending_approval"});
+    assert_eq!(shown_disabled(&b, "own-review"), [waits.clone(), waits]);
     let refused = b
         .module
         .handle(&b.agent(), "flow.enable", json!({"flow_id":"own-review"}))
@@ -202,6 +211,12 @@ fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
             .decide(&cards[0].card_id, CardDecision::Reject, "operator")
     );
     assert_eq!(reasons(&b), ["own-review:declined"]);
+    // Nothing waits for the person now, so the apps get the sentence.
+    let declined = json!({"by":"move","reason":"It came along when its Fonso moved here and doesn't run yet, because the person declined its approval card. If they want it after all, its Fonso has to install a new version of it."});
+    assert_eq!(
+        shown_disabled(&b, "own-review"),
+        [declined.clone(), declined]
+    );
     settings(&b, InstallMode::Allow);
     b.module.rt.recheck_moved_flows(None, None).unwrap();
     b.module.engine.pass().unwrap();

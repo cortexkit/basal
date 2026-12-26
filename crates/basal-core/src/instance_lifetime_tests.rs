@@ -882,3 +882,185 @@ fn a_one_time_run_that_never_started_is_told_when_the_lifetime_is_over() {
         }
     }
 }
+
+const HOUR: i64 = 3_600_000;
+const WEEK: i64 = 7 * 24 * HOUR;
+
+/// Stores a version of the template that runs once, at the time it is given.
+fn store_reminder(f: &TestRuntime, version: u32, max_lifetime: &str) {
+    let other = serde_json::json!({
+        "trigger":{"schedule":{"at":"$params.at","missed":"once"}},
+        "params":{"at":{"type":"timestamp","max_ahead":"365d"}},
+        "template":{"max_per_agent":10,"max_lifetime":max_lifetime},
+    });
+    store_version(f, version, other);
+}
+
+fn remind(
+    f: &TestRuntime,
+    version: u32,
+    agent: &str,
+    at: i64,
+    expires_in: &str,
+) -> serde_json::Value {
+    let at = jiff::Timestamp::from_millisecond(at).unwrap().to_string();
+    let values = serde_json::json!({"at":at});
+    f.rt.instantiate("on-create", version, agent, &values, expires_in)
+        .unwrap()
+}
+
+/// The instances with their ends, by their ids.
+fn ends(f: &TestRuntime) -> Vec<String> {
+    let query = "SELECT flow_id||' '||expires_at FROM template_instances ORDER BY flow_id";
+    texts(f, query)
+}
+
+/// The ends that the events named `event` give, with their instances.
+fn told(f: &TestRuntime, event: &str) -> Vec<String> {
+    texts(
+        f,
+        &format!(
+            "SELECT flow_id||' '||json_extract(body,'$.expires_at') FROM template_event_outbox
+             WHERE event_name='{event}' ORDER BY flow_id,seq"
+        ),
+    )
+}
+
+/// On Friday morning a Fonso sets a reminder for the evening and asks for a
+/// lifetime of two days. The laptop is shut before the time and opened on Monday.
+#[test]
+fn a_reminder_comes_after_a_weekend_with_the_computer_shut() {
+    let f = runtime();
+    store_reminder(&f, 1, "365d");
+    let at = NOW + 11 * HOUR;
+    let reminder = remind(&f, 1, "BASAL", at, "2d");
+    assert_eq!(reminder["expires_at"], at + WEEK);
+    let end = format!("{} {}", reminder["flow_id"].as_str().unwrap(), at + WEEK);
+    assert_eq!(told(&f, "flow_instance_created"), [end.as_str()]);
+
+    f.rt.config().clock.set(NOW + 72 * HOUR);
+    let runs = f.rt.scheduler().unwrap().tick().unwrap();
+    assert_eq!(runs.new_runs().len(), 1);
+    assert!(announced(&f).is_empty());
+}
+
+#[test]
+fn a_lifetime_is_raised_only_for_a_single_run_and_only_as_far_as_the_template_allows() {
+    let f = runtime();
+    store_reminder(&f, 1, "3d");
+    let at = NOW + HOUR;
+    assert_eq!(
+        remind(&f, 1, "BASAL", at, "1h")["expires_at"],
+        NOW + 72 * HOUR
+    );
+    // The next version allows more, and the same reminder is started again.
+    store_reminder(&f, 2, "30d");
+    let raised = remind(&f, 2, "BASAL", at, "1h");
+    assert_eq!(raised["new"], false);
+    assert_eq!(raised["expires_at"], at + WEEK);
+    let end = format!("{} {}", raised["flow_id"].as_str().unwrap(), at + WEEK);
+    assert_eq!(told(&f, "flow_instance_extended"), [end.as_str()]);
+    // What the Fonso asks for counts if it is later.
+    assert_eq!(
+        remind(&f, 2, "BASAL", at, "20d")["expires_at"],
+        NOW + 20 * 24 * HOUR
+    );
+
+    let f = runtime();
+    store_template(&f);
+    assert_eq!(create(&f)["expires_at"], NOW + HOUR);
+}
+
+/// The released version took every lifetime as it was asked for, so these stores
+/// have reminders that end within hours of their time.
+#[test]
+fn a_start_raises_the_ends_that_an_earlier_version_left_too_early() {
+    use crate::agent_move;
+    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ARCHIVED: &str = "agent_archived";
+    const DAY: i64 = 24 * HOUR;
+    let f = runtime();
+    f.catalog.add_agent(ARCHIVED);
+    store_reminder(&f, 1, "30d");
+    let set = |agent: &str, at: i64, released_end: i64| -> String {
+        let reminder = remind(&f, 1, agent, at, "1h");
+        let id = reminder["flow_id"].as_str().unwrap().to_owned();
+        sql(
+            &f,
+            &format!(
+                "UPDATE template_instances SET expires_at={released_end} WHERE flow_id='{id}'"
+            ),
+        );
+        id
+    };
+    let over = set("BASAL", NOW + 10 * HOUR, NOW + 12 * HOUR);
+    let owed = set("BASAL", NOW + 20 * HOUR, NOW + 40 * HOUR);
+    let ahead = set("BASAL", NOW + 100 * HOUR, NOW + 102 * HOUR);
+    let paused = set("BASAL", NOW + 101 * HOUR, NOW + 102 * HOUR);
+    let distant = set("BASAL", NOW + 29 * DAY, NOW + 29 * DAY + HOUR);
+    let away = set(ARCHIVED, NOW + 100 * HOUR, NOW + 102 * HOUR);
+    instance(&f, "hourly", "BASAL", NOW + 60 * HOUR);
+    sql(
+        &f,
+        &format!(
+            "UPDATE schedules SET next_due_ms={} WHERE flow_id='hourly'",
+            NOW + 50 * HOUR
+        ),
+    );
+    f.rt.disable_flow(
+        &paused,
+        &crate::Actor::Operator("operator".into()),
+        "manual stop",
+    )
+    .unwrap();
+    f.rt.store()
+        .write(|tx| {
+            tx.execute("DELETE FROM template_event_outbox", [])?;
+            agent_move::freeze(tx, ARCHIVED, CUT, NOW)?.unwrap();
+            agent_move::archive(tx, ARCHIVED, CUT, "archive", NOW)?;
+            Ok(())
+        })
+        .unwrap();
+
+    f.rt.config().clock.set(NOW + 30 * HOUR);
+    let mut f = f.restart();
+    let line = |id: &str, end: i64| format!("{id} {end}");
+    let mut raised = [
+        line(&owed, NOW + 20 * HOUR + WEEK),
+        line(&ahead, NOW + 100 * HOUR + WEEK),
+        line(&paused, NOW + 101 * HOUR + WEEK),
+        // A week after its time would be longer than the template allows.
+        line(&distant, NOW + 30 * DAY),
+    ];
+    raised.sort();
+    let mut all = raised.to_vec();
+    all.extend([
+        line(&over, NOW + 12 * HOUR),
+        line(&away, NOW + 102 * HOUR),
+        line("hourly", NOW + 60 * HOUR),
+    ]);
+    all.sort();
+    assert_eq!(ends(&f), all);
+    assert_eq!(told(&f, "flow_instance_extended"), raised);
+
+    // Another start, a day later, finds nothing to do.
+    f.rt.config().clock.set(NOW + 39 * HOUR);
+    f = f.restart();
+    assert_eq!(ends(&f), all);
+    assert_eq!(told(&f, "flow_instance_extended"), raised);
+
+    // The reminder that is owed comes. The one that was over before stays so.
+    f.rt.config().clock.set(NOW + 41 * HOUR);
+    let runs = f.rt.scheduler().unwrap().tick().unwrap();
+    assert_eq!(runs.new_runs().len(), 1);
+    assert_eq!(announced(&f), [line(&over, NOW + 12 * HOUR)]);
+
+    // Nothing may change the rows of an archived Fonso, so its turn comes when it
+    // is back.
+    f.rt.store()
+        .write(|tx| agent_move::reopen(tx, ARCHIVED, CUT, NOW + 41 * HOUR))
+        .unwrap();
+    let back = line(&away, NOW + 100 * HOUR + WEEK);
+    assert!(ends(&f).contains(&back));
+    assert!(told(&f, "flow_instance_extended").contains(&back));
+}

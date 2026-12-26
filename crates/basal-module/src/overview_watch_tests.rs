@@ -847,6 +847,54 @@ async fn overview_watch_change_reports_template_trigger_and_maker() {
     harness.shutdown().await;
 }
 
+/// Nothing else happens at the end of a watch that never fired, so its end alone
+/// has to reach an open list.
+#[tokio::test(start_paused = true)]
+async fn overview_watch_sends_a_copy_whose_time_is_up() {
+    let f = Fixture::new();
+    let template = "watch-never-fires";
+    let manifest = json!({
+        "id":template,"version":1,"purpose":"A test flow.",
+        "explanation":"Waits for an event that never comes.",
+        "trigger":{"events":[{"module":"plexus","name":"pull_request_review","version":1}]},
+        "params":{},"template":{"max_per_agent":2,"max_lifetime":"30d"}
+    });
+    f.module
+        .rt
+        .register_approved_package_fixture("return 1;", &manifest.to_string())
+        .unwrap();
+    let created = f
+        .module
+        .handle(
+            &Caller::Agent {
+                agent_id: "agent_watch".into(),
+                scope_ref: "scope-of-agent_watch".into(),
+                scope_kind: subc_protocol::scope::ScopeKind::Head,
+            },
+            "flow.instantiate",
+            json!({"template":template,"params":{},"expires_in":"30d"}),
+        )
+        .unwrap();
+    let mut harness = f.harness().await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
+    let corr = request(&mut harness, route, "flow.overview_watch", json!({})).await;
+    let shown = |state: &Value| {
+        let rows = state["body"]["flows"].as_array().unwrap();
+        let listed = rows.iter().any(|row| row["flow_id"] == created["flow_id"]);
+        (listed, state["body"]["removed_count"].clone())
+    };
+    let open = snapshot(&mut harness, corr).await;
+    assert_eq!(shown(&open), (true, json!(0)));
+
+    f.clock.set(created["expires_at"].as_i64().unwrap());
+    f.module.rt.scheduler().unwrap().tick().unwrap();
+    tokio::time::advance(WINDOW).await;
+    let over = snapshot(&mut harness, corr).await;
+    assert_eq!(shown(&over), (false, json!(1)));
+    cancel(&mut harness, route, corr).await;
+    harness.shutdown().await;
+}
+
 #[test]
 fn a_card_calls_a_copy_what_the_list_calls_it() {
     let f = Fixture::new();

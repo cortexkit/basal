@@ -3133,7 +3133,7 @@ impl Module {
                     "disabled": match disabled_by {
                         Some(by) => json!({
                             "by": disabled_kind(&by),
-                            "reason": disabled_reason(&by, r.get(4)?, moved.get(&flow_id)),
+                            "reason": disabled_reason(&by, r.get(4)?, moved.get(&flow_id).cloned()),
                             "at": r.get::<_, Option<i64>>(5)?,
                         }),
                         None => Value::Null,
@@ -3719,7 +3719,8 @@ fn rfc3339(ms: i64) -> Result<String, OpError> {
 /// The kind of actor a recorded `disabled_by` names: `operator`, `auto`
 /// for the runtime's own disable, `core` when core no longer stands behind
 /// the flow's approved version (`basal_core::install::revoke`), `persona` for
-/// the persona switch, or `owner` for the agent that disabled its own flow.
+/// the persona switch, `move` for a flow that a move of its agent stopped, or
+/// `owner` for the agent that disabled its own flow.
 fn disabled_kind(by: &str) -> &str {
     if by.starts_with(basal_core::install::OPERATOR_ACTOR_PREFIX) {
         "operator"
@@ -3727,6 +3728,8 @@ fn disabled_kind(by: &str) -> &str {
         "auto"
     } else if by == "persona-off" {
         "persona"
+    } else if by == basal_core::agent_move::MOVE_ACTOR {
+        "move"
     } else if basal_core::install::basal_disable(by) {
         "core"
     } else {
@@ -3736,10 +3739,9 @@ fn disabled_kind(by: &str) -> &str {
 
 /// Why a flow is disabled, as the replies say it. The store has only a code for
 /// a flow that waits after a move, so the reply takes the sentence in `moved`.
-fn disabled_reason(by: &str, stored: Option<String>, moved: Option<&String>) -> Option<String> {
+fn disabled_reason(by: &str, stored: Option<String>, moved: Option<String>) -> Option<String> {
     moved
         .filter(|_| by == basal_core::agent_move::MOVE_ACTOR)
-        .cloned()
         .or(stored)
 }
 
