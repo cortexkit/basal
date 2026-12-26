@@ -441,6 +441,8 @@ fn finish_and_renew(
     Ok(())
 }
 
+/// The card an answer names, by the same rule as `cards::matched_card`: once
+/// Approvals has confirmed the card, only an answer with its id there counts.
 fn matched(
     conn: &Connection,
     provider: &str,
@@ -450,7 +452,7 @@ fn matched(
     let binding: Option<String> = conn.query_row("SELECT binding FROM catalog_copy_cards
         WHERE card_id=?1 AND provider=?2 AND binding IS NOT NULL AND
             (sending=1 OR send_result IN ('filed','unknown')) AND
-            (request_id=?3 OR dedup_key=?4 OR (?4 IS NULL AND (sending=1 OR send_result='unknown')))",
+            (request_id=?3 OR (send_result IS NOT 'filed' AND (?4 IS NULL OR dedup_key=?4)))",
         params![id,provider,answer.elicitation_id,answer.dedup_key], |r| r.get(0),
     ).optional()?;
     let Some(binding) = binding else {

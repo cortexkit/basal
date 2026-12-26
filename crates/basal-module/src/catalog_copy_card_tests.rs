@@ -2707,6 +2707,37 @@ fn catalog_copy_card_cut_off_while_being_sent_is_sent_again_unchanged() {
 }
 
 #[test]
+fn an_old_answer_does_not_settle_a_new_catalog_card_with_the_same_attempt_number() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    filed(&f.module, &ensure(&f.module, ensure_params(1)).unwrap());
+    peer.answer(1, Some("approve"));
+    // An older store that was put back doesn't know the first card.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("DELETE FROM catalog_copy_cards", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let pending = ensure(&f.module, ensure_params(2)).unwrap();
+    let card = filed(&f.module, &pending);
+    {
+        let requests = peer.requests.lock().unwrap();
+        assert_eq!(requests[0]["dedup_key"], requests[1]["dedup_key"]);
+    }
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, card).0, "pending");
+    peer.answer(2, Some("approve"));
+    consent.poll_once().unwrap();
+    assert_eq!(read_state(&f.module, card).0, "approved");
+}
+
+#[test]
 fn catalog_copy_card_never_confirmed_before_its_statements_expire_starts_a_new_attempt() {
     let f = Fixture::new();
     install_with_stored_secret(&f);

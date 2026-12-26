@@ -1553,7 +1553,9 @@ to 5 seconds. Each pointer wakes an
 immediate reread from basal's own cursor; pointers in a batch coalesce into one
 wake. The pointer carries no answer and does not advance the saved cursor.
 Basal applies each answer durably and idempotently before
-acknowledging it on its own provider. The feed uses `consent.answers`
+acknowledging it on its own provider. An answer to an install card counts only
+if it names the card's id at the provider. While that id isn't known here, because
+the reply to the last send got lost, the card's `dedup_key` is enough. The feed uses `consent.answers`
 continuations and a durable cursor, then `consent.ack` through the fully
 processed page, including empty final pages that cover withdrawals. A failed
 apply keeps the page unacknowledged; a failed ack is retried even after the

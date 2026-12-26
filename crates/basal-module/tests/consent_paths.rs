@@ -2054,6 +2054,94 @@ fn an_open_install_card_is_sent_again_after_an_older_store_was_put_back() {
     );
 }
 
+/// The reply to the second send is missing, so Basal still stores the card's
+/// first id.
+#[test]
+fn an_answer_counts_under_the_new_id_of_a_card_that_was_sent_again() {
+    let rig = Rig::with_install(true);
+    direct_install(&rig, "open", false).unwrap();
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("UPDATE install_cards SET send_result='unknown'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    rig.wire
+        .settle_with("cingulate", "el_1", Some("approve"), |answer| {
+            answer["elicitation_id"] = json!("el_2");
+        });
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        rig.m().rt.flow("open").unwrap().unwrap().approved_version,
+        Some(1)
+    );
+}
+
+#[test]
+fn an_old_answer_does_not_settle_a_new_card_with_the_same_attempt_number() {
+    let rig = Rig::with_install(true);
+    let manifest = json!({"id":"package","version":1,"purpose":"File a package card","explanation":"An old answer must not approve a new card.","trigger":{"schedule":{"interval":"1h"}}}).to_string();
+    let raise = || {
+        let package = rig
+            .m()
+            .handle(
+                &Caller::Core,
+                "package.register",
+                json!({"manifest":manifest,"script":"return 1;"}),
+            )
+            .unwrap();
+        let flow = direct_install(&rig, "flow", false).unwrap();
+        for raised in [package, flow] {
+            assert_eq!(raised["outcome"], "card_raised");
+            assert_eq!(raised["attempt"], 1);
+        }
+    };
+    let cards = || {
+        rig.m()
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.prepare(
+                    "SELECT state||' '||request_id FROM package_cards
+                     UNION ALL SELECT state||' '||request_id FROM install_cards",
+                )?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+    raise();
+    rig.wire.settle("cingulate", "el_1", Some("allow"));
+    rig.wire.settle("cingulate", "el_2", Some("approve"));
+    // A move back or an older store leaves nothing of the first cards.
+    rig.m()
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute_batch(
+                "DELETE FROM install_cards; UPDATE installs SET install_id=NULL;
+                 DELETE FROM package_cards;
+                 UPDATE package_approvals SET attempt=NULL,install_id=NULL;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    raise();
+    let requests = rig.wire.calls("consent.request");
+    for (old, new) in [(0, 2), (1, 3)] {
+        assert_eq!(requests[old].1["dedup_key"], requests[new].1["dedup_key"]);
+    }
+    rig.consent.poll_once().unwrap();
+    assert_eq!(cards(), ["pending el_3", "pending el_4"]);
+
+    rig.wire.settle("cingulate", "el_3", Some("allow"));
+    rig.wire.settle("cingulate", "el_4", Some("approve"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(cards(), ["approved el_3", "approved el_4"]);
+}
+
 #[test]
 fn an_open_decision_card_is_sent_again_after_an_older_store_was_put_back() {
     let mut rig = Rig::new();

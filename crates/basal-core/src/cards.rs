@@ -979,6 +979,11 @@ pub fn approve_package(
     Ok(changed)
 }
 
+/// Find the card that an answer names by its id at Approvals. The dedup key is
+/// enough only while the reply to the last send is missing, because the card can
+/// have an id then that isn't known here. A known id decides alone: the attempts
+/// of a version are counted from 1 again after its agent moved back or an older
+/// store was put back, so an old answer can carry the key of a new card.
 fn matched_card(
     conn: &Connection,
     provider: &str,
@@ -990,7 +995,8 @@ fn matched_card(
         .query_row(
             &format!(
                 "SELECT {columns} FROM {table} WHERE provider=?1 AND \
-        (request_id=?2 OR dedup_key=?3) ORDER BY request_id IS ?2 DESC LIMIT 1"
+        (request_id=?2 OR (dedup_key=?3 AND send_result IS NOT 'filed')) \
+        ORDER BY request_id IS ?2 DESC LIMIT 1"
             ),
             params![provider, answer.elicitation_id, answer.dedup_key],
             from_row,
@@ -1005,16 +1011,22 @@ fn matched_card(
     // identify an older answer to ignore, never authorize the current attempt.
     let found = conn
         .query_row(
-            &format!("SELECT {columns} FROM {table} WHERE provider=?1 AND {key}=?2 AND version=?3"),
-            params![provider, answer.subject, answer.version],
+            &format!(
+                "SELECT {columns} FROM {table} WHERE provider=?1 AND {key}=?2 AND version=?3 \
+        AND (attempt>?4 OR (?5 IS NULL AND send_result IS NOT 'filed'))"
+            ),
+            params![
+                provider,
+                answer.subject,
+                answer.version,
+                answer.attempt,
+                answer.dedup_key
+            ],
             from_row,
         )
         .optional()?
         .transpose()?;
-    Ok(found.filter(|card| {
-        crate::ids::hex(&card.code_hash) == answer.code_hash
-            && (answer.dedup_key.is_none() || card.attempt > Some(i64::from(answer.attempt)))
-    }))
+    Ok(found.filter(|card| crate::ids::hex(&card.code_hash) == answer.code_hash))
 }
 
 fn matched_open_attempt(
