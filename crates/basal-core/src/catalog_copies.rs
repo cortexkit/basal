@@ -523,7 +523,143 @@ pub(crate) fn settle_local_hold(
     for flow in flows {
         reserved |= reconcile_copy_version(tx, &flow, now, schedule)?;
     }
+    Ok(reserved | ask_again(tx, Some(agent), now)?)
+}
+
+/// Ask once more about each copy that is still wanted and whose last card ended
+/// without a decision that counts. Either it was cut off, or it expired together
+/// with what Claustrum, the vault, had prepared for the flow's keys. While an
+/// agent is archived or moving, such a card gets no successor, so this runs when
+/// the hold ends, for that agent. The start looks at every agent, because earlier
+/// versions left such copies behind. Those wrote `stale` for every answer during
+/// a hold, so a person who declined then is asked once more.
+/// Returns whether a card was reserved.
+pub(crate) fn ask_again(
+    tx: &Transaction<'_>,
+    only_agent: Option<&str>,
+    now: i64,
+) -> crate::Result<bool> {
+    // A copy that serves can only wait for an update, any other copy only for
+    // its first use. Turning a copy off, detaching it and moving it away change
+    // its intent or `intent_seq`, so their superseded cards don't match here.
+    // The row id tells the last attempt even if the clock was put back.
+    // A superseded card has a successor or isn't wanted any more. Only a new
+    // version that was installed during a hold leaves one without a successor.
+    let copies = tx
+        .prepare(
+            "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update'
+             FROM catalog_copies c
+             JOIN catalog_installs i ON i.package=c.package AND i.installed=1 AND i.revoked_at IS NULL
+             JOIN catalog_copy_cards a ON a.rowid=(SELECT MAX(n.rowid) FROM catalog_copy_cards n
+                 WHERE n.flow_id=c.flow_id AND n.intent_seq=c.intent_seq)
+             LEFT JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
+                 AND f.removed=0 AND f.approved_version=c.version
+             WHERE (?1 IS NULL OR c.agent_id=?1) AND c.intent='on' AND c.removed_by IS NULL
+               AND c.detach_deferred IS NULL AND c.detach_generation IS NULL
+               AND (a.state IN ('withdrawn','stale')
+                    OR (a.state='superseded' AND ?1 IS NOT NULL)
+                    OR (a.state='expired' AND a.had_statements=1))
+               AND CASE WHEN f.flow_id IS NULL THEN a.origin<>'update'
+                   ELSE a.origin='update' AND a.version=i.version
+                        AND c.update_version=i.version AND c.version<>i.version END
+               AND NOT EXISTS (SELECT 1 FROM catalog_installs r WHERE r.package=c.package
+                   AND r.version=a.version AND r.revoked_at IS NOT NULL)
+             ORDER BY c.flow_id",
+        )?
+        .query_map([only_agent], |r| {
+            Ok((
+                WantedCopy {
+                    flow: r.get(0)?,
+                    package: r.get(1)?,
+                    agent: r.get(2)?,
+                    intent_seq: r.get(3)?,
+                },
+                r.get::<_, bool>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut reserved = false;
+    for (copy, update) in copies {
+        let Some(target) = Installed::read(tx, &copy.package)? else {
+            continue;
+        };
+        if card_target(tx, &copy.package, &target)?.askable
+            && catalog_copy_cards::owns_flow_id(tx, &copy.flow, &copy.package, &copy.agent)?
+        {
+            let origin = if update { "update" } else { "replacement" };
+            reserved |= reserve_without_ensure(tx, &copy, &target, origin, now)?;
+        }
+    }
     Ok(reserved)
+}
+
+struct WantedCopy {
+    flow: String,
+    package: String,
+    agent: String,
+    intent_seq: i64,
+}
+
+/// Reserve a card that no ensure asked for. An agent that is archived, moving,
+/// moved away or retired gets none.
+fn reserve_without_ensure(
+    tx: &Transaction<'_>,
+    copy: &WantedCopy,
+    target: &Installed,
+    origin: &str,
+    now: i64,
+) -> crate::Result<bool> {
+    if agent_move::hold(tx, &copy.agent)?.is_some()
+        || identity::for_agent(tx, &copy.agent)?.is_some()
+    {
+        return Ok(false);
+    }
+    let ensure_generation = tx
+        .query_row(
+            "SELECT generation FROM catalog_ensure_generations
+            WHERE package=?1 AND agent_id=?2 AND operation='ensure' AND ?3<>'update'",
+            params![copy.package, copy.agent, origin],
+            |r| r.get(0),
+        )
+        .optional()?;
+    catalog_copy_cards::reserve(
+        tx,
+        catalog_copy_cards::Reservation {
+            flow_id: &copy.flow,
+            agent: &copy.agent,
+            version: target.version,
+            hash: &target.hash,
+            intent_seq: copy.intent_seq,
+            origin,
+            ensure_generation,
+            now,
+        },
+    )?;
+    Ok(true)
+}
+
+struct CardTarget {
+    /// The version is a template that needs settings, so it has no copies.
+    template: bool,
+    /// A card can ask for a copy of the version.
+    askable: bool,
+}
+
+fn card_target(
+    tx: &Transaction<'_>,
+    package: &str,
+    target: &Installed,
+) -> crate::Result<CardTarget> {
+    let manifest = Manifest::parse_stored(&target.manifest)
+        .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+    let template = crate::catalog_templates::has_history(tx, package)?
+        && !crate::templates::ensure_template_eligible(&manifest);
+    Ok(CardTarget {
+        template,
+        askable: !target.revoked
+            && !template
+            && (!manifest.has_provider_secrets() || target.has_connect_ref),
+    })
 }
 
 /// Retire the local authority without deleting attempt history. Replies to
@@ -717,54 +853,22 @@ pub(crate) fn replace_first_use(
          RETURNING flow_id,agent_id,intent_seq",
         )?
         .query_map(params![package, target.version], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
+            Ok(WantedCopy {
+                flow: row.get(0)?,
+                package: package.to_owned(),
+                agent: row.get(1)?,
+                intent_seq: row.get(2)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if copies.is_empty() {
         return Ok(false);
     }
-    let manifest = Manifest::parse_stored(&target.manifest)
-        .map_err(|error| CoreError::Corrupt(error.to_string()))?;
-    let template = crate::catalog_templates::has_history(tx, package)?
-        && !crate::templates::ensure_template_eligible(&manifest);
-    let can_reserve = !target.revoked
-        && (!manifest.has_provider_secrets() || target.has_connect_ref)
-        && !template;
+    let CardTarget { template, askable } = card_target(tx, package, &target)?;
     let mut reserved = false;
-    for (flow, agent, seq) in copies {
-        supersede_attempts(tx, &flow, now, (!template).then_some(target.version))?;
-        if !can_reserve
-            || agent_move::hold(tx, &agent)?.is_some()
-            || identity::for_agent(tx, &agent)?.is_some()
-        {
-            continue;
-        }
-        let ensure_generation = tx
-            .query_row(
-                "SELECT generation FROM catalog_ensure_generations
-            WHERE package=?1 AND agent_id=?2 AND operation='ensure'",
-                params![package, agent],
-                |r| r.get(0),
-            )
-            .optional()?;
-        catalog_copy_cards::reserve(
-            tx,
-            catalog_copy_cards::Reservation {
-                flow_id: &flow,
-                agent: &agent,
-                version: target.version,
-                hash: &target.hash,
-                intent_seq: seq,
-                origin: "replacement",
-                ensure_generation,
-                now,
-            },
-        )?;
-        reserved = true;
+    for copy in copies {
+        supersede_attempts(tx, &copy.flow, now, (!template).then_some(target.version))?;
+        reserved |= askable && reserve_without_ensure(tx, &copy, &target, "replacement", now)?;
     }
     Ok(reserved)
 }

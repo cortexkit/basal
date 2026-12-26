@@ -386,6 +386,12 @@ first use and for an update. So there is always exactly one open card, and the
 copy stays `pending`, with the new card id. No attempts pile up while the
 computer is off.
 
+While the agent is being moved or is archived, a card that ends gets no
+successor, and an approval has no effect. When the move is aborted or the agent
+is restored on this computer, Basal files one new card for each copy that still
+wants the installed version, unless the person declined the last one. It also
+looks for such copies at each start.
+
 With `require_covered: true`, a covered or already serving copy returns the
 same `ensured` reply it normally would, including its `seq` and any resolved
 settings in `params`. A previously consumed generation replays an `ensured`

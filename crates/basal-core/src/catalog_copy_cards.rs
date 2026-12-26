@@ -540,17 +540,33 @@ impl Runtime {
             if refusal == Some("agent_retired") {
                 return finish(tx, &card, "refused", refusal, now);
             }
+            let choice = match phase.decline_reason() {
+                Some(reason) => {
+                    crate::secret_install_wait::set_reason(
+                        tx,
+                        InstallKind::CatalogCopy,
+                        &card,
+                        reason,
+                    )?;
+                    InstallChoice::Declined
+                }
+                None => answer.choice,
+            };
             let Some(copy) = target(tx, &card)? else {
-                return finish(tx, &card, "stale", None, now);
+                // The rows of a copy stay as they are while its agent is
+                // archived or moving, so an approval has no effect then. When
+                // that ends, `ask_again` files a new card unless the person has
+                // declined this one.
+                let state = match choice {
+                    InstallChoice::Approved => "stale",
+                    InstallChoice::Declined => "declined",
+                    InstallChoice::Expired => "expired",
+                };
+                return finish(tx, &card, state, None, now);
             };
             if refusal.is_some() {
                 return finish(tx, &card, "refused", refusal, now);
             }
-            let choice = if phase.decline_reason().is_some() {
-                InstallChoice::Declined
-            } else {
-                answer.choice
-            };
             match choice {
                 InstallChoice::Approved => {
                     // A card filed with require_presence is approved only by an
@@ -580,14 +596,6 @@ impl Runtime {
                     materialize(tx, &card, &copy, answer, now, &self.config().schedule)
                 }
                 InstallChoice::Declined => {
-                    if let Some(reason) = phase.decline_reason() {
-                        crate::secret_install_wait::set_reason(
-                            tx,
-                            InstallKind::CatalogCopy,
-                            &card,
-                            reason,
-                        )?;
-                    }
                     if copy.origin == "update" {
                         tx.execute("UPDATE catalog_copies SET update_version=NULL,update_code=NULL WHERE flow_id=?1", [&card.flow_id])?;
                     } else {
@@ -718,9 +726,20 @@ fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
     let Some(copy) = copy else {
         return Ok(None);
     };
-    match crate::packages::check_instance_id(tx, &card.flow_id, &copy.package, &card.author) {
-        Ok(_) => Ok(Some(copy)),
-        Err(crate::packages::PackageError::Refused { .. }) => Ok(None),
+    let owned = owns_flow_id(tx, &card.flow_id, &copy.package, &card.author)?;
+    Ok(owned.then_some(copy))
+}
+
+/// Whether the copy's flow id is free or already belongs to it.
+pub(crate) fn owns_flow_id(
+    tx: &Transaction<'_>,
+    flow: &str,
+    package: &str,
+    agent: &str,
+) -> Result<bool> {
+    match crate::packages::check_instance_id(tx, flow, package, agent) {
+        Ok(_) => Ok(true),
+        Err(crate::packages::PackageError::Refused { .. }) => Ok(false),
         Err(crate::packages::PackageError::Store(error)) => Err(error),
         Err(error) => Err(CoreError::Corrupt(format!("{error:?}"))),
     }

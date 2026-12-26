@@ -1711,7 +1711,9 @@ names on each item.
   backlogged events, including any queued during the freeze, which the
   receiver's `dropped` count can't include: basal logs the number at INFO and
   records it in the cut's checkpoint (`discarded_at_release`, beside the
-  `queued_event` count the cut carried). `abort` lifts the freeze.
+  `queued_event` count the cut carried). `abort` lifts the freeze. A Catalog
+  copy whose card ended meanwhile then gets a new one, as after a restore on
+  this computer.
 - **Receiver.** `import` reads the sealed cut through the door, checks its
   digest and every carried code hash, and stages it without writing a live
   row. A flow id that belongs to another owner here is refused
@@ -1768,7 +1770,8 @@ names on each item.
   `import` stages as on a move. `activate` with the matching `sourceCutId`
   reopens the retained flows exactly as they were before the archive, with
   approvals intact and nothing waiting for approval, and clears the archived
-  mark. If they changed since the archive, it refuses `local_advanced`. A
+  mark. A Catalog copy whose card expired or was answered in the meantime gets
+  one new card, unless the person declined it. If they changed since the archive, it refuses `local_advanced`. A
   Catalog copy whose package was uninstalled during the archive ends at that
   point with its `kv` state, even if the package was installed again. The import
   reply counts it as `"catalog_copy": n`, or basal logs the warning if the
