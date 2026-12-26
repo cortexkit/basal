@@ -184,27 +184,24 @@ impl PolicyIntake {
             .or(imported.net_hosts.as_deref())
             .unwrap_or_default();
         let waivable = waivable(self_install, workspace);
-        let unlisted: Vec<&str> = manifest
+        let mut unlisted = manifest
             .net
             .iter()
             .flat_map(|net| &net.fetch)
             .filter(|grant| !hosts.contains(&grant.host))
             .map(|grant| grant.host.as_str())
-            .collect();
-        if !unlisted.is_empty() {
+            .peekable();
+        if unlisted.peek().is_some() {
             // Only a valid DNS name is shown: it can't carry control characters,
             // and a parameter's placeholder isn't a website. The card's
             // permissions list every host.
-            let shown = unlisted
-                .iter()
-                .find(|host| basal_host::builtins::net::host_problem(host).is_none());
-            decision.check_failed(
-                waivable && shown.is_some(),
-                &format!(
-                    "It reaches {}, which isn't on your list of allowed websites.",
-                    shown.copied().unwrap_or_default()
+            match unlisted.find(|h| basal_host::builtins::net::host_problem(h).is_none()) {
+                Some(host) => decision.check_failed(
+                    waivable,
+                    &format!("It reaches {host}, which isn't on your list of allowed websites."),
                 ),
-            );
+                None => decision.needs_card = true,
+            }
         }
         let fs = manifest.fs.as_ref();
         if fs.is_some_and(|fs| !fs.write.is_empty()) {
