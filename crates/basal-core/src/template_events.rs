@@ -160,10 +160,12 @@ pub(crate) fn enqueue_with_manifest(
     now: i64,
     approved_manifest: Option<&crate::manifest::Manifest>,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE template_instances SET seq=seq+1 WHERE flow_id=?1",
-        [flow_id],
-    )?;
+    crate::overview_changes::only_counting(|| {
+        tx.execute(
+            "UPDATE template_instances SET seq=seq+1 WHERE flow_id=?1",
+            [flow_id],
+        )
+    })?;
     let mut body = snapshot(tx, flow_id, now, approved_manifest)?;
     if event == "flow_instance_expired" {
         let text: String = tx.query_row(

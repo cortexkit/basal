@@ -14,6 +14,7 @@ use crate::{
 
 #[cfg(test)]
 thread_local! {
+    /// Whole runs loaded from the store, and whole states copied from actors.
     static LOAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -118,28 +119,100 @@ impl RunTimer {
     }
 }
 
-fn live_runs(
+/// What the reports on all runs need of a live one. It is read in place under
+/// the run's actor, because copying the state would copy every request and
+/// result of the run.
+pub(crate) struct LiveReport {
+    pub(crate) state: RunState,
+    pub(crate) deadline_at: Option<i64>,
+    /// Why the first of its calls that wait to be sent again was put off.
+    pub(crate) waiting: Option<String>,
+    /// Calls whose outcome is unknown.
+    pub(crate) unknown: Vec<u64>,
+    /// Calls without any outcome yet.
+    pub(crate) open: Vec<u64>,
+}
+
+impl LiveReport {
+    fn of(state: &State, active: bool) -> Self {
+        let without_arrival = || state.calls.values().filter(|call| call.arrival.is_none());
+        Self {
+            state: lifecycle(state, active),
+            deadline_at: state.claim.as_ref().map(|claim| claim.deadline_at),
+            waiting: without_arrival()
+                .find_map(|call| call.deferred.as_ref().map(|d| d.cause.clone())),
+            unknown: without_arrival()
+                .filter(|call| call.unknown.is_some())
+                .map(|call| call.identity.position)
+                .collect(),
+            open: without_arrival()
+                .filter(|call| call.sync.is_none())
+                .map(|call| call.identity.position)
+                .collect(),
+        }
+    }
+}
+
+/// An unfinished run with its report.
+pub(crate) struct ReportedRun {
+    pub(crate) run_id: String,
+    pub(crate) flow_id: String,
+    pub(crate) admitted_at: i64,
+    pub(crate) report: LiveReport,
+}
+
+/// The unfinished runs in admission order, of the flows in the JSON array
+/// `flows` or of all. A run that ended after `reports` were read has left
+/// `live_runs` and is not listed; one admitted since has no report yet.
+pub(crate) fn reported_runs(
     conn: &Connection,
-    states: &BTreeMap<String, State>,
-    owners: &std::collections::HashMap<String, (u64, String)>,
-) -> Result<Vec<Run>> {
-    let mut stmt = conn.prepare("SELECT run_id FROM live_runs ORDER BY admit_seq,run_id")?;
-    let ids = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    ids.iter()
-        .map(|id| {
-            load(
-                conn,
-                id,
-                states.get(id),
-                owners
-                    .get(id)
-                    .is_some_and(|(g, _)| states.get(id).is_some_and(|s| s.generation == *g)),
-                owners.get(id).map_or("", |(_, owner)| owner),
-            )
+    mut reports: BTreeMap<String, LiveReport>,
+    flows: Option<&str>,
+) -> Result<Vec<ReportedRun>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT run_id,flow_id,admitted_at,history_lost FROM live_runs
+         WHERE ?1 IS NULL OR flow_id IN (SELECT value FROM json_each(?1))
+         ORDER BY admit_seq,run_id",
+    )?;
+    let runs = stmt.query_map([flows], |r| {
+        let run_id: String = r.get(0)?;
+        let admitted_at = r.get(2)?;
+        let mut report = reports
+            .remove(&run_id)
+            .unwrap_or_else(|| LiveReport::of(&State::new(admitted_at), false));
+        if r.get(3)? {
+            report.state = RunState::NeedsReconcile;
+        }
+        Ok(ReportedRun {
+            run_id,
+            flow_id: r.get(1)?,
+            admitted_at,
+            report,
         })
-        .collect()
+    })?;
+    Ok(runs.collect::<rusqlite::Result<_>>()?)
+}
+
+/// An unfinished run as the diagnoses show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedRun {
+    pub run_id: String,
+    pub flow_id: String,
+    pub state: RunState,
+    pub admitted_at: i64,
+    pub deadline_at: Option<i64>,
+}
+
+/// A run as a history page lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunSummary {
+    pub run_id: String,
+    pub trigger: JsonText,
+    pub admitted_at: i64,
+    pub ended_at: Option<i64>,
+    pub state: RunState,
+    pub error_kind: Option<String>,
+    pub error_detail: Option<String>,
 }
 
 /// The fields of a reader's [`Run`] that come from the live actor state,
@@ -174,6 +247,20 @@ impl LiveFields {
             deadline_at: state.claim.as_ref().map(|c| c.deadline_at),
             unknown,
         }
+    }
+
+    /// Why the run can't go on, as a finished run says why it failed.
+    fn error_kind(&self, history_lost: bool) -> Option<String> {
+        if history_lost {
+            Some("history_lost".into())
+        } else {
+            (!self.unknown.is_empty()).then(|| "unknown_outcome".into())
+        }
+    }
+
+    fn error_detail(&self) -> Option<String> {
+        (!self.unknown.is_empty())
+            .then(|| serde_json::json!({"positions":self.unknown}).to_string())
     }
 }
 
@@ -244,7 +331,6 @@ fn load_with(
             active,
         )
     });
-    let unknown = &state.unknown;
     let (trigger_id, trigger, admitted_at, admit_seq) = if let Some(h) = &history {
         (
             h.trigger_id.clone(),
@@ -314,14 +400,11 @@ fn load_with(
         error_kind: history
             .as_ref()
             .and_then(|h| h.error_kind.clone())
-            .or_else(|| history_lost.then(|| "history_lost".into()))
-            .or_else(|| (!unknown.is_empty()).then(|| "unknown_outcome".into())),
+            .or_else(|| state.error_kind(history_lost)),
         error_detail: history
             .as_ref()
             .and_then(|h| h.error_detail.clone())
-            .or_else(|| {
-                (!unknown.is_empty()).then(|| serde_json::json!({"positions":unknown}).to_string())
-            }),
+            .or_else(|| state.error_detail()),
         broken: history
             .as_ref()
             .map_or(u32::try_from(state.broken).unwrap_or(u32::MAX), |h| {
@@ -472,28 +555,23 @@ impl crate::Runtime {
     pub fn deferred_calls(&self) -> Result<Vec<(String, String, u64, i64)>> {
         {}
         let mut calls = Vec::new();
-        for run in self
-            .shared
-            .staged_hosts
-            .as_ref()
-            .unwrap()
-            .registry()
-            .snapshot()
-        {
-            let (id, flow, _, state) = run.reader_snapshot();
-            if state.commit_seq.is_some() {
-                continue;
-            }
-            for call in state.calls.values().filter(|c| c.arrival.is_none()) {
-                if let Some(d) = &call.deferred {
-                    calls.push((
-                        id.clone(),
-                        flow.clone(),
-                        call.identity.position,
-                        d.retry_not_before,
-                    ));
+        let hosts = self.shared.staged_hosts.as_ref().unwrap();
+        for run in hosts.registry().snapshot() {
+            run.read_state(|state| {
+                if state.commit_seq.is_some() {
+                    return;
                 }
-            }
+                for call in state.calls.values().filter(|c| c.arrival.is_none()) {
+                    if let Some(d) = &call.deferred {
+                        calls.push((
+                            run.id().to_owned(),
+                            run.flow().to_owned(),
+                            call.identity.position,
+                            d.retry_not_before,
+                        ));
+                    }
+                }
+            });
         }
         calls.sort_by(|a, b| (a.3, &a.0, a.2).cmp(&(b.3, &b.0, b.2)));
         Ok(calls)
@@ -501,24 +579,118 @@ impl crate::Runtime {
     /// All runs for a flow, in ascending (admission sequence, run id) order.
     /// Readers showing a history page should use `recent_runs_for_flow` instead.
     pub fn runs_for_flow(&self, flow: &str) -> Result<Vec<Run>> {
-        self.log_flow_runs(flow, None)
+        self.log_flow_runs(flow)
     }
 
-    /// The newest `limit` runs, returned in ascending (admission sequence, run
-    /// id) order, just like `runs_for_flow`. The limit is applied before loading
-    /// run details, so a history page does not materialize the flow's past.
-    pub fn recent_runs_for_flow(&self, flow: &str, limit: u32) -> Result<Vec<Run>> {
-        self.log_flow_runs(flow, Some(limit))
+    /// The newest `limit` runs of a flow, in ascending (admission sequence, run
+    /// id) order, just like `runs_for_flow`, with only what a page of them
+    /// shows.
+    pub fn recent_runs_for_flow(&self, flow: &str, limit: u32) -> Result<Vec<RunSummary>> {
+        let mut live = self.read_live(|of| of == flow, LiveFields::of);
+        self.store().read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT run_id,admit_seq,trigger,admitted_at,NULL AS ended_at,NULL AS state,
+                        NULL AS error_kind,NULL AS error_detail,history_lost
+                 FROM live_runs WHERE flow_id=?1
+                 UNION ALL
+                 SELECT run_id,admit_seq,trigger,admitted_at,ended_at,state,error_kind,error_detail,0
+                 FROM run_history WHERE flow_id=?1
+                 ORDER BY admit_seq DESC,run_id DESC LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![flow, limit])?;
+            let mut runs = Vec::new();
+            while let Some(r) = rows.next()? {
+                let run_id: String = r.get(0)?;
+                let admitted_at = r.get(3)?;
+                let finished: Option<String> = r.get(5)?;
+                let (state, error_kind, error_detail) = match finished {
+                    Some(state) => (RunState::parse(&state)?, r.get(6)?, r.get(7)?),
+                    None => {
+                        let history_lost = r.get(8)?;
+                        let fields = live
+                            .remove(&run_id)
+                            .unwrap_or_else(|| LiveFields::of(&State::new(admitted_at), false));
+                        let state = if history_lost {
+                            RunState::NeedsReconcile
+                        } else {
+                            fields.lifecycle
+                        };
+                        (state, fields.error_kind(history_lost), fields.error_detail())
+                    }
+                };
+                runs.push(RunSummary {
+                    run_id,
+                    trigger: crate::model::json(r.get(2)?, "trigger")?,
+                    admitted_at,
+                    ended_at: r.get(4)?,
+                    state,
+                    error_kind,
+                    error_detail,
+                });
+            }
+            runs.reverse();
+            Ok(runs)
+        })
     }
 
-    /// Runs not yet finished, in admission order. Every unfinished run is in
-    /// `live_runs`; history holds only terminal ones. Timers and deadline
-    /// checks run on every engine pass, so they must never touch history,
-    /// which grows to hundreds of thousands of rows.
-    pub(crate) fn log_live_runs(&self) -> Result<Vec<Run>> {
-        let states = self.log_states();
-        let owners = self.shared.staged_owners.lock().unwrap().clone();
-        self.store().read(|c| live_runs(c, &states, &owners))
+    /// Runs not yet finished, in the order of their states' names and then of
+    /// their admission.
+    pub fn unfinished_runs(&self) -> Result<Vec<UnfinishedRun>> {
+        let reports = self.live_reports(None);
+        let mut runs: Vec<_> = self
+            .store()
+            .read(|c| reported_runs(c, reports, None))?
+            .into_iter()
+            .map(|run| UnfinishedRun {
+                run_id: run.run_id,
+                flow_id: run.flow_id,
+                state: run.report.state,
+                admitted_at: run.admitted_at,
+                deadline_at: run.report.deadline_at,
+            })
+            .collect();
+        runs.sort_by_key(|run| run.state.as_str());
+        Ok(runs)
+    }
+
+    /// Reads a little of each live run of the `wanted` flows, in place under
+    /// its actor. Call this before opening SQLite, as with every read of the
+    /// actors.
+    fn read_live<T>(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+        read: impl Fn(&State, bool) -> T,
+    ) -> BTreeMap<String, T> {
+        let Some(hosts) = self.shared.staged_hosts.as_ref() else {
+            return BTreeMap::new();
+        };
+        let owners: std::collections::HashMap<String, u64> = self
+            .shared
+            .staged_owners
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, (generation, _))| (id.clone(), *generation))
+            .collect();
+        hosts
+            .registry()
+            .snapshot()
+            .iter()
+            .filter(|run| wanted(run.flow()))
+            .map(|run| {
+                let owner = owners.get(run.id()).copied();
+                let read = run.read_state(|state| read(state, owner == Some(state.generation)));
+                (run.id().to_owned(), read)
+            })
+            .collect()
+    }
+
+    /// The reports of the live runs of `flows`, or of all.
+    pub(crate) fn live_reports(&self, flows: Option<&[String]>) -> BTreeMap<String, LiveReport> {
+        self.read_live(
+            |flow| flows.is_none_or(|flows| flows.iter().any(|wanted| wanted == flow)),
+            LiveReport::of,
+        )
     }
 
     /// Snapshot candidate run IDs before acquiring a store read. This does not
@@ -538,13 +710,12 @@ impl crate::Runtime {
             .unwrap_or_default()
     }
 
-    fn log_flow_runs(&self, flow: &str, limit: Option<u32>) -> Result<Vec<Run>> {
+    fn log_flow_runs(&self, flow: &str) -> Result<Vec<Run>> {
         let states = self.log_states();
         let owners = self.shared.staged_owners.lock().unwrap().clone();
         self.store().read(|c| {
-            let mut stmt = c.prepare("SELECT run_id,admit_seq FROM live_runs WHERE flow_id=?1 UNION ALL SELECT run_id,admit_seq FROM run_history WHERE flow_id=?1 ORDER BY admit_seq DESC,run_id DESC LIMIT ?2")?;
-            let mut ids = stmt.query_map(rusqlite::params![flow, limit.map_or(-1, i64::from)], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            ids.reverse();
+            let mut stmt = c.prepare("SELECT run_id,admit_seq FROM live_runs WHERE flow_id=?1 UNION ALL SELECT run_id,admit_seq FROM run_history WHERE flow_id=?1 ORDER BY admit_seq,run_id")?;
+            let ids = stmt.query_map([flow], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             ids.iter().map(|id| load(c, id, states.get(id), owners.get(id).is_some_and(|(g,_)|states.get(id).is_some_and(|s|s.generation==*g)), owners.get(id).map_or("", |(_,owner)|owner))).collect()
         })
     }
@@ -558,6 +729,8 @@ impl crate::Runtime {
                     .snapshot()
                     .into_iter()
                     .map(|r| {
+                        #[cfg(test)]
+                        LOAD_CALLS.with(|calls| calls.set(calls.get() + 1));
                         let (id, _, _, state) = r.reader_snapshot();
                         (id, state)
                     })
@@ -571,12 +744,11 @@ impl crate::Runtime {
     }
 
     pub(crate) fn log_health(&self) -> Result<crate::ops::Health> {
-        let states = self.log_states();
-        let owners = self.shared.staged_owners.lock().unwrap().clone();
+        let reports = self.live_reports(None);
         self.store().read(|c| {
             // Read both halves under one store lock: a finishing run must not
             // appear in both the live projection and the history counts.
-            let runs = live_runs(c, &states, &owners)?;
+            let runs = reported_runs(c, reports, None)?;
             let mut health = crate::ops::Health::default();
             let mut counts = c.prepare("SELECT state, count(*) FROM run_history GROUP BY state")?;
             for row in counts.query_map([], |r| Ok((r.get::<_, String>(0)?, crate::store::read_unsigned::<u64>(r, 1)?)))? {
@@ -584,14 +756,14 @@ impl crate::Runtime {
                 health.runs.insert(state, count);
             }
             for run in &runs {
-                *health.runs.entry(run.state.as_str().into()).or_default() += 1;
-                if !run.state.is_terminal() { health.unfinished.entry(run.state.as_str().into()).or_default().push(run.run_id.clone()); }
-                if !run.state.is_terminal() && let Some(state) = states.get(&run.run_id) {
-                    for call in state.calls.values() {
-                        if call.unknown.is_some() && call.arrival.is_none() { health.unknown_calls.push((run.run_id.clone(),call.identity.position)); }
-                        if call.arrival.is_none() && call.sync.is_none() { health.open_obligations.push((run.run_id.clone(),call.identity.position)); }
-                    }
-                }
+                let state = run.report.state.as_str();
+                *health.runs.entry(state.into()).or_default() += 1;
+                health.unfinished.entry(state.into()).or_default().push(run.run_id.clone());
+                let calls = |positions: &[u64]| -> Vec<(String, u64)> {
+                    positions.iter().map(|position| (run.run_id.clone(), *position)).collect()
+                };
+                health.unknown_calls.extend(calls(&run.report.unknown));
+                health.open_obligations.extend(calls(&run.report.open));
             }
             let mut stmt = c.prepare("SELECT run_id,position,state FROM obligations WHERE state<>'settled' ORDER BY run_id,position")?;
             for row in stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,crate::store::read_unsigned::<u64>(r, 1)?,r.get::<_,String>(2)?)))? {

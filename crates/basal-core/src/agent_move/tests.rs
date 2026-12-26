@@ -805,3 +805,131 @@ fn a_history_row_the_store_refuses_is_a_refusal_not_a_silent_skip() {
         ["0"]
     );
 }
+
+/// `held` answers what the view answers, for flows with and without an owner,
+/// any authors of their versions, and every kind of hold.
+#[test]
+fn held_finds_the_same_flows_as_the_view() {
+    let conn = migrated();
+    let agents = ["a", "b", "c"];
+    let owners = [None, Some("a"), Some("b"), Some("operator")];
+    // Authors of a flow's versions, oldest first; one flow has no version.
+    let authors: [&[&str]; 8] = [
+        &[],
+        &["a"],
+        &["a", "a"],
+        &["a", "b"],
+        &["b", "a", "b"],
+        &["c"],
+        &["operator"],
+        &["operator", "a"],
+    ];
+    for (o, owner) in owners.iter().enumerate() {
+        for (n, authors) in authors.iter().enumerate() {
+            let flow = format!("flow-{o}-{n}");
+            conn.execute(
+                "INSERT INTO flows(flow_id,owner,created_at) VALUES (?1,?2,0)",
+                rusqlite::params![flow, owner],
+            )
+            .unwrap();
+            for (version, author) in (1..).zip(authors.iter()) {
+                conn.execute(
+                    "INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+                     VALUES (?1,?2,zeroblob(32),'{}','',?3,'validated',0)",
+                    rusqlite::params![flow, version, author],
+                )
+                .unwrap();
+            }
+        }
+    }
+    let kinds = [None, Some("frozen"), Some("moved"), Some("archived")];
+    let mut found = 0;
+    for combination in 0..kinds.len().pow(3) {
+        conn.execute("DELETE FROM agent_move_holds WHERE agent_id<>''", [])
+            .unwrap();
+        for (n, agent) in (0..).zip(agents) {
+            if let Some(kind) = kinds[combination / kinds.len().pow(n) % kinds.len()] {
+                conn.execute(
+                    "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES (?1,?2,'cut',?3,0)",
+                    rusqlite::params![agent, kind, (kind != "frozen").then_some("elsewhere")],
+                )
+                .unwrap();
+            }
+        }
+        for which in ["TRUE", "hold.kind<>'moved'", "hold.kind<>'frozen'"] {
+            let view = rows(
+                &conn,
+                &format!(
+                    "SELECT flow_id FROM agent_move_held_flows hold WHERE {which} ORDER BY flow_id"
+                ),
+            );
+            let direct = rows(
+                &conn,
+                &format!(
+                    "SELECT f.flow_id FROM flows f WHERE {} ORDER BY f.flow_id",
+                    held("f.flow_id", which)
+                ),
+            );
+            assert_eq!(direct, view, "holds {combination}, {which}");
+            found += direct.len();
+        }
+        let all = rows(&conn, "SELECT flow_id FROM flows ORDER BY flow_id");
+        let view = rows(&conn, "SELECT flow_id FROM agent_move_held_flows");
+        for flow in all {
+            assert_eq!(flow_held(&conn, &flow).unwrap(), view.contains(&flow));
+        }
+    }
+    assert!(found > 0);
+    assert!(!flow_held(&conn, "unknown").unwrap());
+}
+
+/// The reads of a run and its calls are prepared once, not again for each run
+/// of the history.
+#[test]
+fn encoding_prepares_no_statement_for_each_run() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let prepared = |runs: usize| {
+        let mut conn = migrated();
+        populate(&conn);
+        let columns: Vec<String> = rows(&conn, "SELECT name FROM pragma_table_info('run_history')");
+        let kept: Vec<_> = columns
+            .iter()
+            .filter(|name| *name != "run_id" && *name != "trigger_id")
+            .map(String::as_str)
+            .collect();
+        let kept = kept.join(",");
+        for n in 1..runs {
+            conn.execute(
+                &format!(
+                    "INSERT INTO run_history(run_id,trigger_id,{kept})
+                     SELECT run_id||?1,trigger_id||?1,{kept} FROM run_history ORDER BY rowid LIMIT 1"
+                ),
+                [format!("-{n}")],
+            )
+            .unwrap();
+        }
+        // SQLite asks for each column a statement reads while it prepares it.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        conn.authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "run_history" | "run_calls",
+                ..
+            } = context.action
+            {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        let bytes = encode(&conn, AGENT, CUT).unwrap().unwrap();
+        (reads.load(Ordering::Relaxed), bytes.len())
+    };
+    let (few, short) = prepared(2);
+    let (many, long) = prepared(40);
+    assert!(long > short, "the runs are in the stream");
+    assert_eq!(few, many);
+}

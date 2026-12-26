@@ -562,6 +562,12 @@ pub fn all(conn: &Connection) -> Result<Vec<DecisionRecord>> {
     select(conn, "ORDER BY seq", [])
 }
 
+/// The cards that still wait for an answer, oldest first. Answered ones are
+/// kept for weeks, so this is the read for whoever asks again and again.
+pub(crate) fn open_cards(conn: &Connection) -> Result<Vec<DecisionRecord>> {
+    select(conn, "WHERE state='open' ORDER BY seq", [])
+}
+
 /// Writes the re-enable card intent for a flow the runtime has just
 /// disabled, in the transaction that disabled it, so the rule's numbers as
 /// they were when it tripped are kept with the disable. Each auto-disable

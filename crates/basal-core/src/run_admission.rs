@@ -12,11 +12,12 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-use crate::admission::{self, Admission, AdmitContext, TriggerSpec};
+use crate::admission::{self, Admission, AdmitContext};
 use crate::events::{self, HeaderMatch, Notice};
 use crate::run_store_sql::{self as sql, EpochLsn, LiveRun, RunIdentity};
 use crate::schedule::tick::FireOutcome;
 use crate::schedule::{self, SchedulerConfig, TickReport};
+use crate::templates::InstanceEnds;
 use crate::{Boundary, CoreError, Hooks, Result, Step, Store, install};
 
 /// A read of the already-published watermark, never a request to sync the log.
@@ -132,9 +133,13 @@ impl RunAdmission {
             JsonText::new(trigger.to_string()).expect("creation trigger serializes"),
             "created",
             ctx,
+            None,
         )
     }
 
+    /// `approved` is the flow's approval if this transaction has read it
+    /// already; without it, it is read here.
+    #[allow(clippy::too_many_arguments)]
     fn current(
         &self,
         tx: &Transaction<'_>,
@@ -143,8 +148,9 @@ impl RunAdmission {
         trigger: JsonText,
         kind: &str,
         ctx: &AdmitContext,
+        approved: Option<&install::Approved>,
     ) -> Result<Admission> {
-        self.current_attempt(tx, flow, trigger_id, trigger, kind, ctx, None)
+        self.current_attempt(tx, flow, trigger_id, trigger, kind, ctx, None, approved)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -157,6 +163,7 @@ impl RunAdmission {
         kind: &str,
         ctx: &AdmitContext,
         retry: Option<u32>,
+        approved: Option<&install::Approved>,
     ) -> Result<Admission> {
         if retry.is_none() {
             let tomb: Option<String> = tx
@@ -176,25 +183,19 @@ impl RunAdmission {
             }
         }
         let attempt = retry.unwrap_or(1);
-        let approved = install::approved(tx, flow)?;
-        let spec = TriggerSpec {
-            flow_id: flow.into(),
-            trigger_id: trigger_id.into(),
-            trigger,
-            script: approved
-                .as_ref()
-                .map(|a| a.script.clone())
-                .unwrap_or_default(),
-            manifest: approved
-                .as_ref()
-                .map(|a| a.manifest.clone())
-                .unwrap_or_default(),
+        let read;
+        let approved = match approved {
+            Some(approved) => Some(approved),
+            None => {
+                read = install::approved(tx, flow)?;
+                read.as_ref()
+            }
         };
         let grant = match admission::gate_with_slots(
             tx,
-            &spec,
+            flow,
+            approved,
             ctx,
-            approved.as_ref(),
             || {
                 Ok(tx
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM live_runs WHERE flow_id=?1)")?
@@ -212,6 +213,7 @@ impl RunAdmission {
             Ok(grant) => grant,
             Err(refused) => return Ok(refused),
         };
+        let approved = approved.expect("the gate refuses a flow without an approval");
         crate::state_epoch::reset(tx, flow, grant.state_epoch, ctx.now_ms)?;
         let (run_id, seq) = next_run_id(tx, self.store.store_id())?;
         let snapshot = crate::runs::snapshot(
@@ -219,8 +221,8 @@ impl RunAdmission {
             flow,
             Some(grant.version),
             &grant.code_hash,
-            &spec.script,
-            &spec.manifest,
+            &approved.script,
+            &approved.manifest,
         )?;
         let identity = RunIdentity {
             run_id: run_id.clone(),
@@ -243,7 +245,7 @@ impl RunAdmission {
                   FROM flows f LEFT JOIN template_instances i ON i.flow_id=f.flow_id
                   LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id WHERE f.flow_id=?1",
               )?.query_row(
-                 params![flow, spec.manifest, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                 params![flow, approved.manifest, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         sql::insert_live(
             tx,
@@ -253,7 +255,7 @@ impl RunAdmission {
                 flow_version: grant.version,
                 trigger_id: trigger_id.into(),
                 trigger_kind: kind.into(),
-                trigger: decode(spec.trigger.as_str())?,
+                trigger: decode(trigger.as_str())?,
                 attempt,
                 admitted_at: ctx.now_ms,
                 admit_seq: seq,
@@ -292,7 +294,7 @@ impl RunAdmission {
         trigger: JsonText,
         ctx: &AdmitContext,
     ) -> Result<Admission> {
-        self.current(tx, flow, id, trigger, "manual", ctx)
+        self.current(tx, flow, id, trigger, "manual", ctx, None)
     }
     pub fn admit_trigger(
         &self,
@@ -303,7 +305,7 @@ impl RunAdmission {
     ) -> Result<Admission> {
         self.batch(|tx| {
             fire(tx, || {
-                self.current(tx, flow, trigger_id, trigger, "manual", ctx)
+                self.current(tx, flow, trigger_id, trigger, "manual", ctx, None)
             })
         })
     }
@@ -318,7 +320,7 @@ impl RunAdmission {
                 return Ok(Admission::Duplicate { run_id: run.run_id });
             }
             let attempt: u32 = tx.query_row("SELECT COALESCE(MAX(attempt),0)+1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2", params![run.flow_id, run.trigger_id], |r| r.get(0))?;
-            self.current_attempt(tx, &run.flow_id, &run.trigger_id, JsonText::new(run.trigger.to_string()).map_err(|e| CoreError::Invalid(e.to_string()))?, &run.trigger_kind, ctx, Some(attempt))
+            self.current_attempt(tx, &run.flow_id, &run.trigger_id, JsonText::new(run.trigger.to_string()).map_err(|e| CoreError::Invalid(e.to_string()))?, &run.trigger_kind, ctx, Some(attempt), None)
         })
     }
 
@@ -432,7 +434,15 @@ impl RunAdmission {
             return Ok(());
         }
         events::offer_with(tx, flow, notice, ctx, report, |trigger| {
-            self.current(tx, flow, &notice.trigger_id(), trigger, "event", ctx)
+            self.current(
+                tx,
+                flow,
+                &notice.trigger_id(),
+                trigger,
+                "event",
+                ctx,
+                Some(&approved),
+            )
         })
     }
 
@@ -451,13 +461,13 @@ impl RunAdmission {
         // This read is only a no-work fast path. All planning, expiry and
         // admission checks still share the fenced commit below when work exists.
         let (due, waiting) = self.store.read(|c| {
-            let due: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM schedules WHERE state='active' AND next_due_ms<=?1 AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))
-                 OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?3 AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))
-                 OR EXISTS(SELECT 1 FROM template_instances t JOIN flows f USING(flow_id) WHERE t.expires_at<=?1 AND t.expiry_notified=0 AND f.removed=0)
-                 OR EXISTS(SELECT 1 FROM schedules s JOIN template_instances t USING(flow_id) WHERE t.expires_at<=?1 AND s.state<>'disabled')
+            let not_held = crate::agent_move::not_held("schedules.flow_id");
+            let due: bool = c.prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM schedules WHERE state='active' AND next_due_ms<=?1 AND {not_held})
+                  OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?3 AND {not_held})
                   OR EXISTS(SELECT 1 FROM template_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)
-                  OR EXISTS(SELECT 1 FROM flow_version_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)",
+                  OR EXISTS(SELECT 1 FROM flow_version_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)"
+            ))?.query_row(
                 params![
                     ctx.now_ms,
                     ctx.now_ms.saturating_sub(crate::template_events::BODY_RETENTION_MS),
@@ -465,10 +475,13 @@ impl RunAdmission {
                 ],
                 |r| r.get::<_, bool>(0),
             )?;
-            if due {
+            if due || InstanceEnds::due(&self.store, c, ctx.now_ms)? {
                 return Ok((true, 0));
             }
-            let mut fires = c.prepare("SELECT DISTINCT flow_id FROM schedule_fires WHERE flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows)")?;
+            let mut fires = c.prepare_cached(&format!(
+                "SELECT DISTINCT flow_id FROM schedule_fires WHERE {}",
+                crate::agent_move::not_held("schedule_fires.flow_id")
+            ))?;
             let mut flows = fires.query_map([], |r| r.get::<_, String>(0))?.peekable();
             if flows.peek().is_none() {
                 return Ok((false, 0));
@@ -492,7 +505,11 @@ impl RunAdmission {
             });
         }
         let report = self.batch(|tx| {
-            crate::templates::expire_schedules(tx, ctx.now_ms)?;
+            if InstanceEnds::due(&self.store, tx, ctx.now_ms)? {
+                crate::templates::expire_schedules(tx, ctx.now_ms)?;
+            } else {
+                crate::template_events::prune(tx, ctx.now_ms)?;
+            }
             let mut report = TickReport::default();
             self.admit_planned(tx, &ctx, &mut report)?;
             for flow in schedule::tick::flows_from_the_future(tx, now)? {
@@ -552,7 +569,7 @@ impl RunAdmission {
             &blocked,
             fire_error,
             |flow, trigger_id, trigger| {
-                self.current(tx, flow, trigger_id, trigger, "schedule", ctx)
+                self.current(tx, flow, trigger_id, trigger, "schedule", ctx, None)
             },
         )? {
             let fire = match outcome {
@@ -577,9 +594,10 @@ impl RunAdmission {
     /// A bounded backlog pass rechecks current approval and preserves each
     /// flow's arrival order, using the same new-path admission transaction.
     pub fn drain_event_backlog(&self, ctx: &AdmitContext) -> Result<usize> {
+        let not_held = crate::agent_move::not_held("f.flow_id");
         let pending = self.store.read(|c| {
             Ok(c.prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND (f.state='enabled' OR {ENDED}) AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows))",
+                "SELECT EXISTS(SELECT 1 FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND (f.state='enabled' OR {ENDED}) AND {not_held})",
             ))?.query_row(
                 [ctx.now_ms],
                 |r| r.get::<_, bool>(0),
@@ -597,7 +615,7 @@ impl RunAdmission {
                     "UPDATE event_receipts SET state='refused' WHERE rowid IN (
                          SELECT e.rowid FROM event_receipts e JOIN flows f USING(flow_id)
                          WHERE e.state='backlog' AND {ENDED}
-                           AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows)
+                           AND {not_held}
                          LIMIT ?2)"
                 ),
                 params![ctx.now_ms, crate::store::sqlite_integer(DRAIN_ROWS)?],
@@ -614,9 +632,9 @@ impl RunAdmission {
                 // them, because the clock can be put back between two events.
                 // The `+` keeps SQLite on the index of waiting rows instead of
                 // a walk through every receipt in rowid order.
-                let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(
-                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND f.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows) AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY +e.rowid LIMIT ?2"
-                )?.query_map(params![serde_json::json!(blocked).to_string(), crate::store::sqlite_integer(DRAIN_ROWS)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+                let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(&format!(
+                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND {not_held} AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY +e.rowid LIMIT ?2"
+                ))?.query_map(params![serde_json::json!(blocked).to_string(), crate::store::sqlite_integer(DRAIN_ROWS)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
                 let more = pending.len() == DRAIN_ROWS;
                 for (rowid, flow, encoded, first) in pending {
                     if blocked.contains(&flow) { continue; }
@@ -632,7 +650,7 @@ impl RunAdmission {
                             events::count_stale_drop(tx, &flow)?;
                             return Ok(None);
                         }
-                        self.current(tx, &flow, &notice.trigger_id(), notice.trigger()?, "event", ctx).map(Some)
+                        self.current(tx, &flow, &notice.trigger_id(), notice.trigger()?, "event", ctx, approved.as_ref()).map(Some)
                     });
                     let state = match outcome {
                         Ok(Some(Admission::Admitted { .. })) => { admitted += 1; "admitted" }

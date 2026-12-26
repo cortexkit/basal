@@ -3,6 +3,7 @@
 //! callbacks only mark a flag; successful commits wake readers after releasing
 //! the writer.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -28,6 +29,29 @@ pub(crate) const APPROVAL_TABLES: &[&str] = &[
     "instance_revocations",
 ];
 
+thread_local! {
+    /// Whether this thread is inside [`only_counting`]. SQLite calls the update
+    /// hook on the thread that runs the statement.
+    static ONLY_COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs an update of `template_instances` that changes nothing but `seq`, the
+/// number of an instance's last event. SQLite's update hook names the table
+/// and not the column, and a recurring wait counts up with every fire. No
+/// access record and no event subscription depends on the number, so such an
+/// update must not make either be read again. An update made outside this
+/// function counts as an approval change, whichever columns it sets.
+pub(crate) fn only_counting<T>(update: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ONLY_COUNTING.with(|counting| counting.set(self.0));
+        }
+    }
+    let _restore = Restore(ONLY_COUNTING.with(|counting| counting.replace(true)));
+    update()
+}
+
 #[derive(Default)]
 pub struct OverviewChanges {
     dirty: Arc<AtomicBool>,
@@ -49,7 +73,8 @@ pub struct OverviewChanges {
     pub(crate) scope: ChangeBell,
     /// Rings for the sender of catalog uses (`catalog_use.rs`).
     pub(crate) catalog_use: ChangeBell,
-    /// Moves with every write to `APPROVAL_TABLES`, committed or not.
+    /// Moves with every write to `APPROVAL_TABLES`, committed or not, except
+    /// for those in [`only_counting`].
     approvals: Arc<AtomicU64>,
 }
 
@@ -78,7 +103,10 @@ impl OverviewChanges {
         let approvals = self.approvals.clone();
         connection.update_hook(Some(move |action, database: &str, table: &str, _| {
             if database == "main" {
-                let approval = APPROVAL_TABLES.contains(&table);
+                let counting = table == "template_instances"
+                    && action == Action::SQLITE_UPDATE
+                    && ONLY_COUNTING.with(Cell::get);
+                let approval = APPROVAL_TABLES.contains(&table) && !counting;
                 if approval {
                     approvals.fetch_add(1, Ordering::Relaxed);
                 }

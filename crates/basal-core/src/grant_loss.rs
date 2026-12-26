@@ -326,7 +326,13 @@ fn record_version(
 }
 
 pub fn losses(conn: &Connection, flow_id: Option<&str>) -> Result<Vec<GrantLoss>> {
-    read_losses(conn, "?1 IS NULL OR flow_id=?1", flow_id)
+    read_losses(conn, "?1 IS NULL OR flow_id=?1", [flow_id])
+}
+
+/// The losses whose permission is still checked for. The settled ones stay
+/// stored, one for each permission a flow ever lost.
+fn polling_losses(conn: &Connection) -> Result<Vec<GrantLoss>> {
+    read_losses(conn, "state='polling'", [])
 }
 
 /// The losses that still stop a flow, for each flow in a JSON array of flow
@@ -337,17 +343,21 @@ pub fn open_losses_of(
 ) -> Result<std::collections::BTreeMap<String, Vec<GrantLoss>>> {
     let mut open = std::collections::BTreeMap::<_, Vec<_>>::new();
     let filter = "state IN ('polling','stopped') AND flow_id IN (SELECT value FROM json_each(?1))";
-    for loss in read_losses(conn, filter, Some(flows))? {
+    for loss in read_losses(conn, filter, [flows])? {
         open.entry(loss.flow_id.clone()).or_default().push(loss);
     }
     Ok(open)
 }
 
-fn read_losses(conn: &Connection, filter: &str, value: Option<&str>) -> Result<Vec<GrantLoss>> {
+fn read_losses(
+    conn: &Connection,
+    filter: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<GrantLoss>> {
     let mut stmt = conn.prepare_cached(&format!("SELECT flow_id,provider,grant_key,grant_label,echoable,run_id,version,revision,state,failures,next_poll_at,lost_at \
         FROM flow_grant_losses WHERE ({filter}) ORDER BY flow_id,provider,grant_key"))?;
     Ok(stmt
-        .query_map([value], |r| {
+        .query_map(params, |r| {
             Ok(GrantLoss {
                 flow_id: r.get(0)?,
                 provider: r.get(1)?,
@@ -482,10 +492,8 @@ impl Runtime {
     pub fn poll_lost_grants(&self) -> Result<usize> {
         let now = self.config.clock.now_ms();
         let pending = self.store().read(|c| {
-            for loss in losses(c, None)? {
-                if loss.state == "polling"
-                    && (!eligible(c, &loss)? || (loss.echoable && loss.next_poll_at_ms <= now))
-                {
+            for loss in polling_losses(c)? {
+                if !eligible(c, &loss)? || (loss.echoable && loss.next_poll_at_ms <= now) {
                     return Ok(true);
                 }
             }
@@ -496,8 +504,7 @@ impl Runtime {
         }
         let due = self.store().write(|tx| {
             let mut due = Vec::new();
-            for loss in losses(tx, None)? {
-                if loss.state != "polling" { continue; }
+            for loss in polling_losses(tx)? {
                 if !eligible(tx, &loss)? {
                     tx.execute("UPDATE flow_grant_losses SET state='cleared',revision=revision+1 WHERE flow_id=?1 AND provider=?2 AND grant_key=?3", params![loss.flow_id,loss.provider,loss.grant])?;
                     crate::decisions::close_stale_grants(tx, &loss.flow_id, now)?;
@@ -566,5 +573,37 @@ impl Runtime {
             )
             .unwrap_or(false);
         Ok(restored.then_some(serving))
+    }
+}
+
+#[cfg(test)]
+mod polling_tests {
+    use super::*;
+
+    #[test]
+    fn polling_losses_are_exactly_the_polled_ones_of_all() {
+        let conn = crate::runtime_authorization_regressions::connection();
+        conn.execute(
+            "INSERT INTO flows(flow_id,created_at) VALUES('b',0),('a',0)",
+            [],
+        )
+        .unwrap();
+        for flow in ["b", "a"] {
+            for state in ["polling", "stopped", "restored", "cleared"] {
+                for echoable in [true, false] {
+                    conn.execute(
+                        "INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at)
+                         VALUES(?1,'plexus',?2,'label',?3,'run',1,?4,5,1)",
+                        params![flow, format!("{state}-{echoable}"), echoable, state],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let mut all = losses(&conn, None).unwrap();
+        assert_eq!(all.len(), 16);
+        all.retain(|loss| loss.state == "polling");
+        assert_eq!(all.len(), 4);
+        assert_eq!(polling_losses(&conn).unwrap(), all);
     }
 }

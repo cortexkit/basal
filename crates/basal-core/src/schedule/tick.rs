@@ -249,7 +249,7 @@ pub fn due_flows(c: &rusqlite::Connection, now: Timestamp) -> Result<Vec<String>
     let mut stmt = c.prepare(&format!(
         "SELECT flow_id FROM schedules WHERE state = 'active' AND next_due_ms IS NOT NULL \
          AND next_due_ms <= ?1 AND {} ORDER BY next_due_ms, flow_id",
-        crate::agent_move::NOT_HELD
+        crate::agent_move::not_held("schedules.flow_id")
     ))?;
     let ids = stmt
         .query_map([to_ms(now)], |r| r.get::<_, String>(0))?
@@ -267,7 +267,7 @@ pub(crate) fn flows_from_the_future(
     let mut stmt = c.prepare(&format!(
         "SELECT flow_id FROM schedules WHERE state = 'active' AND updated_at > ?2 \
          AND (next_due_ms IS NULL OR next_due_ms > ?1) AND {} ORDER BY flow_id",
-        crate::agent_move::NOT_HELD
+        crate::agent_move::not_held("schedules.flow_id")
     ))?;
     let now = to_ms(now);
     let ids = stmt

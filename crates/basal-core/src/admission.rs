@@ -124,77 +124,83 @@ pub(crate) struct Grant {
     pub(crate) state_epoch: u32,
 }
 
-fn approved_deadline(text: &str, default_ms: i64) -> Result<i64> {
-    type Cache = std::collections::VecDeque<(String, i64, i64)>;
+/// What admission takes from an approved manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Terms {
+    deadline_ms: i64,
+    state_epoch: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often admission parsed a manifest.
+    pub(crate) static MANIFEST_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn approved_terms(text: &str, default_deadline_ms: i64) -> Result<Terms> {
+    // The exact manifest and the default deadline it was read with.
+    type Cache = std::collections::VecDeque<((String, i64), Terms)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if let Some((_, _, deadline)) = cache
+    if let Some((_, terms)) = cache
         .iter()
-        .find(|(manifest, default, _)| manifest == text && *default == default_ms)
+        .find(|((manifest, default), _)| manifest == text && *default == default_deadline_ms)
     {
-        return Ok(*deadline);
+        return Ok(*terms);
     }
+    #[cfg(test)]
+    MANIFEST_PARSES.with(|parses| parses.set(parses.get() + 1));
     let manifest = Manifest::parse_stored(text)
         .map_err(|e| CoreError::Corrupt(format!("approved manifest: {e}")))?;
-    let deadline = manifest.deadline_ms(default_ms);
+    let terms = Terms {
+        deadline_ms: manifest.deadline_ms(default_deadline_ms),
+        state_epoch: manifest.state_epoch,
+    };
     // Exact bytes validated by this process need not be decoded and checked
     // again on every trigger. Invalid bytes never enter the bounded cache.
     const MAX_VALIDATED_MANIFESTS: usize = 64;
     if cache.len() == MAX_VALIDATED_MANIFESTS {
         cache.pop_front();
     }
-    cache.push_back((text.to_owned(), default_ms, deadline));
-    Ok(deadline)
+    cache.push_back(((text.to_owned(), default_deadline_ms), terms));
+    Ok(terms)
 }
 
-/// Both storage models share approval and rate policy; adapters select the
-/// slot lookup and the admission counter's owner-notice storage.
+/// Whether a trigger of `flow` may be admitted now, under `approved`: the flow's
+/// approval as read in this transaction, or `None` if it has none. The callers
+/// select the slot lookup and how the admission is counted.
 pub(crate) fn gate_with_slots(
     tx: &Transaction,
-    spec: &TriggerSpec,
+    flow: &str,
+    approved: Option<&install::Approved>,
     ctx: &AdmitContext,
-    supplied: Option<&install::Approved>,
     holds_slot: impl FnOnce() -> Result<bool>,
     count_admission: impl FnOnce() -> Result<Take>,
 ) -> Result<std::result::Result<Grant, Admission>> {
     if draining(tx)? {
         return Ok(Err(Admission::Draining));
     }
-    if crate::agent_move::flow_held(tx, &spec.flow_id)? {
+    if crate::agent_move::flow_held(tx, flow)? {
         return Ok(Err(Admission::Frozen));
     }
-    if crate::packages::removed(tx, &spec.flow_id)?
-        || crate::templates::expired(tx, &spec.flow_id, ctx.now_ms)?
-    {
+    if crate::packages::removed(tx, flow)? || crate::templates::expired(tx, flow, ctx.now_ms)? {
         return Ok(Err(Admission::NotApproved));
     }
-    match install::flow(tx, &spec.flow_id)? {
+    match install::flow(tx, flow)? {
         None => return Ok(Err(Admission::NotApproved)),
         Some(flow) if !flow.enabled => return Ok(Err(Admission::Disabled)),
         Some(_) => {}
     }
-    let loaded;
-    let approved = match supplied {
-        Some(approved) => approved,
-        None => {
-            loaded = install::approved(tx, &spec.flow_id)?;
-            let Some(approved) = loaded.as_ref() else {
-                return Ok(Err(Admission::NotApproved));
-            };
-            approved
-        }
-    };
-    if approved.code_hash != code_hash(&spec.script, &spec.manifest) {
+    // The stored code must still be the code that was approved.
+    let Some(approved) = approved.filter(|a| a.code_hash == code_hash(&a.script, &a.manifest))
+    else {
         return Ok(Err(Admission::NotApproved));
-    }
-    let deadline_ms = approved_deadline(&spec.manifest, ctx.default_deadline_ms)?;
-    let epoch = Manifest::parse_stored(&spec.manifest)
-        .map_err(|e| CoreError::Corrupt(e.to_string()))?
-        .state_epoch;
-    if !crate::state_epoch::matches(tx, &spec.flow_id, epoch)? && holds_slot()? {
+    };
+    let terms = approved_terms(&approved.manifest, ctx.default_deadline_ms)?;
+    if !crate::state_epoch::matches(tx, flow, terms.state_epoch)? && holds_slot()? {
         return Ok(Err(Admission::StateBusy));
     }
     if let Take::Refused { .. } = count_admission()? {
@@ -202,9 +208,9 @@ pub(crate) fn gate_with_slots(
     }
     Ok(Ok(Grant {
         version: approved.version,
-        deadline_ms,
+        deadline_ms: terms.deadline_ms,
         code_hash: approved.code_hash,
-        state_epoch: epoch,
+        state_epoch: terms.state_epoch,
     }))
 }
 
@@ -215,4 +221,43 @@ pub fn set_draining(tx: &Transaction, on: bool) -> Result<()> {
         [if on { "1" } else { "0" }],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_terms_belong_to_the_exact_manifest_and_default_deadline() {
+        let manifest = |epoch: u32, deadline: Option<&str>| {
+            let mut manifest = serde_json::json!({"id":"terms","version":1,
+                "purpose":"Tests what admission keeps.",
+                "explanation":"Exercises the terms that admission keeps, without any effect.",
+                "trigger":{"schedule":{"interval":"1h"}},"state_epoch":epoch});
+            if let Some(deadline) = deadline {
+                manifest["deadline"] = serde_json::json!(deadline);
+            }
+            manifest.to_string()
+        };
+        let terms = |text: &str, default| {
+            let terms = approved_terms(text, default).unwrap();
+            (terms.deadline_ms, terms.state_epoch)
+        };
+        let parses = || MANIFEST_PARSES.with(|parses| parses.get());
+        let (first, second, own) = (
+            manifest(1, None),
+            manifest(2, None),
+            manifest(2, Some("2m")),
+        );
+        let before = parses();
+        for _ in 0..4 {
+            assert_eq!(terms(&first, 5_000), (5_000, 1));
+            assert_eq!(terms(&first, 6_000), (6_000, 1));
+            assert_eq!(terms(&second, 5_000), (5_000, 2));
+            assert_eq!(terms(&own, 5_000), (120_000, 2));
+        }
+        // Usually four. Other tests share the cache and can push entries out.
+        assert!(parses() - before < 16);
+        assert!(approved_terms("{", 5_000).is_err());
+    }
 }

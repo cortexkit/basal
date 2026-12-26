@@ -55,10 +55,7 @@ impl EnableRefusal {
 /// columns of `flows`. They are part of that query, so reading many flows
 /// takes no query per flow.
 pub fn columns() -> String {
-    // Hardly any computer has an agent that left, and finding such an agent's
-    // flows reads them all, so look first whether there is one.
-    let away = "EXISTS(SELECT 1 FROM agent_move_holds WHERE kind<>'frozen')
-         AND f.flow_id IN (SELECT flow_id FROM agent_move_held_flows WHERE kind<>'frozen')";
+    let away = crate::agent_move::held("f.flow_id", "hold.kind<>'frozen'");
     format!(
         "f.state='enabled',f.approved_version IS NOT NULL,f.removed,f.removed_by,
          COALESCE(f.agent_retirement,CASE WHEN f.disabled_reason='agent_retired' THEN '{{}}' END),

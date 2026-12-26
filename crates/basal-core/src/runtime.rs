@@ -454,13 +454,21 @@ impl Runtime {
         // so no version bump is needed and older builds can still open the store.
         // outbox_waiting holds only rows still waiting, for the queries that run
         // on every engine pass; published bus events stay in the table for 30
-        // days and would otherwise be read each time.
+        // days and would otherwise be read each time. The three below it answer
+        // questions of every engine pass too: whether the clock was put back
+        // behind a schedule's last change, whether a sent event is old enough to
+        // delete, and which lost permissions are still checked.
         store.write(|tx| {
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS run_history_flow_ended
                  ON run_history(flow_id, ended_at DESC, admit_seq DESC, run_id DESC);
                  CREATE INDEX IF NOT EXISTS outbox_waiting ON outbox(kind, seq)
-                 WHERE delivered_at IS NULL AND bus_published_at IS NULL;",
+                 WHERE delivered_at IS NULL AND bus_published_at IS NULL;
+                 CREATE INDEX IF NOT EXISTS schedules_updated ON schedules(state, updated_at);
+                 CREATE INDEX IF NOT EXISTS template_event_published
+                 ON template_event_outbox(published_at) WHERE published_at IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS flow_grant_losses_polling
+                 ON flow_grant_losses(flow_id, provider, grant_key) WHERE state='polling';",
             )?;
             // Earlier builds kept the input of settled flow model calls. The
             // limit keeps a start short; later starts clear what is left.
@@ -1110,10 +1118,13 @@ impl Runtime {
     pub fn run_ages(&self) -> Result<crate::ops::RunAges> {
         let now = self.config.clock.now_ms();
 
-        let runs = self.log_live_runs()?;
+        let reports = self.live_reports(None);
+        let runs = self
+            .store()
+            .read(|c| crate::run_readers::reported_runs(c, reports, None))?;
         let oldest = |state| {
             runs.iter()
-                .filter(|r| r.state == state)
+                .filter(|r| r.report.state == state)
                 .map(|r| now.saturating_sub(r.admitted_at).max(0))
                 .max()
         };
@@ -1126,12 +1137,30 @@ impl Runtime {
 
     /// Every flow's health, on the runtime's clock.
     pub fn flow_health(&self) -> Result<Vec<crate::ops::FlowHealth>> {
-        let now = self.config.clock.now_ms();
+        self.health_of(None)
+    }
 
-        let runs = self.log_live_runs()?;
-        let states = self.log_states();
-        self.store()
-            .read(|c| crate::ops::flow_health_staged(c, now, &runs, &states))
+    /// The health of the flows with these ids, in the order of their ids. A
+    /// flow that is not stored is left out.
+    pub fn flow_health_of(&self, flows: &[String]) -> Result<Vec<crate::ops::FlowHealth>> {
+        self.health_of(Some(flows))
+    }
+
+    fn health_of(&self, flows: Option<&[String]>) -> Result<Vec<crate::ops::FlowHealth>> {
+        let now = self.config.clock.now_ms();
+        let reports = self.live_reports(flows);
+        let flows = flows.map(|flows| serde_json::json!(flows).to_string());
+        let flows = flows.as_deref();
+        self.store().read(|c| {
+            let runs = crate::run_readers::reported_runs(c, reports, flows)?;
+            crate::ops::flow_health(c, now, flows, runs)
+        })
+    }
+
+    /// The failures of every flow that can run or that the runtime stopped, for
+    /// a caller that needs nothing else of their health.
+    pub fn flow_failures(&self) -> Result<Vec<crate::ops::FlowFailures>> {
+        self.store().read(crate::ops::flow_failures)
     }
 
     /// Pending runs no earlier run of their flow holds back, as (run,

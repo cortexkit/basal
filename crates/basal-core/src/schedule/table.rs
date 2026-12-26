@@ -9,6 +9,8 @@
 //! install path calls them in the transactions that approve, disable and
 //! enable the flow.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -96,6 +98,16 @@ impl ScheduleRow {
         cache.push_back((self.spec.clone(), compiled.clone()));
         Ok(compiled)
     }
+}
+
+/// How many schedules this process has started, in any store. A schedule can
+/// start without a write to its flow, and SQLite's update hook is silent for a
+/// `WITHOUT ROWID` table like this one, so whoever keeps something that depends
+/// on which schedules run compares this number.
+static STARTED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn started() -> u64 {
+    STARTED.load(Ordering::Relaxed)
 }
 
 /// What an approval did.
@@ -270,6 +282,7 @@ fn approve_inner(
                 to_ms(now)
             ],
         )?;
+        STARTED.fetch_add(1, Ordering::Relaxed);
         return Ok(Approval::Created);
     };
 
@@ -357,6 +370,7 @@ pub fn enable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
             to_ms(now)
         ],
     )?;
+    STARTED.fetch_add(1, Ordering::Relaxed);
     Ok(true)
 }
 

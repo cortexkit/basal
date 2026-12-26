@@ -3,7 +3,7 @@
 use basal_host::install_settings::{
     DaemonInstallSettings, InstallMode, InstallSettings, WorkspaceAuthority, WorkspaceCheck,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -193,21 +193,6 @@ impl PolicyIntake {
     }
 }
 
-pub fn approval(conn: &Connection, flow_id: &str, version: Option<u32>) -> Result<Option<Value>> {
-    let Some(version) = version else {
-        return Ok(None);
-    };
-    let (kind, rule) = conn
-        .query_row(
-            "SELECT approval_kind, approval_rule FROM installs WHERE flow_id=?1 AND version=?2",
-            params![flow_id, version],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .unwrap_or_default();
-    Ok(Some(approval_view(kind, rule)))
-}
-
 /// An approved version's stored approval as replies show it.
 pub fn approval_view(kind: Option<String>, rule: Option<String>) -> Value {
     match kind.as_deref() {
@@ -216,13 +201,6 @@ pub fn approval_view(kind: Option<String>, rule: Option<String>) -> Value {
         Some("import") => json!({"kind":"import"}),
         _ => json!({"kind":"unknown"}),
     }
-}
-
-pub fn check_errors(conn: &Connection, flow_id: &str) -> Result<Vec<Value>> {
-    let flows = json!([flow_id]).to_string();
-    Ok(check_errors_of(conn, &flows)?
-        .remove(flow_id)
-        .unwrap_or_default())
 }
 
 /// The check errors of each flow in a JSON array of flow ids. A flow without

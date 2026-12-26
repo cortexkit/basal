@@ -26,8 +26,12 @@ const OBLIGATIONS: &str = "EXISTS (SELECT 1 FROM obligations o WHERE o.run_id=r.
 // A frozen or archived agent's flows are compared with the copy that was made of
 // them, and a run missing here would count as a local change that stops the
 // agent from being restored. An agent that moved away needs no such care.
-const NOT_KEPT_FOR_A_CUT: &str =
-    "r.flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows WHERE kind<>'moved')";
+fn not_kept_for_a_cut() -> String {
+    format!(
+        "NOT {}",
+        crate::agent_move::held("r.flow_id", "hold.kind<>'moved'")
+    )
+}
 
 const HISTORY_PREDICATES: &[(&str, &str)] = &[
     (
@@ -74,8 +78,9 @@ fn candidates_sql(unsettled: bool) -> String {
     let predicate = if unsettled { "" } else { "NOT" };
     format!(
         "SELECT r.ended_at,r.run_id FROM run_history r INDEXED BY run_history_retention
-         WHERE (r.ended_at,r.run_id)>(?1,?2) AND r.ended_at<=?3 AND {NOT_KEPT_FOR_A_CUT} AND {predicate} ({OBLIGATIONS})
-         ORDER BY r.ended_at,r.run_id LIMIT {BATCH}"
+         WHERE (r.ended_at,r.run_id)>(?1,?2) AND r.ended_at<=?3 AND {} AND {predicate} ({OBLIGATIONS})
+         ORDER BY r.ended_at,r.run_id LIMIT {BATCH}",
+        not_kept_for_a_cut()
     )
 }
 
@@ -213,7 +218,7 @@ fn prune_in(tx: &Transaction<'_>, cutoff: i64, now: i64, run_id: &str) -> Result
     // rechecked in the chunk's transaction, including runs changed after the
     // candidate scan.
     let candidate = tx.query_row(
-        &format!("SELECT r.flow_id,r.trigger_id,({OBLIGATIONS}),i.snapshot_id FROM run_history r JOIN run_identities i USING(run_id) WHERE r.ended_at<=?1 AND r.run_id=?2 AND {NOT_KEPT_FOR_A_CUT}"),
+        &format!("SELECT r.flow_id,r.trigger_id,({OBLIGATIONS}),i.snapshot_id FROM run_history r JOIN run_identities i USING(run_id) WHERE r.ended_at<=?1 AND r.run_id=?2 AND {}", not_kept_for_a_cut()),
         params![cutoff, run_id],
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,i64>(3)?)),
     ).optional()?;

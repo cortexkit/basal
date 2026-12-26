@@ -318,7 +318,7 @@ fn a_cleanup_in_batches_deletes_what_one_look_at_all_runs_finds() {
     let every_due_run = || -> Vec<String> {
         f.store
             .read(|c| {
-                Ok(c.prepare(&format!("SELECT r.run_id FROM run_history r WHERE r.ended_at<=1000 AND {NOT_KEPT_FOR_A_CUT} AND NOT ({OBLIGATIONS}) ORDER BY +r.run_id"))?
+                Ok(c.prepare(&format!("SELECT r.run_id FROM run_history r WHERE r.ended_at<=1000 AND {} AND NOT ({OBLIGATIONS}) ORDER BY +r.run_id", not_kept_for_a_cut()))?
                     .query_map([], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?)
             })

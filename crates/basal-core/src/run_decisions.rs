@@ -17,12 +17,12 @@ use crate::{
     reconcile::Resolution,
     run_driver::{Terminal, TerminalEffects},
     run_host::RecoveredHosts,
-    run_records::{Arrival, ArrivalDurability, Body, State, Usage},
+    run_records::{Arrival, ArrivalDurability, Body, Records, State, Usage},
     run_store::{CloseDriver, TerminalWrite},
     run_store_sql::{self as sql, Receipt, SettleResult},
 };
 use basal_host::{DecisionAnswer, DecisionContext, DecisionKind, DecisionPath};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -32,12 +32,88 @@ pub(crate) struct CloseServices {
     effects: Arc<dyn TerminalEffects>,
 }
 
-#[derive(Clone)]
+/// What the cards need of a live run, copied under its actor. The calls
+/// themselves, with their requests and results, are not copied.
 struct Snapshot {
     id: String,
-    state: State,
     generation: u64,
     revision: crate::run_log::Lsn,
+    /// The calls whose outcome is unknown.
+    unresolved: Vec<Unresolved>,
+    /// The recorded answers of cards, other than cancellations.
+    answers: Vec<CardAnswer>,
+}
+
+struct Unresolved {
+    position: u64,
+    attempts: u64,
+    idempotency_key: Option<String>,
+    op: String,
+    args_digest: String,
+    reason: basal_host::UnknownReason,
+}
+
+struct CardAnswer {
+    position: u64,
+    attempts: u64,
+    choice: String,
+    elicitation_id: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many live runs were looked at.
+    pub(crate) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Snapshot {
+    /// `None` for a run that is closing.
+    fn of(run: &Arc<crate::run_store::Run<Records>>) -> Result<Option<Self>> {
+        #[cfg(test)]
+        LOOKS.with(|looks| looks.set(looks.get() + 1));
+        let Ok(entrant) = run.enter() else {
+            return Ok(None);
+        };
+        entrant
+            .inspect(|generation, records| {
+                let calls = || records.state().calls.values();
+                Ok(Self {
+                    id: records.run_id().into(),
+                    generation,
+                    revision: records.revision(),
+                    unresolved: calls()
+                        .filter(|call| call.unknown.is_some() && call.arrival.is_none())
+                        .filter_map(|call| {
+                            let intent = call.intent.as_ref()?;
+                            Some(Unresolved {
+                                position: call.identity.position,
+                                attempts: intent.attempts,
+                                idempotency_key: intent.idempotency_key.clone(),
+                                op: basal_host::op_label(&call.identity.kind),
+                                args_digest: crate::ids::hex(&call.identity.args_digest.0),
+                                reason: crate::run_records::stored_unknown_reason(
+                                    call.unknown.as_deref(),
+                                ),
+                            })
+                        })
+                        .collect(),
+                    answers: calls()
+                        .flat_map(|call| {
+                            call.resolutions
+                                .iter()
+                                .filter(|r| r.choice != "cancel" && !r.elicitation_id.is_empty())
+                                .map(|r| CardAnswer {
+                                    position: call.identity.position,
+                                    attempts: r.attempts,
+                                    choice: r.choice.clone(),
+                                    elicitation_id: r.elicitation_id.clone(),
+                                })
+                        })
+                        .collect(),
+                })
+            })
+            .map(Some)
+    }
 }
 
 impl RecoveredHosts {
@@ -50,57 +126,58 @@ impl RecoveredHosts {
         effects: Arc<dyn TerminalEffects>,
     ) -> Result<()> {
         *self.decisions.lock().unwrap() = Some(CloseServices { driver, effects });
-        for snapshot in self.decision_snapshots()? {
-            let calls = crate::undecided::unknown_calls(&snapshot.state);
-            if let Some(run) = self.registry().get(&snapshot.id)
-                && self
-                    .store
-                    .read(|c| crate::undecided::due(c, run.flow(), &snapshot.id, &calls))?
-                    .is_some_and(|due| due.recorded)
+        for run in self.registry().snapshot() {
+            // The entrant must be gone before the run can be closed below.
+            let (calls, cancelled) = {
+                let Ok(entrant) = run.enter() else {
+                    continue;
+                };
+                entrant.inspect(|_, records| {
+                    let cancelled = records.state().calls.values().find_map(|call| {
+                        let last = call.resolutions.last()?;
+                        (last.choice == "cancel").then_some((last.position, last.attempts))
+                    });
+                    Ok((crate::undecided::unknown_calls(records.state()), cancelled))
+                })?
+            };
+            let id = run.id();
+            if self
+                .store
+                .read(|c| crate::undecided::due(c, run.flow(), id, &calls))?
+                .is_some_and(|due| due.recorded)
             {
                 // Nobody decided about this run. The engine's first pass ends
                 // it, when it can ask whether the owner's notice can be sent.
                 continue;
             }
-            for call in snapshot.state.calls.values() {
-                if let Some(resolution) = call.resolutions.last()
-                    && resolution.choice == "cancel"
-                {
-                    let card = self.store.read(decisions::all)?.into_iter().find(|c| {
-                        c.state == CardState::Open
-                            && c.run_id.as_deref() == Some(&snapshot.id)
-                            && c.position == Some(resolution.position)
-                            && c.instance == resolution.attempts
+            if let Some((position, attempts)) = cancelled {
+                let card = self
+                    .store
+                    .read(decisions::open_cards)?
+                    .into_iter()
+                    .find(|c| {
+                        c.run_id.as_deref() == Some(id)
+                            && c.position == Some(position)
+                            && c.instance == attempts
                     });
-                    self.finish_cancel(
-                        &snapshot.id,
-                        resolution.position,
-                        card.as_ref(),
-                        decisions::OPERATOR_ACTOR,
-                        self.clock.now_ms(),
-                    )?;
-                    break;
-                }
+                self.finish_cancel(
+                    id,
+                    position,
+                    card.as_ref(),
+                    decisions::OPERATOR_ACTOR,
+                    self.clock.now_ms(),
+                )?;
             }
         }
         Ok(())
     }
 
     fn decision_snapshots(&self) -> Result<Vec<Snapshot>> {
-        let mut snapshots = Vec::new();
-        for run in self.registry().snapshot() {
-            if let Ok(entrant) = run.enter() {
-                snapshots.push(entrant.inspect(|generation, r| {
-                    Ok(Snapshot {
-                        id: r.run_id().into(),
-                        state: r.state().clone(),
-                        generation,
-                        revision: r.revision(),
-                    })
-                })?);
-            }
-        }
-        Ok(snapshots)
+        self.registry()
+            .snapshot()
+            .iter()
+            .filter_map(|run| Snapshot::of(run).transpose())
+            .collect()
     }
 
     pub fn decisions_due(&self, now: i64) -> Result<Vec<DecisionRecord>> {
@@ -127,7 +204,7 @@ impl RecoveredHosts {
                 changed |= refresh(c, snapshot, now, false)?;
             }
             changed |= refresh_closed(c, now, false)?;
-            let cards = decisions::all(c)?;
+            let cards = decisions::open_cards(c)?;
             changed |= cards
                 .iter()
                 .any(|card| recovered_resolution(card, &before).is_some());
@@ -139,7 +216,7 @@ impl RecoveredHosts {
                     refresh(tx, snapshot, now, true)?;
                 }
                 refresh_closed(tx, now, true)?;
-                let cards = decisions::all(tx)?;
+                let cards = decisions::open_cards(tx)?;
                 // A synced resolution can outlive the card commit. Finish that
                 // commit on recovery rather than asking the operator a second time.
                 for card in &cards {
@@ -147,16 +224,27 @@ impl RecoveredHosts {
                         cas(tx, card, CardState::Applied, Some(choice), now)?;
                     }
                 }
-                decisions::all(tx)
+                decisions::open_cards(tx)
             })?
         } else {
             cards
         };
-        let candidates = cards.into_iter().filter(|c| {
-            c.state == CardState::Open && c.raised_revision.is_none_or(|r| r < c.revision)
-        });
+        let candidates: Vec<_> = cards
+            .into_iter()
+            .filter(|c| c.raised_revision.is_none_or(|r| r < c.revision))
+            .collect();
         after_transaction();
-        let after = self.decision_snapshots()?;
+        // Only the runs a card is about to be raised for are looked at again.
+        let subjects: std::collections::BTreeSet<_> = candidates
+            .iter()
+            .filter(|card| card.kind == DecisionKind::Reconcile)
+            .filter_map(|card| card.run_id.as_deref())
+            .collect();
+        let after = subjects
+            .into_iter()
+            .filter_map(|id| self.registry().get(id))
+            .filter_map(|run| Snapshot::of(&run).transpose())
+            .collect::<Result<Vec<_>>>()?;
         let mut due = Vec::new();
         for card in candidates {
             if card.kind == DecisionKind::Reconcile {
@@ -698,15 +786,10 @@ impl RecoveredHosts {
 }
 
 fn stands(snapshot: &Snapshot, card: &DecisionRecord) -> bool {
-    card.position
-        .and_then(|p| snapshot.state.calls.get(&p))
-        .is_some_and(|c| {
-            c.unknown.is_some()
-                && c.arrival.is_none()
-                && c.intent
-                    .as_ref()
-                    .is_some_and(|i| i.attempts == card.instance)
-        })
+    snapshot
+        .unresolved
+        .iter()
+        .any(|call| card.position == Some(call.position) && card.instance == call.attempts)
 }
 fn closed_stands(conn: &rusqlite::Connection, card: &DecisionRecord) -> Result<bool> {
     let (Some(id), Some(position)) = (&card.run_id, card.position) else {
@@ -736,62 +819,52 @@ fn recovered_resolution<'a>(card: &DecisionRecord, snapshots: &'a [Snapshot]) ->
     let snapshot = snapshots
         .iter()
         .find(|s| Some(&s.id) == card.run_id.as_ref())?;
-    let call = card.position.and_then(|p| snapshot.state.calls.get(&p))?;
-    call.resolutions
+    snapshot
+        .answers
         .iter()
-        .find(|r| {
-            r.attempts == card.instance
-                && r.choice != "cancel"
-                && !r.elicitation_id.is_empty()
+        .find(|answer| {
+            card.position == Some(answer.position)
+                && card.instance == answer.attempts
                 && card
                     .elicitation_id
                     .as_ref()
-                    .is_none_or(|id| id == &r.elicitation_id)
+                    .is_none_or(|id| *id == answer.elicitation_id)
         })
-        .map(|r| r.choice.as_str())
+        .map(|answer| answer.choice.as_str())
 }
 
 fn refresh(tx: &Connection, snapshot: &Snapshot, now: i64, apply: bool) -> Result<bool> {
-    let Some(live) = sql::live(tx, &snapshot.id)? else {
+    if snapshot.unresolved.is_empty() {
+        return Ok(false);
+    }
+    let live: Option<(String, u32, i64)> = tx
+        .prepare_cached("SELECT flow_id,flow_version,admitted_at FROM live_runs WHERE run_id=?1")?
+        .query_row([&snapshot.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((flow_id, flow_version, admitted_at)) = live else {
         return Ok(false);
     };
     let mut changed = false;
-    for call in snapshot
-        .state
-        .calls
-        .values()
-        .filter(|c| c.unknown.is_some() && c.arrival.is_none())
-    {
-        let Some(intent) = &call.intent else {
-            continue;
-        };
-        let reason = crate::run_records::stored_unknown_reason(call.unknown.as_deref());
+    for call in &snapshot.unresolved {
         let context = DecisionContext::Reconcile {
             run_id: snapshot.id.clone(),
-            run_admitted_at_ms: live.admitted_at,
+            run_admitted_at_ms: admitted_at,
             step: None,
-            call_key: intent.idempotency_key.clone().unwrap_or_default(),
-            op: basal_host::op_label(&call.identity.kind),
-            attempts: u32::try_from(intent.attempts).unwrap_or(u32::MAX),
-            unknown_reason: reason,
+            call_key: call.idempotency_key.clone().unwrap_or_default(),
+            op: call.op.clone(),
+            attempts: u32::try_from(call.attempts).unwrap_or(u32::MAX),
+            unknown_reason: call.reason,
         };
         let mut body = decisions::context_json(&context);
-        body["args_digest"] = json!(
-            call.identity
-                .args_digest
-                .0
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        body["args_digest"] = json!(call.args_digest);
         changed |= upsert(
             tx,
-            &live.flow_id,
-            live.flow_version,
+            &flow_id,
+            flow_version,
             &snapshot.id,
-            call.identity.position,
-            intent.attempts,
-            intent.idempotency_key.as_deref(),
+            call.position,
+            call.attempts,
+            call.idempotency_key.as_deref(),
             body,
             now,
             apply,
