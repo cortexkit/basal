@@ -67,7 +67,22 @@ fn id(reply: &Value) -> &str {
     reply["flow_id"].as_str().unwrap()
 }
 
-fn body_bytes(f: &Fixture, flow_id: &str, seq: i64, event: &str) -> String {
+/// The body of an instance's nth event, counted from 1. The event's number
+/// itself follows the time of day.
+fn body_bytes(f: &Fixture, flow_id: &str, nth: i64, event: &str) -> String {
+    let seq: i64 = f
+        .module
+        .rt
+        .store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT seq FROM template_event_outbox WHERE flow_id=?1
+                 ORDER BY seq LIMIT 1 OFFSET ?2",
+                rusqlite::params![flow_id, nth - 1],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     let reply = f
         .module
         .handle(
@@ -81,8 +96,8 @@ fn body_bytes(f: &Fixture, flow_id: &str, seq: i64, event: &str) -> String {
     body.to_owned()
 }
 
-fn body(f: &Fixture, flow_id: &str, seq: i64, event: &str) -> Value {
-    let body: Value = serde_json::from_str(&body_bytes(f, flow_id, seq, event)).unwrap();
+fn body(f: &Fixture, flow_id: &str, nth: i64, event: &str) -> Value {
+    let body: Value = serde_json::from_str(&body_bytes(f, flow_id, nth, event)).unwrap();
     assert!(body.get("next_fire_at_ms").is_some());
     assert!(body["fire_is_due"].is_boolean());
     body
@@ -290,7 +305,7 @@ fn next_fire_at_remind_at_reply_created_live_and_vectors_agree() {
     assert_eq!(
         old_created,
         json!({"flow_id":id(&reply),"template":"remind-at","version":6,"agent_id":OWNER,
-            "expires_at":T0+86_400_000,"seq":1})
+            "expires_at":T0+86_400_000,"seq":T0})
     );
 
     // Preserve the real handlers' canonical JSON bytes, with one file newline.
@@ -357,13 +372,13 @@ fn next_fire_at_waitable_interval_reschedules_once_per_advance() {
             .collect();
         assert_eq!(rescheduled.len(), advance as usize);
         let event = rescheduled.last().unwrap();
-        assert_eq!(event.seq, advance + 1);
-        let snapshot = body(&f, id(&first), event.seq, "flow_instance_rescheduled");
+        assert_eq!(event.seq, T0 + advance * 60_000);
+        let snapshot = body(&f, id(&first), advance + 1, "flow_instance_rescheduled");
         assert_eq!(
             snapshot,
             json!({
                 "flow_id":id(&first),"template":"watch","version":1,"agent_id":OWNER,
-                "expires_at":T0+3_600_000,"seq":advance+1,
+                "expires_at":T0+3_600_000,"seq":T0+advance*60_000,
                 "next_fire_at_ms":T0+(advance+1)*60_000,"fire_is_due":false
             })
         );
@@ -388,7 +403,7 @@ fn next_fire_at_without_wait_grant_emits_no_rescheduled_event() {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_name, "flow_instance_created");
         assert_eq!(events[0].flow_id, id(&first));
-        assert_eq!(live(&f)["seq"], 1);
+        assert_eq!(live(&f)["seq"], T0);
     }
 }
 
@@ -458,7 +473,7 @@ fn next_fire_at_unchanged_outbox_snapshot_is_not_rescheduled_again() {
     scheduler.tick().unwrap();
     assert_eq!(
         body(&f, id(&first), 2, "flow_instance_rescheduled")["seq"],
-        2
+        T0 + 60_000
     );
     // Replaying an old due time must not reannounce an already queued snapshot.
     f.module
@@ -474,7 +489,7 @@ fn next_fire_at_unchanged_outbox_snapshot_is_not_rescheduled_again() {
         .unwrap();
     scheduler.tick().unwrap();
     assert_eq!(f.module.rt.pending_template_events(32).unwrap().len(), 2);
-    assert_eq!(live(&f)["seq"], 2);
+    assert_eq!(live(&f)["seq"], T0 + 60_000);
 }
 
 #[test]
@@ -668,7 +683,7 @@ fn next_fire_at_one_shot_consumed_or_revoked_is_null() {
             assert_eq!(
                 live(&f),
                 json!({"flow_id":id(&first),"template":"remind-at","version":7,"agent_id":OWNER,
-                    "expires_at":first["expires_at"],"params":first["params"],"seq":1,
+                    "expires_at":first["expires_at"],"params":first["params"],"seq":T0,
                     "next_fire_at_ms":null,"fire_is_due":true})
             );
         }

@@ -365,7 +365,7 @@ Caller: prefrontal only; anyone else is refused with `not_permitted`. Request `{
 ```json
 {"instances": [{"flow_id": "string", "template": "string", "version": 1,
                 "agent_id": "string", "params": {},
-                "expires_at": 1793001600000, "seq": 3}]}
+                "expires_at": 1793001600000, "seq": 1792998000000}]}
 ```
 
 It lists every template instance that hasn't ended, including expired ones that haven't been ended, with each instance's current `seq` (see the events below).
@@ -457,7 +457,7 @@ The retrievable body is the JSON object:
 
 ```json
 {"flow_id": "string", "template": "string", "version": 1, "agent_id": "string",
- "expires_at": 1793001600000, "seq": 3}
+ "expires_at": 1793001600000, "seq": 1792998000000}
 ```
 
 `flow_instance_expired` also includes `params`, the instance's canonical parameter object, so core can tell the instance's owning agent which watch parameters have expired.
@@ -474,7 +474,7 @@ Changes, sequence increments and immutable event bodies commit together in a dur
 
 ### Ordering and recovery
 
-`seq` strictly increases with every change to that instance, across all five events, so a reader drops any event whose `seq` is at or below the last one it applied for that `flow_id`. That makes redelivery and reordering harmless: the bus delivers at least once and can reorder across a reconnect. The message id (`Nats-Msg-Id`) is `<flow_id>:<seq>`, so the bus deduplicates a republished change.
+`seq` strictly increases with every change to that instance, across all five events, though not by one: it is the time of the change in Unix milliseconds, or one more than the last `seq` if that is higher. It is an order, not a count, and a gap says nothing about lost events. Because of the time of day it goes on rising after an older copy of basal's database was put back. So a reader drops any event whose `seq` is at or below the last one it applied for that `flow_id`. That makes redelivery and reordering harmless: the bus delivers at least once and can reorder across a reconnect. The message id (`Nats-Msg-Id`) is `<flow_id>:<seq>`, so the bus deduplicates a republished change.
 
 The events don't enforce expiry; they confirm it:
 - **A reader enforces `expires_at` itself, on its own clock,** refusing an instance's writes at the deadline whether or not `flow_instance_expired` has arrived, so a lagging bus can never extend a write window.

@@ -542,7 +542,7 @@ fn a_copy_is_dropped_when_the_destination_has_no_active_root() {
 
         let reply = ensure(rt, 2).unwrap();
         assert_eq!(reply["state"], "not_installed");
-        assert_eq!(reply["seq"], inherited_seq + 1);
+        assert!(reply["seq"].as_i64().unwrap() > inherited_seq);
         let event = rt
             .pending_bus_events(64)
             .unwrap()

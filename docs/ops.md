@@ -1072,7 +1072,9 @@ the same way, and the log says that its owner isn't told.
 
 The outbox publisher sends notices to prefrontal over the bus on
 `ck.<account>.event.basal.flow_owner_notice.v1`, without a reader token.
-The payload contains exactly `notice_id` (`<flow_id>:<episode>:<kind>`), `flow_id`,
+The payload contains exactly `notice_id` (`<flow_id>:<episode>:<kind>`, where the
+episode rises but isn't a count: it is the time the episode began in Unix
+milliseconds, or one more than the flow's last episode if that is higher), `flow_id`,
 `owner`, `version`, `kind` (`failing|auto_disabled|recovered|undecided`), `consecutive_failures`,
 `error_kind`, `phase`, `failing_since_ms`, `run_id` and `at_ms`. `owner` names the
 flow's owner from basal's own record when the notice is enqueued: `{"kind":"agent","agent_id":"<id>"}`

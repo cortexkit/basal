@@ -75,7 +75,7 @@ async fn committed_outbox_survives_crash_before_publish() {
             .get_last("Nats-Msg-Id")
             .unwrap()
             .as_str(),
-        format!("{id}:1")
+        format!("{id}:1000")
     );
 }
 
@@ -145,7 +145,7 @@ async fn rescheduled_outbox_survives_fire_commit_and_publish_ack_crashes() {
         assert_eq!(pending.len(), 1);
         let event = &pending[0];
         assert_eq!(event.event_name, "flow_instance_rescheduled");
-        assert_eq!(event.seq, 2);
+        assert_eq!(event.seq, 61_000);
         assert_eq!(
             serde_json::from_str::<Value>(&event.body).unwrap()["next_fire_at_ms"],
             121_000
@@ -172,7 +172,7 @@ async fn rescheduled_outbox_survives_fire_commit_and_publish_ack_crashes() {
         assert!(rt.scheduler().unwrap().tick().unwrap().planned.is_empty());
         let recovered = rt.pending_template_events(32).unwrap();
         assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].event_key(), format!("{id}:2"));
+        assert_eq!(recovered[0].event_key(), format!("{id}:61000"));
         assert_eq!(recovered[0].body, event.body);
         assert_eq!(
             publish_outbox(&rt, &server.bus, "account").await.unwrap(),
@@ -220,7 +220,7 @@ async fn unavailable_bus_retries_with_durable_backoff_and_loses_nothing() {
     rt.config().clock.set(1250);
     assert_eq!(
         rt.pending_template_events(32).unwrap()[0].event_key(),
-        format!("{id}:1")
+        format!("{id}:1000")
     );
     assert!(publish_outbox(&rt, &server.bus, "account").await.is_err());
     rt.config().clock.set(1749);
@@ -348,16 +348,9 @@ async fn self_end_and_one_shot_publish_ended() {
         .collect::<Vec<_>>();
     assert_eq!(ended.len(), 2);
     for message in ended {
-        assert_eq!(
-            message
-                .headers
-                .as_ref()
-                .unwrap()
-                .get_last("seq")
-                .unwrap()
-                .as_str(),
-            "2"
-        );
+        let seq = message.headers.as_ref().unwrap().get_last("seq").unwrap();
+        // The instance was created at T0 and took that as its first number.
+        assert!(seq.as_str().parse::<i64>().unwrap() > common::T0);
     }
 }
 
@@ -468,7 +461,7 @@ fn body_lookup_hides_unknown_keys_and_non_core_callers_identically() {
     f.catalog.add_named_agent(OWNER, "Owner");
     register(&f.module.rt, None, "return 1;");
     let id = create(&f.module.rt, json!({"note":"private"}), "1h");
-    let request = json!({"event_key":format!("{id}:1"),"event_name":"flow_instance_created"});
+    let request = json!({"event_key":format!("{id}:{}", common::T0),"event_name":"flow_instance_created"});
     let unknown = f
         .module
         .handle(
@@ -496,7 +489,7 @@ fn body_lookup_hides_unknown_keys_and_non_core_callers_identically() {
                 .handle(
                     &caller,
                     "events_get",
-                    json!({"event_key":format!("{id}:1"),"event_name":"flow_instance_ended"})
+                    json!({"event_key":format!("{id}:{}", common::T0),"event_name":"flow_instance_ended"})
                 )
                 .unwrap_err(),
             unknown
@@ -524,7 +517,7 @@ fn core_body_lookup_hides_wrong_event_name_like_unknown_key() {
         .handle(
             &Caller::Core,
             "events_get",
-            json!({"event_key":format!("{id}:1"),"event_name":"flow_instance_ended"}),
+            json!({"event_key":format!("{id}:{}", common::T0),"event_name":"flow_instance_ended"}),
         )
         .unwrap_err();
     let unknown = f
@@ -548,7 +541,7 @@ async fn body_retention_starts_at_ack_and_never_prunes_unpublished_rows() {
     let rt = runtime(&server.dir.join("retention.db"));
     register(&rt, None, "return 1;");
     let id = create(&rt, json!({"note":"retained"}), "1h");
-    let event_key = format!("{id}:1");
+    let event_key = format!("{id}:1000");
     let body = || {
         rt.claim_check_event_body("flow_instance_created", &event_key)
             .unwrap()

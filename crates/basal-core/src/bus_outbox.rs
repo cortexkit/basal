@@ -34,12 +34,14 @@ pub(crate) fn enqueue_copy_changed(
     // Keep the sequence and the last announced state with the copy. Published
     // outbox rows can be pruned without losing either. An imported copy may
     // have an announced sequence from its source but no local event state.
+    // The time of day is the floor of the sequence, because Agent Coordination
+    // drops lower numbers, also after an older copy of this store was put back.
     let changed = tx
         .query_row(
-            "UPDATE catalog_copies SET event_seq=event_seq+1,event_state=?2
+            "UPDATE catalog_copies SET event_seq=MAX(event_seq+1,?4),event_state=?2
          WHERE flow_id=?1 AND event_state IS NOT ?2 AND (NOT ?3 OR event_state IS NOT NULL OR event_seq>0)
          RETURNING package,agent_id,event_seq",
-            params![flow, body.to_string(), turns_off],
+            params![flow, body.to_string(), turns_off, now],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,

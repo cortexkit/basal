@@ -275,7 +275,7 @@ fn live_snapshot_is_core_only_and_keeps_expired_not_ended_instances() {
         .unwrap();
     assert_eq!(
         reply,
-        json!({"instances":[{"flow_id":id(&a),"template":"watch","version":1,"agent_id":OWNER,"params":{"note":"expired"},"expires_at":a["expires_at"],"seq":2,"next_fire_at_ms":null,"fire_is_due":false}]})
+        json!({"instances":[{"flow_id":id(&a),"template":"watch","version":1,"agent_id":OWNER,"params":{"note":"expired"},"expires_at":a["expires_at"],"seq":a["expires_at"],"next_fire_at_ms":null,"fire_is_due":false}]})
     );
     assert_eq!(
         f.module
@@ -352,7 +352,10 @@ fn lifecycle_sequence_changes_only_for_committed_changes_across_kinds() {
     register(&f, &m2, "return 2;");
     create(&f, OWNER, json!({"note":"a"}), 2, "1m").unwrap();
     let extended = create(&f, OWNER, json!({"note":"a"}), 2, "2m").unwrap();
-    f.clock.set(extended["expires_at"].as_i64().unwrap());
+    // Numbers start at the time of day and rise by one within a millisecond.
+    let start = common::T0;
+    let expiry = extended["expires_at"].as_i64().unwrap();
+    f.clock.set(expiry);
     f.module.rt.scheduler().unwrap().tick().unwrap();
     f.module.rt.end_instance(id(&a)).unwrap();
     f.module.rt.end_instance(id(&a)).unwrap();
@@ -364,17 +367,17 @@ fn lifecycle_sequence_changes_only_for_committed_changes_across_kinds() {
             .map(|e| (e.seq, e.event_name.as_str()))
             .collect::<Vec<_>>(),
         vec![
-            (1, "flow_instance_created"),
-            (2, "flow_instance_extended"),
-            (3, "flow_instance_extended"),
-            (4, "flow_instance_expired"),
-            (5, "flow_instance_ended"),
-            (6, "flow_instance_created")
+            (start, "flow_instance_created"),
+            (start + 1, "flow_instance_extended"),
+            (start + 2, "flow_instance_extended"),
+            (expiry, "flow_instance_expired"),
+            (expiry + 1, "flow_instance_ended"),
+            (expiry + 2, "flow_instance_created")
         ]
     );
     assert_eq!(
         f.module.rt.live_instances().unwrap()["instances"][0]["seq"],
-        6
+        expiry + 2
     );
 }
 
@@ -437,7 +440,7 @@ fn lifecycle_change_rolls_back_if_outbox_insert_fails() {
     assert!(f.module.rt.end_instance(id(&a)).is_err());
     assert_eq!(
         f.module.rt.live_instances().unwrap()["instances"][0]["seq"],
-        1
+        common::T0
     );
     assert!(
         f.module
@@ -449,7 +452,7 @@ fn lifecycle_change_rolls_back_if_outbox_insert_fails() {
     assert!(f.module.rt.scheduler().unwrap().tick().is_err());
     assert_eq!(
         f.module.rt.live_instances().unwrap()["instances"][0]["seq"],
-        1
+        common::T0
     );
 }
 

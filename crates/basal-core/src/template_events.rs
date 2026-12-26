@@ -160,10 +160,13 @@ pub(crate) fn enqueue_with_manifest(
     now: i64,
     approved_manifest: Option<&crate::manifest::Manifest>,
 ) -> Result<()> {
+    // Agent Coordination drops an event whose number isn't above the last one
+    // it applied. The time of day as floor keeps the numbers above that one
+    // after an older copy of this store was put back.
     crate::overview_changes::only_counting(|| {
         tx.execute(
-            "UPDATE template_instances SET seq=seq+1 WHERE flow_id=?1",
-            [flow_id],
+            "UPDATE template_instances SET seq=MAX(seq+1,?2) WHERE flow_id=?1",
+            params![flow_id, now],
         )
     })?;
     let mut body = snapshot(tx, flow_id, now, approved_manifest)?;
@@ -393,6 +396,39 @@ mod body_lookup_tests {
                 "{plan:?}"
             );
         }
+    }
+
+    #[test]
+    fn numbers_go_on_rising_after_an_older_store_was_put_back() {
+        let f = crate::runtime_authorization_regressions::TestRuntime::new();
+        f.rt.store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO flows(flow_id,created_at,owner,package,approved_version)
+                       VALUES ('watch',0,'agent_a','watch',1);
+                     INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version)
+                       VALUES ('watch','{}','[]',9000,1);",
+                )?;
+                let seq = || -> Result<i64> {
+                    Ok(tx.query_row("SELECT seq FROM template_instances", [], |r| r.get(0))?)
+                };
+                // Two changes in one millisecond.
+                enqueue(tx, "watch", "flow_instance_created", 1000)?;
+                assert_eq!(seq()?, 1000);
+                enqueue(tx, "watch", "flow_instance_extended", 1000)?;
+                assert_eq!(seq()?, 1001);
+                // The older copy of the store has neither of them.
+                tx.execute_batch(
+                    "UPDATE template_instances SET seq=0; DELETE FROM template_event_outbox;",
+                )?;
+                enqueue(tx, "watch", "flow_instance_ended", 2000)?;
+                assert_eq!(seq()?, 2000);
+                // The clock was put back: still one more than the last.
+                enqueue(tx, "watch", "flow_instance_created", 500)?;
+                assert_eq!(seq()?, 2001);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
