@@ -285,7 +285,9 @@ mod tests {
                      INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version)
                        VALUES ('flow','{{}}','[]',9000,1);
                      INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at)
-                       VALUES ('flow',1,'flow_instance_ended','{{}}',{HOUR});"
+                       VALUES ('flow',1,'flow_instance_ended','{{}}',{HOUR});
+                     INSERT INTO flow_version_event_outbox(flow_id,version,seq,body,retry_at)
+                       VALUES ('flow',1,1,'{{}}',{HOUR});"
                 ))?;
                 Ok(())
             })
@@ -293,6 +295,7 @@ mod tests {
         assert_eq!(f.rt.next_bus_event_at().unwrap(), Some(0));
         assert_eq!(f.rt.pending_bus_events(10).unwrap().len(), 1);
         assert_eq!(f.rt.pending_template_events(10).unwrap().len(), 1);
+        assert_eq!(f.rt.pending_version_events(10).unwrap().len(), 1);
         f.rt.drain_secret_revocations().unwrap();
         f.rt.poll_flow_install_keys().unwrap();
         let retries: Vec<i64> =

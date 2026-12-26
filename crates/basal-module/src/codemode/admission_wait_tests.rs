@@ -210,6 +210,49 @@ fn a_call_can_be_answered_once_its_program_is_stored_and_not_before() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The store can fail after the program has its row. Nothing runs the program
+/// then, so it ends and frees its slot.
+#[test]
+fn a_program_ends_when_the_store_fails_after_its_row_was_written() {
+    let (entered, _opened) = mpsc::channel();
+    let id = run_id("agent", "lost");
+    let (store, _, codemode, mut context, root) = fixture_with_transport(Arc::new(ParkedOpens {
+        entered,
+        pauses: Mutex::default(),
+    }));
+    stamp(&mut context, false);
+    // Core refuses the scope. Only the write that records this refusal and the
+    // end of the program together fails.
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_refusal BEFORE UPDATE OF refusal ON codemode_scopes
+                 BEGIN SELECT RAISE(ABORT, 'store failed'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let told = std::cell::Cell::new(false);
+    let started = codemode.begin_watched(&context, &program("lost"), || false, |_| told.set(true));
+    assert!(started.is_err());
+    assert!(told.get(), "the program had its row");
+    let (run, running) = store
+        .read(|conn| {
+            Ok((
+                store::lookup(conn, &id)?,
+                store::running_counts(conn, store::RunOwner::Agent("agent"))?,
+            ))
+        })
+        .unwrap();
+    let store::Lookup::Found(run) = run else {
+        panic!("the program has no row");
+    };
+    assert_eq!(run.status, store::Status::Cancelled);
+    assert_eq!(running, (0, 0));
+    drop((codemode, store));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn seed_running(store: &Store, clock: &Clock, scope: &str, count: u64) {
     store
         .write(|tx| {

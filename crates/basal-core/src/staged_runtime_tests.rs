@@ -1918,6 +1918,46 @@ fn a_run_goes_on_with_its_calls_after_the_computer_slept() {
     assert_eq!(expiries, vec![stored + 2 * HOUR, stored + 5 * HOUR]);
 }
 
+/// The computer can also sleep between the record of a call and its first send.
+#[test]
+fn a_first_send_after_the_computer_slept_carries_the_moved_deadline() {
+    struct SleepBeforeSend(Mutex<Option<Clock>>);
+    impl crate::Hooks for SleepBeforeSend {
+        fn at(&self, _: &str, boundary: &crate::Boundary) -> crate::Step {
+            if matches!(boundary, crate::Boundary::DriverSynced { .. })
+                && let Some(clock) = self.0.lock().unwrap().take()
+            {
+                clock.sleep(2 * HOUR);
+            }
+            crate::Step::Continue
+        }
+    }
+    let hooks = Arc::new(SleepBeforeSend(Mutex::new(None)));
+    let f = Fixture::with_hooks(false, hooks.clone());
+    f.install("targets", 1, json!({"audience":{"kind":"global"}}));
+    let id = f.admit("targets", "first");
+    let started = f.clock.now_ms();
+    *hooks.0.lock().unwrap() = Some(f.clock.clone());
+    let mut worker = ScriptedWorker::new(vec![
+        target(0),
+        WorkerMessage::Blocked { awaiting: vec![0] },
+        finished(),
+    ]);
+    assert!(matches!(
+        f.rt.activate(&id, &mut worker).unwrap(),
+        ActivationEnd::Succeeded { .. }
+    ));
+    assert_eq!(f.clock.now_ms(), started + 2 * HOUR);
+    let sent = f.host.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let envelope: Value = serde_json::from_str(sent[0].args.as_str()).unwrap();
+    // A run has ten minutes, and the time asleep doesn't count.
+    assert_eq!(
+        envelope["expires_at_ms"].as_i64(),
+        Some(started + 600_000 + 2 * HOUR)
+    );
+}
+
 #[test]
 fn recurring_schedule_queues_one_run_behind_a_started_run() {
     let f = Fixture::new(false);
