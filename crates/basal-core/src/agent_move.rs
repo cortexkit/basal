@@ -56,9 +56,30 @@ pub const REPLACED: &str = "moved:replaced";
 /// catalog, because they looked only among registered packages.
 const UNKNOWN_HASH: [u8; 32] = [0; 32];
 
-/// A SQL condition on `flow_id`: the flow's agent holds no freeze or
-/// tombstone.
-pub const NOT_HELD: &str = "flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows)";
+/// A SQL condition: the agent of the flow `flow` is held, by a row of
+/// `agent_move_holds` that `which` accepts. `flow` is SQL for a flow id, and
+/// `which` a condition on the row, called `hold`.
+///
+/// This says the same as the view `agent_move_held_flows`, but the view works
+/// out the agent of every stored flow before it looks at the holds. There are
+/// hardly ever any, and the engine asks this with every pass. So this starts
+/// from the holds and looks up no other flow than `flow`.
+pub fn held(flow: &str, which: &str) -> String {
+    // A flow without an owner belongs to the only author of its versions.
+    format!(
+        "EXISTS(SELECT 1 FROM agent_move_holds hold CROSS JOIN flows held ON held.flow_id={flow}
+           WHERE {which} AND (held.owner=hold.agent_id OR (held.owner IS NULL
+             AND EXISTS(SELECT 1 FROM installs own
+                        WHERE own.flow_id=held.flow_id AND own.author=hold.agent_id)
+             AND NOT EXISTS(SELECT 1 FROM installs other
+                            WHERE other.flow_id=held.flow_id AND other.author<>hold.agent_id))))"
+    )
+}
+
+/// A SQL condition: the agent of the flow `flow` holds no freeze or tombstone.
+pub fn not_held(flow: &str) -> String {
+    format!("NOT {}", held(flow, "TRUE"))
+}
 
 /// The flows that belong to an agent (`?1`), tombstoned ones included.
 const AGENT_FLOWS: &str = "SELECT flow_id FROM agent_move_flow_agents WHERE agent_id=?1";
@@ -128,20 +149,12 @@ pub(crate) fn refuse_held_flow(conn: &Connection, flow_id: &str) -> Result<()> {
 }
 
 /// Whether `flow_id` belongs to an agent that holds a freeze or tombstone.
-/// Admission asks this for every trigger, so the common case (no move
-/// anywhere) is one read of an empty table.
+/// Admission asks this for every trigger, and the common case (no move
+/// anywhere) reads only an empty table.
 pub fn flow_held(conn: &Connection, flow_id: &str) -> Result<bool> {
-    let any: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM agent_move_holds)", [], |r| {
-        r.get(0)
-    })?;
-    if !any {
-        return Ok(false);
-    }
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_move_held_flows WHERE flow_id=?1)",
-        [flow_id],
-        |r| r.get(0),
-    )?)
+    Ok(conn
+        .prepare_cached(&format!("SELECT {}", held("?1", "TRUE")))?
+        .query_row([flow_id], |r| r.get(0))?)
 }
 
 /// Why an agent's flows can't be cut now.

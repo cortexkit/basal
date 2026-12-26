@@ -452,13 +452,21 @@ impl Runtime {
         // so no version bump is needed and older builds can still open the store.
         // outbox_waiting holds only rows still waiting, for the queries that run
         // on every engine pass; published bus events stay in the table for 30
-        // days and would otherwise be read each time.
+        // days and would otherwise be read each time. The three below it answer
+        // questions of every engine pass too: whether the clock was put back
+        // behind a schedule's last change, whether a sent event is old enough to
+        // delete, and which lost permissions are still checked.
         store.write(|tx| {
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS run_history_flow_ended
                  ON run_history(flow_id, ended_at DESC, admit_seq DESC, run_id DESC);
                  CREATE INDEX IF NOT EXISTS outbox_waiting ON outbox(kind, seq)
-                 WHERE delivered_at IS NULL AND bus_published_at IS NULL;",
+                 WHERE delivered_at IS NULL AND bus_published_at IS NULL;
+                 CREATE INDEX IF NOT EXISTS schedules_updated ON schedules(state, updated_at);
+                 CREATE INDEX IF NOT EXISTS template_event_published
+                 ON template_event_outbox(published_at) WHERE published_at IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS flow_grant_losses_polling
+                 ON flow_grant_losses(flow_id, provider, grant_key) WHERE state='polling';",
             )?;
             // Earlier builds kept the input of settled flow model calls. The
             // limit keeps a start short; later starts clear what is left.

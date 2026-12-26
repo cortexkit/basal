@@ -1627,6 +1627,96 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
     Ok(changed > 0)
 }
 
+/// When the first instance ends by itself, kept from one engine pass to the
+/// next. Ended instances stay stored, and only the row of their flow says that
+/// they were ended, so finding it reads all of them. It is read again only after
+/// a write that can have changed it.
+#[derive(Default)]
+pub(crate) struct InstanceEnds(std::sync::Mutex<Option<KnownEnds>>);
+
+#[derive(Clone, Copy)]
+struct KnownEnds {
+    /// The approvals revision, which moves with each write to `flows` and
+    /// `template_instances`, and the number of schedules started.
+    read_at: (u64, u64),
+    /// The first expiry that is still to be announced.
+    unannounced: Option<i64>,
+    /// The first expiry of an instance whose schedule runs.
+    scheduled: Option<i64>,
+}
+
+const UNANNOUNCED: &str = "FROM template_instances t JOIN flows f USING(flow_id)
+    WHERE t.expiry_notified=0 AND f.removed=0";
+/// Starts from the running schedules, because the stopped ones of ended
+/// instances pile up.
+const SCHEDULED: &str = "FROM schedules s CROSS JOIN template_instances t USING(flow_id)
+    WHERE s.state='active'";
+
+impl InstanceEnds {
+    fn known(store: &crate::Store, conn: &rusqlite::Connection) -> crate::Result<KnownEnds> {
+        let read_at = (
+            store.overview_changes().approvals_revision(),
+            crate::schedule::table::started(),
+        );
+        let mut known = basal_proto::util::lock(&store.instance_ends.0);
+        if let Some(known) = known.filter(|known| known.read_at == read_at) {
+            return Ok(known);
+        }
+        let first = |from: &str| -> crate::Result<Option<i64>> {
+            Ok(
+                conn.query_row(&format!("SELECT MIN(t.expires_at) {from}"), [], |r| {
+                    r.get(0)
+                })?,
+            )
+        };
+        let read = KnownEnds {
+            read_at,
+            unannounced: first(UNANNOUNCED)?,
+            scheduled: first(SCHEDULED)?,
+        };
+        *known = Some(read);
+        Ok(read)
+    }
+
+    /// When the next expiry is to be announced. `conn` is `store`'s own
+    /// connection, so that nothing can be written meanwhile.
+    pub(crate) fn next_expiry(
+        store: &crate::Store,
+        conn: &rusqlite::Connection,
+    ) -> crate::Result<Option<i64>> {
+        Ok(Self::known(store, conn)?.unannounced)
+    }
+
+    /// Whether [`expire_schedules`] has an instance to end at `now`.
+    pub(crate) fn due(
+        store: &crate::Store,
+        conn: &rusqlite::Connection,
+        now: i64,
+    ) -> crate::Result<bool> {
+        let known = Self::known(store, conn)?;
+        if [known.unannounced, known.scheduled]
+            .iter()
+            .flatten()
+            .all(|at| *at > now)
+        {
+            return Ok(false);
+        }
+        // A schedule can also have stopped since, which nothing reports.
+        let due: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 {UNANNOUNCED} AND t.expires_at<=?1)
+                     OR EXISTS(SELECT 1 {SCHEDULED} AND t.expires_at<=?1)"
+            ),
+            [now],
+            |r| r.get(0),
+        )?;
+        if !due {
+            *basal_proto::util::lock(&store.instance_ends.0) = None;
+        }
+        Ok(due)
+    }
+}
+
 pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crate::Result<()> {
     crate::template_events::prune(tx, now)?;
     let ids = {

@@ -6,9 +6,16 @@
 
 use crate::{Result, Runtime};
 
-// A flow frozen by a move waits without waking the engine.
-const NEXT_SCHEDULE: &str = "SELECT MIN(next_due_ms) FROM schedules WHERE state='active' \
-    AND flow_id NOT IN (SELECT flow_id FROM agent_move_held_flows)";
+/// The earliest due time of a schedule. A flow frozen by a move waits without
+/// waking the engine.
+fn next_schedule(conn: &rusqlite::Connection) -> Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT MIN(next_due_ms) FROM schedules WHERE state='active' AND {}",
+            crate::agent_move::not_held("schedules.flow_id")
+        ))?
+        .query_row([], |r| r.get(0))?)
+}
 
 impl Runtime {
     /// The earlier of [`Self::next_flow_wake_at`] and
@@ -60,15 +67,17 @@ impl Runtime {
             .flatten()
             .min();
         let durable = self.store().read(|c| {
-            let schedule: Option<i64> = c.query_row(NEXT_SCHEDULE, [], |r| r.get(0))?;
-            let expiry: Option<i64> = c.query_row("SELECT MIN(expires_at) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.removed=0 AND t.expiry_notified=0", [], |r| r.get(0))?;
+            let schedule = next_schedule(c)?;
+            let expiry = crate::templates::InstanceEnds::next_expiry(self.store(), c)?;
             let codemode = crate::codemode::retention::next_sweep_at(c)?;
             let moved = crate::agent_move::next_check_at(c)?;
             let undecided = crate::undecided::next_at(c, &runs)?;
-            Ok([schedule, deadline, retry, codemode, expiry, moved, undecided]
-                .into_iter()
-                .flatten()
-                .min())
+            Ok([
+                schedule, deadline, retry, codemode, expiry, moved, undecided,
+            ]
+            .into_iter()
+            .flatten()
+            .min())
         })?;
         let retention = *self
             .shared
@@ -110,6 +119,10 @@ impl Runtime {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "idle_pass_tests.rs"]
+mod idle_pass_tests;
 
 #[cfg(test)]
 mod tests {

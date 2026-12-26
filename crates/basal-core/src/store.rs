@@ -118,6 +118,7 @@ pub struct Store {
     overview_changes: std::sync::Arc<crate::overview_changes::OverviewChanges>,
     pub(crate) event_subscriptions: crate::events::SubscriptionDiagnostics,
     pub(crate) event_manifests: crate::events::ParsedManifests,
+    pub(crate) instance_ends: crate::templates::InstanceEnds,
     cut: AtomicBool,
     pub(crate) catalog_use_sender: AtomicBool,
     store_id: String,
@@ -197,6 +198,7 @@ impl Store {
             overview_changes,
             event_subscriptions: Default::default(),
             event_manifests: Default::default(),
+            instance_ends: Default::default(),
             cut: AtomicBool::new(false),
             catalog_use_sender: AtomicBool::new(false),
             store_id: String::new(),
@@ -311,6 +313,27 @@ impl Store {
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
         self.inner.with_conn_mut(f).map_err(backend)
+    }
+
+    /// Runs `f` and counts the steps SQLite takes for it on the store's own
+    /// connection. Unlike the time, the number shows how much of the store a
+    /// query visits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn steps_for_test<T>(&self, f: impl FnOnce() -> T) -> (T, u64) {
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = steps.clone();
+        let handler = move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        self.inner
+            .with_conn_mut(|c| c.progress_handler(1, Some(handler)))
+            .unwrap();
+        let value = f();
+        self.inner
+            .with_conn_mut(|c| c.progress_handler(0, None::<fn() -> bool>))
+            .unwrap();
+        (value, steps.load(Ordering::Relaxed))
     }
 
     pub(crate) fn is_fresh(&self) -> bool {
