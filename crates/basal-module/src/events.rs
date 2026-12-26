@@ -391,11 +391,13 @@ async fn credential_call(
     .map_err(|e| SessionError::Reader(format!("reader stopped: credential worker {e}")))?
 }
 
+/// Renews the last credential, or asks for a fresh one if there is none or the
+/// last one can't go on.
 async fn credential(
     transport: Arc<dyn Transport>,
-    prior: Option<&Credential>,
+    last: &mut Option<Credential>,
 ) -> Result<Credential, SessionError> {
-    let value = if let Some(prior) = prior {
+    let value = if let Some(prior) = last.clone() {
         match credential_call(
             transport.clone(),
             "ckbus.credential_renew",
@@ -410,14 +412,20 @@ async fn credential(
                 {
                     return Err("ckbus renewal changed credential identity".into());
                 }
-                let mut renewed = prior.clone();
-                renewed.jwt = value["jwt"].as_str().ok_or("renewal JWT missing")?.into();
-                renewed.exp = value["exp"]
-                    .as_i64()
-                    .filter(|exp| *exp > prior.exp)
-                    .ok_or("renewal did not extend expiry")?;
-                renewed.validate()?;
-                return Ok(renewed);
+                let exp = value["exp"].as_i64().ok_or("renewal expiry missing")?;
+                if exp > prior.exp {
+                    let mut renewed = prior;
+                    renewed.jwt = value["jwt"].as_str().ok_or("renewal JWT missing")?.into();
+                    renewed.exp = exp;
+                    renewed.validate()?;
+                    return Ok(renewed);
+                }
+                // The bus counts from the present, so the clock was put back
+                // since the last credential. Every renewal would end too early
+                // until the clock has caught up. Forget that credential, also
+                // if the request for a fresh one fails.
+                *last = None;
+                credential_call(transport, "ckbus.credential", json!({})).await?
             }
             Err(SessionError::Bus(e))
                 if e.contains("ckbus_credential_superseded")
@@ -1269,7 +1277,7 @@ async fn reader_loop(
     let mut delay = 250u64;
     while !stop.load(Ordering::Acquire) {
         let session = async {
-            let credential = credential(transport.clone(), prior.as_ref()).await?;
+            let credential = credential(transport.clone(), &mut prior).await?;
             prior = Some(credential.clone());
             let connection = connect(transport.clone(), &credential)
                 .await
@@ -1705,6 +1713,83 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(250));
     }
 
+    /// The bus after the clock was put back by an hour: every end it sets lies
+    /// before the end of a credential from the time before.
+    #[derive(Default)]
+    struct EarlierTransport {
+        ops: Mutex<Vec<String>>,
+        refuse_fresh: AtomicBool,
+    }
+
+    impl basal_host::transport::Transport for EarlierTransport {
+        fn catalog(&self) -> Result<Value, basal_host::transport::WireError> {
+            panic!("a credential needs no catalog");
+        }
+
+        fn management(
+            &self,
+            _: &str,
+            op: &str,
+            _: Value,
+        ) -> Result<Value, basal_host::transport::WireError> {
+            self.ops.lock().unwrap().push(op.into());
+            let fresh = op == "ckbus.credential";
+            if fresh && self.refuse_fresh.load(Ordering::SeqCst) {
+                return Err(basal_host::transport::WireError::NeverSent("down".into()));
+            }
+            let public = if fresh { "FRESH" } else { "OLD" };
+            Ok(json!({
+                "jwt": op, "exp": now_ms() / 1000 + 900, "acct": "account",
+                "inbox_prefix": ConnectConfig::new(public).unwrap().inbox_prefix(),
+                "server_url": "nats://127.0.0.1:4222", "credential_public": public,
+                "spawn_generation": 1, "credential_epoch": 1,
+            }))
+        }
+
+        fn tool(
+            &self,
+            _: &str,
+            _: &str,
+            _: Value,
+            _: &str,
+        ) -> Result<Value, basal_host::transport::WireError> {
+            panic!("a credential needs no tool");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_ends_earlier_is_replaced_by_a_fresh_credential() {
+        let transport = Arc::new(EarlierTransport::default());
+        let old: Credential = serde_json::from_value(json!({
+            "jwt": "old", "exp": now_ms() / 1000 + 4500, "acct": "account",
+            "inbox_prefix": ConnectConfig::new("OLD").unwrap().inbox_prefix(),
+            "server_url": "nats://127.0.0.1:4222", "credential_public": "OLD",
+            "spawn_generation": 1, "credential_epoch": 1,
+        }))
+        .unwrap();
+
+        transport.refuse_fresh.store(true, Ordering::SeqCst);
+        let mut last = Some(old.clone());
+        assert!(credential(transport.clone(), &mut last).await.is_err());
+        assert_eq!(
+            std::mem::take(&mut *transport.ops.lock().unwrap()),
+            ["ckbus.credential_renew", "ckbus.credential"]
+        );
+        assert!(last.is_none(), "the old credential is not tried again");
+
+        transport.refuse_fresh.store(false, Ordering::SeqCst);
+        let mut last = Some(old);
+        let fresh = credential(transport.clone(), &mut last)
+            .await
+            .map_err(SessionError::into_message)
+            .unwrap();
+        assert_eq!(fresh.credential_public, "FRESH");
+        assert_eq!(
+            *transport.ops.lock().unwrap(),
+            ["ckbus.credential_renew", "ckbus.credential"]
+        );
+    }
+
     /// A transport that only answers the bus credential calls, with a fixed
     /// credential pointing at the test server.
     struct ReconnectTransport {
@@ -1842,7 +1927,7 @@ mod tests {
         let transport = Arc::new(ReconnectTransport {
             url: server.url.clone(),
         });
-        let initial = credential(transport.clone(), None)
+        let initial = credential(transport.clone(), &mut None)
             .await
             .map_err(SessionError::into_message)
             .expect("credential issuance needs no bus");
@@ -1889,7 +1974,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // A new connection, as the rebuilt session makes, works at once.
-        let fresh = credential(transport.clone(), None)
+        let fresh = credential(transport.clone(), &mut None)
             .await
             .map_err(SessionError::into_message)
             .expect("fresh credential issuance needs no bus");
