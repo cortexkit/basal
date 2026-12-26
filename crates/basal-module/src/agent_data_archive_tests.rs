@@ -603,3 +603,61 @@ fn a_cut_that_cannot_be_read_back_is_refused_and_lifts_the_freeze() {
         door.calls()
     );
 }
+
+/// A copy whose package was uninstalled during the archive ends when the agent
+/// comes back, and its values go with it, even if the package is back by then.
+#[test]
+fn a_restore_here_says_which_copies_lost_their_data_meanwhile() {
+    use basal_host::test_support::logs::CapturedLogs;
+
+    const LOST: &str = "a moved catalog copy was dropped";
+    // What an uninstall leaves on a held agent's copy, then the next install.
+    const REPLACED: &str = "UPDATE catalog_installs SET installed=0;
+         UPDATE catalog_copies SET detach_deferred='archived',detach_generation=2;
+         UPDATE catalog_installs SET installed=1;";
+    for (tag, before_import, after_import) in [
+        ("kept", false, false),
+        ("before", true, false),
+        ("after", false, true),
+    ] {
+        let door = FakeDoor::new();
+        let a = Computer::new(&format!("restore-copy-{tag}"), &door);
+        install_counter(&a);
+        let id = catalog_copy(&a);
+        archive_agent(&door, &a);
+        if before_import {
+            a.exec(REPLACED);
+        }
+        let imported = restore(&a, Op::Import, ARCHIVE_CUT).unwrap();
+        assert_eq!(
+            imported["items"][0].get("dropped"),
+            before_import.then(|| json!({"catalog_copy": 1})).as_ref(),
+            "{tag}"
+        );
+        if after_import {
+            a.exec(REPLACED);
+        }
+        let logs = CapturedLogs::new();
+        assert_eq!(
+            restore(&a, Op::Activate, ARCHIVE_CUT).unwrap(),
+            json!({}),
+            "{tag}"
+        );
+        let warned: Vec<String> = logs
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, fields)| fields.contains(LOST))
+            .map(|(_, fields)| fields.to_string())
+            .collect();
+        drop(logs);
+        assert_eq!(warned.len(), usize::from(after_import), "{tag}: {warned:?}");
+        assert!(warned.iter().all(|fields| fields.contains(&id)));
+        assert_eq!(
+            a.sql("SELECT value FROM kv").is_empty(),
+            before_import || after_import,
+            "{tag}"
+        );
+    }
+}

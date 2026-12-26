@@ -1741,7 +1741,11 @@ names on each item.
   `import` stages as on a move. `activate` with the matching `sourceCutId`
   reopens the retained flows exactly as they were before the archive, with
   approvals intact and nothing waiting for approval, and clears the archived
-  mark. If they changed since the archive, it refuses `local_advanced`. On a
+  mark. If they changed since the archive, it refuses `local_advanced`. A
+  Catalog copy whose package was uninstalled during the archive ends at that
+  point with its `kv` state, even if the package was installed again. The import
+  reply counts it as `"catalog_copy": n`, or basal logs the warning if the
+  uninstall came after `import`. On a
   computer without that retained copy, `activate` writes the cut as on a move:
   approved flows arrive disabled by `move` and wait for this computer's
   approval. `abort` after `import` drops the staging only; the archived rows

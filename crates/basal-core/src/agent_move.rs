@@ -1430,6 +1430,20 @@ pub fn copies_without_package(conn: &Connection, staged: &Staged) -> Result<Vec<
     Ok(lost)
 }
 
+/// The flow ids of the agent's catalog copies whose package was uninstalled
+/// while a hold kept them as they were. The end of the hold ends each of them
+/// and deletes its values ([`reopen`]), even if the package is back by then.
+pub fn copies_to_detach(conn: &Connection, agent: &str) -> Result<Vec<String>> {
+    // An uninstall also marks copies that had ended before. They lose nothing.
+    let mut stmt = conn.prepare(
+        "SELECT flow_id FROM catalog_copies WHERE agent_id=?1 AND removed_by IS NULL
+           AND detach_generation IS NOT NULL ORDER BY flow_id",
+    )?;
+    Ok(stmt
+        .query_map([agent], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Writes a decoded stream as the agent's flows on this computer, in the
 /// caller's transaction. The agent's tombstoned copy (a move back), its
 /// archived copy (a restore from another archive than the one it holds),

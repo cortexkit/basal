@@ -1119,6 +1119,8 @@ impl AgentData {
             (session, download, staged)
         };
         let Downloaded { bytes, end, digest } = download;
+        let source = request.source_cut_id.as_ref().map(|c| c.as_str());
+        let incoming = (Some(session.as_str()), Some(end), Some(digest.as_str()));
         let (busy, local, collision, lost_copies) = rt
             .store()
             .read(|c| {
@@ -1132,7 +1134,11 @@ impl AgentData {
                     agent_move::busy(c, &agent)?,
                     why,
                     agent_move::collision(c, &agent, &staged)?,
-                    agent_move::copies_without_package(c, &staged)?,
+                    if reopens(c, &agent, source, incoming)? {
+                        agent_move::copies_to_detach(c, &agent)?
+                    } else {
+                        agent_move::copies_without_package(c, &staged)?
+                    },
                 ))
             })
             .map_err(store_error)?;
@@ -1291,8 +1297,9 @@ impl AgentData {
         let agent = cut.agent.clone().unwrap_or_default();
         let dir = self.staging(cut_id);
         if let Some(source) = source_cut_id
-            && let Some((reply, reserved)) = self.reopen(rt, cut_id, &cut, source, params)?
+            && let Some((reply, reserved, lost)) = self.reopen(rt, cut_id, &cut, source, params)?
         {
+            warn_unreported(&cut, &lost);
             let _ = std::fs::remove_dir_all(&dir);
             self.hold_ended(rt, reserved);
             return Ok(reply);
@@ -1321,11 +1328,6 @@ impl AgentData {
         let reply = to_value(EmptyReply::new());
         let now = rt.config().clock.now_ms();
         let name = op_name(Op::Activate);
-        let reported: Vec<String> = cut
-            .dropped
-            .as_ref()
-            .and_then(|dropped| serde_json::from_value(dropped[REPORTED_COPIES].clone()).ok())
-            .unwrap_or_default();
         let outcome = rt
             .store()
             .write(|tx| {
@@ -1355,11 +1357,7 @@ impl AgentData {
                 Ok(Ok(agent_move::copies_without_package(tx, &staged)?))
             })
             .map_err(store_error)?;
-        for flow in outcome? {
-            if !reported.contains(&flow) {
-                tracing::warn!(target: "agent_data", cut_id, flow_id = %flow, "a moved catalog copy was dropped with its data: its package was uninstalled here after the import");
-            }
-        }
+        warn_unreported(&cut, &outcome?);
         let _ = std::fs::remove_dir_all(&dir);
         // Moved flows are due for an approval check now; the engine runs it
         // without the store's write lock.
@@ -1432,7 +1430,8 @@ impl AgentData {
     /// deferred during the hold are applied. Writing the incoming copy
     /// instead would send approved flows back through approval. `None`
     /// means there is no retained copy, so the caller activates the staged
-    /// copy as on a move.
+    /// copy as on a move. Otherwise the reply, whether a card was reserved,
+    /// and the flow ids of the catalog copies that ended with their data.
     fn reopen(
         &self,
         rt: &Runtime,
@@ -1440,27 +1439,14 @@ impl AgentData {
         cut: &Cut,
         source: &str,
         params: &Value,
-    ) -> Result<Option<(Value, bool)>, Refusal> {
+    ) -> Result<Option<(Value, bool, Vec<String>)>, Refusal> {
         let agent = cut.agent.clone().unwrap_or_default();
         let reply = to_value(EmptyReply::new());
         let now = rt.config().clock.now_ms();
         let name = op_name(Op::Activate);
         rt.store()
             .write(|tx| {
-                let Some(retained) = retained_archive(tx, &agent)? else {
-                    return Ok(Ok(None));
-                };
-                let staged = (
-                    cut.session_ref.as_deref(),
-                    cut.end_offset,
-                    cut.digest.as_deref(),
-                );
-                let kept = (
-                    retained.session_ref.as_deref(),
-                    retained.end_offset,
-                    retained.digest.as_deref(),
-                );
-                if retained.cut_id != source || staged != kept {
+                if !reopens(tx, &agent, Some(source), stream_of(cut))? {
                     return Ok(Ok(None));
                 }
                 // The hold refuses every change to the archived flows, so
@@ -1469,6 +1455,7 @@ impl AgentData {
                 if agent_move::local(tx, &agent)? == Local::Advanced {
                     return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
                 }
+                let lost = agent_move::copies_to_detach(tx, &agent)?;
                 let (_, reserved) = agent_move::reopen_with_schedule(
                     tx,
                     &agent,
@@ -1483,7 +1470,7 @@ impl AgentData {
                 };
                 agent_move::save_cut(tx, &cut, now)?;
                 agent_move::record_reply(tx, cut_id, name, params, &reply)?;
-                Ok(Ok(Some((reply.clone(), reserved))))
+                Ok(Ok(Some((reply.clone(), reserved, lost))))
             })
             .map_err(store_error)?
     }
@@ -1676,6 +1663,43 @@ fn retained_archive(conn: &rusqlite::Connection, agent: &str) -> basal_core::Res
         return Ok(None);
     };
     Ok(agent_move::cut(conn, &cut_id)?.filter(|c| c.side == "source" && c.step == "released"))
+}
+
+/// What tells a cut's stream from another: its `sessionRef`, end and digest.
+type StreamId<'a> = (Option<&'a str>, Option<u64>, Option<&'a str>);
+
+fn stream_of(cut: &Cut) -> StreamId<'_> {
+    (
+        cut.session_ref.as_deref(),
+        cut.end_offset,
+        cut.digest.as_deref(),
+    )
+}
+
+/// Whether a restore of `stream`, which an archive sealed under the cut
+/// `source` holds, reopens the flows this computer kept for that archive.
+fn reopens(
+    conn: &rusqlite::Connection,
+    agent: &str,
+    source: Option<&str>,
+    stream: StreamId<'_>,
+) -> basal_core::Result<bool> {
+    Ok(retained_archive(conn, agent)?
+        .is_some_and(|kept| source == Some(kept.cut_id.as_str()) && stream == stream_of(&kept)))
+}
+
+/// Warns about each catalog copy that ended with its data at activation and
+/// that the import reply didn't count.
+fn warn_unreported(cut: &Cut, lost: &[String]) {
+    let reported: Vec<String> = cut
+        .dropped
+        .as_ref()
+        .and_then(|dropped| serde_json::from_value(dropped[REPORTED_COPIES].clone()).ok())
+        .unwrap_or_default();
+    let cut_id = cut.cut_id.as_str();
+    for flow in lost.iter().filter(|flow| !reported.contains(flow)) {
+        tracing::warn!(target: "agent_data", cut_id, flow_id = %flow, "a moved catalog copy was dropped with its data: its package was uninstalled here after the import");
+    }
 }
 
 fn parse_step(text: &str) -> Step {
