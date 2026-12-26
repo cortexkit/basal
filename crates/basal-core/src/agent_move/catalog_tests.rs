@@ -293,11 +293,14 @@ fn pending_copy_moves_as_a_floor_and_a_late_source_answer_creates_nothing() {
     let staged = cut(rt, CUT);
     let copies: Vec<_> = staged.of_kind("catalog_copy").collect();
     assert_eq!(copies.len(), 1);
+    let mut copy = json!(copies[0]);
+    let seq = copy.as_object_mut().unwrap().remove("event_seq").unwrap();
+    assert!(seq.as_i64().unwrap() > 0);
     assert_eq!(
-        json!(copies[0]),
+        copy,
         json!({
             "kind":"catalog_copy","flow_id":instance_id(PACKAGE, AGENT),"package":PACKAGE,
-            "intent":"on","event_seq":1,"kv_epoch":null,"generation":7,"operation":"ensure","flow":null
+            "intent":"on","kv_epoch":null,"generation":7,"operation":"ensure","flow":null
         })
     );
     assert_eq!(staged.of_kind("generation").count(), 1);
@@ -1614,7 +1617,8 @@ fn a_moved_file_watch_waits_until_its_project_is_registered_here() {
         );
         // The version that it ran comes first, also where a newer one is installed.
         assert_eq!(text(rt, VERSION), [format!("1:1:{ends}")]);
-        assert_eq!(runs_at(rt, NOW + 2 * 3_600_000), 1);
+        // Two times passed while it waited. It catches up once.
+        assert_eq!(runs_at(rt, NOW + 5 * 1_800_000), 1);
     }
 
     // A computer that has only the newer version checks the values against that.

@@ -1127,10 +1127,18 @@ fn assert_final_vault_refusal(reply: Result<Dispatched, TransportError>, code: &
     };
     assert_eq!(outcome.settlement, basal_proto::Settlement::Rejected);
     let result: Value = serde_json::from_str(outcome.value.as_str()).unwrap();
-    assert_eq!(
-        result,
-        json!({"code":code,"message":"secret use was refused"})
-    );
+    assert_eq!(result["code"], code);
+    assert_eq!(result.as_object().unwrap().len(), 2);
+    let message = result["message"].as_str().unwrap();
+    // The vault's own words stay out. A key that isn't there gets advice.
+    if code == "not_found" {
+        assert!(
+            message.contains("Install the automation again"),
+            "{message}"
+        );
+    } else {
+        assert_eq!(message, "secret use was refused");
+    }
 }
 
 #[test]

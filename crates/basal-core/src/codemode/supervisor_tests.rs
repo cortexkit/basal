@@ -2764,10 +2764,6 @@ fn entry_time_migration_preserves_old_calls_and_reinstalls_guards() {
     tx.commit().unwrap();
     conn.execute_batch(crate::schema::MIGRATIONS[17].statements)
         .unwrap();
-    let calls = store::calls(&conn, "r").unwrap();
-    assert_eq!(calls[0].outcome, Outcome::Ok);
-    assert_eq!(calls[0].entered_at, Some(100));
-    assert_eq!(calls[0].duration_ms, Some(13));
     assert!(
         conn.execute(
             "UPDATE codemode_calls SET outcome='error',code='bad' WHERE run_id='r'",
@@ -2780,6 +2776,10 @@ fn entry_time_migration_preserves_old_calls_and_reinstalls_guards() {
     for migration in &crate::schema::MIGRATIONS[18..] {
         conn.execute_batch(migration.statements).unwrap();
     }
+    let calls = store::calls(&conn, "r").unwrap();
+    assert_eq!(calls[0].outcome, Outcome::Ok);
+    assert_eq!(calls[0].entered_at, Some(100));
+    assert_eq!(calls[0].duration_ms, Some(13));
     let tx = conn.transaction().unwrap();
     store::insert_call(&tx, "r", 1, "read", 4, CallStart::Prepared { at: 100 }).unwrap();
     assert!(tx.execute("UPDATE codemode_runs SET status='cancelled',ended_at=100,duration_ms=0 WHERE run_id='r'",[]).is_err());

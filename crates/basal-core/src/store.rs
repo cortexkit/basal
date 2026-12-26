@@ -192,6 +192,7 @@ impl Store {
                 // SqliteStore has one writer connection, shared by migrations
                 // and fenced writes. Install before either can mutate it.
                 overview_changes.install(c)?;
+                crate::sqlite::keep_statements(c)?;
                 c.pragma_update(
                     None,
                     "synchronous",
