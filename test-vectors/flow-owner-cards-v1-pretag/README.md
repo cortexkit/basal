@@ -16,6 +16,7 @@ It is sent only if Agent Coordination provides the capability
 | `waiting-after-move-more.json` | 22 automations. The message names 20, and `more` counts the other two. They have no title of their own, so `title` is the id. |
 | `failing-repeats.json` | The existing notice `failing` on `flow_owner_notice.v1`, with the new member `repeats`. The automation runs again by itself. |
 | `failing-used-up.json` | The same for an automation that doesn't run again by itself, such as a reminder. |
+| `failing-refused-call.json` | A `failing` whose run ended because Service Connections refused one of its calls and the script didn't catch that. |
 
 What a reader has to know:
 
@@ -34,6 +35,9 @@ What a reader has to know:
   left out when Automations can't tell: if an automation that would run again is
   paused, removed or past its end, or if it starts on events only and isn't a
   template instance. `recovered`, `auto_disabled` and `undecided` stay as they are.
+- `error_kind` can be `script:<module>.<code>`: a call to that module was refused with
+  that code, and the script passed the refusal on. It doesn't depend on the
+  capability and fits what `error_kind` always allowed.
 
 The files hold the exact bytes of the bodies, without a newline at the end. All ids
 and names are made up.
@@ -47,7 +51,7 @@ below do that byte for byte. To check the files from the repository root:
 cargo test --locked -p basal-core --lib -- after_a_move twenty_automations whether_the_flow_runs_again name_every_sample
 ```
 
-With `BASAL_WRITE_VECTORS=1` in front, the same command writes the four files anew.
+With `BASAL_WRITE_VECTORS=1` in front, the same command writes these files anew.
 Then write the checksums:
 
 ```sh

@@ -375,6 +375,7 @@ impl Runtime {
             acknowledgements: Default::default(),
             audit_actor: None,
             pinned: Default::default(),
+            uncaught: Default::default(),
         };
         let budgets = self
             .shared
@@ -455,6 +456,7 @@ impl Runtime {
             acknowledgements: Default::default(),
             audit_actor: None,
             pinned: Default::default(),
+            uncaught: Default::default(),
         });
         let mut terminal = crate::run_driver::Terminal::new(
             live,

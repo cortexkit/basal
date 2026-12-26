@@ -1139,6 +1139,15 @@ hears of it once until a run succeeds. A run that succeeds because its script
 caught the refusal gives no notice. Basal logs a warning with the flow, its
 version and the code instead.
 
+If the run failed because the script passed on the refusal of one of its calls to
+a module, the notice's `error_kind` is `script:<module>.<code>`, for example
+`script:plexus.sign_in_needed`: the script may be right, and what it asked for is
+missing. The provider's message is never sent. If the code or the module has other
+characters than `[a-z0-9_]` (a module may also have `-`), or the whole is longer
+than 128 bytes, it stays `script`, as for a script's own error and for the refusal
+of a call that names no module, such as `net.fetch`. The stored run, the apps,
+`flow.list` and `diagnostics.findings` keep `script`.
+
 The one-time instance ends in the same transaction, after the notice is enqueued.
 The notice still names its owner and is published as usual. The independent rate breaker
 enqueues `auto_disabled` and still raises its operator re-enable decision card.

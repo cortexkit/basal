@@ -241,6 +241,11 @@ impl Test {
     }
 
     fn admit(&self, name: &str, repo: &str, body: Value) -> usize {
+        self.admit_late(name, repo, body, 0)
+    }
+
+    /// Admits a notice that was announced `age_ms` ago.
+    fn admit_late(&self, name: &str, repo: &str, body: Value, age_ms: i64) -> usize {
         let mut bodies = self.host.bodies.lock().unwrap();
         let key = body["event_key"]
             .as_str()
@@ -254,7 +259,7 @@ impl Test {
             .module
             .rt
             .admit_events(&[basal_core::events::Notice {
-                published_at_ms: self.f.clock.now_ms(),
+                published_at_ms: self.f.clock.now_ms() - age_ms,
                 subject: format!("ck.account.event.plexus.{name}.v2"),
                 event_key: key,
                 digest,
@@ -349,7 +354,7 @@ fn registers_and_instantiates_with_only_read_grants() {
         manifest["trigger"]["events"],
         json!([ISSUE, PR, RELEASE].map(|name| json!({
             "module":"plexus","name":name,"version":2,"match":{"repo":"$params.repo"},
-            "max_age":"6h"
+            "max_age":"7d"
         })))
     );
 }
@@ -610,6 +615,52 @@ fn opened_issues_and_prs_wake_and_releases_are_announced_quietly() {
         assert_eq!(write["action"], action);
         assert_eq!(write["replace_key"], format!("github:{REPO}:{kind}:{id}"));
         assert_eq!(write["item"]["body"], format!("- {REPO} {text}"));
+    }
+}
+
+/// Another computer of the person saw the issue and announced it in time, while
+/// the Fonso's own computer was off.
+#[test]
+fn news_announced_while_the_computer_was_off_still_wakes_for_a_week() {
+    let hour = 60 * 60 * 1000;
+    let week = 7 * 24 * hour;
+    for (age_ms, arrives) in [(9 * hour, true), (week, true), (week + 1, false)] {
+        let t = Test::new(REPO, false);
+        t.f.clock.advance(age_ms);
+        let admitted = t.admit_late(ISSUE, REPO, opened(ISSUE_SAMPLE), age_ms);
+        assert_eq!(admitted, usize::from(arrives), "{age_ms}");
+        if arrives {
+            t.finish_run();
+        }
+        let writes = t.writes();
+        assert_eq!(writes.len(), usize::from(arrives), "{age_ms}: {writes:#?}");
+        assert!(writes.iter().all(|write| write["action"] == "wake"));
+    }
+}
+
+/// Every computer was off, so Plexus first saw the evening's issue when one woke
+/// up, and announced it then.
+#[test]
+fn news_that_plexus_first_sees_after_a_night_still_wakes_for_a_week() {
+    let t = Test::new(REPO, false);
+    let mut body = opened(ISSUE_SAMPLE);
+    body["updated_at"] = json!("2026-08-20T03:02:03.456Z");
+    body["observed_at"] = json!("2026-08-20T12:02:03.456Z");
+    t.run(ISSUE, REPO, body);
+    let writes = t.writes();
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(writes[0]["action"], "wake");
+
+    for (updated_at, arrives) in [
+        ("2026-08-13T12:02:03.456Z", true),
+        ("2026-08-13T12:02:03.455Z", false),
+    ] {
+        let t = Test::new(REPO, false);
+        let mut body = opened(ISSUE_SAMPLE);
+        body["updated_at"] = json!(updated_at);
+        body["observed_at"] = json!("2026-08-20T12:02:03.456Z");
+        t.run(ISSUE, REPO, body);
+        assert_eq!(t.writes().len(), usize::from(arrives), "{updated_at}");
     }
 }
 

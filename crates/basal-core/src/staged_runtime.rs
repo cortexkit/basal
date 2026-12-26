@@ -42,6 +42,9 @@ struct Services {
     /// Set by the first call that is prepared here. Each activation has its own
     /// `Services`, so this lives no longer than the activation.
     pinned: Mutex<Option<Arc<Pinned>>>,
+    /// The position of the call whose refusal the script didn't catch, if that
+    /// is how it failed.
+    uncaught: OnceLock<u64>,
 }
 
 /// What a run's calls are prepared from that can't change while the run lives:
@@ -290,6 +293,8 @@ struct Effects {
     delivered: bool,
     /// See [`key_gone`].
     key_gone: Option<String>,
+    /// See [`refused_call`].
+    refused_call: Option<String>,
     refusals: Vec<String>,
     audit_actor: Option<String>,
 }
@@ -311,6 +316,7 @@ impl TerminalWrite for Effects {
                 self.tells_repeats,
                 self.delivered,
                 self.key_gone.as_deref(),
+                self.refused_call.as_deref(),
             )?;
         }
         for body in &self.refusals {
@@ -335,6 +341,9 @@ impl TerminalWrite for Effects {
     }
 }
 impl TerminalEffects for Services {
+    fn uncaught_refusal(&self, position: u64) {
+        let _ = self.uncaught.set(position);
+    }
     fn capture(
         &self,
         live: &LiveRun,
@@ -387,6 +396,10 @@ impl TerminalEffects for Services {
             tells_repeats,
             delivered: woke_a_fonso(state),
             key_gone,
+            refused_call: self
+                .uncaught
+                .get()
+                .and_then(|position| refused_call(state, *position)),
             refusals,
             audit_actor: self.audit_actor.clone(),
         }))
@@ -422,6 +435,30 @@ fn key_gone(state: &State) -> Option<String> {
         let code = read(&arrival.value)?["code"].as_str()?.to_owned();
         basal_host::secrets::key_gone(&code).then_some(code)
     })
+}
+
+/// What the owner reads instead of `script` if the script failed with the
+/// refusal of its call at `position`: `script:<module>.<code>`. `None` for a call
+/// that names no module, and for anything but plain words, because the provider
+/// writes the code and a notice must not carry private text.
+fn refused_call(state: &State, position: u64) -> Option<String> {
+    let call = state.calls.get(&position)?;
+    let (CallKind::Op { module, .. } | CallKind::OpFor { module, .. }) = &call.identity.kind else {
+        return None;
+    };
+    let arrival = call
+        .arrival
+        .as_ref()
+        .filter(|arrival| arrival.settlement == Settlement::Rejected)?;
+    let value: serde_json::Value = serde_json::from_str(arrival.value.as_str()).ok()?;
+    let code = value["code"].as_str()?;
+    let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    let plain = !module.is_empty()
+        && module.bytes().all(|b| word(b) || b == b'-')
+        && !code.is_empty()
+        && code.bytes().all(word);
+    let told = format!("script:{module}.{code}");
+    (plain && told.len() <= crate::owner_notice::MAX_ERROR_KIND_BYTES).then_some(told)
 }
 
 fn request(live: &LiveRun, intent: &Intent) -> Result<CallRequest> {
@@ -1420,6 +1457,7 @@ impl Runtime {
             acknowledgements: Default::default(),
             audit_actor: None,
             pinned: Default::default(),
+            uncaught: Default::default(),
         });
         self.shared
             .staged_hosts
@@ -1442,6 +1480,7 @@ impl Runtime {
                 acknowledgements: Default::default(),
                 audit_actor: None,
                 pinned: Default::default(),
+                uncaught: Default::default(),
             }),
             self.shared.hooks.clone(),
             budgets,
@@ -1676,6 +1715,7 @@ impl Runtime {
                                 acknowledgements: Default::default(),
                                 audit_actor: None,
                                 pinned: Default::default(),
+                                uncaught: Default::default(),
                             }),
                         );
                         terminal.error_kind = match cause {
@@ -1759,6 +1799,7 @@ impl Runtime {
                             acknowledgements: Default::default(),
                             audit_actor: None,
                             pinned: Default::default(),
+                            uncaught: Default::default(),
                         }),
                     );
                     terminal.error_kind = Some(kind.clone());
@@ -1788,6 +1829,7 @@ impl Runtime {
                     acknowledgements: Default::default(),
                     audit_actor: None,
                     pinned: Default::default(),
+                    uncaught: Default::default(),
                 }),
                 self.config.activation_deadline,
             );
@@ -2077,6 +2119,7 @@ impl Runtime {
             acknowledgements: Default::default(),
             audit_actor: audit_actor.map(str::to_owned),
             pinned: Default::default(),
+            uncaught: Default::default(),
         });
         let mut terminal = Terminal::with_record_budgets(
             live,

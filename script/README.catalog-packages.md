@@ -35,7 +35,7 @@ so that those personas accept it, too. Take only `flow-github-repo-events` from 
 script/catalog-packages.sh <out-dir> --package-version github-repo-events=5.2.1
 ```
 
-Released as patches: `board-tidy` 13 as 9.0.4, `review-findings` 4 as 2.0.2, and
+Released as patches: `board-tidy` 13 as 9.0.4, `review-findings` 5 as 2.0.3, and
 `packages/flow-docs-proposals` 3 as 1.0.2 (that folder isn't built by this
 script; its `ck.json` follows the published one).
 
@@ -57,8 +57,8 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 | `cortexkit--flow-watch-file` | 7 | `37d17da2e7ac3b48724ef22e8abd6e68895a8ad19e8b93b712ce88a213f12eb8` |
 | `cortexkit--flow-watch-git` | 8 | `e48b5c5af26dae5f67ca1d96352b7692ee1d3541b70f03fe6a0d45d34eb9aaa9` |
 | `cortexkit--flow-watch-github` | 9 | `f3862cdee3242e082fe2200a30670e11861ebf440ff29ec83bcfe354ea26fe9b` |
-| `cortexkit--flow-review-findings` | 4 | `9da6f0ae3f701165787c8a202e19dc83c3e0d9a9d2f3882599ac3908c27f49fb` |
-| `cortexkit--flow-github-repo-events` | 8 | `17071b83020423e97b4924a53e7c3db7d09439f2033ef37d3e59a8007c57a948` |
+| `cortexkit--flow-review-findings` | 5 | `1f81dbe21f3c87afb45842bf582e54d650eea68b7a3f8456ea6faf57cb13020e` |
+| `cortexkit--flow-github-repo-events` | 8 | `a243b646de58a2cfe9e63074f6832e80d9b2efd22da2b64ea0a612c75d82fa8c` |
 | `cortexkit--flow-github-ci-watch` | 5 | `eac1fe0a9663c48cc69b26ef0afaefacaa0103a5e9a61bafc2278fce64def01d` |
 | `cortexkit--flow-board-tidy` | 13 | `1266af7a5868b12a12685be78f96458944d7687af55eb85bd7fefebdbe3a1b62` |
 | `cortexkit--flow-daily-check-in` | 4 | `0c07b8f5e789f1eb0ea2e7c807e0c26fa6f89c05eccf8d816800ba2e966d45dc` |

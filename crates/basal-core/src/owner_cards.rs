@@ -241,6 +241,12 @@ pub(crate) mod samples {
         let mut sums = String::new();
         for (name, bytes) in [
             (
+                "failing-refused-call.json",
+                &include_bytes!(
+                    "../../../test-vectors/flow-owner-cards-v1-pretag/failing-refused-call.json"
+                )[..],
+            ),
+            (
                 "failing-repeats.json",
                 &include_bytes!(
                     "../../../test-vectors/flow-owner-cards-v1-pretag/failing-repeats.json"

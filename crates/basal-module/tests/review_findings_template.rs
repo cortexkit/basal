@@ -20,11 +20,13 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/review-findings/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/review-findings/flow.js");
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const OWNER: &str = "agent_47120287c700722b";
 const REPO: &str = "example/project";
 const COMMENT: &str = "github_pr_review_comment_created";
 const REVIEW: &str = "github_pr_review_submitted";
+const HOUR_MS: i64 = 60 * 60 * 1000;
+const WEEK_MS: i64 = 7 * 24 * HOUR_MS;
 
 fn text(value: Value) -> JsonText {
     JsonText::new(value.to_string()).unwrap()
@@ -205,8 +207,7 @@ impl Test {
             }])
             .unwrap();
         let watched = instance["params"]["repo"].as_str().unwrap();
-        let expected =
-            usize::from(repo.eq_ignore_ascii_case(watched) && age_ms <= 6 * 60 * 60 * 1000);
+        let expected = usize::from(repo.eq_ignore_ascii_case(watched) && age_ms <= WEEK_MS);
         assert_eq!(report.admitted, expected);
         let startable = self.f.module.rt.startable().unwrap();
         assert_eq!(startable.len(), expected, "{startable:?}");
@@ -292,8 +293,8 @@ fn manifest_has_one_bounded_parameter_and_self_only_event_grants() {
     assert_eq!(
         m["trigger"],
         json!({"events":[
-            {"module":"plexus","name":COMMENT,"version":1,"match":{"repo":"$params.repo"},"max_age":"6h"},
-            {"module":"plexus","name":REVIEW,"version":1,"match":{"repo":"$params.repo"},"max_age":"6h"}
+            {"module":"plexus","name":COMMENT,"version":1,"match":{"repo":"$params.repo"},"max_age":"7d"},
+            {"module":"plexus","name":REVIEW,"version":1,"match":{"repo":"$params.repo"},"max_age":"7d"}
         ]})
     );
 }
@@ -556,23 +557,30 @@ fn long_feedback_is_cut_by_bytes_between_characters() {
 }
 
 #[test]
-fn six_hour_old_backlog_is_not_admitted() {
+fn feedback_announced_while_the_computer_was_off_still_wakes() {
     let t = Test::new();
     let instance = t.instance();
-    t.notice(
-        &instance,
-        COMMENT,
-        REPO,
-        comment("greptile[bot]"),
-        6 * 60 * 60 * 1000 + 1,
-    );
-    t.notice(
-        &instance,
-        REVIEW,
-        REPO,
-        review("reviewer", false, "commented"),
-        6 * 60 * 60 * 1000 + 1,
-    );
+    // Both were announced after the instance was made.
+    t.f.clock.advance(WEEK_MS);
+    let night = 9 * HOUR_MS;
+    t.notice(&instance, COMMENT, REPO, comment("greptile[bot]"), night);
+    let person = review("reviewer", false, "commented");
+    t.notice(&instance, REVIEW, REPO, person, WEEK_MS);
+    let items = t.items();
+    assert_eq!(items.len(), 2, "{items:#?}");
+    assert!(items.iter().all(|item| item["action"] == "wake"));
+}
+
+#[test]
+fn feedback_older_than_a_week_is_not_admitted() {
+    let t = Test::new();
+    let instance = t.instance();
+    let late = WEEK_MS + 1;
+    // Announced after the instance was made, so only their age keeps them out.
+    t.f.clock.advance(late);
+    t.notice(&instance, COMMENT, REPO, comment("greptile[bot]"), late);
+    let person = review("reviewer", false, "commented");
+    t.notice(&instance, REVIEW, REPO, person, late);
     assert!(t.items().is_empty());
     assert_eq!(t.host.reads.load(Ordering::Relaxed), 0);
 }

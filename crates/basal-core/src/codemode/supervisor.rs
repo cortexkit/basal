@@ -1279,7 +1279,13 @@ impl Driver {
             prelude_hash: self.shared.prelude_hash,
             script: self.run.program.clone(),
             trigger: JsonText::null(),
-            self_input: JsonText::null(),
+            // A worker session's run belongs to no agent. The worker words the
+            // error about a missing tool by it.
+            self_input: if self.run.agent_id.is_empty() {
+                JsonText::new(r#"{"worker":true}"#).expect("static JSON")
+            } else {
+                JsonText::null()
+            },
             params_input: JsonText::null(),
             budgets: Budgets {
                 js_time_micros: 10_000_000,

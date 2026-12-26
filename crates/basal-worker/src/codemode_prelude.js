@@ -1,7 +1,7 @@
 // The codemode environment has only catalog tools, console output and the
 // sleep and waitFor pauses. Native entry points and pending promises stay
 // private to this activation's closure.
-(function (native, names) {
+(function (native, names, selfInput) {
   'use strict';
   const issueTool = native.issueTool;
   const issuePrimitive = native.issuePrimitive;
@@ -177,6 +177,9 @@
     if (!delete G[key]) throw new TypeErrorCtor('lockdown could not remove global ' + key);
   }
 
+  // A worker session gets no tools from plugins at all, so it can't call a
+  // missing one outside the program either.
+  const forWorker = parse(selfInput)?.worker === true;
   const catalog = Object.create(null);
   const namespaces = Object.create(null);
   function exposeTool(target, key, name, resultOnly) {
@@ -350,8 +353,10 @@
     const scope = topLevel ? 'tools' : 'tools.' + namespace;
     const count = topLevel ? topCount : keys.length;
     const closing = topLevel
-      ? ' Not every tool is available inside programs; call a missing one directly, outside the program.' +
-        ' To wait inside a program, use waitFor or sleep.'
+      ? (forWorker ? '' :
+          ' Not every tool is available inside programs; call a missing one directly, outside the program.') +
+        ' To wait inside a program, use waitFor or sleep.' +
+        (forWorker ? ' Workers have no tools from plugins. If you need one, tell your Fonso what you need.' : '')
       : '';
     const pointer = ' Object.keys(' + scope + ') lists all ' + count + '.';
     // Build the index only on a missing lookup that needs suggestions. A

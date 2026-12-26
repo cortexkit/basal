@@ -702,15 +702,11 @@ impl Activation {
                                             )
                                     })
                             })?;
-                            self.fail(
-                                if readiness {
-                                    "readiness_rejection"
-                                } else {
-                                    "script"
-                                },
-                                message,
-                                effects,
-                            )
+                            if readiness {
+                                return self.fail("readiness_rejection", message, effects);
+                            }
+                            effects.uncaught_refusal(position);
+                            self.fail("script", message, effects)
                         }
                         ActivationResult::Failed(other) => {
                             self.fail("activation", format!("{other:?}"), effects)

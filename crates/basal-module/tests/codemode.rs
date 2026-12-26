@@ -1348,6 +1348,35 @@ fn a_worker_scope_runs_a_worker_run_that_names_no_agent() {
 }
 
 #[test]
+fn a_worker_run_that_misses_a_tool_is_told_to_ask_its_fonso() {
+    let rig = rig("worker-missing-tool", false);
+    rig.core.release();
+    let result = rig
+        .fixture
+        .module
+        .handle_tool(
+            &worker_context("task-1"),
+            ToolCallRequest::new(
+                "codemode",
+                json!({"code":"return await tools.linear_save_issue({});"}),
+            )
+            .with_call_key("worker"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    let run = &result["structuredContent"];
+    assert_eq!(run["error"]["code"], "script", "{run}");
+    let message = run["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(
+            " Workers have no tools from plugins. If you need one, tell your Fonso what you need.\n"
+        ),
+        "{message}"
+    );
+    assert!(!message.contains("directly"), "{message}");
+}
+
+#[test]
 fn sidekick_run_uses_the_frozen_prefrontal_catalog_without_a_preset() {
     let rig = rig("sidekick-reader", false);
     rig.core.sidekick.store(true, Ordering::SeqCst);

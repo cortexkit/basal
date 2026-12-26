@@ -366,6 +366,9 @@ similar callable names, if any, followed by where to find all names, for example
 `Similar: linear_CreateIssue, linear_UpdateIssue. Object.keys(tools) lists all 351.`
 Ability actions appear as `calendar.events_get` in suggestions. A compact error
 for a missing `tools.calendar` action points to `Object.keys(tools.calendar)`.
+The error for a missing tool also advises to call it directly, outside the program.
+In a [worker run](#worker-runs) it leaves that out and ends with `Workers have no
+tools from plugins. If you need one, tell your Fonso what you need.`
 
 `Object.keys(tools)`, `name in tools` and `typeof tools.<listed name>` work as
 usual, and `then`, `toJSON` and symbol keys read as undefined, so `await tools`

@@ -9,6 +9,9 @@ const KIND: &str = "flow.owner_notice";
 /// runs once a day would otherwise fail for three days before anyone hears.
 const LONG_STREAK_MS: i64 = 12 * 60 * 60 * 1000;
 
+/// Prefrontal refuses a notice with a longer `error_kind`.
+pub(crate) const MAX_ERROR_KIND_BYTES: usize = 128;
+
 #[derive(Default)]
 struct Streak {
     count: u64,
@@ -63,7 +66,7 @@ fn streak(conn: &Connection, flow: &str) -> Result<Streak> {
 
 fn sanitize(code: &str) -> String {
     code.bytes()
-        .take(128)
+        .take(MAX_ERROR_KIND_BYTES)
         .map(|b| {
             if b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.:-".contains(&b) {
                 char::from(b)
@@ -171,7 +174,9 @@ fn next_episode(tx: &Transaction, flow: &str, now: i64) -> Result<i64> {
 /// `tells_repeats` says that prefrontal takes the member `repeats`. An older one
 /// refuses a notice with it. `delivered` says that the run got a message through
 /// that wakes a Fonso. `key_gone` is the vault's code if it refused the run a
-/// declared key that was deleted or replaced.
+/// declared key that was deleted or replaced. `refused_call` names the module and
+/// the code if the run failed with the refusal of one of its calls; it is told in
+/// place of `script`, and only here: the stored run keeps `script`.
 pub(crate) fn finish_run_staged(
     tx: &Transaction,
     run_id: &str,
@@ -179,8 +184,17 @@ pub(crate) fn finish_run_staged(
     tells_repeats: bool,
     delivered: bool,
     key_gone: Option<&str>,
+    refused_call: Option<&str>,
 ) -> Result<()> {
-    finish(tx, run_id, now, tells_repeats, delivered, key_gone)
+    finish(
+        tx,
+        run_id,
+        now,
+        tells_repeats,
+        delivered,
+        key_gone,
+        refused_call,
+    )
 }
 
 fn counted(conn: &Connection, id: &str, state: &str, kind: Option<&str>) -> Result<bool> {
@@ -306,6 +320,7 @@ fn finish(
     tells_repeats: bool,
     delivered: bool,
     key_gone: Option<&str>,
+    refused_call: Option<&str>,
 ) -> Result<()> {
     let (flow, state, version, kind): (String, String, u32, Option<String>) = tx.query_row(
         "SELECT flow_id,state,flow_version,error_kind FROM run_history WHERE run_id=?1",
@@ -373,7 +388,17 @@ fn finish(
                 }
                 Some(streak)
             }
-            _ => to_tell(tx, run_id, &flow, &state, kind.as_deref(), now, delivered)?,
+            _ => {
+                let mut told = to_tell(tx, run_id, &flow, &state, kind.as_deref(), now, delivered)?;
+                if let Some(refused) = refused_call
+                    && let Some(latest) = told.as_mut().and_then(|streak| streak.latest.as_mut())
+                    && latest.run_id == run_id
+                    && latest.kind.as_deref() == Some("script")
+                {
+                    latest.kind = Some(refused.into());
+                }
+                told
+            }
         };
         if let Some(mut streak) = told {
             if tells_repeats {
@@ -551,14 +576,21 @@ mod tests {
 
     #[test]
     fn a_failing_notice_can_say_whether_the_flow_runs_again() {
-        for (name, count, since, repeats) in [
-            ("failing-repeats.json", 3, 1000, true),
-            ("failing-used-up.json", 1, 3000, false),
+        for (name, count, since, repeats, error) in [
+            ("failing-repeats.json", 3, 1000, true, "script"),
+            (
+                "failing-refused-call.json",
+                3,
+                1000,
+                true,
+                "script:plexus.sign_in_needed",
+            ),
+            ("failing-used-up.json", 1, 3000, false, "script"),
         ] {
             let run = Failure {
                 run_id: "run-3".into(),
                 version: 2,
-                kind: Some("script".into()),
+                kind: Some(error.into()),
                 started: true,
             };
             let streak = Streak {

@@ -929,3 +929,113 @@ fn a_one_time_run_that_delivered_its_message_is_not_told_as_failed() {
         }
     }
 }
+
+/// Fails the run of event `n` with the refusal of a call that the script made.
+/// Without `passed_on`, the script caught it and failed with an error of its own.
+fn fail_after_refusal(f: &Fixture, n: u64, kind: &CallKind, refusal: &str, passed_on: bool) {
+    use crate::run_records::{Arrival, ArrivalDurability, Body, CallIdentity};
+    f.rt.admit_events(&[notice(n)]).unwrap();
+    let id = f.rt.startable().unwrap()[0].0.clone();
+    let call = basal_proto::HostCall {
+        position: 0,
+        kind: kind.clone(),
+        args: JsonText::new("{}").unwrap(),
+    };
+    let identity = CallIdentity::new(call, crate::StoredClass::Query);
+    f.rt.fixture_append(&id, Body::Issued(identity)).unwrap();
+    let value = JsonText::new(refusal).unwrap();
+    let arrival = Arrival {
+        position: 0,
+        arrival_seq: 0,
+        outcome: "rejected".into(),
+        settlement: Settlement::Rejected,
+        value_hash: crate::ids::payload_hash(Settlement::Rejected, &value),
+        value,
+        handle: None,
+        usage: None,
+        cost_micros: None,
+        kv_effect: None,
+        durability: ArrivalDurability::default(),
+    };
+    f.rt.fixture_append(&id, Body::Arrived(arrival)).unwrap();
+    let mut body = reply();
+    body["result"]["event_key"] = json!(notice(n).event_key);
+    f.reply(body, Settlement::Fulfilled);
+    let mut worker = Worker::new(false);
+    if passed_on {
+        worker.result = Some(ActivationResult::Failed(
+            basal_proto::Failure::ScriptHostRejection {
+                position: 0,
+                message: "private detail must not leave basal".into(),
+            },
+        ));
+    }
+    f.rt.activate(&id, &mut worker).unwrap();
+    assert_eq!(worker.starts, 1);
+    // Only the notice names the refusal.
+    let run = f.rt.run(&id).unwrap();
+    assert_eq!(run.state, crate::RunState::Failed);
+    assert_eq!(run.error_kind.as_deref(), Some("script"));
+}
+
+/// `script` alone sends a Fonso looking for a mistake in a script that is right.
+#[test]
+fn a_failing_notice_names_the_refusal_that_the_script_passed_on() {
+    let op = |module: &str| CallKind::Op {
+        module: module.into(),
+        op: "github_read".into(),
+    };
+    let refused = |code: &str| json!({"code":code,"message":"private text"}).to_string();
+    let longest = "a".repeat(128 - "script:plexus.".len());
+    let longest_told = format!("script:plexus.{longest}");
+    for (kind, refusal, passed_on, told) in [
+        (
+            op("plexus"),
+            refused("sign_in_needed"),
+            true,
+            "script:plexus.sign_in_needed",
+        ),
+        (
+            CallKind::OpFor {
+                module: "magic-context".into(),
+                op: "remember".into(),
+            },
+            refused("quota_2"),
+            true,
+            "script:magic-context.quota_2",
+        ),
+        (op("plexus"), refused(&longest), true, longest_told.as_str()),
+        (
+            op("plexus"),
+            refused(&format!("{longest}a")),
+            true,
+            "script",
+        ),
+        (op("plexus"), refused("No such key: Bob"), true, "script"),
+        (op("plexus"), refused(""), true, "script"),
+        (
+            op("plexus"),
+            json!({"message":"x"}).to_string(),
+            true,
+            "script",
+        ),
+        (
+            CallKind::Primitive(basal_proto::Primitive::NetFetch),
+            refused("timeout"),
+            true,
+            "script",
+        ),
+        (op("plexus"), refused("sign_in_needed"), false, "script"),
+    ] {
+        let f = setup();
+        for n in 1..=3 {
+            fail_after_refusal(&f, n, &kind, &refusal, passed_on);
+        }
+        let mut bus = NoticeBus::default();
+        bus.drain(&f);
+        assert_eq!(bus.sent.len(), 1);
+        assert_eq!(bus.sent[0]["error_kind"], told, "{refusal}");
+        assert_eq!(bus.sent[0]["phase"], "script");
+        assert!(!bus.sent[0].to_string().contains("private"));
+    }
+}

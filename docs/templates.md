@@ -49,9 +49,9 @@ refusal of that question is ignored, and the watch stays live either way.
 
 The watch uses Plexus v2 issue, pull request and release notices. It wakes the
 agent for newly opened issues and pull requests and comments by people. Pushes,
-bot comments and releases go into the digest without waking the agent. The
-watch reads event bodies but does not write to GitHub. It stays live until it
-expires or the agent ends it.
+bot comments and releases go into the digest without waking the agent. News
+from a time when the computer was off still arrives, up to seven days late. The watch reads event bodies but does not write to GitHub. It stays live
+until it expires or the agent ends it.
 
 ## Review feedback: `review-findings`
 
@@ -62,7 +62,7 @@ is registered and approved, an agent creates an instance for its repository:
 ```json
 {
   "template": "review-findings",
-  "version": 3,
+  "version": 5,
   "params": { "repo": "owner/name" },
   "expires_in": "365d"
 }
@@ -80,8 +80,8 @@ avoid repeating their inline findings. The repository's own bot is skipped using
 Plexus's `github_read` action `github.bindings.list`, cached for ten minutes.
 If bindings cannot be read or no bot is bound, delivery continues, skipping only
 logins ending in `-alfonso[bot]`. Both review event subscriptions discard notices
-older than six hours to avoid flooding after an outage. The instance stays live
-after delivery until it expires or is ended.
+that were announced more than seven days ago. The instance stays live after
+delivery until it expires or is ended.
 
 ## Parameters in the manifest
 

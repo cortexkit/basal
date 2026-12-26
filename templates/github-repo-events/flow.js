@@ -1,5 +1,9 @@
 // Keep the digest text and observation history in step with flows/github-events.
-const MAX_AGE_MS = 6 * 60 * 60 * 1000;
+// After a night with every computer off, Plexus first sees the evening's news in
+// the morning: each issue or pull request once, in its latest state. A new watch
+// announces only what changes from then on, so a week lets no flood of old news
+// in. The manifest's max_age gives a notice the same week once it is announced.
+const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const ROLLING_MS = 30 * 60 * 1000;
 const CAP_MS = 60 * 60 * 1000;
 const COMMENT_DELAY_MS = 10 * 60 * 1000;

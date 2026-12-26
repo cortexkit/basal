@@ -858,6 +858,7 @@ fn owner_lost_worker_is_reaped_before_close_can_drain() {
                 acknowledgements: Default::default(),
                 audit_actor: None,
                 pinned: Default::default(),
+                uncaught: Default::default(),
             };
             stopped.send(services.stop_worker(&id)).unwrap();
         })

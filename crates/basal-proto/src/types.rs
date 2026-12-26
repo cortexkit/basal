@@ -454,6 +454,8 @@ pub struct ActivationRequest {
     /// The trigger payload, exposed to the script as the frozen `trigger`.
     pub trigger: JsonText,
     /// Admission-time instance identity, exposed as `self`; null for plain flows.
+    /// For `Profile::Codemode` it is `{"worker":true}` if a worker session runs
+    /// the program and null otherwise; the program can't read it.
     pub self_input: JsonText,
     /// Admission-time template values; null outside template instances.
     pub params_input: JsonText,

@@ -1264,7 +1264,7 @@ impl Activation<'_> {
                     for (index, name) in request.tools.iter().enumerate() {
                         names.set(index, name.as_str())?;
                     }
-                    prelude.call((native, names))?
+                    prelude.call((native, names, request.self_input.as_str()))?
                 } else {
                     options.filename = Some("prelude.js".into());
                     let prelude: Function = ctx.eval_with_options(PRELUDE, options)?;

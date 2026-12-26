@@ -26,6 +26,9 @@ use crate::{
 /// The returned closure owns its inputs and performs SQLite work only. It must
 /// not query the old execution tables or take a registry/accounting lock.
 pub trait TerminalEffects: Send + Sync + 'static {
+    /// The script is about to fail because it didn't catch the refusal of its
+    /// call at `position`. Comes before [`Self::capture`] of that end.
+    fn uncaught_refusal(&self, _position: u64) {}
     fn capture(
         &self,
         live: &LiveRun,

@@ -305,6 +305,30 @@ fn codemode_missing_tool_without_match_has_no_suggestion() {
     assert!(report.calls.is_empty());
 }
 
+/// A worker session calls no tool outside its programs, so the error doesn't
+/// send it there. Similar names from its own list still come first.
+#[test]
+fn codemode_missing_tool_tells_a_worker_to_ask_its_fonso() {
+    let program = "try { tools.linear_save; } catch (e) { return e.message; }";
+    let closing = "To wait inside a program, use waitFor or sleep. Workers have no tools from plugins. If you need one, tell your Fonso what you need.";
+    let mut req = request(program);
+    req.self_input = JsonText::new(r#"{"worker":true}"#).unwrap();
+    assert_eq!(
+        value(&run(req.clone())),
+        format!(
+            "tools.linear_save is not available in this codemode run. Available tools: echo (1). {closing}"
+        )
+    );
+    req.tools = (0..20).map(|i| format!("tool_{i:02}")).collect();
+    req.tools.push("save_draft".into());
+    assert_eq!(
+        value(&run(req)),
+        format!(
+            "tools.linear_save is not available in this codemode run. Similar: save_draft. Object.keys(tools) lists all 21. {closing}"
+        )
+    );
+}
+
 #[test]
 fn codemode_missing_tool_with_two_matches_has_no_suggestion() {
     let mut req = request(
