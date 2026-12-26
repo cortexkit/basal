@@ -1476,6 +1476,43 @@ fn uncertain_reply_then_failed_resend_preserves_the_cingulate_card() {
 }
 
 #[test]
+fn a_card_that_got_lost_until_its_statements_ended_is_filed_anew() {
+    const STATEMENTS_END: i64 = 2_000_000_000_000;
+    let fake = Fake::new().with_consent_provider();
+    let f = fixture(fake.clone());
+    f.clock.set(STATEMENTS_END - 1);
+    fake.enqueue(
+        "consent.request",
+        vec![Err(WireError::TimedOut("timed out".into()))],
+    );
+    assert_eq!(install(&f, 1).unwrap_err().code, "consent_unavailable");
+    let lost = f.module.rt.cards(FLOW).unwrap().remove(0);
+    assert_eq!(lost.attempt, Some(1));
+
+    f.clock.set(STATEMENTS_END);
+    let again = install(&f, 1).unwrap();
+    assert_eq!(again["outcome"], "card_raised");
+    assert_eq!(again["attempt"], 2);
+    let old = lost.install_id.unwrap();
+    assert_ne!(again["install_id"], old);
+    let asked = fake.calls("secret.request_flow_approval");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[1]["params"]["flow"]["install_id"],
+        again["install_id"]
+    );
+
+    fake.enqueue(
+        "secret.revoke_flow_grants",
+        vec![Ok(json!({"status":"revoked","grants":0}))],
+    );
+    f.module.rt.drain_secret_revocations().unwrap();
+    let revokes = fake.calls("secret.revoke_flow_grants");
+    assert_eq!(revokes.len(), 1);
+    assert_eq!(revokes[0]["params"]["flow_install_id"], old);
+}
+
+#[test]
 fn second_review_typed_revoke_readiness_and_scope_failures_retry() {
     use basal_host::flow_refusal::{FlowRefusal, RefusalReason as R};
     for reason in [

@@ -352,10 +352,11 @@ filed unchanged. Approving a version that declares secrets requires a card grant
 
 An unavailable vault or Cingulate returns `consent_unavailable` with
 `detail.retryable: true`; install again to retry. If the card may have reached
-Cingulate, retrying sends the exact same attempt and prepared statements, even
-after their expiry. A grant accepted on time still approves the matched version
+Cingulate, retrying sends the exact same attempt and prepared statements until
+those statements end. A grant accepted on time still approves the matched version
 if its answer arrives late. A definitely unsent, expired or refused attempt
-ends; the next flow attempt uses a new `install_id`. Basal does not retry
+ends, and so does an unconfirmed one whose statements have ended; the next flow
+attempt uses a new `install_id`. Basal does not retry
 interactive filing in the background. Secret cleanup is pinned to the old id,
 so it cannot affect a later attempt.
 
