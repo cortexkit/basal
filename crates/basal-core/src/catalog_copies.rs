@@ -501,6 +501,8 @@ pub(crate) fn settle_local_hold(
         identity::end_catalog_flows(tx, agent, now)?;
         return Ok(());
     }
+    // A new version below must not turn on a flow that the person keeps off.
+    crate::grant_loss::keep_disabled(tx, Some(agent), now)?;
     // Reconcile only serving copies that missed a replacement. A decline
     // clears update_version, so the latest attempt for the target also has
     // to be checked before interpreting a version mismatch as missed work.

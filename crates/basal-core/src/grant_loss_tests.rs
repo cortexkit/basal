@@ -878,6 +878,38 @@ fn an_older_answer_to_keep_a_flow_disabled_becomes_the_persons_stop_at_a_start()
     }
 }
 
+/// The start leaves the flows of a held agent alone, so the end of the hold does
+/// the same for that agent.
+#[test]
+fn an_older_answer_to_keep_a_flow_disabled_becomes_the_persons_stop_when_a_hold_ends() {
+    let f = Fixture::new("old-agent");
+    f.lose("run", absence(json!("g1.card")), json!({}));
+    f.rt.answer_decision_on(&cingulate(), &answer_for(&f, Some("keep_disabled")))
+        .unwrap();
+    f.rt.store()
+        .write(|tx| {
+            tx.execute("UPDATE flows SET disabled_by='basal'", [])?;
+            tx.execute(
+                "INSERT INTO agent_move_holds(agent_id,kind,cut_id,at)
+                 VALUES('old-agent','frozen','cut',1),('other-agent','frozen','other',1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let stopped_by = || f.rt.flow("flow").unwrap().unwrap().disabled_by.unwrap();
+    let lift = |agent: &str, cut: &str| {
+        f.rt.store()
+            .write(|tx| crate::agent_move::lift(tx, agent, cut, 1))
+            .unwrap();
+    };
+    f.rt.keep_disabled_after_update().unwrap();
+    lift("other-agent", "other");
+    assert_eq!(stopped_by(), "basal");
+    lift("old-agent", "cut");
+    assert_eq!(stopped_by(), "operator:operator");
+}
+
 #[test]
 fn grant_card_check_now_schedules_an_immediate_scoped_read() {
     let f = Fixture::new("old-agent");

@@ -1642,7 +1642,8 @@ full UTC date and time, so refusals on different days are distinguishable.
 polling for that grant, and the flow counts as switched off by the operator from then
 on: the stop moves with the agent, an update or an ensure keeps it, and only the
 operator's `flow.enable` lifts it. An answer that an earlier build took counts in the
-same way from the next start on. Expiry or silence applies neither choice and keeps
+same way from the next start on, and for an agent that is being moved or is
+archived then, once that ends. Expiry or silence applies neither choice and keeps
 background polling. Once the grant returns, basal marks the card stale and
 durably queues withdrawal on the card's raising provider (`consent.withdraw`),
 retrying while that provider is unavailable. An
