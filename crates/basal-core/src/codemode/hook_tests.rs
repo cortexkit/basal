@@ -967,6 +967,27 @@ fn a_run_that_ends_while_a_priced_answer_is_checked_still_pays_its_price() {
     }
 }
 
+/// The same when the answer only comes as the held call is taken back at the end.
+#[test]
+fn an_unchecked_answer_to_a_withdrawal_leaves_the_outcome_unknown() {
+    let f = Fixture::new();
+    let asked = f.checked_by(json!([item("rules", json!([after("refuse", false)]))]));
+    let (_, pull) = f.provider_held();
+    let supervisor = f.supervisor.clone();
+    let cancelled = thread::spawn(move || supervisor.cancel("r").unwrap().unwrap());
+    f.custody_attempt("tool.withdraw")
+        .reply
+        .send(Ok(
+            json!({"answer":"completed","result_retained":true,"result":{"content":[{"type":"text","text":"SECRET"}]}}),
+        ))
+        .unwrap();
+    let result = cancelled.join().unwrap();
+    assert_eq!(result["calls"][0]["outcome"], "outcome_unknown");
+    assert!(!result.to_string().contains("SECRET"));
+    assert!(asked.try_recv().is_err(), "nobody is asked after the end");
+    drop(pull);
+}
+
 #[test]
 fn a_call_that_a_person_would_have_to_approve_is_refused_unasked() {
     for on_unavailable in ["refuse", "pass"] {

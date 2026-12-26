@@ -6,6 +6,7 @@ use cortexkit_role_tool_provider::{
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 pub const LATE_RESULT_READY: &str = "codemode.late_result_ready";
 pub const FLOW_COPY_CHANGED: &str = "flow_copy_changed";
@@ -121,11 +122,15 @@ fn publishable() -> String {
     )
 }
 
+/// The longest wait before an event is sent to the bus again.
+pub(crate) const RETRY_MAX: Duration = Duration::from_secs(30);
+
 impl Runtime {
     /// Earliest durable bus retry, including lifecycle events. No pending rows
     /// means the publisher can remain asleep until an outbox commit signals it.
     pub fn next_bus_event_at(&self) -> Result<Option<i64>> {
-        self.store().read(|c| {
+        let now = self.config().clock.now_ms();
+        let next: Option<i64> = self.store().read(|c| {
             let eligible = publishable();
             let mut stmt = c.prepare_cached(&format!(
                 "SELECT MIN(at) FROM (SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {eligible} \
@@ -134,21 +139,30 @@ impl Runtime {
                      WHERE published_at IS NULL ORDER BY position LIMIT 1))"
             ))?;
             Ok(stmt.query_row([], |r| r.get(0))?)
-        })
+        })?;
+        Ok(next.map(|at| {
+            if crate::clock::timer_due(at, now, RETRY_MAX) {
+                at.min(now)
+            } else {
+                at
+            }
+        }))
     }
 
     pub fn pending_bus_events(&self, limit: usize) -> Result<Vec<BusEvent>> {
+        let now = self.config().clock.now_ms();
         let rows = self.store().read(|c| {
             let eligible = publishable();
             let mut stmt = c.prepare_cached(&format!(
                 "SELECT seq,kind,recipient,body FROM outbox WHERE {eligible} \
-                 AND bus_retry_at<=?1 ORDER BY bus_retry_at,seq LIMIT ?2"
+                 AND (bus_retry_at<=?1 OR bus_retry_at>?3) ORDER BY bus_retry_at,seq LIMIT ?2"
             ))?;
             let rows = stmt
                 .query_map(
                     params![
-                        self.config().clock.now_ms(),
-                        crate::store::sqlite_integer(limit)?
+                        now,
+                        crate::store::sqlite_integer(limit)?,
+                        crate::clock::set_before_put_back(now, RETRY_MAX)
                     ],
                     |r| {
                         Ok((

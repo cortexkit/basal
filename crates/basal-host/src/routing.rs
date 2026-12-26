@@ -174,19 +174,7 @@ impl ModuleOpsHost {
             let (flow, args) = if matches!(request.kind, CallKind::OpFor { .. }) {
                 let call: crate::target_scope::TargetCall = serde_json::from_value(args)
                     .map_err(|e| WireError::NeverSent(e.to_string()))?;
-                let flow = match self.transport.target_flow(request, &call) {
-                    // The daemon knows a higher number for the agent's access
-                    // record, and the refusal ended that record here. Ask once
-                    // more for a new one; nothing has been sent yet.
-                    Err(error)
-                        if error.refusal_code()
-                            == Some(subc_protocol::error_codes::SCOPE_EPOCH_REGRESSED) =>
-                    {
-                        self.transport.target_flow(request, &call)
-                    }
-                    flow => flow,
-                }?;
-                (flow, call.args)
+                (self.transport.target_flow(request, &call)?, call.args)
             } else {
                 (route.to_owned(), args)
             };

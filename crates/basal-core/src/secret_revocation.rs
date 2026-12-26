@@ -2,6 +2,7 @@
 use crate::{CoreError, Result, Runtime};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const KIND: &str = "secret.revoke_flow_grants";
 
@@ -149,6 +150,9 @@ fn decode_body(text: &str) -> Option<(Value, u64)> {
     Some((body, version))
 }
 
+/// The longest wait before the vault is asked again.
+pub(crate) const RETRY_MAX: Duration = Duration::from_secs(256);
+
 fn postpone(tx: &Transaction<'_>, seq: i64, attempts: u32, now: i64) -> Result<()> {
     let delay = 1000_i64 * (1_i64 << attempts.min(8));
     tx.execute(
@@ -197,8 +201,8 @@ impl Runtime {
     pub fn drain_secret_revocations(&self) -> Result<()> {
         let now = self.config().clock.now_ms();
         let rows = self.store().read(|connection| {
-            Ok(connection.prepare("SELECT seq,flow_id,body,attempts FROM outbox WHERE kind=?1 AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL AND retry_at<=?2 ORDER BY seq LIMIT 64")?
-                .query_map(params![KIND, now], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, u32>(3)?)))?
+            Ok(connection.prepare("SELECT seq,flow_id,body,attempts FROM outbox WHERE kind=?1 AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL AND (retry_at<=?2 OR retry_at>?3) ORDER BY seq LIMIT 64")?
+                .query_map(params![KIND, now, crate::clock::set_before_put_back(now, RETRY_MAX)], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, u32>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         for (seq, flow, body, attempts) in rows {

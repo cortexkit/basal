@@ -235,6 +235,8 @@ pub const FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 /// second while the flow scopes register, so warning on every retry would
 /// page on healthy restarts while saying nothing about how long the wait is.
 const INSTALL_GATE_DEFER_WARN_AFTER: Duration = Duration::from_secs(30);
+/// How long a withdrawal that failed waits for its next try.
+const WITHDRAWAL_RETRY: Duration = Duration::from_secs(60);
 
 /// A deferral streak older than this is dropped: no run waits this long.
 const STALE_GATE_DEFER_MS: i64 = 24 * 60 * 60 * 1000;
@@ -325,6 +327,7 @@ struct Inner {
     /// Runs currently waiting on the install gate. See [`GateDefer`].
     gate_defers: Mutex<BTreeMap<String, GateDefer>>,
     warned_withdrawals: Mutex<BTreeSet<(DecisionPath, String)>>,
+    /// When each withdrawal that was tried may be tried again.
     withdrawal_attempts: Mutex<BTreeMap<(DecisionPath, String), i64>>,
     wake: Arc<Wake>,
     // None prevents new engine threads. Register under this lock so shutdown
@@ -629,13 +632,13 @@ impl Engine {
                     .withdrawal_attempts
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                if attempts
-                    .get(&key)
-                    .is_some_and(|last| now.saturating_sub(*last) < 60_000)
-                {
+                if attempts.get(&key).is_some_and(|next| {
+                    !basal_core::clock::timer_due(*next, now, WITHDRAWAL_RETRY)
+                }) {
                     continue;
                 }
-                attempts.insert(key.clone(), now);
+                let next = now.saturating_add(WITHDRAWAL_RETRY.as_millis() as i64);
+                attempts.insert(key.clone(), next);
             }
             match inner.consent.withdraw_decision_on(&path, &id) {
                 Ok(()) => {

@@ -1488,12 +1488,6 @@ impl Transport for SubcTransport {
                 let message = refused
                     .message
                     .unwrap_or_else(|| "target scope was refused".into());
-                if code == subc_protocol::error_codes::SCOPE_EPOCH_REGRESSED {
-                    // The caller asks once more and then gets a new record, so
-                    // health doesn't report this refusal.
-                    (lease.retire)()?;
-                    return Err(WireError::Refused { code, message });
-                }
                 (lease.report_result)(Some((code.clone(), message.clone())));
                 if matches!(code.as_str(), "scope_expired" | "scope_epoch_ended") {
                     (lease.retire)()?;

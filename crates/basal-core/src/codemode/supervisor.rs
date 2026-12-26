@@ -1802,6 +1802,17 @@ impl Driver {
                 ),
             };
             let cost = self.priced(&tool.call).then(|| cost_of(&mapped, reported));
+            // Nobody has checked this answer, and the run is over; see
+            // `end_unchecked`.
+            let mapped = if !mapped.never_ran && self.checks_result(&tool.call) {
+                Mapped::rejected(
+                    Outcome::OutcomeUnknown,
+                    store::NO_OUTCOME,
+                    "the run ended before the answer was checked",
+                )
+            } else {
+                mapped
+            };
             let end = self.call_end(&mapped, cost);
             self.shared
                 .store

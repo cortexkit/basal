@@ -103,8 +103,14 @@ fn system_slept_ms() -> i64 {
 /// says nothing any more: without this, a wait of seconds would last as long
 /// as the clock was put back.
 pub fn timer_due(at: i64, now: i64, longest: Duration) -> bool {
+    now >= at || at > set_before_put_back(now, longest)
+}
+
+/// The same for a query over stored ends of waits: one that lies beyond this
+/// was set before the clock was put back.
+pub(crate) fn set_before_put_back(now: i64, longest: Duration) -> i64 {
     let longest = i64::try_from(longest.as_millis()).unwrap_or(i64::MAX);
-    now >= at || put_back_since(at.saturating_sub(longest), now)
+    now.saturating_add(longest).saturating_add(PUT_BACK_MS)
 }
 
 /// Called after a manual clock moves.
@@ -256,6 +262,45 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let watchers = clock.manual.as_ref().unwrap().watchers.lock().unwrap();
         assert!(watchers.is_empty(), "a dropped watcher must not be kept");
+    }
+
+    /// What waits in the store is due, too, if its time was written while the
+    /// clock was an hour ahead.
+    #[test]
+    fn stored_retries_do_not_wait_as_long_as_the_clock_was_put_back() {
+        const HOUR: i64 = 3_600_000;
+        let f = crate::runtime_authorization_regressions::TestRuntime::new();
+        f.rt.config().clock.set(0);
+        f.rt.store()
+            .write(|tx| {
+                // The vault's jobs can't be read, so a look only sets a new time.
+                tx.execute_batch(&format!(
+                    "INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES
+                       ({HOUR},'secret.revoke_flow_grants','flow','{{}}',{HOUR}),
+                       ({HOUR},'secret.flow_install_status','flow','{{}}',{HOUR});
+                     INSERT INTO outbox(at,kind,flow_id,body,bus_retry_at) VALUES
+                       ({HOUR},'flow.owner_notice','flow','{{\"notice_id\":\"n\"}}',{HOUR});
+                     INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at)
+                       VALUES ('flow',1,'flow_instance_ended','{{}}',{HOUR});"
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.rt.next_bus_event_at().unwrap(), Some(0));
+        assert_eq!(f.rt.pending_bus_events(10).unwrap().len(), 1);
+        assert_eq!(f.rt.pending_template_events(10).unwrap().len(), 1);
+        f.rt.drain_secret_revocations().unwrap();
+        f.rt.poll_flow_install_keys().unwrap();
+        let retries: Vec<i64> = f
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.prepare("SELECT retry_at FROM outbox WHERE kind LIKE 'secret.%'")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert_eq!(retries, [1_000, 1_000]);
     }
 
     #[test]

@@ -319,12 +319,15 @@ impl Runtime {
     }
 
     pub fn poll_flow_install_keys(&self) -> Result<()> {
+        let now = self.config().clock.now_ms();
+        let too_far =
+            crate::clock::set_before_put_back(now, crate::secret_revocation::RETRY_MAX);
         let rows = self.store().read(|c| {
             Ok(c.prepare(
                 "SELECT seq,body,attempts,at FROM outbox WHERE kind=?1 AND delivered_at IS NULL
-                AND bus_published_at IS NULL AND retry_at<=?2 ORDER BY retry_at,seq LIMIT 64",
+                AND bus_published_at IS NULL AND (retry_at<=?2 OR retry_at>?3) ORDER BY retry_at,seq LIMIT 64",
             )?
-            .query_map(params![JOB, self.config().clock.now_ms()], |r| {
+            .query_map(params![JOB, now, too_far], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,

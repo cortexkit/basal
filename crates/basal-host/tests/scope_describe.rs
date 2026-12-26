@@ -365,21 +365,13 @@ fn targeted_flow_uses_module_scope_apply_and_leaves_other_slots_on_refusal() {
                 json!({"op":"scope.apply","generation":3,"results":[
             {"ref":"agent-b","scope_epoch":2,"outcome":"refused","code":"scope_attribute_not_permitted"}],"end_results":[],"ended":[]}),
             ),
-            (
-                FrameType::Response,
-                json!({"op":"scope.apply","generation":4,"results":[
-            {"ref":"agent-c","scope_epoch":2,"outcome":"refused","code":"scope_epoch_regressed"}],"end_results":[],"ended":[]}),
-            ),
         ],
         |handle, runtime, requests| {
             // There is no consumer connection in this fixture. A provider RPC could
-            // not succeed; all four requests must use the registered module handle.
+            // not succeed; all three requests must use the registered module handle.
             let transport = SubcTransport::deferred(std::time::Duration::from_millis(100)).unwrap();
             transport.attach_flow_authority(handle.clone(), runtime.clone());
-            let retired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let retire = retired.clone();
-            transport.set_target_authorizer(Arc::new(move |_, call, _, _| {
-                let retire = retire.clone();
+            transport.set_target_authorizer(Arc::new(|_, call, _, _| {
                 Ok(TargetLease {
                     scope: TargetScope {
                         scope_ref: call.agent.clone(),
@@ -390,10 +382,7 @@ fn targeted_flow_uses_module_scope_apply_and_leaves_other_slots_on_refusal() {
                     targets: ["plexus".into()].into_iter().collect(),
                     verify_current: Box::new(|| Ok(())),
                     report_result: Box::new(|_| {}),
-                    retire: Box::new(move || {
-                        retire.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        Ok(())
-                    }),
+                    retire: Box::new(|| Ok(())),
                 })
             }));
             let session = transport.flow_scope_session().unwrap();
@@ -435,21 +424,13 @@ fn targeted_flow_uses_module_scope_apply_and_leaves_other_slots_on_refusal() {
                     .is_err()
             );
             assert_eq!(transport.provider_ready(&key, "plexus", "echo"), Ok(()));
-            let retired = || retired.load(std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(retired(), 0);
-            // A record with a number that is too low can't be sent again, so
-            // the next try must not find it.
-            call.agent = "agent-c".into();
-            let refused = transport.target_flow(&request, &call).unwrap_err();
-            assert_eq!(refused.refusal_code(), Some("scope_epoch_regressed"));
-            assert_eq!(retired(), 1);
             let requests = requests.lock().unwrap();
             assert_eq!(
                 requests
                     .iter()
                     .map(|r| r["op"].as_str().unwrap())
                     .collect::<Vec<_>>(),
-                ["scope.sync", "scope.apply", "scope.apply", "scope.apply"]
+                ["scope.sync", "scope.apply", "scope.apply"]
             );
             assert_eq!(
                 requests[1]["upsert"][0],

@@ -181,7 +181,14 @@ impl Drop for ReaderStopped<'_> {
     }
 }
 
-fn supervise(health: Arc<Mutex<Health>>, stop: Arc<AtomicBool>, mut run: impl FnMut()) {
+/// Runs the reader again whenever it stops. `notices_lost` is told each time,
+/// because no notice arrives until the next one reads.
+fn supervise(
+    health: Arc<Mutex<Health>>,
+    stop: Arc<AtomicBool>,
+    notices_lost: impl Fn(),
+    mut run: impl FnMut(),
+) {
     let mut delay = 250u64;
     while !stop.load(Ordering::Acquire) {
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -204,6 +211,9 @@ fn supervise(health: Arc<Mutex<Health>>, stop: Arc<AtomicBool>, mut run: impl Fn
             h.mark_down();
             h.error = Some(reason);
             h.retry_in_ms = delay;
+        }
+        if !stop.load(Ordering::Acquire) {
+            notices_lost();
         }
         let until = Instant::now() + Duration::from_millis(delay);
         while !stop.load(Ordering::Acquire) && Instant::now() < until {
@@ -273,7 +283,12 @@ impl Reader {
             runtime.spawn(malformed::summarize_periodically(
                 diagnostics.malformed.clone(),
             ));
-            supervise(thread_health.clone(), thread_stop.clone(), || {
+            let notices_lost = || {
+                if let Some(consent) = &consent {
+                    consent.card_notices_lost();
+                }
+            };
+            supervise(thread_health.clone(), thread_stop.clone(), notices_lost, || {
                 runtime.block_on(until_cancelled(
                     &thread_cancel,
                     reader_loop(
@@ -1727,7 +1742,9 @@ mod tests {
         let mut attempts = 0;
         let start = Instant::now();
         let mut stopped_health = None;
-        supervise(health.clone(), stop.clone(), || {
+        let losses = std::cell::Cell::new(0);
+        let lost = || losses.set(losses.get() + 1);
+        supervise(health.clone(), stop.clone(), lost, || {
             attempts += 1;
             if attempts == 1 {
                 health.lock().unwrap().connected = true;
@@ -1738,6 +1755,7 @@ mod tests {
             }
         });
         assert_eq!(attempts, 2);
+        assert_eq!(losses.get(), 1);
         let h = stopped_health.unwrap();
         assert!(!h.connected);
         let expected = if panic {

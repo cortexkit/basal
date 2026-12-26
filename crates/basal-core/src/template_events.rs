@@ -317,8 +317,8 @@ impl Runtime {
     pub fn pending_template_events(&self, limit: usize) -> Result<Vec<OutboxEvent>> {
         let now = self.config().clock.now_ms();
         let rows = self.store().read(|c| {
-            let mut stmt = c.prepare("SELECT flow_id,seq,event_name,body FROM template_event_outbox WHERE published_at IS NULL AND retry_at<=?1 ORDER BY retry_at,flow_id,seq LIMIT ?2")?;
-            Ok(stmt.query_map(params![now, crate::store::sqlite_integer(limit)?], |r| {
+            let mut stmt = c.prepare("SELECT flow_id,seq,event_name,body FROM template_event_outbox WHERE published_at IS NULL AND (retry_at<=?1 OR retry_at>?3) ORDER BY retry_at,flow_id,seq LIMIT ?2")?;
+            Ok(stmt.query_map(params![now, crate::store::sqlite_integer(limit)?, crate::clock::set_before_put_back(now, crate::bus_outbox::RETRY_MAX)], |r| {
                 Ok(OutboxEvent {flow_id:r.get(0)?,seq:r.get(1)?,event_name:r.get(2)?,agent_id:String::new(),body:r.get(3)?,version_key:None})
             })?.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
@@ -352,7 +352,7 @@ impl Runtime {
             let mut rows = stmt.query([limit as i64])?;
             let mut events = Vec::new();
             while let Some(row) = rows.next()? {
-                if row.get::<_, i64>(4)? > now {
+                if !crate::clock::timer_due(row.get(4)?, now, crate::bus_outbox::RETRY_MAX) {
                     break;
                 }
                 events.push(OutboxEvent {
