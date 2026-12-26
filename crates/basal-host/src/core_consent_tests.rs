@@ -730,6 +730,18 @@ fn flow_decision_card(context: crate::DecisionContext) -> crate::DecisionCard {
                 decline: true,
             },
         ],
+        crate::DecisionContext::ResumeRemoved { .. } => vec![
+            crate::DecisionOption {
+                id: "reenable".into(),
+                label: "Resume".into(),
+                decline: false,
+            },
+            crate::DecisionOption {
+                id: "keep".into(),
+                label: "Keep it off".into(),
+                decline: true,
+            },
+        ],
         crate::DecisionContext::GrantLost { .. } => vec![
             crate::DecisionOption {
                 id: "check_now".into(),
@@ -903,4 +915,304 @@ fn consent_request_envelope_over_the_requester_limit_is_refused() {
         refused_at_ms: 1_777_593_600_000,
     });
     assert!(crate::core_consent::decision_request(&card).is_err());
+}
+
+fn resume_card(template: &str, params: Value, expires_at: Option<i64>) -> crate::DecisionCard {
+    flow_decision_card(crate::DecisionContext::ResumeRemoved {
+        disabled_at_ms: 1_777_593_600_000,
+        agent_id: "agent-athena".into(),
+        template: template.into(),
+        incarnation: 2,
+        params,
+        expires_at,
+        code_hash: "ab".repeat(32),
+    })
+}
+
+fn resume_rows(template: &str, params: Value) -> Vec<(String, String)> {
+    let request =
+        crate::core_consent::decision_request(&resume_card(template, params, None)).unwrap();
+    request["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fact| {
+            assert_eq!(fact.as_object().unwrap().len(), 2);
+            let text = |name: &str| fact[name].as_str().unwrap().to_owned();
+            (text("label"), text("value"))
+        })
+        .collect()
+}
+
+fn rows(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(label, value)| ((*label).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+#[test]
+fn a_removed_automation_card_has_exactly_its_own_body_fields() {
+    let mut card = resume_card("watch-file", json!({"path":"/work/a.log"}), Some(7));
+    let request = crate::core_consent::decision_request(&card).unwrap();
+    assert_eq!(
+        request["flow_decision"],
+        json!({"decision":"reenable","flow_id":"flow-x","version":3,
+            "disabled_reason":"removed_by_person","disabled_at_ms":1_777_593_600_000_i64,
+            "agent_id":"agent-athena","template":"watch-file","incarnation":2,
+            "params":{"path":"/work/a.log"},"expires_at":7,"code_hash":"ab".repeat(32)})
+    );
+    assert_eq!(request["default"], "keep");
+    assert_eq!(request["on_expiry"], "deny");
+    assert_eq!(
+        request["options"],
+        json!([{"id":"reenable","label":"Resume","effect":"choose"},
+            {"id":"keep","label":"Keep it off","effect":"decline"}])
+    );
+
+    let endless = resume_card("watch-file", json!({}), None);
+    let request = crate::core_consent::decision_request(&endless).unwrap();
+    assert_eq!(
+        request["flow_decision"].get("expires_at"),
+        Some(&Value::Null)
+    );
+
+    card.options[0].id = "resume".into();
+    assert!(crate::core_consent::decision_request(&card).is_err());
+}
+
+#[test]
+fn a_removed_automation_card_shows_every_setting_in_plain_words() {
+    assert_eq!(
+        resume_rows(
+            "watch-file",
+            json!({"note":"Look at it","every":"15m","text":"FAILED","condition":"lacks",
+                "path":"/work/basal/build.log"})
+        ),
+        rows(&[
+            ("Automation", "File watch"),
+            ("File", "/work/basal/build.log"),
+            ("Condition", "The file doesn't contain the text"),
+            ("Text to look for", "FAILED"),
+            ("Check every", "15 minutes"),
+            ("Ends", "Until stopped"),
+            ("Note for the Fonso", "Look at it"),
+        ])
+    );
+    assert_eq!(
+        resume_rows(
+            "watch-git",
+            json!({"repo":"/work/basal","ref":"","condition":"commit_matching",
+                "pattern":"release","every":"1h","note":""})
+        ),
+        rows(&[
+            ("Automation", "Git watch"),
+            ("Repository", "/work/basal"),
+            ("Branch or tag", "Not set"),
+            ("Condition", "A new commit matches"),
+            ("Commit subject contains", "release"),
+            ("Check every", "1 hour"),
+            ("Ends", "Until stopped"),
+            ("Note for the Fonso", "Not set"),
+        ])
+    );
+    assert_eq!(
+        resume_rows(
+            "watch-github",
+            json!({"repo":"cortexkit/basal","kind":"pr","number":412,"state":"any_change"})
+        ),
+        rows(&[
+            ("Automation", "GitHub watch"),
+            ("Repository", "cortexkit/basal"),
+            ("Kind of item", "Pull request"),
+            ("Number", "412"),
+            ("State", "Any change"),
+            ("Ends", "Until stopped"),
+        ])
+    );
+    // Without knowing the template, a value isn't put into words that could be
+    // wrong, and an own setting can't take the label of another row.
+    assert_eq!(
+        resume_rows(
+            "lab-watch",
+            json!({"state":"merged","branch":"main","interval":"1d","mail_box":"none",
+                "at":"2026-05-01T07:00:00Z","file":"a","path":"b","ends":"never"})
+        ),
+        rows(&[
+            ("Automation", "lab-watch"),
+            ("File", "b"),
+            ("Setting: file", "a"),
+            ("Branch", "main"),
+            ("State", "merged"),
+            ("When", "2026-05-01 07:00 UTC"),
+            ("Interval", "1 day"),
+            ("Setting: ends", "never"),
+            ("Setting: mail box", "none"),
+            ("Ends", "Until stopped"),
+        ])
+    );
+    let at = |at: &str| resume_rows("remind-at", json!({"at":at}))[1].1.clone();
+    assert_eq!(at("2026-05-01T07:00:30.250Z"), "2026-05-01 07:00:30.25 UTC");
+    assert_eq!(at("0 9 * * 1-5"), "0 9 * * 1-5");
+}
+
+#[test]
+fn a_removed_automation_card_says_when_it_ends_in_the_given_zone() {
+    let mut card = resume_card("remind-at", json!({}), Some(1_798_304_400_000));
+    card.time_zone = jiff::tz::TimeZone::get("Europe/Madrid").unwrap();
+    let request = crate::core_consent::decision_request(&card).unwrap();
+    assert_eq!(
+        request["facts"][1],
+        json!({"label":"Ends","value":"2026-12-26 18:00 CET"})
+    );
+}
+
+#[test]
+fn a_removed_automation_card_never_cuts_a_value() {
+    let long = "界".repeat(8192 / 3);
+    let full = resume_rows("watch-file", json!({"text":long,"note":"n".repeat(8192)}));
+    assert_eq!(full[1].1, long);
+    assert_eq!(full[3].1, "n".repeat(8192));
+
+    let refused = |template: &str, params: Value| {
+        crate::core_consent::decision_request(&resume_card(template, params, None)).is_err()
+    };
+    assert!(refused("watch-file", json!({"text":"x".repeat(8193)})));
+    // It fits as stored, but not with its hidden characters written out.
+    assert!(refused(
+        "watch-file",
+        json!({"note":"\u{200b}".repeat(1365)})
+    ));
+    let many = |count: usize| {
+        let settings = (0..count).map(|n| (format!("s{n}"), json!("v")));
+        Value::Object(settings.collect())
+    };
+    assert!(!refused("lab-watch", many(22)));
+    assert!(refused("lab-watch", many(23)));
+}
+
+#[test]
+fn a_removed_automation_card_that_cannot_be_shown_is_refused() {
+    let refused = |card: &crate::DecisionCard| crate::core_consent::decision_request(card).is_err();
+    for value in [
+        json!(null),
+        json!(true),
+        json!(1.5),
+        json!(["a"]),
+        json!({"a":1}),
+    ] {
+        assert!(refused(&resume_card("lab-watch", json!({"x":value}), None)));
+    }
+    for name in ["", "Repository", "a b", "x\u{202e}"] {
+        assert!(refused(&resume_card("lab-watch", json!({name:"v"}), None)));
+    }
+    assert!(refused(&resume_card("lab-watch", json!([]), None)));
+    assert!(refused(&resume_card("", json!({}), None)));
+    assert!(refused(&resume_card(
+        "watch-file",
+        json!({}),
+        Some(i64::MAX)
+    )));
+    let good = resume_card("watch-file", json!({}), None);
+    assert!(!refused(&good));
+    let changed = |change: &dyn Fn(&mut i64, &mut String, &mut String)| {
+        let mut card = good.clone();
+        let crate::DecisionContext::ResumeRemoved {
+            disabled_at_ms,
+            agent_id,
+            code_hash,
+            ..
+        } = &mut card.context
+        else {
+            unreachable!()
+        };
+        change(disabled_at_ms, agent_id, code_hash);
+        card
+    };
+    assert!(refused(&changed(&|at, _, _| *at = i64::MAX)));
+    assert!(refused(&changed(&|_, agent, _| *agent = " ".into())));
+    assert!(refused(&changed(&|_, _, hash| *hash = "AB".repeat(32))));
+    assert!(refused(&changed(&|_, _, hash| *hash = "ab".repeat(31))));
+}
+
+#[test]
+fn hidden_and_directional_characters_are_written_out() {
+    use crate::consent::visible_text;
+    for (text, shown) in [
+        ("plain text, C:\\work\\u", "plain text, C:\\work\\u"),
+        ("Grüße, 東京 🙂", "Grüße, 東京 🙂"),
+        ("a\u{202e}b", "a\\u{202e}b"),
+        (
+            "a\u{2066}\u{200b}\n\u{a0}b",
+            "a\\u{2066}\\u{200b}\\u{a}\\u{a0}b",
+        ),
+        (" two  words ", "\\u{20}two  words\\u{20}"),
+        ("  ", "\\u{20}\\u{20}"),
+        ("a\\u{202e}b", "a\\u{5c}u{202e}b"),
+        ("", ""),
+    ] {
+        assert_eq!(visible_text(text), shown, "{text:?}");
+    }
+    assert_eq!(
+        resume_rows("watch-file", json!({"text":"ERROR ","path":"/a\u{202e}b"}))[1..3],
+        rows(&[
+            ("File", "/a\\u{202e}b"),
+            ("Text to look for", "ERROR\\u{20}")
+        ])
+    );
+    // A text that says "not set" isn't an empty one.
+    assert_eq!(
+        resume_rows("watch-file", json!({"text":"Not set"}))[1].1,
+        "“Not set”"
+    );
+}
+
+#[test]
+fn an_answer_about_a_removed_automation_repeats_its_whole_context() {
+    let card = resume_card("watch-file", json!({"path":"/work/a.log"}), None);
+    let body = crate::core_consent::flow_decision_body(&card);
+    let record = |body: &Value| {
+        json!({"elicitation_id":"el","state":"answered","answered_choice_id":"reenable",
+            "presence":"verified","flow_decision":body})
+    };
+    let answer = crate::core_consent::decision_answer(&record(&body)).unwrap();
+    assert_eq!(answer.decision, crate::DecisionKind::Reenable);
+    assert_eq!(answer.grant_context.as_ref(), Some(&card.context));
+
+    for name in body.as_object().unwrap().keys() {
+        if name == "disabled_reason" {
+            continue;
+        }
+        let mut short = body.clone();
+        short.as_object_mut().unwrap().remove(name);
+        assert!(
+            crate::core_consent::decision_answer(&record(&short)).is_err(),
+            "without {name}"
+        );
+    }
+    for (name, value) in [
+        ("limit", json!(1)),
+        ("incarnation", json!(-1)),
+        ("params", json!([])),
+        ("expires_at", json!("soon")),
+    ] {
+        let mut bad = body.clone();
+        bad[name] = value;
+        assert!(
+            crate::core_consent::decision_answer(&record(&bad)).is_err(),
+            "with another {name}"
+        );
+    }
+
+    // An answer about a saturated limit carries no context, as before.
+    let ordinary = flow_decision_card(crate::DecisionContext::Reenable {
+        disabled_at_ms: 0,
+        disabled_reason: crate::DisabledReason::RunLimitSaturated,
+        limit: 1,
+        window_ms: 60_000,
+        saturated_windows: 1,
+    });
+    let body = crate::core_consent::flow_decision_body(&ordinary);
+    let answer = crate::core_consent::decision_answer(&record(&body)).unwrap();
+    assert_eq!(answer.grant_context, None);
 }

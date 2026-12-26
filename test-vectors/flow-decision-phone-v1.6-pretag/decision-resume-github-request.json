@@ -1,0 +1,81 @@
+{
+  "dedup_key": "resume-test:watch-github_0123456789abcdef:1",
+  "default": "keep",
+  "expires_in_ms": 86400000,
+  "facts": [
+    {
+      "label": "Automation",
+      "value": "GitHub watch"
+    },
+    {
+      "label": "Repository",
+      "value": "cortexkit/basal"
+    },
+    {
+      "label": "Kind of item",
+      "value": "Pull request"
+    },
+    {
+      "label": "Number",
+      "value": "412"
+    },
+    {
+      "label": "State",
+      "value": "Merged"
+    },
+    {
+      "label": "Ends",
+      "value": "Until stopped"
+    },
+    {
+      "label": "Note for the Fonso",
+      "value": "Tag the release."
+    }
+  ],
+  "flow_decision": {
+    "agent_id": "agent-athena",
+    "code_hash": "abababababababababababababababababababababababababababababababab",
+    "decision": "reenable",
+    "disabled_at_ms": 1777593600000,
+    "disabled_reason": "removed_by_person",
+    "expires_at": null,
+    "flow_id": "watch-github_0123456789abcdef",
+    "incarnation": 2,
+    "params": {
+      "kind": "pr",
+      "note": "Tag the release.",
+      "number": 412,
+      "repo": "cortexkit/basal",
+      "state": "merged"
+    },
+    "template": "watch-github",
+    "version": 1
+  },
+  "kind": "flow_decision",
+  "late_execution": "notify_only",
+  "material_damage": false,
+  "on_expiry": "deny",
+  "options": [
+    {
+      "effect": "choose",
+      "id": "reenable",
+      "label": "Resume"
+    },
+    {
+      "effect": "decline",
+      "id": "keep",
+      "label": "Keep it off"
+    }
+  ],
+  "prompt": "You removed this GitHub watch for Athena at 2026-05-01 02:00 CEST. Start it again with the settings below?",
+  "require_presence": true,
+  "scope": {
+    "flow_id": "watch-github_0123456789abcdef"
+  },
+  "target": {
+    "kind": "flow",
+    "label": "watch-github_0123456789abcdef"
+  },
+  "title": "Start this GitHub watch again?",
+  "urgency": "normal"
+}

@@ -47,8 +47,8 @@ pub struct DecisionEvent {
 pub enum DecisionKind {
     /// What happened to a call whose outcome basal could not prove.
     Reconcile,
-    /// Whether a flow the runtime disabled for sustained saturation runs
-    /// again.
+    /// Whether a flow that was stopped runs again: one that the runtime
+    /// disabled for sustained saturation, or one that a person removed.
     Reenable,
     /// Re-check a lost grant or stop polling; neither choice grants access.
     GrantLost,
@@ -82,6 +82,11 @@ pub struct DecisionOption {
     pub label: String,
     pub decline: bool,
 }
+
+/// The `disabled_reason` of a re-enable card for an automation that a person
+/// removed. It tells that card apart from one about a saturated limit, whose
+/// reasons are those of [`DisabledReason`].
+pub const REMOVED_BY_PERSON: &str = "removed_by_person";
 
 /// What a decision card is about, typed: the facts the card's body carries
 /// and its prompt is written from.
@@ -123,21 +128,140 @@ pub enum DecisionContext {
         /// How many saturated windows in a row tripped the rule.
         saturated_windows: u32,
     },
+    /// An automation that a person removed and that would start again with
+    /// exactly these settings.
+    ResumeRemoved {
+        /// When the person removed it.
+        disabled_at_ms: i64,
+        /// The agent the automation works for.
+        agent_id: String,
+        /// The template it is a copy of.
+        template: String,
+        /// Which incarnation of the copy was removed.
+        incarnation: u64,
+        /// The copy's validated settings: an object of texts and whole numbers.
+        params: serde_json::Value,
+        /// When the automation would end by itself, in ms since the Unix epoch.
+        /// `None` means that it runs until someone stops it.
+        expires_at: Option<i64>,
+        /// The hash of the approved code, in lowercase hex.
+        code_hash: String,
+    },
 }
 
 impl DecisionContext {
     pub fn kind(&self) -> DecisionKind {
         match self {
             Self::Reconcile { .. } => DecisionKind::Reconcile,
-            Self::Reenable { .. } => DecisionKind::Reenable,
+            Self::Reenable { .. } | Self::ResumeRemoved { .. } => DecisionKind::Reenable,
             Self::GrantLost { .. } => DecisionKind::GrantLost,
         }
     }
+
+    /// Reads [`Self::ResumeRemoved`] from its JSON fields. Every field must be
+    /// there, `expires_at` too, and no other one may be, so a field that this
+    /// version doesn't know can't be lost on the way to the person.
+    pub fn resume_removed(
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, &'static str> {
+        const FIELDS: [&str; 8] = [
+            "agent_id",
+            "code_hash",
+            "disabled_at_ms",
+            "disabled_reason",
+            "expires_at",
+            "incarnation",
+            "params",
+            "template",
+        ];
+        if fields.keys().any(|key| !FIELDS.contains(&key.as_str())) {
+            return Err("unknown field");
+        }
+        let text = |name: &'static str| {
+            fields
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or(name)
+        };
+        if text("disabled_reason")? != REMOVED_BY_PERSON {
+            return Err("disabled_reason");
+        }
+        Ok(Self::ResumeRemoved {
+            disabled_at_ms: fields
+                .get("disabled_at_ms")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or("disabled_at_ms")?,
+            agent_id: text("agent_id")?,
+            template: text("template")?,
+            incarnation: fields
+                .get("incarnation")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or("incarnation")?,
+            params: fields
+                .get("params")
+                .filter(|params| params.is_object())
+                .cloned()
+                .ok_or("params")?,
+            expires_at: match fields.get("expires_at") {
+                Some(serde_json::Value::Null) => None,
+                Some(value) => Some(value.as_i64().ok_or("expires_at")?),
+                None => return Err("expires_at"),
+            },
+            code_hash: text("code_hash")?,
+        })
+    }
+}
+
+/// What a card calls a copy of one of basal's own templates, to follow words
+/// such as "this". `None` for any other template.
+pub fn automation_noun(template: &str) -> Option<&'static str> {
+    Some(match template {
+        "watch-file" => "file watch",
+        "watch-git" => "Git watch",
+        "watch-github" => "GitHub watch",
+        "github-ci-watch" => "CI failure watch",
+        "remind-at" => "reminder",
+        "daily-check-in" => "daily check-in",
+        _ => return None,
+    })
+}
+
+/// `text` with every character that a person can't see, or that reorders the
+/// text around it, written as `\u{…}` with its code point. A space at either end
+/// is written that way too. Different texts always look different: a backslash
+/// that would start such an escape by itself is escaped as well.
+pub fn visible_text(text: &str) -> String {
+    use std::fmt::Write as _;
+    let inner_start = text.len() - text.trim_start_matches(' ').len();
+    let inner_end = text.trim_end_matches(' ').len();
+    let mut shown = String::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        let end_space = c == ' ' && (at < inner_start || at >= inner_end);
+        if end_space || hidden(c) || (c == '\\' && text[at..].starts_with("\\u{")) {
+            write!(shown, "\\u{{{:x}}}", u32::from(c)).expect("a String takes any text");
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+/// Whether `c` shows nothing, looks like an ordinary space without being one, or
+/// changes the direction or shape of the text beside it.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{1680}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{2000}'..='\u{200f}'
+            | '\u{2028}'..='\u{202f}' | '\u{205f}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// One operator decision card: a question only the operator may answer
-/// (reconcile an unknown call, re-enable an auto-disabled flow, or handle a
-/// lost grant), raised by basal itself rather than by an agent.
+/// (reconcile an unknown call, re-enable a stopped flow, or handle a lost
+/// grant), raised by basal itself rather than by an agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionCard {
     /// The consent plane's deduplication key: raising a card under a key
@@ -182,7 +306,9 @@ impl DecisionCard {
     pub fn run_id(&self) -> Option<&str> {
         match &self.context {
             DecisionContext::Reconcile { run_id, .. } => Some(run_id),
-            DecisionContext::Reenable { .. } | DecisionContext::GrantLost { .. } => None,
+            DecisionContext::Reenable { .. }
+            | DecisionContext::ResumeRemoved { .. }
+            | DecisionContext::GrantLost { .. } => None,
         }
     }
 
@@ -190,7 +316,9 @@ impl DecisionCard {
     pub fn call_key(&self) -> Option<&str> {
         match &self.context {
             DecisionContext::Reconcile { call_key, .. } => Some(call_key),
-            DecisionContext::Reenable { .. } | DecisionContext::GrantLost { .. } => None,
+            DecisionContext::Reenable { .. }
+            | DecisionContext::ResumeRemoved { .. }
+            | DecisionContext::GrantLost { .. } => None,
         }
     }
 }
@@ -198,8 +326,11 @@ impl DecisionCard {
 /// An answer to a decision card, as the consent plane delivers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionAnswer {
-    /// For grant_lost cards, the echoed provider, grant reference, label and
-    /// refusal time must match the current stored context, not an older refusal.
+    /// The context that the consent plane echoes, for the cards whose answer
+    /// counts only for exactly the context that was shown. For a grant_lost card
+    /// that is the provider, grant reference, label and refusal time, and for a
+    /// card about a removed automation everything in its context. `None` for
+    /// every other card.
     pub grant_context: Option<DecisionContext>,
     pub elicitation_id: String,
     /// The option chosen; `None` when the card expired unanswered, which
@@ -757,8 +888,11 @@ impl MockConsent {
                 return false;
             };
             state.undelivered_answers.push(DecisionAnswer {
-                grant_context: (card.decision() == DecisionKind::GrantLost)
-                    .then(|| card.context.clone()),
+                grant_context: matches!(
+                    card.context,
+                    DecisionContext::GrantLost { .. } | DecisionContext::ResumeRemoved { .. }
+                )
+                .then(|| card.context.clone()),
                 elicitation_id,
                 choice: choice.map(str::to_owned),
                 presence_verified: false,

@@ -1,0 +1,86 @@
+{
+  "dedup_key": "resume-test:watch-git_0123456789abcdef:1",
+  "default": "keep",
+  "expires_in_ms": 86400000,
+  "facts": [
+    {
+      "label": "Automation",
+      "value": "Git watch"
+    },
+    {
+      "label": "Repository",
+      "value": "/work/basal"
+    },
+    {
+      "label": "Branch or tag",
+      "value": "main"
+    },
+    {
+      "label": "Condition",
+      "value": "A new commit matches"
+    },
+    {
+      "label": "Commit subject contains",
+      "value": "Release"
+    },
+    {
+      "label": "Check every",
+      "value": "1 hour"
+    },
+    {
+      "label": "Ends",
+      "value": "Until stopped"
+    },
+    {
+      "label": "Note for the Fonso",
+      "value": "Tell Ayşe. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter.!!!!!!!!!!!"
+    }
+  ],
+  "flow_decision": {
+    "agent_id": "agent-athena",
+    "code_hash": "abababababababababababababababababababababababababababababababab",
+    "decision": "reenable",
+    "disabled_at_ms": 1777593600000,
+    "disabled_reason": "removed_by_person",
+    "expires_at": null,
+    "flow_id": "watch-git_0123456789abcdef",
+    "incarnation": 2,
+    "params": {
+      "condition": "commit_matching",
+      "every": "1h",
+      "note": "Tell Ayşe. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter. All settings matter.!!!!!!!!!!!",
+      "pattern": "Release",
+      "ref": "main",
+      "repo": "/work/basal"
+    },
+    "template": "watch-git",
+    "version": 1
+  },
+  "kind": "flow_decision",
+  "late_execution": "notify_only",
+  "material_damage": false,
+  "on_expiry": "deny",
+  "options": [
+    {
+      "effect": "choose",
+      "id": "reenable",
+      "label": "Resume"
+    },
+    {
+      "effect": "decline",
+      "id": "keep",
+      "label": "Keep it off"
+    }
+  ],
+  "prompt": "You removed this Git watch for Athena at 2026-05-01 02:00 CEST. Start it again with the settings below?",
+  "require_presence": true,
+  "scope": {
+    "flow_id": "watch-git_0123456789abcdef"
+  },
+  "target": {
+    "kind": "flow",
+    "label": "watch-git_0123456789abcdef"
+  },
+  "title": "Start this Git watch again?",
+  "urgency": "normal"
+}

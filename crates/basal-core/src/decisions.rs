@@ -11,7 +11,9 @@
 //!   run. Without a decision, basal ends the run after a day.
 //! - **Re-enable.** A flow the runtime disabled for sustained saturation
 //!   gets one card per auto-disable episode: keep it disabled (the default)
-//!   or re-enable it.
+//!   or re-enable it. The same kind of card can ask whether an automation that
+//!   a person removed starts again ([`DecisionContext::ResumeRemoved`]). Such a
+//!   card can be read and shown, but approving it starts nothing yet.
 //!
 //! Every card is a row in `decision_cards` before core is asked to show
 //! it: the row is the intent to raise. The raiser sends every open row
@@ -28,6 +30,7 @@
 //! it expires. Nothing raises it again, and an answer that arrives later
 //! is recorded as stale and never applied.
 
+use basal_host::consent::{REMOVED_BY_PERSON, automation_noun, visible_text};
 use basal_host::core_consent::DECISION_EXPIRES_IN_MS;
 use basal_host::{
     DecisionAnswer, DecisionCard, DecisionContext, DecisionKind, DecisionOption, DisabledReason,
@@ -123,6 +126,20 @@ pub fn options(kind: DecisionKind) -> Vec<DecisionOption> {
             option(REENABLE, "Re-enable the flow", false),
             option(KEEP, "Keep disabled", true),
         ],
+    }
+}
+
+/// The options of the card about `context`. A card about a removed automation
+/// has the ids of every other re-enable card, with labels that fit its question.
+fn context_options(context: &DecisionContext) -> Vec<DecisionOption> {
+    match context {
+        DecisionContext::ResumeRemoved { .. } => vec![
+            option(REENABLE, "Resume", false),
+            option(KEEP, "Keep it off", true),
+        ],
+        DecisionContext::GrantLost { .. }
+        | DecisionContext::Reconcile { .. }
+        | DecisionContext::Reenable { .. } => options(context.kind()),
     }
 }
 
@@ -247,6 +264,10 @@ impl DecisionRecord {
                 unknown_reason: UnknownReason::parse(&text("unknown_reason")?)
                     .ok_or_else(|| corrupt("unknown_reason"))?,
             },
+            DecisionKind::Reenable if v["disabled_reason"] == REMOVED_BY_PERSON => {
+                let fields = v.as_object().ok_or_else(|| corrupt("not an object"))?;
+                DecisionContext::resume_removed(fields).map_err(corrupt)?
+            }
             DecisionKind::Reenable => DecisionContext::Reenable {
                 disabled_at_ms: int("disabled_at_ms")?,
                 disabled_reason: DisabledReason::parse(&text("disabled_reason")?)
@@ -260,15 +281,50 @@ impl DecisionRecord {
         })
     }
 
+    /// Whether this is a re-enable card about a saturated limit, the only kind
+    /// whose approval enables a flow. A card that can't be read isn't one.
+    fn asks_about_saturation(&self) -> bool {
+        self.kind == DecisionKind::Reenable
+            && serde_json::from_str::<Value>(&self.card)
+                .is_ok_and(|v| v["disabled_reason"] != REMOVED_BY_PERSON)
+    }
+
+    /// The context that an answer to this card has to repeat, if any (see
+    /// [`DecisionAnswer::grant_context`]).
+    fn answered_context(&self) -> Result<Option<DecisionContext>> {
+        Ok(match self.kind {
+            DecisionKind::GrantLost => Some(self.context()?),
+            // One that can't be read matches no answer and stays open.
+            DecisionKind::Reenable if !self.asks_about_saturation() => self.context().ok(),
+            DecisionKind::Reconcile | DecisionKind::Reenable => None,
+        })
+    }
+
+    /// [`Self::to_card_for`] when no agent's name is known.
+    pub fn to_card(
+        &self,
+        flow_name: &str,
+        once: bool,
+        zone: &TimeZone,
+        module_name: impl Fn(&str) -> Option<String>,
+    ) -> Result<DecisionCard> {
+        self.to_card_for(flow_name, None, once, zone, module_name)
+    }
+
     /// The card to raise on the consent plane: the typed context, and the
     /// title and prompt written from it. Core writes the card's facts from
     /// the context itself.
     /// `flow_name` is what the apps call the flow (see [`Runtime::shown_flow_name`]),
     /// and `once` says that its run came only once (see [`Runtime::decides_about_one_time_run`]).
+    /// `agent_name` is what the apps call the agent of a card about a removed
+    /// automation (see [`Runtime::decision_agent_name`]); without it the card shows
+    /// the agent's id. Such a card doesn't use `flow_name`, which can hold the
+    /// automation's note or the text it looks for.
     /// Times are shown in `zone`.
-    pub fn to_card(
+    pub fn to_card_for(
         &self,
         flow_name: &str,
+        agent_name: Option<&str>,
         once: bool,
         zone: &TimeZone,
         module_name: impl Fn(&str) -> Option<String>,
@@ -281,12 +337,17 @@ impl DecisionRecord {
             dedup_key: Some(self.dedup_key.clone()),
             flow_id: self.flow_id.clone(),
             version: self.version,
-            title: title(flow_name, self.kind),
-            prompt: prompt(flow_name, &context, zone, module_name),
+            title: match &context {
+                DecisionContext::ResumeRemoved { template, .. } => resume_title(template),
+                DecisionContext::GrantLost { .. }
+                | DecisionContext::Reconcile { .. }
+                | DecisionContext::Reenable { .. } => title(flow_name, self.kind),
+            },
+            prompt: prompt_for(flow_name, agent_name, &context, zone, module_name),
             no_answer: no_answer(self.kind, once).map(str::to_owned),
+            options: context_options(&context),
             context,
             args_digest,
-            options: options(self.kind),
             expires_in_ms: DECISION_EXPIRES_IN_MS,
             require_presence: self.require_presence,
             time_zone: zone.clone(),
@@ -357,6 +418,24 @@ pub fn context_json(context: &DecisionContext) -> Value {
             "window_ms": window_ms,
             "saturated_windows": saturated_windows,
         }),
+        DecisionContext::ResumeRemoved {
+            disabled_at_ms,
+            agent_id,
+            template,
+            incarnation,
+            params,
+            expires_at,
+            code_hash,
+        } => json!({
+            "disabled_at_ms": disabled_at_ms,
+            "disabled_reason": REMOVED_BY_PERSON,
+            "agent_id": agent_id,
+            "template": template,
+            "incarnation": incarnation,
+            "params": params,
+            "expires_at": expires_at,
+            "code_hash": code_hash,
+        }),
     }
 }
 
@@ -424,6 +503,29 @@ fn title(flow_name: &str, kind: DecisionKind) -> String {
     format!("{prefix}{flow_name}{suffix}")
 }
 
+fn resume_title(template: &str) -> String {
+    let noun = automation_noun(template).unwrap_or("automation");
+    format!("Start this {noun} again?")
+}
+
+/// The question about a removed automation. It holds no text from the
+/// automation's settings, because an agent wrote those; the card shows them as
+/// facts.
+fn resume_prompt(template: &str, agent: &str, removed_at_ms: i64, zone: &TimeZone) -> String {
+    /// Keeps the whole question within 200 characters.
+    const MAX_AGENT_CHARS: usize = 64;
+    let noun = automation_noun(template).unwrap_or("automation");
+    let mut agent = visible_text(agent);
+    if agent.chars().count() > MAX_AGENT_CHARS {
+        agent = agent.chars().take(MAX_AGENT_CHARS - 1).collect();
+        agent.push('…');
+    }
+    format!(
+        "You removed this {noun} for {agent} at {}. Start it again with the settings below?",
+        clock(removed_at_ms, zone)
+    )
+}
+
 /// The card's prompt as one plain paragraph. `module_name` resolves daemon
 /// catalog display names; a missing name leaves the recorded routing id visible.
 pub fn prompt(
@@ -432,7 +534,28 @@ pub fn prompt(
     zone: &TimeZone,
     module_name: impl Fn(&str) -> Option<String>,
 ) -> String {
+    prompt_for(flow_name, None, context, zone, module_name)
+}
+
+fn prompt_for(
+    flow_name: &str,
+    agent_name: Option<&str>,
+    context: &DecisionContext,
+    zone: &TimeZone,
+    module_name: impl Fn(&str) -> Option<String>,
+) -> String {
     match context {
+        DecisionContext::ResumeRemoved {
+            disabled_at_ms,
+            agent_id,
+            template,
+            ..
+        } => resume_prompt(
+            template,
+            agent_name.unwrap_or(agent_id),
+            *disabled_at_ms,
+            zone,
+        ),
         DecisionContext::GrantLost {
             provider,
             refused_at_ms,
@@ -583,7 +706,7 @@ pub fn record_auto_disable(
     rule: &DecisionContext,
     now_ms: i64,
 ) -> Result<()> {
-    if rule.kind() != DecisionKind::Reenable {
+    if !matches!(rule, DecisionContext::Reenable { .. }) {
         return Err(CoreError::Invalid(
             "an auto-disable records a re-enable context".into(),
         ));
@@ -619,7 +742,9 @@ pub fn record_auto_disable(
 /// Whether the decision a card asks for is still waiting for the operator:
 /// for a reconcile card, its run is in `needs_reconcile` and this send of
 /// the call is still unknown; for a re-enable card, the flow is still
-/// disabled by the runtime in this card's episode.
+/// disabled by the runtime in this card's episode. A card about a removed
+/// automation never stands, because nothing can start the automation again yet:
+/// such a card isn't raised, and approving it changes nothing.
 pub fn stands(conn: &Connection, card: &DecisionRecord) -> Result<bool> {
     match (card.kind, &card.run_id, card.position) {
         (DecisionKind::GrantLost, _, None) => {
@@ -644,6 +769,9 @@ pub fn stands(conn: &Connection, card: &DecisionRecord) -> Result<bool> {
             "reconciliation requires the recovered run registry".into(),
         )),
         (DecisionKind::Reenable, None, None) => {
+            if !card.asks_about_saturation() {
+                return Ok(false);
+            }
             let disabled_by_runtime: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM flows WHERE flow_id = ?1 AND state = 'disabled' \
                  AND disabled_by = ?2)",
@@ -770,6 +898,23 @@ pub fn answer_on(
     {
         return Ok((Answered::Superseded, None));
     }
+    // An answer about a removed automation settles only the card with exactly the
+    // same context, and that card takes no other answer. Otherwise an approval
+    // without a known id could reach the flow's card about a saturated limit and
+    // enable the flow.
+    let resumes = card.kind == DecisionKind::Reenable && !card.asks_about_saturation();
+    let answers_resume = matches!(
+        answer.grant_context,
+        Some(DecisionContext::ResumeRemoved { .. })
+    );
+    if (resumes || answers_resume)
+        && !(card.version == answer.version
+            && card
+                .context()
+                .is_ok_and(|context| Some(&context) == answer.grant_context.as_ref()))
+    {
+        return Ok((Answered::Superseded, None));
+    }
     let audit = |action: &str, detail: &str| {
         reconcile::audit_answer(
             tx,
@@ -866,7 +1011,9 @@ pub fn answer_on(
                 card.dedup_key
             )));
         }
-        Some(_) if !stands(tx, &card)? => {
+        // The branch after this one enables a flow that a saturated limit
+        // stopped, so an approval to start a removed automation must not reach it.
+        Some(_) if resumes || !stands(tx, &card)? => {
             audit("decision.stale", &card.dedup_key)?;
             CardState::Stale
         }
@@ -1105,11 +1252,7 @@ impl Runtime {
                     decision: card.kind,
                     run_id: card.run_id.clone(),
                     call_key: card.call_key.clone(),
-                    grant_context: if card.kind == DecisionKind::GrantLost {
-                        Some(card.context()?)
-                    } else {
-                        None
-                    },
+                    grant_context: card.answered_context()?,
                 };
                 let (answered, _) = hosts.answer_decision(path, &answer, now)?;
                 if matches!(answered, Answered::Now(_)) {
@@ -1139,11 +1282,7 @@ impl Runtime {
                 decision: card.kind,
                 run_id: card.run_id.clone(),
                 call_key: card.call_key.clone(),
-                grant_context: if card.kind == DecisionKind::GrantLost {
-                    Some(card.context()?)
-                } else {
-                    None
-                },
+                grant_context: card.answered_context()?,
             };
             answer_on(tx, path, &answer, now)?;
             Ok(true)
@@ -1198,6 +1337,17 @@ impl Runtime {
             .store()
             .read(|conn| crate::display::stored_name_in(conn, flow_id, agent.as_deref(), zone))?;
         Ok(name.unwrap_or_else(|| flow_id.to_owned()))
+    }
+
+    /// What the apps call the agent whose removed automation `card` asks about.
+    /// `None` for every other card, and for an agent that can't be looked up. The
+    /// name is read from another module, so don't call this under the store's
+    /// writer lock.
+    pub fn decision_agent_name(&self, card: &DecisionRecord) -> Option<String> {
+        match card.context() {
+            Ok(DecisionContext::ResumeRemoved { agent_id, .. }) => self.shown_agent_name(&agent_id),
+            _ => None,
+        }
     }
 
     /// Whether `card` asks about a run of something that comes only once, such as
@@ -1346,6 +1496,10 @@ pub(crate) fn withdraw_run_cards(tx: &Transaction, run_id: &str, now_ms: i64) ->
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "decisions_resume_tests.rs"]
+mod resume_tests;
 
 #[cfg(test)]
 mod presentation_tests {

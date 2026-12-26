@@ -2,6 +2,7 @@
 use crate::catalog_snapshot::Registration;
 use crate::consent::{
     CarriedApproval, InstallAnswer, InstallChoice, InstallKind, PreparedStatement,
+    REMOVED_BY_PERSON,
 };
 use crate::transport::{Transport, WireError};
 use crate::{
@@ -343,6 +344,13 @@ pub const DECISION_EXPIRES_IN_MS: u64 = 86_400_000;
 const DECISION_FACTS_MAX_COUNT: usize = 4;
 const DECISION_FACT_LABEL_MAX_BYTES: usize = 32;
 const DECISION_FACT_VALUE_MAX_BYTES: usize = 200;
+// A card about a removed automation shows every setting in full, so it has
+// limits of its own and is refused, never cut, when a value doesn't fit. A
+// template has at most 16 settings, whose names have at most 32 bytes. The value
+// limit is the one that the consent service has for a fact of an install card.
+const RESUME_FACTS_MAX_COUNT: usize = 24;
+const RESUME_FACT_LABEL_MAX_BYTES: usize = 64;
+const RESUME_FACT_VALUE_MAX_BYTES: usize = 8192;
 const CONSENT_REQUEST_ENVELOPE_MAX_BYTES: usize = 1_310_720;
 
 /// Builds the consent request for a basal decision card shown to the operator.
@@ -409,6 +417,16 @@ pub(crate) fn decision_request_for_provider(
     {
         return refused("a grant-loss card offers check_now and keep_disabled");
     }
+    if matches!(card.context, DecisionContext::ResumeRemoved { .. })
+        && (card.options.len() != 2
+            || !card
+                .options
+                .iter()
+                .any(|o| o.id == "reenable" && !o.decline)
+            || !card.options.iter().any(|o| o.id == "keep" && o.decline))
+    {
+        return refused("a card about a removed automation offers reenable and keep");
+    }
     if card.expires_in_ms == 0 || card.expires_in_ms > DECISION_EXPIRES_IN_MS {
         return refused("a card expires within a day");
     }
@@ -425,10 +443,26 @@ pub(crate) fn decision_request_for_provider(
         })
         .collect();
     let flow_decision = flow_decision_body(card);
-    let facts = decision_facts(&flow_decision, &card.time_zone);
-    if let Some(problem) = facts_problem(&facts) {
-        return refused(problem);
-    }
+    let facts = match &card.context {
+        DecisionContext::ResumeRemoved {
+            template,
+            params,
+            expires_at,
+            ..
+        } => match resume_facts(template, params, *expires_at, &card.time_zone) {
+            Ok(facts) => facts,
+            Err(problem) => return refused(problem),
+        },
+        DecisionContext::GrantLost { .. }
+        | DecisionContext::Reconcile { .. }
+        | DecisionContext::Reenable { .. } => {
+            let facts = decision_facts(&flow_decision, &card.time_zone);
+            if let Some(problem) = facts_problem(&facts) {
+                return refused(problem);
+            }
+            facts
+        }
+    };
     let mut request = json!({"kind":"flow_decision","title":card.title,"prompt":card.prompt,
         "options":options,"default":default,"urgency":"normal","on_expiry":"deny",
         "material_damage":false,"late_execution":"notify_only",
@@ -462,8 +496,10 @@ pub(crate) fn decision_request_for_provider(
 /// overlong run id or call key, no attempts, or an op that is not two or
 /// more dot-separated segments of lowercase letters, digits, `_` and `-`,
 /// at most 128 bytes; on a re-enable card a zero limit, window or
-/// saturated-window count; on a grant-loss card a blank provider or label,
-/// or an empty or over-4-KiB opaque grant.
+/// saturated-window count; on a card about a removed automation a blank or
+/// overlong agent or template id, a code hash that isn't lowercase hex, or a
+/// removal time that no calendar has; on a grant-loss card a blank provider or
+/// label, or an empty or over-4-KiB opaque grant.
 pub fn body_problem(card: &DecisionCard) -> Option<&'static str> {
     let id_ok = |id: &str| !id.trim().is_empty() && id.len() <= 256;
     if !id_ok(&card.flow_id) || (card.version == 0 && card.decision() != DecisionKind::GrantLost) {
@@ -519,6 +555,23 @@ pub fn body_problem(card: &DecisionCard) -> Option<&'static str> {
             ..
         } => (*limit == 0 || *window_ms == 0 || *saturated_windows == 0)
             .then_some("a re-enable card's limit, window and saturated windows are above 0"),
+        DecisionContext::ResumeRemoved {
+            disabled_at_ms,
+            agent_id,
+            template,
+            code_hash,
+            ..
+        } => {
+            if !id_ok(agent_id) || !id_ok(template) {
+                Some("a card about a removed automation names its agent and template")
+            } else if !crate::core_host::is_code_hash(code_hash) {
+                Some("a card about a removed automation has a lowercase hex code hash")
+            } else if crate::consent::card_time(*disabled_at_ms, &card.time_zone).is_none() {
+                Some("a card about a removed automation says when it was removed")
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -526,7 +579,10 @@ pub fn body_problem(card: &DecisionCard) -> Option<&'static str> {
 /// reconcile card `run_id`, `run_admitted_at_ms`, `step` (only when known),
 /// `call_key`, `op` (`module.op`), `attempts` and `unknown_reason`; for a
 /// re-enable card `disabled_at_ms`, `disabled_reason`, `limit`, `window_ms`
-/// and `saturated_windows`; for grant loss `provider`, `grant`, `grant_label`
+/// and `saturated_windows`, or for an automation that a person removed
+/// `disabled_at_ms`, `disabled_reason` (`removed_by_person`), `agent_id`,
+/// `template`, `incarnation`, `params`, `expires_at` (null without an end) and
+/// `code_hash`; for grant loss `provider`, `grant`, `grant_label`
 /// and `refused_at_ms`, without `version`. Core refuses any other key and any reason
 /// outside its closed sets.
 pub fn flow_decision_body(card: &DecisionCard) -> Value {
@@ -578,6 +634,24 @@ pub fn flow_decision_body(card: &DecisionCard) -> Value {
             body["limit"] = json!(limit);
             body["window_ms"] = json!(window_ms);
             body["saturated_windows"] = json!(saturated_windows);
+        }
+        DecisionContext::ResumeRemoved {
+            disabled_at_ms,
+            agent_id,
+            template,
+            incarnation,
+            params,
+            expires_at,
+            code_hash,
+        } => {
+            body["disabled_at_ms"] = json!(disabled_at_ms);
+            body["disabled_reason"] = json!(REMOVED_BY_PERSON);
+            body["agent_id"] = json!(agent_id);
+            body["template"] = json!(template);
+            body["incarnation"] = json!(incarnation);
+            body["params"] = params.clone();
+            body["expires_at"] = json!(expires_at);
+            body["code_hash"] = json!(code_hash);
         }
     }
     body
@@ -651,6 +725,191 @@ fn decision_facts(body: &Value, zone: &jiff::tz::TimeZone) -> Vec<Value> {
         _ => {}
     }
     facts
+}
+
+/// The settings that templates commonly have, with their labels, in the order in
+/// which a card shows them. Any other setting comes after these, under its name.
+const SETTING_LABELS: [(&str, &str); 17] = [
+    ("repo", "Repository"),
+    ("path", "File"),
+    ("file", "File"),
+    ("kind", "Kind of item"),
+    ("number", "Number"),
+    ("ref", "Branch or tag"),
+    ("branch", "Branch"),
+    ("main_branch", "Main branch"),
+    ("condition", "Condition"),
+    ("state", "State"),
+    ("text", "Text to look for"),
+    ("pattern", "Commit subject contains"),
+    ("at", "When"),
+    ("every", "Check every"),
+    ("interval", "Interval"),
+    ("zone", "Time zone"),
+    ("project_id", "Project"),
+];
+/// The setting that holds what the owner is told when the automation acts. It
+/// can be long, so it is the last row.
+const NOTE_SETTING: &str = "note";
+/// The value shown for an empty text.
+const NOT_SET: &str = "Not set";
+
+/// What an automation that would start again is and does: which kind it is, each
+/// of its settings, and when it ends. Nothing is cut or left out; a value that
+/// can't be shown in full is an error.
+fn resume_facts(
+    template: &str,
+    params: &Value,
+    expires_at: Option<i64>,
+    zone: &jiff::tz::TimeZone,
+) -> Result<Vec<Value>, &'static str> {
+    let params = params
+        .as_object()
+        .ok_or("a card about a removed automation has settings")?;
+    let mut names: Vec<&str> = SETTING_LABELS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| params.contains_key(*name))
+        .collect();
+    let mut others: Vec<&str> = params
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != NOTE_SETTING && !names.contains(name))
+        .collect();
+    others.sort_unstable();
+    names.extend(others);
+
+    let automation = match crate::consent::automation_noun(template) {
+        Some(noun) => {
+            let (first, rest) = noun.split_at(1);
+            format!("{}{rest}", first.to_ascii_uppercase())
+        }
+        None => crate::consent::visible_text(template),
+    };
+    let mut rows = vec![("Automation".to_owned(), automation)];
+    for name in names {
+        let label = SETTING_LABELS
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, label)| (*label).to_owned())
+            .filter(|label| rows.iter().all(|(used, _)| used != label));
+        let label = match label {
+            Some(label) => label,
+            None => setting_name(name)?,
+        };
+        rows.push((label, setting_value(template, name, &params[name], zone)?));
+    }
+    let ends = match expires_at {
+        Some(at) => format_fact_time(Some(at), zone)
+            .ok_or("a card about a removed automation says when it ends")?,
+        None => "Until stopped".into(),
+    };
+    rows.push(("Ends".into(), ends));
+    if let Some(note) = params.get(NOTE_SETTING) {
+        rows.push((
+            "Note for the Fonso".into(),
+            setting_value(template, NOTE_SETTING, note, zone)?,
+        ));
+    }
+    if rows.len() > RESUME_FACTS_MAX_COUNT {
+        return Err("a card about a removed automation has too many settings to show");
+    }
+    if rows.iter().any(|(label, value)| {
+        label.len() > RESUME_FACT_LABEL_MAX_BYTES || value.len() > RESUME_FACT_VALUE_MAX_BYTES
+    }) {
+        return Err("a setting of a removed automation is too long to show in full");
+    }
+    Ok(rows
+        .into_iter()
+        .map(|(label, value)| json!({"label":label,"value":value}))
+        .collect())
+}
+
+/// The label of a setting without one of its own. The prefix keeps a template
+/// from giving its setting the label of another row.
+fn setting_name(name: &str) -> Result<String, &'static str> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err("a setting of a removed automation has a plain name");
+    }
+    Ok(format!("Setting: {}", name.replace('_', " ")))
+}
+
+/// One setting in words. Where this doesn't know what a value means, it shows the
+/// value as it is stored.
+fn setting_value(
+    template: &str,
+    name: &str,
+    value: &Value,
+    zone: &jiff::tz::TimeZone,
+) -> Result<String, &'static str> {
+    let text = match value {
+        Value::Number(number) if number.is_i64() || number.is_u64() => {
+            return Ok(number.to_string());
+        }
+        Value::String(text) => text,
+        _ => return Err("a setting of a removed automation is a text or a whole number"),
+    };
+    if text.is_empty() {
+        return Ok(NOT_SET.into());
+    }
+    // A text that says the same as the words for an empty one.
+    if text.eq_ignore_ascii_case(NOT_SET) {
+        return Ok(format!("“{text}”"));
+    }
+    let words = match (template, name, text.as_str()) {
+        ("watch-file", "condition", "exists") => Some("The file exists"),
+        ("watch-file", "condition", "contains") => Some("The file contains the text"),
+        ("watch-file", "condition", "lacks") => Some("The file doesn't contain the text"),
+        ("watch-git", "condition", "ref_exists") => Some("The branch or tag exists"),
+        ("watch-git", "condition", "commit_matching") => Some("A new commit matches"),
+        ("watch-github", "kind", "pr") => Some("Pull request"),
+        ("watch-github", "kind", "issue") => Some("Issue"),
+        ("watch-github", "kind", "release") => Some("Release"),
+        ("watch-github", "state", "merged") => Some("Merged"),
+        ("watch-github", "state", "closed") => Some("Closed"),
+        ("watch-github", "state", "any_change") => Some("Any change"),
+        _ => None,
+    }
+    .map(str::to_owned)
+    .or_else(|| match name {
+        "every" | "interval" => duration_words(text),
+        "at" => exact_time(text, zone),
+        _ => None,
+    });
+    Ok(words.unwrap_or_else(|| crate::consent::visible_text(text)))
+}
+
+/// `15m` as `15 minutes`.
+fn duration_words(text: &str) -> Option<String> {
+    let split = text.find(|c: char| !c.is_ascii_digit())?;
+    let count: u64 = text[..split].parse().ok()?;
+    let (singular, plural) = match &text[split..] {
+        "ms" => ("millisecond", "milliseconds"),
+        "s" => ("second", "seconds"),
+        "m" => ("minute", "minutes"),
+        "h" => ("hour", "hours"),
+        "d" => ("day", "days"),
+        "w" => ("week", "weeks"),
+        _ => return None,
+    };
+    Some(format!("{count} {}", counted_word(count, singular, plural)))
+}
+
+/// A stored time in `zone`, with its seconds unless they are zero.
+fn exact_time(text: &str, zone: &jiff::tz::TimeZone) -> Option<String> {
+    let at: jiff::Timestamp = text.parse().ok()?;
+    if at.as_nanosecond().rem_euclid(60_000_000_000) == 0 {
+        return format_fact_time(Some(at.as_millisecond()), zone);
+    }
+    Some(
+        at.to_zoned(zone.clone())
+            .strftime("%Y-%m-%d %H:%M:%S%.f %Z")
+            .to_string(),
+    )
 }
 
 fn push_fact(facts: &mut Vec<Value>, label: &str, value: Option<String>) {
@@ -771,6 +1030,16 @@ pub fn decision_answer(record: &Value) -> Result<DecisionAnswer, ConsentError> {
     if decision == DecisionKind::Reconcile && (run_id.is_none() || call_key.is_none()) {
         return Err(bad("a reconcile answer names no run or call"));
     }
+    let resumed =
+        if decision == DecisionKind::Reenable && body["disabled_reason"] == REMOVED_BY_PERSON {
+            let mut fields = body.as_object().cloned().unwrap_or_default();
+            for name in ["flow_id", "version", "decision"] {
+                fields.remove(name);
+            }
+            Some(DecisionContext::resume_removed(&fields).map_err(bad)?)
+        } else {
+            None
+        };
     Ok(DecisionAnswer {
         presence_verified: record["presence"] == "verified",
         grant_context: if decision == DecisionKind::GrantLost {
@@ -783,7 +1052,7 @@ pub fn decision_answer(record: &Value) -> Result<DecisionAnswer, ConsentError> {
                     .ok_or_else(|| bad("no refusal time"))?,
             })
         } else {
-            None
+            resumed
         },
         elicitation_id: elicitation_id.to_owned(),
         choice,

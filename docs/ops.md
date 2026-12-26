@@ -1779,6 +1779,21 @@ next run may do the same step again. For a run that comes only once it says only
 that the run ends: a run at one set time, and one of a template instance that
 starts on events alone, because it may wait for a single event such as a merge.
 
+A `reenable` card can also ask whether an automation that the person removed starts
+again. Its body then has `disabled_reason: "removed_by_person"` with
+`disabled_at_ms`, `agent_id`, `template`, `incarnation`, `params`, `expires_at`
+(`null` if it runs until someone stops it) and `code_hash`, and no limit or window
+fields. Its options are `reenable` ("Resume") and `keep` ("Keep it off", the
+default). The question names the Fonso and the kind of automation, never the note
+or another setting, because an agent wrote those. The facts show every setting in
+full, then the end, and the note last. They may be 8,192 bytes each instead of 200,
+and a card may have 24 of them instead of 4. Basal refuses to send a card with a
+value that doesn't fit or can't be shown, rather than cutting it. Hidden and
+directional characters appear as `\u{…}`. An answer counts only if it repeats the
+card's version and whole context. For now Basal only reads and builds these cards:
+it doesn't send any, and an approval is recorded as stale and starts nothing. The
+sample requests are in `test-vectors/flow-decision-phone-v1.6-pretag/`.
+
 The decision body remains core's validated v2 body;
 cingulate checks the envelope but stores that body opaquely. Flow decisions
 cannot use `consent.report_execution` under the requester contract, so basal
