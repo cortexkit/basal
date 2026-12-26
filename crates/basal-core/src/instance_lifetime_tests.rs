@@ -399,35 +399,90 @@ fn a_persons_stop_holds_the_creation_run_back_until_they_resume() {
                 .clock
                 .set(first["expires_at"].as_i64().unwrap());
         }
-        let creations = || {
-            texts(
-                &f,
-                "SELECT trigger_id FROM trigger_inbox WHERE trigger_id LIKE 'created:%' ORDER BY 1",
-            )
-        };
-        assert_eq!(creations(), ["created:1"]);
+        assert_eq!(creations(&f), ["created:1"]);
 
         for _ in 0..2 {
             let paused = create(&f);
             assert_eq!(paused["flow_id"], flow);
             assert_eq!(paused["paused"], true);
-            assert_eq!(creations(), ["created:1"], "removed={removed}");
+            assert_eq!(creations(&f), ["created:1"], "removed={removed}");
         }
-        assert!(f.rt.paused_words(flow).unwrap().contains(
-            "Ask them to press Resume under Flows, then start it again with the same values"
-        ));
-
-        assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
-        assert_eq!(creations(), ["created:1"], "the next call starts it");
-        for _ in 0..2 {
-            assert!(create(&f).get("paused").is_none());
-            assert_eq!(creations(), ["created:1", "created:2"]);
-        }
-        assert_eq!(
-            texts(&f, "SELECT key FROM meta WHERE key LIKE 'creation_missing:%'"),
-            Vec::<String>::new()
+        assert!(
+            f.rt.paused_words(flow)
+                .unwrap()
+                .contains("Ask them to press Resume under Flows; until then it never runs")
         );
+
+        // Resume starts it, and nothing that comes after does so again.
+        for _ in 0..2 {
+            f.rt.enable_flow_as(flow, &operator).unwrap();
+            assert_eq!(creations(&f), ["created:1", "created:2"]);
+            assert_eq!(f.rt.startable().unwrap().len(), 1);
+            assert!(create(&f).get("paused").is_none());
+            f.rt.disable_flow(flow, &operator, "manual stop").unwrap();
+        }
+        assert_eq!(creations(&f), ["created:1", "created:2"]);
+        assert!(owed(&f).is_empty());
     }
+}
+
+/// The triggers of all creation runs so far.
+fn creations(f: &TestRuntime) -> Vec<String> {
+    texts(
+        f,
+        "SELECT trigger_id FROM trigger_inbox WHERE trigger_id LIKE 'created:%' ORDER BY 1",
+    )
+}
+
+/// The notes of creation runs that are still to be started.
+fn owed(f: &TestRuntime) -> Vec<String> {
+    texts(f, "SELECT value FROM meta WHERE key LIKE 'creation_missing:%'")
+}
+
+#[test]
+fn a_resume_stands_although_the_creation_run_is_not_admitted() {
+    let operator = crate::Actor::Operator("operator".into());
+    let f = runtime();
+    store_template(&f);
+    let first = create(&f);
+    let flow = first["flow_id"].as_str().unwrap();
+    f.rt.uninstall_flow(flow).unwrap();
+    create(&f);
+    let drain = |on: bool| {
+        f.rt.store()
+            .write(|tx| crate::admission::set_draining(tx, on))
+            .unwrap();
+    };
+    drain(true);
+    assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+    assert!(f.rt.flow(flow).unwrap().unwrap().enabled);
+    assert_eq!(creations(&f), ["created:1"]);
+    assert_eq!(owed(&f), ["2"]);
+
+    // The next call starts it, as it does for a flow that was never stopped.
+    drain(false);
+    for _ in 0..2 {
+        create(&f);
+        assert_eq!(creations(&f), ["created:1", "created:2"]);
+        assert!(owed(&f).is_empty());
+    }
+}
+
+#[test]
+fn a_resume_starts_no_creation_run_of_a_version_without_one() {
+    let f = runtime();
+    store_template(&f);
+    let first = create(&f);
+    let flow = first["flow_id"].as_str().unwrap();
+    f.rt.uninstall_flow(flow).unwrap();
+    create(&f);
+    let trigger = serde_json::json!({"trigger":{"schedule":{"interval":"1h"}}});
+    store_version(&f, 2, trigger);
+    f.rt.instantiate("on-create", 2, "BASAL", &serde_json::json!({}), "1h")
+        .unwrap();
+    f.rt.enable_flow_as(flow, &crate::Actor::Operator("operator".into()))
+        .unwrap();
+    assert_eq!(creations(&f), ["created:1"]);
 }
 
 #[test]
@@ -516,10 +571,7 @@ fn an_instance_that_a_wrong_clock_ended_goes_on_until_its_end() {
         assert_eq!(active(), [watch], "a person's stop stays");
         assert_eq!(extended(), ["events", watch, "paused"]);
         assert_eq!(
-            texts(
-                &f,
-                "SELECT trigger_id FROM trigger_inbox WHERE trigger_id LIKE 'created:%'"
-            ),
+            creations(&f),
             ["created:1"],
             "it is the same lifetime"
         );
@@ -599,7 +651,6 @@ fn an_instance_that_a_move_back_replaced_starts_again() {
         if stopped {
             assert!(f.rt.startable().unwrap().is_empty());
             assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
-            create(&f);
         }
         let startable = f.rt.startable().unwrap();
         assert_eq!(startable.len(), 1, "stopped={stopped}: its own creation run");

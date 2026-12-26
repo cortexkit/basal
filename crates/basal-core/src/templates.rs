@@ -1226,10 +1226,13 @@ fn stopped_words(
     })
 }
 
+/// The prefix of the keys in `meta` that [`missing_creation_key`] makes.
+const CREATION_MISSING: &str = "creation_missing:";
+
 /// Where the lifetime of `flow` is noted for which the creation run is still to
 /// be started, because the instance came back stopped by a person.
-fn missing_creation_key(flow: &str) -> String {
-    format!("creation_missing:{flow}")
+pub(crate) fn missing_creation_key(flow: &str) -> String {
+    format!("{CREATION_MISSING}{flow}")
 }
 
 /// Whether the instance's current lifetime still lacks its creation run.
@@ -1543,9 +1546,9 @@ impl crate::Runtime {
                 let has_creation = effective_manifest.trigger.on_create == Some(true);
                 // Nobody can resume an instance that is removed or over. If a
                 // person stopped it, it therefore comes back stopped, without
-                // the run, and the first call after they resumed it starts
-                // the run. Any other refusal of the run leaves things as they
-                // were.
+                // the run, and switching it on starts the run. If the run
+                // couldn't be admitted then, the next call here starts it. Any
+                // other refusal of the run leaves things as they were.
                 let stopped_by_person = existing.is_some()
                     && crate::install::flow(tx, &id)?
                         .and_then(|flow| flow.disabled_by)
@@ -1687,11 +1690,7 @@ impl crate::Runtime {
         if let Some(error) = refusal {
             return Err(error);
         }
-        if let Some(admission @ crate::admission::Admission::Admitted { .. }) = &creation {
-            self.staged_admission().admission_committed()?;
-            self.register_admission(admission)?;
-        }
-        self.shared.signal.bump();
+        self.creations_committed(creation.as_slice())?;
         if !left_over.is_empty() {
             self.removal_captured(&left_over)?;
             self.settle_run_removals()?;
@@ -1703,18 +1702,109 @@ impl crate::Runtime {
         Ok(reply)
     }
 
+    /// Starts the creation runs that are still owed: an instance came back
+    /// stopped by a person, and it is switched on now. Call it in the
+    /// transaction that switches the flow on, so that the run comes before any
+    /// that the schedule starts. `flow` names the flow; without it, every flow
+    /// that is on gets its run.
+    ///
+    /// If a run can't be admitted, the flow stays on, and the next
+    /// `flow.instantiate` tries again. Give the result to
+    /// [`Self::creations_committed`] after the commit.
+    pub(crate) fn start_owed_creations(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        flow: Option<&str>,
+        now: i64,
+    ) -> crate::Result<Vec<crate::admission::Admission>> {
+        use crate::admission::Admission;
+        // Starts from the notes, because there are hardly ever any.
+        let owing: Vec<String> = tx
+            .prepare(&format!(
+                "SELECT f.flow_id FROM meta m
+                 CROSS JOIN template_instances t ON t.flow_id=substr(m.key,length('{CREATION_MISSING}')+1)
+                 JOIN flows f USING(flow_id)
+                 WHERE m.key GLOB '{CREATION_MISSING}*' AND m.value=CAST(t.incarnation AS TEXT)
+                   AND f.state='enabled' AND (?1 IS NULL OR f.flow_id=?1)
+                 ORDER BY f.flow_id"
+            ))?
+            .query_map([flow], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut started = Vec::new();
+        for flow in owing {
+            tx.execute_batch("SAVEPOINT owed_creation")?;
+            let admission = match self.owed_creation(tx, &flow, now) {
+                Ok(admission) => admission,
+                Err(error) if crate::run_admission::fire_error(&error) => {
+                    tracing::warn!(flow_id = %flow, %error, "an automation is switched on, but its first run can't be started");
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(
+                admission @ (Admission::Admitted { .. }
+                | Admission::Duplicate { .. }
+                | Admission::Tombstoned { .. }),
+            ) = admission
+            {
+                tx.execute_batch("RELEASE owed_creation")?;
+                tx.execute("DELETE FROM meta WHERE key=?1", [missing_creation_key(&flow)])?;
+                started.push(admission);
+            } else {
+                tx.execute_batch("ROLLBACK TO owed_creation; RELEASE owed_creation")?;
+            }
+        }
+        Ok(started)
+    }
+
+    /// Asks for the creation run of the current lifetime. `None` if the version
+    /// that is approved now has no such run.
+    fn owed_creation(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        flow: &str,
+        now: i64,
+    ) -> crate::Result<Option<crate::admission::Admission>> {
+        let Some(approved) = crate::install::approved(tx, flow)? else {
+            return Ok(None);
+        };
+        let manifest = Manifest::parse_stored(&approved.manifest)
+            .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+        if manifest.trigger.on_create != Some(true) {
+            return Ok(None);
+        }
+        let ctx = crate::admission::AdmitContext {
+            now_ms: now,
+            ..self.admit_context()?
+        };
+        self.staged_admission()
+            .instance_created(tx, flow, &ctx)
+            .map(Some)
+    }
+
+    /// Hands the creation runs of a committed transaction to the engine.
+    pub(crate) fn creations_committed(
+        &self,
+        started: &[crate::admission::Admission],
+    ) -> crate::Result<()> {
+        for admission in started {
+            if matches!(admission, crate::admission::Admission::Admitted { .. }) {
+                self.staged_admission().admission_committed()?;
+                self.register_admission(admission)?;
+            }
+        }
+        self.shared.signal.bump();
+        Ok(())
+    }
+
     /// What the owner of a paused instance is told: why it is paused and what
     /// starts it again.
     pub fn paused_words(&self, flow_id: &str) -> crate::Result<String> {
         self.store().read(|conn| {
             let (because, advice) = stopped_words(conn, flow_id)?;
-            Ok(if creation_missing(conn, flow_id)? {
-                format!(
-                    "It is paused, because {because}. {advice}, then start it again with the same values; until then it does nothing."
-                )
-            } else {
-                format!("It is paused, because {because}. {advice}; until then it never runs.")
-            })
+            Ok(format!(
+                "It is paused, because {because}. {advice}; until then it never runs."
+            ))
         })
     }
 

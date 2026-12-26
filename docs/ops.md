@@ -647,7 +647,7 @@ Params:
 ```json
 {"flow_id":"string"}
 ```
-The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause that Basal made and no longer checks; it cannot undo an operator or automatic disable. The answer `keep_disabled` on a `grant_lost` card is an operator disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
+The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause that Basal made and no longer checks; it cannot undo an operator or automatic disable. The answer `keep_disabled` on a `grant_lost` card is an operator disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. If a template instance still lacks its creation run because it came back while a person had it stopped, enabling it starts that run too: see [Creation runs](templates.md#creation-runs). A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
 If the flow's named persona pair is off, enabling is refused with
 `persona_off`, even for the operator and even if the flow has a different
 disable cause. A flow without a named persona is held only when its version

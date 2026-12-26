@@ -2555,17 +2555,24 @@ impl Runtime {
 
     /// Enables a disabled flow on behalf of `actor`, deciding whether the
     /// actor may undo the flow's current disable in the same transaction
-    /// that enables it (see [`enable_as`]).
+    /// that enables it (see [`enable_as`]). An instance that came back while a
+    /// person had it stopped gets its creation run in that transaction too.
     pub fn enable_flow_as(
         &self,
         flow_id: &str,
         actor: &Actor,
     ) -> std::result::Result<bool, InstallError> {
         let now = self.config().clock.now_ms();
-        decide(self, |tx| {
+        let mut started = Vec::new();
+        let changed = decide(self, |tx| {
             crate::agent_move::refuse_held_flow(tx, flow_id)?;
-            enable_as(tx, flow_id, actor, now)
-        })
+            let changed = enable_as(tx, flow_id, actor, now)?;
+            started = self.start_owed_creations(tx, Some(flow_id), now)?;
+            Ok(changed)
+        })?;
+        self.creations_committed(&started)
+            .map_err(InstallError::Store)?;
+        Ok(changed)
     }
 
     pub fn flow(&self, flow_id: &str) -> Result<Option<FlowRecord>> {
