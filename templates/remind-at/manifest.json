@@ -1,16 +1,17 @@
 {
   "format": 1,
   "id": "remind-at",
-  "version": 7,
+  "version": 8,
   "title": "Reminder",
   "purpose": "Wake a Fonso once at a requested time, including one catch-up after downtime.",
   "explanation": "Wakes a Fonso once at the time it asked for, with its own note. If Automations was stopped at that time, it wakes the Fonso once when Automations is back. It also marks that Fonso's board wait on this reminder as met, then ends. It reads nothing and changes nothing else on any board or repository.",
-  "changes": "A clearer name and description. How it runs doesn't change.",
+  "changes": "If the Fonso can't be reached when the reminder is due, the reminder keeps trying for up to 12 hours. Until now it gave up after ten minutes.",
   "display": {
     "icon": "bell",
     "name": ["Remind {agent} at {at}: {note}", "Remind {agent} at {at}"]
   },
   "trigger": { "schedule": { "at": "$params.at", "missed": "once" } },
+  "deadline": "12h",
   "sinks": [{ "agent": "$self", "digest_max": "wake" }, { "kind": "wait" }],
   "params": {
     "note": { "type": "string", "max_bytes": 4096, "title": "Note" },

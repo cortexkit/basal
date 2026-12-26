@@ -1299,6 +1299,29 @@ fn one_shot_fires_once_after_downtime_and_ends_on_success_failure_or_cancel() {
                 RunState::Succeeded
             }
         );
+        // The reminder is over, so its Fonso hears of the one failure there is.
+        let notices: Vec<Value> = f
+            .module
+            .rt
+            .store()
+            .read(|c| {
+                let mut stmt =
+                    c.prepare("SELECT body FROM outbox WHERE kind='flow.owner_notice'")?;
+                Ok(stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(notices.len(), usize::from(tag == "failure"), "{tag}");
+        if let Some(notice) = notices.first() {
+            assert_eq!(notice["kind"], "failing");
+            assert_eq!(notice["consecutive_failures"], 1);
+            assert_eq!(notice["flow_id"], instance["flow_id"]);
+            assert_eq!(notice["owner"], json!({"kind":"agent","agent_id":OWNER}));
+        }
         no_admission(&f, id(&instance), "after-fire");
         assert!(
             f.module

@@ -281,7 +281,9 @@ expired run counts as one deadline failure, like other deferred calls. These
 rules also apply to targeted calls made with `{for: "agent"}` as the fourth
 argument. Install intake and ordinary dry runs still refuse an op they cannot
 resolve. They report catalog unavailability rather than claiming that an
-uncatalogued provider removed the op.
+uncatalogued provider removed the op. The check of a Catalog package treats an
+event the same way: while its module isn't listed or has never registered, the
+check is repeated later instead of refusing the package.
 
 ## Module calls for a target agent
 

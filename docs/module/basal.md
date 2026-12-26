@@ -46,6 +46,8 @@ The request arrives as a card in the Alfonso app, and on your phone if you paire
 
 The card says what the automation does, when it runs, what it may read and send, and what the trial did. Your approval covers exactly that version. When the Fonso changes the automation, you get a new card that says what's different. If you decline, that version never runs.
 
+If you decline an update, the automation goes on as before, and you aren't asked about that update again; the next question comes with a newer version. If you want the update after all, and the automation belongs to a persona or an ability, turn that off where you turned it on, and on again: then you get a new card.
+
 No card is needed when an automation sends its results only to the Fonso that made it, uses none of your keys and reads no website. You can change that in the [settings](#settings). An automation for all Fonsos, or one that uses a key, always needs your approval.
 
 ### See, pause and remove automations
@@ -101,7 +103,7 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 
 **An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. If the card has expired, tell the Fonso: "Please set up that automation again." An automation from the Catalog that uses a key gets a new card by itself after a day. While its Fonso is archived, it gets one when you bring the Fonso back. If you removed that automation before, there may be no card: it can come back paused under **Flows**. Press **Resume** there to start it.
 
-**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
+**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. For an automation that runs about once a day, the message comes after the second. For something that comes only once, such as a reminder or a merged pull request, it comes after the first. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
 
 **An automation was paused without you.** That happens to one that runs far too often. Its Fonso gets a message, and you get a card to turn it on again. You can also press **Resume** under **Flows**. Find out first why it ran so often.
 
@@ -120,6 +122,8 @@ If you don't answer within a day, the run ends, its Fonso gets a message, and th
 - there's a GitHub key under **Sign-ins & keys**;
 - the repository belongs to one of the Fonso's projects or to its GitHub bot;
 - what you're waiting for happened after you set up the automation. Earlier events don't count.
+
+**You restored this computer from a backup.** Automations may then repeat what they did after the backup was made, for example send a message or change a file once more.
 
 **`ck doctor` says that the record of unfinished runs is damaged.** Automations then doesn't start, because that record is the only proof of what an interrupted automation had already changed. `ck doctor` names the folder. In a terminal:
 

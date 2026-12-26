@@ -161,7 +161,9 @@ pub trait Catalog: Send + Sync {
     /// The declaration of `module`'s event `name` at `version`, if declared.
     fn event(&self, module: &str, name: &str, version: u32) -> Option<EventDecl>;
 
-    /// Intake must distinguish an absent event from a failed catalog read.
+    /// Intake must distinguish an event its module doesn't declare (`Ok(None)`)
+    /// from a failed catalog read and from a module that isn't listed or has
+    /// never registered. Those are errors, because asking again later can help.
     fn lookup_event(
         &self,
         module: &str,
@@ -171,10 +173,11 @@ pub trait Catalog: Send + Sync {
         Ok(self.event(module, name, version))
     }
     /// Whether the module is listed now and does not declare this event version.
-    /// False when the catalog cannot be read or does not list the module: a
-    /// restarting module leaves the catalog for a while, so its absence says
-    /// nothing about the events it publishes. A static catalog lists every module
-    /// it knows, so a missing declaration there is final.
+    /// False when the catalog cannot be read, does not list the module, or
+    /// lists it as never registered: a restarting module leaves the catalog for
+    /// a while, so its absence says nothing about the events it publishes. A
+    /// static catalog lists every module it knows, so a missing declaration
+    /// there is final.
     fn event_undeclared(&self, module: &str, name: &str, version: u32) -> bool {
         self.event(module, name, version).is_none()
     }
@@ -575,6 +578,14 @@ impl MockCatalog {
     /// Every `(module, op)` whose `emits_events` was read, in order.
     pub fn emits_events_reads(&self) -> Vec<(String, String)> {
         self.read().emits_events_reads.clone()
+    }
+
+    /// Whether anything of `module` was set here, which stands for a module that
+    /// the daemon lists with its declarations.
+    pub fn lists_module(&self, module: &str) -> bool {
+        let entries = self.read();
+        entries.ops.keys().any(|(listed, _)| listed == module)
+            || entries.events.keys().any(|(listed, ..)| listed == module)
     }
 
     pub fn set_event(&self, module: &str, name: &str, version: u32, decl: EventDecl) {

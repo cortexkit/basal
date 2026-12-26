@@ -1064,9 +1064,20 @@ deadlines backed by recognized typed scope rejections are exempt. Event-body
 fetch refusals such as `event_not_visible` count, even though no script started.
 The flow stays enabled: failure counting is not a new auto-disable policy.
 
-Basal enqueues `failing` once when that streak reaches three, then `recovered`
-on the first succeeded run after that alert was enqueued. Recovery re-arms the
-latch; successes before three produce no notice. The independent rate breaker
+Basal enqueues `failing` once per streak, then `recovered` on the first
+succeeded run after that alert was enqueued. Recovery re-arms the latch; a
+success before the alert produces no notice. `consecutive_failures` is the real
+count when the alert is enqueued:
+
+- 1, when nothing repeats the failed run by itself: the version runs on a
+  one-time schedule (`at`), or the flow is a template instance that starts on
+  events only, because its event is used up;
+- 2, when the first failure of the streak is at least 12 hours old, as in a flow
+  that runs once a day;
+- 3 in all other cases.
+
+The one-time instance ends in the same transaction, after the notice is enqueued.
+The notice still names its owner and is published as usual. The independent rate breaker
 enqueues `auto_disabled` and still raises its operator re-enable decision card.
 When the flow is enabled another way, uninstalled, or paused by the operator,
 basal closes that card as `stale` and withdraws it. The owner's own pause doesn't

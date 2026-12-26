@@ -635,8 +635,10 @@ fn failing_notice_names_the_operator_owner() {
     assert_eq!(bus.sent[0]["owner"], json!({"kind": "operator"}));
 }
 
+/// The event that a failed run was started by doesn't come again, so an
+/// instance that starts on events alone is told about its first failure.
 #[test]
-fn failing_notice_names_the_instance_agent() {
+fn failing_notice_of_an_event_instance_comes_at_once_and_names_its_agent() {
     let f = Fixture::new(1000);
     let owner = "agent_47120287c700722b";
     f.catalog.add_named_agent(owner, "Owner");
@@ -666,13 +668,53 @@ fn failing_notice_names_the_instance_agent() {
     for n in 1..=3 {
         drive(&f, n, Some("event_not_visible"), false);
         bus.drain(&f);
+        assert_eq!(bus.sent.len(), 1, "one notice per episode");
     }
-    assert_eq!(bus.sent.len(), 1);
     assert_eq!(bus.sent[0]["kind"], "failing");
+    assert_eq!(bus.sent[0]["consecutive_failures"], 1);
     assert_eq!(
         bus.sent[0]["owner"],
         json!({"kind": "agent", "agent_id": owner})
     );
+    // After a success, the next failure is a new episode.
+    drive(&f, 4, None, true);
+    bus.drain(&f);
+    drive(&f, 5, None, false);
+    bus.drain(&f);
+    assert_eq!(bus.sent.len(), 3);
+    assert_eq!(bus.sent[1]["kind"], "recovered");
+    assert_eq!(bus.sent[2]["kind"], "failing");
+    assert_eq!(bus.sent[2]["consecutive_failures"], 1);
+}
+
+/// A run once a day would need three days to fail three times in a row.
+#[test]
+fn a_second_failure_is_told_when_the_first_one_is_half_a_day_old() {
+    let half_a_day = 12 * 60 * 60 * 1000;
+    for (apart, told) in [(half_a_day - 1, false), (half_a_day, true)] {
+        let f = setup();
+        let mut bus = NoticeBus::default();
+        drive(&f, 1, None, false);
+        bus.drain(&f);
+        assert!(bus.sent.is_empty());
+        f.rt.config().clock.advance(apart);
+        drive(&f, 2, None, false);
+        bus.drain(&f);
+        assert_eq!(bus.sent.len(), usize::from(told), "{apart}");
+        assert_eq!(failing_latched(&f), told);
+        if told {
+            assert_eq!(bus.sent[0]["kind"], "failing");
+            assert_eq!(bus.sent[0]["consecutive_failures"], 2);
+            assert_eq!(bus.sent[0]["failing_since_ms"], 1000);
+        }
+        drive(&f, 3, None, false);
+        bus.drain(&f);
+        assert_eq!(bus.sent.len(), 1);
+        assert_eq!(
+            bus.sent[0]["consecutive_failures"],
+            if told { 2 } else { 3 }
+        );
+    }
 }
 
 #[test]

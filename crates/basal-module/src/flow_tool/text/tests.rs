@@ -169,6 +169,7 @@ fn preview_names_sample_trigger_and_state_reset_without_dumping_result() {
 #[test]
 fn install_failure_and_policy_approval_have_plain_text() {
     let mut result = install(json!({"error":"worker unavailable"}));
+    result["state"] = json!("approved");
     result["card_id"] = Value::Null;
     result["approval"] = json!({"kind":"policy"});
     assert_eq!(
@@ -179,6 +180,35 @@ fn install_failure_and_policy_approval_have_plain_text() {
          Dry run could not be completed: worker unavailable"
         )
     );
+}
+
+/// Both replies still name the card that was answered, as `flow.install` does
+/// when an agent submits the same version again.
+#[test]
+fn a_repeated_install_speaks_of_no_waiting_card_once_it_was_answered() {
+    for (state, approval, words) in [
+        (
+            "declined",
+            Value::Null,
+            "The person declined this version, so it never runs. If they want it now, raise the version and install it again.",
+        ),
+        (
+            "approved",
+            json!({"kind":"card"}),
+            "Already approved; no new card is needed.",
+        ),
+    ] {
+        let mut result = install(json!({"error":"worker unavailable"}));
+        result["state"] = json!(state);
+        if !approval.is_null() {
+            result["approval"] = approval;
+        }
+        assert!(result["card_id"].is_string());
+        assert_eq!(
+            summary("install", &result).lines().next().unwrap(),
+            format!("Install requested for board-hygiene v15. {words}")
+        );
+    }
 }
 
 #[test]

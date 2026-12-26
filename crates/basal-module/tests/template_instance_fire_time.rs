@@ -130,7 +130,7 @@ fn remind(f: &Fixture) -> Value {
         f,
         include_str!("../../../templates/remind-at/flow.js"),
         include_str!("../../../templates/remind-at/manifest.json"),
-        7,
+        8,
     )
 }
 
@@ -148,14 +148,14 @@ fn remind_v6(f: &Fixture) -> Value {
 fn fire_is_due_remind_at_reply_live_and_lifecycle_events() {
     let f = setup("fire-is-due-reminder");
     let first = remind(&f);
-    assert_eq!(first["version"], 7);
+    assert_eq!(first["version"], 8);
     assert_eq!(first["fire_is_due"], true);
     assert_eq!(live(&f)["fire_is_due"], true);
     assert_eq!(
         body(&f, id(&first), 1, "flow_instance_created")["fire_is_due"],
         true
     );
-    let renewed = create(&f, "remind-at", 7, first["params"].clone(), "2d");
+    let renewed = create(&f, "remind-at", 8, first["params"].clone(), "2d");
     assert_eq!(renewed["fire_is_due"], true);
     assert_eq!(
         body(&f, id(&first), 2, "flow_instance_extended")["fire_is_due"],
@@ -669,7 +669,7 @@ fn next_fire_at_one_shot_consumed_or_revoked_is_null() {
                 .rt
                 .store()
                 .write(|tx| {
-                    basal_core::install::revoke(tx, id(&first), 7, "revoked", T0)?;
+                    basal_core::install::revoke(tx, id(&first), 8, "revoked", T0)?;
                     Ok(())
                 })
                 .unwrap();
@@ -677,12 +677,12 @@ fn next_fire_at_one_shot_consumed_or_revoked_is_null() {
             assert_eq!(live(&f)["next_fire_at_ms"], Value::Null);
             let renewal = f.module.handle(
                 &agent(OWNER), "flow.instantiate",
-                json!({"template":"remind-at","version":7,"params":first["params"],"expires_in":"2d"}),
+                json!({"template":"remind-at","version":8,"params":first["params"],"expires_in":"2d"}),
             );
             assert_eq!(renewal.unwrap_err().code, "version_revoked");
             assert_eq!(
                 live(&f),
-                json!({"flow_id":id(&first),"template":"remind-at","version":7,"agent_id":OWNER,
+                json!({"flow_id":id(&first),"template":"remind-at","version":8,"agent_id":OWNER,
                     "expires_at":first["expires_at"],"params":first["params"],"seq":T0,
                     "next_fire_at_ms":null,"fire_is_due":true})
             );

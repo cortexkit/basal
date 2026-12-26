@@ -264,13 +264,7 @@ impl SubcCatalog {
         op: &str,
     ) -> Result<(Option<CatalogOp>, bool), WireError> {
         let catalog = self.snapshot_for(module)?;
-        let Some(entry) = catalog.module(module) else {
-            return Err(WireError::Typed(crate::flow_refusal::FlowRefusal::new(
-                crate::flow_refusal::RefusalReason::ProviderNotCatalogued,
-                module,
-                op,
-            )));
-        };
+        let entry = registered_entry(&catalog, module, op)?;
         self.resolve_entry(module, op, entry)
     }
 
@@ -286,13 +280,7 @@ impl SubcCatalog {
         op: &str,
     ) -> Result<(Option<CatalogOp>, bool), WireError> {
         let catalog = self.snapshot_for(module)?;
-        let Some(entry) = catalog.module(module) else {
-            return Err(WireError::Typed(crate::flow_refusal::FlowRefusal::new(
-                crate::flow_refusal::RefusalReason::ProviderNotCatalogued,
-                module,
-                op,
-            )));
-        };
+        let entry = registered_entry(&catalog, module, op)?;
         let (found, flow_capable) = self.resolve_entry(module, op, entry)?;
         if found.is_some() || !entry.provides(crate::run_scope::TOOL_CATALOG_DYNAMIC_CAPABILITY) {
             return Ok((found, flow_capable));
@@ -383,16 +371,16 @@ impl SubcCatalog {
             .clone()
             .unwrap_or_else(|| self.transport.catalog_snapshot())
     }
-    /// A snapshot to look `module` up in. When the module is missing from a
-    /// copy the transport served from its shared cache, the module may have
-    /// registered after that copy was read, so the transport reads once more.
-    /// A failed refresh keeps the first answer: the module stays missing.
+    /// A snapshot to look `module` up in. When a copy the transport served from
+    /// its shared cache doesn't list the module, or lists it as never
+    /// registered, the module may have registered after that copy was read, so
+    /// the transport reads once more. A failed refresh keeps the first answer.
     fn snapshot_for(
         &self,
         module: &str,
     ) -> Result<Arc<crate::catalog_snapshot::CatalogSnapshot>, WireError> {
         let snapshot = self.snapshot()?;
-        if snapshot.module(module).is_some() {
+        if snapshot.module(module).is_some_and(|m| m.registered) {
             return Ok(snapshot);
         }
         match self.transport.refresh_catalog_snapshot(&snapshot) {
@@ -617,6 +605,27 @@ impl SubcCatalog {
     }
 }
 
+/// What `module` declared when it last registered. A module that the daemon
+/// doesn't list, or that has never registered, is a readiness error and not an
+/// answer: on a first start the modules appear one after another, and one that
+/// isn't there yet says nothing about the operations and events it will have.
+fn registered_entry<'a>(
+    catalog: &'a crate::catalog_snapshot::CatalogSnapshot,
+    module: &str,
+    action: &str,
+) -> Result<&'a crate::catalog_snapshot::Module, WireError> {
+    catalog
+        .module(module)
+        .filter(|entry| entry.registered)
+        .ok_or_else(|| {
+            WireError::Typed(crate::flow_refusal::FlowRefusal::new(
+                crate::flow_refusal::RefusalReason::ProviderNotCatalogued,
+                module,
+                action,
+            ))
+        })
+}
+
 /// The approved folders in Agents and Projects' reply to `enumerate`. One
 /// malformed row refuses the whole reply: skipping it could turn a reply this
 /// build doesn't understand into "no project has a folder here".
@@ -775,9 +784,9 @@ impl Catalog for SubcCatalog {
             return Ok(None);
         }
         let catalog = self.snapshot_for(module)?;
-        Ok(catalog
-            .module(module)
-            .and_then(|module| module.events.as_ref())
+        Ok(registered_entry(&catalog, module, name)?
+            .events
+            .as_ref()
             .and_then(|events| declared_event(events, name, version)))
     }
     fn event_undeclared(&self, module: &str, name: &str, version: u32) -> bool {
@@ -786,11 +795,12 @@ impl Catalog for SubcCatalog {
         self.daemon_capabilities.supports_catalog_events()
             && self.snapshot_for(module).is_ok_and(|catalog| {
                 catalog.module(module).is_some_and(|entry| {
-                    entry
-                        .events
-                        .as_ref()
-                        .and_then(|events| declared_event(events, name, version))
-                        .is_none()
+                    entry.registered
+                        && entry
+                            .events
+                            .as_ref()
+                            .and_then(|events| declared_event(events, name, version))
+                            .is_none()
                 })
             })
     }
@@ -1021,6 +1031,51 @@ mod op_lookup_tests {
         let failure = WireError::Unreadable("daemon disconnected".into());
         *daemon.0.lock().unwrap() = Err(failure.clone());
         assert_eq!(catalog.lookup_op("provider", "query"), Err(failure));
+    }
+
+    fn assert_not_there_yet<T: std::fmt::Debug>(answer: Result<T, WireError>, action: &str) {
+        let Err(WireError::Typed(refusal)) = answer else {
+            panic!("a module that isn't there yet answered {answer:?}")
+        };
+        assert_eq!(refusal.reason, RefusalReason::ProviderNotCatalogued);
+        assert_eq!(refusal.provider, "provider");
+        assert_eq!(refusal.action, action);
+    }
+
+    /// On a computer's first start the daemon lists a module that it is still
+    /// starting by its id and state alone.
+    #[test]
+    fn a_module_that_never_registered_has_no_known_events_or_operations() {
+        let daemon = Arc::new(Daemon(Mutex::new(Ok(json!({"modules":[]})))));
+        let capabilities = Arc::new(DaemonCapabilities::default());
+        capabilities.catalog_events.store(true, Ordering::SeqCst);
+        let catalog = SubcCatalog::new(daemon.clone()).with_daemon_capabilities(capabilities);
+        for modules in [
+            json!([]),
+            json!([{"module_id":"provider","state":"starting","ready":false,
+                "roles":[],"control_ops":[]}]),
+        ] {
+            *daemon.0.lock().unwrap() = Ok(json!({"modules":modules}));
+            assert_not_there_yet(catalog.lookup_event("provider", "changed", 1), "changed");
+            assert_not_there_yet(catalog.lookup_op("provider", "query"), "query");
+            assert!(catalog.event("provider", "changed", 1).is_none());
+            assert!(!catalog.event_undeclared("provider", "changed", 1));
+        }
+
+        // Turned off, but registered before: the daemon keeps its declarations.
+        let mut entry = json!({"module_id":"provider","state":"disabled","ready":false,
+            "module_version":"1.0.0","roles":[],"control_ops":[]});
+        *daemon.0.lock().unwrap() = Ok(json!({"modules":[entry.clone()]}));
+        assert_eq!(catalog.lookup_event("provider", "changed", 1), Ok(None));
+        assert_eq!(catalog.lookup_op("provider", "query"), Ok(None));
+        assert!(catalog.event_undeclared("provider", "changed", 1));
+        entry["events"] = json!([{"name":"changed","version":1,"headers":[]}]);
+        *daemon.0.lock().unwrap() = Ok(json!({"modules":[entry]}));
+        assert!(matches!(
+            catalog.lookup_event("provider", "changed", 1),
+            Ok(Some(_))
+        ));
+        assert_eq!(catalog.lookup_event("provider", "changed", 2), Ok(None));
     }
 }
 
