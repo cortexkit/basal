@@ -425,6 +425,44 @@ fn run_retention_removes_model_and_withdrawal_bodies_but_keeps_metadata() {
 }
 
 #[test]
+fn model_requests_an_older_build_left_go_in_batches_with_the_backlog_and_not_on_every_pass() {
+    let f = fixture(ENDED_AT);
+    let store = f.rt.store();
+    store
+        .write(|tx| {
+            for sql in [
+                "INSERT INTO codemode_tombstones(run_id,pruned_at) SELECT 'old-'||n,1 FROM seq",
+                "INSERT INTO classify_costs(kind,run_id,position,created_at,reserved,args)
+                 SELECT 'program','old-'||n,0,1,0.5,'{\"prompt\":\"private\"}' FROM seq",
+            ] {
+                tx.execute(
+                    &format!("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1) {sql}"),
+                    [crate::store::sqlite_integer(BATCH + 3)?],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let left = || count(&f, "SELECT COUNT(*) FROM classify_costs WHERE args<>'{}'");
+    let all = left();
+
+    // This part of the clean-up runs on every pass, so it leaves them alone.
+    sweep(store, ENDED_AT).unwrap();
+    assert_eq!(left(), all);
+
+    // The first pass after a start does the backlog's work as well.
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(left(), 3);
+    assert_eq!(f.rt.next_wake_at(None).unwrap(), Some(ENDED_AT + 1_000));
+    f.clock.set(ENDED_AT + 1_000);
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(left(), 0);
+    let writes = store.write_transactions_for_test();
+    assert!(!sweep_saved_requests(store).unwrap());
+    assert_eq!(store.write_transactions_for_test(), writes);
+}
+
+#[test]
 fn migration_67_indexes_legacy_payload_cleanup_on_populated_v66() {
     use crate::schema::MIGRATIONS;
     use rusqlite::StatementStatus;

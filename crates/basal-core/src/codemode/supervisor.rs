@@ -2827,13 +2827,10 @@ impl Driver {
             let mut input = ready.input.clone();
             if let Err(error) = crate::classify_cost::reserve(
                 tx,
-                "program",
                 id,
                 row.position,
-                None,
                 now,
                 self.start.limits.model_cost_usd,
-                None,
                 &mut input,
             )? {
                 let mut mapped = map_answer(Err(error));

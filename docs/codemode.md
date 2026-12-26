@@ -11,6 +11,7 @@ For a tagged tool such as `tools.llm_classify`, `tools.llm_complete`, or
 `tools.llm_extract`, Basal supplies an omitted `max_cost_usd` from the remaining
 budget, or clamps a supplied ceiling to that remainder before sending it to Broca.
 Concurrent calls reserve their whole ceilings, so they cannot spend the same remainder.
+Basal's record of the money holds only amounts, never the request itself.
 With nothing left, the promise rejects before sending with `budget_exhausted` and
 `budget: "model_cost_usd"` in its structured error.
 

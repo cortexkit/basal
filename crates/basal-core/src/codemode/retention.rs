@@ -82,7 +82,7 @@ pub fn sweep(store: &Store, now_ms: i64) -> Result<Vec<String>> {
         }
     }
     sweep_unused_catalogs(store)?;
-    sweep_pruned_payloads(store)?;
+    sweep_withdrawal_results(store)?;
     sweep_late_results(store, now_ms)?;
     Ok(pruned)
 }
@@ -117,31 +117,57 @@ fn sweep_unused_catalogs(store: &Store) -> Result<()> {
     Ok(())
 }
 
-// Include runs pruned by older builds. Their tombstones prove that no model
-// retry can need the saved request, even if spend is still uncertain.
+// Model requests that older builds kept with a program's reservations, of runs
+// that are already pruned. This build writes none, and `prune` clears those of
+// the runs it prunes.
 // SQLite can prefer searching classify_costs by kind alone, which visits
 // every program row. Require the partial index over rows with saved input.
 const MODEL: &str = "SELECT c.rowid FROM classify_costs c INDEXED BY classify_costs_program_args
                     JOIN codemode_tombstones t USING(run_id)
                     WHERE c.kind='program' AND c.args <> '{}'";
+
+/// Clears one batch of these requests. Returns whether the batch was full, so
+/// more may wait. The runtime calls it with its other backlog work rather than
+/// on every pass. Once no such request is left, a call only looks into an empty
+/// index.
+pub(crate) fn sweep_saved_requests(store: &Store) -> Result<bool> {
+    let due = store.read(|conn| {
+        Ok(
+            conn.query_row(&format!("SELECT EXISTS({MODEL})"), [], |r| {
+                r.get::<_, bool>(0)
+            })?,
+        )
+    })?;
+    if !due {
+        return Ok(false);
+    }
+    let cleared = store.write(|tx| {
+        Ok(tx.execute(
+            &format!(
+                "UPDATE classify_costs SET args='{{}}' WHERE rowid IN ({MODEL} LIMIT {BATCH})"
+            ),
+            [],
+        )?)
+    })?;
+    Ok(cleared == BATCH)
+}
+
+// Saved replies to the withdrawal of a `codemode` call, which can hold the
+// program's result. Include runs pruned by older builds.
 const WITHDRAWAL: &str =
     "SELECT c.rowid FROM codemode_tool_calls c JOIN codemode_tombstones t USING(run_id)
                          WHERE json_type(c.withdrawal,'$.result') IS NOT NULL";
 
-fn sweep_pruned_payloads(store: &Store) -> Result<()> {
+fn sweep_withdrawal_results(store: &Store) -> Result<()> {
     let due = store.read(|conn| {
-        Ok(conn.query_row(
-            &format!("SELECT EXISTS({MODEL}) OR EXISTS({WITHDRAWAL})"),
-            [],
-            |r| r.get::<_, bool>(0),
-        )?)
+        Ok(
+            conn.query_row(&format!("SELECT EXISTS({WITHDRAWAL})"), [], |r| {
+                r.get::<_, bool>(0)
+            })?,
+        )
     })?;
     if due {
         store.write(|tx| {
-            tx.execute(
-                &format!("UPDATE classify_costs SET args='{{}}' WHERE rowid IN ({MODEL} LIMIT {BATCH})"),
-                [],
-            )?;
             tx.execute(
                 &format!("UPDATE codemode_tool_calls SET withdrawal=?1 WHERE rowid IN ({WITHDRAWAL} LIMIT {BATCH})"),
                 [r#"{"answer":"completed","outcome":"unknown","result_retained":false}"#],
@@ -260,6 +286,11 @@ fn prune(tx: &Transaction, run_id: &str, cutoff: i64, now_ms: i64) -> Result<boo
     if scopes_swept(tx)? == tombstone - 1 {
         sql::set_meta_position(tx, SCOPES_SWEPT, &tombstone)?;
     }
+    // Older builds kept the model requests of a program with its reservations.
+    tx.execute(
+        "UPDATE classify_costs SET args = '{}' WHERE kind = 'program' AND run_id = ?1 AND args <> '{}'",
+        [run_id],
+    )?;
     tx.execute("DELETE FROM codemode_calls WHERE run_id = ?1", [run_id])?;
     tx.execute("DELETE FROM codemode_runs WHERE run_id = ?1", [run_id])?;
     Ok(true)
