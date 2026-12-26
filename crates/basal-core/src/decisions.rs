@@ -1157,15 +1157,19 @@ impl Runtime {
                 .optional()?
                 .flatten())
         })?;
-        // A registry that can't be read costs the card the owner's name only.
-        let agent = owner.and_then(|owner| {
-            let profile = self.catalog().agent_profile(&owner).ok().flatten();
-            crate::display::agent_name(&owner, profile)
-        });
+        let agent = owner.and_then(|owner| self.shown_agent_name(&owner));
         let name = self
             .store()
             .read(|conn| crate::display::stored_name(conn, flow_id, agent.as_deref()))?;
         Ok(name.unwrap_or_else(|| flow_id.to_owned()))
+    }
+
+    /// What the names of `agent`'s flows call it. A registry that can't be read
+    /// costs a name this part only. It belongs to another module, so don't call
+    /// this under the store's writer lock.
+    pub(crate) fn shown_agent_name(&self, agent: &str) -> Option<String> {
+        let profile = self.catalog().agent_profile(agent).ok().flatten();
+        crate::display::agent_name(agent, profile)
     }
 
     /// Records that core accepted a card's revision.

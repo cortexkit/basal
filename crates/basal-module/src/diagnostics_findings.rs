@@ -1062,6 +1062,25 @@ mod tests {
     }
 
     #[test]
+    fn a_message_about_cards_counts_as_stuck_until_it_is_published() {
+        with_store("owner-cards", |store| {
+            seed(
+                store,
+                &format!(
+                    "INSERT INTO outbox(at,kind,flow_id,body) VALUES ({},'flow.owner_cards','','{SECRET}')",
+                    NOW - STUCK_MS
+                ),
+            );
+            only(store, "outbox_stuck", "undelivered");
+            seed(
+                store,
+                &format!("UPDATE outbox SET bus_published_at={NOW},delivered_at={NOW}"),
+            );
+            quiet(store);
+        });
+    }
+
+    #[test]
     fn bus_and_call_outbox_findings_follow_their_own_delivery_path() {
         with_store("bus-paths", |store| {
             seed(

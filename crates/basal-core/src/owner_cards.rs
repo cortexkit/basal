@@ -1,0 +1,195 @@
+//! Messages to a Fonso about the approvals of its own automations, which Basal
+//! asked for without it. They go through the bus outbox, as owner notices do.
+//! Only codes, ids and names leave Basal, never the detail of a reason.
+//!
+//! There is one kind so far: what still waits after the Fonso moved to this
+//! computer. Another kind needs its name, a [`Message`] and a call of [`queue`]
+//! in the transaction that decides about it.
+
+use rusqlite::{Transaction, params};
+use serde::Serialize;
+
+use crate::{
+    CoreError, Result, Runtime,
+    agent_move::waiting::{self, Arrival},
+};
+
+/// The kind of the outbox rows, and the operation that prefrontal knows them by.
+pub(crate) const KIND: &str = "flow.owner_cards";
+/// The name of the bus event.
+pub const OWNER_CARDS: &str = "flow_owner_cards";
+/// What prefrontal provides once it reads these messages. It then also reads
+/// `repeats` in an owner notice; an older one refuses a member it doesn't know.
+pub(crate) const OWNER_CARDS_V1: &str = "flow-owner-cards/v1";
+
+/// A condition on `outbox`: the messages that the bus doesn't have yet. The
+/// index of the pending bus events doesn't cover this kind, and another version
+/// of that index would keep the released build from opening the store. This
+/// condition matches the index `outbox_waiting` instead.
+pub(crate) const UNSENT: &str =
+    "kind='flow.owner_cards' AND delivered_at IS NULL AND bus_published_at IS NULL";
+
+const WAITING_AFTER_MOVE: &str = "waiting_after_move";
+/// The most automations that one message names. It counts the rest.
+const MOST_FLOWS: usize = 20;
+
+/// One automation in a message.
+#[derive(Serialize)]
+struct Flow<'a> {
+    flow_id: &'a str,
+    /// The name that the apps show.
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
+}
+
+/// The body on the bus, with its members in this order.
+#[derive(Serialize)]
+struct Message<'a> {
+    /// Agent Coordination drops an id that it has seen, so it must name the
+    /// occasion and come out the same if the occasion is found again.
+    notice_id: String,
+    agent_id: &'a str,
+    kind: &'static str,
+    at_ms: i64,
+    flows: Vec<Flow<'a>>,
+    more: usize,
+}
+
+fn queue(tx: &Transaction<'_>, message: &Message<'_>) -> Result<()> {
+    let body = serde_json::to_string(message).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    tx.execute(
+        "INSERT INTO outbox(at,kind,flow_id,body,bus_retry_at) VALUES (?1,?2,'',?3,?1)",
+        params![message.at_ms, KIND, body],
+    )?;
+    Ok(())
+}
+
+/// `agent_name` is what the name of an automation calls the agent.
+fn waiting_after_move<'a>(
+    tx: &Transaction<'_>,
+    arrival: &'a Arrival,
+    agent_name: Option<&str>,
+    now: i64,
+) -> Result<Message<'a>> {
+    let mut flows = Vec::new();
+    for flow in arrival.waiting.iter().take(MOST_FLOWS) {
+        let name = crate::display::stored_name(tx, &flow.flow_id, agent_name)?;
+        flows.push(Flow {
+            flow_id: &flow.flow_id,
+            title: name.unwrap_or_else(|| flow.flow_id.clone()),
+            reason: Some(&flow.reason.code),
+        });
+    }
+    Ok(Message {
+        notice_id: format!("{}:{}:{WAITING_AFTER_MOVE}", arrival.agent, arrival.id),
+        agent_id: &arrival.agent,
+        kind: WAITING_AFTER_MOVE,
+        at_ms: now,
+        more: arrival.waiting.len() - flows.len(),
+        flows,
+    })
+}
+
+impl Runtime {
+    /// Whether prefrontal reads these messages. This can cost a request to the
+    /// daemon, so don't ask under the store's writer lock.
+    pub fn reads_owner_cards(&self) -> bool {
+        self.shared.host.supports_core_capability(OWNER_CARDS_V1)
+    }
+
+    /// Tells the agent of `arrival` which of its automations still wait, and
+    /// remembers in the same transaction that it was told. If prefrontal can't
+    /// read the message (`readable`), the agent isn't told, and never will be
+    /// about this arrival. Does nothing if meanwhile nothing waits any more, or
+    /// an automation has to be looked at again.
+    pub fn tell_of_arrival(&self, arrival: &Arrival, readable: bool) -> Result<()> {
+        let now = self.config().clock.now_ms();
+        // Another module knows the name, so it is read before the transaction.
+        let agent_name = readable
+            .then(|| self.shown_agent_name(&arrival.agent))
+            .flatten();
+        let closed = self.store().write(|tx| {
+            let Some(current) = waiting::untold(tx, now)?
+                .into_iter()
+                .find(|other| other.agent == arrival.agent && other.id == arrival.id)
+            else {
+                return Ok(false);
+            };
+            if readable {
+                queue(
+                    tx,
+                    &waiting_after_move(tx, &current, agent_name.as_deref(), now)?,
+                )?;
+            }
+            waiting::mark_told(tx, &current)?;
+            Ok(true)
+        })?;
+        if closed && !readable {
+            tracing::info!(
+                target: "agent_move",
+                agent = arrival.agent.as_str(),
+                cut_id = arrival.id.as_str(),
+                "automations still wait after a move; their agent isn't told, because prefrontal doesn't provide {OWNER_CARDS_V1}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod samples {
+    use sha2::{Digest, Sha256};
+
+    /// Compares `body` with a file of the samples that Agent Coordination reads.
+    /// With `BASAL_WRITE_VECTORS` set, it writes the file first.
+    pub(crate) fn check(name: &str, body: &str) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/flow-owner-cards-v1-pretag");
+        if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join(name)).unwrap(),
+            body,
+            "{name}"
+        );
+    }
+
+    #[test]
+    fn the_checksums_name_every_sample() {
+        let mut sums = String::new();
+        for (name, bytes) in [
+            (
+                "failing-repeats.json",
+                &include_bytes!(
+                    "../../../test-vectors/flow-owner-cards-v1-pretag/failing-repeats.json"
+                )[..],
+            ),
+            (
+                "failing-used-up.json",
+                &include_bytes!(
+                    "../../../test-vectors/flow-owner-cards-v1-pretag/failing-used-up.json"
+                )[..],
+            ),
+            (
+                "waiting-after-move-more.json",
+                &include_bytes!(
+                    "../../../test-vectors/flow-owner-cards-v1-pretag/waiting-after-move-more.json"
+                )[..],
+            ),
+            (
+                "waiting-after-move.json",
+                &include_bytes!(
+                    "../../../test-vectors/flow-owner-cards-v1-pretag/waiting-after-move.json"
+                )[..],
+            ),
+        ] {
+            sums += &format!("{:x}  {name}\n", Sha256::digest(bytes));
+        }
+        assert_eq!(
+            include_str!("../../../test-vectors/flow-owner-cards-v1-pretag/SHA256SUMS"),
+            sums
+        );
+    }
+}

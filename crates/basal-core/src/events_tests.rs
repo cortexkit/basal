@@ -9,7 +9,7 @@ use basal_proto::{CallKind, Settlement};
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -23,8 +23,16 @@ struct Source {
     calls: Mutex<Vec<CallRequest>>,
     on_call: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     readiness_refusal: Mutex<Option<basal_host::flow_refusal::FlowRefusal>>,
+    /// Whether core reads the messages of `owner_cards`.
+    reads_owner_cards: AtomicBool,
 }
 impl Host for Source {
+    fn supports_core_capability(&self, capability: &str) -> bool {
+        capability == "flow-owner-cards/v1" && self.reads_owner_cards.load(Ordering::Relaxed)
+    }
+    fn core_capability_at_hand(&self, capability: &str) -> bool {
+        self.supports_core_capability(capability)
+    }
     fn classify(&self, _: &CallKind) -> CallClass {
         CallClass::Query
     }
@@ -72,6 +80,7 @@ impl Fixture {
             calls: Mutex::new(Vec::new()),
             on_call: Mutex::new(None),
             readiness_refusal: Mutex::new(None),
+            reads_owner_cards: AtomicBool::new(false),
         });
         let catalog = MockCatalog::new();
         catalog.set_event(
@@ -183,6 +192,9 @@ impl Fixture {
 
 #[path = "owner_notice_tests.rs"]
 mod owner_notices;
+
+#[path = "owner_cards_tests.rs"]
+mod owner_cards;
 
 #[test]
 fn reader_token_subjects_parse_via_naming_and_never_trigger_flows() {

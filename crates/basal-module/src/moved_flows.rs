@@ -31,6 +31,11 @@ const RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 /// How long a flow waits for approval settings that can't be read. Then it goes
 /// on without them, which asks the person, as an install by the agent does.
 const SETTINGS_WAIT: Duration = Duration::from_secs(5 * 60);
+/// How long the message about an arrival is held back while an automation of it
+/// may still go on by itself, or prefrontal, which may be starting too, can't
+/// read the message. It is longer than the wait for the approval settings and
+/// the pause between two tries that can follow it.
+const TELL_WAIT: Duration = Duration::from_secs(10 * 60);
 
 struct Retry {
     at: Instant,
@@ -50,7 +55,7 @@ impl Worker {
         let stopped = stop.clone();
         let panicked = filer.fatal.on_panic();
         let thread = guarded::spawn("moved-flows", panicked, move || {
-            let mut looks = Looks::default();
+            let mut looks = Looks::new(TELL_WAIT);
             while !stopped.load(Ordering::Acquire) {
                 match looks.pass(&filer, &stopped) {
                     Some(at) => {
@@ -97,16 +102,31 @@ impl Drop for Worker {
 }
 
 /// What the worker remembers between its passes.
-#[derive(Default)]
-struct Looks {
+pub(crate) struct Looks {
     retries: BTreeMap<String, Retry>,
     /// Since when the approval settings can't be read.
     settings_missing: Option<Instant>,
+    /// Since when a message about an arrival is held back, by its agent and id.
+    /// A start begins the wait anew: it looks at every flow again, and other
+    /// modules may be starting as well.
+    held_back: BTreeMap<(String, String), Instant>,
+    /// [`TELL_WAIT`], except in tests.
+    tell_wait: Duration,
 }
 
 impl Looks {
-    /// Looks at every flow that is due and returns when the next one will be.
-    fn pass(&mut self, filer: &InstallFiler, stopped: &AtomicBool) -> Option<Instant> {
+    pub(crate) fn new(tell_wait: Duration) -> Self {
+        Self {
+            retries: BTreeMap::new(),
+            settings_missing: None,
+            held_back: BTreeMap::new(),
+            tell_wait,
+        }
+    }
+
+    /// Looks at every flow that is due, tells the agents what still waits, and
+    /// returns when there is something to do again.
+    pub(crate) fn pass(&mut self, filer: &InstallFiler, stopped: &AtomicBool) -> Option<Instant> {
         let waiting = match filer.rt.waiting_after_move() {
             Ok(waiting) => waiting,
             Err(error) => {
@@ -139,10 +159,47 @@ impl Looks {
                 self.retries.remove(&moved.flow_id);
             }
         }
-        // A message to an agent about its flows that still wait would be queued
-        // here: `basal_core::agent_move::waiting::arrival` lists them once each
-        // flow of the arrival has been looked at.
-        self.retries.values().map(|retry| retry.at).min()
+        let told = match self.tell(filer) {
+            Ok(next) => next,
+            Err(error) => {
+                filer.core_error(error);
+                Some(Instant::now() + RETRY_MAX)
+            }
+        };
+        self.retries
+            .values()
+            .map(|retry| retry.at)
+            .chain(told)
+            .min()
+    }
+
+    /// Sends one message about each arrival of which every flow has been looked at
+    /// and at least one still waits. Returns when to try again to send those that
+    /// are held back.
+    fn tell(&mut self, filer: &InstallFiler) -> basal_core::Result<Option<Instant>> {
+        let arrivals = filer.rt.untold_arrivals()?;
+        self.held_back.retain(|(agent, id), _| {
+            arrivals
+                .iter()
+                .any(|arrival| arrival.agent == *agent && arrival.id == *id)
+        });
+        let mut next = None;
+        for arrival in arrivals {
+            let readable = filer.rt.reads_owner_cards();
+            if !readable || arrival.may_go_on_soon() {
+                let since = *self
+                    .held_back
+                    .entry((arrival.agent.clone(), arrival.id.clone()))
+                    .or_insert_with(Instant::now);
+                let until = since + self.tell_wait;
+                if Instant::now() < until {
+                    next = Some(next.map_or(until, |next: Instant| next.min(until)));
+                    continue;
+                }
+            }
+            filer.rt.tell_of_arrival(&arrival, readable)?;
+        }
+        Ok(next)
     }
 
     fn waits_for_settings(&mut self, filer: &InstallFiler) -> bool {

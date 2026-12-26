@@ -829,6 +829,7 @@ async fn commit_batch_report(
                         "flow_owner_notice"
                             | "attribution_fact"
                             | basal_core::bus_outbox::FLOW_COPY_CHANGED
+                            | basal_core::owner_cards::OWNER_CARDS
                     )
                 {
                     continue;

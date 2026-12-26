@@ -14,6 +14,8 @@ struct Streak {
     count: u64,
     since: Option<i64>,
     latest: Option<Failure>,
+    /// What a `failing` notice says about [`repeats`]. `None` leaves it out.
+    repeats: Option<bool>,
 }
 struct Failure {
     run_id: String,
@@ -105,7 +107,7 @@ fn payload(
     at: i64,
     owner: Option<Value>,
 ) -> Value {
-    let mut body = serde_json::Map::with_capacity(11);
+    let mut body = serde_json::Map::with_capacity(12);
     body.insert(
         "notice_id".into(),
         Value::String(format!("{flow}:{episode}:{kind}")),
@@ -136,6 +138,9 @@ fn payload(
     body.insert("failing_since_ms".into(), json!(streak.since));
     body.insert("run_id".into(), Value::String(run.run_id.clone()));
     body.insert("at_ms".into(), json!(at));
+    if let Some(repeats) = streak.repeats {
+        body.insert("repeats".into(), Value::Bool(repeats));
+    }
     Value::Object(body)
 }
 
@@ -163,8 +168,15 @@ fn next_episode(tx: &Transaction, flow: &str, now: i64) -> Result<i64> {
     )?)
 }
 
-pub(crate) fn finish_run_staged(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
-    finish(tx, run_id, now)
+/// `tells_repeats` says that prefrontal takes the member `repeats`. An older one
+/// refuses a notice with it.
+pub(crate) fn finish_run_staged(
+    tx: &Transaction,
+    run_id: &str,
+    now: i64,
+    tells_repeats: bool,
+) -> Result<()> {
+    finish(tx, run_id, now, tells_repeats)
 }
 
 fn counted(conn: &Connection, id: &str, state: &str, kind: Option<&str>) -> Result<bool> {
@@ -187,7 +199,7 @@ fn to_tell(
             .is_some_and(|since| since <= now.saturating_sub(LONG_STREAK_MS));
         let tell = streak.count >= 3
             || (streak.count == 2 && lasts_long)
-            || nothing_repeats(tx, run_id, flow)?;
+            || repeats(tx, run_id, flow)? == Some(false);
         return Ok(tell.then_some(streak));
     }
     // A run that ended because something it needs wasn't ready doesn't count
@@ -195,7 +207,7 @@ fn to_tell(
     // the owner has lost it all the same.
     if state != "failed"
         || !matches!(kind, Some("readiness_rejection" | "deadline"))
-        || !nothing_repeats(tx, run_id, flow)?
+        || repeats(tx, run_id, flow)? != Some(false)
     {
         return Ok(None);
     }
@@ -218,15 +230,16 @@ fn to_tell(
         count: 1,
         since: Some(since),
         latest: Some(latest),
+        repeats: None,
     }))
 }
 
-/// Whether the flow does nothing by itself that makes up for this failed run.
+/// Whether the flow does something by itself that makes up for this failed run.
 /// A one-time schedule doesn't come again. An event is used up with the run it
 /// started, and an instance that listens to events alone, such as one that waits
-/// for a merge, may never get another. A manifest that can't be read answers
-/// false: a notice must never keep a run from ending.
-fn nothing_repeats(tx: &Transaction, run_id: &str, flow: &str) -> Result<bool> {
+/// for a merge, may never get another. `None` if the manifest can't be read: a
+/// notice must never keep a run from ending.
+fn repeats(tx: &Transaction, run_id: &str, flow: &str) -> Result<Option<bool>> {
     let manifest: Option<String> = tx
         .query_row(
             "SELECT s.manifest FROM run_history h JOIN run_snapshots s USING(snapshot_id)
@@ -236,21 +249,22 @@ fn nothing_repeats(tx: &Transaction, run_id: &str, flow: &str) -> Result<bool> {
         )
         .optional()?;
     let Some(manifest) = manifest.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
-        return Ok(false);
+        return Ok(None);
     };
     let trigger = &manifest["trigger"];
     if !trigger["schedule"].is_null() {
-        return Ok(!trigger["schedule"]["at"].is_null());
+        return Ok(Some(trigger["schedule"]["at"].is_null()));
     }
-    Ok(trigger["events"].is_array()
+    let used_up = trigger["events"].is_array()
         && tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)",
             [flow],
             |r| r.get(0),
-        )?)
+        )?;
+    Ok(Some(!used_up))
 }
 
-fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
+fn finish(tx: &Transaction, run_id: &str, now: i64, tells_repeats: bool) -> Result<()> {
     let (flow, state, version, kind): (String, String, u32, Option<String>) = tx.query_row(
         "SELECT flow_id,state,flow_version,error_kind FROM run_history WHERE run_id=?1",
         [run_id],
@@ -306,7 +320,10 @@ fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
         // success, so later failures skip the history scan. A flow that keeps
         // failing would otherwise rescan its whole streak on every run, inside
         // the write transaction.
-        if let Some(streak) = to_tell(tx, run_id, &flow, &state, kind.as_deref(), now)? {
+        if let Some(mut streak) = to_tell(tx, run_id, &flow, &state, kind.as_deref(), now)? {
+            if tells_repeats {
+                streak.repeats = repeats(tx, run_id, &flow)?;
+            }
             let episode = next_episode(tx, &flow, now)?;
             let owner = owner(tx, &flow)?;
             enqueue(
@@ -455,7 +472,7 @@ mod tests {
             ("recovered", "recovered", true, None)]
             .into_iter().map(|(name,kind,started,code)| {
                 let run = Failure {run_id: if kind == "recovered" { "run-4" } else { "run-3" }.into(),version:2,kind:code.map(str::to_owned),started};
-                let streak = Streak { count:if kind == "recovered" {0} else {3}, since:Some(1000),latest:None};
+                let streak = Streak { count:if kind == "recovered" {0} else {3}, since:Some(1000),..Streak::default()};
                 json!({"name":name,"request":payload("flow-example",1,kind,&streak,&run,3000,Some(owner.clone())).to_string()})
             });
         let undecided = Failure {
@@ -475,5 +492,37 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(generated, committed, "owner notice request bytes drifted");
+    }
+
+    #[test]
+    fn a_failing_notice_can_say_whether_the_flow_runs_again() {
+        for (name, count, since, repeats) in [
+            ("failing-repeats.json", 3, 1000, true),
+            ("failing-used-up.json", 1, 3000, false),
+        ] {
+            let run = Failure {
+                run_id: "run-3".into(),
+                version: 2,
+                kind: Some("script".into()),
+                started: true,
+            };
+            let streak = Streak {
+                count,
+                since: Some(since),
+                latest: None,
+                repeats: Some(repeats),
+            };
+            let owner = json!({"kind": "agent", "agent_id": "agent-example"});
+            let body = payload(
+                "flow-example",
+                1,
+                "failing",
+                &streak,
+                &run,
+                3000,
+                Some(owner),
+            );
+            crate::owner_cards::samples::check(name, &body.to_string());
+        }
     }
 }

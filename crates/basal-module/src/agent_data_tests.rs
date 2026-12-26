@@ -71,6 +71,7 @@ impl Spawn for NoWorkers {
 
 struct Computer {
     module: Arc<Module>,
+    host: MockHost,
     consent: MockConsent,
     dir: std::path::PathBuf,
 }
@@ -92,6 +93,7 @@ impl Computer {
         let catalog = MockCatalog::standard();
         catalog.add_named_agent(AGENT, "Moved agent");
         let consent = MockConsent::new();
+        let host = MockHost::new();
         let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
         pool.warm_spares = 0;
         let module = Module::start(
@@ -109,7 +111,7 @@ impl Computer {
             },
             Hosts {
                 transport,
-                host: Arc::new(MockHost::new()),
+                host: Arc::new(host.clone()),
                 catalog: Arc::new(catalog),
                 consent: Arc::new(consent.clone()),
                 hooks: Arc::new(NoHooks),
@@ -120,6 +122,7 @@ impl Computer {
         module.agent_data.set_door(door.clone());
         Self {
             module: Arc::new(module),
+            host,
             consent,
             dir,
         }

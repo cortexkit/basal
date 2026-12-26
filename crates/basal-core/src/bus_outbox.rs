@@ -1,4 +1,5 @@
 //! Bus delivery state is independent of the fallback call on the same row.
+use crate::owner_cards;
 use crate::{CoreError, Result, Runtime};
 use cortexkit_role_tool_provider::{
     LateResultReady, late_result_ready_msg_id, late_result_ready_reader,
@@ -105,7 +106,8 @@ pub fn enqueue_late_result_wake(
     Ok(())
 }
 
-// Match the bus-pending partial index to avoid scanning retained history.
+// Match the bus-pending partial index to avoid scanning retained history. The
+// messages of `owner_cards` are asked for apart, because the index lacks them.
 const BUS_KINDS: &str =
     "('flow.owner_notice','codemode.late_result_ready','attribution.fact','flow_copy_changed.v1')";
 const ORDERED_KINDS: &str = "('flow.owner_notice','flow_copy_changed.v1')";
@@ -131,9 +133,10 @@ impl Runtime {
     pub fn next_bus_event_at(&self) -> Result<Option<i64>> {
         let now = self.config().clock.now_ms();
         let next: Option<i64> = self.store().read(|c| {
-            let eligible = publishable();
+            let (eligible, cards) = (publishable(), owner_cards::UNSENT);
             let mut stmt = c.prepare_cached(&format!(
                 "SELECT MIN(at) FROM (SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {eligible} \
+                 UNION ALL SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {cards} \
                  UNION ALL SELECT MIN(retry_at) AS at FROM template_event_outbox WHERE published_at IS NULL
                  UNION ALL SELECT (SELECT retry_at FROM flow_version_event_outbox
                      WHERE published_at IS NULL ORDER BY position LIMIT 1))"
@@ -152,10 +155,13 @@ impl Runtime {
     pub fn pending_bus_events(&self, limit: usize) -> Result<Vec<BusEvent>> {
         let now = self.config().clock.now_ms();
         let rows = self.store().read(|c| {
-            let eligible = publishable();
+            let (eligible, cards) = (publishable(), owner_cards::UNSENT);
             let mut stmt = c.prepare_cached(&format!(
-                "SELECT seq,kind,recipient,body FROM outbox WHERE {eligible} \
-                 AND (bus_retry_at<=?1 OR bus_retry_at>?3) ORDER BY bus_retry_at,seq LIMIT ?2"
+                "SELECT seq,kind,recipient,body,bus_retry_at FROM outbox WHERE {eligible} \
+                 AND (bus_retry_at<=?1 OR bus_retry_at>?3) \
+                 UNION ALL SELECT seq,kind,recipient,body,bus_retry_at FROM outbox WHERE {cards} \
+                 AND (bus_retry_at<=?1 OR bus_retry_at>?3) \
+                 ORDER BY bus_retry_at,seq LIMIT ?2"
             ))?;
             let rows = stmt
                 .query_map(
@@ -220,6 +226,8 @@ impl Runtime {
                     };
                     let id = format!("{}:{COPY_CHANGED_KIND}:{flow}:{order}", self.store().store_id());
                     (FLOW_COPY_CHANGED, None, id, body)
+                } else if kind == owner_cards::KIND {
+                    (owner_cards::OWNER_CARDS, None, value["notice_id"].as_str().ok_or_else(|| CoreError::Corrupt("owner cards message lacks id".into()))?.to_owned(), body)
                 } else {
                     ("flow_owner_notice", None, value["notice_id"].as_str().ok_or_else(|| CoreError::Corrupt("owner notice lacks id".into()))?.to_owned(), body)
                 };
@@ -240,11 +248,16 @@ impl Runtime {
         self.finish_bus_row(event.seq).map(|_| ())
     }
 
+    /// A build that doesn't know the messages of `owner_cards` judges their rows
+    /// by `delivered_at`, both when it deletes old rows and when it reports what
+    /// is stuck. So they get that mark as well, and this build judges them alike.
     fn finish_bus_row(&self, seq: i64) -> Result<bool> {
         self.store().write(|tx| {
             let changed = tx.execute(
-                "UPDATE outbox SET bus_published_at=?2 WHERE seq=?1 AND bus_published_at IS NULL",
-                params![seq, self.config().clock.now_ms()],
+                "UPDATE outbox SET bus_published_at=?2,
+                     delivered_at=CASE WHEN kind=?3 THEN ?2 ELSE delivered_at END
+                 WHERE seq=?1 AND bus_published_at IS NULL",
+                params![seq, self.config().clock.now_ms(), owner_cards::KIND],
             )?;
             Ok(changed != 0)
         })

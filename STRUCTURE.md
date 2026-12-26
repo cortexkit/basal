@@ -55,7 +55,7 @@ The LPAC worker launch, job-owned child processes and the shared spawn lock (`sr
 - **Triggers:** `schedule/` (spec, due times, the schedules table, ticks), `events.rs` (event receipts and per-flow queues), `admission.rs`, `run_admission.rs`.
 - **Runs:** `runtime.rs` (`Runtime`, `Config`), `staged_runtime.rs` (how the runtime is composed), `driver.rs` and `run_driver/` (an activation), `run_store/` (in-memory run actors, the terminal committer, lock order), `run_records/` (the record types), `run_log/` (segments, sync, recovery, restore, and the doctor's read-only look), `run_store_sql.rs` (the SQLite control plane), `run_host.rs`, `run_readers.rs`, `run_removal.rs`, `run_retention.rs`, `preparation.rs`.
 - **Limits and accounting:** `authorize.rs`, `rate.rs`, `tokens.rs`, `classify_cost.rs`, `kv.rs`, `state_epoch.rs`.
-- **Operator side:** `decisions.rs`, `run_decisions.rs`, `reconcile.rs`, `grant_loss.rs`, `owner_notice.rs`, `secret_revocation.rs`, `ops.rs` (health), `retention.rs`, `maintenance.rs` (the next wake time).
+- **Operator side:** `decisions.rs`, `run_decisions.rs`, `reconcile.rs`, `grant_loss.rs`, `owner_notice.rs`, `owner_cards.rs`, `secret_revocation.rs`, `ops.rs` (health), `retention.rs`, `maintenance.rs` (the next wake time).
 - **Codemode:** `codemode/` (admission, catalog digest, supervisor, held calls and custody, the `model` tool, the run store, retention).
 - **Test-only:** `hooks.rs` (named crash boundaries; `NoHooks` in production), `test_support.rs`, `run_fixture.rs`.
 
