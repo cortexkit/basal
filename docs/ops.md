@@ -1071,7 +1071,8 @@ count when the alert is enqueued:
 
 - 1, when nothing repeats the failed run by itself: the version runs on a
   one-time schedule (`at`), or the flow is a template instance that starts on
-  events only, because its event is used up;
+  events only, because its event is used up. Such a run is told even if it ended
+  because something it needs wasn't ready, which doesn't count otherwise;
 - 2, when the first failure of the streak is at least 12 hours old, as in a flow
   that runs once a day;
 - 3 in all other cases.

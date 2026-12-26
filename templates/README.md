@@ -146,8 +146,8 @@ means `state` is `closed` (including merged PRs). An issue cannot merge, so
 wakes on its first matching repository release event. Basal does not admit
 events published before the instance was first created, so it does not notify
 for older releases. A valid `html_url` (v1) or `url` (v2) becomes a link to the
-PR, issue, or release. A matching event asks Plexus to end any outside watch
-before the instance ends. Without events the instance expires. A run has 12
+PR, issue, or release. After its message, a matching event asks Plexus to end
+any outside watch, and then the instance ends. Without events the instance expires. A run has 12
 hours, because its event doesn't come again: while Agent Coordination can't take
 the message, the run waits and sends it later.
 

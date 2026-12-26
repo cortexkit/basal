@@ -354,7 +354,7 @@ fn a_matching_event_still_arrives_when_its_fonso_can_be_reached_hours_later() {
 }
 
 #[test]
-fn matching_v2_event_ends_the_plexus_watch_before_notifying_and_ending() {
+fn matching_v2_event_notifies_first_and_then_ends_the_plexus_watch() {
     for reject_end in [false, true] {
         let t = test_v6();
         let vectors = vectors();
@@ -386,17 +386,19 @@ fn matching_v2_event_ends_the_plexus_watch_before_notifying_and_ending() {
         assert_eq!(item["links"], json!([{"kind":"url","url":body["url"]}]));
         assert!(t.host.github_watches.lock().unwrap().is_empty());
         let calls = t.f.module.rt.calls(&run).unwrap();
+        // The message must not wait for a module that may be gone.
+        let kinds: Vec<_> = calls.iter().map(|call| call.kind.clone()).collect();
         assert_eq!(
-            calls[0].kind,
-            CallKind::Op {
-                module: "plexus".into(),
-                op: "github_watch".into()
-            }
-        );
-        assert_eq!(calls[1].kind, CallKind::Primitive(Primitive::SinkDigest));
-        assert_eq!(
-            calls.last().unwrap().kind,
-            CallKind::Primitive(Primitive::InstanceEnd)
+            kinds,
+            [
+                CallKind::Primitive(Primitive::SinkDigest),
+                CallKind::Primitive(Primitive::SinkWaitResolve),
+                CallKind::Op {
+                    module: "plexus".into(),
+                    op: "github_watch".into()
+                },
+                CallKind::Primitive(Primitive::InstanceEnd),
+            ]
         );
     }
 }

@@ -595,9 +595,11 @@ impl Test {
             digest_outcome.delivery_order < wait_outcome.delivery_order,
             "the digest must settle before wait resolution"
         );
-        assert_eq!(
-            calls[wait + 1].kind,
-            CallKind::Primitive(Primitive::InstanceEnd)
+        assert!(
+            calls[wait + 1..]
+                .iter()
+                .any(|call| call.kind == CallKind::Primitive(Primitive::InstanceEnd)),
+            "the instance must end after wait resolution"
         );
         assert!(
             sink < wait,

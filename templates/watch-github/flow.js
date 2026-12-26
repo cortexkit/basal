@@ -87,16 +87,17 @@ const watch = {
 };
 
 async function finishResolvedWatch(title, observed, links = [], outcome = 'met', note = title, body) {
-  if (trigger?.event) {
-    try { await ops.call('plexus', 'github_watch', { action: 'end', ...watch }); } catch {}
-  }
-  // Deliver the observation before sink.wait.resolve(), which might never settle.
+  // Deliver the observation first: each of the calls after it might never settle.
   const item = boundedDigest(title, observed, links);
   if (body !== undefined) item.body = body;
   let finishError;
   for (const call of [
     () => sink.digest(self.agent_id, item, 'wake'),
     async () => { try { await sink.wait.resolve(outcome, note); } catch {} },
+    async () => {
+      if (!trigger?.event) return;
+      try { await ops.call('plexus', 'github_watch', { action: 'end', ...watch }); } catch {}
+    },
     () => instance.end(),
   ]) {
     try {

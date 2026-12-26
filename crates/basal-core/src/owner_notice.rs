@@ -171,17 +171,54 @@ fn counted(conn: &Connection, id: &str, state: &str, kind: Option<&str>) -> Resu
     ops::counted_failure_staged(conn, id, state, kind)
 }
 
-/// Whether the owner hears about the flow's failures now. The run that just
-/// ended is the newest one that `streak` counts.
-fn tell_now(tx: &Transaction, run_id: &str, flow: &str, streak: &Streak, now: i64) -> Result<bool> {
-    let lasts_long = streak
-        .since
-        .is_some_and(|since| since <= now.saturating_sub(LONG_STREAK_MS));
-    Ok(
-        streak.count >= 3
+/// The failures to tell the owner about now, if any, after `run_id` ended.
+fn to_tell(
+    tx: &Transaction,
+    run_id: &str,
+    flow: &str,
+    state: &str,
+    kind: Option<&str>,
+    now: i64,
+) -> Result<Option<Streak>> {
+    if counted(tx, run_id, state, kind)? {
+        let streak = streak(tx, flow)?;
+        let lasts_long = streak
+            .since
+            .is_some_and(|since| since <= now.saturating_sub(LONG_STREAK_MS));
+        let tell = streak.count >= 3
             || (streak.count == 2 && lasts_long)
-            || nothing_repeats(tx, run_id, flow)?,
-    )
+            || nothing_repeats(tx, run_id, flow)?;
+        return Ok(tell.then_some(streak));
+    }
+    // A run that ended because something it needs wasn't ready doesn't count
+    // against the flow: the next run finds it ready. If there is no next run,
+    // the owner has lost it all the same.
+    if state != "failed"
+        || !matches!(kind, Some("readiness_rejection" | "deadline"))
+        || !nothing_repeats(tx, run_id, flow)?
+    {
+        return Ok(None);
+    }
+    let (since, latest) = tx.query_row(
+        "SELECT ended_at,flow_version,error_kind,script_started FROM run_history WHERE run_id=?1",
+        [run_id],
+        |r| {
+            Ok((
+                r.get(0)?,
+                Failure {
+                    run_id: run_id.into(),
+                    version: r.get(1)?,
+                    kind: r.get(2)?,
+                    started: r.get(3)?,
+                },
+            ))
+        },
+    )?;
+    Ok(Some(Streak {
+        count: 1,
+        since: Some(since),
+        latest: Some(latest),
+    }))
 }
 
 /// Whether the flow does nothing by itself that makes up for this failed run.
@@ -264,13 +301,12 @@ fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
                 [&flow],
             )?;
         }
-    } else if failing.is_none() && counted(tx, run_id, &state, kind.as_deref())? {
+    } else if failing.is_none() {
         // Once this episode's notice is queued nothing more is sent until a
         // success, so later failures skip the history scan. A flow that keeps
         // failing would otherwise rescan its whole streak on every run, inside
         // the write transaction.
-        let streak = streak(tx, &flow)?;
-        if tell_now(tx, run_id, &flow, &streak, now)? {
+        if let Some(streak) = to_tell(tx, run_id, &flow, &state, kind.as_deref(), now)? {
             let episode = next_episode(tx, &flow, now)?;
             let owner = owner(tx, &flow)?;
             enqueue(

@@ -685,6 +685,22 @@ fn failing_notice_of_an_event_instance_comes_at_once_and_names_its_agent() {
     assert_eq!(bus.sent[1]["kind"], "recovered");
     assert_eq!(bus.sent[2]["kind"], "failing");
     assert_eq!(bus.sent[2]["consecutive_failures"], 1);
+    // Something the run needed wasn't ready. That is no fault of the flow, but
+    // its event is gone. A stop by the person is no loss.
+    for (n, error) in [
+        (6, None),
+        (7, Some("readiness_rejection")),
+        (8, None),
+        (9, Some("version_revoked")),
+    ] {
+        drive(&f, n, error, error.is_none());
+        bus.drain(&f);
+    }
+    assert_eq!(bus.sent.len(), 6);
+    assert_eq!(bus.sent[4]["kind"], "failing");
+    assert_eq!(bus.sent[4]["error_kind"], "readiness_rejection");
+    assert_eq!(bus.sent[4]["consecutive_failures"], 1);
+    assert_eq!(bus.sent[5]["kind"], "recovered");
 }
 
 /// A run once a day would need three days to fail three times in a row.
