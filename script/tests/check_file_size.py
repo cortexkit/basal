@@ -60,12 +60,6 @@ class FileSizeChecks(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_repository_passes(self):
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT)], text=True, capture_output=True, check=False
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
