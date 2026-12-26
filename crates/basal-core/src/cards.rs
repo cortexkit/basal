@@ -862,7 +862,12 @@ impl Runtime {
         };
         let ended = self.store().write(|tx| {
             // A send marked before the persona was switched off still settles.
-            if !current_card_attempt(tx, attempt)? { return Ok(false); }
+            if !current_card_attempt(tx, attempt)? {
+                if let Some(id) = request_id {
+                    note_late_receipt(tx, attempt, id)?;
+                }
+                return Ok(false);
+            }
             // A resend's refusal (for example, when its vault statements have
             // expired) cannot disprove a card already accepted on an earlier send.
             // The id of that card stays while the resend has no answer, so that
@@ -885,6 +890,41 @@ impl Runtime {
         self.shared.signal.bump();
         Ok(ended)
     }
+}
+
+/// Approvals has confirmed a card whose attempt ended here while it was being
+/// sent. Ending it could queue no withdrawal without the card's id, so do that
+/// now, or the person would see this card beside its successor. The attempt
+/// stays ended. An attempt that is only held back, because its agent is archived
+/// or moving, stays open and keeps the id, so that it isn't sent again.
+fn note_late_receipt(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str) -> Result<()> {
+    let (table, key) = table(attempt.kind);
+    let exact = format!("{key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4");
+    let card = &attempt.card;
+    tx.execute(
+        &format!(
+            "UPDATE {table} SET sending=0,send_result='filed',request_id=?5
+             WHERE {exact} AND state IN ('pending','superseded','stale','withdrawn')"
+        ),
+        params![
+            card.flow_id,
+            card.version,
+            attempt.attempt,
+            attempt.install_id,
+            id
+        ],
+    )?;
+    enqueue_filed_withdrawals(
+        tx,
+        attempt.kind,
+        &format!("{exact} AND state IN ('superseded','stale','withdrawn')"),
+        params![
+            card.flow_id,
+            card.version,
+            attempt.attempt,
+            attempt.install_id
+        ],
+    )
 }
 
 pub(crate) fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {

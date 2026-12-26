@@ -1534,7 +1534,9 @@ endpoint to fall back to. Install cards use the same provider directly.
 
 The selected path is committed before sending, including requests whose replies
 may be lost. A card never changes paths. Updates use its original provider and
-`dedup_key`. Withdrawals use the original provider and current card id. Cingulate refreshes identical content in place,
+`dedup_key`. Withdrawals use the original provider and current card id. If a slow reply
+brings an install card's id only after Basal has ended that attempt, Basal
+withdraws the card then. Cingulate refreshes identical content in place,
 but changed content replaces the pending card with a new id. Basal records that
 replacement id and rejects answers to older bodies or known superseded ids. If a
 replacement request reply is lost, an answer can supply the new id only for an

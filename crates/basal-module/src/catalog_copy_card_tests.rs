@@ -56,6 +56,8 @@ struct CardPeer {
     never_sent: AtomicUsize,
     lose_reply: AtomicUsize,
     refuse_card: AtomicUsize,
+    /// Runs once after a card has arrived and before its reply.
+    before_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     refuse: bool,
     refuse_version: Option<u32>,
     check_secret_grants: bool,
@@ -96,6 +98,7 @@ impl CardPeer {
             never_sent: 0.into(),
             lose_reply: 0.into(),
             refuse_card: 0.into(),
+            before_reply: Mutex::default(),
             refuse: false,
             refuse_version: None,
             check_secret_grants: false,
@@ -353,8 +356,15 @@ impl Transport for CardPeer {
             }
             ("cingulate", "consent.request") => {
                 assert_not_in_store_write();
-                let mut requests = self.requests.lock().unwrap();
-                requests.push(params);
+                let number = {
+                    let mut requests = self.requests.lock().unwrap();
+                    requests.push(params);
+                    requests.len()
+                };
+                let before_reply = self.before_reply.lock().unwrap().take();
+                if let Some(before_reply) = before_reply {
+                    before_reply();
+                }
                 if consume(&self.never_sent) {
                     return Err(WireError::NeverSent(
                         "transport did not send the card".into(),
@@ -369,7 +379,7 @@ impl Transport for CardPeer {
                         message: "card refused".into(),
                     });
                 }
-                Ok(json!({"elicitation_id":format!("card-{}", requests.len())}))
+                Ok(json!({"elicitation_id":format!("card-{number}")}))
             }
             ("cingulate", "consent.answers") => {
                 self.answer_reads.fetch_add(1, Ordering::Relaxed);
@@ -1464,6 +1474,40 @@ fn catalog_copy_turn_off_supersedes_first_use_without_a_flow() {
     );
     assert_eq!(count(&f.module, "catalog_use_calls"), 1);
     only_revokes(&f.module, &host, &[&old, &old]);
+}
+
+#[test]
+fn a_card_confirmed_after_its_copy_was_turned_off_is_withdrawn() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let (arrived, sending) = std::sync::mpsc::channel();
+    let (reply, replied) = std::sync::mpsc::channel::<()>();
+    *peer.before_reply.lock().unwrap() = Some(Box::new(move || {
+        arrived.send(()).unwrap();
+        let _ = replied.recv_timeout(Duration::from_secs(5));
+    }));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent, Arc::new(MockHost::new()), false);
+    let old = ensure(&f.module, ensure_params(1)).unwrap();
+    let old = old["card_id"].as_str().unwrap();
+    sending.recv_timeout(Duration::from_secs(5)).unwrap();
+    turn_off(&f.module, 2).unwrap();
+    let new = ensure(&f.module, ensure_params(3)).unwrap();
+    assert!(f.module.rt.decision_withdrawals_on().unwrap().is_empty());
+
+    reply.send(()).unwrap();
+    let new = filed(&f.module, &new);
+    assert_ne!(new, old);
+    assert_eq!(
+        f.module.rt.decision_withdrawals_on().unwrap(),
+        [(
+            basal_host::DecisionPath::Consent("cingulate".into()),
+            "card-1".into()
+        )]
+    );
+    assert_eq!(read_state(&f.module, old).0, "superseded");
+    assert_eq!(open_card(&f.module), new);
 }
 
 #[test]
