@@ -1745,7 +1745,11 @@ fn catalog_copy_card_is_filed_after_a_moment_without_the_vault() {
     let f = reopen(f, consent, host.clone(), false);
     let pending = ensure(&f.module, ensure_params(1)).unwrap();
     filed(&f.module, &pending);
-    assert_eq!(count(&f.module, "catalog_copy_cards"), 1, "the same attempt");
+    assert_eq!(
+        count(&f.module, "catalog_copy_cards"),
+        1,
+        "the same attempt"
+    );
     assert_eq!(peer.vault.lock().unwrap().len(), 1);
     assert_eq!(peer.requests.lock().unwrap().len(), 1);
     only_revokes(&f.module, &host, &[]);

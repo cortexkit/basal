@@ -2040,7 +2040,10 @@ fn an_open_install_card_is_sent_again_after_an_older_store_was_put_back() {
     // The first try fails, because Approvals isn't up yet.
     let began = std::time::Instant::now();
     while rig.wire.calls("consent.request").len() < 3 {
-        assert!(began.elapsed().as_secs() < 30, "the card was not sent again");
+        assert!(
+            began.elapsed().as_secs() < 30,
+            "the card was not sent again"
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let requests = rig.wire.calls("consent.request");

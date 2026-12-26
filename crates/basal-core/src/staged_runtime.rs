@@ -868,8 +868,9 @@ impl run_driver::Services for Services {
                 .staged_read(&live.run_id, |s| s.claim.as_ref().map(|c| c.deadline_at))
                 .flatten();
             if let Some(stored) = stored {
-                let mut envelope: serde_json::Value = serde_json::from_str(request.args.as_str())
-                    .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+                let mut envelope: serde_json::Value =
+                    serde_json::from_str(request.args.as_str())
+                        .map_err(|e| CoreError::Corrupt(e.to_string()))?;
                 envelope
                     .as_object_mut()
                     .ok_or_else(|| CoreError::Corrupt("target envelope is not an object".into()))?

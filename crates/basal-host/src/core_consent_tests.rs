@@ -443,7 +443,11 @@ impl DecisionSink for Position {
         if self.0.store_fails.swap(false, Ordering::AcqRel) {
             return Err(crate::SinkError("the store is busy".into()));
         }
-        self.0.applied.lock().unwrap().push(a.elicitation_id.clone());
+        self.0
+            .applied
+            .lock()
+            .unwrap()
+            .push(a.elicitation_id.clone());
         Ok(())
     }
 }

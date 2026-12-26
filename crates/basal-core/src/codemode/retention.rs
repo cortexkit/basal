@@ -188,11 +188,9 @@ const MODEL: &str = "SELECT c.rowid FROM classify_costs c INDEXED BY classify_co
 /// index.
 pub(crate) fn sweep_saved_requests(store: &Store) -> Result<bool> {
     let due = store.read(|conn| {
-        Ok(
-            conn.query_row(&format!("SELECT EXISTS({MODEL})"), [], |r| {
-                r.get::<_, bool>(0)
-            })?,
-        )
+        Ok(conn.query_row(&format!("SELECT EXISTS({MODEL})"), [], |r| {
+            r.get::<_, bool>(0)
+        })?)
     })?;
     if !due {
         return Ok(false);

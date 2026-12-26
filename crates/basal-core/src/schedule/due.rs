@@ -349,8 +349,8 @@ mod tests {
     /// a new rule put the clock an hour ahead.
     #[test]
     fn a_due_time_from_older_zone_rules_counts_once() {
-        let daily = crate::schedule::spec::parse(r#"{"cron":"0 9 * * *","tz":"Europe/Madrid"}"#)
-            .unwrap();
+        let daily =
+            crate::schedule::spec::parse(r#"{"cron":"0 9 * * *","tz":"Europe/Madrid"}"#).unwrap();
         let old = at("2026-07-01T08:00:00Z");
         let (due, next) = (at("2026-07-02T07:00:00Z"), at("2026-07-03T07:00:00Z"));
         let scan = daily.scan(old, at("2026-07-01T08:00:30Z"), 2, 100).unwrap();

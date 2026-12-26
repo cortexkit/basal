@@ -552,7 +552,13 @@ fn an_older_cut_never_lowers_an_instances_lifetime_or_event_number() {
             ),
             [kept]
         );
-        assert!(rows(&conn, "SELECT key FROM meta WHERE key LIKE 'creation_missing:%'").is_empty());
+        assert!(
+            rows(
+                &conn,
+                "SELECT key FROM meta WHERE key LIKE 'creation_missing:%'"
+            )
+            .is_empty()
+        );
     }
 }
 

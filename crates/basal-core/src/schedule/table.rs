@@ -461,10 +461,12 @@ pub(crate) fn follow_zone_data(
     now: Timestamp,
 ) -> Result<usize> {
     let known: Option<String> = store.read(|c| {
-        Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [ZONE_DATA], |r| {
-            r.get(0)
-        })
-        .optional()?)
+        Ok(
+            c.query_row("SELECT value FROM meta WHERE key=?1", [ZONE_DATA], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        )
     })?;
     if known.as_deref() == Some(release) {
         return Ok(0);

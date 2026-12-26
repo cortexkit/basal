@@ -288,23 +288,28 @@ impl Reader {
                     consent.card_notices_lost();
                 }
             };
-            supervise(thread_health.clone(), thread_stop.clone(), notices_lost, || {
-                runtime.block_on(until_cancelled(
-                    &thread_cancel,
-                    reader_loop(
-                        rt.clone(),
-                        custody.clone(),
-                        ReaderWakes {
-                            consent: consent.clone(),
-                            catalog: catalog.clone(),
-                        },
-                        transport.clone(),
-                        thread_health.clone(),
-                        thread_stop.clone(),
-                        &mut diagnostics,
-                    ),
-                ));
-            });
+            supervise(
+                thread_health.clone(),
+                thread_stop.clone(),
+                notices_lost,
+                || {
+                    runtime.block_on(until_cancelled(
+                        &thread_cancel,
+                        reader_loop(
+                            rt.clone(),
+                            custody.clone(),
+                            ReaderWakes {
+                                consent: consent.clone(),
+                                catalog: catalog.clone(),
+                            },
+                            transport.clone(),
+                            thread_health.clone(),
+                            thread_stop.clone(),
+                            &mut diagnostics,
+                        ),
+                    ));
+                },
+            );
         });
         Self {
             health,

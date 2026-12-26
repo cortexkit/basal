@@ -1431,8 +1431,7 @@ pub fn admit_tool(
             {
                 tracing::warn!(run_id = %invocation.run_id, %error, "an opened run scope could not be recorded");
             }
-            if let Err(e) =
-                super::scope::close(store, transport, invocation.run_id, clock.now_ms())
+            if let Err(e) = super::scope::close(store, transport, invocation.run_id, clock.now_ms())
             {
                 warnings.push(json!({"code":"scope_close_failed","message":e.to_string()}));
             }

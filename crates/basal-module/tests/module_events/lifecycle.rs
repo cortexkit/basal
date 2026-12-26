@@ -461,7 +461,8 @@ fn body_lookup_hides_unknown_keys_and_non_core_callers_identically() {
     f.catalog.add_named_agent(OWNER, "Owner");
     register(&f.module.rt, None, "return 1;");
     let id = create(&f.module.rt, json!({"note":"private"}), "1h");
-    let request = json!({"event_key":format!("{id}:{}", common::T0),"event_name":"flow_instance_created"});
+    let request =
+        json!({"event_key":format!("{id}:{}", common::T0),"event_name":"flow_instance_created"});
     let unknown = f
         .module
         .handle(

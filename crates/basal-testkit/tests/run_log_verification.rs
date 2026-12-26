@@ -12,8 +12,8 @@ use basal_core::{
 };
 use basal_host::{CallClass, CallRequest, Dispatched, Host, HostOutcome, TransportError};
 use basal_proto::{
-    ActivationResult, CallKind, Failure, HostCall, JsonText, Nondeterminism, Primitive, RecordedCall,
-    Settlement,
+    ActivationResult, CallKind, Failure, HostCall, JsonText, Nondeterminism, Primitive,
+    RecordedCall, Settlement,
 };
 use basal_testkit::{
     TestParent,
@@ -181,7 +181,10 @@ fn open(
     (runtime, log, frames)
 }
 
-fn recovered_prefix(world: &World, append_outcomes: impl FnOnce(&mut Records)) -> Vec<RecordedCall> {
+fn recovered_prefix(
+    world: &World,
+    append_outcomes: impl FnOnce(&mut Records),
+) -> Vec<RecordedCall> {
     let (_, log, _) = open_log(world, Arc::new(NoHooks), true);
     let mut records = Records::new("run".into(), 0, log.clone());
     let call = CallIdentity::new(
@@ -283,7 +286,10 @@ fn recovered_prefix_replays_async_clock_and_random_values_in_order() {
         "const x = await ops.call('mock', 'echo', 1); return [x, Date.now(), Math.random()]",
         prefix,
     );
-    assert_eq!(report.value(), serde_json::json!([{"answer": 42}, 123, 0.125]));
+    assert_eq!(
+        report.value(),
+        serde_json::json!([{"answer": 42}, 123, 0.125])
+    );
     assert!(report.host_calls.is_empty(), "{report:?}");
     assert!(report.refusals.is_empty(), "{report:?}");
 }

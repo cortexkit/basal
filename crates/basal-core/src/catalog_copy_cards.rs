@@ -399,12 +399,7 @@ fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
 /// Agent Coordination repeats an ensure only with the same generation, and that
 /// is answered with the stored reply. It learns the new card id from the copy
 /// event that `reserve` queues, so the filer may send the card by itself.
-fn finish_and_renew(
-    tx: &Transaction<'_>,
-    card: &CardRecord,
-    state: &str,
-    now: i64,
-) -> Result<()> {
+fn finish_and_renew(tx: &Transaction<'_>, card: &CardRecord, state: &str, now: i64) -> Result<()> {
     let (intent_seq, origin, generation) = tx.query_row(
         "SELECT intent_seq,origin,ensure_generation FROM catalog_copy_cards WHERE card_id=?1",
         [&card.card_id],
@@ -449,12 +444,16 @@ fn matched(
     id: &str,
     answer: &InstallAnswer,
 ) -> Result<Option<CardRecord>> {
-    let binding: Option<String> = conn.query_row("SELECT binding FROM catalog_copy_cards
+    let binding: Option<String> = conn
+        .query_row(
+            "SELECT binding FROM catalog_copy_cards
         WHERE card_id=?1 AND provider=?2 AND binding IS NOT NULL AND
             (sending=1 OR send_result IN ('filed','unknown')) AND
             (request_id=?3 OR (send_result IS NOT 'filed' AND (?4 IS NULL OR dedup_key=?4)))",
-        params![id,provider,answer.elicitation_id,answer.dedup_key], |r| r.get(0),
-    ).optional()?;
+            params![id, provider, answer.elicitation_id, answer.dedup_key],
+            |r| r.get(0),
+        )
+        .optional()?;
     let Some(binding) = binding else {
         return Ok(None);
     };

@@ -258,7 +258,13 @@ fn a_group_holds_no_more_text_than_its_limit() {
     // The two halves are just over the limit with their other columns.
     let now = overdue_runs(
         &f,
-        &[over, half.clone(), half, "return 1;".into(), "return 2;".into()],
+        &[
+            over,
+            half.clone(),
+            half,
+            "return 1;".into(),
+            "return 2;".into(),
+        ],
     );
     let mut gone_before = Vec::new();
     sweep_between(f.rt.store(), now, || {
@@ -811,7 +817,11 @@ fn an_expired_scope_goes_with_its_run_and_any_other_unclosed_one_stays() {
         ("expired", known(pruned_at), None),
         ("expired-open", known(pruned_at), Some(known(pruned_at))),
         ("later", known(pruned_at + 1), None),
-        ("later-as-core-says", known(pruned_at), Some(known(pruned_at + 1))),
+        (
+            "later-as-core-says",
+            known(pruned_at),
+            Some(known(pruned_at + 1)),
+        ),
         ("unknown", "{}".into(), Some(known(1))),
     ] {
         ended_run(&f, run);
@@ -853,7 +863,10 @@ fn expired_scopes_that_an_older_build_passed_over_go_once_and_for_all() {
             sql::set_meta_position(tx, "codemode_scopes_swept", &(TOMBSTONE_PAGE + 5))
         })
         .unwrap();
-    assert!(sweep_settled_scopes(store, ENDED_AT).unwrap(), "one page a pass");
+    assert!(
+        sweep_settled_scopes(store, ENDED_AT).unwrap(),
+        "one page a pass"
+    );
     assert_eq!(scopes(store), ["cm-00002", "cm-04100"]);
     assert!(!sweep_settled_scopes(store, ENDED_AT).unwrap());
     assert_eq!(scopes(store), ["cm-00002"]);
@@ -863,7 +876,10 @@ fn expired_scopes_that_an_older_build_passed_over_go_once_and_for_all() {
     assert!(!sweep_settled_scopes(store, i64::MAX).unwrap());
     assert_eq!(store.write_transactions_for_test(), writes);
     let position = store.read(scopes_swept).unwrap();
-    assert_eq!(position, count(&f, "SELECT MAX(rowid) FROM codemode_tombstones"));
+    assert_eq!(
+        position,
+        count(&f, "SELECT MAX(rowid) FROM codemode_tombstones")
+    );
 }
 
 /// What an older build left behind: finished flow runs with receipts, and scope

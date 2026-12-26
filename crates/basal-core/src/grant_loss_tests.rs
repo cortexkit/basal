@@ -291,12 +291,8 @@ fn a_refusal_of_a_replaced_version_ends_its_wait_and_leaves_the_new_one_alone() 
             let f = Fixture::new("old-agent");
             let stop = || {
                 if stopped {
-                    f.rt.disable_flow(
-                        "flow",
-                        &crate::Actor::Operator("op".into()),
-                        "manual stop",
-                    )
-                    .unwrap();
+                    f.rt.disable_flow("flow", &crate::Actor::Operator("op".into()), "manual stop")
+                        .unwrap();
                 }
             };
             if update_first {
@@ -870,7 +866,11 @@ fn an_older_answer_to_keep_a_flow_disabled_becomes_the_persons_stop_at_a_start()
         assert_eq!(stopped_by(), "basal");
 
         f.rt.keep_disabled_after_update().unwrap();
-        let expected = if declined { "operator:operator" } else { "basal" };
+        let expected = if declined {
+            "operator:operator"
+        } else {
+            "basal"
+        };
         assert_eq!(stopped_by(), expected);
         let writes = f.rt.store().write_transactions_for_test();
         f.rt.keep_disabled_after_update().unwrap();

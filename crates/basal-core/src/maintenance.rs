@@ -108,17 +108,12 @@ impl Runtime {
             .map(|b| b.retry_at_ms)
             .filter(|at| !timer_due(*at, now, self.config.install_gate_retry_max))
             .min();
-        Ok([
-            durable,
-            retention.or(Some(now)),
-            trim,
-            log,
-            gate,
-            pool_next,
-        ]
-        .into_iter()
-        .flatten()
-        .min())
+        Ok(
+            [durable, retention.or(Some(now)), trim, log, gate, pool_next]
+                .into_iter()
+                .flatten()
+                .min(),
+        )
     }
 
     /// Whether basal has any operator decision card still waiting for an

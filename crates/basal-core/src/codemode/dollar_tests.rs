@@ -452,9 +452,11 @@ fn a_model_input_made_of_an_earlier_reply_is_sent_unchanged_and_never_stored() {
         f.host
             .store
             .read(|c| {
-                Ok(c.prepare("SELECT args FROM classify_costs ORDER BY position")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?)
+                Ok(
+                    c.prepare("SELECT args FROM classify_costs ORDER BY position")?
+                        .query_map([], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?,
+                )
             })
             .unwrap()
     };

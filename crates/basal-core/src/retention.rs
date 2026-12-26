@@ -168,11 +168,7 @@ impl Runtime {
 
     /// `first` runs before each group of old programs is deleted; see
     /// [`crate::codemode::retention::sweep_between`].
-    pub(crate) fn retention_due(
-        &self,
-        now: i64,
-        first: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    pub(crate) fn retention_due(&self, now: i64, first: impl FnMut() -> Result<()>) -> Result<()> {
         self.sweep_fs_temps()?;
         // Codemode runs are pruned when they are due, not on the flow
         // retention interval: their 24-hour horizon is part of the codemode

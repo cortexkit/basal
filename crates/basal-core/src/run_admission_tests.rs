@@ -803,18 +803,17 @@ fn fires_planned_for_a_replaced_version_keep_their_own_numbers() {
         .unwrap();
     assert_eq!(tick(&path, 61_000).unwrap().planned.len(), 2);
     // Approving a new version plans what the old one still owes this way.
-    let owed = f
-        .rt
-        .store()
-        .write(|tx| {
-            crate::schedule::tick::plan_flow(
-                tx,
-                "replaced",
-                Timestamp::from_millisecond(121_000).unwrap(),
-                &SchedulerConfig::default(),
-            )
-        })
-        .unwrap();
+    let owed =
+        f.rt.store()
+            .write(|tx| {
+                crate::schedule::tick::plan_flow(
+                    tx,
+                    "replaced",
+                    Timestamp::from_millisecond(121_000).unwrap(),
+                    &SchedulerConfig::default(),
+                )
+            })
+            .unwrap();
     assert_eq!(owed.unwrap().fires.len(), 1);
     assert_eq!(tick(&path, 181_000).unwrap().planned.len(), 2);
 }

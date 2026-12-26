@@ -1512,9 +1512,9 @@ impl crate::Runtime {
                 }
                 // An instance whose expiry was announced is over, even if this
                 // call read the time a moment before the expiry.
-                let reopen = existing.as_ref().is_some_and(|e| {
-                    e.3 || e.5.is_some_and(|at| at <= now) || e.6 == Some(true)
-                });
+                let reopen = existing
+                    .as_ref()
+                    .is_some_and(|e| e.3 || e.5.is_some_and(|at| at <= now) || e.6 == Some(true));
                 if existing.is_none() || reopen {
                     let agent_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.owner=?2 AND f.removed=0 AND t.expires_at>?3", params![template,agent,now], |r|r.get(0))?;
                     // The persona owns its copy and can always ensure it. A
@@ -1551,9 +1551,8 @@ impl crate::Runtime {
                         .and_then(|flow| flow.disabled_by)
                         .is_some_and(|by| crate::install::is_operator(&by));
                 let starting = created || reopen;
-                let on_create = has_creation
-                    && !stopped_by_person
-                    && (starting || creation_missing(tx, &id)?);
+                let on_create =
+                    has_creation && !stopped_by_person && (starting || creation_missing(tx, &id)?);
                 if on_create {
                     // A refused run must leave neither a new instance nor a reopened one.
                     tx.execute_batch("SAVEPOINT template_creation")?;
@@ -1584,7 +1583,11 @@ impl crate::Runtime {
                 // number, here and by readers elsewhere, so none may come
                 // again. How far a replaced instance had counted is lost. The
                 // time in milliseconds is above any count.
-                let (incarnation, seq) = if replaced { (now.max(1), now.max(0)) } else { (1, 0) };
+                let (incarnation, seq) = if replaced {
+                    (now.max(1), now.max(0))
+                } else {
+                    (1, 0)
+                };
                 tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version,incarnation,seq) VALUES (?1,?2,?3,?5,?6,?7,?8) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version,incarnation,seq])?;
                 if replaced {
                     crate::agent_move::lift_replaced(tx, &id)?;

@@ -54,8 +54,7 @@ pub const REPLACED: &str = "moved:replaced";
 /// A SQL condition on a row of `flows`: a person switched the flow off. A move
 /// keeps that when it stops the flow itself, because the agent can start the
 /// same template here again, and the person's stop then still holds.
-const STOPPED_BY_PERSON: &str =
-    "(state='disabled' AND COALESCE(disabled_by,'') LIKE 'operator:%')";
+const STOPPED_BY_PERSON: &str = "(state='disabled' AND COALESCE(disabled_by,'') LIKE 'operator:%')";
 
 /// What `agent_move_pending.code_hash` holds for a template instance whose
 /// sender named no code hash. Earlier builds sent none for a template from the
@@ -1555,10 +1554,7 @@ fn write_staged(
             "SELECT flow_id,incarnation,seq FROM template_instances WHERE flow_id IN ({AGENT_FLOWS})"
         ))?;
         stmt.query_map([agent], |r| {
-            Ok((
-                r.get(0)?,
-                [("incarnation", r.get(1)?), ("seq", r.get(2)?)],
-            ))
+            Ok((r.get(0)?, [("incarnation", r.get(1)?), ("seq", r.get(2)?)]))
         })?
         .collect::<rusqlite::Result<_>>()?
     };

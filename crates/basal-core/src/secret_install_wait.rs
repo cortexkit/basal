@@ -320,8 +320,7 @@ impl Runtime {
 
     pub fn poll_flow_install_keys(&self) -> Result<()> {
         let now = self.config().clock.now_ms();
-        let too_far =
-            crate::clock::set_before_put_back(now, crate::secret_revocation::RETRY_MAX);
+        let too_far = crate::clock::set_before_put_back(now, crate::secret_revocation::RETRY_MAX);
         let rows = self.store().read(|c| {
             Ok(c.prepare(
                 "SELECT seq,body,attempts,at FROM outbox WHERE kind=?1 AND delivered_at IS NULL

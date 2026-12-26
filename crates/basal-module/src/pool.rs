@@ -729,7 +729,9 @@ impl Pool {
             spawn_error: state.spawn_error.clone(),
             spawn_retry_in_ms: state
                 .spawn_wait(self.shared.clock.now_ms())
-                .map_or(0, |wait| i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)),
+                .map_or(0, |wait| {
+                    i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)
+                }),
         }
     }
 

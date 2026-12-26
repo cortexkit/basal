@@ -295,15 +295,16 @@ mod tests {
         assert_eq!(f.rt.pending_template_events(10).unwrap().len(), 1);
         f.rt.drain_secret_revocations().unwrap();
         f.rt.poll_flow_install_keys().unwrap();
-        let retries: Vec<i64> = f
-            .rt
-            .store()
-            .read(|c| {
-                Ok(c.prepare("SELECT retry_at FROM outbox WHERE kind LIKE 'secret.%'")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?)
-            })
-            .unwrap();
+        let retries: Vec<i64> =
+            f.rt.store()
+                .read(|c| {
+                    Ok(
+                        c.prepare("SELECT retry_at FROM outbox WHERE kind LIKE 'secret.%'")?
+                            .query_map([], |r| r.get(0))?
+                            .collect::<rusqlite::Result<_>>()?,
+                    )
+                })
+                .unwrap();
         assert_eq!(retries, [1_000, 1_000]);
     }
 

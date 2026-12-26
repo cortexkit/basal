@@ -632,9 +632,10 @@ impl Engine {
                     .withdrawal_attempts
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                if attempts.get(&key).is_some_and(|next| {
-                    !basal_core::clock::timer_due(*next, now, WITHDRAWAL_RETRY)
-                }) {
+                if attempts
+                    .get(&key)
+                    .is_some_and(|next| !basal_core::clock::timer_due(*next, now, WITHDRAWAL_RETRY))
+                {
                     continue;
                 }
                 let next = now.saturating_add(WITHDRAWAL_RETRY.as_millis() as i64);

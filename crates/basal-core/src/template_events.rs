@@ -123,21 +123,22 @@ fn snapshot(
     approved_manifest: Option<&crate::manifest::Manifest>,
 ) -> Result<Value> {
     let next_fire = next_fire_at_ms(c, flow_id, now)?;
-    let (package, version, agent, expires_at, seq) = c.query_row(
-        "SELECT f.package,t.current_version,f.owner,t.expires_at,t.seq
+    let (package, version, agent, expires_at, seq) = c
+        .query_row(
+            "SELECT f.package,t.current_version,f.owner,t.expires_at,t.seq
          FROM template_instances t JOIN flows f USING(flow_id) WHERE flow_id=?1",
-        [flow_id],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<u32>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        },
-    )
-    .map_err(|error| instance_error(flow_id, error))?;
+            [flow_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<u32>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .map_err(|error| instance_error(flow_id, error))?;
     let version = version.ok_or_else(|| {
         crate::CoreError::Corrupt(format!(
             "template instance {flow_id} has no materialized version"
@@ -218,12 +219,13 @@ pub(crate) fn enqueue_with_manifest(
     .map_err(|error| instance_error(flow_id, error))?;
     let mut body = snapshot(tx, flow_id, now, approved_manifest)?;
     if event == "flow_instance_expired" {
-        let text: String = tx.query_row(
-            "SELECT params FROM template_instances WHERE flow_id=?1",
-            [flow_id],
-            |r| r.get(0),
-        )
-        .map_err(|error| instance_error(flow_id, error))?;
+        let text: String = tx
+            .query_row(
+                "SELECT params FROM template_instances WHERE flow_id=?1",
+                [flow_id],
+                |r| r.get(0),
+            )
+            .map_err(|error| instance_error(flow_id, error))?;
         body["params"] =
             serde_json::from_str(&text).map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
     }
