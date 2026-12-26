@@ -10,7 +10,7 @@ use crate::manifest::{Manifest, ManifestError, duration_ms};
 use crate::project_folders::{PROJECTS, uses_projects};
 use crate::schedule::{ScheduleSpec, spec as schedule_spec};
 
-mod operator_stop;
+pub(crate) mod operator_stop;
 
 // Activation input is parsed by JavaScript, so every accepted integer must
 // remain exact when represented as a script number.
@@ -1334,6 +1334,10 @@ fn stopped_words(conn: &rusqlite::Connection, flow: &str) -> crate::Result<(Stri
     let by = record.and_then(|flow| flow.disabled_by.as_deref());
     let reason = record.and_then(|flow| flow.disabled_reason.as_deref());
     let (because, advice) = match by {
+        Some(by) if install::is_operator(by) && reason == Some(operator_stop::REASON) => (
+            "the person removed an automation for this target",
+            "Don't create another copy. Wait for the person to press Resume",
+        ),
         Some(by) if install::is_operator(by) => (
             "the person switched it off or removed it",
             "Ask them to press Resume under Flows",
@@ -2019,6 +2023,9 @@ impl crate::Runtime {
                 } else if has_creation {
                     notes.setup_kept = creation_admitted(tx, &id)?;
                 }
+                if own && waiting.is_none() && stopped_by_person && event.is_some() {
+                    crate::decisions::resume::request(tx, &id, now, target_removal.is_some())?;
+                }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
                 let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
                 if !warnings.is_empty() {
@@ -2372,6 +2379,7 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
     expire_schedules(tx, now)?;
     let changed = tx.execute("UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND removed=0 AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)", rusqlite::params![flow_id, now])?;
     if changed > 0 {
+        crate::decisions::close_stale_reenable(tx, flow_id, now)?;
         crate::run_removal::capture(tx, flow_id, now)?;
         crate::template_events::enqueue_if_readable(tx, flow_id, "flow_instance_ended", now)?;
         if !expired(tx, flow_id, now)? {
@@ -2650,6 +2658,7 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
     };
     for id in ids {
         crate::template_events::enqueue_if_readable(tx, &id, "flow_instance_expired", now)?;
+        crate::decisions::close_stale_reenable(tx, &id, now)?;
         tx.execute(
             "UPDATE template_instances SET expiry_notified=1 WHERE flow_id=?1",
             [&id],

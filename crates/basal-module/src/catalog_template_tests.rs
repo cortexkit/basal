@@ -183,7 +183,7 @@ fn the_tool_says_why_an_instance_is_paused_and_who_can_resume_it() {
         (
             Caller::Operator,
             "flow.uninstall",
-            "It is paused, because the person switched it off or removed it. Ask them to press Resume under Flows; until then it never runs.",
+            "It is paused, because the person removed an automation for this target. Don't create another copy. Wait for the person to press Resume; until then it never runs.",
         ),
         (
             Caller::Agent {

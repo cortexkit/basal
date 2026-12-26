@@ -1938,6 +1938,7 @@ fn revoke_instance(
         let now = jiff::Timestamp::from_millisecond(now_ms)
             .map_err(|e| CoreError::Invalid(e.to_string()))?;
         crate::schedule::table::disable(tx, flow_id, now)?;
+        crate::decisions::close_stale_reenable(tx, flow_id, now_ms)?;
     }
     if changed {
         record_version_change(

@@ -1,7 +1,7 @@
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
-pub(super) const REASON: &str = "recreated_after_operator_removal";
+pub(crate) const REASON: &str = "recreated_after_operator_removal";
 
 pub(super) enum Removal {
     None,

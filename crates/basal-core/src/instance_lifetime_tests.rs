@@ -421,11 +421,12 @@ fn a_persons_stop_holds_the_creation_run_back_until_they_resume() {
             assert_eq!(paused["paused"], true);
             assert_eq!(creations(&f), ["created:1"], "removed={removed}");
         }
-        assert!(
-            f.rt.paused_words(flow)
-                .unwrap()
-                .contains("Ask them to press Resume under Flows; until then it never runs")
-        );
+        let advice = if removed {
+            "Don't create another copy. Wait for the person to press Resume; until then it never runs"
+        } else {
+            "Ask them to press Resume under Flows; until then it never runs"
+        };
+        assert!(f.rt.paused_words(flow).unwrap().contains(advice));
 
         // Resume starts it, and nothing that comes after does so again.
         for _ in 0..2 {

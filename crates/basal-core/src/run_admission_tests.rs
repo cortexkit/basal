@@ -588,6 +588,114 @@ fn seed_on_create(rt: &Runtime) -> Value {
 }
 
 #[test]
+fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
+    use crate::decisions::{Answered, CardState, KEEP, REENABLE};
+    let f = Fixture::new("removed-watch-answer");
+    let template = "cortexkit--flow-watch-github";
+    let manifest = json!({
+        "id":template,"version":1,"purpose":"Wait for one issue.",
+        "trigger":{"on_create":true,"schedule":{"interval":"5m"}},
+        "params":{
+            "repo":{"type":"string","max_bytes":200},"kind":{"type":"enum","values":["issue","pr"]},
+            "number":{"type":"integer","min":1,"max":1000},"note":{"type":"string","max_bytes":100}
+        },"template":{"max_per_agent":10,"max_lifetime":"1d"}
+    });
+    crate::test_support::seed_stored_version(&f.rt, "return true;", &manifest.to_string(), true)
+        .unwrap();
+    let start = |note: &str| {
+        f.rt.instantiate(
+            template,
+            1,
+            "BASAL",
+            &json!({"repo":"acme/example","kind":"issue","number":1,"note":note}),
+            "1h",
+        )
+        .unwrap()
+    };
+    let path = basal_host::DecisionPath::Consent("cingulate".into());
+    let raise = |note: &str| {
+        let reply = start(note);
+        assert_eq!(reply["paused"], true);
+        let id = reply["flow_id"].as_str().unwrap();
+        let mut due = f.rt.decisions_due().unwrap();
+        assert_eq!(due.len(), 1);
+        let card = due.pop().unwrap();
+        assert_eq!(card.flow_id, id);
+        let context = card.context().unwrap();
+        assert!(
+            matches!(&context,basal_host::DecisionContext::ResumeRemoved{params,..} if params == &reply["params"])
+        );
+        f.rt.select_decision_path(card.seq, &path, true).unwrap();
+        let elicitation_id = format!("decision-{}", card.seq);
+        f.rt.decision_raised(card.seq, card.revision, &elicitation_id)
+            .unwrap();
+        basal_host::DecisionAnswer {
+            grant_context: Some(context),
+            elicitation_id,
+            choice: Some(REENABLE.into()),
+            presence_verified: true,
+            dedup_key: Some(card.dedup_key),
+            flow_id: card.flow_id,
+            version: card.version,
+            decision: card.kind,
+            run_id: None,
+            call_key: None,
+        }
+    };
+    let answer = |a| f.rt.answer_decision_on(&path, a).unwrap();
+    let first = start("original");
+    assert!(f.rt.decision_cards().unwrap().is_empty());
+    f.rt.uninstall_flow(first["flow_id"].as_str().unwrap())
+        .unwrap();
+    let mut declined = raise("decline");
+    declined.choice = Some(KEEP.into());
+    assert_eq!(answer(&declined), Answered::Now(CardState::Declined));
+    assert_eq!(start("decline")["paused"], true);
+    assert!(f.rt.decisions_due().unwrap().is_empty());
+    let old = raise("changed");
+    f.rt.end_instance(&old.flow_id).unwrap();
+    let current = raise("changed");
+    assert_eq!(current.flow_id, old.flow_id);
+    assert_ne!(current.dedup_key, old.dedup_key);
+    assert_eq!(answer(&old), Answered::AlreadyAnswered(CardState::Stale));
+    let mut wrong = current.clone();
+    wrong.grant_context = old.grant_context.clone();
+    assert_eq!(answer(&wrong), Answered::Superseded);
+    let mut unverified = current.clone();
+    unverified.presence_verified = false;
+    assert!(f.rt.answer_decision_on(&path, &unverified).is_err());
+    assert!(f.ids().is_empty());
+    assert_eq!(answer(&current), Answered::Now(CardState::Applied));
+    assert_eq!(
+        answer(&current),
+        Answered::AlreadyAnswered(CardState::Applied)
+    );
+    assert!(f.rt.flow(&current.flow_id).unwrap().unwrap().enabled);
+    assert!(!f.rt.flow(&declined.flow_id).unwrap().unwrap().enabled);
+    assert_eq!(f.ids().len(), 1);
+    let revoked = raise("revoked");
+    f.store
+        .write(|tx| crate::install::revoke(tx, &revoked.flow_id, 1, "ended", 1000))
+        .unwrap();
+    assert_eq!(
+        answer(&revoked),
+        Answered::AlreadyAnswered(CardState::Stale)
+    );
+    let late = raise("late");
+    let manual = raise("original");
+    f.rt.enable_flow_as(
+        &manual.flow_id,
+        &crate::install::Actor::Operator("operator".into()),
+    )
+    .unwrap();
+    assert_eq!(answer(&manual), Answered::AlreadyAnswered(CardState::Stale));
+    assert_eq!(f.ids().len(), 2);
+    f.rt.config().clock.set(3_601_001);
+    assert_eq!(answer(&late), Answered::Now(CardState::Stale));
+    assert!(!f.rt.flow(&late.flow_id).unwrap().unwrap().enabled);
+}
+
+#[test]
 fn operator_removal_stays_paused_across_same_id_retry_end_and_restart() {
     let mut f = Fixture::new("operator-removal-restart");
     let manifest = json!({
