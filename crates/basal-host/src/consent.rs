@@ -581,6 +581,10 @@ pub trait Consent: Send + Sync {
     fn card_settled_on(&self, _path: DecisionPath) {
         self.card_settled();
     }
+
+    /// The bus that carries the notices of [`Consent::card_settled`] is gone.
+    /// Until the next notice arrives, answers have to be looked for on a timer.
+    fn card_notices_lost(&self) {}
 }
 
 #[cfg(any(test, feature = "test-support"))]

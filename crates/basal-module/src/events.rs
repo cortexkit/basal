@@ -1244,6 +1244,19 @@ struct ReaderWakes {
     catalog: Option<Arc<crate::catalog_consumer::Wake>>,
 }
 
+impl ReaderWakes {
+    /// A session that ended with an error took the notices with it. One that
+    /// only renews its credential is back at once.
+    fn session_ended(&self, session: &Result<(), SessionError>, stopped: bool) {
+        if !stopped
+            && session.is_err()
+            && let Some(consent) = &self.consent
+        {
+            consent.card_notices_lost();
+        }
+    }
+}
+
 fn catalog_marker(message: &jetstream::Message) -> bool {
     parse_subject(&message.subject).is_ok_and(|subject| {
         subject.module == "entorhinal"
@@ -1358,6 +1371,7 @@ async fn reader_loop(
                 result = catalog_watch => result,
             }
         }.await;
+        wakes.session_ended(&session, stop.load(Ordering::Acquire));
         {
             let mut h = health.lock().unwrap_or_else(|p| p.into_inner());
             h.finish_session(
@@ -1514,6 +1528,29 @@ mod tests {
                 .get("bus_disconnected_since_ms")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_a_failed_session_reports_its_notices_as_lost() {
+        #[derive(Default)]
+        struct Losses(std::sync::atomic::AtomicUsize);
+        impl Consent for Losses {
+            fn attach(&self, _: Arc<dyn basal_host::DecisionSink>) {}
+            fn card_notices_lost(&self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let consent = Arc::new(Losses::default());
+        let wakes = ReaderWakes {
+            consent: Some(consent.clone()),
+            catalog: None,
+        };
+        wakes.session_ended(&Ok(()), false);
+        wakes.session_ended(&Err("stopping".into()), true);
+        assert_eq!(consent.0.load(Ordering::Acquire), 0);
+        wakes.session_ended(&Err(SessionError::Bus("gone".into())), false);
+        wakes.session_ended(&Err(SessionError::Reader("no consumer".into())), false);
+        assert_eq!(consent.0.load(Ordering::Acquire), 2);
     }
 
     #[test]

@@ -879,10 +879,11 @@ impl Default for PollDelays {
 
 impl PollDelays {
     /// `notices` says whether this process has seen the notice that a card was
-    /// answered. Until then nothing shows that the provider sends one, or that
-    /// it reaches basal, so an old card costs a read now and then. A failed
-    /// read has nothing to do with notices and is tried again soon, so that a
-    /// restart of the provider can't hold answers back until the next notice.
+    /// answered, and the bus hasn't gone away since. Otherwise nothing shows
+    /// that the provider sends one, or that it reaches basal, so an old card
+    /// costs a read now and then. A failed read has nothing to do with notices
+    /// and is tried again soon, so that a restart of the provider can't hold
+    /// answers back until the next notice.
     fn next(&mut self, read: bool, notices: bool) -> Duration {
         if !read {
             let delay = self.retry;
@@ -1683,6 +1684,14 @@ impl Consent for CoreConsent {
             .insert(path);
         self.card_settled();
         self.start_polling();
+    }
+
+    fn card_notices_lost(&self) {
+        // Wake the poller out of its long wait, but only once for each loss: a
+        // bus that stays away must not start the short waits again and again.
+        if self.state.card_settled_seen.swap(false, Ordering::AcqRel) {
+            self.state.raised();
+        }
     }
 }
 

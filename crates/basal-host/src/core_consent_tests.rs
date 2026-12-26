@@ -191,6 +191,47 @@ fn an_old_open_card_is_asked_for_ever_less_often_until_the_first_notice() {
 }
 
 #[test]
+fn a_lost_bus_ends_the_long_wait_for_notices() {
+    let (consent, wire, sink) = restarted();
+    left_after(&consent, &wire, 1);
+    consent.card_settled();
+    assert_eq!(left_after(&consent, &wire, 2), POLL_BACKSTOP);
+    consent.raised();
+    assert_eq!(left_after(&consent, &wire, 3), POLL_BACKSTOP);
+
+    consent.card_notices_lost();
+    assert_eq!(left_after(&consent, &wire, 4), OPEN_MIN);
+    // Each failed attempt to connect again reports the same loss.
+    let epoch = consent.raised_epoch();
+    consent.card_notices_lost();
+    assert_eq!(consent.raised_epoch(), epoch);
+    asks_after(&consent, &wire, 4, OPEN_MIN);
+
+    consent.card_settled();
+    assert_eq!(left_after(&consent, &wire, 6), POLL_BACKSTOP);
+    consent.card_notices_lost();
+    assert_eq!(left_after(&consent, &wire, 7), OPEN_MIN);
+
+    // The answer comes without a notice. Nothing is read once it is applied.
+    *wire.page.lock().unwrap() = setup(true, true).0.page.lock().unwrap().clone();
+    skip(&consent, OPEN_MIN);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let wait_until = |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < deadline, "the poller did not go on");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_until(&|| !sink.open.load(Ordering::Acquire));
+    let paths = sink.path_reads.load(Ordering::Acquire);
+    consent.card_settled();
+    consent.card_notices_lost();
+    wait_until(&|| sink.path_reads.load(Ordering::Acquire) > paths);
+    skip(&consent, POLL_BACKSTOP);
+    assert_eq!(questions(&wire), 8);
+}
+
+#[test]
 fn a_new_card_before_the_first_notice_starts_the_short_waits_again() {
     let (consent, wire, _) = restarted();
     left_after(&consent, &wire, 1);

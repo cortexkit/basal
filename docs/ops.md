@@ -1541,7 +1541,9 @@ an open card, and each new card, reads the feed once right away. Until basal see
 a valid Cingulate `card_settled.v1.basal` bus pointer in this process, it then
 reads again after 5 seconds, and twice as long after each read that leaves a card
 open, up to one minute. After the first pointer, the timer is a 10-minute
-backstop instead, also for new cards. A failed read is retried after 250 ms, up
+backstop instead, also for new cards. When Basal's event reader loses the
+message bus, the short intervals start again and last until the next pointer
+arrives. A failed read is retried after 250 ms, up
 to 5 seconds. Each pointer wakes an
 immediate reread from basal's own cursor; pointers in a batch coalesce into one
 wake. The pointer carries no answer and does not advance the saved cursor.
