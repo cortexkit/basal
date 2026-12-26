@@ -2,8 +2,8 @@ target/
 node_modules/
 dist/
 .DS_Store
-# Internal docs, scripts and drafts stay local; only the standing worker rules
-# are shared.
+# Internal docs, scripts and drafts stay local.
 .cortexkit/*
 !.cortexkit/WORKER.md
+!.cortexkit/release-notes/
 __pycache__/

@@ -58,7 +58,7 @@ In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu b
 
 - **Pause:** press **Pause**. It stops at once, even in the middle of a run, and stays off until you press **Resume**. Its Fonso can't turn it on again. You can also ask the Fonso that owns it, "Pause the automation that watches my releases." Then the Fonso can turn it on again too.
 - **Resume:** press **Resume**. It runs again from its next time on. It doesn't make up for what it missed while it was paused.
-- **Remove:** press **Uninstall** in its details, and once more to confirm. It stops for good, and its history stays for a while. If a Fonso sets it up again, it runs only after you approve it, or, for one that needed no approval, after you press **Resume**. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
+- **Remove:** press **Uninstall** in its details, and once more to confirm. The automation stops. Its history stays for a while. If a Fonso brings back an automation it wrote, you get a new approval card. A ready-made reminder or watch with the same settings comes back paused. Press **Resume** to start it. A different note or interval makes it a new watch, which can run without a card. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
 
 ## Features
 
@@ -79,7 +79,7 @@ In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu b
 
 ## Settings
 
-These settings decide which automations need no card from you. In the Alfonso app, open **Settings**, then **Automations**. They stand under **Automation approvals**, with the names in bold below. The headings are their names in the settings file. Changes apply at once. Whatever you choose here, an automation that you removed comes back only with your approval.
+These settings decide which automations need no card from you. In the Alfonso app, open **Settings**, then **Automations**. They stand under **Automation approvals**, with the names in bold below. The headings are their names in the settings file. Changes apply at once. For an automation you removed, see [Remove](#see-pause-and-remove-automations).
 
 ### `/flow_install/self`
 
