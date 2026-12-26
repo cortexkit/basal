@@ -1754,7 +1754,9 @@ clears the lost-grant cause. The flow runs again only if no other lost grant,
 stopped restoration, retirement, or operator/owner disable remains. Removal or
 revocation stops polling, and so does a new version. When an instance of a
 template or a copy of a package starts to run another version, the pause ends
-under the same conditions, without a check.
+under the same conditions, without a check. Earlier builds could leave a flow
+paused by a version that had been replaced. Basal turns it on again at the next
+start, or when it ends the checks for that version, unless a person keeps it off.
 Explicit enable clears the pause and permits the
 deferred call to retry; a fresh grant refusal can pause it again. Restoring
 access is an operator action outside basal, currently `ck-plexus-admin grant …`.
@@ -1876,8 +1878,12 @@ names on each item.
   approved on the source arrives disabled with `disabled_by: "move"` and waits
   until this computer approves it. Basal then restores the source's enable state,
   so a person's own stop stays, and the schedule's `missed` policy covers the
-  time the move took. Basal looks at the waiting flows after activation, at
-  startup, when local approval or the installed packages change, and when a
+  time the move took. A flow that waited here for more than 7 days goes on from now
+  instead, without a run for the times before. An instance that runs only once is
+  treated as after a computer was off: a time at most 7 days past still runs, and an
+  instance whose time is further past expires at once
+  (`flow_instance_expired`), also while it still waits. Basal looks at the
+  waiting flows after activation, at startup, when local approval or the installed packages change, and when a
   freeze or archive ends. It also looks at a flow again when a card that the flow
   waited for ends, for example the declined card of a newer version. No approval
   lookup goes to prefrontal.
@@ -1924,8 +1930,10 @@ names on each item.
   often pass by themselves. It is also held back while prefrontal doesn't provide
   `flow-owner-cards/v1`. A start of
   basal begins these ten minutes anew. After that, basal sends what still waits.
-  If prefrontal still can't read it, the agent isn't told about this arrival, also
-  not after a later update of prefrontal, and the log says so. Basal notes in the
+  If prefrontal still can't read it, the arrival stays untold for up to 7 days: basal
+  looks again at each start and whenever the daemon's list of modules changes, so
+  an update of prefrontal in that time brings the message. After them the agent
+  isn't told about this arrival any more, and the log says so. Basal notes in the
   waiting rows, in the transaction that queues the message, that the agent was
   told, so a restart neither loses nor repeats it. Nothing more is sent about the
   arrival, whatever changes later. An agent that is frozen or archived isn't told

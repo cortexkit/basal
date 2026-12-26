@@ -131,19 +131,19 @@ fn catalog_packages_match_basal_intake() {
     .unwrap();
 
     let packages = [
-        ("remind-at", true),
-        ("watch-file", true),
-        ("watch-git", true),
-        ("watch-github", true),
-        ("review-findings", true),
-        ("github-repo-events", true),
-        ("github-ci-watch", true),
-        ("board-tidy", false),
-        ("daily-check-in", true),
-        ("mail-address", false),
+        ("remind-at", "6.0.2", true),
+        ("watch-file", "5.1.0", true),
+        ("watch-git", "5.2.0", true),
+        ("watch-github", "7.0.2", true),
+        ("review-findings", "2.0.2", true),
+        ("github-repo-events", "5.2.1", true),
+        ("github-ci-watch", "3.0.2", true),
+        ("board-tidy", "9.0.4", false),
+        ("daily-check-in", "2.0.2", true),
+        ("mail-address", "1.0.0", false),
     ];
     assert_eq!(fs::read_dir(&out).unwrap().count(), packages.len());
-    for (flow_name, is_template) in packages {
+    for (flow_name, catalog_version, is_template) in packages {
         let dir = format!("flow-{flow_name}");
         let package = out.join(&dir);
         let source = root.join("templates").join(flow_name);
@@ -167,12 +167,12 @@ fn catalog_packages_match_basal_intake() {
         let name = format!("@cortexkit/{dir}");
         let id = map_name(&name).unwrap();
         let version = u32::try_from(original["version"].as_u64().unwrap()).unwrap();
-        assert_eq!(ck["version"], format!("{version}.0.0"));
+        assert_eq!(ck["version"], catalog_version, "{flow_name}");
         let semver = if flow_name == "board-tidy" {
             assert_eq!(version, 13);
             "9.0.2".to_owned()
         } else {
-            format!("{version}.0.0")
+            catalog_version.to_owned()
         };
         ck["version"] = json!(semver);
         let patched = patched.join(&dir);
@@ -223,7 +223,6 @@ fn catalog_packages_match_basal_intake() {
         );
         let capabilities = if flow_name == "mail-address" {
             assert_eq!(ck["name"], "@cortexkit/flow-mail-address");
-            assert_eq!(ck["version"], "1.0.0");
             json!(["cap/mail.address@1"])
         } else if matches!(flow_name, "watch-file" | "watch-git") {
             json!(["cap/basal.projects@1"])
@@ -262,7 +261,6 @@ fn catalog_packages_match_basal_intake() {
         let review = rt.review_catalog_root(&prepared).unwrap();
         assert_eq!(review.code_hash, expected_hash);
         if flow_name == "daily-check-in" {
-            assert_eq!(ck["version"], "4.0.0");
             assert_eq!(
                 hex(&review.code_hash),
                 "0c07b8f5e789f1eb0ea2e7c807e0c26fa6f89c05eccf8d816800ba2e966d45dc"
@@ -315,6 +313,54 @@ fn catalog_packages_match_basal_intake() {
         }
         println!("{id} {version} {}", hex(&review.code_hash));
     }
+}
+
+/// A raised flow version whose Catalog version nobody chose. A number made up from
+/// it would be outside the ranges of the personas, and nobody would notice.
+#[test]
+fn a_flow_version_without_a_catalog_version_makes_no_package() {
+    let scratch = Scratch(timestamp_scratch("catalog-packages", "unnamed"));
+    let (checkout, out) = (scratch.0.join("checkout"), scratch.0.join("out"));
+    let page = "script/README.catalog-packages.md";
+    fs::create_dir_all(checkout.join("script")).unwrap();
+    fs::copy(root().join(page), checkout.join(page)).unwrap();
+    for flow in fs::read_dir(root().join("templates")).unwrap() {
+        let flow = flow.unwrap();
+        if !flow.path().is_dir() {
+            continue;
+        }
+        let copy = checkout.join("templates").join(flow.file_name());
+        fs::create_dir_all(&copy).unwrap();
+        for file in ["manifest.json", "flow.js"] {
+            fs::copy(flow.path().join(file), copy.join(file)).unwrap();
+        }
+    }
+    let reminder = checkout.join("templates/remind-at/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&reminder).unwrap()).unwrap();
+    let next = manifest["version"].as_u64().unwrap() + 1;
+    manifest["version"] = json!(next);
+    fs::write(&reminder, manifest.to_string()).unwrap();
+
+    let generate = |version| generate_from_worktree(&checkout, "0123", &out, version);
+    let tried = VersionOverride::parse("board-tidy=9.0.9").unwrap();
+    for version in [None, Some(tried)] {
+        assert_eq!(
+            generate(version).unwrap_err().to_string(),
+            format!(
+                "remind-at: no Catalog version is written down for flow version {next}. Write it into the table of {page} and commit that page."
+            )
+        );
+        assert!(!out.exists());
+    }
+
+    // Once the page names it, the packages are made with that number.
+    let text = fs::read_to_string(checkout.join(page)).unwrap();
+    let row = format!("| `cortexkit--flow-remind-at` | {next} | 6.0.77 | `hash` |\n");
+    fs::write(checkout.join(page), text + &row).unwrap();
+    generate(None).unwrap();
+    let ck = fs::read(out.join("flow-remind-at/ck.json")).unwrap();
+    let ck: Value = serde_json::from_slice(&ck).unwrap();
+    assert_eq!(ck["version"], "6.0.77");
 }
 
 #[test]

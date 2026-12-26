@@ -137,6 +137,8 @@ struct Controls {
     scope_queries: Vec<(subc_protocol::Principal, String)>,
     /// What the mock's core provides.
     core_capabilities: HashSet<String>,
+    /// Told when that changes, as the daemon announces a new list of modules.
+    catalog_listeners: Vec<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct Shared {
@@ -304,9 +306,14 @@ impl MockHost {
 
     /// Lets the mock's core provide `capability` from now on.
     pub fn provide_core_capability(&self, capability: &str) {
-        lock(&self.shared.controls)
-            .core_capabilities
-            .insert(capability.to_owned());
+        let listeners = {
+            let mut controls = lock(&self.shared.controls);
+            controls.core_capabilities.insert(capability.to_owned());
+            controls.catalog_listeners.clone()
+        };
+        for notify in listeners {
+            notify();
+        }
     }
 
     pub fn open_gate(&self, gate: &str) {
@@ -574,6 +581,9 @@ impl Host for MockHost {
     }
     fn core_capability_at_hand(&self, capability: &str) -> bool {
         self.supports_core_capability(capability)
+    }
+    fn on_catalog_change(&self, notify: Arc<dyn Fn() + Send + Sync>) {
+        lock(&self.shared.controls).catalog_listeners.push(notify);
     }
     fn scope_describe(
         &self,
