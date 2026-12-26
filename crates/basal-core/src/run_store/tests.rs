@@ -380,6 +380,29 @@ fn accounting_locks_of_flows_without_a_run_are_dropped_a_few_at_a_time() {
 }
 
 #[test]
+fn accounting_locks_are_dropped_while_runs_overlap_in_the_order_of_their_flows() {
+    let f = Fixture::new("overlapping-accounting-locks");
+    let path = f.path(Arc::new(NoHooks));
+    let mut running = None;
+    for n in 0..300 {
+        let next = path
+            .insert(
+                format!("run-{n}"),
+                format!("flow-{n:03}"),
+                1,
+                Records::default(),
+            )
+            .unwrap();
+        // Each run ends only after the next one has added its lock.
+        if let Some(run) = running.replace(next) {
+            path.close(&run, &Builder::default(), &Driver).unwrap();
+        }
+        let locks = path.flows.lock().unwrap().locks.len();
+        assert!(locks <= 2 + LOCKS_LOOKED_AT, "{locks} locks at flow {n}");
+    }
+}
+
+#[test]
 fn saturation_sync_precedes_sqlite_and_refusal_follows_commit() {
     let f = Fixture::new("saturation");
     let path = f.path(Arc::new(NoHooks));
