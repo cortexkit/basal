@@ -334,7 +334,7 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         // Card approvals attest older versions in history. A run whose pinned
         // id is on no card started under the approval of the installation, even
         // if a card has approved the version that serves now. It still needs its
-        // older version's own manifest and op kinds to qualify for that approval.
+        // older version's own manifest and kinds of ops to qualify for that approval.
         let row = conn.query_row(
             "SELECT i.code_hash, c.intent='on' AND c.detach_generation IS NULL
                     AND (c.approved_card_id IS NOT NULL OR c.approved_via IS 'catalog_install')
