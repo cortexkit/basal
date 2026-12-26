@@ -20,3 +20,4 @@
 //! the old segments.
 
 pub mod interrupted;
+pub mod stopped;

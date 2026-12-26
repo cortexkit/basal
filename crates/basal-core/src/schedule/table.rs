@@ -386,9 +386,14 @@ fn approve_inner(
 /// `schedule_dropped` records: the flow's disable explains the discarded work.
 /// Disabling fences new work. Returns whether the flow had a schedule.
 pub fn disable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
+    disable_at_ms(tx, flow_id, to_ms(now))
+}
+
+/// Stops a schedule with the exact millisecond time supplied by the caller.
+pub(crate) fn disable_at_ms(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
     let changed = tx.execute(
         "UPDATE schedules SET state = 'disabled', updated_at = ?2 WHERE flow_id = ?1",
-        params![flow_id, to_ms(now)],
+        params![flow_id, now_ms],
     )?;
     tx.execute("DELETE FROM schedule_fires WHERE flow_id = ?1", [flow_id])?;
     Ok(changed > 0)
