@@ -3339,7 +3339,8 @@ fn dry_run_version(
 /// of the chosen flow ids as `?1`, which is `NULL` if none are `chosen`, and as
 /// `?2` the agent the flow must belong to, or `NULL` for anyone's.
 fn listed_flows(chosen: bool) -> String {
-    // Its own text for chosen flows, so that SQLite looks up only those.
+    // The condition for chosen flows stands alone. Joined to the other one with
+    // OR, it would make SQLite read every flow.
     let chosen = if chosen {
         "f.flow_id IN (SELECT value FROM json_each(?1))"
     } else {

@@ -332,8 +332,9 @@ fn notices_nobody_waits_for_look_up_no_flow() {
     assert_eq!(counts(), (1, 20));
 }
 
-/// An offered event reads the flow's approval, script included, once, also when
-/// it starts a run, and admission parses a manifest it knows no more.
+/// An offered event reads the flow's approval, with its script, only once, even
+/// when it starts a run. Admission does not parse again a manifest whose
+/// deadline and state epoch it has kept.
 #[test]
 fn an_admitted_event_reads_its_approval_once() {
     let reads = || install::APPROVAL_READS.with(|reads| reads.replace(0));
