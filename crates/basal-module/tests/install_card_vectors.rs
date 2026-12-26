@@ -393,6 +393,97 @@ fn filed_install_request_of_a_removed_flow_says_so() {
     write_or_check(&dir.join("SHA256SUMS"), sums.as_bytes(), write);
 }
 
+/// Basal files this card by itself, so nobody's route gives it a scope.
+#[test]
+fn filed_install_request_of_a_moved_flow_names_its_agent_without_a_scope() {
+    use basal_core::agent_move;
+
+    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut flow = manifest(
+        "moved-queue",
+        "Review the queue",
+        "Checks the queue once an hour.",
+    );
+    flow["sinks"] = json!([{"agent":AGENT_ID,"digest_max":"piggyback"}]);
+
+    // The other computer, where the agent wrote the flow and it was approved.
+    let bytes = {
+        let source = fixture(&Arc::new(Wire::default()), Some(AGENT_NAME));
+        let rt = &source.module.rt;
+        let installed = rt
+            .install_for_owner(&basal_core::InstallRequest {
+                script: SCRIPT.into(),
+                manifest: flow.to_string(),
+                author: AGENT_ID.into(),
+                loop_override: false,
+            })
+            .unwrap();
+        rt.approve("moved-queue", 1, &installed.code_hash, "source-card")
+            .unwrap();
+        rt.store()
+            .write(|tx| {
+                agent_move::freeze(tx, AGENT_ID, CUT, common::T0)?.unwrap();
+                Ok(agent_move::encode(tx, AGENT_ID, CUT)?.unwrap())
+            })
+            .unwrap()
+    };
+    let staged = agent_move::stream::decode(&bytes).unwrap();
+
+    let wire = Arc::new(Wire::default());
+    let f = fixture(&wire, Some(AGENT_NAME));
+    f.module
+        .install_settings_for_test()
+        .apply(basal_host::install_settings::InstallSettings::default());
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            agent_move::activate(tx, AGENT_ID, CUT, &staged, common::T0)?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+    f.module.engine.pass().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while wire.requests.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no card was filed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let request = wire.take_request();
+    assert_eq!(
+        request["params"]["flow_install"]["author"],
+        json!({"agent_id":AGENT_ID})
+    );
+    let facts = request["params"]["facts"].as_array().unwrap();
+    let labels: Vec<_> = facts
+        .iter()
+        .map(|fact| fact["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Code hash",
+            "Flow",
+            "Version",
+            "Came with a move",
+            "Sends digests to",
+            "Author"
+        ]
+    );
+    assert_eq!(
+        facts[3]["value"],
+        "This automation ran on another computer. Approving it lets it run here too."
+    );
+    assert_eq!(author_fact(&request), AGENT_NAME);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/basal-flow-install-cards-v1.13-pretag");
+    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
+    write_or_check(&dir.join("moved.json"), &bytes, write);
+    let sums = format!("{:x}  moved.json\n", Sha256::digest(&bytes));
+    write_or_check(&dir.join("SHA256SUMS"), sums.as_bytes(), write);
+}
+
 #[test]
 fn filed_install_requests_show_built_in_grants() {
     let wire = Arc::new(Wire::default());

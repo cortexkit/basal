@@ -34,6 +34,9 @@ mod carried_tests;
 #[path = "agent_data_version_tests.rs"]
 mod version_tests;
 
+#[path = "agent_data_waiting_tests.rs"]
+mod waiting_tests;
+
 const AGENT: &str = "agent_0123456789abcdef";
 const SAMPLES: &str =
     include_str!("../../../test-vectors/entorhinal-agent-data-requests-v1/new-format.json");

@@ -66,6 +66,14 @@ fn approval_card_names_its_author_in_words_and_by_verified_agent_id() {
             "Scoped Agent (verified)",
             json!({"scope":"scope-ref","agent_id":"agent_sample"}),
         ),
+        (
+            Author::Moved {
+                agent_id: "agent_sample",
+                name: "Moved Agent",
+            },
+            "Moved Agent",
+            json!({"agent_id":"agent_sample"}),
+        ),
     ] {
         let rendered = flow(
             &input,

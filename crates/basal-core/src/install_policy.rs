@@ -230,3 +230,37 @@ pub fn check_errors_of(conn: &Connection, flows: &str) -> Result<BTreeMap<String
     }
     Ok(errors)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Away;
+    impl WorkspaceAuthority for Away {
+        fn verify(&self, _: &str, _: &str) -> WorkspaceCheck {
+            WorkspaceCheck::Unavailable("Agents and Projects gave no answer".into())
+        }
+    }
+
+    #[test]
+    fn an_unread_workspace_is_told_apart_only_where_the_settings_could_allow_it() {
+        let manifest = Manifest::parse_ordinary(
+            r#"{"id":"shared-watch","version":1,"purpose":"Watch over the queue",
+                "explanation":"Reports to the Fonsos of a workspace.",
+                "trigger":{"schedule":{"interval":"1h"}},
+                "audience":{"kind":"workspace","id":"ws_1"},
+                "sinks":[{"agent":"$audience","digest_max":"piggyback"}]}"#,
+        )
+        .unwrap();
+        for (mode, unread) in [(InstallMode::Allow, true), (InstallMode::Ask, false)] {
+            let settings = InstallSettings {
+                workspace: Some(mode),
+                ..InstallSettings::default()
+            };
+            let policy = PolicyIntake::read(&manifest, "agent_a", Some(settings), &Away);
+            assert_eq!(policy.workspace_unread(), unread);
+        }
+        let policy = PolicyIntake::read(&manifest, "agent_a", None, &Away);
+        assert!(!policy.workspace_unread());
+    }
+}

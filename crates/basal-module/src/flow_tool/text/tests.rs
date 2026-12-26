@@ -292,6 +292,23 @@ fn list_names_temporary_install_holds_without_hiding_enable_state() {
 }
 
 #[test]
+fn list_says_why_a_flow_that_came_with_a_move_waits() {
+    let why = "It came along when its Fonso moved here and doesn't run yet, because the person declined its approval card. If they want it after all, install a new version of it.";
+    let text = FlowListText {
+        waiting: [("watch".to_owned(), why.to_owned())].into(),
+        ..FlowListText::default()
+    };
+    let list = |reason: &str| {
+        let result = json!({"flows":[{"flow_id":"watch","state":"unapproved","approved_version":null,"last_run":null,
+            "disabled":{"by":"owner","reason":reason,"at":1}}]});
+        super::summary("list", &result, &text)
+    };
+    let line = list("too loud");
+    assert!(!line.contains("moved"), "the person's own stop: {line}");
+    assert_eq!(list(why), format!("{line}. {}", why.trim_end_matches('.')));
+}
+
+#[test]
 fn successful_runs_still_show_captured_and_refused_call_outcomes() {
     let mut run = captured_run(0, "prefrontal", "board.read");
     run["state"] = json!("succeeded");

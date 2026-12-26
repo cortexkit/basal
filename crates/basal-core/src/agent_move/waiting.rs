@@ -7,7 +7,8 @@
 //! template that this computer has, if the instance's settings fit it.
 //!
 //! [`list`] is the only place that works out the reason. `flow.list`, the apps'
-//! reads and the refusal of `flow.enable` all take it from here. The row in
+//! reads and the refusal of `flow.enable` all take it from here. Its words call
+//! the agent a Fonso, as the apps do. The row in
 //! `agent_move_pending` holds what the last look found, and an install card, once
 //! there is one, says the rest.
 
@@ -70,7 +71,7 @@ impl Reason {
     }
 
     /// Why the flow waits, to complete "because …", and what to do about it, a
-    /// sentence without its full stop. Both are for the flow's own Fonso and
+    /// sentence without its full stop. Both are for the flow's own agent and
     /// for the person.
     pub(crate) fn words(&self) -> (String, &'static str) {
         let with = |text: &str| match self.detail.as_deref() {
@@ -314,7 +315,7 @@ pub fn came_along(conn: &Connection, flow_id: &str, version: u32) -> Result<bool
 }
 
 /// The flows of one arrival that still wait, once every one of them has been
-/// looked at; `None` before that. A message to the Fonso about what waits after a
+/// looked at; `None` before that. A message to the agent about what waits after a
 /// move belongs at this moment, because each reason is known only then.
 pub fn arrival(conn: &Connection, arrival: &str, now_ms: i64) -> Result<Option<Vec<Waiting>>> {
     let mut waiting = list(conn, None, now_ms)?;

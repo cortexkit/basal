@@ -139,7 +139,7 @@ impl Looks {
                 self.retries.remove(&moved.flow_id);
             }
         }
-        // A message to a Fonso about its flows that still wait would be queued
+        // A message to an agent about its flows that still wait would be queued
         // here: `basal_core::agent_move::waiting::arrival` lists them once each
         // flow of the arrival has been looked at.
         self.retries.values().map(|retry| retry.at).min()

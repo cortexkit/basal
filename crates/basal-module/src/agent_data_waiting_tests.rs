@@ -1,0 +1,372 @@
+//! What Basal does by itself for the flows that came with a moved agent: it asks
+//! for the approval of those that the agent wrote, lets instances of templates go
+//! on, and says why a flow still waits.
+
+use std::time::{Duration, Instant};
+
+use basal_core::agent_move::waiting::{self, Due};
+use basal_host::CardDecision;
+use basal_host::install_settings::{InstallMode, InstallSettings};
+
+use super::*;
+
+const HOUR: i64 = 3_600_000;
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A flow that reports only to its own agent, as the approval settings can
+/// approve it. An hourly one owes a run after a move; one that waits for events
+/// needs no worker for the dry run on its card.
+fn own_manifest(id: &str, trigger: Value) -> Value {
+    json!({"id":id,"version":1,"purpose":"Watch over the queue",
+        "explanation":"Exercises a moved flow for a test, without other effects.",
+        "trigger":trigger,"audience":{"kind":"agent","id":AGENT},
+        "sinks":[{"agent":"$audience","digest_max":"piggyback"}]})
+}
+
+fn hourly() -> Value {
+    json!({"schedule":{"interval":"1h"}})
+}
+
+fn on_review() -> Value {
+    json!({"events":[{"module":"plexus","name":"pull_request_review","version":1}]})
+}
+
+/// Installs `manifest` for the agent on `on` and approves it there.
+fn wrote(on: &Computer, manifest: &Value) {
+    let id = manifest["id"].as_str().unwrap();
+    let installed = on
+        .module
+        .rt
+        .install_for_owner(&InstallRequest {
+            script: format!("return '{id}';"),
+            author: AGENT.into(),
+            loop_override: false,
+            manifest: manifest.to_string(),
+        })
+        .unwrap();
+    on.module
+        .rt
+        .approve(id, 1, &installed.code_hash, "source-card")
+        .unwrap();
+}
+
+/// Moves the agent from `a` to `b`, and `a` gives its flows up.
+fn moved(door: &FakeDoor, a: &Computer, b: &Computer, cut: &str) {
+    move_agent(door, a, b, cut);
+    a.sample("source", "agent_data.release", cut).unwrap();
+}
+
+fn two(tag: &str) -> (Arc<FakeDoor>, Computer, Computer) {
+    let door = FakeDoor::new();
+    let a = Computer::new(&format!("{tag}-a"), &door);
+    let b = Computer::new(&format!("{tag}-b"), &door);
+    (door, a, b)
+}
+
+fn settings(on: &Computer, own: InstallMode) {
+    on.module.install_settings.apply(InstallSettings {
+        self_install: Some(own),
+        ..InstallSettings::default()
+    });
+}
+
+/// The waiting flows with the code of the reason, in the order of their ids.
+fn reasons(on: &Computer) -> Vec<String> {
+    let mut all: Vec<_> = on
+        .module
+        .rt
+        .waiting_after_move()
+        .unwrap()
+        .into_iter()
+        .map(|moved| format!("{}:{}", moved.flow_id, moved.reason.code))
+        .collect();
+    all.sort();
+    all
+}
+
+fn flow_state(on: &Computer, id: &str) -> String {
+    on.sql(&format!(
+        "SELECT state||':'||COALESCE(disabled_by,'-')||':'||COALESCE(approved_version,'-') FROM flows WHERE flow_id='{id}'"
+    ))
+    .remove(0)
+}
+
+fn listed(on: &Computer, id: &str) -> Value {
+    let reply = on
+        .module
+        .handle(&on.agent(), "flow.list", json!({"flow_ids":[id]}))
+        .unwrap();
+    reply["flows"][0].clone()
+}
+
+#[test]
+fn a_moved_flow_goes_on_by_itself_where_the_settings_allow_it() {
+    let (door, a, b) = two("own-allowed");
+    wrote(&a, &own_manifest("own-hourly", hourly()));
+    wrote(&a, &own_manifest("own-paused", hourly()));
+    a.module
+        .handle(
+            &Caller::Operator,
+            "flow.disable",
+            json!({"flow_id":"own-paused","reason":"too loud"}),
+        )
+        .unwrap();
+    settings(&b, InstallMode::Allow);
+    moved(&door, &a, &b, CUT);
+    b.module.rt.config().clock.advance(10 * HOUR + HOUR / 2);
+    b.module.engine.pass().unwrap();
+    wait_for("both flows are approved", || reasons(&b).is_empty());
+
+    assert_eq!(flow_state(&b, "own-hourly"), "enabled:-:1");
+    assert_eq!(
+        flow_state(&b, "own-paused"),
+        "disabled:operator:operator:1",
+        "the person's own stop came along"
+    );
+    assert_eq!(
+        b.sql("SELECT approval_kind||':'||approval_rule FROM installs ORDER BY flow_id"),
+        ["policy:self", "policy:self"]
+    );
+    assert!(b.consent.cards().is_empty());
+    // Ten times passed during the move; the default `missed` owes one run.
+    let runs = b.module.rt.scheduler().unwrap().tick().unwrap();
+    assert_eq!(runs.new_runs().len(), 1);
+}
+
+#[test]
+fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
+    let (door, a, b) = two("own-asked");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    let read = |arrival: &str| {
+        b.module
+            .rt
+            .store()
+            .read(|conn| waiting::arrival(conn, arrival, 0))
+            .unwrap()
+    };
+    assert_eq!(reasons(&b), ["own-review:not_checked"]);
+    assert_eq!(read(CUT), None, "nobody has looked at it yet");
+    b.module.engine.pass().unwrap();
+    wait_for("the card is filed", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+    assert_eq!(read(CUT).unwrap().len(), 1);
+
+    let cards = b.consent.cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].fields["author"], AGENT);
+    let request: Value =
+        serde_json::from_str(&b.sql("SELECT request FROM install_cards").remove(0)).unwrap();
+    assert_eq!(request["flow_install"]["author"], json!({"agent_id":AGENT}));
+    let facts = request["facts"].as_array().unwrap();
+    assert!(facts.contains(&json!({"label":"Author","value":"Moved agent"})));
+    assert!(facts.contains(&json!({"label":"Came with a move",
+        "value":"This automation ran on another computer. Approving it lets it run here too."})));
+
+    // The Fonso reads the same reason in the list and when it tries to help.
+    let why = "It came along when its Fonso moved here and doesn't run yet, because its approval card has no answer yet. The person finds the card under Approvals.";
+    assert_eq!(listed(&b, "own-review")["disabled"]["reason"], why);
+    let details = b
+        .module
+        .handle(
+            &Caller::Operator,
+            "flow.details",
+            json!({"flow_id":"own-review"}),
+        )
+        .unwrap();
+    assert_eq!(details["disabled"]["reason"], why);
+    let refused = b
+        .module
+        .handle(&b.agent(), "flow.enable", json!({"flow_id":"own-review"}))
+        .unwrap_err();
+    assert_eq!(refused.code, "not_permitted");
+    assert_eq!(
+        refused.message,
+        format!(
+            "own-review can't be switched on yet. {} (WaitsAfterMove).",
+            why.trim_end_matches('.')
+        )
+    );
+
+    // The person says no. Neither a start nor later settings ask again.
+    assert!(
+        b.consent
+            .decide(&cards[0].card_id, CardDecision::Reject, "operator")
+    );
+    assert_eq!(reasons(&b), ["own-review:declined"]);
+    settings(&b, InstallMode::Allow);
+    b.module.rt.recheck_moved_flows(None, None).unwrap();
+    b.module.engine.pass().unwrap();
+    assert_eq!(b.module.rt.waiting_after_move().unwrap()[0].due, Due::Never);
+    assert_eq!(flow_state(&b, "own-review"), "disabled:move:-");
+    assert_eq!(b.consent.raise_count(&cards[0].card_id), 1);
+}
+
+#[test]
+fn a_moved_flow_is_asked_about_again_when_approvals_was_not_there() {
+    let (door, a, b) = two("own-retry");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&b, InstallMode::Ask);
+    b.consent.set_unavailable(true);
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("the first try failed", || {
+        reasons(&b) == ["own-review:not_ready"]
+    });
+    b.consent.set_unavailable(false);
+    wait_for("the card is filed after a pause", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+    assert!(b.consent.decide(
+        &b.consent.cards()[0].card_id,
+        CardDecision::Approve,
+        "operator"
+    ));
+    assert_eq!(flow_state(&b, "own-review"), "enabled:-:1");
+    assert!(reasons(&b).is_empty());
+}
+
+#[test]
+fn a_moved_flow_whose_folder_is_missing_says_so_and_goes_on_once_it_is_there() {
+    let (door, a, b) = two("own-folder");
+    let folder = std::fs::canonicalize(&a.dir).unwrap().join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    // Windows writes a canonical path in a form that manifests don't take.
+    let root = folder.to_str().unwrap().trim_start_matches(r"\\?\");
+    let mut manifest = own_manifest("own-notes", hourly());
+    manifest["fs"] = json!({"read":[root]});
+    wrote(&a, &manifest);
+    settings(&b, InstallMode::Allow);
+    moved(&door, &a, &b, CUT);
+    std::fs::remove_dir(&folder).unwrap();
+    b.module.engine.pass().unwrap();
+    wait_for("the missing folder is found", || {
+        reasons(&b) == ["own-notes:cant_run_here"]
+    });
+    let why = listed(&b, "own-notes")["disabled"]["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expected =
+        format!("on this computer: fs.read names the folder {root}, which does not exist. Put");
+    assert!(why.contains(&expected), "{why}");
+    assert!(b.consent.cards().is_empty());
+
+    std::fs::create_dir(&folder).unwrap();
+    wait_for("the flow is approved", || reasons(&b).is_empty());
+    assert_eq!(flow_state(&b, "own-notes"), "enabled:-:1");
+}
+
+#[test]
+fn a_flow_that_the_person_removed_before_the_move_is_not_asked_about() {
+    let (door, a, b) = two("own-removed");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    wrote(&a, &own_manifest("own-unwanted", on_review()));
+    a.module
+        .handle(
+            &Caller::Operator,
+            "flow.uninstall",
+            json!({"flow_id":"own-unwanted"}),
+        )
+        .unwrap();
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("the other flow's card is filed", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+    assert_eq!(b.sql("SELECT flow_id FROM install_cards"), ["own-review"]);
+}
+
+#[test]
+fn a_fonso_moves_on_while_its_card_is_open_and_the_next_computer_asks_itself() {
+    let (door, a, b) = two("own-onward");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&a, InstallMode::Ask);
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("the card is filed", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+
+    // Nobody answered the card that Basal filed by itself. It must not keep the
+    // Fonso from going back.
+    moved(&door, &b, &a, BACK);
+    assert_eq!(b.sql("SELECT state FROM install_cards"), ["stale"]);
+    assert_eq!(
+        b.sql("SELECT CAST(COUNT(*) AS TEXT) FROM decision_withdrawals"),
+        ["1"]
+    );
+    a.module.engine.pass().unwrap();
+    wait_for("the first computer asks", || {
+        reasons(&a) == ["own-review:waits_for_card"]
+    });
+    assert!(a.consent.decide(
+        &a.consent.cards()[0].card_id,
+        CardDecision::Approve,
+        "operator"
+    ));
+    assert_eq!(flow_state(&a, "own-review"), "enabled:-:1");
+}
+
+#[test]
+fn a_frozen_fonso_is_left_alone_until_its_move_is_given_up() {
+    let (door, a, b) = two("own-frozen");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.sample("source", "agent_data.prepare", BACK).unwrap();
+    b.module.engine.pass().unwrap();
+    assert_eq!(b.module.rt.waiting_after_move().unwrap()[0].due, Due::Never);
+    b.sample("source-abort", "agent_data.abort", BACK).unwrap();
+    b.module.engine.pass().unwrap();
+    wait_for("the card is filed", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+}
+
+#[test]
+fn a_moved_flow_waits_for_the_approval_settings_before_it_asks() {
+    let (door, a, b) = two("own-settings");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    moved(&door, &a, &b, CUT);
+    // Basal starts before the daemon has told it the settings.
+    b.module.engine.pass().unwrap();
+    wait_for("the settings are missed", || {
+        reasons(&b) == ["own-review:not_ready"]
+    });
+    assert!(b.consent.cards().is_empty());
+    settings(&b, InstallMode::Allow);
+    wait_for("the flow is approved", || reasons(&b).is_empty());
+    assert!(b.consent.cards().is_empty());
+    assert_eq!(flow_state(&b, "own-review"), "enabled:-:1");
+}
+
+/// Builds that never asked for an approval by themselves left the flow with a
+/// plain sentence in `last_check` and nothing that would look at it again.
+#[test]
+fn a_start_asks_about_a_flow_that_an_earlier_build_left_waiting() {
+    let (door, a, b) = two("own-left");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.exec(
+        "UPDATE agent_move_pending SET checked_at=1,last_check='not approved here',retry_at=NULL",
+    );
+    // What every start does.
+    b.module.rt.recheck_moved_flows(None, None).unwrap();
+    b.module.engine.pass().unwrap();
+    wait_for("the card is filed", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+}

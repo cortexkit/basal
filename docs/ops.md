@@ -81,7 +81,7 @@ or enable operation is performed. A failed store read is an error frame.
 | `reconcile_pending` | `runs`, `decisions` | warn | Reconcile run admitted at least 1 hour ago, or open decision card created at least 1 hour ago; avoids nagging during normal human response time. |
 | `grant_lost` | `disabled` | warn | Immediately for flows disabled with reason `grant_lost`. Count is disabled flows. |
 | `agent_move_frozen` | `freeze` | warn | An agent frozen for a move for at least 6 hours: its flows run nothing until the move is released or aborted. Samples name the agent and the cut. |
-| `moved_flows_pending` | `approval` | warn | Flows that moved in from another computer approved there and have waited at least 24 hours for this computer's prefrontal to report the same code active. Count is waiting flows; samples name the flow and its agent. |
+| `moved_flows_pending` | `approval` | warn | Flows that moved in from another computer approved there and have waited at least 24 hours to run here. `flow.list` says why each of them waits. Count is waiting flows; samples name the flow and its agent. |
 | `outbox_stuck` | `undelivered` | warn | Owner-notice, late-result wake or attribution-fact bus publications pending for at least 1 hour, plus other undelivered outbox rows, excluding permanent secret-revocation failures. A bus-only event is never a pending call. |
 | `outbox_stuck` | `secret_revocations` | error | Immediately for undelivered secret revocations with `failed_at`: grants may still be live. |
 | `quarantined` | `schedules_and_fires`, `outcomes` | warn | Any `schedule.corrupt` audit events or quarantined call outcomes in the requested window. Counts are audit events or outcome rows. |
@@ -400,7 +400,7 @@ uninstall does not restore it or raise a fresh card: restoration requires a new
 version with a fresh install id. Approving a still-pending version after
 uninstall is a fresh approval decision, not revival of an old grant.
 
-The card's `flowInstall.author` says who asked for the install, in one of three
+The card's `flowInstall.author` says who asked for the install, in one of four
 forms:
 - `{"scope":"string","agent_id":"string"}`: an agent. Both values come from the
   scope the daemon stamped on the agent's route, never from the request. Cards
@@ -409,6 +409,12 @@ forms:
 - `{"operator":true}`: you, the operator, including for a Fonso's copy of a
   Catalog package.
 - `{"local":true}`: a local caller that nobody verified.
+- `{"agent_id":"string"}`, without `scope`: an agent whose flow came with it from
+  another computer. Basal files this card by itself (see
+  [Moving an agent's flows](#moving-an-agents-flows-agent-datav1)), so no route
+  gives it a scope. The id is the flow's stored owner.
+
+A card for a version that came with a move also has the fact `Came with a move`.
 
 Use `agent_id` only to place the card, for example in that agent's chat, and to
 show the agent's name and picture. It decides nothing: approval binds to the
@@ -650,6 +656,9 @@ Params:
 {"flow_id":"string"}
 ```
 The operator and a daemon-stamped operator app may enable a flow unless it involves a retired agent. Phones may call this operation. An owning agent may undo its own disable, or a `grant_lost` pause that Basal made and no longer checks; it cannot undo an operator or automatic disable. The answer `keep_disabled` on a `grant_lost` card is an operator disable. An unstamped local caller receives `operator_carrier_required`. Enabling an enabled flow returns `changed:false`. If a template instance still lacks its creation run because it came back while a person had it stopped, enabling it starts that run too: see [Creation runs](templates.md#creation-runs). A standing retirement returns the typed `agent_retired` refusal, including retirement evidence in `detail`, even to the operator.
+An owning agent also can't enable a flow that came with it from another computer
+and doesn't run here yet. The refusal is `not_permitted`, and its message says
+why the flow waits and what helps.
 If the flow's named persona pair is off, enabling is refused with
 `persona_off`, even for the operator and even if the flow has a different
 disable cause. A flow without a named persona is held only when its version
@@ -705,6 +714,8 @@ Reply (machine-checked by `list_contract`):
 ```
 `over` says why a flow no longer runs, whatever its `state`: `ended` (its owner ended the template instance), `expired`, `revoked` (the instance's approval was revoked) or `removed`; it is null while the flow can run. The `flow` tool's `list` leaves such flows out, in its text and in its structured reply, unless they are asked for in `flow_ids`; its text gives the number of template instances left out. `disabled` and `last_run` may each be null, but their keys must be present. All times are Unix epoch milliseconds. `pending_version` is the newest undecided installed version (with a card or awaiting policy confirmation), or null; `approved_version` is null until approval. `state` uses the same approval-first computation as `flow.health`. `last_run` is the most recent finished run, not an in-flight run. For a run that did not succeed, `last_run.error_kind` is the run's stored error kind (such as `script`) and `last_run.error` is its error detail flattened to one plain line and cut to 200 characters, ending in `…` when cut; both are null for a successful run. The `flow` tool's `list` text adds the finish time, kind and error line after a failed run's id and leaves successful runs' lines unchanged. `needs_reconcile` is true if any run awaits reconciliation. The disable's actor kind, reason and time are the recorded disable, or null after enabling. `by` is `operator`, `owner` (the owning agent), `auto` (the runtime's loop protection), `core`, or `persona` (the persona switch). A `core` disable may mean core revoked the version, holds no install of that version, or approved a different code hash for it; it may also mean `grant_lost` or `agent_retired`. Losing core's approval also clears the approved version, so the flow lists as `unapproved`; approval of a newer version clears that stop, but does not override an operator or owner stop.
 
+For a flow that came with its agent from another computer and doesn't run here yet, `disabled.reason` is a sentence that says why and what helps. The `flow` tool's text repeats it.
+
 Template instance entries additionally contain `template`, `version`, canonical `params` and `expires_at` in Unix milliseconds. Persona and ordinary entries omit those keys. Expired and ended instances remain visible to their owner and the operator. The enable state is independent of ending and expiry; enabling cannot reopen an ended or expired instance.
 
 `install_cards` is always an array of `{version, attempt, state, rejected_reason, disposition}` records, including declined, expired and rejected requests; `rejected_reason` and `disposition` are null unless core reported a rejected status, and each is limited to 256 bytes. An attempt is null when no core card key was received. Both `flow.list` and `flow.health` also report `approval` for the current approved version: null when none is approved, `{kind: card}`, `{kind: policy, rule: string}`, or `{kind: unknown}` for approval whose provenance core did not supply. `install_checks` is always an array of `{version: integer, error: string}` records for pending versions whose last confirmation failed; a successful card raise or approval clears that version's error.
@@ -740,7 +751,9 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   then **enabled**. A newer pending request does not hide a working approved
   version. Declined/expired-only flows remain `pending_approval`; their
   individual decisions appear in details, not as new overview states.
-- `disabled`: `{by, reason}` or null. The actor kinds are `operator`, `owner`,
+- `disabled`: `{by, reason}` or null. For a flow that came with its agent from
+  another computer and doesn't run here yet, `reason` is a sentence that says
+  why and what helps. The actor kinds are `operator`, `owner`,
   `auto`, `core`, and `persona`. `persona` means the persona switch disabled
   the flow; the owning agent's own disable remains `owner` while the pair is
   off. A disable can coexist with `removed`.
@@ -1718,7 +1731,7 @@ names on each item.
   hasn't started yet, `reconcile_open`
   for an unsettled call outcome or open decision card, and `approval_open` for
   an install card still waiting for an answer (a version's approval can't
-  follow the move). The operator settles these on this computer first. A planned
+  follow the move), unless the version itself came with an earlier move. The operator settles these on this computer first. A planned
   run starts by itself within moments, unless basal is being drained: then the
   move waits until the drain ends. A planned run left behind by a flow that is
   disabled, removed, expired or unapproved doesn't count.
@@ -1759,15 +1772,38 @@ names on each item.
   cut only in that case, and answers `cut_not_ready` while it can't), and
   `import` refuses `local_advanced`. `activate` writes the flows in one transaction. A flow that was
   approved on the source arrives disabled with `disabled_by: "move"` and waits
-  until this computer approves the code locally (for an instance, the matching
-  parent version must be registered and approved here). If this computer runs
-  another version of the parent, the instance also stops waiting once
-  `flow.instance.ensure`, or `flow.instantiate` with the same values, succeeds
-  at a version approved here; it then runs that version. Basal then restores the
-  source's enable state, and the schedule's `missed` policy covers the time the
-  move took. Basal checks after activation, at startup and when local approval
-  changes; no approval lookup goes to prefrontal. Installing the flow again
-  from its agent raises a fresh card as usual. A
+  until this computer approves it. Basal then restores the source's enable state,
+  so a person's own stop stays, and the schedule's `missed` policy covers the
+  time the move took. Basal looks at the waiting flows after activation, at
+  startup, when local approval or the installed packages change, and when a
+  freeze or archive ends. No approval lookup goes to prefrontal.
+  - **A flow that the agent wrote.** Basal submits the stored script and
+    manifest as an install by the owning agent: the same checks against this
+    computer, the same approval settings, and the same card where one is
+    needed. A version for which the operator overrode the loop rule on the
+    source keeps that override, but always needs a card. Basal asks once per
+    version. A card that was declined or that ended without an answer isn't
+    followed by another one. An install of the same version by the agent before
+    anybody was asked has the same effect.
+  - **An instance of a template.** If the exact version it ran is still served
+    here, it goes on with that. Otherwise it goes on with the version that
+    `flow.instantiate` would use, if its values fit, and keeps its id, its state
+    and its end. A time in its values may have passed during the move. If a value
+    doesn't fit, or a new setting would give the instance another id, it waits.
+    `path` and `repo` values are full paths, so a file or Git watch goes on only
+    if the same path exists here within the template's bounds.
+  - **A copy of a package that core keeps** waits for its version to be approved
+    here or for the next `flow.instance.ensure`.
+  - **What couldn't be tried,** because another module gave no answer, or can't
+    be installed here, because a program or folder is missing, is tried again
+    with growing pauses of at most an hour.
+
+  The replies' `disabled.reason` says in a sentence why a flow waits. Internally
+  each has a short code: `not_checked`, `waits_for_card`, `waits_for_key`,
+  `key_missing`, `declined`, `card_ended`, `not_ready`, `cant_run_here`,
+  `settings_dont_fit`, `other_code` or `package_missing`. An open card that Basal
+  filed for a moved flow doesn't keep the agent from moving on: `release`
+  withdraws it, and the next computer asks itself. A
   moved flow still waiting after a day shows in `diagnostics.findings` as
   `moved_flows_pending`. Moved runs keep their admission order, and runs
   admitted here afterwards come after them. A flow of the agent here that the
@@ -1808,8 +1844,8 @@ names on each item.
   reply counts it as `"catalog_copy": n`, or basal logs the warning if the
   uninstall came after `import`. On a
   computer without that retained copy, `activate` writes the cut as on a move:
-  approved flows arrive disabled by `move` and wait for this computer's
-  approval. `abort` after `import` drops the staging only; the archived rows
+  approved flows arrive disabled by `move`, and Basal asks for this computer's
+  approval as after a move. `abort` after `import` drops the staging only; the archived rows
   and their mark stay exactly as they were.
 
 While an agent is frozen, changes to its flows are refused `agent_moving`

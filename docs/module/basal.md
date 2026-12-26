@@ -101,6 +101,13 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 
 **An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. If the card has expired, tell the Fonso: "Please set up that automation again." An automation from the Catalog that uses a key gets a new card by itself after a day. While its Fonso is archived, it gets one when you bring the Fonso back. If you removed that automation before, there may be no card: it can come back paused under **Flows**. Press **Resume** there to start it.
 
+**A Fonso moved to another computer, and an automation doesn't run there.** A Fonso's automations move with it, with their settings, what they stored and any pause of yours. Give them a few minutes. What happens then depends on the automation:
+
+- **One from the Catalog,** such as a reminder or a file watch, goes on by itself, also if this computer has a newer version of it. A run that fell due during the move is made up for. If the Catalog package isn't installed on this computer, install it there.
+- **One that the Fonso wrote** has to be allowed on the new computer too. If your settings allow it, it starts without a word. Otherwise you get one card. If you decline it, you aren't asked again.
+
+If one still waits, open it under **Flows**: it says why. Often something is missing on the new computer, such as a folder or a program. Put it there, and Automations tries again by itself within an hour. A file watch keeps the full path of its file, for example `/Users/ada/notes/plan.md`. If the file is somewhere else on the new computer, tell the Fonso: "Please set up that file watch again for the new place."
+
 **An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
 
 **An automation was paused without you.** That happens to one that runs far too often. Its Fonso gets a message, and you get a card to turn it on again. You can also press **Resume** under **Flows**. Find out first why it ran so often.
