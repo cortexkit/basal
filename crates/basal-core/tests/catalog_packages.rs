@@ -262,10 +262,10 @@ fn catalog_packages_match_basal_intake() {
         let review = rt.review_catalog_root(&prepared).unwrap();
         assert_eq!(review.code_hash, expected_hash);
         if flow_name == "daily-check-in" {
-            assert_eq!(ck["version"], "3.0.0");
+            assert_eq!(ck["version"], "4.0.0");
             assert_eq!(
                 hex(&review.code_hash),
-                "006e6ea82741910fd9204f1442c457114746859788c62e7501258c248515cbdb"
+                "0c07b8f5e789f1eb0ea2e7c807e0c26fa6f89c05eccf8d816800ba2e966d45dc"
             );
         }
         if !is_template {

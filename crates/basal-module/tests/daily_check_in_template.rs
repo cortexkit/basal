@@ -218,11 +218,11 @@ impl Test {
             )
             .unwrap();
         assert_eq!(package["package"], "daily-check-in");
-        assert_eq!(package["version"], 3);
+        assert_eq!(package["version"], 4);
         assert_eq!(package["new"], true);
         f.module
             .rt
-            .approve_package_fixture("daily-check-in", 3)
+            .approve_package_fixture("daily-check-in", 4)
             .unwrap();
         let instance =
             basal_core::schedule::spec::with_system_zone_for_test(Some("Europe/Berlin"), || {
