@@ -243,6 +243,17 @@ fn retention_checkpoints_a_live_run_before_reclaiming_the_finished_prefix() {
 /// of the same trigger needs one too, although it made no call.
 #[test]
 fn a_move_that_drops_finished_histories_does_not_stop_log_reclaim() {
+    reclaim_after_a_move_drops_histories(false);
+}
+
+/// Builds before this proof existed left a retried run without one. The move
+/// deletes its history, so it has to write what is missing.
+#[test]
+fn a_move_that_drops_a_history_without_end_proof_does_not_stop_log_reclaim() {
+    reclaim_after_a_move_drops_histories(true);
+}
+
+fn reclaim_after_a_move_drops_histories(retried_without_proof: bool) {
     const AGENT: &str = "agent_mover";
     let f = Fixture::new(false);
     f.install("finished", 1, json!({}));
@@ -257,6 +268,17 @@ fn a_move_that_drops_finished_histories_does_not_stop_log_reclaim() {
     let mut sealed = vec![seal(&f.rt)];
     let retry = f.rt.retrigger(&id).unwrap();
     succeed(&f, retry.run_id().unwrap());
+    if retried_without_proof {
+        let removed = store
+            .write(|tx| {
+                Ok(tx.execute(
+                    "DELETE FROM tombstones WHERE run_id=?1",
+                    [retry.run_id().unwrap()],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(removed, 1);
+    }
     sealed.push(seal(&f.rt));
     finish(&f, "after-the-retry");
     sealed.push(seal(&f.rt));

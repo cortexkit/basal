@@ -1173,11 +1173,23 @@ fn sql_error(error: rusqlite::Error) -> ActivateRefusal {
 /// Deletes the rows of the agent's old copy of `flow_id` that the incoming
 /// copy replaces. The `flows` row itself is updated in place by the caller,
 /// so rows keyed to it elsewhere (event receipts, health counters) stay.
-fn clear_old_copy(tx: &Transaction, flow_id: &str) -> Result<()> {
-    tx.execute(
-        "DELETE FROM run_history WHERE flow_id=?1 AND NOT EXISTS (SELECT 1 FROM obligations o WHERE o.run_id=run_history.run_id AND o.state<>'settled')",
-        [flow_id],
-    )?;
+fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
+    const SETTLED: &str = "FROM run_history WHERE flow_id=?1 AND NOT EXISTS
+        (SELECT 1 FROM obligations o WHERE o.run_id=run_history.run_id AND o.state<>'settled')";
+    // The run log keeps a file until each run in it has provably ended, and
+    // without its history a run needs a tombstone for that. A build that wrote
+    // none for a retried run without a write may have ended some of these.
+    let ended: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT run_id,trigger_id {SETTLED} ORDER BY admit_seq,run_id"
+        ))?;
+        stmt.query_map([flow_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (run_id, trigger_id) in &ended {
+        crate::run_retention::tombstone_trigger(tx, flow_id, trigger_id, run_id, now_ms)?;
+    }
+    tx.execute(&format!("DELETE {SETTLED}"), [flow_id])?;
     tx.execute(
         "DELETE FROM run_snapshots WHERE flow_id=?1 AND snapshot_id NOT IN (SELECT snapshot_id FROM run_history UNION SELECT snapshot_id FROM live_runs)",
         [flow_id],
@@ -1379,7 +1391,7 @@ fn write_staged(
         if own.contains(flow) && !incoming.contains(flow) {
             continue;
         }
-        clear_old_copy(tx, flow)?;
+        clear_old_copy(tx, flow, now_ms)?;
         if !incoming.contains(flow) {
             // A flow of the agent here that the incoming copy doesn't carry:
             // its versions are gone with the old copy, so it ends removed
