@@ -2,7 +2,7 @@
 use crate::{
     authorize::{self, Refusal, codes},
     manifest::{Audience, Manifest},
-    model::Run,
+    run_store_sql::LiveRun,
     runs::Lease,
     runtime::Runtime,
 };
@@ -27,11 +27,14 @@ pub(crate) struct Prepared {
 pub(crate) struct CallPreparation<'a> {
     pub(crate) rt: &'a Runtime,
     pub(crate) lease: &'a Lease,
-    pub(crate) run: &'a Run,
-    pub(crate) manifest: &'a Option<Manifest>,
-    pub(crate) input: &'a Value,
-    pub(crate) trigger: &'a Value,
-    pub(crate) tool_policies: &'a crate::classify_cost::ToolPolicies,
+    pub(crate) live: &'a LiveRun,
+    pub(crate) code_hash: &'a [u8; 32],
+    /// Absent before the first claim and once the run has ended.
+    pub(crate) deadline_at: Option<i64>,
+    /// The approved manifest of the run's version, bound to the run.
+    pub(crate) manifest: &'a Manifest,
+    /// The saved policies of the run's version. Only `Op` calls need them.
+    pub(crate) tool_policies: Option<&'a crate::classify_cost::ToolPolicies>,
     /// The run as copied under its actor; preparation itself runs without it.
     pub(crate) view: &'a crate::run_driver::PrepareView,
 }
@@ -45,12 +48,12 @@ pub(crate) fn disabled_refusal() -> Refusal {
 
 impl CallPreparation<'_> {
     fn sink_identity(&self) -> std::result::Result<basal_host::core_host::FlowIdentity, Refusal> {
-        let version = self
-            .run
-            .flow_version
-            .ok_or_else(|| Refusal::denied("core calls require an installed version"))?;
         self.rt
-            .sink_identity(&self.run.flow_id, version, &self.run.run_id)
+            .sink_identity(
+                &self.live.flow_id,
+                self.live.flow_version,
+                &self.live.run_id,
+            )
             .map_err(|error| Refusal::denied(error.to_string()))?
             .ok_or_else(|| Refusal::denied("core calls require an approved install identity"))
     }
@@ -79,7 +82,6 @@ impl CallPreparation<'_> {
                 let failed =
                     "board.read workspace audience unavailable: fleet identity read failed";
                 let remaining_ms = self
-                    .run
                     .deadline_at
                     .map(|deadline| deadline.saturating_sub(self.rt.config.clock.now_ms()))
                     .filter(|ms| *ms > 0)
@@ -145,9 +147,7 @@ impl CallPreparation<'_> {
         }
         let mut args: Value = serde_json::from_str(call.args.as_str())
             .map_err(|_| Refusal::new(codes::INVALID_ARGUMENTS, "arguments are not JSON"))?;
-        let Some(manifest) = self.manifest else {
-            return Err(Refusal::denied("the run has no approved manifest"));
-        };
+        let manifest = self.manifest;
         if matches!(
             call.kind,
             CallKind::Primitive(
@@ -157,7 +157,7 @@ impl CallPreparation<'_> {
                     | Primitive::Facts
             )
         ) && args["agent"] == "$self"
-            && let Some(agent) = self.input["agent_id"].as_str()
+            && let Some(agent) = self.live.self_input["agent_id"].as_str()
         {
             args["agent"] = Value::String(agent.to_owned());
         }
@@ -328,7 +328,11 @@ impl CallPreparation<'_> {
         if !matches!(call.kind, CallKind::OpFor { .. }) {
             let route = self
                 .rt
-                .run_route(&self.run.flow_id, self.run.flow_version, &self.run.run_id)
+                .run_route(
+                    &self.live.flow_id,
+                    Some(self.live.flow_version),
+                    &self.live.run_id,
+                )
                 .map_err(|error| Refusal::denied(error.to_string()))?;
             self.rt
                 .shared
@@ -337,8 +341,8 @@ impl CallPreparation<'_> {
                 .map_err(|refusal| {
                     if refusal.reason == basal_host::flow_refusal::RefusalReason::NoFlowScope {
                         self.rt.warn_missing_flow_scope(
-                            &self.run.flow_id,
-                            &self.run.run_id,
+                            &self.live.flow_id,
+                            &self.live.run_id,
                             &route,
                             &refusal.provider,
                             &refusal.action,
@@ -354,19 +358,17 @@ impl CallPreparation<'_> {
             CallKind::Op { module, op } => {
                 // A legacy grant's saved policy is keyed by the spelling
                 // that was approved, even when the request routes to prefrontal.
-                let policy = self
-                    .tool_policies
-                    .get(&(module.clone(), op.clone()))
-                    .or_else(|| {
+                let policy = self.tool_policies.and_then(|policies| {
+                    policies.get(&(module.clone(), op.clone())).or_else(|| {
                         if module == basal_host::core_identity::CORE_MODULE
                             && manifest.legacy_prefrontal_ops.contains(op)
                         {
-                            self.tool_policies
-                                .get(&(crate::manifest::LEGACY_PREFRONTAL.into(), op.clone()))
+                            policies.get(&(crate::manifest::LEGACY_PREFRONTAL.into(), op.clone()))
                         } else {
                             None
                         }
-                    });
+                    })
+                });
                 match policy {
                     Some(crate::classify_cost::ToolPolicy::Classify) => true,
                     Some(
@@ -495,12 +497,8 @@ impl CallPreparation<'_> {
                         "distinct target limit reached",
                     ));
                 }
-                let version = self
-                    .run
-                    .flow_version
-                    .ok_or_else(|| Refusal::denied("target calls require an installed version"))?;
+                let version = self.live.flow_version;
                 let expires_at_ms = self
-                    .run
                     .deadline_at
                     .ok_or_else(|| Refusal::denied("target calls require a run deadline"))?;
                 let request = JsonText::new(serde_json::json!({"agent":agent,"version":version,"expires_at_ms":expires_at_ms,"args":args.get("args").unwrap_or(&Value::Null)}).to_string())
@@ -583,23 +581,20 @@ impl CallPreparation<'_> {
             CallKind::Primitive(
                 p @ (Primitive::SinkDigest | Primitive::SinkStatus | Primitive::Facts),
             ) => {
-                let version = self
-                    .run
-                    .flow_version
-                    .ok_or_else(|| Refusal::denied("core calls require an installed version"))?;
-                let due_at = match self.trigger.get("due").and_then(Value::as_str) {
+                let version = self.live.flow_version;
+                let due_at = match self.live.trigger.get("due").and_then(Value::as_str) {
                     Some(due) => due
                         .parse::<jiff::Timestamp>()
                         .map_err(|_| {
                             Refusal::new(codes::INVALID_ARGUMENTS, "invalid schedule due time")
                         })?
                         .as_millisecond(),
-                    None => self.run.admitted_at,
+                    None => self.live.admitted_at,
                 };
                 // Store the entire core request with the intent so a restart
                 // reuses its timestamps instead of sampling a new clock.
                 let mut value = if *p == Primitive::Facts {
-                    basal_host::core_host::facts_intent(&args, &self.run.flow_id, version)
+                    basal_host::core_host::facts_intent(&args, &self.live.flow_id, version)
                 } else {
                     basal_host::core_host::intent(
                         *p,
@@ -640,8 +635,7 @@ impl CallPreparation<'_> {
                 let grant = authorize::builtin_grant(manifest, *p, &args)?;
                 let mut envelope = basal_host::builtins::envelope(&args, &grant);
                 if *p == Primitive::NetFetch && args["options"].get("secret").is_some() {
-                    envelope["flow_code_hash"] =
-                        serde_json::json!(crate::ids::hex(&self.run.code_hash));
+                    envelope["flow_code_hash"] = serde_json::json!(crate::ids::hex(self.code_hash));
                     envelope["credential"] =
                         serde_json::json!({"name":args["options"]["secret"],"value":"[secret]"});
                 }

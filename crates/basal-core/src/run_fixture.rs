@@ -374,6 +374,7 @@ impl Runtime {
             config: self.config.clone(),
             acknowledgements: Default::default(),
             audit_actor: None,
+            pinned: Default::default(),
         };
         crate::run_driver::Services::prepare(&services, &live, call, &view)
     }
@@ -447,6 +448,7 @@ impl Runtime {
             config: self.config.clone(),
             acknowledgements: Default::default(),
             audit_actor: None,
+            pinned: Default::default(),
         });
         let mut terminal = crate::run_driver::Terminal::new(
             live,

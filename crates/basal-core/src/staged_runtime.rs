@@ -32,16 +32,57 @@ use basal_proto::{
     ActivationRequest, CallKind, HostCall, JsonText, Primitive, Profile, Settlement,
 };
 use rusqlite::{OptionalExtension, params};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 struct Services {
     shared: Weak<Shared>,
     config: Arc<Config>,
     acknowledgements: Mutex<std::collections::HashMap<(String, u64), CallRequest>>,
     audit_actor: Option<String>,
+    /// Set by the first call that is prepared here. Each activation has its own
+    /// `Services`, so this lives no longer than the activation.
+    pinned: Mutex<Option<Arc<Pinned>>>,
+}
+
+/// What a run's calls are prepared from that can't change while the run lives:
+/// it belongs to the version the run was admitted with. Everything that can
+/// change, such as removal, revocation, the off switch, a provider's readiness
+/// and the project folders, is read again for each call.
+struct Pinned {
+    run_id: String,
+    code_hash: [u8; 32],
+    /// The approved manifest with `$self` bound to the run's agent. A template
+    /// still has its placeholders here: each call binds them in its own copy,
+    /// because the folders it may use depend on the current projects.
+    manifest: Manifest,
+    /// Read by the first module operation; other calls don't need them.
+    policies: OnceLock<crate::classify_cost::ToolPolicies>,
 }
 
 impl Services {
+    fn pinned(&self, rt: &Runtime, live: &LiveRun) -> Result<Arc<Pinned>> {
+        let slot = || self.pinned.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pinned) = slot().as_ref().filter(|p| p.run_id == live.run_id) {
+            return Ok(pinned.clone());
+        }
+        let (code_hash, manifest) = rt
+            .store()
+            .read(|c| crate::run_readers::pinned_manifest(c, &live.run_id))?;
+        let mut manifest =
+            Manifest::parse_stored(&manifest).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        if let Some(agent) = live.self_input["agent_id"].as_str() {
+            crate::authorize::resolve_self(&mut manifest, agent);
+        }
+        let pinned = Arc::new(Pinned {
+            run_id: live.run_id.clone(),
+            code_hash,
+            manifest,
+            policies: OnceLock::new(),
+        });
+        *slot() = Some(pinned.clone());
+        Ok(pinned)
+    }
+
     fn readiness_grace(
         &self,
         rt: &Runtime,
@@ -456,24 +497,28 @@ impl run_driver::Services for Services {
                 "run_limit: the run reached its call or replay-size limit".into(),
             ));
         }
-        let run = rt.store().read(|c| {
-            crate::run_readers::load_live(c, &live.run_id, &view.reader, &rt.config.owner)
-        })?;
-        let mut manifest =
-            Manifest::parse_stored(&run.manifest).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        if let Some(agent) = live.self_input["agent_id"].as_str() {
-            crate::authorize::resolve_self(&mut manifest, agent);
-        }
+        let pinned = self.pinned(&rt, live)?;
+        // A run that was closed meanwhile has no deadline to give to a call.
+        let deadline_at = if rt
+            .store()
+            .read(|c| crate::run_readers::ended(c, &live.run_id))?
+        {
+            None
+        } else {
+            view.deadline_at
+        };
+        let mut manifest = &pinned.manifest;
+        let bound;
         let mut lost_folders = Vec::new();
         if manifest.params.is_some() {
             let mut guards: Vec<basal_host::builtins::TemplateRoot> =
                 serde_json::from_value(live.grant_guards.clone())
                     .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-            if crate::project_folders::bounds_call(&manifest, &call.kind) {
+            if crate::project_folders::bounds_call(manifest, &call.kind) {
                 match rt.recent_project_folders() {
                     Ok(folders) => {
                         lost_folders =
-                            crate::project_folders::narrow(&manifest, &mut guards, &folders);
+                            crate::project_folders::narrow(manifest, &mut guards, &folders);
                     }
                     // Not knowing the projects is no reason to refuse the path
                     // or to fail the run: wait as for an unregistered scope.
@@ -507,7 +552,10 @@ impl run_driver::Services for Services {
                     }
                 }
             }
-            crate::templates::effective_instance(&mut manifest, &live.params_input, &guards);
+            let mut effective = manifest.clone();
+            crate::templates::effective_instance(&mut effective, &live.params_input, &guards);
+            bound = effective;
+            manifest = &bound;
         }
         let effective_call = if let CallKind::Op { module, op } | CallKind::OpFor { module, op } =
             &call.kind
@@ -533,23 +581,25 @@ impl run_driver::Services for Services {
             None
         };
         let effective_call = effective_call.as_ref().unwrap_or(call);
-        let policies = rt
-            .store()
-            .read(|c| crate::classify_cost::load(c, &live.flow_id, live.flow_version))?;
+        if matches!(call.kind, CallKind::Op { .. }) && pinned.policies.get().is_none() {
+            let policies = rt
+                .store()
+                .read(|c| crate::classify_cost::load(c, &live.flow_id, live.flow_version))?;
+            let _ = pinned.policies.set(policies);
+        }
         let lease = Lease {
             run_id: live.run_id.clone(),
             generation: view.generation,
             owner: rt.config.owner.clone(),
         };
-        let approved = Some(manifest);
         let preparation = CallPreparation {
             rt: &rt,
             lease: &lease,
-            run: &run,
-            manifest: &approved,
-            input: &live.self_input,
-            trigger: &live.trigger,
-            tool_policies: &policies,
+            live,
+            code_hash: &pinned.code_hash,
+            deadline_at,
+            manifest,
+            tool_policies: pinned.policies.get(),
             view,
         }
         .prepare(effective_call);
@@ -1268,6 +1318,7 @@ impl Runtime {
             config: self.config.clone(),
             acknowledgements: Default::default(),
             audit_actor: None,
+            pinned: Default::default(),
         });
         self.shared
             .staged_hosts
@@ -1289,6 +1340,7 @@ impl Runtime {
                 config: self.config.clone(),
                 acknowledgements: Default::default(),
                 audit_actor: None,
+                pinned: Default::default(),
             }),
             self.shared.hooks.clone(),
             budgets,
@@ -1507,6 +1559,7 @@ impl Runtime {
                                 config: self.config.clone(),
                                 acknowledgements: Default::default(),
                                 audit_actor: None,
+                                pinned: Default::default(),
                             }),
                         );
                         terminal.error_kind = match cause {
@@ -1589,6 +1642,7 @@ impl Runtime {
                             config: self.config.clone(),
                             acknowledgements: Default::default(),
                             audit_actor: None,
+                            pinned: Default::default(),
                         }),
                     );
                     terminal.error_kind = Some(kind.clone());
@@ -1617,6 +1671,7 @@ impl Runtime {
                     config: self.config.clone(),
                     acknowledgements: Default::default(),
                     audit_actor: None,
+                    pinned: Default::default(),
                 }),
                 self.config.activation_deadline,
             );
@@ -1905,6 +1960,7 @@ impl Runtime {
             config: self.config.clone(),
             acknowledgements: Default::default(),
             audit_actor: audit_actor.map(str::to_owned),
+            pinned: Default::default(),
         });
         let mut terminal = Terminal::with_record_budgets(
             live,

@@ -21,6 +21,9 @@ mod transport;
 #[path = "staged_reclamation_tests.rs"]
 mod reclamation;
 
+#[path = "staged_preparation_tests.rs"]
+mod preparation;
+
 #[path = "staged_readiness_tests.rs"]
 mod readiness;
 
@@ -818,6 +821,7 @@ fn owner_lost_worker_is_reaped_before_close_can_drain() {
                 config: rt.config.clone(),
                 acknowledgements: Default::default(),
                 audit_actor: None,
+                pinned: Default::default(),
             };
             stopped.send(services.stop_worker(&id)).unwrap();
         })

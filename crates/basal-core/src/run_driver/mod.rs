@@ -120,7 +120,8 @@ pub struct PrepareView {
     pub overlay: BTreeMap<String, Option<String>>,
     /// Target agents of earlier `OpFor` calls; filled only when preparing one.
     pub op_for_targets: BTreeSet<String>,
-    pub(crate) reader: crate::run_readers::LiveFields,
+    /// When the run's time is up, if it has been claimed.
+    pub deadline_at: Option<i64>,
 }
 
 impl PrepareView {
@@ -136,7 +137,7 @@ impl PrepareView {
             } else {
                 BTreeSet::new()
             },
-            reader: crate::run_readers::LiveFields::of(state, true),
+            deadline_at: state.claim.as_ref().map(|claim| claim.deadline_at),
         }
     }
 }

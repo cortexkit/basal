@@ -143,8 +143,7 @@ fn live_runs(
 }
 
 /// The fields of a reader's [`Run`] that come from the live actor state,
-/// copied under the actor. Building them reads the state without copying its
-/// calls, so host preparation can load its run without a whole-state copy.
+/// copied under the actor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveFields {
     fingerprint: Option<String>,
@@ -194,14 +193,31 @@ pub(crate) fn load(
     )
 }
 
-/// [`load`] for a caller that copied the live fields under the actor.
-pub(crate) fn load_live(
-    conn: &Connection,
-    id: &str,
-    fields: &LiveFields,
-    owner: &str,
-) -> Result<Run> {
-    load_with(conn, id, Some(fields.clone()), true, owner)
+/// The code hash and the manifest that a run was admitted with. Neither ever
+/// changes, so a caller may keep them for as long as it handles the run.
+pub(crate) fn pinned_manifest(conn: &Connection, id: &str) -> Result<([u8; 32], String)> {
+    let identity = sql::identity(conn, id)?.ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
+    let manifest = conn.query_row(
+        "SELECT manifest FROM run_snapshots WHERE snapshot_id=?1",
+        [identity.snapshot_id],
+        |r| r.get(0),
+    )?;
+    Ok((identity.code_hash, manifest))
+}
+
+/// Whether a run has ended, for a caller that copied its live fields under the
+/// actor before this read. A run without a live or a finished row is an error.
+pub(crate) fn ended(conn: &Connection, id: &str) -> Result<bool> {
+    let (finished, live): (bool, bool) = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM run_history WHERE run_id=?1),
+                    EXISTS(SELECT 1 FROM live_runs WHERE run_id=?1)",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if !finished && !live {
+        return Err(CoreError::NoSuchRun(id.into()));
+    }
+    Ok(finished)
 }
 
 fn load_with(
