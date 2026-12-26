@@ -1823,6 +1823,35 @@ fn target_core_refusals_are_typed_unsent_without_retry_or_health_penalty() {
 }
 
 #[test]
+fn a_target_record_refused_for_its_number_is_asked_for_once_more() {
+    let regressed = || {
+        Err(basal_host::transport::refusal(
+            subc_protocol::ErrorBody::new("scope_epoch_regressed", "a higher one is live"),
+        ))
+    };
+    for (refusals, result, sends) in [
+        (1, "sent", 1),
+        // The third refusal is never fetched.
+        (3, "scope_epoch_regressed", 0),
+    ] {
+        let f = target_fixture(
+            &format!("target-number-{refusals}"),
+            "try { await ops.call('mock','send',{}, {for:'Alice'}); return 'sent'; } catch(e) { return e.data.code; }",
+        );
+        f.wire
+            .target_answers
+            .lock()
+            .unwrap()
+            .extend((0..refusals).map(|_| regressed()));
+        let run = f.admit("one");
+        f.activate(&run);
+        assert_eq!(run_result(&f, &run), json!(result));
+        assert_eq!(f.sends(), sends);
+        assert_eq!(f.wire.target_asks.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
 fn provider_delegation_unsupported_is_typed_unsent_without_retry_or_health_penalty() {
     let f = target_fixture(
         "provider-delegation",

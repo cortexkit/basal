@@ -8,7 +8,8 @@ use basal_host::{
     transport::{Transport, WireError},
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordOutcome};
+use subc_protocol::error_codes::SCOPE_EPOCH_REGRESSED;
+use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordOutcome, ScopeRecordResult};
 
 use super::source::{self, Candidate};
 use crate::{CoreError, Result, Runtime};
@@ -105,11 +106,23 @@ impl StoreStamp {
     }
 }
 
-pub(super) fn epoch(conn: &Connection) -> Result<u64> {
+/// Takes the number of a new access record. The daemon remembers the highest
+/// number of each record for as long as it runs and refuses a lower one. With
+/// the time of day as `floor`, numbers go on rising after an older copy of
+/// this store, with an older counter, was put back.
+pub(super) fn epoch(conn: &Connection, floor: i64) -> Result<u64> {
     Ok(conn.query_row(
-        "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='flow_scope_epoch' RETURNING CAST(value AS INTEGER)",
-        [], |row| crate::store::read_unsigned(row, 0),
+        "UPDATE meta SET value=MAX(CAST(value AS INTEGER)+1,?1) WHERE key='flow_scope_epoch' RETURNING CAST(value AS INTEGER)",
+        [floor], |row| crate::store::read_unsigned(row, 0),
     )?)
+}
+
+/// Opens a flow's own access record under a new number.
+fn open_head(tx: &Connection, reference: &str, source: &Candidate, floor: i64) -> Result<u64> {
+    let epoch = epoch(tx, floor)?;
+    tx.execute("INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![reference,crate::store::sqlite_integer(epoch)?,source.flow,source.version,source.install,crate::store::sqlite_integer(source.incarnation)?])?;
+    Ok(epoch)
 }
 
 fn scope_issue(
@@ -124,6 +137,12 @@ fn scope_issue(
         version: candidate.map(|c| c.version),
     }
 }
+
+/// How far to go on after the daemon refused a number as too low. The time of
+/// day is already the floor, so the daemon's number is from a time when the
+/// clock was ahead. A year is more than such a clock is off, and leaves room
+/// for many thousand refusals below 2^53, the limit for numbers in JSON.
+const SKIP_AHEAD_MS: i64 = 366 * 24 * 60 * 60 * 1000;
 
 fn publication_error(error: WireError, fallback: &str) -> ScopeIssue {
     scope_issue(
@@ -734,12 +753,7 @@ fn plan(
     for (reference, (source, scope)) in heads {
         let epoch = match retained.get(&reference) {
             Some(epoch) => *epoch,
-            None => {
-                let epoch = epoch(tx)?;
-                tx.execute("INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation) VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![reference,crate::store::sqlite_integer(epoch)?,source.flow,source.version,source.install,crate::store::sqlite_integer(source.incarnation)?])?;
-                epoch
-            }
+            None => open_head(tx, &reference, &source, now)?,
         };
         desired.push(Head {
             source,
@@ -797,6 +811,46 @@ impl ScopePublisher {
                 rt.configure_route(&published.route, None);
             }
         }
+        let outdated = self.apply_results(rt, plan, results)?;
+        if outdated.is_empty() {
+            return Ok(());
+        }
+        // Send these again once, under higher numbers. If the daemon refuses
+        // them again, the next pass comes after the usual delay.
+        let records = renumber(rt, plan, &outdated).map_err(store_unavailable)?;
+        let session = ScopeSession {
+            synced: true,
+            ..session
+        };
+        let results = transport
+            .publish_flow_scopes(session, records, Vec::new())
+            .map_err(|error| publication_error(error, "scope_publish_failed"))?;
+        let refused = self.apply_results(rt, plan, results)?;
+        plan.issues.extend(
+            plan.heads
+                .iter()
+                .filter(|head| refused.contains(&head.record.scope_ref))
+                .map(|head| {
+                    let issue = scope_issue(
+                        SCOPE_EPOCH_REGRESSED,
+                        "The daemon still holds a higher number for this scope record.",
+                        Some(&head.source),
+                    );
+                    (issue, head.source.required)
+                }),
+        );
+        Ok(())
+    }
+
+    /// Installs the accepted records. Returns the refs of those that the
+    /// daemon refused because it knows a higher number for them.
+    fn apply_results(
+        &mut self,
+        rt: &Runtime,
+        plan: &mut Plan,
+        results: Vec<ScopeRecordResult>,
+    ) -> std::result::Result<BTreeSet<String>, ScopeIssue> {
+        let mut outdated = BTreeSet::new();
         for result in results {
             let Some(head) = plan.heads.iter().find(|head| {
                 head.record.scope_ref == result.scope_ref
@@ -814,11 +868,15 @@ impl ScopePublisher {
                     Some(&head.source),
                 );
                 tracing::warn!(issue=?issue, "flow scope record refused");
+                self.published.remove(&result.scope_ref);
+                rt.configure_route(&head.source.route_key(), None);
+                if issue.code == SCOPE_EPOCH_REGRESSED {
+                    outdated.insert(result.scope_ref);
+                    continue;
+                }
                 let authority_missing = issue.code == "scope_attribute_not_permitted";
                 plan.issues
                     .push((issue, head.source.required || authority_missing));
-                self.published.remove(&result.scope_ref);
-                rt.configure_route(&head.source.route_key(), None);
                 continue;
             }
             let now = rt.config.clock.now_ms();
@@ -867,8 +925,32 @@ impl ScopePublisher {
         // Runs may wait for these records. This wakes the engine's loops only;
         // the publisher sleeps on a bell of its own.
         rt.shared.signal.bump();
-        Ok(())
+        Ok(outdated)
     }
+}
+
+/// Ends the records that the daemon holds a higher number for and opens new
+/// ones in their place. The daemon never took the old ones, so it needs no
+/// notice of their end.
+fn renumber(rt: &Runtime, plan: &mut Plan, refs: &BTreeSet<String>) -> Result<Vec<ScopeRecord>> {
+    rt.store().write(|tx| {
+        let now = rt.config.clock.now_ms();
+        let mut records = Vec::new();
+        for head in &mut plan.heads {
+            if !refs.contains(&head.record.scope_ref) {
+                continue;
+            }
+            let refused = crate::store::sqlite_integer(head.record.scope_epoch)?;
+            tx.execute(
+                "UPDATE flow_scope_sessions SET ended_at_ms=?3,end_sent=1 WHERE ref=?1 AND epoch=?2",
+                params![head.record.scope_ref, refused, now],
+            )?;
+            let floor = refused.saturating_add(SKIP_AHEAD_MS);
+            head.record.scope_epoch = open_head(tx, &head.record.scope_ref, &head.source, floor)?;
+            records.push(head.record.clone());
+        }
+        Ok(records)
+    })
 }
 
 pub(super) fn reusable_target(

@@ -33,6 +33,7 @@ use basal_host::{
     transport::{Transport, WireError},
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -65,6 +66,9 @@ struct ScopeDaemon {
     synced: AtomicBool,
     connection: AtomicU64,
     refused_flow: Mutex<Option<String>>,
+    /// The highest epoch taken for each ref. It outlives connections, as in
+    /// the real daemon.
+    epochs: Mutex<BTreeMap<String, u64>>,
     sent: Mutex<Vec<Published>>,
     routes: Mutex<ScopedRoutes<u64>>,
     event_fetches: Mutex<Vec<(String, Value)>>,
@@ -91,6 +95,7 @@ impl ScopeDaemon {
             synced: false.into(),
             connection: 1.into(),
             refused_flow: Default::default(),
+            epochs: Default::default(),
             sent: Default::default(),
             routes: Default::default(),
             event_fetches: Default::default(),
@@ -182,6 +187,16 @@ impl Transport for ScopeDaemon {
             let failed = refused.is_some() && refused.as_ref() == record.attributes.flow_id.as_ref();
             let mut reply = json!({"ref":record.scope_ref,"scope_epoch":record.scope_epoch,"outcome":"created","version":1});
             if failed { reply["outcome"] = json!("refused"); reply["code"] = json!("test_record_refused"); }
+            else {
+                let mut epochs = self.epochs.lock().unwrap();
+                let highest = epochs.entry(record.scope_ref.clone()).or_default();
+                if record.scope_epoch < *highest {
+                    reply["outcome"] = json!("refused");
+                    reply["code"] = json!("scope_epoch_regressed");
+                } else {
+                    *highest = record.scope_epoch;
+                }
+            }
             serde_json::from_value(reply).unwrap()
         }).collect();
         self.sent.lock().unwrap().push(Published {
@@ -570,6 +585,83 @@ fn scope_publisher_reports_target_expiry_and_unsent_ends_with_unchanged_heads() 
         daemon.sent.lock().unwrap()[2].ends,
         [ScopeEnd::new("target", 100)]
     );
+}
+
+/// Puts the record counter back to a value from before every record, as an
+/// older copy of the store does.
+fn restore_epoch_counter(rt: &Runtime) {
+    rt.store()
+        .write(|tx| {
+            tx.execute("UPDATE meta SET value=0 WHERE key='flow_scope_epoch'", [])?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn access_record_numbers_go_on_rising_after_an_older_store_was_put_back() {
+    let mut fixture = TestRuntime::new();
+    let clock = crate::Clock::manual(1_800_000_000_000);
+    Arc::make_mut(&mut fixture.rt.config).clock = clock.clone();
+    let rt = &fixture.rt;
+    for flow in ["one", "two"] {
+        seed(rt, flow, "{}", true);
+    }
+    let daemon = ScopeDaemon::new(rt);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+
+    clock.advance(1_000);
+    restore_epoch_counter(rt);
+    daemon.connection.fetch_add(1, Ordering::SeqCst);
+    daemon.synced.store(false, Ordering::SeqCst);
+    assert!(!ScopePublisher::default().reconcile(rt, daemon.as_ref()));
+    assert!(rt.flow_scope_issues().is_empty());
+    let sent = daemon.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2, "no record was refused");
+    let epochs: std::collections::BTreeSet<_> =
+        sent[1].records.iter().map(|r| r.scope_epoch).collect();
+    assert_eq!(epochs, [1_800_000_001_000, 1_800_000_001_001].into());
+}
+
+#[test]
+fn an_access_record_refused_for_its_number_is_sent_again_once_with_a_higher_one() {
+    let mut fixture = TestRuntime::new();
+    let clock = crate::Clock::manual(1_800_000_000_000);
+    Arc::make_mut(&mut fixture.rt.config).clock = clock.clone();
+    let rt = &fixture.rt;
+    seed(rt, "one", "{}", true);
+    let daemon = ScopeDaemon::new(rt);
+    assert!(!ScopePublisher::default().reconcile(rt, daemon.as_ref()));
+
+    // The first record was numbered while the clock was an hour ahead.
+    clock.advance(-3_600_000);
+    restore_epoch_counter(rt);
+    daemon.connection.fetch_add(1, Ordering::SeqCst);
+    daemon.synced.store(false, Ordering::SeqCst);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert!(rt.flow_scope_issues().is_empty());
+    assert!(
+        rt.shared
+            .flow_head_slots
+            .lock()
+            .unwrap()
+            .contains(&basal_host::flow_scope::flow_route_key("one", 1))
+    );
+    assert_eq!(daemon.sent.lock().unwrap().len(), 3);
+    // The record in force is the accepted one, so nothing is left to do.
+    assert!(!publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(daemon.sent.lock().unwrap().len(), 3);
+
+    // A daemon that goes on refusing is asked twice in a pass, not more.
+    for highest in daemon.epochs.lock().unwrap().values_mut() {
+        *highest = u64::MAX;
+    }
+    daemon.connection.fetch_add(1, Ordering::SeqCst);
+    daemon.synced.store(false, Ordering::SeqCst);
+    assert!(publisher.reconcile(rt, daemon.as_ref()));
+    assert_eq!(daemon.sent.lock().unwrap().len(), 5);
 }
 
 #[test]
