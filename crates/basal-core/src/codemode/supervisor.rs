@@ -174,6 +174,8 @@ struct Shared {
     holds: Mutex<BTreeMap<String, BTreeMap<u64, Hold>>>,
     terminal_changed: (Mutex<u64>, Condvar),
     terminal_hook: Mutex<Option<Arc<TerminalHook>>>,
+    #[cfg(test)]
+    before_terminal_sleep: Mutex<Option<ProgramWaitHook>>,
     /// Set once a driver holds a finished program's value.
     #[cfg(any(test, feature = "test-support"))]
     value_held: AtomicBool,
@@ -265,7 +267,10 @@ impl Drop for StartingWorker {
 #[derive(Clone)]
 pub struct Supervisor(Arc<Shared>);
 
-pub type TerminalHook = dyn Fn(&str, Value) -> Result<()> + Send + Sync;
+pub type TerminalHook = dyn Fn(&str) -> Result<()> + Send + Sync;
+
+#[cfg(test)]
+type ProgramWaitHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// A test's callback for a driver about to block; see [`Parked`].
 #[cfg(test)]
@@ -339,6 +344,8 @@ impl Supervisor {
             holds: Mutex::new(BTreeMap::new()),
             terminal_changed: (Mutex::new(0), Condvar::new()),
             terminal_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_terminal_sleep: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             value_held: AtomicBool::new(false),
             #[cfg(test)]
@@ -580,6 +587,7 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
+    /// Notify the hook of a run's durable end without assembling its result.
     pub fn on_terminal(&self, hook: Arc<TerminalHook>) {
         *self.0.terminal_hook.lock().unwrap() = Some(hook);
     }
@@ -587,14 +595,12 @@ impl Supervisor {
     pub fn result_for(store: &Store, clock: &Clock, id: &str) -> Result<Option<Value>> {
         store.read(|conn| {
             let Lookup::Found(run) = store::lookup(conn, id)? else { return Ok(None) };
-            let calls = store::calls(conn, id)?.into_iter().map(|call| -> Result<Value> {
-                let mut value = json!({"tool": call.tool, "outcome": call.outcome.as_str()});
-                let waited: bool = conn.query_row("SELECT waited_on_person FROM codemode_calls WHERE run_id=?1 AND position=?2",rusqlite::params![id,crate::store::sqlite_integer(call.position)?],|row| row.get(0))?;
-                value["waited_on_person"] = waited.into();
+            let calls = store::calls(conn, id)?.into_iter().map(|call| {
+                let mut value = json!({"tool": call.tool, "outcome": call.outcome.as_str(), "waited_on_person": call.waited_on_person});
                 if let Some(code) = call.code { value["code"] = code.into(); }
                 if let Some(duration) = call.duration_ms { value["duration_ms"] = duration.into(); }
-                Ok(value)
-            }).collect::<Result<Vec<_>>>()?;
+                value
+            }).collect::<Vec<_>>();
             let mut value = json!({
                 "status": run.status.as_str(), "output": run.output, "calls": calls,
                 "warnings": parse(&run.warnings)?, "catalog_digest": run.catalog_digest,
@@ -633,24 +639,45 @@ impl Supervisor {
         })
     }
 
+    /// Only assemble a result after the durable run row says it has ended.
+    pub fn terminal_result(&self, id: &str) -> Result<Option<Value>> {
+        if self.0.store.read(|conn| store::has_ended(conn, id))? {
+            Ok(self
+                .result(id)?
+                .filter(|result| result["status"] != "running"))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Sleep on terminal commits, not a polling loop. A caller may leave a
     /// keyed run alive after its foreground wait and collect the late result.
     pub fn wait(&self, id: &str, timeout: Duration) -> Result<Option<Value>> {
         let (generation, changed) = &self.0.terminal_changed;
-        let mut generation = generation.lock().unwrap();
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if let Some(result) = self.result(id)?
-                && result["status"] != "running"
-            {
+            // Snapshot before reading SQLite so an end during the read cannot
+            // be missed. Never hold the signal lock while reading the store.
+            let seen = *generation.lock().unwrap();
+            if let Some(result) = self.terminal_result(id)? {
                 return Ok(Some(result));
             }
+            #[cfg(test)]
+            {
+                let hook = self.0.before_terminal_sleep.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(id);
+                }
+            }
+            let current = generation.lock().unwrap();
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let (next, expired) = changed.wait_timeout(generation, remaining).unwrap();
-            generation = next;
+            if *current != seen {
+                continue;
+            }
+            let (_current, expired) = changed.wait_timeout(current, remaining).unwrap();
             if expired.timed_out() {
                 return Ok(None);
             }
@@ -3216,12 +3243,7 @@ fn store_end(
     // Clone the hook out of its lock before calling it, so no other run waits
     // for this one's hook.
     let hook = shared.terminal_hook.lock().unwrap().clone();
-    let hook_result = if let Some(hook) = hook {
-        Supervisor::result_for(&shared.store, &shared.clock, id)?
-            .map_or(Ok(()), |result| hook(id, result))
-    } else {
-        Ok(())
-    };
+    let hook_result = hook.map_or(Ok(()), |hook| hook(id));
     let (generation, changed) = &shared.terminal_changed;
     *generation.lock().unwrap() += 1;
     changed.notify_all();

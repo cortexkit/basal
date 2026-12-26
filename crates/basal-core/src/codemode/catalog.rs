@@ -130,7 +130,7 @@ pub fn compile_input_schema(schema: &Value) -> Result<InputSchema, SchemaError> 
 // options or the checks on `$ref`, `$dynamicRef` and `$schema` requires
 // changing the policy id as well.
 const COMPILER_POLICY: u8 = 1;
-const SCHEMA_CACHE_CAPACITY: usize = 256;
+const SCHEMA_CACHE_CAPACITY: usize = 1_024;
 
 type SchemaCacheEntry = ((u8, Vec<u8>), Arc<Validator>);
 
@@ -143,34 +143,56 @@ struct SchemaCache {
     misses: usize,
 }
 
+impl SchemaCache {
+    fn get(&mut self, key: &(u8, Vec<u8>)) -> Option<Arc<Validator>> {
+        let index = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(index).expect("cache entry exists");
+        let validator = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(validator)
+    }
+}
+
 fn compile_cached(schema: &Value, cache: &Mutex<SchemaCache>) -> Result<InputSchema, SchemaError> {
+    compile_cached_with(schema, cache, compile_validator)
+}
+
+fn compile_cached_with(
+    schema: &Value,
+    cache: &Mutex<SchemaCache>,
+    compile: impl FnOnce(&Value) -> Result<Validator, SchemaError>,
+) -> Result<InputSchema, SchemaError> {
     let key = (
         COMPILER_POLICY,
         serde_json::to_vec(schema).expect("JSON value serializes"),
     );
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let validator = if let Some(index) = cache.entries.iter().position(|(k, _)| *k == key) {
-        let entry = cache.entries.remove(index).expect("cache entry exists");
-        let validator = entry.1.clone();
-        cache.entries.push_back(entry);
+    let cached = {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = cache.get(&key);
         #[cfg(test)]
-        {
+        if cached.is_some() {
             cache.hits += 1;
-        }
-        validator
-    } else {
-        #[cfg(test)]
-        {
+        } else {
             cache.misses += 1;
         }
-        let validator = Arc::new(compile_validator(schema)?);
-        if cache.entries.len() == SCHEMA_CACHE_CAPACITY {
-            cache.entries.pop_front();
-        }
-        cache.entries.push_back((key, validator.clone()));
-        validator
+        cached
     };
-    drop(cache);
+    let validator = if let Some(validator) = cached {
+        validator
+    } else {
+        let validator = Arc::new(compile(schema)?);
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        // Another caller may have filled the entry while compilation was in progress.
+        if let Some(existing) = cache.get(&key) {
+            existing
+        } else {
+            if cache.entries.len() == SCHEMA_CACHE_CAPACITY {
+                cache.entries.pop_front();
+            }
+            cache.entries.push_back((key, validator.clone()));
+            validator
+        }
+    };
     Ok(InputSchema {
         validator,
         source: schema.clone(),
@@ -268,10 +290,10 @@ mod tests {
             let stats = cache.lock().unwrap();
             assert_eq!((stats.hits, stats.misses), (1, 1));
         }
-        for i in 0..SCHEMA_CACHE_CAPACITY {
+        for i in 0..1_024 {
             compile_cached(&json!({"const":i}), &cache).unwrap();
         }
-        assert_eq!(cache.lock().unwrap().entries.len(), SCHEMA_CACHE_CAPACITY);
+        assert_eq!(cache.lock().unwrap().entries.len(), 1_024);
         let third = compile_cached(&schema, &cache).unwrap();
         assert!(!Arc::ptr_eq(&first.validator, &third.validator));
         for invalid in [
@@ -281,6 +303,24 @@ mod tests {
             assert!(compile_cached(&invalid, &cache).is_err());
             assert!(compile_cached(&invalid, &cache).is_err());
         }
+    }
+
+    #[test]
+    fn schema_cache_compiles_without_holding_the_lock() {
+        let cache = Mutex::new(SchemaCache::default());
+        let schema = json!({"const":1});
+        let compiled = compile_cached_with(&schema, &cache, |schema| {
+            assert!(cache.try_lock().is_ok(), "compilation locked the cache");
+            // Model a second caller finishing first while the miss compiles.
+            compile_cached(schema, &cache).unwrap();
+            compile_validator(schema)
+        })
+        .unwrap();
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+        assert!(Arc::ptr_eq(
+            &compiled.validator,
+            &compile_cached(&schema, &cache).unwrap().validator,
+        ));
     }
 
     // The oracle: canonical text written out by hand, hashed with BLAKE3
