@@ -311,8 +311,14 @@ impl Name {
 pub fn instance_title(package: &str, params: &Value) -> Option<String> {
     let package = package.strip_prefix("cortexkit--flow-").unwrap_or(package);
     let param = |name| params.get(name).and_then(Value::as_str);
-    let leaf = |name| std::path::Path::new(param(name)?).file_name()?.to_str();
-    match package {
+    // A watch can move between computers that use different path separators.
+    let leaf = |name| {
+        let path = param(name)?.trim_end_matches(['/', '\\']);
+        path.rsplit(['/', '\\'])
+            .next()
+            .filter(|part| !matches!(*part, "" | "." | ".."))
+    };
+    let title = match package {
         "remind-at" => {
             let mut title = one_line(param("note")?)?;
             if let Some((end, _)) = title.char_indices().nth(60) {
@@ -327,17 +333,28 @@ pub fn instance_title(package: &str, params: &Value) -> Option<String> {
         "watch-git" => one_line(leaf("repo")?),
         "watch-github" => {
             let repo = one_line(param("repo")?)?;
-            let kind = match param("kind")? {
-                "issue" => "issue",
-                "pr" => "PR",
-                "release" => return Some(format!("{repo} releases")),
-                _ => return None,
-            };
-            let number = params.get("number")?.as_u64().filter(|n| *n > 0)?;
-            Some(format!("{repo} {kind} #{number}"))
+            match param("kind")? {
+                "release" => Some(format!("{repo} releases")),
+                kind @ ("pr" | "issue") => {
+                    let kind = if kind == "pr" { "PR" } else { "issue" };
+                    let number = params.get("number")?.as_u64().filter(|n| *n > 0)?;
+                    Some(format!("{repo} {kind} #{number}"))
+                }
+                _ => None,
+            }
         }
         "github-ci-watch" | "github-repo-events" | "review-findings" => one_line(param("repo")?),
         _ => None,
+    }?;
+    // The title in a digest ends at 80 characters. Keep the extension or
+    // issue number so that similar watches can still be told apart.
+    let max = crate::manifest::MAX_TITLE_CHARS;
+    if title.chars().count() > max {
+        let start = title.char_indices().nth(max / 2)?.0;
+        let end = title.char_indices().rev().nth(max / 2 - 2)?.0;
+        Some(format!("{}{ELLIPSIS}{}", &title[..start], &title[end..]))
+    } else {
+        Some(title)
     }
 }
 

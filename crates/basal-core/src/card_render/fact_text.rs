@@ -82,7 +82,11 @@ fn agents_of(value: &Value, names: &AgentNames) -> Vec<String> {
 }
 
 /// `sinks`: who receives the flow's digests and whether a digest may wake them.
-pub(super) fn digests(sinks: Option<&Value>, names: &AgentNames) -> Option<String> {
+pub(super) fn digests(
+    sinks: Option<&Value>,
+    names: &AgentNames,
+    works_for: Option<&Value>,
+) -> Option<String> {
     let lines = sinks?
         .as_array()?
         .iter()
@@ -92,7 +96,11 @@ pub(super) fn digests(sinks: Option<&Value>, names: &AgentNames) -> Option<Strin
                 .any(|kind| sink["kind"] == *kind)
         })
         .map(|sink| {
-            let who = named(&sink["agent"], names);
+            let who = match works_for.filter(|_| sink["agent"] == "$audience") {
+                Some(target) if target["kind"] == "agent" => named(&target["id"], names),
+                Some(_) => "One of these Fonsos, chosen each time".into(),
+                None => named(&sink["agent"], names),
+            };
             let delivery = match sink["digest_max"].as_str() {
                 Some("wake") => "may wake it".to_string(),
                 Some("piggyback") => "delivered with its next turn".to_string(),

@@ -765,6 +765,12 @@ fn instance_titles_use_only_the_known_bound_fields() {
             None
         );
     }
+    let moved = format!(r"C:\private\{}.log", "界".repeat(100));
+    let title = instance_title("watch-file", &json!({"path":moved})).unwrap();
+    assert_eq!(
+        title,
+        format!("{}…{}.log", "界".repeat(40), "界".repeat(35))
+    );
     for (package, params, title) in [
         (
             "watch-file",

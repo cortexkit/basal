@@ -473,6 +473,17 @@ fn filed_install_requests_say_for_whom_a_flow_works_and_name_its_recipients() {
         install(&f, caller, &flow, SCRIPT);
         let request = wire.take_request();
         assert_eq!(fact(&request, "Works for"), works_for, "{name}");
+        if let Some(target) = works_for {
+            let who = if target == AGENT_NAME {
+                AGENT_NAME
+            } else {
+                "One of these Fonsos, chosen each time"
+            };
+            assert_eq!(
+                fact(&request, "Sends digests to").unwrap(),
+                format!("{who}, delivered with its next turn")
+            );
+        }
         let notified = notifies(&request);
         assert!(notified.contains(&recipient), "{name}: {notified:?}");
         assert_eq!(

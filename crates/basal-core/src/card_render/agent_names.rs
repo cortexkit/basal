@@ -24,12 +24,13 @@ struct Name {
 
 /// How the card's own phrases begin that stand where a name can stand, such as
 /// "this Fonso" for `$self`.
-const PHRASES: [&str; 6] = [
+const PHRASES: [&str; 7] = [
     "$",
     "this fonso",
     "a fonso",
     "any fonso",
     "every fonso",
+    "one of these fonsos",
     "the room",
 ];
 const WHOLE_PHRASES: [&str; 2] = ["you", "its owner"];

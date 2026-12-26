@@ -136,7 +136,11 @@ pub(super) fn manifest_facts(
     push(
         &mut facts,
         "Sends digests to",
-        fact_text::digests(raw.get("sinks"), names),
+        fact_text::digests(
+            raw.get("sinks"),
+            names,
+            raw.get("audience").filter(|_| ordinary_flow),
+        ),
     );
     for sink in raw["sinks"].as_array().into_iter().flatten() {
         if sink["kind"] == "notice" {
