@@ -240,8 +240,9 @@ the bare fetch key. Basal refuses a missing header or mismatched transport id
 as malformed; it never fetches using the suffixed transport id. An event that
 belongs to several projects is announced once for each, with the same subject,
 body, digest and `event_key` header but another `project` header. The further
-notices have the ids `<event_key>.v2.<project>` and, in version 1,
-`<event_key>.<project>`. A flow that accepts more than one of them runs once. The v2 digest
+notices have the ids `<event_key>.v2.<project>`. A flow that accepts more than one of
+them runs once. Version 1 is announced for one project only, so a trigger that filters
+by `project` needs version 2. The v2 digest
 covers exactly the stored JCS body string, which `events_get` returns unchanged.
 An old row without a v2 envelope fails a v2 fetch as `event_not_visible`, with
 no fallback to v1.
