@@ -72,6 +72,7 @@ pub struct Module {
     pub(crate) flow_calls: crate::key_lock::KeyLocks,
     pub(crate) install_filer: Arc<crate::ops::InstallFiler>,
     catalog_card_worker: Mutex<Option<crate::catalog_card_worker::Worker>>,
+    moved_flow_worker: Mutex<Option<crate::ops::moved_flows::Worker>>,
     pub(crate) install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
     pub engine: Engine,
     pub dry: Arc<DryRunner>,
@@ -302,12 +303,16 @@ impl Module {
             runtime_config,
             metrics.clone(),
         ));
+        let install_settings =
+            Arc::<basal_host::install_settings::DaemonInstallSettings>::default();
         let install_filer = Arc::new(crate::ops::InstallFiler {
             rt: rt.clone(),
             dry: dry.clone(),
             consent: hosts.consent.clone(),
             catalog: hosts.catalog.clone(),
             fatal: fatal.clone(),
+            install_settings: Mutex::new(install_settings.clone()),
+            transport: hosts.transport.clone(),
             serial: Mutex::new(()),
         });
         engine.stage_identity_watch(hosts.transport.clone());
@@ -323,6 +328,9 @@ impl Module {
         // engine runs, in case an approval arrived while basal was down.
         rt.recheck_moved_flows(None, None)
             .map_err(|e| format!("scheduling moved-flow approval checks: {e}"))?;
+        // That check wakes this worker for each flow that still waits.
+        let moved_flow_worker = crate::ops::moved_flows::Worker::start(install_filer.clone());
+        engine.stage_moved_flows(moved_flow_worker.sender());
         let agent_data = crate::agent_data::AgentData::new(
             Arc::new(basal_host::door::TransportDoor(hosts.transport.clone())),
             hosts.transport.clone(),
@@ -345,7 +353,8 @@ impl Module {
             flow_calls: Default::default(),
             install_filer,
             catalog_card_worker: Mutex::new(Some(catalog_card_worker)),
-            install_settings: Arc::default(),
+            moved_flow_worker: Mutex::new(Some(moved_flow_worker)),
+            install_settings,
             engine,
             dry,
             consent: hosts.consent,
@@ -643,6 +652,7 @@ impl Module {
             .unwrap_or_else(|p| p.into_inner())
             .take();
         let catalog_card_worker = basal_proto::util::lock(&self.catalog_card_worker).take();
+        let moved_flow_worker = basal_proto::util::lock(&self.moved_flow_worker).take();
         let catalog_use_worker = basal_proto::util::lock(&self.catalog_use_worker).take();
         let engine = self.engine.clone();
         let pool = self.pool.clone();
@@ -664,6 +674,7 @@ impl Module {
             drop(catalog_worker);
             drop(catalog_use_worker);
             drop(catalog_card_worker);
+            drop(moved_flow_worker);
             if let Err(error) = codemode.stop() {
                 // Shutdown still kills workers and joins their drivers
                 // when a simulated process death or storage failure prevents
@@ -714,6 +725,23 @@ impl Module {
             } else {
                 panic!("module shutdown panicked");
             }
+        }
+    }
+
+    /// Reads the approval settings from `settings` from now on, which the
+    /// connection to the daemon keeps up to date.
+    pub(crate) fn use_install_settings(
+        &mut self,
+        settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
+    ) {
+        *basal_proto::util::lock(&self.install_filer.install_settings) = settings.clone();
+        self.install_settings = settings;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_moved_flows(&self) {
+        if let Some(worker) = basal_proto::util::lock(&self.moved_flow_worker).as_ref() {
+            worker.wake();
         }
     }
 

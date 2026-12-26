@@ -79,6 +79,14 @@ pub(super) fn manifest_facts(
             "You removed this automation. Approving it lets it run again.".to_owned(),
         );
     }
+    if flow.is_some_and(|details| details.came_along) {
+        push(
+            &mut facts,
+            "Came with a move",
+            "This automation ran on another computer. Approving it lets it run here too."
+                .to_owned(),
+        );
+    }
     if let Some(providers) = raw["private_content_providers"]
         .as_array()
         .and_then(|entries| {
@@ -160,6 +168,7 @@ pub(super) fn manifest_facts(
             Author::Operator => "You".into(),
             Author::Local => "unverified local caller".into(),
             Author::Scope { verified_name, .. } => format!("{verified_name} (verified)"),
+            Author::Moved { name, .. } => (*name).to_owned(),
         };
         push(&mut facts, "Author", author);
         push(&mut facts, "Warnings", fact_text::warnings(flow.warnings));

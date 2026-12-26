@@ -335,6 +335,9 @@ struct Inner {
     threads: Mutex<Option<Vec<thread::JoinHandle<()>>>>,
     identity_watch: Mutex<Option<Arc<dyn Transport>>>,
     flow_scope_authority: Mutex<Option<Arc<dyn Transport>>>,
+    /// Wakes the worker that asks for the approval of flows that came with a
+    /// move. It waits for other modules, which this loop must not do.
+    moved_flows: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     identity_stop: tokio::sync::watch::Sender<bool>,
     #[cfg(test)]
     activation_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -460,6 +463,7 @@ impl Engine {
                 threads: Mutex::new(Some(Vec::new())),
                 identity_watch: Mutex::new(None),
                 flow_scope_authority: Mutex::new(None),
+                moved_flows: Mutex::new(None),
                 identity_stop: tokio::sync::watch::channel(false).0,
                 #[cfg(test)]
                 activation_exit: Mutex::new(None),
@@ -545,7 +549,13 @@ impl Engine {
         let inner = &self.inner;
         let fatal = |e: CoreError| self.fail(e);
         // Moved flows waiting for local approval.
-        inner.rt.check_due_moved_flows().map_err(fatal)?;
+        let moved = inner.rt.check_due_moved_flows().map_err(fatal)?;
+        if !moved.waiting.is_empty()
+            && let Some(wake) = &*basal_proto::util::lock(&inner.moved_flows)
+        {
+            // A full channel holds a wake that the worker hasn't taken yet.
+            let _ = wake.try_send(());
+        }
         inner.rt.drain_event_backlog().map_err(fatal)?;
         let tick = inner.scheduler.tick().map_err(fatal)?;
         let mut admitted: Vec<String> = tick.new_runs().into_iter().map(str::to_owned).collect();
@@ -1081,6 +1091,10 @@ impl Engine {
             let _ = done.send(result);
         });
         (handle, EngineLoop { done: receiver })
+    }
+
+    pub(crate) fn stage_moved_flows(&self, wake: Option<std::sync::mpsc::SyncSender<()>>) {
+        *basal_proto::util::lock(&self.inner.moved_flows) = wake;
     }
 
     pub(crate) fn stage_identity_watch(&self, transport: Arc<dyn Transport>) {

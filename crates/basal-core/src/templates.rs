@@ -454,6 +454,7 @@ pub(crate) fn check_defaults(manifest: &Manifest, now: i64) -> Result<(), Manife
                     &decl,
                     value,
                     now,
+                    false,
                     &ProjectFolders::default(),
                 )
                 .is_none())
@@ -815,6 +816,7 @@ pub fn validate_values_in(
         manifest,
         values,
         now,
+        false,
         projects,
         schedule_spec::system_zone_name,
     )
@@ -837,6 +839,7 @@ fn resolve_values(
     manifest: &Manifest,
     values: &Value,
     now: i64,
+    set_before: bool,
     projects: &ProjectFolders,
     system_zone: impl FnOnce() -> Option<String>,
 ) -> Result<(Value, Vec<Value>), Refusal> {
@@ -857,7 +860,8 @@ fn resolve_values(
         let decl = decls
             .get(name)
             .ok_or_else(|| refuse(ParameterProblem::Unknown))?;
-        let check = |value: &Value| canonical_value(manifest, name, decl, value, now, projects);
+        let check =
+            |value: &Value| canonical_value(manifest, name, decl, value, now, set_before, projects);
         let supplied = object.get(name);
         let canonical = if let Some(value) = supplied {
             check(value)
@@ -925,12 +929,17 @@ fn outside_projects<'a>(
     })
 }
 
+/// The value in its one stored form, or `None` if it is outside its bounds. With
+/// `set_before`, the value belongs to an instance that exists already, so a time
+/// in it may have passed since.
+#[allow(clippy::too_many_arguments)]
 fn canonical_value(
     manifest: &Manifest,
     name: &str,
     decl: &Parameter,
     value: &Value,
     now: i64,
+    set_before: bool,
     projects: &ProjectFolders,
 ) -> Option<Value> {
     let mut canonical = value.clone();
@@ -968,7 +977,7 @@ fn canonical_value(
         Parameter::Timestamp { max_ahead } => {
             value.as_str().and_then(timestamp).is_some_and(|at| {
                 canonical = Value::String(canonical_timestamp(at));
-                at.as_millisecond() >= now
+                (set_before || at.as_millisecond() >= now)
                     && at
                         .as_millisecond()
                         .checked_sub(now)
@@ -1189,16 +1198,16 @@ fn none_approved(conn: &rusqlite::Connection, template: &str) -> crate::Result<T
 /// Why `flow` is stopped and what starts it again, both for the agent that owns
 /// it. The first completes "because …", the second is a sentence without its
 /// full stop.
-fn stopped_words(
-    conn: &rusqlite::Connection,
-    flow: &str,
-) -> crate::Result<(&'static str, &'static str)> {
+fn stopped_words(conn: &rusqlite::Connection, flow: &str) -> crate::Result<(String, &'static str)> {
     use crate::install;
+    if let Some(reason) = crate::agent_move::waiting::reason(conn, flow)? {
+        return Ok(reason.words());
+    }
     let record = install::flow(conn, flow)?;
     let record = record.as_ref();
     let by = record.and_then(|flow| flow.disabled_by.as_deref());
     let reason = record.and_then(|flow| flow.disabled_reason.as_deref());
-    Ok(match by {
+    let (because, advice) = match by {
         Some(by) if install::is_operator(by) => (
             "the person switched it off or removed it",
             "Ask them to press Resume under Flows",
@@ -1223,7 +1232,8 @@ fn stopped_words(
             "Automations stopped it",
             "Ask the person to look at it under Flows",
         ),
-    })
+    };
+    Ok((because.to_owned(), advice))
 }
 
 /// Where the lifetime of `flow` is noted for which the creation run is still to
@@ -1317,6 +1327,45 @@ impl crate::Runtime {
         expires_in: &str,
         maker: crate::packages::InstanceMaker<'_>,
     ) -> Result<Value, TemplateError> {
+        self.instantiate_or_resume(
+            requested_template,
+            version,
+            agent,
+            values,
+            Some(expires_in),
+            maker,
+            None,
+        )
+    }
+
+    /// Starts `waiting`, an instance that came with a move, again with the same
+    /// `values` at the version of `template` that this computer uses for new
+    /// instances. The instance keeps its id and its end. It is refused with
+    /// `not_waiting` if the instance is over or doesn't wait any more.
+    pub(crate) fn instantiate_moved(
+        &self,
+        template: &str,
+        values: &Value,
+        waiting: &crate::agent_move::waiting::Waiting,
+    ) -> Result<(), TemplateError> {
+        let agent = &waiting.agent;
+        let maker = crate::packages::InstanceMaker::Agent { agent_id: agent };
+        self.instantiate_or_resume(template, None, agent, values, None, maker, Some(waiting))
+            .map(drop)
+    }
+
+    /// `expires_in` is `None` only for a `waiting` instance, which has its end.
+    #[allow(clippy::too_many_arguments)]
+    fn instantiate_or_resume(
+        &self,
+        requested_template: &str,
+        version: Option<u32>,
+        agent: &str,
+        values: &Value,
+        expires_in: Option<&str>,
+        maker: crate::packages::InstanceMaker<'_>,
+        waiting: Option<&crate::agent_move::waiting::Waiting>,
+    ) -> Result<Value, TemplateError> {
         use crate::{agent_retirement as identity, catalog_consumer, catalog_templates, packages};
         use rusqlite::{OptionalExtension, params};
         let made_by = maker.stored();
@@ -1370,6 +1419,15 @@ impl crate::Runtime {
                 .map(|package| (version, package, false, None))
                 .ok_or_else(|| version_refused("not_found")))
         })??;
+        if let Some(waiting) = waiting {
+            // Under its new name the template would give the instance a new id.
+            if let Some(target) = &moved_to {
+                return Err(moved(target));
+            }
+            if version == waiting.version && waiting.differs(&package.code_hash) {
+                return Err(refused("other_code", Value::Null));
+            }
+        }
         let template = moved_to.as_deref().unwrap_or(mapped_template);
         let manifest = Manifest::parse_stored(&package.manifest)
             .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
@@ -1403,11 +1461,16 @@ impl crate::Runtime {
                 &manifest,
                 values,
                 now,
+                waiting.is_some(),
                 &projects,
                 schedule_spec::system_zone_name,
             )?;
-            let lifetime = duration_ms(expires_in)
-                .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
+            let lifetime = match expires_in {
+                Some(text) => duration_ms(text)
+                    .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?,
+                // The later of two ends counts, so this keeps the instance's own.
+                None => 0,
+            };
             if lifetime > duration_ms(&limits.max_lifetime).unwrap() {
                 return Err(refused("lifetime_too_long", Value::Null));
             }
@@ -1415,6 +1478,16 @@ impl crate::Runtime {
                 .checked_add(lifetime)
                 .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
             let id = instance_id(template, agent, &values);
+            if waiting.is_some_and(|waiting| waiting.flow_id != id) {
+                return Err(Refusal {
+                    code: "instance_id_conflict",
+                    message: Some(
+                        "the template that is installed here reads them in another way".into(),
+                    ),
+                    detail: Value::Null,
+                }
+                .into());
+            }
             let guards = grant_guards(&manifest, &values, &projects);
             let grant_guards = serde_json::to_string(&guards).expect("guards serialize");
             let mut effective_manifest = manifest;
@@ -1515,6 +1588,12 @@ impl crate::Runtime {
                 let reopen = existing
                     .as_ref()
                     .is_some_and(|e| e.3 || e.5.is_some_and(|at| at <= now) || e.6 == Some(true));
+                if let Some(waiting) = waiting
+                    && (existing.is_none() || reopen || !waiting.still(tx)?)
+                {
+                    refusal = Some(refused("not_waiting", Value::Null));
+                    return Ok(Value::Null);
+                }
                 if existing.is_none() || reopen {
                     let agent_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.owner=?2 AND f.removed=0 AND t.expires_at>?3", params![template,agent,now], |r|r.get(0))?;
                     // The persona owns its copy and can always ensure it. A

@@ -104,15 +104,23 @@ pub enum Author<'a> {
         agent_id: &'a str,
         verified_name: &'a str,
     },
+    /// The agent that wrote a flow which came with it from another computer.
+    /// Basal asks by itself then, so there is no route and no scope to name.
+    Moved {
+        agent_id: &'a str,
+        name: &'a str,
+    },
 }
 
 impl Author<'_> {
-    /// The author without the agent's id, as the local card record keeps it.
+    /// The author without the agent's id beside a scope, as the local card
+    /// record keeps it.
     pub fn wire(self) -> Value {
         match self {
             Self::Operator => json!({"operator":true}),
             Self::Local => json!({"local":true}),
             Self::Scope { reference, .. } => json!({"scope":reference}),
+            Self::Moved { agent_id, .. } => json!({"agent_id":agent_id}),
         }
     }
 
@@ -142,6 +150,8 @@ pub struct FlowDetails<'a> {
     pub author: Author<'a>,
     /// The operator removed this flow, and approving the card undoes that.
     pub removed_before: bool,
+    /// The version came with its agent from another computer, where it ran.
+    pub came_along: bool,
     pub session_ref: Option<&'a str>,
     pub audience_name: Option<&'a str>,
     pub workspace_name_error: Option<&'a str>,

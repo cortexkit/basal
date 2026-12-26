@@ -256,8 +256,12 @@ fn review_settings(request: ConfigReviewRequest) -> Result<Vec<FieldChange>, Con
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCheck {
-    Verified { project: String },
+    Verified {
+        project: String,
+    },
     Refused(String),
+    /// The workspaces could not be read, so this says nothing about membership.
+    Unavailable(String),
 }
 
 pub trait WorkspaceAuthority: Send + Sync {
@@ -270,7 +274,7 @@ impl WorkspaceAuthority for EntorhinalWorkspaceAuthority {
     fn verify(&self, installer: &str, workspace: &str) -> WorkspaceCheck {
         match read_fleet_identity(self.0.as_ref(), None) {
             Ok(reply) => check_workspace(reply, installer, workspace),
-            Err(_) => WorkspaceCheck::Refused(
+            Err(_) => WorkspaceCheck::Unavailable(
                 "workspace membership unavailable: fleet identity read failed".into(),
             ),
         }

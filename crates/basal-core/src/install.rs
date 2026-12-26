@@ -192,6 +192,12 @@ pub enum InstallError {
         flow_id: String,
         disabled_by: String,
     },
+    /// An agent tried to enable a flow that came with a move and can't run here
+    /// yet. `reason` says why and what to do, in whole sentences.
+    WaitsAfterMove {
+        flow_id: String,
+        reason: String,
+    },
     AgentRetired {
         flow_id: String,
         retirement: String,
@@ -345,6 +351,11 @@ impl std::fmt::Display for InstallError {
             } => write!(
                 f,
                 "{flow_id} was disabled by {disabled_by}, so its agent can't enable it"
+            )?,
+            Self::WaitsAfterMove { flow_id, reason } => write!(
+                f,
+                "{flow_id} can't be switched on yet. {}",
+                reason.trim_end_matches('.')
             )?,
             Self::AgentRetired { flow_id, .. } => {
                 write!(f, "The flow {flow_id} involves a retired agent")?;
@@ -2292,7 +2303,9 @@ impl Runtime {
 
     /// Record new bytes and apply any local policy approval in the same
     /// transaction. Reinstalling stored bytes follows the existing approval
-    /// and card state instead of applying the policy again.
+    /// and card state instead of applying the policy again. Bytes that came with
+    /// a move count as new until a person is asked about them here: another
+    /// computer checked and approved them, not this one.
     pub fn install_with_policy(
         &self,
         request: &InstallRequest,
@@ -2316,6 +2329,16 @@ impl Runtime {
         }
         let (manifest, stored_hash) =
             self.parse_install_version(&request.script, &request.manifest)?;
+        // The operator's choice to allow a loop is part of the moved version.
+        let moved_override = match (policy, &stored_hash) {
+            (Some(_), Some(hash)) => self.store().read(|conn| {
+                crate::agent_move::waiting::unasked(conn, &manifest.id, manifest.version, hash)
+            })?,
+            _ => None,
+        };
+        let came_along = moved_override.is_some();
+        let loop_override = request.loop_override || moved_override == Some(true);
+        let stored_hash = stored_hash.filter(|_| !came_along);
         if require_owner {
             self.store()
                 .read(|conn| Ok(check_install_owner(conn, &manifest.id, &request.author)))??;
@@ -2326,14 +2349,18 @@ impl Runtime {
         use crate::agent_retirement as identity;
         let seen = identity::before_read(self, &request.author)?;
         let validation = if stored_hash.is_none() {
-            self.store()
-                .read(|conn| Ok(check_install(conn, &manifest, request)))??;
+            // The version was numbered and described against its flow's others
+            // when the agent installed it.
+            if !came_along {
+                self.store()
+                    .read(|conn| Ok(check_install(conn, &manifest, request)))??;
+            }
             Some(validate_with_policies(
                 &manifest,
                 &request.author,
                 self.catalog(),
                 &self.config().shell_denylist,
-                request.loop_override,
+                loop_override,
             ))
         } else {
             None
@@ -2363,14 +2390,28 @@ impl Runtime {
                     facts,
                 ));
             }
-            check_install(tx, &manifest, request)?;
+            if !came_along {
+                check_install(tx, &manifest, request)?;
+            }
             let decision = match policy {
                 Some(policy) => policy.decide(tx, &manifest, &request.author)?,
                 None => Default::default(),
             };
             let validation = validation.expect("new bytes need validation")?;
             let installed = record(tx, &manifest, request, validation, now)?;
-            if let Some(rule) = decision.rule.filter(|_| installed.new) {
+            // The settings don't stand for the operator where a loop is allowed,
+            // and a card may have been filed since the bytes were read.
+            let undecided = installed.new
+                || (came_along
+                    && !loop_override
+                    && crate::agent_move::waiting::unasked(
+                        tx,
+                        &installed.flow_id,
+                        installed.version,
+                        &installed.code_hash,
+                    )?
+                    .is_some());
+            if let Some(rule) = decision.rule.filter(|_| undecided) {
                 approve(
                     tx,
                     &installed.flow_id,
@@ -2658,6 +2699,15 @@ pub fn enable_as(
             };
             match record.disabled_by.as_deref() {
                 Some(by) if by == own => {}
+                Some(crate::agent_move::MOVE_ACTOR) => {
+                    return Err(match crate::agent_move::waiting::reason(tx, flow_id)? {
+                        Some(reason) => InstallError::WaitsAfterMove {
+                            flow_id: flow_id.to_owned(),
+                            reason: reason.sentence(),
+                        },
+                        None => refused(),
+                    });
+                }
                 Some(by)
                     if basal_disable(by)
                         && record.disabled_reason.as_deref() == Some("grant_lost")

@@ -89,6 +89,12 @@ impl PolicyIntake {
         }
     }
 
+    /// Whether the workspace of the installer could not be read, so that a
+    /// decision now would ask the person although the settings may allow it.
+    pub fn workspace_unread(&self) -> bool {
+        matches!(&self.workspace, Some((_, WorkspaceCheck::Unavailable(_))))
+    }
+
     pub(crate) fn decide(
         &self,
         conn: &Connection,
@@ -166,7 +172,10 @@ impl PolicyIntake {
                     {
                         Some(Rule::Workspace)
                     }
-                    Some((checked_id, WorkspaceCheck::Refused(reason))) if checked_id == id => {
+                    Some((
+                        checked_id,
+                        WorkspaceCheck::Refused(reason) | WorkspaceCheck::Unavailable(reason),
+                    )) if checked_id == id => {
                         decision.fail("workspace_membership", reason);
                         None
                     }

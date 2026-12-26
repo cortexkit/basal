@@ -82,6 +82,8 @@ use crate::module::Module;
 
 #[path = "copy_display.rs"]
 mod copy_display;
+#[path = "moved_flows.rs"]
+pub(crate) mod moved_flows;
 #[path = "phone_flows.rs"]
 mod phone_flows;
 
@@ -90,6 +92,8 @@ pub(crate) struct FlowListText {
     /// Template instances that the reply leaves out because they are over.
     pub(crate) over_instances: usize,
     pub(crate) names: BTreeMap<String, String>,
+    /// Why a flow that came with a move doesn't run yet.
+    pub(crate) waiting: BTreeMap<String, String>,
     pub(crate) templates: Vec<String>,
 }
 
@@ -292,6 +296,10 @@ pub(crate) struct InstallFiler {
     pub(crate) consent: Arc<dyn basal_host::Consent>,
     pub(crate) catalog: Arc<dyn basal_host::Catalog>,
     pub(crate) fatal: Fatal,
+    /// The approval settings and the way to other modules, for installs that
+    /// Basal makes by itself.
+    pub(crate) install_settings: Mutex<Arc<basal_host::install_settings::DaemonInstallSettings>>,
+    pub(crate) transport: Arc<dyn basal_host::transport::Transport>,
     /// One preparer/sender per store, shared with interactive installs.
     pub(crate) serial: Mutex<()>,
 }
@@ -565,7 +573,9 @@ impl InstallFiler {
                 ),
             )
             .with_detail(Some(json!({"module":module,"op":op}))),
-            InstallError::NotOwner { .. } | InstallError::NotYourDisable { .. } => {
+            InstallError::NotOwner { .. }
+            | InstallError::NotYourDisable { .. }
+            | InstallError::WaitsAfterMove { .. } => {
                 OpError::new("not_permitted", e.to_string())
             }
             InstallError::ForeignAgentTarget {
@@ -1861,6 +1871,18 @@ impl InstallFiler {
             author,
             removed_before: attempt.kind == InstallKind::Flow
                 && self.removed_by_operator(&attempt.card.flow_id)?,
+            came_along: attempt.kind == InstallKind::Flow
+                && self
+                    .rt
+                    .store()
+                    .read(|conn| {
+                        basal_core::agent_move::waiting::came_along(
+                            conn,
+                            &attempt.card.flow_id,
+                            attempt.card.version,
+                        )
+                    })
+                    .map_err(|e| self.core_error(e))?,
             session_ref: None,
             audience_name: audience_name.as_deref(),
             workspace_name_error,
@@ -2849,7 +2871,7 @@ impl Module {
         // them out unless it is asked for them by id, so an agent sees what runs.
         let leave_out_over = tool_text && p.flow_ids.is_none();
         let ids = p.flow_ids.map(|ids| serde_json::json!(ids).to_string());
-        let (entries, over_instances, displays) = self.rt.store().read(|c| {
+        let (entries, over_instances, displays, moved) = self.rt.store().read(|c| {
             let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
             // The flows that are over pile up, so they are only counted here,
             // before anything more is read or built for the listed ones.
@@ -2874,6 +2896,7 @@ impl Module {
             } else {
                 ids
             };
+            let moved = basal_core::agent_move::waiting::sentences(c, ids.as_deref(), as_of)?;
             let mut stmt = c.prepare(&format!(
                 "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
@@ -2910,7 +2933,11 @@ impl Module {
                     "approved_version": approved,
                     "pending_version": r.get::<_, Option<u32>>(6)?,
                     "disabled": match disabled_by {
-                        Some(by) => json!({"by": disabled_kind(&by), "reason":r.get::<_, Option<String>>(4)?, "at":r.get::<_, Option<i64>>(5)?}),
+                        Some(by) => json!({
+                            "by": disabled_kind(&by),
+                            "reason": disabled_reason(&by, r.get(4)?, moved.get(&flow_id)),
+                            "at": r.get::<_, Option<i64>>(5)?,
+                        }),
                         None => Value::Null,
                     },
                     "last_run": last_run,
@@ -2971,10 +2998,11 @@ impl Module {
                 }
                 entries.push(row);
             }
-            Ok((entries, over_instances, displays))
+            Ok((entries, over_instances, displays, moved))
         }).map_err(|e| self.core_error(e))?;
         let mut text = FlowListText {
             over_instances,
+            waiting: moved,
             ..FlowListText::default()
         };
         if show_templates {
@@ -3506,6 +3534,15 @@ fn disabled_kind(by: &str) -> &str {
     } else {
         "owner"
     }
+}
+
+/// Why a flow is disabled, as the replies say it. The store has only a code for
+/// a flow that waits after a move, so the reply takes the sentence in `moved`.
+fn disabled_reason(by: &str, stored: Option<String>, moved: Option<&String>) -> Option<String> {
+    moved
+        .filter(|_| by == basal_core::agent_move::MOVE_ACTOR)
+        .cloned()
+        .or(stored)
 }
 
 struct InstalledVersion {

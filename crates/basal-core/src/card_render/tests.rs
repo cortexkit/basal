@@ -33,6 +33,7 @@ fn details() -> FlowDetails<'static> {
     FlowDetails {
         author: Author::Operator,
         removed_before: false,
+        came_along: false,
         session_ref: None,
         audience_name: None,
         workspace_name_error: None,

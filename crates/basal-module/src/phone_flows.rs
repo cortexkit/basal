@@ -945,6 +945,7 @@ fn entries(
             Some(json!(ids).to_string()),
         ),
     };
+    let moved = basal_core::agent_move::waiting::sentences(c, flows.as_deref(), now)?;
     let reconcile_sql = { "0" };
     let action_facts = basal_core::flow_actions::columns();
     // An agent can also instantiate its own copies of the package. Only the
@@ -1034,7 +1035,10 @@ fn entries(
         let package: Option<String> = r.get(10)?;
         let mut value = json!({
             "flow_id":flow_id,"owner":owner,"version":r.get::<_,Option<u32>>(9)?,"state":state,
-            "disabled":disabled_by.map(|by|json!({"by":disabled_kind(&by),"reason":disabled_reason})),
+            "disabled":disabled_by.map(|by| json!({
+                "by":disabled_kind(&by),
+                "reason":super::disabled_reason(&by, disabled_reason, moved.get(&flow_id)),
+            })),
             "audience":null,"last_run":null,
         });
         if r.get::<_, bool>(38)? {

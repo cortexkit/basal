@@ -145,6 +145,8 @@ impl OverviewChanges {
                         | "persona_off"
                         | "template_instances"
                         | "run_history"
+                        // Says why a moved flow doesn't run yet.
+                        | "agent_move_pending"
                 )
             {
                 dirty.store(true, Ordering::Relaxed);

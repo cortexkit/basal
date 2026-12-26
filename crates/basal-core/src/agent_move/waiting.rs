@@ -1,0 +1,477 @@
+//! The flows that came with a moved agent and don't run on this computer yet:
+//! why each of them waits, and what Basal itself can still do for it.
+//!
+//! A flow that the agent wrote needs an approval here. Basal submits its stored
+//! code once, as if the agent had installed it, and the approval settings or a
+//! card decide. An instance of a template goes on with the version of the
+//! template that this computer has, if the instance's settings fit it.
+//!
+//! [`list`] is the only place that works out the reason. `flow.list`, the apps'
+//! reads and the refusal of `flow.enable` all take it from here. The row in
+//! `agent_move_pending` holds what the last look found, and an install card, once
+//! there is one, says the rest.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{MOVE_ACTOR, UNKNOWN_HASH, held};
+use crate::cards::{WAITING_ON_KEYS, key_decline_reason};
+use crate::templates::{Refusal, TemplateError};
+use crate::{CoreError, Result};
+
+// The codes that a `Reason` can have. More can be added, so a reader has to
+// accept one that it doesn't know.
+
+/// Nobody has looked at the flow yet.
+pub const NOT_CHECKED: &str = "not_checked";
+/// Its card is with the person.
+pub const WAITS_FOR_CARD: &str = "waits_for_card";
+/// The person approved it, but the vault hasn't confirmed its keys yet.
+pub const WAITS_FOR_KEY: &str = "waits_for_key";
+/// The person approved it, but its keys were not granted in time.
+pub const KEY_MISSING: &str = "key_missing";
+pub const DECLINED: &str = "declined";
+/// Its card is over, and the person answered neither yes nor no.
+pub const CARD_ENDED: &str = "card_ended";
+/// Something that Basal has to ask first gave no answer. The detail names it.
+pub const NOT_READY: &str = "not_ready";
+/// The code can't be installed here. The detail says why.
+pub const CANT_RUN_HERE: &str = "cant_run_here";
+/// The template that is installed here doesn't take the instance's settings.
+pub const SETTINGS_DONT_FIT: &str = "settings_dont_fit";
+/// This computer has other code under the version that the instance ran.
+pub const OTHER_CODE: &str = "other_code";
+/// No usable version of the package is here. The detail names the package.
+pub const PACKAGE_MISSING: &str = "package_missing";
+
+/// Why a moved flow doesn't run here yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reason {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Reason {
+    pub fn new(code: &str, detail: Option<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            detail,
+        }
+    }
+
+    /// Reads what [`crate::Runtime::end_look`] stored. An earlier build wrote a
+    /// plain sentence there, which says nothing that is of use now.
+    fn stored(text: Option<&str>) -> Option<Self> {
+        serde_json::from_str(text?).ok()
+    }
+
+    /// Why the flow waits, to complete "because …", and what to do about it, a
+    /// sentence without its full stop. Both are for the flow's own Fonso and
+    /// for the person.
+    pub(crate) fn words(&self) -> (String, &'static str) {
+        let with = |text: &str| match self.detail.as_deref() {
+            Some(detail) => format!("{text}: {}", detail.trim_end_matches('.')),
+            None => text.to_owned(),
+        };
+        let package = self.detail.as_deref().unwrap_or("that it was made from");
+        match self.code.as_str() {
+            WAITS_FOR_CARD => (
+                "its approval card has no answer yet".into(),
+                "The person finds the card under Approvals",
+            ),
+            WAITS_FOR_KEY => (
+                "a key that it needs isn't confirmed yet".into(),
+                "It starts by itself once the key is there",
+            ),
+            KEY_MISSING => (
+                "a key that it needs was not granted".into(),
+                "Add the key, then install a new version of it",
+            ),
+            DECLINED => (
+                "the person declined its approval card".into(),
+                "If they want it after all, install a new version of it",
+            ),
+            CARD_ENDED => (
+                "its approval card ended without an answer".into(),
+                "Install it again to ask the person once more",
+            ),
+            NOT_READY => (
+                "Automations can't ask everything that it has to know yet".into(),
+                "It tries again by itself",
+            ),
+            CANT_RUN_HERE => (
+                with("it can't be installed on this computer"),
+                "Put that right, and Automations tries again by itself within an hour; or install a new version of it",
+            ),
+            SETTINGS_DONT_FIT => (
+                with("its settings don't fit on this computer"),
+                "Put that right, and Automations tries again by itself within an hour; or start it again with other settings",
+            ),
+            OTHER_CODE => (
+                "its package has other code under the same version here".into(),
+                "Ask the person to update that package in the Catalog",
+            ),
+            PACKAGE_MISSING => (
+                format!("no approved version of the package {package} is installed here"),
+                "Ask the person to install it; then this automation starts by itself",
+            ),
+            _ => (
+                "Automations hasn't looked at it yet".into(),
+                "Look again in a moment",
+            ),
+        }
+    }
+
+    /// The whole answer to "why doesn't it run?".
+    pub fn sentence(&self) -> String {
+        let (because, advice) = self.words();
+        format!(
+            "It came along when its Fonso moved here and doesn't run yet, because {because}. {advice}."
+        )
+    }
+}
+
+/// What Basal can do for a waiting flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// Something that decides about it changed: look at it now.
+    Now,
+    /// The last look didn't help. Try again after a pause.
+    Later,
+    /// It is somebody else's turn, or the agent's flows must not change now.
+    Never,
+}
+
+/// A moved flow that doesn't run here yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    pub flow_id: String,
+    pub agent: String,
+    /// The id of the move that brought it. All flows that came together have the
+    /// same one, and it never changes.
+    pub arrival: String,
+    pub version: u32,
+    pub code_hash: [u8; 32],
+    /// The flow's template or package, for an instance.
+    pub package: Option<String>,
+    /// Whether it is an instance of a template, not a copy that core keeps.
+    from_template: bool,
+    pub reason: Reason,
+    pub due: Due,
+    looked_at: bool,
+}
+
+impl Waiting {
+    /// Whether `code_hash` is known to be other code than the flow ran.
+    pub(crate) fn differs(&self, code_hash: &[u8; 32]) -> bool {
+        self.code_hash != UNKNOWN_HASH && self.code_hash != *code_hash
+    }
+
+    /// Whether the flow still waits for the same version since the same move.
+    pub(crate) fn still(&self, conn: &Connection) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_move_pending
+               WHERE flow_id=?1 AND cut_id=?2 AND version=?3 AND code_hash=?4)",
+            params![
+                self.flow_id,
+                self.arrival,
+                self.version,
+                self.code_hash.as_slice()
+            ],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+/// What the install card of a flow says about its wait, if the card decides.
+/// `None` also for a card that never reached the person, because Basal then
+/// has to file it again.
+fn card_reason(
+    state: Option<&str>,
+    disposition: Option<&str>,
+    rejected: Option<&str>,
+    filed: bool,
+) -> Option<&'static str> {
+    match state? {
+        "pending" if disposition == Some(WAITING_ON_KEYS) => Some(WAITS_FOR_KEY),
+        "pending" if filed => Some(WAITS_FOR_CARD),
+        "declined" if rejected.and_then(key_decline_reason).is_some() => Some(KEY_MISSING),
+        "declined" | "rejected" => Some(DECLINED),
+        "expired" => Some(CARD_ENDED),
+        _ => None,
+    }
+}
+
+/// The moved flows that still wait here, oldest first: all, or those in the JSON
+/// array `flows`. A flow that somebody removed and an instance whose time is over
+/// wait for nothing.
+pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<Waiting>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.flow_id,p.agent_id,p.cut_id,p.version,p.code_hash,f.package,t.flow_id IS NOT NULL,
+                p.last_check,p.checked_at IS NULL,p.retry_at IS NOT NULL,{},
+                c.state,c.disposition,c.rejected_reason,COALESCE(c.sending=0 AND c.send_result='filed',0),
+                EXISTS(SELECT 1 FROM install_cards n WHERE n.flow_id=p.flow_id AND n.version>p.version
+                         AND n.state='pending' AND n.send_result='filed')
+         FROM agent_move_pending p JOIN flows f ON f.flow_id=p.flow_id
+         LEFT JOIN template_instances t ON t.flow_id=p.flow_id
+         LEFT JOIN install_cards c ON c.flow_id=p.flow_id AND c.version=p.version
+         WHERE f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?2)
+           AND (?1 IS NULL OR p.flow_id IN (SELECT value FROM json_each(?1)))
+         ORDER BY p.since,p.flow_id",
+        held("p.flow_id", "TRUE")
+    ))?;
+    let mut rows = stmt.query(params![flows, now_ms])?;
+    let mut waiting = Vec::new();
+    while let Some(r) = rows.next()? {
+        let package: Option<String> = r.get(5)?;
+        // Only a flow that the agent wrote has a card of its own. A newer version
+        // that waits for its card would replace this one, so one card is enough.
+        let card = if package.is_some() {
+            None
+        } else if r.get(15)? {
+            Some(WAITS_FOR_CARD)
+        } else {
+            card_reason(
+                r.get::<_, Option<String>>(11)?.as_deref(),
+                r.get::<_, Option<String>>(12)?.as_deref(),
+                r.get::<_, Option<String>>(13)?.as_deref(),
+                r.get(14)?,
+            )
+        };
+        let found = Reason::stored(r.get::<_, Option<String>>(7)?.as_deref());
+        let (fresh, checking, held): (bool, bool, bool) = (r.get(8)?, r.get(9)?, r.get(10)?);
+        let looked_at = card.is_some() || found.is_some();
+        let reason = match card {
+            Some(code) => Reason::new(code, None),
+            None => found.unwrap_or_else(|| Reason::new(NOT_CHECKED, None)),
+        };
+        let due = if card.is_some() || held || checking {
+            Due::Never
+        } else if fresh {
+            Due::Now
+        } else if matches!(reason.code.as_str(), PACKAGE_MISSING | OTHER_CODE) {
+            // Installing or approving a package makes its instances due again.
+            Due::Never
+        } else {
+            Due::Later
+        };
+        waiting.push(Waiting {
+            flow_id: r.get(0)?,
+            agent: r.get(1)?,
+            arrival: r.get(2)?,
+            version: r.get(3)?,
+            code_hash: crate::model::digest(r.get(4)?)?,
+            package,
+            from_template: r.get(6)?,
+            reason,
+            due,
+            looked_at,
+        });
+    }
+    Ok(waiting)
+}
+
+/// [`Reason::sentence`] for each of `flows` (a JSON array, or all) that waits
+/// since a move.
+pub fn sentences(
+    conn: &Connection,
+    flows: Option<&str>,
+    now_ms: i64,
+) -> Result<BTreeMap<String, String>> {
+    Ok(list(conn, flows, now_ms)?
+        .into_iter()
+        .map(|waiting| (waiting.flow_id, waiting.reason.sentence()))
+        .collect())
+}
+
+/// Why `flow_id` is stopped by a move, if it is.
+pub(crate) fn reason(conn: &Connection, flow_id: &str) -> Result<Option<Reason>> {
+    let stopped: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND state='disabled' AND disabled_by=?2)",
+        params![flow_id, MOVE_ACTOR],
+        |r| r.get(0),
+    )?;
+    if !stopped {
+        return Ok(None);
+    }
+    // No time is over before 0, so an instance that has ended is found too.
+    Ok(list(conn, Some(&json!([flow_id]).to_string()), 0)?
+        .pop()
+        .map(|waiting| waiting.reason))
+}
+
+/// Whether this version of the flow came with a move and still waits.
+pub fn came_along(conn: &Connection, flow_id: &str, version: u32) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_move_pending WHERE flow_id=?1 AND version=?2)",
+        params![flow_id, version],
+        |r| r.get(0),
+    )?)
+}
+
+/// The flows of one arrival that still wait, once every one of them has been
+/// looked at; `None` before that. A message to the Fonso about what waits after a
+/// move belongs at this moment, because each reason is known only then.
+pub fn arrival(conn: &Connection, arrival: &str, now_ms: i64) -> Result<Option<Vec<Waiting>>> {
+    let mut waiting = list(conn, None, now_ms)?;
+    waiting.retain(|flow| flow.arrival == arrival);
+    Ok(waiting.iter().all(|flow| flow.looked_at).then_some(waiting))
+}
+
+/// Whether this exact version came with a move, and no person was asked about it
+/// here yet. An install then treats its bytes like new ones: it checks them
+/// against this computer, and the approval settings may approve them. Returns
+/// whether the operator had allowed the version to break the loop rule.
+pub(crate) fn unasked(
+    conn: &Connection,
+    flow_id: &str,
+    version: u32,
+    code_hash: &[u8; 32],
+) -> Result<Option<bool>> {
+    Ok(conn
+        .query_row(
+            "SELECT i.loop_override FROM agent_move_pending p
+             JOIN installs i ON i.flow_id=p.flow_id AND i.version=p.version
+             JOIN flows f ON f.flow_id=p.flow_id
+             WHERE p.flow_id=?1 AND p.version=?2 AND p.code_hash=?3 AND i.code_hash=?3
+               AND i.state='validated' AND i.revoked_at IS NULL AND f.package IS NULL
+               AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=p.flow_id
+                                AND c.version=p.version AND c.state NOT IN ('withdrawn','refused'))",
+            params![flow_id, version, code_hash.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// What a refused `flow.instantiate` says about an instance of `package`.
+fn refused(package: &str, refusal: Refusal) -> Option<Reason> {
+    let missing = || Reason::new(PACKAGE_MISSING, Some(package.to_owned()));
+    Some(match refusal.code {
+        // It was approved, ended or removed meanwhile.
+        "not_waiting" => return None,
+        "other_code" => Reason::new(OTHER_CODE, None),
+        "not_found"
+        | "package_not_template"
+        | "template_moved"
+        | "version_not_approved"
+        | "version_pending"
+        | "version_revoked"
+        | "secrets_require_flow_install"
+        | "notice_grant_invalid" => missing(),
+        "param_unknown"
+        | "param_missing"
+        | "param_out_of_bounds"
+        | "invalid_params"
+        | "instance_id_conflict" => {
+            // The list of everything that the template takes follows the problem.
+            let list = format!(" {package} takes");
+            let problem = refusal
+                .message
+                .as_deref()
+                .map(|text| text.split(&list).next().unwrap_or(text).to_owned());
+            Reason::new(SETTINGS_DONT_FIT, problem)
+        }
+        code => Reason::new(NOT_READY, Some(code.to_owned())),
+    })
+}
+
+impl crate::Runtime {
+    /// The moved flows that wait here (see [`list`]).
+    pub fn waiting_after_move(&self) -> Result<Vec<Waiting>> {
+        let now = self.config().clock.now_ms();
+        self.store().read(|conn| list(conn, None, now))
+    }
+
+    /// Whether Basal may still ask for the approval of `moved`. The agent can
+    /// have installed it, or a card can have been filed, since it was listed.
+    pub fn still_to_ask(&self, moved: &Waiting) -> Result<bool> {
+        let now = self.config().clock.now_ms();
+        let flow = json!([moved.flow_id]).to_string();
+        self.store().read(|conn| {
+            Ok(moved.still(conn)?
+                && list(conn, Some(&flow), now)?
+                    .iter()
+                    .any(|flow| flow.due != Due::Never))
+        })
+    }
+
+    /// Notes that a look at `moved` begins. A change that makes the flow due
+    /// again during the look clears the note, so it isn't lost. False if the
+    /// engine has to check first whether the flow is approved by now.
+    pub fn begin_look(&self, moved: &Waiting) -> Result<bool> {
+        let now = self.config().clock.now_ms();
+        self.store().write(|tx| {
+            Ok(moved.still(tx)?
+                && tx.execute(
+                    "UPDATE agent_move_pending SET checked_at=?2 WHERE flow_id=?1 AND retry_at IS NULL",
+                    params![moved.flow_id, now],
+                )? == 1)
+        })
+    }
+
+    /// Stores why `moved` still waits after a look.
+    pub fn end_look(&self, moved: &Waiting, reason: &Reason) -> Result<()> {
+        let text =
+            serde_json::to_string(reason).map_err(|error| CoreError::Invalid(error.to_string()))?;
+        self.store().write(|tx| {
+            if moved.still(tx)? {
+                tx.execute(
+                    "UPDATE agent_move_pending SET last_check=?2 WHERE flow_id=?1",
+                    params![moved.flow_id, text],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The stored script and manifest of the version that `moved` waits for.
+    pub fn moved_code(&self, moved: &Waiting) -> Result<Option<(String, String)>> {
+        self.store().read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT script,manifest FROM installs WHERE flow_id=?1 AND version=?2 AND code_hash=?3",
+                    params![moved.flow_id, moved.version, moved.code_hash.as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Lets a moved instance go on with the version of its template that this
+    /// computer has, as `flow.instantiate` with the same settings would. It keeps
+    /// its end, and times that passed during the move are owed under `missed`.
+    /// Returns why it still waits, or `None` if it doesn't.
+    pub fn resume_moved_instance(&self, moved: &Waiting) -> Result<Option<Reason>> {
+        let Some(package) = &moved.package else {
+            return Ok(None);
+        };
+        if !moved.from_template {
+            // Core keeps this copy in place and says which version it runs.
+            return Ok(Some(Reason::new(PACKAGE_MISSING, Some(package.clone()))));
+        }
+        let values: Option<String> = self.store().read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT params FROM template_instances WHERE flow_id=?1",
+                    [&moved.flow_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })?;
+        let Some(values) = values else {
+            return Ok(None);
+        };
+        let values: Value = serde_json::from_str(&values).map_err(|error| {
+            CoreError::Corrupt(format!("settings of {}: {error}", moved.flow_id))
+        })?;
+        match self.instantiate_moved(package, &values, moved) {
+            Ok(()) => Ok(None),
+            Err(TemplateError::Refused(refusal)) => Ok(refused(package, refusal)),
+            Err(TemplateError::Store(error)) => Err(error),
+        }
+    }
+}

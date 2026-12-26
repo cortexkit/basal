@@ -19,7 +19,9 @@
 //!   the flow was approved on the source; each such flow waits in
 //!   `agent_move_pending` until the same code is approved locally (for a
 //!   catalog template, until the catalog has installed it here), and is
-//!   then put back in the source's own enable state ([`lift_move`]). An
+//!   then put back in the source's own enable state ([`lift_move`]). Basal
+//!   asks for that approval itself, and lets a template instance go on with
+//!   another version that this computer has (see [`waiting`]). An
 //!   instance also stops waiting when it is ensured or instantiated again
 //!   here at any version this computer approved ([`lift_reissued`]), because
 //!   it then runs that version, not the source's. Catalog copies instead
@@ -31,6 +33,7 @@
 //! repeated request is answered the same way.
 
 pub mod stream;
+pub mod waiting;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -293,11 +296,17 @@ fn starts_planned(conn: &Connection, flow_id: &str, now_ms: i64) -> Result<bool>
 /// An install card still waiting for an answer: its version's approval
 /// belongs to this computer's prefrontal and can't follow the move, so the
 /// version would be stranded on the receiver.
+///
+/// The card of a version that itself came with a move holds nothing up. Basal
+/// asked for it by itself, so the person may not even know of it, and the next
+/// computer asks again. `release` withdraws it.
 fn waiting_card(conn: &Connection, agent: &str) -> Result<Option<Busy>> {
     let card: Option<(String, u32)> = conn
         .query_row(
             &format!(
-                "SELECT flow_id,version FROM install_cards WHERE state='pending' \
+                "SELECT flow_id,version FROM install_cards c WHERE state='pending' \
+                 AND NOT EXISTS (SELECT 1 FROM agent_move_pending p \
+                                 WHERE p.flow_id=c.flow_id AND p.version=c.version) \
                  AND flow_id IN ({LIVE_FLOWS}) ORDER BY flow_id,version LIMIT 1"
             ),
             [agent],
@@ -2310,9 +2319,12 @@ impl crate::Runtime {
                     }
                     report.approved.push(p.flow_id);
                 } else {
+                    // Without `checked_at`, the flow is due for a look by the
+                    // worker that asks for approvals. What the last look
+                    // found stays the answer until then.
                     tx.execute(
-                        "UPDATE agent_move_pending SET checked_at=?2,last_check='not approved here',retry_at=NULL,retries=0 WHERE flow_id=?1",
-                        params![p.flow_id, now],
+                        "UPDATE agent_move_pending SET checked_at=NULL,retry_at=NULL,retries=0 WHERE flow_id=?1",
+                        [&p.flow_id],
                     )?;
                     report.waiting.push(p.flow_id);
                 }
