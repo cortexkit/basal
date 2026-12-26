@@ -28,7 +28,7 @@ use std::{
     time::Duration,
 };
 
-use basal_proto::{CallKind, HostCall, JsonText, Outcome, Settlement};
+use basal_proto::{CallKind, HostCall, JsonText, Outcome, Primitive, Settlement};
 
 use crate::{
     CoreError, Result, Store,
@@ -114,7 +114,9 @@ pub struct PrepareView {
     pub journal_bytes: u64,
     /// The recorded state of the call being prepared, if it was issued before.
     pub current: Option<crate::run_records::CallState>,
-    /// The run's pending KV writes, which reads see before SQLite.
+    /// The run's pending KV writes that this call needs, which it sees before
+    /// SQLite: all of them for `kv.set`, which counts their size, the one it
+    /// names for `kv.get` and `kv.delete`, and none for any other call.
     pub overlay: BTreeMap<String, Option<String>>,
     /// Target agents of earlier `OpFor` calls; filled only when preparing one.
     pub op_for_targets: BTreeSet<String>,
@@ -128,7 +130,7 @@ impl PrepareView {
             call_count: state.calls.len() as u64,
             journal_bytes: summary.journal_bytes(),
             current: state.calls.get(&call.position).map(visited).cloned(),
-            overlay: state.overlay.clone(),
+            overlay: pending_kv(state, call),
             op_for_targets: if matches!(call.kind, CallKind::OpFor { .. }) {
                 summary.op_for_targets()
             } else {
@@ -136,6 +138,27 @@ impl PrepareView {
             },
             reader: crate::run_readers::LiveFields::of(state, true),
         }
+    }
+}
+
+fn pending_kv(state: &State, call: &HostCall) -> BTreeMap<String, Option<String>> {
+    match &call.kind {
+        CallKind::Primitive(Primitive::KvSet) => state.overlay.clone(),
+        CallKind::Primitive(Primitive::KvGet | Primitive::KvDelete)
+            if !state.overlay.is_empty() =>
+        {
+            // Arguments without a usable key are refused later, without a look
+            // at the pending writes.
+            serde_json::from_str::<serde_json::Value>(call.args.as_str())
+                .ok()
+                .and_then(|args| {
+                    let (key, value) = state.overlay.get_key_value(args["key"].as_str()?)?;
+                    Some((key.clone(), value.clone()))
+                })
+                .into_iter()
+                .collect()
+        }
+        _ => BTreeMap::new(),
     }
 }
 

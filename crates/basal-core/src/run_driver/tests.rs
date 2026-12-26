@@ -157,7 +157,7 @@ impl Services for Service {
         lock_order::assert_lock_free();
         Ok(self.gate.lock().unwrap().clone())
     }
-    fn prepare(&self, _: &LiveRun, call: &HostCall, view: &PrepareView) -> Result<Prepared> {
+    fn prepare(&self, _: &LiveRun, call: &HostCall, _: &PrepareView) -> Result<Prepared> {
         lock_order::assert_lock_free();
         if crate::kv::is_kv(&call.kind) {
             return Ok(Prepared::Kv(crate::kv::KvLimits::default()));
@@ -176,13 +176,6 @@ impl Services for Service {
                     key: "counter".into(),
                     value: JsonText::new("7").unwrap(),
                 }),
-            });
-        }
-        if op == "read" {
-            return Ok(Prepared::Local {
-                value: JsonText::new(view.overlay.get("counter").unwrap().clone().unwrap())
-                    .unwrap(),
-                effect: None,
             });
         }
         if op == "refuse" {
@@ -1706,6 +1699,45 @@ fn a_kv_call_reads_only_what_it_needs() {
 }
 
 #[test]
+fn only_kv_calls_copy_pending_writes_and_a_read_copies_one() {
+    let mut state = State::new(0);
+    for (key, value) in [("big", Some("1".repeat(4096))), ("gone", None)] {
+        state.overlay.insert(key.into(), value);
+    }
+    let copied = |kind: CallKind, args: serde_json::Value| {
+        let call = HostCall {
+            position: 0,
+            kind,
+            args: JsonText::new(args.to_string()).unwrap(),
+        };
+        PrepareView::of(&state, &Summary::of(&state), &call).overlay
+    };
+    let one = |key: &str| BTreeMap::from([(key.to_owned(), state.overlay[key].clone())]);
+    for kind in [Primitive::KvGet, Primitive::KvDelete] {
+        for key in ["big", "gone"] {
+            let copy = copied(CallKind::Primitive(kind), json!({ "key": key }));
+            assert_eq!(copy, one(key));
+        }
+        for args in [json!({"key":"other"}), json!({}), json!(null)] {
+            assert!(copied(CallKind::Primitive(kind), args).is_empty());
+        }
+    }
+    // The size limit counts all of them.
+    let set = json!({"key":"other","value":1});
+    assert_eq!(
+        copied(CallKind::Primitive(Primitive::KvSet), set),
+        state.overlay
+    );
+    for kind in [
+        CallKind::Primitive(Primitive::Now),
+        CallKind::Primitive(Primitive::SinkDigest),
+        call(0, "query").kind,
+    ] {
+        assert!(copied(kind, json!({"key":"big"})).is_empty());
+    }
+}
+
+#[test]
 fn terminal_effect_failure_rolls_back_summary_overlay_counts_and_tombstones() {
     struct Fail;
     impl TerminalEffects for Fail {
@@ -1853,7 +1885,12 @@ fn local_overlay_sync_order_and_non_success_terminal_detail() {
         let f = Fixture::new();
         let a = f.claim(0);
         a.issue(call(0, "local")).unwrap();
-        a.issue(call(1, "read")).unwrap();
+        a.issue(HostCall {
+            position: 1,
+            kind: CallKind::Primitive(Primitive::KvGet),
+            args: JsonText::new(r#"{"key":"counter"}"#).unwrap(),
+        })
+        .unwrap();
         let issued = HostCall {
             position: 2,
             kind: CallKind::Primitive(Primitive::Now),
