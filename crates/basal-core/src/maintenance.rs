@@ -93,6 +93,11 @@ impl Runtime {
             .trim_next
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let log = *self
+            .shared
+            .log_next
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let now = self.config.clock.now_ms();
         let gate = self
             .shared
@@ -103,10 +108,17 @@ impl Runtime {
             .map(|b| b.retry_at_ms)
             .filter(|at| *at > now)
             .min();
-        Ok([durable, retention.or(Some(now)), trim, gate, pool_next]
-            .into_iter()
-            .flatten()
-            .min())
+        Ok([
+            durable,
+            retention.or(Some(now)),
+            trim,
+            log,
+            gate,
+            pool_next,
+        ]
+        .into_iter()
+        .flatten()
+        .min())
     }
 
     /// Whether basal has any operator decision card still waiting for an

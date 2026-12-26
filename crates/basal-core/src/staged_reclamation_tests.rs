@@ -124,6 +124,67 @@ fn runtime_maintenance_reclaims_below_live_starts_on_retention_cadence() {
     assert_eq!(f.rt.next_wake_at(None).unwrap(), Some(due + 3_600_000));
 }
 
+/// A run that waits for hours is written out again only when that helps: once it
+/// is old enough, after it changed, and when its start keeps a sealed segment.
+/// Deletions that go on every second in the tables don't count.
+#[test]
+fn an_unchanged_run_is_written_out_again_only_to_free_a_segment() {
+    let f = Fixture::new(false);
+    f.install("live", 1, json!({"deadline":"12h"}));
+    f.host.accept.store(true, Ordering::SeqCst);
+    let live = f.admit("live", "waiting");
+    let mut worker = ScriptedWorker::new(vec![
+        op(0, "query", json!({})),
+        WorkerMessage::Blocked { awaiting: vec![0] },
+        suspended(vec![0]),
+    ]);
+    assert_eq!(
+        f.rt.activate(&live, &mut worker).unwrap(),
+        ActivationEnd::Suspended { awaited: vec![0] }
+    );
+    let end = || log(&f.rt).synced_lsn();
+    let log_due = || f.rt.shared.log_next.lock().unwrap().unwrap();
+    let start = || {
+        f.rt.shared
+            .staged_hosts
+            .as_ref()
+            .unwrap()
+            .registry()
+            .reclaim_starts()[&live]
+    };
+    let first = start();
+    f.rt.enforce_deadlines().unwrap();
+    let young = end();
+    // A full batch of deletions makes the next pass over the tables due soon.
+    for _ in 0..3 {
+        f.clock.advance(15 * 60_000);
+        *f.rt.shared.retention_next.lock().unwrap() = Some(f.clock.now_ms());
+        f.rt.enforce_deadlines().unwrap();
+        assert_eq!(end(), young, "deletions in the tables wrote a run");
+    }
+    assert!(f.rt.next_wake_at(None).unwrap().unwrap() <= log_due());
+    f.clock.set(log_due());
+    f.rt.enforce_deadlines().unwrap();
+    let written = end();
+    assert!(written > young);
+    assert!(start() > first);
+    for _ in 0..2 {
+        f.clock.set(log_due());
+        f.rt.enforce_deadlines().unwrap();
+        assert_eq!(end(), written, "an unchanged run was written again");
+    }
+    let held = seal(&f.rt);
+    assert_eq!(start().sequence, held);
+    f.clock.set(log_due());
+    f.rt.enforce_deadlines().unwrap();
+    assert!(start().sequence > held);
+    assert_eq!(floor(&f.rt).first_retained, start().sequence);
+    let written = end();
+    f.clock.set(log_due());
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(end(), written);
+}
+
 #[test]
 fn production_runtime_first_maintenance_reclaims_sealed_backlog() {
     let mut f = Fixture::new(false);

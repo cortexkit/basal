@@ -472,7 +472,9 @@ impl Engine {
         let mut report = self.advance_flows()?;
         self.raise_decisions(&mut CardRetries::default())
             .map_err(|e| self.fail(e))?;
-        report.started.extend(self.start_runs().map_err(|e| self.fail(e))?);
+        report
+            .started
+            .extend(self.start_runs().map_err(|e| self.fail(e))?);
         Ok(report)
     }
 
@@ -481,7 +483,9 @@ impl Engine {
     fn flow_pass(&self) -> Result<PassReport, String> {
         self.check_alive()?;
         let mut report = self.advance_flows()?;
-        report.started.extend(self.start_runs().map_err(|e| self.fail(e))?);
+        report
+            .started
+            .extend(self.start_runs().map_err(|e| self.fail(e))?);
         Ok(report)
     }
 

@@ -1769,7 +1769,7 @@ protect history from retention. Settled host receipts are removed 24 hours after
 a run ends, once nothing in it is unsettled. A later answer for one of its calls
 is still ignored as a duplicate, and a redelivery never causes another send.
 
-Runtime maintenance reclaims eligible sealed run-log segments on its first pass and then on the retention cadence (hourly by default), preserving every live run's replay start.
+Runtime maintenance reclaims eligible sealed run-log segments on its first pass and then on the retention cadence (hourly by default), preserving every live run's replay start. A backlog of deletions in the tables goes on every second without repeating this. A live run older than ten minutes is written to the log again only when it changed since the last time, or when its replay start keeps a segment that could otherwise go.
 
 ### Backup and restore
 
