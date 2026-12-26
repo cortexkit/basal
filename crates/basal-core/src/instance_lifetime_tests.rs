@@ -191,8 +191,8 @@ fn a_renewed_instance_starts_although_a_run_of_the_old_lifetime_is_left() {
     }
 }
 
-/// The rows of an agent that is being moved or is archived were cut as they
-/// were. The clock goes on for them, but nothing may write to them here.
+/// The rows of an agent that is being moved or is archived must stay unchanged.
+/// The clock goes on for them, but nothing may write to them here.
 #[test]
 fn an_end_that_passes_during_a_hold_is_handled_once_the_agent_is_back() {
     use crate::agent_move;

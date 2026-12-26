@@ -1488,7 +1488,8 @@ impl crate::Runtime {
                 let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
                 // A move back replaces an instance that the incoming copy
                 // doesn't carry. Only its flow's row stays, without its values.
-                // The id says that it had these.
+                // The id is made from the template, the agent and the values,
+                // so it still proves that the row is this instance's.
                 let replaced = existing
                     .as_ref()
                     .is_some_and(|(_, _, _, removed, values, _)| *removed && values.is_none());
@@ -1792,7 +1793,7 @@ struct KnownEnds {
 /// A SQL condition on the instance `t`: its end may be handled here now.
 ///
 /// An agent that is being moved, lives on another computer or is archived is
-/// held, and its rows stay as they were cut. Its instances still can't run
+/// held, and its rows stay unchanged. Its instances still can't run
 /// after their end, because admission checks the time itself. An end that
 /// passes meanwhile is handled once the agent is active here again.
 fn may_end() -> String {

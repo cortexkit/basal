@@ -833,9 +833,10 @@ pub fn answer_on(
                 unreachable!()
             };
             crate::grant_loss::stop_polling(tx, &card.flow_id, &provider, &grant)?;
-            // The stop is the person's from now on. An update, an ensure and a
-            // move all keep a stop by a person; the record of the lost
-            // permission stays on this computer and ends with the version.
+            // Record that the operator switched the flow off. An update, an
+            // ensure and a move all keep that. The record of the lost
+            // permission isn't enough, because it stays on this computer and
+            // ends with the version.
             install::disable(
                 tx,
                 &card.flow_id,

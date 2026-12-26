@@ -212,8 +212,8 @@ fn the_tool_says_why_an_instance_is_paused_and_who_can_resume_it() {
 }
 
 /// An ensured copy keeps its settings with the flow or the Catalog's record of
-/// the copy, and isn't listed with them. Its name is worded from them all the
-/// same, and from the id of an owner without a name.
+/// the copy, and lists don't show these settings. The copy's name is worded from
+/// them all the same, and from the id of an owner without a name.
 #[test]
 fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
     const PACKAGE: &str = "zoned-report";
