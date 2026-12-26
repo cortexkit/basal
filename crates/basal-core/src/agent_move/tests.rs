@@ -591,6 +591,37 @@ fn a_live_local_copy_with_new_data_is_a_fork() {
 }
 
 #[test]
+fn the_latest_cut_counts_even_if_the_clock_was_put_back_before_it() {
+    let mut conn = migrated();
+    populate(&conn);
+    let t = tx(&mut conn);
+    // The earlier cut has the greater id and the later time on the clock.
+    for (cut_id, fingerprint, now) in [
+        (BACK, "an older state".to_owned(), 5_000),
+        (CUT, fingerprint(&t, AGENT).unwrap(), 1_000),
+    ] {
+        save_cut(
+            &t,
+            &Cut {
+                cut_id: cut_id.into(),
+                agent: Some(AGENT.into()),
+                side: "receiver".into(),
+                step: "activated".into(),
+                refs: json!([]),
+                session_ref: Some("0".repeat(32)),
+                end_offset: None,
+                digest: None,
+                fingerprint: Some(fingerprint),
+                dropped: None,
+            },
+            now,
+        )
+        .unwrap();
+    }
+    assert_eq!(local(&t, AGENT).unwrap(), Local::AtCut);
+}
+
+#[test]
 fn activate_refuses_a_live_run_on_an_at_cut_receiver() {
     let source = migrated();
     populate(&source);

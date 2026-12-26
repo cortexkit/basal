@@ -236,6 +236,50 @@ fn a_restore_here_still_works_after_the_history_retention_has_passed() {
     assert_eq!(sweep(), ["run-a-1"], "retention goes on after the restore");
 }
 
+/// The archive hold names the cut that its rows belong to. Another cut that this
+/// computer dated later, before its clock was put back, says nothing about them.
+#[test]
+fn a_restore_here_works_when_the_clock_was_put_back_before_the_archive() {
+    let door = FakeDoor::new();
+    let b = Computer::new("restore-clock-b", &door);
+    let a = Computer::new("restore-clock-a", &door);
+    b.seed();
+    move_agent(&door, &b, &a, CUT);
+    // The agent ran here after it arrived.
+    a.exec(
+        "INSERT INTO run_history(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,trigger,admitted_at,admit_seq,ended_at,state,result_size,call_counts,writes_sent,tokens_charged,cost_microusd,broken,activation_count,script_started,phase,deadline_exempt,history_lost,commit_seq)
+           SELECT 'run-a-2','f-alpha',1,snapshot_id,'t2','schedule','{}',20,2,21,'succeeded',0,'{}',0,0,0,0,1,1,'done',0,0,2 FROM run_snapshots",
+    );
+    let before = snapshot(&a);
+    archive_agent(&door, &a);
+    // A build that dated cuts by the clock alone left these times behind.
+    a.exec(&format!(
+        "UPDATE agent_move_cuts SET updated_at=CASE cut_id WHEN '{CUT}' THEN 1000000 ELSE 700000 END"
+    ));
+    assert_eq!(
+        a.sample("receiver", "agent_data.diverged", RESTORE)
+            .unwrap(),
+        json!({"refs": [{"state": "at_cut"}]})
+    );
+    restore(&a, Op::Import, ARCHIVE_CUT).unwrap();
+    assert_eq!(restore(&a, Op::Activate, ARCHIVE_CUT).unwrap(), json!({}));
+    assert_eq!(snapshot(&a), before);
+    assert!(a.sql(HOLDS).is_empty());
+}
+
+#[test]
+fn a_change_made_during_the_archive_still_refuses_the_restore() {
+    let door = FakeDoor::new();
+    let a = Computer::new("restore-changed", &door);
+    a.seed();
+    archive_agent(&door, &a);
+    a.exec("UPDATE kv SET value='5',revision=5");
+    assert_eq!(
+        code(restore(&a, Op::Import, ARCHIVE_CUT)),
+        RefusalCode::LocalAdvanced
+    );
+}
+
 #[test]
 fn an_archived_empty_agent_is_reopened_without_an_item() {
     let door = FakeDoor::new();

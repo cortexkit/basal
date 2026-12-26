@@ -308,10 +308,14 @@ pub fn cut(conn: &Connection, cut_id: &str) -> Result<Option<Cut>> {
     .transpose()
 }
 
+/// Writes a cut's checkpoint. [`local`] takes the agent's latest cut by
+/// `updated_at`, and the clock can be put back between two cuts, so a cut always
+/// gets a later time than every cut of the agent written before it.
 pub fn save_cut(tx: &Transaction, cut: &Cut, now_ms: i64) -> Result<()> {
     tx.execute(
         "INSERT INTO agent_move_cuts(cut_id,agent_id,side,step,refs,session_ref,end_offset,digest,fingerprint,dropped,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,
+            MAX(?11,COALESCE((SELECT MAX(updated_at)+1 FROM agent_move_cuts WHERE agent_id=?2),?11)))
          ON CONFLICT(cut_id) DO UPDATE SET agent_id=excluded.agent_id,side=excluded.side,step=excluded.step,
             refs=excluded.refs,session_ref=excluded.session_ref,end_offset=excluded.end_offset,
             digest=excluded.digest,fingerprint=excluded.fingerprint,dropped=excluded.dropped,updated_at=excluded.updated_at",
@@ -497,12 +501,19 @@ pub fn local(conn: &Connection, agent: &str) -> Result<Local> {
     if !has_cut_history(conn, agent)? && first_use(conn, agent)?.is_none() {
         return Ok(Local::Unused);
     }
+    // An archived agent's rows are compared with the cut its hold names,
+    // whatever the clock said when other cuts were written.
+    let archived = match hold(conn, agent)? {
+        Some(Hold::Archived { cut_id, .. }) => Some(cut_id),
+        _ => None,
+    };
     let last: Option<(String, bool)> = conn
         .query_row(
             "SELECT fingerprint, step='activated' AND session_ref IS NULL FROM agent_move_cuts \
              WHERE agent_id=?1 AND fingerprint IS NOT NULL \
-             AND step IN ('exported','released','activated') ORDER BY updated_at DESC, cut_id DESC LIMIT 1",
-            [agent],
+             AND step IN ('exported','released','activated') AND (?2 IS NULL OR cut_id=?2) \
+             ORDER BY updated_at DESC, cut_id DESC LIMIT 1",
+            params![agent, archived],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
