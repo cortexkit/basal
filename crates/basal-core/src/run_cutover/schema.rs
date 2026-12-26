@@ -551,6 +551,14 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
                      CREATE INDEX flow_tool_calls_saved ON flow_tool_calls(saved_at)
                          WHERE result IS NOT NULL;",
     },
+    Migration {
+        version: 78,
+        // Mark support for template instances that run until stopped without
+        // rewriting any rows. Older programs refuse the newer ledger; undo must
+        // restore the pre-update store copy and both binaries (ck-basal and
+        // ck-basal-worker).
+        statements: "SELECT 1;",
+    },
 ];
 
 /// Each different codemode tool list, stored once under its `catalog_digest`,

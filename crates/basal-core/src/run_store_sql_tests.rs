@@ -324,6 +324,86 @@ fn flow_reply_migration_77_preserves_a_populated_v76_store() {
     assert_eq!(after, before);
 }
 
+fn v77_migrations() -> &'static [cortexkit_store::Migration] {
+    let chain = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 77)];
+    assert_eq!(chain.last().unwrap().version, 77);
+    chain
+}
+
+fn open_migration_store(path: &std::path::Path) -> cortexkit_store::SqliteStore {
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+
+    crate::sqlite::initialize().unwrap();
+    cortexkit_store::open_sqlite(&StorageDescriptor {
+        module_id: "basal".into(),
+        storage_namespace: "core".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap()
+}
+
+#[test]
+fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "ongoing-marker-upgrade");
+    let path = dir.join("store.db");
+    let old = open_migration_store(&path);
+    assert_eq!(
+        old.migrate(crate::schema::NAMESPACE, v77_migrations())
+            .unwrap()
+            .recorded,
+        77
+    );
+    old.with_conn_fenced(|conn| {
+        conn.execute_batch(crate::schema::CODEMODE_CATALOGS)?;
+        conn.execute_batch(
+            "INSERT INTO meta(key,value) VALUES ('store_id','0123456789abcdef');
+             INSERT INTO flows(flow_id,owner,created_at,package,approved_version)
+             VALUES ('watch_copy','agent',15,'watch',1);
+             INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,seq,current_version)
+             VALUES ('watch_copy','{\"project\":\"sample\"}','[]',900000,1,1);
+             INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at)
+             VALUES ('watch_copy',1,'flow_instance_created','{\"expires_at\":900000}',15);
+             INSERT INTO flow_tool_calls(carrier,call_key,agent,result,saved_at)
+             VALUES ('broca','answered','agent','{\"Ok\":{}}',15);",
+        )
+    })
+    .unwrap();
+    let observer = crate::sqlite::open(&path).unwrap();
+    assert_eq!(schema_number(&observer), 77);
+    let mut before = store_contents(&observer);
+    before.remove("cortexkit_schema_version").unwrap();
+    drop(old);
+
+    let store = Store::open(&path, Durability::throwaway()).unwrap();
+    assert_eq!(schema_number(&observer), 78);
+    let mut after = store_contents(&observer);
+    after.remove("cortexkit_schema_version").unwrap();
+    assert_eq!(after, before);
+    drop(store);
+    drop(observer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ongoing_marker_v78_exceeds_v77_supported_schema() {
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "ongoing-marker-floor");
+    let path = dir.join("store.db");
+    drop(Store::open(&path, Durability::throwaway()).unwrap());
+
+    let chain = v77_migrations();
+    let old = open_migration_store(&path);
+    // The shared migrator reports the recorded version even for a shorter
+    // chain. Basal's opener uses that value to refuse a newer store.
+    let outcome = old.migrate(crate::schema::NAMESPACE, chain).unwrap();
+    assert_eq!(outcome.recorded, 78);
+    assert!(outcome.recorded > chain.last().unwrap().version);
+    drop(old);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn store_contents(conn: &Connection) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
     let names = conn
         .prepare(
