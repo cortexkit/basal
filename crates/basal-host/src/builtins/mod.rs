@@ -886,10 +886,11 @@ impl BuiltinHost {
             })),
             Err(Failure::Refused(d)) => Ok(Dispatched::Completed(d.outcome())),
             Err(Failure::RefusedCode(code)) => Ok(Dispatched::Completed(HostOutcome::rejected(
-                crate::rejection_text(&code, "secret use was refused").unwrap_or_else(|_| {
-                    crate::rejection_text("secret_refused", "secret use was refused")
-                        .expect("bounded refusal")
-                }),
+                crate::rejection_text(&code, crate::secrets::refusal_message(&code))
+                    .unwrap_or_else(|_| {
+                        crate::rejection_text("secret_refused", "secret use was refused")
+                            .expect("bounded refusal")
+                    }),
             ))),
             Err(Failure::Transport(e)) => Err(e),
         }

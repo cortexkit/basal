@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "github-repo-events",
-  "version": 7,
+  "version": 8,
   "title": "GitHub activity",
   "purpose": "Send one Fonso a standing digest of issues, pull requests and releases in one GitHub repository.",
   "explanation": "Wakes a Fonso when an issue or pull request opens in one GitHub repository, or when a person comments. Pushes, bot comments and releases go into its digest without waking it. The repository must belong to one of the Fonso's projects, or to its GitHub bot. When it starts, it checks whether notices for the repository will reach the Fonso, and says so if they won't. The watch reads event details from Service Connections and makes no changes on GitHub.",
-  "changes": "If no notices come because CortexKit's GitHub app wasn't given the repository, the message now says so and what the person can do. Nothing else changes.",
+  "changes": "If the repository has another name on GitHub now, a message says so when the automation starts, with the new name if it's known. Until now nothing was said, and no notices came. Nothing else changes.",
   "display": {
     "icon": "activity",
     "name": ["GitHub activity in {repo}"]

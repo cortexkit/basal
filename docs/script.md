@@ -48,6 +48,12 @@ even if the vault labels them `transient`. For a catalog flow, `needs_connect`
 means the provider must be connected and `approval_required` means the vault
 grant still needs approval.
 Both reject the fetch; Basal does not file an approval card for them.
+`not_found` and `credential_replaced` mean that the key was deleted or replaced.
+An approval is for the key that was there then, so the version can't use a new
+one: the automation must be installed again as a new version and approved, and
+`error.message` says so. Installing the same version again changes nothing. If
+the run fails, its owner gets a [notice](ops.md#health-and-owner-notices) at the
+first failure.
 Vault store/transport failures defer with bounded backoff; route readiness
 follows the ordinary scope rules. No error text
 contains released material. The journal freezes the public request and a
@@ -445,7 +451,7 @@ Grant boards in the hashed manifest with
 `agent` is a concrete agent name. Core also accepts `$self`, but basal admits
 it only in templates and packages, as for every sink; it resolves to the
 instance owner's stable id. An ordinary agent-authored flow may name only its
-own agent. With an audience, the grant must use
+own agent, and that name keeps [meaning the owner](manifest.md#agent-fields) after a rename. With an audience, the grant must use
 `$audience`, and each call supplies a concrete recipient; core checks current
 audience membership. Duplicate agents, missing or blank titles, titles over 56
 characters, and control characters in titles are refused at install and dry run.

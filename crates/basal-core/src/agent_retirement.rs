@@ -48,6 +48,19 @@ fn is_agent(agent: &str) -> bool {
     !agent.is_empty() && agent != crate::decisions::OPERATOR_ACTOR && !agent.starts_with("local:")
 }
 
+/// The lasting id of the Fonso that installed this version under its own name.
+/// `None` for the operator, a local author, and a copy of a package or template.
+pub(crate) fn agent_author(conn: &Connection, flow: &str, version: u32) -> Result<Option<String>> {
+    let author: Option<String> = conn
+        .query_row(
+            "SELECT author FROM installs WHERE flow_id=?1 AND version=?2",
+            params![flow, version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(author.filter(|author| is_agent(author)))
+}
+
 pub(crate) fn for_agent(conn: &Connection, agent: &str) -> Result<Option<String>> {
     Ok(conn.query_row(
         "SELECT json_object('agent_id',agent_id,'status',status,'merged_into',merged_into,'at_ms',confirmed_at_ms,\

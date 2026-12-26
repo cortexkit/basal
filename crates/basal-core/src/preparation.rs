@@ -33,6 +33,11 @@ pub(crate) struct CallPreparation<'a> {
     pub(crate) deadline_at: Option<i64>,
     /// The approved manifest of the run's version, bound to the run.
     pub(crate) manifest: &'a Manifest,
+    /// The lasting id of the Fonso that installed the version under its own
+    /// name. Its flow without an audience may name only itself, which the
+    /// install checked. So every name in such a manifest means this Fonso, also
+    /// after it was renamed and its old name went to another one.
+    pub(crate) owner: Option<&'a str>,
     /// The saved policies of the run's version. Only `Op` calls need them.
     pub(crate) tool_policies: Option<&'a crate::classify_cost::ToolPolicies>,
     /// The run as copied under its actor; preparation itself runs without it.
@@ -110,6 +115,9 @@ impl CallPreparation<'_> {
                 if grants.is_empty() {
                     return Err(Refusal::denied("board.read has no approved board audience"));
                 }
+                if let Some(author) = self.owner {
+                    return Ok(json!({"agents": [owner.unwrap_or(author)]}));
+                }
                 let agents = self
                     .rt
                     .catalog()
@@ -164,6 +172,7 @@ impl CallPreparation<'_> {
         // Before the board target is looked up in the registry, so a
         // placeholder is refused for what it is rather than as an unknown agent.
         authorize::placeholder_target(manifest, &call.kind, &args)?;
+        let owner = self.owner.filter(|_| manifest.audience.is_none());
         let resolved_manifest = if matches!(call.kind, CallKind::Primitive(Primitive::SinkBoard))
             && !manifest.board.is_empty()
         {
@@ -173,26 +182,32 @@ impl CallPreparation<'_> {
                     "sink.board needs an agent reference",
                 )
             })?;
+            // A name from the owner's own manifest needs no lookup. Any other
+            // one may still be the owner's present name.
+            let names_owner = owner
+                .filter(|_| manifest.board.iter().any(|grant| grant.agent == target))
+                .map(|owner| vec![Some(owner.to_owned())]);
             let mut refs = vec![target];
-            if manifest.audience.is_none() {
+            if manifest.audience.is_none() && owner.is_none() {
                 refs.extend(manifest.board.iter().map(|grant| grant.agent.as_str()));
             }
             // Resolve the target and every grant from the same registry read,
             // so aliases are compared as stable ids without a second lookup.
-            let resolved = match self.rt.catalog().resolve_agents(&refs) {
-                Ok(ids) if ids.len() == refs.len() => ids,
-                _ => {
-                    return Ok(Prepared {
-                        deferred: Some(basal_host::flow_refusal::FlowRefusal::new(
-                            basal_host::flow_refusal::RefusalReason::SinkBoardTargetUnavailable,
-                            basal_host::subc_catalog::CORE,
-                            "agent.list",
-                        )),
-                        args: Some(args),
-                        ..Prepared::default()
-                    });
-                }
-            };
+            let resolved =
+                match names_owner.map_or_else(|| self.rt.catalog().resolve_agents(&refs), Ok) {
+                    Ok(ids) if ids.len() == refs.len() => ids,
+                    _ => {
+                        return Ok(Prepared {
+                            deferred: Some(basal_host::flow_refusal::FlowRefusal::new(
+                                basal_host::flow_refusal::RefusalReason::SinkBoardTargetUnavailable,
+                                basal_host::subc_catalog::CORE,
+                                "agent.list",
+                            )),
+                            args: Some(args),
+                            ..Prepared::default()
+                        });
+                    }
+                };
             let agent = resolved[0].as_ref().ok_or_else(|| {
                 Refusal::new(
                     "sink_board_target_not_granted",
@@ -201,7 +216,11 @@ impl CallPreparation<'_> {
             })?;
             args["agent"] = Value::String(agent.clone());
             let mut resolved_manifest = manifest.clone();
-            if manifest.audience.is_none() {
+            if let Some(owner) = owner {
+                for grant in &mut resolved_manifest.board {
+                    grant.agent = owner.to_owned();
+                }
+            } else if manifest.audience.is_none() {
                 resolved_manifest.board = manifest
                     .board
                     .iter()
@@ -256,6 +275,16 @@ impl CallPreparation<'_> {
                 args: Some(args),
                 ..Prepared::default()
             });
+        }
+        if let Some(owner) = owner
+            && matches!(
+                call.kind,
+                CallKind::Primitive(
+                    Primitive::SinkDigest | Primitive::SinkStatus | Primitive::Facts
+                )
+            )
+        {
+            args["agent"] = Value::String(owner.to_owned());
         }
         if matches!(
             call.kind,

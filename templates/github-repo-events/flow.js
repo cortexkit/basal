@@ -178,10 +178,26 @@ async function checkCoverage() {
   } catch {
     return;
   }
-  // Only a clear "not covered" is worth a message. An older Plexus doesn't know
-  // the action, and a refusal says nothing about the repository.
-  if (answer?.error || answer?.result?.covered !== false) return;
+  // Only a clear "not covered" or a new name is worth a message. An older Plexus
+  // doesn't know the action, and a refusal says nothing about the repository.
+  if (answer?.error || typeof answer?.result?.covered !== 'boolean') return;
   const repo = sanitize(params.repo);
+  // Notices carry the repository's present name, so none matches a former one,
+  // even if the repository is covered.
+  const current = answer.result.current_name;
+  if (current != null) {
+    // Another program sent the name: repeat it only if it could be a value of
+    // this template's own repository setting.
+    const known = typeof current === 'string' && current.length <= 200 &&
+      /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(current);
+    const text = `No notices will come for "${repo}", because the repository ` + (known ?
+      `is called "${current}" on GitHub now. End this automation and start it with that name.` :
+      'has another name on GitHub now. End this automation and start it with the new name.');
+    const fields = { repo, reason: 'repository_renamed', ...(known ? { current_name: current } : {}) };
+    await sink.digest(self.agent_id, boundedDigest(`No notices for ${repo}`, text, fields, {}, []), 'wake');
+    return;
+  }
+  if (answer.result.covered) return;
   const reason = short(sanitize(answer.result.reason).trim() || 'unknown', MAX_REASON_BYTES);
   const never = `No notices will come for "${repo}"`;
   const notYet = `No notices come for "${repo}" yet`;

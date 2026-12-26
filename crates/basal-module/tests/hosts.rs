@@ -954,6 +954,58 @@ fn routing_host_runs_install_decision_facts_ops_and_sinks_end_to_end() {
     assert_eq!(fake.calls("sink.status").len(), 1);
 }
 
+/// The manifest and the script name the owner by its display name. After the
+/// approval the owner is renamed, and another Fonso gets the old name.
+#[test]
+fn a_flow_reaches_its_renamed_owner_and_not_the_fonso_that_has_the_old_name_now() {
+    let fake = Fake::new();
+    fake.catalog.lock().unwrap()["modules"].as_array_mut().unwrap().push(json!({"module_id":"prefrontal","roles":[
+        {"role":"management_surface","operations":[{"name":"board.read","kind":"query"}],"config_schema":{},"observability":[],"identity_scope":[],"concurrency":"serial"}
+    ],"control_ops":[]}));
+    let consent = Arc::new(CoreConsent::new(fake.clone()));
+    let f = worker_fixture(fake.clone(), consent.clone(), "renamed-owner");
+    let mut m = manifest();
+    m["board"] = json!([{"agent":"SYNAPSE","title":"Work"}]);
+    m["board_read"] = json!(["SYNAPSE"]);
+    m["ops"] = json!([{"module":"prefrontal","op":"board.read"}]);
+    common::install(
+        &f,
+        &agent_on_scope("ag_synapse", "scope-live"),
+        "await facts('SYNAPSE');
+         await sink.digest('SYNAPSE',{title:'x',body:'y'},'silent');
+         await sink.status('SYNAPSE','ready');
+         await sink.board.append('SYNAPSE','work');
+         await ops.call('prefrontal','board.read',{});
+         return await sink.digest('SOMEONE',{title:'x',body:'y'},'silent').catch(e => e.data.code);",
+        &m,
+    );
+    fake.settle_install("host-flow", 1, Some("approve"));
+    consent.poll_once().unwrap();
+    let renamed = || {
+        Ok(json!({"agents":[
+            {"agent_id":"ag_other","name":"SYNAPSE"},
+            {"agent_id":"ag_synapse","name":"RENAMED"},
+        ]}))
+    };
+    fake.enqueue("agent.list", (0..50).map(|_| renamed()).collect());
+    let run = common::admit(&f, "host-flow", "renamed");
+    f.module.engine.run_until_idle(50).unwrap();
+    let done = f.module.rt.run(&run).unwrap();
+    assert_eq!(done.state, RunState::Succeeded, "{done:?}");
+    assert_eq!(done.result.as_deref(), Some("\"denied\""));
+    for op in ["agent.facts", "sink.digest", "sink.status", "sink.board"] {
+        let sent = fake.calls(op);
+        assert_eq!(sent.len(), 1, "{op}");
+        assert_eq!(sent[0]["params"]["agent"], "ag_synapse", "{op}");
+    }
+    let reads = fake.calls_to("prefrontal", "board.read");
+    assert_eq!(reads.len(), 1);
+    assert_eq!(
+        reads[0]["params"]["audience"],
+        json!({"agents":["ag_synapse"]})
+    );
+}
+
 #[test]
 fn stored_prefrontal_approval_dispatches_without_changing_manifest_bytes() {
     let fake = Fake::new();

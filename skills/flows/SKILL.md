@@ -114,6 +114,9 @@ and `flow(action="list")` to check approval.
   with an audience). Runs of one flow never overlap.
 - Without an audience, an agent-owned flow may name only its own agent in
   `sinks`, `status`, `board`, `board_read`, `claims` and `facts.targets`.
+  Write your stable agent id there, not your display name: a name can change.
+  With an audience, `sinks`, `status`, `board` and `board_read` take
+  `$audience`; packages and templates use `$self`.
   To deliver to others, request a workspace or global audience; claims and
   named facts targets stay owner-only. Only a global audience can use
   `facts: {"targets": ["$audience"]}` for public facts, without `text: true`.
@@ -190,6 +193,10 @@ values, with no card. Each instance runs as its creator, has an expiry
 (`expires_in`, up to the template's lifetime cap), and has an id tied to the
 template, agent and validated values. Instantiating again with the same values
 returns the same id; it can extend the expiry or select a newer approved version.
+Extending a `watch-github` instance doesn't extend what Service Connections does
+for it: a repository outside your projects is watched only until the expiry you
+gave at the start, at most 30 days. So don't extend it: instantiate it again when
+its time is up.
 
 | Template | Params | Use |
 |---|---|---|
@@ -230,6 +237,9 @@ The refusal names a code and usually the field. Common ones:
 an undeclared event or version, a new `version` not above the approved one,
 `params_require_package` (`params` only belong in templates), and
 `sink_target_not_in_audience` (recipient outside your approved audience,
-reported at delivery). The full contracts are at
+reported at delivery). If a `net.fetch` with a `secret`, or the message that your
+flow failed, says `not_found` or `credential_replaced`, the key was deleted or
+replaced: install the flow again as a new `version` and have it approved. The
+same version stays refused. The full contracts are at
 https://github.com/cortexkit/basal/tree/main/docs: `manifest.md`, `script.md`,
 `templates.md` and `ops.md`.

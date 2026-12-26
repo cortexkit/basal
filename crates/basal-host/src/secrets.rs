@@ -306,6 +306,22 @@ pub(crate) fn decode_use_reply(
     })
 }
 
+/// Whether the vault says with `code` that a declared key isn't there any more:
+/// it was deleted, or another one took its place. Both are final for the version
+/// that asked, because its approval was given for the old key.
+pub fn key_gone(code: &str) -> bool {
+    matches!(code, "not_found" | "credential_replaced")
+}
+
+/// What a script is told when the vault refuses a key with `code`.
+pub(crate) fn refusal_message(code: &str) -> &'static str {
+    if key_gone(code) {
+        "the key was deleted or replaced, and this version isn't approved for a new one. Install the automation again as a new version and have it approved"
+    } else {
+        "secret use was refused"
+    }
+}
+
 pub(crate) fn attested_stamp(
     scope: &crate::flow_scope::FlowScope,
     request: &crate::CallRequest,
