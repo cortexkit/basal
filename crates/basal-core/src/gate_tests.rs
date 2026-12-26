@@ -235,6 +235,18 @@ fn next_wake_includes_the_install_gate_retry() {
 }
 
 #[test]
+fn a_gate_wait_ends_when_the_clock_was_put_back() {
+    let mut fixture = crate::runtime_authorization_regressions::TestRuntime::new();
+    let clock = crate::Clock::manual(3_600_000);
+    std::sync::Arc::make_mut(&mut fixture.rt.config).clock = clock.clone();
+    let rt = &fixture.rt;
+    rt.back_off("waiting", None).unwrap();
+    assert!(rt.gate_wait("waiting").is_some());
+    clock.set(0);
+    assert_eq!(rt.gate_wait("waiting"), None);
+}
+
+#[test]
 fn new_gate_backoffs_reap_terminal_and_pruned_runs() {
     let fixture = crate::runtime_authorization_regressions::TestRuntime::new();
     let rt = &fixture.rt;

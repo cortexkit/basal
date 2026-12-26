@@ -470,7 +470,7 @@ impl Rig {
         self.m().rt.store().write(|tx| {
             basal_core::install::disable(tx, flow, &basal_core::Actor::Core, "grant_lost", common::T0)
                 .map_err(|e| basal_core::CoreError::Invalid(e.to_string()))?;
-            tx.execute("INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at) VALUES (?1,'github','opaque','original',1,'lost-run',1,'polling',?2,?3)", rusqlite::params![flow, common::T0+1_000_000, common::T0])?;
+            tx.execute("INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at) VALUES (?1,'github','opaque','original',1,'lost-run',1,'polling',?2,?3)", rusqlite::params![flow, common::T0+60_000, common::T0])?;
             tx.execute("INSERT INTO decision_cards(dedup_key,kind,flow_id,version,run_id,instance,card,state,created_at) VALUES (?1,'grant_lost',?2,1,'lost-run',1,?3,'open',?4)", rusqlite::params![decisions::grant_lost_key(flow,"github","opaque"),flow,decisions::context_json(&context).to_string(),common::T0])?;
             Ok(())
         }).unwrap();

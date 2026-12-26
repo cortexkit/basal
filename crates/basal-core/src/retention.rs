@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use basal_host::builtins::fs::{self as host_fs, TempHold, TempLease, TempLedger};
 
+use crate::clock::timer_due;
 use crate::error::Result;
 use crate::runtime::{Runtime, Shared};
 
@@ -69,12 +70,6 @@ impl Default for RetentionConfig {
 
 fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-}
-
-/// Whether a timer has come, given the longest it was ever set ahead. One that
-/// lies further ahead was set before the clock was put back.
-fn timer_due(at: i64, now: i64, longest: Duration) -> bool {
-    now >= at || at.saturating_sub(now) > millis(longest).max(1)
 }
 
 impl Runtime {

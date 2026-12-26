@@ -8,6 +8,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use crate::store::system_now_ms;
 use std::cell::Cell;
@@ -46,6 +47,15 @@ pub(crate) const PUT_BACK_MS: i64 = 60_000;
 /// Whether the clock was put back since `stored` was the present.
 pub(crate) fn put_back_since(stored: i64, now: i64) -> bool {
     stored > now.saturating_add(PUT_BACK_MS)
+}
+
+/// Whether a wait that ends at `at` is over, given the longest wait that can
+/// have set it. An end further ahead was set before the clock was put back and
+/// says nothing any more: without this, a wait of seconds would last as long
+/// as the clock was put back.
+pub fn timer_due(at: i64, now: i64, longest: Duration) -> bool {
+    let longest = i64::try_from(longest.as_millis()).unwrap_or(i64::MAX);
+    now >= at || put_back_since(at.saturating_sub(longest), now)
 }
 
 /// Called after a manual clock moves.
@@ -163,6 +173,18 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let watchers = clock.manual.as_ref().unwrap().watchers.lock().unwrap();
         assert!(watchers.is_empty(), "a dropped watcher must not be kept");
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_time_or_when_the_clock_was_put_back() {
+        const HOUR: i64 = 3_600_000;
+        let due = |now| timer_due(HOUR + 5_000, now, Duration::from_secs(30));
+        assert!(!due(HOUR));
+        assert!(!due(HOUR + 4_999));
+        assert!(due(HOUR + 5_000));
+        // A reader that took the time a moment earlier must not end the wait.
+        assert!(!due(HOUR - 1_000));
+        assert!(due(0));
     }
 
     #[test]

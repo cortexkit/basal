@@ -63,6 +63,24 @@ fn spawn_backoff_is_exponential_capped_and_visible() {
 }
 
 #[test]
+fn a_failed_start_is_tried_again_after_the_clock_was_put_back() {
+    let pool = pool();
+    let failed = |pool: &Pool| {
+        matches!(
+            pool.acquire(Binding::Flow("f".into())),
+            Err(PoolError::Spawn(_))
+        )
+    };
+    assert!(failed(&pool));
+    assert!(!failed(&pool), "the pool waits before the next start");
+    pool.shared.clock.set(-3_600_000);
+    assert_eq!(pool.stats().spawn_retry_in_ms, 0);
+    assert_eq!(pool.next_maintenance_at(), None);
+    assert!(failed(&pool), "a new start, not a wait of an hour");
+    assert_eq!(pool.stats().spawn_retry_in_ms, 500);
+}
+
+#[test]
 fn spawn_failure_notifies_the_engine_and_arms_the_pool_retry() {
     let pool = pool();
     let (tx, rx) = std::sync::mpsc::channel();

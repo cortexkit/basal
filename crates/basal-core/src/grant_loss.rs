@@ -252,6 +252,13 @@ pub struct GrantLoss {
     pub lost_at_ms: i64,
 }
 
+impl GrantLoss {
+    fn poll_due(&self, now: i64) -> bool {
+        let longest = std::time::Duration::from_millis(RETRY_MAX_MS.unsigned_abs());
+        crate::clock::timer_due(self.next_poll_at_ms, now, longest)
+    }
+}
+
 /// Strings remain byte-for-byte opaque. Structured references use recursively
 /// sorted object keys and compact JSON, independent of map insertion order.
 pub fn grant_key(grant: &Value) -> Result<(String, bool)> {
@@ -493,7 +500,7 @@ impl Runtime {
         let now = self.config.clock.now_ms();
         let pending = self.store().read(|c| {
             for loss in polling_losses(c)? {
-                if !eligible(c, &loss)? || (loss.echoable && loss.next_poll_at_ms <= now) {
+                if !eligible(c, &loss)? || (loss.echoable && loss.poll_due(now)) {
                     return Ok(true);
                 }
             }
@@ -510,7 +517,7 @@ impl Runtime {
                     crate::decisions::close_stale_grants(tx, &loss.flow_id, now)?;
                     continue;
                 }
-                if !loss.echoable || loss.next_poll_at_ms > now { continue; }
+                if !loss.echoable || !loss.poll_due(now) { continue; }
                 let delay = RETRY_MS.saturating_mul(1i64 << loss.failures.min(16)).min(RETRY_MAX_MS);
                 tx.execute("UPDATE flow_grant_losses SET failures=MIN(failures+1,4294967295),next_poll_at=?4 WHERE flow_id=?1 AND provider=?2 AND grant_key=?3", params![loss.flow_id,loss.provider,loss.grant,now.saturating_add(delay)])?;
                 due.push(loss);
