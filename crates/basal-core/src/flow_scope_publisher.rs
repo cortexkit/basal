@@ -10,7 +10,7 @@ use basal_host::{
 use rusqlite::{Connection, OptionalExtension, params};
 use subc_protocol::scope::{ScopeEnd, ScopeRecord, ScopeRecordOutcome};
 
-use super::source::{self, Candidate};
+use super::source::{self, Candidate, ScopeAgent};
 use crate::{CoreError, Result, Runtime};
 
 const BASELINE_ATTEMPTS: u8 = 3;
@@ -47,6 +47,23 @@ pub struct ScopePublisher {
     next_expiry: Option<i64>,
     /// What the last pass took from the daemon; `None` if it got none.
     daemon: Option<DaemonInputs>,
+    /// The last answer of the agent registry about authors.
+    authors: Option<Authors>,
+    /// The last pass read all its inputs and sent what it had to.
+    settled: bool,
+    /// Only the limit of the last sleep ran out: the coming pass is there in
+    /// case something was missed, and nothing says that anything changed.
+    unprompted: bool,
+}
+
+/// The registry answers with the whole list of agents, however few are asked
+/// for. A pass that nothing asked for uses the last answer until it is this old.
+const AUTHORS_MAX_AGE_MS: i64 = 5 * 60 * 1000;
+
+struct Authors {
+    read_at: i64,
+    /// The agent each author names, if the registry has one.
+    agents: BTreeMap<String, Option<String>>,
 }
 
 struct DaemonInputs {
@@ -234,6 +251,7 @@ impl ScopePublisher {
         self.daemon = None;
         self.next_expiry = None;
         let retry = self.settled_pass(rt, transport);
+        self.unprompted = false;
         rt.shared
             .flow_scope_backing_off
             .store(retry, std::sync::atomic::Ordering::Release);
@@ -278,6 +296,9 @@ impl ScopePublisher {
                 &stopped,
             );
             if rung.changed || stopped() || left().is_zero() {
+                self.unprompted = self.settled
+                    && rung == Rung::default()
+                    && expiry.is_none_or(|at| at > rt.config.clock.now_ms());
                 return;
             }
             match self.compare(transport) {
@@ -318,7 +339,9 @@ impl ScopePublisher {
     }
 
     fn settled_pass(&mut self, rt: &Runtime, transport: &dyn Transport) -> bool {
-        match self.pass(rt, transport) {
+        let result = self.pass(rt, transport);
+        self.settled = result.is_ok();
+        match result {
             Ok(issues) => {
                 self.busy_passes = 0;
                 let retry = !issues.is_empty();
@@ -358,6 +381,7 @@ impl ScopePublisher {
             match self.try_pass(rt, transport).map_err(PassFailure::Issue)? {
                 Attempt::Stable(issues) => return Ok(issues),
                 Attempt::InputsChanged(input) => {
+                    self.unprompted = false;
                     tracing::debug!(
                         attempt,
                         input,
@@ -416,33 +440,27 @@ impl ScopePublisher {
             modules: source::target_providers(&catalog),
         });
         // An author is not treated as an agent unless the registry resolves
-        // it. Workspace and global scopes never inherit the author's authority.
-        let authors = stored
+        // it. Workspace and global scopes never inherit the author's authority,
+        // and an instance already names its agent, so only the authors of other
+        // records are looked up.
+        let inputs = stored
             .iter()
-            .filter_map(|candidate| candidate.owner.as_deref())
-            .filter(|name| !matches!(*name, "operator" | "local:unverified"))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let agents = if authors.is_empty() {
-            Vec::new()
-        } else {
-            rt.catalog()
-                .resolve_agents(&authors)
-                .map_err(|error| publication_error(error, "scope_agent_registry_unavailable"))?
-        };
-        if authors.len() != agents.len() {
-            return Err(scope_issue(
-                "scope_agent_registry_unavailable",
-                "Agent registry returned an incomplete baseline.",
-                None,
-            ));
-        }
-        let agents = authors.into_iter().zip(agents).collect::<BTreeMap<_, _>>();
+            .map(|candidate| candidate.scope_inputs().map(|inputs| (candidate, inputs)))
+            .collect::<Result<Vec<_>>>()
+            .map_err(store_unavailable)?;
+        let authors = inputs
+            .iter()
+            .filter(|(_, inputs)| inputs.targets.is_ok())
+            .filter_map(|(_, inputs)| match inputs.agent {
+                ScopeAgent::Author(author) => Some(author),
+                ScopeAgent::None | ScopeAgent::Instance(_) => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let same_connection = session.synced && !new_session;
+        let agents = self.resolve_authors(rt, &authors, now, same_connection)?;
         let mut heads = Vec::new();
         let mut issues = Vec::new();
-        for candidate in &stored {
-            let inputs = candidate.scope_inputs().map_err(store_unavailable)?;
+        for (candidate, inputs) in inputs {
             let mut targets = match inputs.targets {
                 Ok(targets) => targets,
                 Err(WireError::Refused { code, message })
@@ -540,6 +558,52 @@ impl ScopePublisher {
         drop(progress);
         self.send(rt, transport, session, &mut plan)?;
         Ok(Attempt::Stable(plan.issues))
+    }
+
+    /// Which agent each of these authors names, if any. Every pass that has a
+    /// reason asks the registry.
+    fn resolve_authors(
+        &mut self,
+        rt: &Runtime,
+        authors: &BTreeSet<&str>,
+        now: i64,
+        same_connection: bool,
+    ) -> std::result::Result<BTreeMap<String, Option<String>>, ScopeIssue> {
+        if authors.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        if self.unprompted
+            && same_connection
+            && let Some(held) = &self.authors
+            && (0..AUTHORS_MAX_AGE_MS).contains(&now.saturating_sub(held.read_at))
+            && authors
+                .iter()
+                .all(|author| held.agents.contains_key(*author))
+        {
+            return Ok(held.agents.clone());
+        }
+        let names = authors.iter().copied().collect::<Vec<_>>();
+        let agents = rt
+            .catalog()
+            .resolve_agents(&names)
+            .map_err(|error| publication_error(error, "scope_agent_registry_unavailable"))?;
+        if names.len() != agents.len() {
+            return Err(scope_issue(
+                "scope_agent_registry_unavailable",
+                "Agent registry returned an incomplete baseline.",
+                None,
+            ));
+        }
+        let agents = names
+            .into_iter()
+            .map(str::to_owned)
+            .zip(agents)
+            .collect::<BTreeMap<_, _>>();
+        self.authors = Some(Authors {
+            read_at: now,
+            agents: agents.clone(),
+        });
+        Ok(agents)
     }
 
     fn matches_published(&self, heads: &[(Candidate, HeadScope)]) -> bool {
@@ -814,6 +878,8 @@ impl ScopePublisher {
                     Some(&head.source),
                 );
                 tracing::warn!(issue=?issue, "flow scope record refused");
+                // The refusal may be about the agent, so the retry looks it up.
+                self.authors = None;
                 let authority_missing = issue.code == "scope_attribute_not_permitted";
                 plan.issues
                     .push((issue, head.source.required || authority_missing));

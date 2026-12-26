@@ -406,6 +406,7 @@ struct Entries {
     /// When set, every agent registry read fails with this error, as when
     /// core's `agent.list` cannot be read.
     agent_registry_failure: Option<crate::transport::WireError>,
+    agent_registry_reads: usize,
     /// `None` until a test sets it, which reads as unavailable.
     project_folders: Option<Result<Vec<String>, crate::transport::WireError>>,
     project_folder_reads: usize,
@@ -591,6 +592,11 @@ impl MockCatalog {
     pub fn fail_agent_registry(&self, failure: Option<crate::transport::WireError>) {
         self.write().agent_registry_failure = failure;
     }
+    /// How often references were resolved, failed reads included. Core answers
+    /// each such read with its whole list of agents.
+    pub fn agent_registry_reads(&self) -> usize {
+        self.read().agent_registry_reads
+    }
 
     pub fn add_workspace(&self, id: &str) {
         self.write().workspaces.insert(id.to_owned());
@@ -769,7 +775,8 @@ impl Catalog for MockCatalog {
         &self,
         agents: &[&str],
     ) -> Result<Vec<Option<String>>, crate::transport::WireError> {
-        let entries = self.read();
+        let mut entries = self.write();
+        entries.agent_registry_reads += 1;
         if let Some(failure) = &entries.agent_registry_failure {
             return Err(failure.clone());
         }

@@ -638,6 +638,65 @@ fn a_run_without_a_record_asks_for_a_pass() {
     assert_eq!(passes, 1);
 }
 
+/// The agent registry answers every question with its whole list. Instances
+/// name their agent themselves, and a pass that only the fallback timer started
+/// has no reason to expect another answer for an author.
+#[test]
+fn the_agent_list_is_read_for_authors_only_and_rarely_without_a_reason() {
+    let mut fixture = TestRuntime::new();
+    let clock = on_manual_clock(&mut fixture, 1_000);
+    fixture.catalog.add_named_agent("agent_writer", "WRITER");
+    let rt = &fixture.rt;
+    seed_bound_instance(rt);
+    let daemon = ScopeDaemon::new(rt);
+    let mut publisher = ScopePublisher::default();
+    let before = fixture.catalog.agent_registry_reads();
+    let reads = || fixture.catalog.agent_registry_reads() - before;
+    // One turn of the publisher's loop whose sleep reaches its limit.
+    let mut turn = || {
+        publisher.sleep(rt, daemon.as_ref(), Duration::ZERO, || false);
+        publisher.reconcile(rt, daemon.as_ref())
+    };
+    assert!(!turn());
+    assert!(!turn());
+    assert_eq!(reads(), 0, "an instance has no author to look up");
+
+    seed(rt, "own", "{}", true);
+    write(
+        rt,
+        "UPDATE installs SET author='WRITER' WHERE flow_id='own'",
+    );
+    assert!(!turn());
+    assert_eq!(reads(), 1);
+    for _ in 0..9 {
+        clock.advance(30_000);
+        assert!(!turn());
+    }
+    assert_eq!(reads(), 1, "nothing rang");
+    clock.advance(30_000);
+    assert!(!turn());
+    assert_eq!(reads(), 2, "the answer was five minutes old");
+
+    seed(rt, "another", "{}", true);
+    assert!(!turn());
+    assert_eq!(reads(), 3, "a change always asks");
+    daemon.connection.fetch_add(1, Ordering::SeqCst);
+    daemon.synced.store(false, Ordering::SeqCst);
+    assert!(!turn());
+    assert_eq!(reads(), 4, "so does a new connection");
+
+    fixture
+        .catalog
+        .fail_agent_registry(Some(WireError::NeverSent("core restarting".into())));
+    write(rt, "UPDATE flows SET created_at=1 WHERE flow_id='own'");
+    assert!(turn());
+    assert!(turn());
+    assert_eq!(reads(), 6, "a failed read is no answer");
+    fixture.catalog.fail_agent_registry(None);
+    assert!(!turn());
+    assert_eq!(reads(), 7);
+}
+
 #[test]
 fn a_change_ends_the_wait_after_a_failed_pass() {
     let fixture = TestRuntime::new();
