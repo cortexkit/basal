@@ -1338,11 +1338,67 @@ fn receipts_keep_eight_days_and_prune_by_index_with_tombstone_dedup() {
         1
     );
     assert_eq!(f.rt.admit_events(&[notice(0)]).unwrap().duplicate, 1);
-    let plans: Vec<String> = f.rt.store().read(|c| Ok(c.prepare("EXPLAIN QUERY PLAN SELECT rowid FROM event_receipts WHERE state<>'backlog' AND received_at<=?1 ORDER BY +rowid LIMIT 128")?.query_map([1], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?)).unwrap();
-    assert!(
-        plans.iter().any(|p| p.contains("event_receipts_retention")),
-        "{plans:?}"
+    let plan: Vec<String> =
+        f.rt.store()
+            .read(|c| {
+                Ok(
+                    c.prepare(&format!("EXPLAIN QUERY PLAN {EXPIRED_RECEIPTS}"))?
+                        .query_map([1], |r| r.get(3))?
+                        .collect::<rusqlite::Result<_>>()?,
+                )
+            })
+            .unwrap();
+    assert_eq!(
+        plan.len(),
+        1,
+        "a sort would read every expired one: {plan:?}"
     );
+    assert!(plan[0].starts_with("SEARCH"), "{plan:?}");
+    assert!(plan[0].contains("event_receipts_retention"), "{plan:?}");
+}
+
+#[test]
+fn a_batch_of_expired_receipts_starts_with_the_oldest() {
+    let f = Fixture::new(60);
+    f.approve("flow");
+    let receipts = crate::retention::BATCH as i64 + 10;
+    f.rt.store()
+        .write(|tx| {
+            // The first one stored is the youngest.
+            for n in 0..receipts {
+                tx.execute(
+                    "INSERT INTO event_receipts(flow_id,subject,event_key,notice,state,received_at)
+                     VALUES('flow','subject',?1,'{}','refused',?2)",
+                    rusqlite::params![format!("key-{n}"), receipts - n],
+                )?;
+            }
+            // Expired too, but a waiting event is never deleted.
+            tx.execute(
+                "INSERT INTO event_receipts(flow_id,subject,event_key,notice,state,received_at)
+                 VALUES('flow','subject','waiting','{}','backlog',0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let now = receipts + RECEIPT_RETENTION_MS;
+    let prune = || f.rt.store().write(|tx| prune_receipts(tx, now)).unwrap();
+    assert_eq!(prune(), crate::retention::BATCH);
+    let left: Vec<i64> =
+        f.rt.store()
+            .read(|c| {
+                Ok(
+                    c.prepare("SELECT received_at FROM event_receipts ORDER BY received_at")?
+                        .query_map([], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?,
+                )
+            })
+            .unwrap();
+    let mut youngest: Vec<i64> = (receipts - 9..=receipts).collect();
+    youngest.insert(0, 0);
+    assert_eq!(left, youngest);
+    assert_eq!(prune(), 10);
+    assert_eq!(prune(), 0);
 }
 
 #[test]

@@ -61,13 +61,37 @@ const HISTORY_PREDICATES: &[(&str, &str)] = &[
 // rate windows remain protected after the live accounting entries are removed.
 const RATE_WINDOWS_PREDICATE: &str = "window_start + window_ms<=?1 AND NOT EXISTS (SELECT 1 FROM obligations o JOIN run_history r USING(run_id) WHERE r.flow_id=rate_windows.flow_id AND o.state<>'settled' AND o.audit_at>=rate_windows.window_start AND o.audit_at<rate_windows.window_start+rate_windows.window_ms)";
 
-fn candidates(conn: &Connection, cutoff: i64, unsettled: bool) -> Result<Vec<String>> {
+/// A finished run by its end and its ID, the order of `run_history_retention`.
+pub(crate) type Position = (i64, String);
+
+/// Before every run.
+const START: Position = (i64::MIN, String::new());
+
+// Names the index so that the planner walks the runs from the oldest on and
+// never sorts every due run for one batch. `?1` and `?2` are the position to go
+// on from, `?3` the cutoff.
+fn candidates_sql(unsettled: bool) -> String {
     let predicate = if unsettled { "" } else { "NOT" };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT r.run_id FROM run_history r WHERE r.ended_at<=?1 AND {NOT_KEPT_FOR_A_CUT} AND {predicate} ({OBLIGATIONS}) ORDER BY +r.run_id LIMIT {BATCH}"
-    ))?;
+    format!(
+        "SELECT r.ended_at,r.run_id FROM run_history r INDEXED BY run_history_retention
+         WHERE (r.ended_at,r.run_id)>(?1,?2) AND r.ended_at<=?3 AND {NOT_KEPT_FOR_A_CUT} AND {predicate} ({OBLIGATIONS})
+         ORDER BY r.ended_at,r.run_id LIMIT {BATCH}"
+    )
+}
+
+/// The oldest due runs after `from`: those with something unsettled, or those
+/// with nothing.
+fn candidates(
+    conn: &Connection,
+    from: &Position,
+    cutoff: i64,
+    unsettled: bool,
+) -> Result<Vec<Position>> {
+    let mut stmt = conn.prepare(&candidates_sql(unsettled))?;
     Ok(stmt
-        .query_map([cutoff], |r| r.get(0))?
+        .query_map(params![from.0, from.1, cutoff], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -218,11 +242,11 @@ fn prune_in(tx: &Transaction<'_>, cutoff: i64, now: i64, run_id: &str) -> Result
 }
 
 fn chunks(
-    ids: &[String],
-    mut write: impl FnMut(&[String]) -> Result<PruneReport>,
+    due: &[Position],
+    mut write: impl FnMut(&[Position]) -> Result<PruneReport>,
 ) -> Result<PruneReport> {
     let mut report = PruneReport::default();
-    for chunk in ids.chunks(RUN_CHUNK) {
+    for chunk in due.chunks(RUN_CHUNK) {
         let pruned = write(chunk)?;
         report.pruned.extend(pruned.pruned);
         report.kept_unsettled.extend(pruned.kept_unsettled);
@@ -230,20 +254,57 @@ fn chunks(
     Ok(report)
 }
 
+/// Deletes one batch of due runs and also reports runs that something
+/// unsettled still keeps.
 pub(crate) fn prune(store: &Store, now: i64, retention: i64) -> Result<PruneReport> {
     let cutoff = now.saturating_sub(retention);
-    let (ids, kept) =
-        store.read(|c| Ok((candidates(c, cutoff, false)?, candidates(c, cutoff, true)?)))?;
-    let mut report = chunks(&ids, |chunk| {
+    let (due, kept) = store.read(|c| {
+        Ok((
+            candidates(c, &START, cutoff, false)?,
+            candidates(c, &START, cutoff, true)?,
+        ))
+    })?;
+    let mut report = chunks(&due, |chunk| {
         store.write(|tx| prune_chunk(tx, chunk, cutoff, now))
     })?;
-    report.kept_unsettled.extend(kept);
+    report
+        .kept_unsettled
+        .extend(kept.into_iter().map(|(_, id)| id));
     Ok(report)
 }
 
-fn prune_chunk(tx: &Transaction<'_>, ids: &[String], cutoff: i64, now: i64) -> Result<PruneReport> {
+/// Deletes one batch of due runs, oldest first, and returns whether more may
+/// wait.
+///
+/// `from` is where the batch starts and then where the next one goes on, so that
+/// a long cleanup passes the runs that it must keep only once. It is `None`
+/// again after the last batch: the next cleanup begins with the oldest run and
+/// finds the kept ones that have been settled since. A failed batch leaves it
+/// as it was.
+pub(crate) fn prune_next(
+    store: &Store,
+    now: i64,
+    retention: i64,
+    from: &mut Option<Position>,
+) -> Result<bool> {
+    let cutoff = now.saturating_sub(retention);
+    let mut due = store.read(|c| candidates(c, from.as_ref().unwrap_or(&START), cutoff, false))?;
+    chunks(&due, |chunk| {
+        store.write(|tx| prune_chunk(tx, chunk, cutoff, now))
+    })?;
+    let more = due.len() == BATCH;
+    *from = if more { due.pop() } else { None };
+    Ok(more)
+}
+
+fn prune_chunk(
+    tx: &Transaction<'_>,
+    due: &[Position],
+    cutoff: i64,
+    now: i64,
+) -> Result<PruneReport> {
     let mut report = PruneReport::default();
-    for id in ids {
+    for (_, id) in due {
         let pruned = prune_in(tx, cutoff, now, id)?;
         report.pruned.extend(pruned.pruned);
         report.kept_unsettled.extend(pruned.kept_unsettled);

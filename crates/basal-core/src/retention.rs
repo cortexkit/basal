@@ -150,7 +150,16 @@ impl Runtime {
         {}
         let config = &self.config.retention;
         let payloads = self.prune_payloads(now, millis(config.payloads))?;
-        let runs = self.prune(now, millis(config.runs))?;
+        let runs_full = crate::run_retention::prune_next(
+            self.store(),
+            now,
+            millis(config.runs),
+            &mut self
+                .shared
+                .prune_from
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        )?;
         let history_full = crate::run_retention::prune_history(
             self.store(),
             now.saturating_sub(millis(config.history)),
@@ -189,8 +198,7 @@ impl Runtime {
         // neither an actor nor a SQLite connection held by maintenance.
         let live_starts = hosts.registry().reclaim_starts();
         hosts.log.reclaim(live_starts)?;
-        let backlog =
-            payloads == BATCH || runs.pruned.len() == BATCH || history_full || events_full;
+        let backlog = payloads == BATCH || runs_full || history_full || events_full;
         let interval = if backlog {
             config.interval.min(Duration::from_secs(1))
         } else {

@@ -422,6 +422,42 @@ fn staged_deadline_service_prunes_history_on_its_retention_cadence() {
 }
 
 #[test]
+fn a_full_batch_of_old_runs_goes_on_where_it_stopped() {
+    const BATCH: i64 = crate::retention::BATCH as i64;
+    let f = Fixture::new(false);
+    let ended = f.clock.now_ms();
+    f.rt.store()
+        .write(|tx| {
+            tx.execute("INSERT INTO run_snapshots(snapshot_id,flow_id,flow_version,code_hash,script,manifest) VALUES(9000,'old',1,zeroblob(32),'return 1','{}')", [])?;
+            for n in 0..BATCH + 5 {
+                tx.execute("INSERT INTO run_history(run_id,flow_id,flow_version,trigger_id,trigger_kind,trigger,admitted_at,admit_seq,ended_at,state,result_size,call_counts,writes_sent,tokens_charged,cost_microusd,broken,activation_count,script_started,phase,deadline_exempt,history_lost,commit_seq,snapshot_id) VALUES('old-'||?1,'old',1,?1,'schedule','{}',0,1,?2,'failed',0,'{}',0,0,0,0,1,1,'script',0,0,1,9000)", rusqlite::params![n, ended + n])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let left = || -> i64 {
+        f.rt.store()
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM run_history", [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let from = || f.rt.shared.prune_from.lock().unwrap().clone();
+    let next = || f.rt.shared.retention_next.lock().unwrap().unwrap();
+    f.clock.set(ended + BATCH + 5 + 90 * 24 * 3_600_000);
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(left(), 5);
+    assert_eq!(
+        from(),
+        Some((ended + BATCH - 1, format!("old-{}", BATCH - 1)))
+    );
+    assert_eq!(next(), f.clock.now_ms() + 1_000);
+    f.clock.advance(1_000);
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(left(), 0);
+    assert_eq!(from(), None);
+    assert_eq!(next(), f.clock.now_ms() + 3_600_000);
+}
+
+#[test]
 fn cleanup_goes_on_after_the_clock_was_put_back() {
     let f = Fixture::new(false);
     let start = f.clock.now_ms();
