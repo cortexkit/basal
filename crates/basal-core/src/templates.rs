@@ -1589,13 +1589,8 @@ impl crate::Runtime {
                 // time in milliseconds is above any count.
                 let (incarnation, seq) = if replaced { (now.max(1), now.max(0)) } else { (1, 0) };
                 tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version,incarnation,seq) VALUES (?1,?2,?3,?5,?6,?7,?8) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version,incarnation,seq])?;
-                if replaced
-                    && crate::install::flow(tx, &id)?
-                        .and_then(|flow| flow.disabled_by)
-                        .as_deref()
-                        == Some(crate::agent_move::MOVE_ACTOR)
-                {
-                    crate::install::restore_enable_flag(tx, &id)?;
+                if replaced {
+                    crate::agent_move::lift_replaced(tx, &id)?;
                 }
                 crate::attribution::flow_approved(tx, &id, false, now)?;
                 crate::agent_move::lift_reissued(tx, &id, reopen, now)?;

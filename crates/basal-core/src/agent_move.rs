@@ -2124,6 +2124,17 @@ pub(crate) fn lift_reissued(
     Ok(())
 }
 
+/// Undoes the stop that a move gave a flow which the incoming copy didn't carry
+/// (`removed_by` is [`REPLACED`]), because the flow is started here again. A
+/// person's own stop stays.
+pub(crate) fn lift_replaced(tx: &Transaction, flow_id: &str) -> Result<()> {
+    let by = crate::install::flow(tx, flow_id)?.and_then(|flow| flow.disabled_by);
+    if by.as_deref() == Some(MOVE_ACTOR) {
+        crate::install::restore_enable_flag(tx, flow_id)?;
+    }
+    Ok(())
+}
+
 /// What one approval check of the moved flows found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckReport {

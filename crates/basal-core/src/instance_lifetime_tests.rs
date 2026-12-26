@@ -611,13 +611,31 @@ fn a_renewal_from_a_moment_before_the_expiry_starts_a_new_lifetime() {
     );
 }
 
+/// Moves the Fonso away and back with a copy that carries nothing.
+fn come_back_with_nothing(f: &TestRuntime) {
+    use crate::agent_move::{self, stream::Staged};
+    const AWAY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BACK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let nothing = Staged {
+        agent: "BASAL".into(),
+        cut_id: BACK.into(),
+        counts: Default::default(),
+        records: Vec::new(),
+    };
+    f.rt.store()
+        .write(|tx| {
+            agent_move::freeze(tx, "BASAL", AWAY, NOW)?.unwrap();
+            agent_move::release(tx, "BASAL", AWAY, "elsewhere", NOW)?;
+            agent_move::activate(tx, "BASAL", BACK, &nothing, NOW)?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// A move back can bring no instance of a template that ran here before. Only
 /// the row of its flow stays, and it must not keep the template from starting.
 #[test]
 fn an_instance_that_a_move_back_replaced_starts_again() {
-    use crate::agent_move::{self, stream::Staged};
-    const AWAY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const BACK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let operator = crate::Actor::Operator("operator".into());
     for stopped in [false, true] {
         let f = runtime();
@@ -629,20 +647,7 @@ fn an_instance_that_a_move_back_replaced_starts_again() {
         if stopped {
             f.rt.disable_flow(flow, &operator, "manual stop").unwrap();
         }
-        let nothing = Staged {
-            agent: "BASAL".into(),
-            cut_id: BACK.into(),
-            counts: Default::default(),
-            records: Vec::new(),
-        };
-        f.rt.store()
-            .write(|tx| {
-                agent_move::freeze(tx, "BASAL", AWAY, NOW)?.unwrap();
-                agent_move::release(tx, "BASAL", AWAY, "elsewhere", NOW)?;
-                agent_move::activate(tx, "BASAL", BACK, &nothing, NOW)?.unwrap();
-                Ok(())
-            })
-            .unwrap();
+        come_back_with_nothing(&f);
         assert!(texts(&f, "SELECT flow_id FROM template_instances").is_empty());
 
         let again = create(&f);
@@ -666,5 +671,56 @@ fn an_instance_that_a_move_back_replaced_starts_again() {
             [flow],
             "it runs, a later move carries it, and readers take its events"
         );
+    }
+}
+
+/// As for an instance of a template. An earlier build ensured such a copy without
+/// lifting the stop that the move had given it.
+#[test]
+fn a_package_copy_that_a_move_back_replaced_starts_again() {
+    let operator = crate::Actor::Operator("operator".into());
+    for (stopped, ensured_before) in [(false, false), (true, false), (false, true)] {
+        let f = runtime();
+        let manifest = serde_json::json!({
+            "id":"kept","version":1,"purpose":"Exercise a move back.",
+            "explanation":"Runs on a schedule for a test, without additional effects.",
+            "trigger":{"schedule":{"interval":"1h"}}
+        });
+        f.rt.register_approved_package_fixture("return 1;", &manifest.to_string())
+            .unwrap();
+        let ensure = |generation: i64| f.rt.ensure_instance("kept", 1, "BASAL", generation);
+        let first = ensure(1).unwrap();
+        let flow = first["flow_id"].as_str().unwrap();
+        if stopped {
+            f.rt.disable_flow(flow, &operator, "manual stop").unwrap();
+        }
+        come_back_with_nothing(&f);
+        if ensured_before {
+            sql(
+                &f,
+                &format!(
+                    "UPDATE flows SET removed=0,approved_version=1 WHERE flow_id='{flow}';
+                     INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
+                         VALUES('{flow}',1,'{{\"interval\":\"1h\"}}','disabled',0,NULL,0);"
+                ),
+            );
+        }
+
+        assert_eq!(ensure(2).unwrap()["flow_id"], flow);
+        let copies = |condition: &str| {
+            texts(
+                &f,
+                &format!(
+                    "SELECT f.flow_id FROM flows f JOIN schedules s USING(flow_id)
+                     WHERE f.removed=0 AND f.removed_by IS NULL AND {condition}"
+                ),
+            )
+        };
+        let runs = "f.state='enabled' AND s.state='active'";
+        if stopped {
+            assert_eq!(copies("f.disabled_by='operator:operator'"), [flow]);
+            assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+        }
+        assert_eq!(copies(runs), [flow], "it runs, and a later move carries it");
     }
 }

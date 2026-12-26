@@ -1721,7 +1721,8 @@ names on each item.
   replacing a tombstone of the agent here. A template instance that was
   replaced and isn't in the cut can be started again with the same values. It
   then begins a new lifetime at once, or paused if a person had switched it
-  off. Against live flows of the agent
+  off. In the same way `flow.instance.ensure` brings back a copy of a package.
+  Against live flows of the agent
   here, such a cut is a fork: `diverged` answers `advanced` (it reads the
   cut only in that case, and answers `cut_not_ready` while it can't), and
   `import` refuses `local_advanced`. `activate` writes the flows in one transaction. A flow that was
