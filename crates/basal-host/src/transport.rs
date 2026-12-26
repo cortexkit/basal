@@ -3772,9 +3772,12 @@ pub(crate) mod tests {
             release.send(()).unwrap();
             read.join().unwrap();
             opened.expect("the fleet read started opening its route");
+            // Either our outer deadline fires or the client's route deadline
+            // fires first. In the latter case the client knows it sent no read.
             assert!(
                 matches!(&result, Ok(Err(WireError::TimedOut(_))))
-                    || matches!(&result, Ok(Err(WireError::NeverSent(message))) if message.contains("timed out")),
+                    || matches!(&result, Ok(Err(WireError::NeverSent(message)))
+                        if message.contains("route.open reply deadline elapsed")),
                 "fleet identity read must time out before the daemon opens its route: {result:?}"
             );
             assert!(

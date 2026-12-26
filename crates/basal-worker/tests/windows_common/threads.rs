@@ -113,12 +113,65 @@ unsafe fn system(pid: u32) -> BTreeSet<u32> {
     }
 }
 
+/// The test pauses the worker's main thread, not Windows' own pool. A thread
+/// can start between snapshots. Accept growth only if both APIs then see exactly
+/// the same set, including every thread either API has already seen.
+fn census(
+    stage: &str,
+    mut system: impl FnMut() -> BTreeSet<u32>,
+    mut toolhelp: impl FnMut() -> BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    let first = system();
+    assert!(!first.is_empty(), "{stage}: no threads");
+    let second = toolhelp();
+    if first == second {
+        return first;
+    }
+    assert!(
+        first.is_subset(&second),
+        "{stage}: lost threads: {first:?} -> {second:?}"
+    );
+    let confirmed = system();
+    assert!(
+        second.is_subset(&confirmed),
+        "{stage}: lost threads: {second:?} -> {confirmed:?}"
+    );
+    assert_eq!(confirmed, toolhelp(), "{stage}: enumerations disagree");
+    confirmed
+}
+
+#[test]
+fn a_thread_started_between_snapshots_is_checked_too() {
+    let mut samples = [BTreeSet::from([1]), BTreeSet::from([1, 2])].into_iter();
+    let ids = census(
+        "growth",
+        || samples.next().unwrap(),
+        || BTreeSet::from([1, 2]),
+    );
+    assert_eq!(ids, BTreeSet::from([1, 2]));
+}
+
+#[test]
+#[should_panic(expected = "lost threads")]
+fn an_unconfirmed_thread_cannot_be_skipped() {
+    census("lost", || BTreeSet::from([1]), || BTreeSet::from([1, 2]));
+}
+
+#[test]
+#[should_panic(expected = "enumerations disagree")]
+fn the_final_pair_must_agree_even_if_the_pool_keeps_growing() {
+    let mut system = [BTreeSet::from([1]), BTreeSet::from([1, 2])].into_iter();
+    let mut toolhelp = [BTreeSet::from([1, 2]), BTreeSet::from([1, 2, 3])].into_iter();
+    census(
+        "changing",
+        || system.next().unwrap(),
+        || toolhelp.next().unwrap(),
+    );
+}
+
 pub fn assert_all_threads(pid: u32, stage: &str) -> BTreeSet<u32> {
     unsafe {
-        let nt = system(pid);
-        let toolhelp = toolhelp(pid);
-        assert!(!nt.is_empty(), "{stage}: no threads");
-        assert_eq!(nt, toolhelp, "{stage}: enumerations disagree");
+        let nt = census(stage, || system(pid), || toolhelp(pid));
         for tid in &nt {
             let thread = OpenThread(THREAD_QUERY_INFORMATION, 0, *tid);
             assert!(
