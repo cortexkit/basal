@@ -280,6 +280,10 @@ mod tests {
                        ({HOUR},'secret.flow_install_status','flow','{{}}',{HOUR});
                      INSERT INTO outbox(at,kind,flow_id,body,bus_retry_at) VALUES
                        ({HOUR},'flow.owner_notice','flow','{{\"notice_id\":\"n\"}}',{HOUR});
+                     INSERT INTO flows(flow_id,created_at,owner,package,approved_version)
+                       VALUES ('flow',0,'agent_a','flow',1);
+                     INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version)
+                       VALUES ('flow','{{}}','[]',9000,1);
                      INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at)
                        VALUES ('flow',1,'flow_instance_ended','{{}}',{HOUR});"
                 ))?;
