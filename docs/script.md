@@ -237,7 +237,11 @@ script instruction runs before a body has been verified.
 Plexus v2 notices use `ck.<acct>.event.plexus.<event_name>.v2`. Their
 `Nats-Msg-Id` is `<event_key>.v2`, while the required `event_key` header carries
 the bare fetch key. Basal refuses a missing header or mismatched transport id
-as malformed; it never fetches using the suffixed transport id. The v2 digest
+as malformed; it never fetches using the suffixed transport id. An event that
+belongs to several projects is announced once for each, with the same subject,
+body, digest and `event_key` header but another `project` header. The further
+notices have the ids `<event_key>.v2.<project>` and, in version 1,
+`<event_key>.<project>`. A flow that accepts more than one of them runs once. The v2 digest
 covers exactly the stored JCS body string, which `events_get` returns unchanged.
 An old row without a v2 envelope fails a v2 fetch as `event_not_visible`, with
 no fallback to v1.

@@ -541,6 +541,15 @@ fn decode_flow_notice(
     decode_metadata(message, catalog, false)
 }
 
+/// Whether `id` is `base`, or `base` with a further part behind a dot. A
+/// publisher announces one event several times that way, for example once for each
+/// project it belongs to, with other headers. The event key stays the same, so a
+/// flow that accepts more than one of them still runs once.
+fn is_transport_id(id: &str, base: &str) -> bool {
+    id.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || (rest.len() > 1 && rest.starts_with('.')))
+}
+
 fn decode_metadata(
     message: &jetstream::Message,
     catalog: &dyn Catalog,
@@ -605,13 +614,17 @@ fn decode_metadata(
     // deduplication does not suppress another version of the same event.
     // Only the bare key in the header can resolve the stored body.
     if version != 1 {
-        notice.event_key = get(EVENT_KEY, "missing_event_key")?;
-        if get(MESSAGE_ID, "missing_message_id")? != format!("{}.v{version}", notice.event_key) {
+        let id = std::mem::replace(&mut notice.event_key, get(EVENT_KEY, "missing_event_key")?);
+        if !is_transport_id(&id, &format!("{}.v{version}", notice.event_key)) {
             return Err(DecodeError::new(
                 "message_id_mismatch",
                 "versioned notice transport id does not match event_key",
             ));
         }
+    } else if let Some(key) = notice.headers.get(EVENT_KEY)
+        && is_transport_id(&notice.event_key, key)
+    {
+        notice.event_key = key.clone();
     }
     let (module, name, version) = notice
         .identity()
