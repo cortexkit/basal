@@ -169,7 +169,7 @@ fn threshold_counts_real_preamble_failures() {
     assert_eq!(sent["phase"], "preamble");
     assert_eq!(sent["consecutive_failures"], 3);
     assert_eq!(sent["error_kind"], "event_not_visible");
-    assert_eq!(sent["notice_id"], "flow:1:failing");
+    assert_eq!(sent["notice_id"], "flow:1000:failing");
     assert!(!sent.to_string().contains("private"));
     assert!(f.rt.flow("flow").unwrap().unwrap().enabled);
 }
@@ -306,8 +306,34 @@ fn recovery_rearms_a_new_episode() {
     assert_eq!(sent[1]["run_id"], recovered);
     assert!(sent[1]["error_kind"].is_null());
     assert!(sent[1]["phase"].is_null());
-    assert_eq!(sent[1]["notice_id"], "flow:1:recovered");
-    assert_eq!(sent[2]["notice_id"], "flow:2:failing");
+    assert_eq!(sent[1]["notice_id"], "flow:1000:recovered");
+    assert_eq!(sent[2]["notice_id"], "flow:1001:failing");
+}
+#[test]
+fn a_notice_id_is_not_used_again_after_an_older_store_was_put_back() {
+    let f = setup();
+    let mut bus = NoticeBus::default();
+    for n in 1..=3 {
+        drive(&f, n, Some("event_not_visible"), false);
+    }
+    drive(&f, 4, None, true);
+    bus.drain(&f);
+    bus.drain(&f);
+    assert_eq!(bus.sent.len(), 2);
+    // The older copy of the store has no episode yet.
+    f.rt.store()
+        .write(|tx| {
+            tx.execute("UPDATE flow_owner_notice_latches SET episode=0", [])?;
+            Ok(())
+        })
+        .unwrap();
+    f.rt.config().clock.advance(5);
+    for n in 5..=7 {
+        drive(&f, n, Some("event_not_visible"), false);
+    }
+    bus.drain(&f);
+    assert_eq!(bus.sent[2]["kind"], "failing");
+    assert_eq!(bus.sent[2]["notice_id"], "flow:1005:failing");
 }
 #[test]
 fn interleaved_success_and_exempt_refusals_do_not_alert() {
@@ -348,7 +374,7 @@ fn bus_retry_preserves_notice_and_blocks_only_the_same_flow_until_acknowledged()
         drive(&f, n, Some("event_not_visible"), false);
     }
     let first = f.rt.pending_bus_events(10).unwrap().remove(0);
-    assert_eq!(first.message_id, "flow:1:failing");
+    assert_eq!(first.message_id, "flow:1000:failing");
     f.rt.bus_event_retry(&first).unwrap();
     drive(&f, 4, None, true);
     assert!(f.rt.uninstall_flow("flow").unwrap());
@@ -392,8 +418,8 @@ fn bus_retry_preserves_notice_and_blocks_only_the_same_flow_until_acknowledged()
     bus.drain(&f);
     bus.drain(&f);
     assert_eq!(bus.sent.len(), 3);
-    assert_eq!(bus.sent[1]["notice_id"], "flow:1:failing");
-    assert_eq!(bus.sent[2]["notice_id"], "flow:1:recovered");
+    assert_eq!(bus.sent[1]["notice_id"], "flow:1000:failing");
+    assert_eq!(bus.sent[2]["notice_id"], "flow:1000:recovered");
     assert!(f.rt.pending_bus_events(10).unwrap().is_empty());
     assert_eq!(f.rt.next_bus_event_at().unwrap(), None);
 }
@@ -437,8 +463,8 @@ fn restart_uses_bus_state_regardless_of_legacy_call_backoff() {
     bus.drain(&f);
     bus.drain(&f);
     assert_eq!(bus.sent.len(), 2);
-    assert_eq!(bus.sent[0]["notice_id"], "flow:1:failing");
-    assert_eq!(bus.sent[1]["notice_id"], "flow:1:recovered");
+    assert_eq!(bus.sent[0]["notice_id"], "flow:1000:failing");
+    assert_eq!(bus.sent[1]["notice_id"], "flow:1000:recovered");
     assert!(f.rt.outbox().unwrap().is_empty());
 }
 #[test]

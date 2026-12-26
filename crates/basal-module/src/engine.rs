@@ -62,6 +62,19 @@ impl RetryBackoff {
         self.next = (wait * 2).min(self.max);
         wait
     }
+
+    /// The wait after a connection ended. One that held longer than this wait
+    /// worked, so the waits start anew instead of growing with every
+    /// disconnect in the life of the process.
+    fn on_disconnect(&mut self, held: Duration) -> Duration {
+        if held >= self.next {
+            *self = Self {
+                max: self.max,
+                ..Self::default()
+            };
+        }
+        self.on_failure()
+    }
 }
 
 /// When something a consent provider did not take may be sent again.
@@ -1095,6 +1108,7 @@ impl Engine {
         let mut sweep = RetirementSweep::default();
         let mut watch_backoff = RetryBackoff::default();
         let mut open_at = Instant::now();
+        let mut opened_at = open_at;
         let mut recovering = false;
         let mut token = None;
         let mut stream = None;
@@ -1123,6 +1137,7 @@ impl Engine {
                 match (opened, refresh) {
                     (Ok(opened), Ok(())) => {
                         recovering = false;
+                        opened_at = Instant::now();
                         stream = Some(opened);
                     }
                     (Err(error), _) | (_, Err(error)) => {
@@ -1170,7 +1185,7 @@ impl Engine {
             token = None;
             stream = None;
             recovering = true;
-            open_at = Instant::now() + watch_backoff.on_failure();
+            open_at = Instant::now() + watch_backoff.on_disconnect(opened_at.elapsed());
         }
     }
 

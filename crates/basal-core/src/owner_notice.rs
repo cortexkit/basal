@@ -143,8 +143,15 @@ fn enqueue(tx: &Transaction, flow: &str, body: Value, now: i64) -> Result<()> {
     Ok(())
 }
 
-fn next_episode(tx: &Transaction, flow: &str) -> Result<i64> {
-    tx.execute("INSERT INTO flow_owner_notice_latches(flow_id,episode) VALUES (?1,1) ON CONFLICT(flow_id) DO UPDATE SET episode=episode+1", [flow])?;
+/// The number of the flow's next episode. It is part of the notice's id, and
+/// Agent Coordination drops an id it has seen before. So the time of day is the
+/// floor: a number isn't given out twice after an older store was put back.
+fn next_episode(tx: &Transaction, flow: &str, now: i64) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO flow_owner_notice_latches(flow_id,episode) VALUES (?1,MAX(1,?2))
+         ON CONFLICT(flow_id) DO UPDATE SET episode=MAX(episode+1,?2)",
+        params![flow, now],
+    )?;
     Ok(tx.query_row(
         "SELECT episode FROM flow_owner_notice_latches WHERE flow_id=?1",
         [flow],
@@ -218,7 +225,7 @@ fn finish(tx: &Transaction, run_id: &str, now: i64) -> Result<()> {
         // the write transaction.
         let streak = streak(tx, &flow)?;
         if streak.count >= 3 {
-            let episode = next_episode(tx, &flow)?;
+            let episode = next_episode(tx, &flow, now)?;
             let owner = owner(tx, &flow)?;
             enqueue(
                 tx,
@@ -251,7 +258,7 @@ pub(crate) fn auto_disabled_committed(tx: &Transaction, flow: &str, now: i64) ->
         tracing::warn!(target: "owner_notice", flow_id = flow, code = "run_missing", "cannot enqueue an auto-disabled owner notice without an admitted run");
         return Ok(());
     };
-    let episode = next_episode(tx, flow)?;
+    let episode = next_episode(tx, flow, now)?;
     let streak = streak(tx, flow)?;
     let owner = owner(tx, flow)?;
     enqueue(
@@ -281,7 +288,7 @@ pub(crate) fn undecided(tx: &Transaction, run_id: &str, now: i64) -> Result<()> 
             ))
         },
     )?;
-    let episode = next_episode(tx, &flow)?;
+    let episode = next_episode(tx, &flow, now)?;
     let owner = owner(tx, &flow)?;
     let body = payload(
         &flow,
@@ -322,7 +329,7 @@ pub(crate) fn auto_disabled(tx: &Transaction, flow: &str, now: i64) -> Result<()
             .optional()?,
     };
     if let Some(latest) = latest {
-        let episode = next_episode(tx, flow)?;
+        let episode = next_episode(tx, flow, now)?;
         let owner = owner(tx, flow)?;
         enqueue(
             tx,

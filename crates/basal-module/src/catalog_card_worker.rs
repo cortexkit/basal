@@ -1,4 +1,5 @@
-//! Runs the install filer after catalog intent commits, never under its writer.
+//! Runs the install filer after catalog intent commits, never under its writer,
+//! and at the start, for cards that must be sent again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,6 +7,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use basal_host::consent::InstallKind;
 use basal_host::guarded;
 
 use crate::ops::InstallFiler;
@@ -16,7 +18,7 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 /// vault, so a vault that never answers clearly is asked less and less often.
 const REPLACED_MAX: Duration = Duration::from_secs(5 * 60);
 
-/// When a version of a copy may be tried again. It is kept per version and not
+/// When the card of a version may be tried again. It is kept per version and not
 /// per card, so that a new attempt in place of a failed one waits as well.
 struct Retry {
     card: String,
@@ -43,18 +45,18 @@ impl Worker {
         let pass_count = passes.clone();
         let panicked = filer.fatal.on_panic();
         let thread = guarded::spawn("catalog-cards", panicked, move || {
-            let mut scheduled = BTreeMap::<(String, u32), Retry>::new();
+            let mut scheduled = BTreeMap::<(InstallKind, String, u32), Retry>::new();
             while !stopped.load(Ordering::Acquire) {
                 if let Err(error) = filer.rt.replace_expired_catalog_attempts() {
                     tracing::warn!(%error, "replacing catalog cards whose vault statements expired");
                 }
-                let retry = match filer.rt.catalog_cards_to_file() {
+                let retry = match filer.cards_to_send() {
                     Ok(cards) => {
-                        for (id, version, card) in cards {
+                        for (kind, id, version, card) in cards {
                             if stopped.load(Ordering::Acquire) {
                                 return;
                             }
-                            let key = (id.clone(), version);
+                            let key = (kind, id.clone(), version);
                             let delay = match scheduled.get(&key) {
                                 Some(last) if last.at > Instant::now() => continue,
                                 Some(last) => (last.delay * 2).min(if last.card == card {
@@ -64,7 +66,7 @@ impl Worker {
                                 }),
                                 None => RETRY_MIN,
                             };
-                            match filer.file_catalog_copy(&id, version, &card) {
+                            match filer.send_card(kind, &id, version, &card) {
                                 Ok(()) => {
                                     scheduled.remove(&key);
                                 }
@@ -77,11 +79,11 @@ impl Worker {
                         }
                         if !scheduled.is_empty() {
                             // Refused or settled attempts do not need a timer.
-                            match filer.rt.catalog_cards_to_file() {
+                            match filer.cards_to_send() {
                                 Ok(cards) => {
                                     let pending: BTreeSet<_> = cards
                                         .into_iter()
-                                        .map(|(id, version, _)| (id, version))
+                                        .map(|(kind, id, version, _)| (kind, id, version))
                                         .collect();
                                     scheduled.retain(|key, _| pending.contains(key));
                                 }

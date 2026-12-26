@@ -17,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     CoreError, Manifest, Result, Runtime,
+    clock::timer_due,
     run_driver::Gate,
     run_store_sql::{self as sql, LiveRun},
 };
@@ -234,8 +235,8 @@ impl Runtime {
             .unwrap_or_else(|p| p.into_inner())
             .get(run_id)?
             .retry_at_ms;
-        let left = retry_at_ms.saturating_sub(now);
-        (left > 0).then(|| Duration::from_millis(u64::try_from(left).unwrap_or(0)))
+        (!timer_due(retry_at_ms, now, self.config.install_gate_retry_max))
+            .then(|| Duration::from_millis(retry_at_ms.abs_diff(now)))
     }
 
     /// Records one more deferred check and returns how long the run now

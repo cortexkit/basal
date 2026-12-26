@@ -650,7 +650,64 @@ fn filing_at(
     Ok(filing)
 }
 
+/// Called when an older copy of this store was put back. A card that was open
+/// in that copy can have been answered since. Approvals doesn't send an answer
+/// again that a newer store confirmed, so every open card has to be sent once
+/// more: Approvals finds a card that is still open by its `dedup_key` and asks
+/// anew for one that isn't. A card is left alone if the person has approved it
+/// and only the saved secrets it needs are still missing.
+pub(crate) fn ask_again_after_restore(tx: &Transaction<'_>) -> Result<()> {
+    for kind in [
+        InstallKind::Flow,
+        InstallKind::Package,
+        InstallKind::CatalogCopy,
+    ] {
+        let (table, _) = table(kind);
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET send_result='unknown' WHERE state='pending'
+                 AND send_result='filed' AND request IS NOT NULL AND disposition IS NOT ?1"
+            ),
+            [crate::secret_install_wait::WAITING],
+        )?;
+    }
+    // A decision card counts as due while Approvals has only an older revision.
+    tx.execute(
+        "UPDATE decision_cards SET raised_revision=revision-1
+         WHERE state='open' AND raised_revision>=revision",
+        [],
+    )?;
+    Ok(())
+}
+
 impl Runtime {
+    /// Flow and package cards to send again since an older store was put back:
+    /// their arrival is unknown, but they have an id at Approvals. A card that
+    /// never got one waits for the next install, as before. Approvals refuses
+    /// a card whose vault statements have ended; that needs a new attempt.
+    pub fn restored_cards_to_send(&self) -> Result<Vec<(InstallKind, String, u32, String)>> {
+        let now = self.config().clock.now_ms();
+        self.store().read(|conn| {
+            let mut cards = Vec::new();
+            for kind in [InstallKind::Flow, InstallKind::Package] {
+                let (table, key) = table(kind);
+                let mut statement = conn.prepare(&format!(
+                    "SELECT {key},version,card_id FROM {table} WHERE state='pending'
+                     AND send_result='unknown' AND request_id IS NOT NULL AND request IS NOT NULL
+                     AND (statements_expires_at_ms IS NULL OR statements_expires_at_ms>?1)
+                     ORDER BY created_at,card_id"
+                ))?;
+                let rows = statement.query_map([now], |row| {
+                    Ok((kind, row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+                for row in rows {
+                    cards.push(row?);
+                }
+            }
+            Ok(cards)
+        })
+    }
+
     pub fn install_filing(
         &self,
         kind: InstallKind,
@@ -808,7 +865,9 @@ impl Runtime {
             if !current_card_attempt(tx, attempt)? { return Ok(false); }
             // A resend's refusal (for example, when its vault statements have
             // expired) cannot disprove a card already accepted on an earlier send.
-            let actual = tx.query_row(&format!("UPDATE {table} SET sending=0,send_result=CASE WHEN send_result='unknown' AND ?5<>'filed' THEN 'unknown' ELSE ?5 END,request_id=?6 \
+            // The id of that card stays while the resend has no answer, so that
+            // `restored_cards_to_send` lists it again.
+            let actual = tx.query_row(&format!("UPDATE {table} SET sending=0,send_result=CASE WHEN send_result='unknown' AND ?5<>'filed' THEN 'unknown' ELSE ?5 END,request_id=CASE WHEN ?5='refused' THEN NULL ELSE COALESCE(?6,request_id) END \
                 WHERE {key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4 AND sending=1 RETURNING send_result"),
                 params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id,sent,request_id],
                 |row| row.get::<_,String>(0)).optional()?;

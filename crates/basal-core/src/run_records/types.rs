@@ -165,6 +165,20 @@ pub struct Deferred {
     pub attempt: Option<u64>,
 }
 
+impl Deferred {
+    /// Whether the call may be tried again. A retry time without an end is a
+    /// hold, which something else lifts.
+    pub fn due(&self, now: i64) -> bool {
+        let wait = self.retry_not_before.saturating_sub(self.audit_at).max(0);
+        self.retry_not_before != i64::MAX
+            && crate::clock::timer_due(
+                self.retry_not_before,
+                now,
+                std::time::Duration::from_millis(wait.unsigned_abs()),
+            )
+    }
+}
+
 // The binary format used one byte for proven_unsent. Keep its low bit and use
 // bit 1 for a retained budget charge and bit 2 for an appended intent ordinal.
 // Old 0/1 bytes therefore decode with a refund and no ordinal, including

@@ -393,6 +393,14 @@ const SPAWN_RETRY_MIN_MS: i64 = 250;
 const SPAWN_RETRY_MAX_MS: i64 = 30_000;
 
 impl State {
+    /// How long starting a worker still waits after a failed start.
+    fn spawn_wait(&self, now: i64) -> Option<Duration> {
+        let longest = Duration::from_millis(SPAWN_RETRY_MAX_MS.unsigned_abs());
+        (self.spawn_error.is_some()
+            && !basal_core::clock::timer_due(self.retry_at_ms, now, longest))
+        .then(|| Duration::from_millis(self.retry_at_ms.abs_diff(now)))
+    }
+
     fn record_handout(&mut self, handout: Handout) {
         self.handouts.push_back(handout);
         if self.handouts.len() > HANDOUT_HISTORY {
@@ -451,10 +459,8 @@ impl Pool {
             .map(|w| w.idle_since_ms.saturating_add(idle_ms))
             .min();
         let retry = state
-            .spawn_error
-            .as_ref()
-            .map(|_| state.retry_at_ms)
-            .filter(|at| *at > self.shared.clock.now_ms());
+            .spawn_wait(self.shared.clock.now_ms())
+            .map(|_| state.retry_at_ms);
         retirement.into_iter().chain(retry).min()
     }
 
@@ -516,11 +522,8 @@ impl Pool {
                     continue;
                 }
             }
-            let retry_in = state.retry_at_ms.saturating_sub(self.shared.clock.now_ms());
-            if state.spawn_error.is_some() && retry_in > 0 {
-                return Err(PoolError::Backoff {
-                    retry_in: Duration::from_millis(retry_in as u64),
-                });
+            if let Some(retry_in) = state.spawn_wait(self.shared.clock.now_ms()) {
+                return Err(PoolError::Backoff { retry_in });
             }
             state.live += 1;
             drop(state);
@@ -588,7 +591,7 @@ impl Pool {
         if state.stopped {
             return;
         }
-        if state.spawn_error.is_some() && self.shared.clock.now_ms() < state.retry_at_ms {
+        if state.spawn_wait(self.shared.clock.now_ms()).is_some() {
             return;
         }
         let wanted = self.shared.config.warm_spares;
@@ -724,14 +727,9 @@ impl Pool {
             busy: state.busy.len(),
             bound,
             spawn_error: state.spawn_error.clone(),
-            spawn_retry_in_ms: if state.spawn_error.is_some() {
-                state
-                    .retry_at_ms
-                    .saturating_sub(self.shared.clock.now_ms())
-                    .max(0)
-            } else {
-                0
-            },
+            spawn_retry_in_ms: state
+                .spawn_wait(self.shared.clock.now_ms())
+                .map_or(0, |wait| i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)),
         }
     }
 

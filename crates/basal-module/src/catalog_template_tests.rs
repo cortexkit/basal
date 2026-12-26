@@ -1265,8 +1265,8 @@ fn catalog_templates_startup_hold_rechecks_and_detaches_a_real_uninstall() {
         .iter()
         .flat_map(|id| {
             [
-                (id.clone(), 1, "flow_instance_created".into(), 6),
-                (id.clone(), 2, "flow_instance_ended".into(), 6),
+                (id.clone(), now - 120_000, "flow_instance_created".into(), 6),
+                (id.clone(), now, "flow_instance_ended".into(), 6),
             ]
         })
         .collect();
@@ -1286,7 +1286,7 @@ fn catalog_templates_startup_hold_rechecks_and_detaches_a_real_uninstall() {
                      AND s.state='disabled' AND s.updated_at=?2 AND s.next_due_ms>?2
                      AND e.retry_at=?2 AND json_type(e.body,'$.next_fire_at_ms')='null'
                  FROM flows f JOIN template_instances t USING(flow_id) JOIN schedules s USING(flow_id)
-                 JOIN template_event_outbox e USING(flow_id) WHERE f.flow_id=?1 AND e.seq=2",
+                 JOIN template_event_outbox e USING(flow_id) WHERE f.flow_id=?1 AND e.seq=?2",
                 rusqlite::params![id, now], |r| r.get(0),
             )?;
             assert!(recorded, "both reminders must have the same normal catalog removal record");

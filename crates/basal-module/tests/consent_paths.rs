@@ -385,6 +385,19 @@ impl Rig {
         self.consent = Arc::new(CingulateConsent::new(self.wire.clone()));
         self.start();
     }
+    /// Starts again with the store as it is now, but in a world that went on:
+    /// `provider` got the answer to card `id`, and a newer store confirmed it.
+    fn restart_with_an_older_store(&mut self, provider: &str, id: &str) {
+        self.wire.settle(provider, id, Some("approve"));
+        let mut state = self.wire.0.lock().unwrap();
+        let plane = state.planes.get_mut(provider).unwrap();
+        plane.ack = plane.cursor;
+        drop(state);
+        drop(self.module.take());
+        // The run log isn't part of a backup, so none belongs to this store.
+        std::fs::remove_dir_all(self.dir.join("run-log")).unwrap();
+        self.restart();
+    }
     fn m(&self) -> &basal_module::module::Module {
         self.module.as_ref().unwrap()
     }
@@ -457,7 +470,7 @@ impl Rig {
         self.m().rt.store().write(|tx| {
             basal_core::install::disable(tx, flow, &basal_core::Actor::Core, "grant_lost", common::T0)
                 .map_err(|e| basal_core::CoreError::Invalid(e.to_string()))?;
-            tx.execute("INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at) VALUES (?1,'github','opaque','original',1,'lost-run',1,'polling',?2,?3)", rusqlite::params![flow, common::T0+1_000_000, common::T0])?;
+            tx.execute("INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at) VALUES (?1,'github','opaque','original',1,'lost-run',1,'polling',?2,?3)", rusqlite::params![flow, common::T0+60_000, common::T0])?;
             tx.execute("INSERT INTO decision_cards(dedup_key,kind,flow_id,version,run_id,instance,card,state,created_at) VALUES (?1,'grant_lost',?2,1,'lost-run',1,?3,'open',?4)", rusqlite::params![decisions::grant_lost_key(flow,"github","opaque"),flow,decisions::context_json(&context).to_string(),common::T0])?;
             Ok(())
         }).unwrap();
@@ -2015,6 +2028,48 @@ fn install_accepts_a_delayed_grant_after_the_vault_statement_expires() {
         direct_install(&rig, "vault", true).unwrap()["outcome"],
         "approved"
     );
+}
+
+#[test]
+fn an_open_install_card_is_sent_again_after_an_older_store_was_put_back() {
+    let mut rig = Rig::with_install(true);
+    let raised = direct_install(&rig, "open", false).unwrap();
+    assert_eq!(raised["outcome"], "card_raised");
+    rig.wire.0.lock().unwrap().fail_install = Some(WireError::NeverSent("not up yet".into()));
+    rig.restart_with_an_older_store("cingulate", "el_1");
+    // The first try fails, because Approvals isn't up yet.
+    let began = std::time::Instant::now();
+    while rig.wire.calls("consent.request").len() < 3 {
+        assert!(began.elapsed().as_secs() < 30, "the card was not sent again");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let requests = rig.wire.calls("consent.request");
+    assert_eq!(requests[1], requests[0]);
+    assert_eq!(requests[2], requests[0]);
+    rig.wire.settle("cingulate", "el_2", Some("approve"));
+    rig.consent.poll_once().unwrap();
+    assert_eq!(
+        rig.m().rt.flow("open").unwrap().unwrap().approved_version,
+        Some(1)
+    );
+}
+
+#[test]
+fn an_open_decision_card_is_sent_again_after_an_older_store_was_put_back() {
+    let mut rig = Rig::new();
+    rig.wire.listed(true);
+    rig.reenable("open");
+    rig.pass();
+    rig.pass();
+    assert_eq!(rig.wire.calls("consent.request").len(), 1);
+    rig.restart_with_an_older_store(PROVIDER, "el_1");
+    rig.pass();
+    let requests = rig.wire.calls("consent.request");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1], requests[0]);
+    assert_eq!(rig.record("open").elicitation_id.as_deref(), Some("el_2"));
+    rig.pass();
+    assert_eq!(rig.wire.calls("consent.request").len(), 2);
 }
 
 #[test]

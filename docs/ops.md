@@ -1081,7 +1081,9 @@ the same way, and the log says that its owner isn't told.
 
 The outbox publisher sends notices to prefrontal over the bus on
 `ck.<account>.event.basal.flow_owner_notice.v1`, without a reader token.
-The payload contains exactly `notice_id` (`<flow_id>:<episode>:<kind>`), `flow_id`,
+The payload contains exactly `notice_id` (`<flow_id>:<episode>:<kind>`, where the
+episode rises but isn't a count: it is the time the episode began in Unix
+milliseconds, or one more than the flow's last episode if that is higher), `flow_id`,
 `owner`, `version`, `kind` (`failing|auto_disabled|recovered|undecided`), `consecutive_failures`,
 `error_kind`, `phase`, `failing_since_ms`, `run_id` and `at_ms`. `owner` names the
 flow's owner from basal's own record when the notice is enqueued: `{"kind":"agent","agent_id":"<id>"}`
@@ -1825,6 +1827,11 @@ restore can leave the log missing, foreign, older or newer than the store. Basal
 then reinitializes the log once and marks previously live runs `history_lost`.
 It sees that the log is newer by a file the store doesn't know, or by a run whose
 number the store has yet to give out.
+It also sends every approval and decision card that is open in the restored store
+to Approvals once more, because the person can have answered it since the backup:
+a card that is still open there stays the same card, and any other is asked again.
+The vault prepares the card of an automation with saved secrets for 24 hours
+only. If they are over, the next install files a new card instead.
 A repeated boot must not advance the epoch again. A corrupt retained segment or
 broken link chain is a startup failure, not permission to discard evidence:
 preserve the files and investigate the operator diagnostic. `ck doctor` reports

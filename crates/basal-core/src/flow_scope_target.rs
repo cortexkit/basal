@@ -184,7 +184,7 @@ impl Runtime {
             }
             // The publisher ends this lease when it expires.
             self.store().overview_changes().scope.mark();
-            let epoch = publisher::epoch(tx)?;
+            let epoch = publisher::epoch(tx, checked_at)?;
             let reference: String = tx.query_row("SELECT 'target/'||lower(hex(randomblob(16)))", [], |row| row.get(0))?;
             tx.execute("INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation,agent_id,expires_at_ms)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",

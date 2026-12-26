@@ -8,6 +8,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use crate::store::system_now_ms;
 use std::cell::Cell;
@@ -95,6 +96,15 @@ fn system_slept_ms() -> i64 {
     static START: OnceLock<i64> = OnceLock::new();
     let apart = system_now_ms().saturating_sub(awake_ms());
     apart.saturating_sub(*START.get_or_init(|| apart))
+}
+
+/// Whether a wait that ends at `at` is over, given the longest wait that can
+/// have set it. An end further ahead was set before the clock was put back and
+/// says nothing any more: without this, a wait of seconds would last as long
+/// as the clock was put back.
+pub fn timer_due(at: i64, now: i64, longest: Duration) -> bool {
+    let longest = i64::try_from(longest.as_millis()).unwrap_or(i64::MAX);
+    now >= at || put_back_since(at.saturating_sub(longest), now)
 }
 
 /// Called after a manual clock moves.
@@ -280,6 +290,18 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         // The time of day may be corrected a little while this test waits.
         assert!((clock.slept_ms() - before).abs() < 200);
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_time_or_when_the_clock_was_put_back() {
+        const HOUR: i64 = 3_600_000;
+        let due = |now| timer_due(HOUR + 5_000, now, Duration::from_secs(30));
+        assert!(!due(HOUR));
+        assert!(!due(HOUR + 4_999));
+        assert!(due(HOUR + 5_000));
+        // A reader that took the time a moment earlier must not end the wait.
+        assert!(!due(HOUR - 1_000));
+        assert!(due(0));
     }
 
     #[test]

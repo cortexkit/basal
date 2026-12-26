@@ -1069,6 +1069,12 @@ fn require_covered_sample(f: &Fixture, name: &str) -> OpResult {
     result
 }
 
+/// The number of a test's nth copy event while the fixture's clock, which
+/// starts at 20,000, stands still.
+pub(super) fn event_number(nth: i64) -> i64 {
+    20_000 + nth - 1
+}
+
 fn copy_row_counts(module: &Module) -> [i64; 5] {
     module
         .rt
@@ -1096,7 +1102,7 @@ fn catalog_require_covered_serves_and_replays_without_a_card() {
     assert_eq!(
         ensured,
         json!({"state":"ensured","approval":{"kind":"catalog_install"},
-               "flow_id":flow,"version":1,"generation":1,"seq":1})
+               "flow_id":flow,"version":1,"generation":1,"seq":event_number(1)})
     );
     catalog_install_serving(&f.module, &flow, 1);
     assert_eq!(copy_row_counts(&f.module), [1, 0, 1, 1, 1]);
@@ -1232,7 +1238,7 @@ fn catalog_require_covered_leaves_pending_card_and_generation_intact() {
     let ensured = ensure(&f.module, require_covered_params(2)).unwrap();
     assert_eq!(
         ensured,
-        json!({"state":"ensured","flow_id":pending["flow_id"],"version":1,"generation":2,"seq":2})
+        json!({"state":"ensured","flow_id":pending["flow_id"],"version":1,"generation":2,"seq":event_number(2)})
     );
     assert_eq!(count(&f.module, "catalog_copy_cards"), 1);
 }
@@ -1430,7 +1436,7 @@ fn catalog_copy_turn_off_supersedes_first_use_without_a_flow() {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            assert_eq!(announced, ("not_installed".into(), 2));
+            assert_eq!(announced, ("not_installed".into(), event_number(2)));
             Ok(())
         })
         .unwrap();
@@ -1867,12 +1873,12 @@ fn catalog_copy_changed_events_are_ordered_inline_and_skip_replays() {
     );
     next_copy_event(
         &f.module,
-        state("pending", 1, Some(("card_id", json!(card)))),
+        state("pending", event_number(1), Some(("card_id", json!(card)))),
         Some("flow-copy-changed-pending.json"),
     );
     next_copy_event(
         &f.module,
-        state("declined", 2, Some(("card_id", json!(card)))),
+        state("declined", event_number(2), Some(("card_id", json!(card)))),
         Some("flow-copy-changed-declined.json"),
     );
 
@@ -1880,14 +1886,14 @@ fn catalog_copy_changed_events_are_ordered_inline_and_skip_replays() {
     let fresh = filed(&f.module, &fresh);
     next_copy_event(
         &f.module,
-        state("pending", 3, Some(("card_id", json!(fresh)))),
+        state("pending", 20_250, Some(("card_id", json!(fresh)))),
         None,
     );
     peer.answer(2, Some("approve"));
     consent.poll_once().unwrap();
     next_copy_event(
         &f.module,
-        state("ensured", 4, Some(("version", json!(1)))),
+        state("ensured", 20_251, Some(("version", json!(1)))),
         Some("flow-copy-changed-ensured.json"),
     );
     assert_eq!(
@@ -1901,7 +1907,7 @@ fn catalog_copy_changed_events_are_ordered_inline_and_skip_replays() {
     f.apply().unwrap();
     next_copy_event(
         &f.module,
-        state("not_installed", 5, None),
+        state("not_installed", 20_252, None),
         Some("flow-copy-changed-not_installed.json"),
     );
     assert_eq!(
@@ -1914,6 +1920,32 @@ fn catalog_copy_changed_events_are_ordered_inline_and_skip_replays() {
         copy_bus_events(&f.module).is_empty(),
         "off while not installed changes no visible state"
     );
+}
+
+#[test]
+fn copy_event_numbers_go_on_rising_after_an_older_store_was_put_back() {
+    let f = Fixture::new();
+    install(&f, manifest(1), "return 1;");
+    let pending = ensure(&f.module, ensure_params(1)).unwrap();
+    assert_eq!(pending["seq"], event_number(1));
+    // The older copy of the store has announced nothing yet.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute("UPDATE catalog_copies SET event_seq=0", [])?;
+            Ok(())
+        })
+        .unwrap();
+    f.module.rt.config().clock.advance(1_000);
+    turn_off(&f.module, 2).unwrap();
+    let last: i64 = f
+        .module
+        .rt
+        .store()
+        .read(|c| Ok(c.query_row("SELECT event_seq FROM catalog_copies", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(last, 21_000);
 }
 
 #[derive(Default)]
@@ -1929,7 +1961,7 @@ fn copy_exchange(f: &Fixture, method: &str, generation: i64) -> Value {
 }
 
 impl CopyVectors {
-    fn event(&mut self, f: &Fixture, step: &str, state: &str, seq: i64) -> Value {
+    fn event(&mut self, f: &Fixture, step: &str, state: &str, nth: i64) -> Value {
         let events = copy_bus_events(&f.module);
         assert_eq!(events.len(), 1, "{step}: one eligible copy event");
         let event = &events[0];
@@ -1938,7 +1970,7 @@ impl CopyVectors {
         assert_eq!(body["package"], ID);
         assert_eq!(body["agent_id"], AGENT);
         assert_eq!(body["state"], state, "{step}: event state");
-        assert_eq!(body["seq"], seq, "{step}: event sequence");
+        assert_eq!(body["seq"], event_number(nth), "{step}: event sequence");
         self.0
             .insert(format!("{step}-event.json"), event.body.clone());
         f.module.rt.bus_event_published(event).unwrap();
@@ -1952,10 +1984,10 @@ impl CopyVectors {
         );
     }
 
-    fn ensure(&mut self, f: &Fixture, step: &str, generation: i64, state: &str, seq: i64) -> Value {
+    fn ensure(&mut self, f: &Fixture, step: &str, generation: i64, state: &str, nth: i64) -> Value {
         let exchange = copy_exchange(f, "flow.instance.ensure", generation);
         let reply = &exchange["response"]["result"];
-        let body = self.event(f, step, state, seq);
+        let body = self.event(f, step, state, nth);
         assert_eq!(reply["generation"], generation);
         assert_eq!(reply["seq"], body["seq"], "{step}: ensure reply sequence");
         for field in ["flow_id", "state", "card_id", "version"] {
@@ -2825,19 +2857,19 @@ fn catalog_copy_decline_survives_restart_and_late_approval_revokes_only_its_atte
             reply,
             json!({
                 "state":"declined","card_id":card,"flow_id":pending["flow_id"],
-                "generation":generation,"seq":2
+                "generation":generation,"seq":event_number(2)
             })
         );
     }
     assert_eq!(count(&f.module, "flows"), 0);
     let fresh = ensure(&f.module, ensure_params(2)).unwrap();
-    assert_eq!(fresh["seq"], 3);
+    assert_eq!(fresh["seq"], event_number(3));
     assert_eq!(ensure(&f.module, ensure_params(2)).unwrap(), fresh);
     assert_eq!(
         ensure(&f.module, ensure_params(1)).unwrap(),
         json!({
             "state":"declined","card_id":card,"flow_id":pending["flow_id"],
-            "generation":1,"seq":2
+            "generation":1,"seq":event_number(2)
         })
     );
     let new = filed(&f.module, &fresh);
@@ -2890,10 +2922,10 @@ fn catalog_copy_legacy_replies_do_not_borrow_a_newer_sequence() {
     remove_cached_field("$._decline");
     let declined = ensure(&f.module, ensure_params(1)).unwrap();
     assert_eq!(declined["state"], "declined");
-    assert_eq!(declined["seq"], 2);
+    assert_eq!(declined["seq"], event_number(2));
 
     let fresh = ensure(&f.module, ensure_params(2)).unwrap();
-    assert_eq!(fresh["seq"], 3);
+    assert_eq!(fresh["seq"], event_number(3));
     let old = ensure(&f.module, ensure_params(1)).unwrap();
     assert_eq!(old["state"], "declined");
     assert!(old.get("seq").is_none());

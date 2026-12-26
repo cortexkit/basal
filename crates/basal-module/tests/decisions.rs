@@ -771,7 +771,7 @@ fn a_run_nobody_decides_about_ends_after_the_day_and_the_next_ones_start() {
         assert_eq!(
             rig.notices(),
             [json!({
-                "notice_id": format!("{FLOW}:1:undecided"), "flow_id": FLOW,
+                "notice_id": format!("{FLOW}:{}:undecided", common::T0 + DAY), "flow_id": FLOW,
                 "owner": {"kind":"operator"}, "version": 1, "kind": "undecided",
                 "consecutive_failures": 0, "error_kind": "undecided", "phase": null,
                 "failing_since_ms": null, "run_id": run, "at_ms": common::T0 + DAY,

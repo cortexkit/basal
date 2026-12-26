@@ -379,9 +379,7 @@ impl Driver {
                 state.calls.get(p).is_some_and(|c| {
                     c.arrival.is_some()
                         || c.unknown.is_some()
-                        || c.deferred
-                            .as_ref()
-                            .is_some_and(|d| d.retry_not_before <= now)
+                        || c.deferred.as_ref().is_some_and(|d| d.due(now))
                 })
             });
             if state.parked && ready {
@@ -1096,7 +1094,7 @@ impl Activation {
                         )?;
                         continue;
                     }
-                    if deferred.retry_not_before > self.driver.services.now_ms() {
+                    if !deferred.due(self.driver.services.now_ms()) {
                         continue;
                     }
                 }
@@ -1180,7 +1178,7 @@ impl Activation {
                 continue;
             }
             if let Some(deferred) = &call.deferred
-                && deferred.retry_not_before > self.driver.services.now_ms()
+                && !deferred.due(self.driver.services.now_ms())
             {
                 continue;
             }
@@ -1315,7 +1313,7 @@ impl Activation {
                         || c.unknown.is_some()
                         || c.deferred
                             .as_ref()
-                            .is_some_and(|d| d.retry_not_before <= self.driver.services.now_ms())
+                            .is_some_and(|d| d.due(self.driver.services.now_ms()))
                 })
             }) {
                 return Ok(false);

@@ -4,7 +4,7 @@
 //! (codemode runs' 24-hour pruning included), install-gate retry or pool
 //! timer, and whether any consent card is open.
 
-use crate::{Result, Runtime};
+use crate::{Result, Runtime, clock::timer_due};
 
 /// The earliest due time of a schedule. A flow frozen by a move waits without
 /// waking the engine.
@@ -106,7 +106,7 @@ impl Runtime {
             .unwrap_or_else(|p| p.into_inner())
             .values()
             .map(|b| b.retry_at_ms)
-            .filter(|at| *at > now)
+            .filter(|at| !timer_due(*at, now, self.config.install_gate_retry_max))
             .min();
         Ok([
             durable,
@@ -263,6 +263,65 @@ mod tests {
         rt.config.clock.set(600000);
         assert_eq!(rt.enforce_deadlines().unwrap(), ["run"]);
         assert_eq!(rt.next_wake_at(None).unwrap(), Some(3_600_000));
+    }
+
+    #[test]
+    fn a_deferred_call_does_not_wait_as_long_as_the_clock_was_put_back() {
+        const HOUR: i64 = 3_600_000;
+        let f = fixture();
+        let rt = &f.rt;
+        rt.config.clock.set(HOUR);
+        pending(rt);
+        let activation = rt.fixture_activation("run").unwrap();
+        let call = basal_proto::HostCall {
+            position: 0,
+            kind: CallKind::Op {
+                module: "mock".into(),
+                op: "send".into(),
+            },
+            args: JsonText::null(),
+        };
+        rt.fixture_append(
+            "run",
+            Body::Intent(Intent {
+                call: CallIdentity::new(call, StoredClass::KeyedMutation),
+                idempotency_key: Some("key".into()),
+                frozen_request: JsonText::null(),
+                attempts: 1,
+                dispatch_count_window: None,
+                audit_at: HOUR,
+                reservation: None,
+            }),
+        )
+        .unwrap();
+        let deferred = Deferred {
+            position: 0,
+            retry_not_before: HOUR + 10_000,
+            cause: serde_json::to_string(&FlowRefusal::new(
+                RefusalReason::ResourceBusy,
+                "mock",
+                "send",
+            ))
+            .unwrap(),
+            audit_at: HOUR,
+            proven_unsent: true,
+            refund_dispatch: true,
+            attempt: None,
+        };
+        rt.fixture_append("run", Body::Deferred(deferred.clone()))
+            .unwrap();
+        activation.park(&[0]).unwrap();
+        rt.shared.staged_owners.lock().unwrap().remove("run");
+        assert!(rt.startable().unwrap().is_empty());
+        rt.config.clock.set(0);
+        assert_eq!(rt.startable().unwrap().len(), 1);
+
+        // A hold has no end of its own, whatever the clock does.
+        let hold = Deferred {
+            retry_not_before: i64::MAX,
+            ..deferred
+        };
+        assert!(!hold.due(0));
     }
 
     #[test]

@@ -3005,7 +3005,7 @@ fn catalog_ensure_records_real_handler_replies() {
     let declined = ensure_sample(&f, "ensure-declined.json", 2).unwrap();
     assert_eq!(
         declined,
-        json!({"flow_id":id,"generation":2,"state":"declined","card_id":card,"seq":2})
+        json!({"flow_id":id,"generation":2,"state":"declined","card_id":card,"seq":copy_cards::event_number(2)})
     );
     assert_eq!(
         ensure(&f.module, ensure_params(1)).unwrap()["state"],
@@ -3023,7 +3023,7 @@ fn catalog_ensure_records_real_handler_replies() {
     assert_eq!(ensure(&f.module, ensure_params(3)).unwrap(), next);
     assert_eq!(
         ensure_sample(&f, "ensure-ensured.json", 4).unwrap(),
-        json!({"flow_id":id,"generation":4,"state":"ensured","version":1,"seq":4})
+        json!({"flow_id":id,"generation":4,"state":"ensured","version":1,"seq":copy_cards::event_number(4)})
     );
     // Keep v1 serving so its revocation is distinct from revoking the target.
     let mut wider = card_manifest(2);

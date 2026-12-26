@@ -13,6 +13,22 @@ impl Spawn for RefuseOrPanic {
     }
 }
 
+#[test]
+fn the_wait_for_the_identity_watch_starts_anew_after_a_connection_that_held() {
+    let mut backoff = RetryBackoff::default();
+    for _ in 0..7 {
+        assert_eq!(
+            backoff.on_disconnect(Duration::from_secs(3600)),
+            Duration::from_secs(30)
+        );
+    }
+    // A connection that ends at once still makes the waits longer.
+    let waits: Vec<_> = (0..6)
+        .map(|_| backoff.on_disconnect(Duration::ZERO).as_secs())
+        .collect();
+    assert_eq!(waits, [60, 120, 240, 480, 900, 900]);
+}
+
 fn engine(panic: bool) -> (Engine, std::path::PathBuf) {
     engine_with_spawner(Arc::new(RefuseOrPanic(panic)), EngineConfig::default())
 }
