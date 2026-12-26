@@ -548,6 +548,88 @@ fn program_complete_charges_refusals_by_the_spend_marker() {
     f.cleanup(true);
 }
 
+/// Stops the fixture's Basal and opens its store again, as the next start does.
+fn reopened(mut f: Fixture) -> Fixture {
+    f.supervisor.shutdown().unwrap();
+    let dir = f.dir.clone();
+    // Dropping a fixture deletes its directory, and this one is still needed.
+    f.dir = dir.join("nothing");
+    drop(f);
+    let until = Instant::now() + TIMEOUT;
+    // A tool thread that is just ending may hold the old store a moment longer.
+    while Store::open(dir.join("core.db"), Durability::throwaway()).is_err() {
+        assert!(Instant::now() < until, "the old store was not let go");
+        thread::yield_now();
+    }
+    Fixture::at(dir)
+}
+
+/// A program can be cancelled while a provider holds its model call. What the
+/// provider then says of the call decides what it cost, and it is stored.
+#[test]
+fn a_cancelled_program_pays_for_its_held_model_call_what_the_provider_can_prove() {
+    for (answer, outcome, charged) in [
+        (json!({"answer":"withdrawn"}), Outcome::Withdrawn, 0.0),
+        (
+            json!({"answer":"completed","result_retained":true,"result":{
+                "content":[{"type":"text","text":"yes"}],
+                "structuredContent":{"answers":{},"cost_usd":0.01}}}),
+            Outcome::Ok,
+            0.01,
+        ),
+        (
+            json!({"answer":"already_started","outcome":"unknown"}),
+            Outcome::OutcomeUnknown,
+            0.10,
+        ),
+    ] {
+        let f = Fixture::new();
+        f.catalog.set_tool_contract(
+            "notes",
+            "read",
+            json!({"capabilities":[cortexkit_llm_tools::classify::TAG]}),
+        );
+        f.host.content_results.store(true, Ordering::SeqCst);
+        f.host.custody_controlled.store(true, Ordering::SeqCst);
+        f.start(
+            &[(
+                "llm_classify",
+                "notes",
+                "read",
+                cortexkit_llm_tools::classify::input_schema(),
+            )],
+            Limits {
+                model_cost_usd: 0.30,
+                ..Limits::default()
+            },
+            FAR_DEADLINE,
+        );
+        f.parent.recv_timeout(TIMEOUT).unwrap();
+        let mut args = input();
+        args["max_cost_usd"] = json!(0.10);
+        f.issue(0, "llm_classify", args);
+        f.attempt().reply.send(Ok(held_reply())).unwrap();
+        let pull = f.custody_attempt("late_results");
+        assert_eq!(spent(&f), 0.10, "before the provider settles");
+
+        let supervisor = f.supervisor.clone();
+        let cancel = spawn_bounded(move || supervisor.cancel("r").unwrap().unwrap());
+        f.custody_attempt("tool.withdraw")
+            .reply
+            .send(Ok(answer))
+            .unwrap();
+        let result = cancel.join("cancel of the run holding a model call");
+        assert_eq!(result["status"], "cancelled");
+        assert_eq!(result["budgets"]["model_cost_usd"]["spent"], charged);
+        drop(pull);
+
+        let f = reopened(f);
+        let result = f.supervisor.result("r").unwrap().unwrap();
+        assert_eq!(result["calls"][0]["outcome"], outcome.as_str());
+        assert_eq!(result["budgets"]["model_cost_usd"]["spent"], charged);
+    }
+}
+
 const EXTRACT_SUCCESS: &str =
     include_str!("../../../../test-vectors/llm-extract-v1/extract-success.ok.json");
 const EXTRACT_REPLAY: &str =

@@ -849,18 +849,57 @@ struct Unsaved {
     since: Option<Instant>,
 }
 
+/// What is known about the price of a call to a priced model tool that ended.
+enum Cost {
+    /// The call provably never ran, so it costs nothing.
+    NeverRan,
+    /// The part of the answer that says what the call cost, and the code to
+    /// charge it by. Without proof of a price it costs what was reserved.
+    Answered(Option<Value>, Option<String>),
+}
+
+/// How a call that has a stored start ended.
+struct CallEnd {
+    outcome: Outcome,
+    code: Option<String>,
+    /// When the outcome was known, which is before it is written.
+    at: i64,
+    /// Set for a call to a priced model tool.
+    cost: Option<Cost>,
+}
+
+impl CallEnd {
+    /// Writes the outcome and what the call cost into one transaction, so that
+    /// neither is ever stored without the other. A recorded outcome and a
+    /// recorded charge both stay as they are.
+    fn write(&self, tx: &rusqlite::Transaction<'_>, run_id: &str, position: u64) -> Result<()> {
+        match &self.cost {
+            None => {}
+            Some(Cost::NeverRan) => crate::classify_cost::settle_never_ran(tx, run_id, position)?,
+            Some(Cost::Answered(value, code)) => crate::classify_cost::settle(
+                tx,
+                "program",
+                run_id,
+                position,
+                value.as_ref(),
+                code.as_deref(),
+            )?,
+        }
+        store::record_outcome(
+            tx,
+            run_id,
+            position,
+            self.outcome,
+            self.code.as_deref(),
+            self.at,
+        )?;
+        Ok(())
+    }
+}
+
 enum UnsavedCall {
     /// A call whose start is stored and that now has an outcome.
-    Settled {
-        position: u64,
-        outcome: Outcome,
-        code: Option<String>,
-        /// When the outcome was known, which is before it is written.
-        at: i64,
-        /// Set for a call to a priced model tool: the part of its reply that
-        /// says what it cost, and the code to charge it by.
-        cost: Option<(Option<Value>, Option<String>)>,
-    },
+    Settled { position: u64, end: CallEnd },
     /// A call that was never sent. It gets its row only now.
     Unsent {
         row: CallRow,
@@ -914,25 +953,7 @@ impl Unsaved {
         let id = &run.run_id;
         for call in &self.calls {
             match call {
-                UnsavedCall::Settled {
-                    position,
-                    outcome,
-                    code,
-                    at,
-                    cost,
-                } => {
-                    if let Some((value, code)) = cost {
-                        crate::classify_cost::settle(
-                            tx,
-                            "program",
-                            id,
-                            *position,
-                            value.as_ref(),
-                            code.as_deref(),
-                        )?;
-                    }
-                    store::record_outcome(tx, id, *position, *outcome, code.as_deref(), *at)?;
-                }
+                UnsavedCall::Settled { position, end } => end.write(tx, id, *position)?,
                 UnsavedCall::Unsent { row, outcome, code } => {
                     let start = CallStart::Settled {
                         outcome: *outcome,
@@ -1684,41 +1705,37 @@ impl Driver {
         }
     }
 
-    /// Takes back every held call of a run that ends, and notes what became
-    /// of each.
+    /// Takes back every held call of a run that ends, and stores what became
+    /// of each and what it cost.
     fn withdraw_held(&mut self) -> Result<()> {
         if self.scope_lost {
             return Ok(());
         }
         let positions = self.held_positions.iter().copied().collect::<Vec<_>>();
         for (position, answer) in self.withdraw(&positions)? {
-            let mapped = match answer {
-                held::Withdrawal::NotRun => Mapped::rejected(
-                    Outcome::Withdrawn,
-                    "withdrawn",
-                    "provider confirmed the action never started",
+            let Some(tool) = self.tool_calls.get(&position) else {
+                continue;
+            };
+            let (mapped, reported) = match answer {
+                held::Withdrawal::NotRun => (
+                    Mapped::never_ran("withdrawn", "provider confirmed the action never started"),
+                    None,
                 ),
                 held::Withdrawal::Completed(result) => {
-                    let format = self
-                        .tool_calls
-                        .get(&position)
-                        .and_then(|tool| self.result_format(&tool.call));
-                    held::Late::Reply(held::decode(result, format.as_ref())).map(map_answer)
+                    let format = self.result_format(&tool.call);
+                    let late = held::Late::Reply(held::decode(result, format.as_ref()));
+                    map_late(late, Some(tool))
                 }
-                held::Withdrawal::Unknown(message) => {
-                    Mapped::rejected(Outcome::OutcomeUnknown, "no_outcome", message)
-                }
+                held::Withdrawal::Unknown(message) => (
+                    Mapped::rejected(Outcome::OutcomeUnknown, store::NO_OUTCOME, message),
+                    None,
+                ),
             };
-            self.shared.store.write(|tx| {
-                store::record_outcome(
-                    tx,
-                    &self.run.run_id,
-                    position,
-                    mapped.outcome,
-                    mapped.code.as_deref(),
-                    self.shared.clock.now_ms(),
-                )
-            })?;
+            let cost = self.priced(&tool.call).then(|| cost_of(&mapped, reported));
+            let end = self.call_end(&mapped, cost);
+            self.shared
+                .store
+                .write(|tx| end.write(tx, &self.run.run_id, position))?;
         }
         Ok(())
     }
@@ -1797,16 +1814,14 @@ impl Driver {
                 continue;
             };
             let call = tool.call.clone();
-            let mapped = match answer {
-                held::Withdrawal::NotRun => Mapped {
-                    // Nothing ran, so a model call gives its reservation back.
-                    unsent: true,
-                    ..Mapped::rejected(
-                        Outcome::Withdrawn,
+            let (mapped, reported) = match answer {
+                held::Withdrawal::NotRun => (
+                    Mapped::never_ran(
                         PERSON_NOT_ANSWERED,
                         "the person hasn't answered yet, and nothing was done; go on without it, or call again later",
-                    )
-                },
+                    ),
+                    None,
+                ),
                 held::Withdrawal::Completed(result) => {
                     let format = self.result_format(&call);
                     let late = held::Late::Reply(held::decode(result, format.as_ref()));
@@ -1814,15 +1829,18 @@ impl Driver {
                         self.check_late(call, late)?;
                         continue;
                     }
-                    late.map(|result| map_tool_answer(result, Some(tool), true))
+                    map_late(late, Some(tool))
                 }
-                held::Withdrawal::Unknown(_) => Mapped::rejected(
-                    Outcome::OutcomeUnknown,
-                    Outcome::OutcomeUnknown.as_str(),
-                    "the person didn't answer in time, and the tool can't say whether the call was done; look before you call again",
+                held::Withdrawal::Unknown(_) => (
+                    Mapped::rejected(
+                        Outcome::OutcomeUnknown,
+                        Outcome::OutcomeUnknown.as_str(),
+                        "the person didn't answer in time, and the tool can't say whether the call was done; look before you call again",
+                    ),
+                    None,
                 ),
             };
-            self.settle_late(call, mapped)?;
+            self.settle(&call, mapped, reported)?;
         }
         Ok(())
     }
@@ -1848,7 +1866,7 @@ impl Driver {
         let value = match answer.result {
             Ok(value) => value,
             Err(_) if checked => return self.check_refusal(answer),
-            Err(_) => return self.settle_answer(answer, None),
+            Err(_) => return self.settle_answer(answer),
         };
         let format = self.result_format(&answer.call);
         match held::decode(value, format.as_ref()) {
@@ -1879,7 +1897,7 @@ impl Driver {
                 };
                 answer.result = result;
                 answer.from_tool = true;
-                self.settle_answer(answer, None)
+                self.settle_answer(answer)
             }
         }
     }
@@ -1929,8 +1947,8 @@ impl Driver {
                     self.check_late(call, late)?;
                 } else {
                     let tool = self.tool_calls.get(&call.position);
-                    let mapped = late.map(|result| map_tool_answer(result, tool, true));
-                    self.settle_late(call, mapped)?;
+                    let (mapped, reported) = map_late(late, tool);
+                    self.settle(&call, mapped, reported)?;
                 }
             }
             None => {}
@@ -1983,23 +2001,37 @@ impl Driver {
         Ok(())
     }
 
-    fn settle_answer(&mut self, answer: Answer, mapped: Option<Mapped>) -> Result<()> {
+    fn settle_answer(&mut self, answer: Answer) -> Result<()> {
+        let reported = reported_cost(&answer.result);
+        let tool = self.tool_calls.get(&answer.call.position);
+        let mapped = map_tool_answer(answer.result, tool, answer.from_tool);
+        self.settle(&answer.call, mapped, reported)
+    }
+
+    /// Ends a call that is under way with what its answer means. `reported` is
+    /// the cost at the top level of that answer.
+    fn settle(&mut self, call: &HostCall, mapped: Mapped, reported: Option<Value>) -> Result<()> {
         #[cfg(test)]
         if let Some(hook) = self.shared.before_record.lock().unwrap().as_ref() {
             hook();
         }
         self.account_time();
-        if !self.flight_positions.contains(&answer.call.position) {
+        if !self.flight_positions.contains(&call.position) {
             return Ok(());
         }
-        let tool = self.release_flight(answer.call.position);
-        let reported = reported_cost(&answer.result);
-        let mapped = mapped
-            .unwrap_or_else(|| map_tool_answer(answer.result, tool.as_ref(), answer.from_tool));
-        let cost = self
-            .priced(&answer.call)
-            .then(|| cost_of(&mapped, reported));
-        self.conclude(&answer.call, mapped, cost)
+        self.release_flight(call.position);
+        let cost = self.priced(call).then(|| cost_of(&mapped, reported));
+        self.conclude(call, mapped, cost)
+    }
+
+    /// What to store of a call that ends now.
+    fn call_end(&self, mapped: &Mapped, cost: Option<Cost>) -> CallEnd {
+        CallEnd {
+            outcome: mapped.outcome,
+            code: mapped.code.clone(),
+            at: self.shared.clock.now_ms(),
+            cost,
+        }
     }
 
     fn priced(&self, call: &HostCall) -> bool {
@@ -2024,22 +2056,15 @@ impl Driver {
     }
 
     /// Notes the outcome of a call that was sent, and tells the program.
-    fn conclude(
-        &mut self,
-        call: &HostCall,
-        mapped: Mapped,
-        cost: Option<(Option<Value>, Option<String>)>,
-    ) -> Result<()> {
+    fn conclude(&mut self, call: &HostCall, mapped: Mapped, cost: Option<Cost>) -> Result<()> {
         // The program gets the answer below, before it is on disk: it can act
         // on it only through another call, and that call's start is never
         // committed before this outcome. If basal dies in between, the call
         // reads as unknown.
+        let end = self.call_end(&mapped, cost);
         self.unsaved.call(UnsavedCall::Settled {
             position: call.position,
-            outcome: mapped.outcome,
-            code: mapped.code.clone(),
-            at: self.shared.clock.now_ms(),
-            cost,
+            end,
         });
         if mapped.scope_loss {
             self.scope_lost = true;
@@ -2918,13 +2943,14 @@ impl Driver {
     /// because no thread could be started for it.
     fn not_sent_after_start(&mut self, position: u64) {
         self.tool_calls.remove(&position);
-        let code = Some("tool_unavailable".to_owned());
         self.unsaved.call(UnsavedCall::Settled {
             position,
-            outcome: Outcome::ToolUnavailable,
-            code: code.clone(),
-            at: self.shared.clock.now_ms(),
-            cost: Some((None, code)),
+            end: CallEnd {
+                outcome: Outcome::ToolUnavailable,
+                code: Some("tool_unavailable".into()),
+                at: self.shared.clock.now_ms(),
+                cost: Some(Cost::NeverRan),
+            },
         });
     }
 
@@ -3060,6 +3086,7 @@ impl Driver {
     fn end_for_restart(&mut self) -> Result<()> {
         self.revoke();
         self.cancel_unsent();
+        self.end_unchecked();
         let terminal = self.completion.take().unwrap_or_else(restarted);
         self.end_before_release(terminal)
     }
@@ -3116,6 +3143,7 @@ impl Driver {
             // so the caller need not wait for it.
             return self.end_before_release(terminal);
         }
+        self.end_unchecked();
         self.parent_owned_kill = true;
         terminal.output = self.run.output.clone();
         terminal.warnings = self.run.warnings.clone();
@@ -3513,17 +3541,28 @@ fn invalid_input(
     mapped
 }
 
+/// What a late answer means for the program, and what it says at its top level
+/// that the call cost.
+fn map_late(late: held::Late, tool: Option<&InFlightTool>) -> (Mapped, Option<Value>) {
+    let mut reported = None;
+    let mapped = late.map(|result| {
+        reported = reported_cost(&result);
+        map_tool_answer(result, tool, true)
+    });
+    (mapped, reported)
+}
+
 /// What a reply says at its top level that it cost.
 fn reported_cost(result: &std::result::Result<Value, WireError>) -> Option<Value> {
     let cost = result.as_ref().ok()?.get("cost_usd")?;
     Some(json!({"cost_usd":cost}))
 }
 
-/// The part of a priced call's answer that says what it cost, and the code to
-/// charge it by. `reported` is the cost at the top level of the reply.
-fn cost_of(mapped: &Mapped, reported: Option<Value>) -> (Option<Value>, Option<String>) {
-    if mapped.unsent {
-        return (None, Some("tool_unavailable".into()));
+/// What is known of a priced call's cost. `reported` is the cost at the top
+/// level of the reply.
+fn cost_of(mapped: &Mapped, reported: Option<Value>) -> Cost {
+    if mapped.never_ran {
+        return Cost::NeverRan;
     }
     let value = reported
         .or_else(|| {
@@ -3541,7 +3580,7 @@ fn cost_of(mapped: &Mapped, reported: Option<Value>) -> (Option<Value>, Option<S
                 .as_ref()
                 .map(|detail| json!({"detail": detail}))
         });
-    (value, mapped.code.clone())
+    Cost::Answered(value, mapped.code.clone())
 }
 
 struct Mapped {
@@ -3552,9 +3591,9 @@ struct Mapped {
     scope_loss: bool,
     reason: Option<String>,
     detail: Option<Value>,
-    /// The call provably never left basal, so a call to a priced model tool
-    /// is charged nothing, whatever code it failed with.
-    unsent: bool,
+    /// The call provably never ran, so a call to a priced model tool is charged
+    /// nothing, whatever code it failed with.
+    never_ran: bool,
 }
 
 impl Mapped {
@@ -3567,7 +3606,15 @@ impl Mapped {
             scope_loss: false,
             reason: None,
             detail: None,
-            unsent: false,
+            never_ran: false,
+        }
+    }
+
+    /// A call that was sent and held, and that never ran, as its provider says.
+    fn never_ran(code: &str, message: &str) -> Self {
+        Self {
+            never_ran: true,
+            ..Self::rejected(Outcome::Withdrawn, code, message)
         }
     }
 }
@@ -3662,7 +3709,7 @@ fn map_answer_inner(result: std::result::Result<Value, WireError>, own_scope: bo
                 scope_loss: false,
                 reason: None,
                 detail: None,
-                unsent: false,
+                never_ran: false,
             },
             Err(_) => Mapped::rejected(
                 Outcome::Error,
@@ -3750,7 +3797,7 @@ fn map_answer_inner(result: std::result::Result<Value, WireError>, own_scope: bo
             if mapped.outcome == Outcome::Error {
                 mapped.outcome = Outcome::ToolUnavailable;
             }
-            mapped.unsent = true;
+            mapped.never_ran = true;
             mapped
         }
         Err(WireError::NeverSent(message)) => {

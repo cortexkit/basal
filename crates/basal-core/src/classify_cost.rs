@@ -392,6 +392,20 @@ pub fn settle(
     Ok(())
 }
 
+/// Charges a program's call nothing, because it provably never ran. A call that
+/// was already charged keeps its charge.
+pub(crate) fn settle_never_ran(
+    tx: &Transaction<'_>,
+    run: &str,
+    position: u64,
+) -> crate::Result<()> {
+    tx.execute(
+        "UPDATE classify_costs SET charged=0 WHERE kind='program' AND run_id=?1 AND position=?2 AND charged IS NULL",
+        params![run, crate::store::sqlite_integer(position)?],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn charge(reserved: f64, value: Option<&Value>, code: Option<&str>) -> f64 {
     let code = code.or_else(|| value.and_then(|v| v["errorCode"].as_str()));
     let value = value.map(|v| v.get("structuredContent").unwrap_or(v));
