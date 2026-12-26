@@ -152,7 +152,7 @@ fn a_moved_flow_goes_on_by_itself_where_the_settings_allow_it() {
     settings(&b, InstallMode::Allow);
     moved(&door, &a, &b, CUT);
     b.module.rt.config().clock.advance(10 * HOUR + HOUR / 2);
-    b.module.engine.pass().unwrap();
+    let pass = b.module.engine.pass().unwrap();
     wait_for("both flows are approved", || reasons(&b).is_empty());
 
     assert_eq!(flow_state(&b, "own-hourly"), "enabled:-:1");
@@ -166,9 +166,13 @@ fn a_moved_flow_goes_on_by_itself_where_the_settings_allow_it() {
         ["policy:self", "policy:self"]
     );
     assert!(b.consent.cards().is_empty());
-    // Ten times passed during the move; the default `missed` owes one run.
+    // The engine wakes the approval worker before it ticks the scheduler.
+    // Whichever tick first sees approval must admit the one catch-up run.
     let runs = b.module.rt.scheduler().unwrap().tick().unwrap();
-    assert_eq!(runs.new_runs().len(), 1);
+    let mut admitted = runs.new_runs();
+    admitted.extend(pass.admitted.iter().map(String::as_str));
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(b.module.rt.run(admitted[0]).unwrap().flow_id, "own-hourly");
 }
 
 /// Released builds neither asked for this computer's approval nor told anybody. The
@@ -189,7 +193,8 @@ fn a_moved_flow_that_waited_for_weeks_goes_on_from_the_start_that_asks() {
         .advance(20 * 24 * HOUR + HOUR / 2);
     // What every start does.
     b.module.rt.recheck_moved_flows(None, None).unwrap();
-    b.module.engine.pass().unwrap();
+    let pass = b.module.engine.pass().unwrap();
+    assert!(pass.admitted.is_empty(), "no catch-up during approval");
     wait_for("the flow is approved", || reasons(&b).is_empty());
     assert_eq!(flow_state(&b, "own-hourly"), "enabled:-:1");
     let runs = || {
