@@ -1,5 +1,6 @@
 //! Reads the stopped destination without changing it or preparing a replacement.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -7,18 +8,68 @@ use std::path::{Path, PathBuf};
 use basal_core::restore_inventory::{RestoreInventoryError, read_restore_loss_inventory};
 use basal_core::schema;
 use cortexkit_restore::answer::HereNow;
+use cortexkit_restore::call::{Call, CallKind};
 use cortexkit_restore::run::Phase;
+use cortexkit_store_types::module_store_path;
 use rusqlite::{Connection, Error, ErrorCode, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use super::handoff::STORE_FILE;
-use super::run::{CheckedStep, LockedStep, is_link_or_reparse};
+use super::run::{CheckedStep, LockedStep, is_absolute_clean, is_link_or_reparse};
 use super::stage::{check_disjoint, check_empty_scratch, copy_entry, open_immutable, open_regular};
 use super::{RestoreError, RestoreErrorKind};
+use crate::restore_lock::RestoreLock;
 
 const WAL_FILE: &str = "store.db-wal";
 const SHM_FILE: &str = "store.db-shm";
 const JOURNAL_FILE: &str = "store.db-journal";
+
+/// Reads local automation inventory for a runless `--here` before a plan exists.
+/// Holds the sibling restore lock without creating a data folder or changing the store.
+///
+/// If the SQLite store has a write-ahead log, `scratch` must be an existing
+/// empty, private directory that nobody else can change. Ancestor resolution
+/// must stay stable during the read. The caller owns scratch cleanup, including
+/// on refusal.
+pub fn here_before_plan(
+    call: &Call,
+    now_ms: i64,
+    scratch: &Path,
+) -> Result<Vec<HereNow>, RestoreError> {
+    here_before_plan_with(
+        call,
+        now_ms,
+        scratch,
+        || PathBuf::from(module_store_path("basal")),
+        |_| Ok(()),
+    )
+}
+
+fn here_before_plan_with(
+    call: &Call,
+    now_ms: i64,
+    scratch: &Path,
+    store_path: impl FnOnce() -> PathBuf,
+    after_copy: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Vec<HereNow>, RestoreError> {
+    if call.run.is_some() || !matches!(call.kind, CallKind::Here) {
+        return Err(RestoreError::new(RestoreErrorKind::RunUnknown));
+    }
+    let path = store_path();
+    if !is_absolute_clean(&path) || path.file_name() != Some(OsStr::new(STORE_FILE)) {
+        return Err(unreadable());
+    }
+    let data = path.parent().ok_or_else(unreadable)?;
+    // An absent data folder can still be locked, but a missing parent cannot.
+    let _lock = RestoreLock::acquire(data).map_err(|error| {
+        RestoreError::new(match error.kind() {
+            ErrorKind::WouldBlock => RestoreErrorKind::InUse,
+            ErrorKind::NotFound => RestoreErrorKind::HereUnreadable,
+            _ => RestoreErrorKind::LockUnavailable,
+        })
+    })?;
+    read_local_inventory(data, None, None, now_ms, scratch, after_copy)
+}
 
 impl LockedStep {
     /// Counts all current local automations for Here, Check or Place without
@@ -56,7 +107,25 @@ fn local_inventory(
     if !matches!(step.phase(), Phase::Here | Phase::Check | Phase::Place) {
         return Err(RestoreError::new(RestoreErrorKind::RunUnknown));
     }
-    let data: PathBuf = step.data_folder().components().collect();
+    read_local_inventory(
+        step.data_folder(),
+        step.handoff_folder(),
+        step.undo_folder(),
+        now_ms,
+        scratch,
+        after_copy,
+    )
+}
+
+fn read_local_inventory(
+    data: &Path,
+    handoff: Option<&Path>,
+    undo: Option<&Path>,
+    now_ms: i64,
+    scratch: &Path,
+    after_copy: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Vec<HereNow>, RestoreError> {
+    let data: PathBuf = data.components().collect();
     match fs::symlink_metadata(&data) {
         Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -83,7 +152,8 @@ fn local_inventory(
     let shm = nonempty_file(&data.join(SHM_FILE))?;
 
     if let Some(wal) = wal {
-        let staged = copy_with_wal(step, scratch, main, wal, after_copy)?;
+        let protected = [Some(data.as_path()), undo, handoff].into_iter().flatten();
+        let staged = copy_with_wal(scratch, protected, main, wal, after_copy)?;
         let conn = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|_| unreadable())?;
         conn.pragma_update(None, "temp_store", "MEMORY")
@@ -211,26 +281,16 @@ fn nonempty_file(path: &Path) -> Result<Option<File>, RestoreError> {
     Ok((file.metadata().map_err(|_| unreadable())?.len() > 0).then_some(file))
 }
 
-fn copy_with_wal(
-    step: &CheckedStep,
+fn copy_with_wal<'a>(
     scratch: &Path,
+    protected: impl IntoIterator<Item = &'a Path>,
     mut main: File,
     mut wal: File,
     after_copy: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<PathBuf, RestoreError> {
     check_wal_main_header(&mut main).map_err(|_| unreadable())?;
     check_empty_scratch(scratch).map_err(|_| unreadable())?;
-    check_disjoint(
-        scratch,
-        [
-            Some(step.data_folder()),
-            step.undo_folder(),
-            step.handoff_folder(),
-        ]
-        .into_iter()
-        .flatten(),
-    )
-    .map_err(|_| unreadable())?;
+    check_disjoint(scratch, protected).map_err(|_| unreadable())?;
     let folder: PathBuf = scratch.components().collect();
     let main_volume = file_location(&main).map_err(|_| unreadable())?.0;
     if main_volume != file_location(&wal).map_err(|_| unreadable())?.0

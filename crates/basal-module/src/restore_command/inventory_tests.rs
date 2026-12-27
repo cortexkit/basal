@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::*;
 use crate::restore_command::run::check_step;
-use crate::restore_command::test_support::{RUN_ID, RunFixture, sign_plan, snapshot};
+use crate::restore_command::test_support::{RUN_ID, RunFixture, run_call, sign_plan, snapshot};
 
 const NOW: i64 = 123;
 const PRIVATE_FLOW: &str = "PRIVATE / Raw automation name and path";
@@ -54,8 +54,8 @@ fn opaque_id(flow: &str) -> String {
     )
 }
 
-fn seed_wal(run: &RunFixture) {
-    let producer = run.root.path().join("producer");
+fn seed_wal(data: &Path) {
+    let producer = data.with_file_name("producer");
     let path = seed_store(&producer);
     let writer = Connection::open(path).unwrap();
     writer.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -70,14 +70,14 @@ fn seed_wal(run: &RunFixture) {
 
     // Take the crash-shaped snapshot before closing its only writer, which
     // would otherwise checkpoint the committed row and remove the WAL.
-    fs::create_dir(&run.data).unwrap();
+    fs::create_dir(data).unwrap();
     for file in [STORE_FILE, WAL_FILE] {
-        assert!(fs::copy(producer.join(file), run.data.join(file)).unwrap() > 0);
+        assert!(fs::copy(producer.join(file), data.join(file)).unwrap() > 0);
     }
-    fs::write(run.data.join(SHM_FILE), b"Stale private SHM content").unwrap();
+    fs::write(data.join(SHM_FILE), b"Stale private SHM content").unwrap();
     drop(writer);
 
-    let main = open_immutable(&run.data.join(STORE_FILE)).unwrap();
+    let main = open_immutable(&data.join(STORE_FILE)).unwrap();
     assert_eq!(
         main.query_row("SELECT count(*) FROM flows", [], |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -90,6 +90,130 @@ fn assert_unreadable(result: Result<Vec<HereNow>, RestoreError>) {
     assert_eq!(error.kind(), RestoreErrorKind::HereUnreadable);
     assert_eq!(error.code(), codes::HERE_UNREADABLE);
     assert!(error.refusal().here_now.is_empty());
+}
+
+#[test]
+fn here_before_plan_rejects_runs_and_other_kinds_before_resolving_store() {
+    let root = tempfile::tempdir().unwrap();
+    let handoff = root.path().join("handoff");
+    let undo = root.path().join("undo");
+    let refuse = |call: &Call| {
+        let error = here_before_plan_with(
+            call,
+            NOW,
+            root.path(),
+            || panic!("a rejected call must not resolve the default store"),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), RestoreErrorKind::RunUnknown);
+    };
+
+    let mut here = run_call(Phase::Here, &handoff, &undo);
+    refuse(&here);
+    here.run = Some(String::new());
+    refuse(&here);
+    for phase in [Phase::Check, Phase::Place, Phase::Undo] {
+        let mut call = run_call(phase, &handoff, &undo);
+        refuse(&call);
+        call.run = None;
+        refuse(&call);
+        if let CallKind::TakeOver { replace, .. } = &mut call.kind {
+            *replace = true;
+            refuse(&call);
+        }
+    }
+}
+
+#[test]
+fn here_before_plan_uses_only_the_sibling_data_lock_even_without_data() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir_in(root.path()).unwrap();
+    let data = root.path().join("basal");
+    let call = Call::parse(["--here"]).unwrap();
+    let read = || {
+        here_before_plan_with(
+            &call,
+            NOW,
+            scratch.path(),
+            || data.join(STORE_FILE),
+            |_| unreachable!(),
+        )
+    };
+
+    let before = snapshot(root.path());
+    assert!(read().unwrap().is_empty());
+    let mut after = snapshot(root.path());
+    assert!(after.remove(Path::new(".basal.restore.lock")).is_some());
+    assert_eq!(after, before);
+
+    let guard = RestoreLock::acquire(&data).unwrap();
+    let before = snapshot(root.path());
+    let error = read().unwrap_err();
+    assert_eq!(error.kind(), RestoreErrorKind::InUse);
+    assert_eq!(error.code(), codes::IN_USE);
+    assert_eq!(snapshot(root.path()), before);
+    drop(guard);
+}
+
+#[test]
+fn here_before_plan_refuses_invalid_paths_and_a_missing_lock_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir_in(root.path()).unwrap();
+    let call = Call::parse(["--here"]).unwrap();
+    let before = snapshot(root.path());
+    for path in [
+        root.path().join("basal"),
+        root.path().join("missing/basal/store.db"),
+        root.path().join("basal/../basal/store.db"),
+        PathBuf::from("basal/store.db"),
+    ] {
+        assert_unreadable(here_before_plan_with(
+            &call,
+            NOW,
+            scratch.path(),
+            || path,
+            |_| unreachable!(),
+        ));
+        assert_eq!(snapshot(root.path()), before);
+    }
+}
+
+#[test]
+fn here_before_plan_reads_a_wal_only_commit_under_lock_without_mutating_the_store() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("basal");
+    seed_wal(&data);
+    let inside_data = tempfile::tempdir_in(&data).unwrap();
+    let scratch = tempfile::tempdir_in(root.path()).unwrap();
+    let call = Call::parse(["--here", "--json"]).unwrap();
+    let before = snapshot(&data);
+    assert_unreadable(here_before_plan_with(
+        &call,
+        NOW,
+        inside_data.path(),
+        || data.join(STORE_FILE),
+        |_| panic!("scratch must not overlap the data folder"),
+    ));
+    assert_eq!(
+        here_before_plan_with(
+            &call,
+            NOW,
+            scratch.path(),
+            || data.join(STORE_FILE),
+            |_| {
+                assert_eq!(
+                    RestoreLock::acquire(&data).err().unwrap().kind(),
+                    ErrorKind::WouldBlock
+                );
+                Ok(())
+            },
+        )
+        .unwrap(),
+        vec![HereNow::from_all("automations", vec![opaque_id(PRIVATE_FLOW)], None).unwrap()],
+    );
+    assert_eq!(snapshot(&data), before);
+    drop(RestoreLock::acquire(&data).unwrap());
 }
 
 #[tokio::test]
@@ -280,7 +404,7 @@ async fn typed_damage_counts_only_on_the_original_immutable_path() {
 #[tokio::test]
 async fn wal_only_commit_counts_and_copy_tampering_is_not_permission() {
     let run = RunFixture::new(Phase::Place);
-    seed_wal(&run);
+    seed_wal(&run.data);
     let locked = lock(&run).await;
     let before = snapshot(&run.data);
 
@@ -327,7 +451,7 @@ async fn wal_only_commit_counts_and_copy_tampering_is_not_permission() {
 #[tokio::test]
 async fn nonempty_wal_with_rollback_main_is_indeterminate() {
     let run = RunFixture::new(Phase::Place);
-    seed_wal(&run);
+    seed_wal(&run.data);
     let other = seed_store(&run.root.path().join("rollback-producer"));
     let writer = Connection::open(&other).unwrap();
     writer
@@ -352,7 +476,7 @@ async fn nonempty_wal_with_rollback_main_is_indeterminate() {
 #[tokio::test]
 async fn wal_requires_existing_empty_disjoint_scratch_and_no_rollback_journal() {
     let run = RunFixture::new(Phase::Place);
-    seed_wal(&run);
+    seed_wal(&run.data);
     fs::create_dir(&run.handoff).unwrap();
     fs::create_dir(&run.undo).unwrap();
     let locked = lock(&run).await;
@@ -422,7 +546,7 @@ async fn windows_refuses_a_junction_as_scratch_or_sidecar() {
     use std::process::Command;
 
     let run = RunFixture::new(Phase::Place);
-    seed_wal(&run);
+    seed_wal(&run.data);
     let locked = lock(&run).await;
     let scratch = scratch(&run);
     let junction = run.root.path().join("junction");

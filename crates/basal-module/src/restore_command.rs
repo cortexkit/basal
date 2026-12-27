@@ -7,6 +7,7 @@ pub mod run;
 pub mod stage;
 
 pub use error::{RestoreError, RestoreErrorKind};
+pub use inventory::here_before_plan;
 
 #[cfg(test)]
 mod proof_tests;
