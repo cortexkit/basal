@@ -1,4 +1,9 @@
+#[path = "flow_causes/samples.rs"]
+#[allow(dead_code)] // Shared by integration tests and in-crate handler tests.
+mod cause_samples;
 mod common;
+#[path = "flow_causes/phone.rs"]
+mod flow_causes;
 
 use basal_host::{CardDecision, transport::WireError};
 use basal_module::caller::Caller;
@@ -602,7 +607,8 @@ fn phone_details_fields_precedence_history_and_limits() {
     assert_eq!(detail["manifest"], manifest("flow-details", None));
     assert_eq!(
         detail["last_run"],
-        json!({"at_ms":T0+90,"outcome":"failed"})
+        json!({"at_ms":T0+90,"outcome":"failed",
+            "causes":[{"code":"run_failed","group":"other"}]})
     );
     assert_eq!(
         detail["installs"][0],
@@ -655,6 +661,11 @@ fn phone_details_fields_precedence_history_and_limits() {
     assert_eq!(
         disabled["disabled"],
         json!({"by":"operator","reason":"phone pause"})
+    );
+    assert!(disabled.get("causes").is_none());
+    assert_eq!(
+        disabled["runs"][0]["causes"],
+        json!([{"code":"flow_needs_reconcile","group":"other"}])
     );
     op(&f, "flow.uninstall", json!({"flow_id":"flow-details"}));
     assert!(ids(&op(&f, "flow.overview", json!({}))).is_empty());
@@ -720,6 +731,20 @@ fn phone_pending_titles_and_all_install_decisions_are_truthful() {
     assert_eq!(pending["version"], 6);
     assert_eq!(pending["owner"], Value::Null);
     assert_eq!(pending["manifest"]["version"], 6);
+    assert!(pending.get("causes").is_none());
+    f.module.rt.store().write(|tx| {
+        tx.execute("UPDATE install_cards SET sending=0,send_result='filed' WHERE card_id='synthetic-6'", [])?;
+        Ok(())
+    }).unwrap();
+    let filed = op(&f, "flow.details", json!({"flow_id":"flow-history"}));
+    assert_eq!(
+        filed["causes"],
+        json!([{"code":"waiting_for_card","group":"wait"}])
+    );
+    let mut legacy = filed.clone();
+    cause_samples::legacy_details(&mut legacy);
+    assert_eq!(legacy, pending);
+    cause_samples::pin("phone-card.json", &filed);
     f.module.rt.store().write(|tx| {
         tx.execute("UPDATE installs SET manifest=json_remove(manifest,'$.title') WHERE flow_id='flow-history'",[])?;
         Ok(())
@@ -1883,7 +1908,11 @@ fn persona_vectors() -> BTreeMap<String, Value> {
         for view in [row, &detail] {
             assert_eq!(view["state"], "disabled");
             assert_eq!(view["persona"], expected);
-            assert_eq!(view["disabled"], json!({"by":by,"reason":reason}));
+            let mut disabled = json!({"by":by,"reason":reason});
+            if by == "persona" {
+                disabled["causes"] = json!([{"code":"persona_off","group":"settings"}]);
+            }
+            assert_eq!(view["disabled"], disabled);
         }
         values.insert(sample.into(), detail);
     }
@@ -3054,7 +3083,8 @@ fn vectors() -> BTreeMap<String, Value> {
 
 #[test]
 fn phone_vectors_match_real_dispatch_and_sha256sums() {
-    let values = vectors();
+    let mut values = vectors();
+    cause_samples::pin_phone_changes("phone.json", &mut values);
     let files: BTreeMap<_, _> = values
         .into_iter()
         .map(|(name, value)| (name, serde_json::to_string_pretty(&value).unwrap() + "\n"))
@@ -3198,13 +3228,15 @@ fn expired_view() -> Value {
 fn phone_moved_and_expired_vectors_match_real_dispatch() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/flows-phone-v1-moved");
-    let mut files = [
+    let mut values = BTreeMap::from([
         ("overview-expired.json", expired_view()),
         ("overview-moved.json", moved_view()),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name, serde_json::to_string_pretty(&value).unwrap() + "\n"))
-    .collect::<Vec<_>>();
+    ]);
+    cause_samples::pin_phone_changes("phone-moved.json", &mut values);
+    let mut files = values
+        .into_iter()
+        .map(|(name, value)| (name, serde_json::to_string_pretty(&value).unwrap() + "\n"))
+        .collect::<Vec<_>>();
     let sums = files
         .iter()
         .map(|(name, text)| format!("{:x}  {name}\n", Sha256::digest(text)))

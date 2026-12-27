@@ -147,6 +147,26 @@ mod tests {
     }
 
     #[test]
+    fn ready_summaries_stay_readable_by_older_services() {
+        assert_eq!(
+            summary(Unhealthy::WorkerSpawnFailed),
+            "Cannot start automation workers, so automations may not run"
+        );
+        assert_eq!(
+            summary(Unhealthy::EventReaderFailed),
+            "Event reader stopped and is retrying; event-triggered automations may be delayed"
+        );
+        assert_eq!(
+            summary(Unhealthy::PermissionsRefused(1)),
+            "This computer's service refuses the permissions of 1 automation, so it cannot act"
+        );
+        assert_eq!(
+            summary(Unhealthy::PermissionsRefused(2)),
+            "This computer's service refuses the permissions of 2 automations, so they cannot act"
+        );
+    }
+
+    #[test]
     fn bus_unreachable_says_for_how_long() {
         let bus = |secs| summary(Unhealthy::BusUnreachable(Duration::from_secs(secs)));
         assert_eq!(bus(0), "Message bus unreachable for 1 minute");

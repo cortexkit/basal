@@ -1,0 +1,173 @@
+{
+  "overview-first-deadline.json": {
+    "request": {
+      "method": "flow.overview",
+      "params": {
+        "agent_id": "agent_0123456789abcdef"
+      }
+    },
+    "response": {
+      "result": {
+        "as_of_ms": 120000,
+        "flows": [
+          {
+            "allowed_actions": [],
+            "audience": {
+              "id": "agent_0123456789abcdef",
+              "kind": "agent"
+            },
+            "causes": [
+              {
+                "code": "key_not_granted",
+                "group": "permission"
+              }
+            ],
+            "disabled": null,
+            "flow_id": "example--flow-watch_fa0c99df808d3088",
+            "install_decline_reason": "keys_deadline_elapsed",
+            "last_run": null,
+            "made_by": {
+              "kind": "module",
+              "module": "prefrontal"
+            },
+            "managed_by": {
+              "kind": "module",
+              "module": "prefrontal"
+            },
+            "owner": "agent_0123456789abcdef",
+            "params": {},
+            "projected": true,
+            "purpose": "Review or install a catalog flow",
+            "state": "pending_approval",
+            "title": "example--flow-watch_fa0c99df808d3088",
+            "trigger": "every 1 minute",
+            "version": 1,
+            "when": {
+              "repeats": true,
+              "schedule": {
+                "interval": "1m"
+              }
+            }
+          }
+        ],
+        "removed_count": 0,
+        "removed_next_cursor": null,
+        "workspace_membership": "unavailable"
+      }
+    }
+  },
+  "overview-first-ended.json": {
+    "request": {
+      "method": "flow.overview",
+      "params": {
+        "agent_id": "agent_0123456789abcdef"
+      }
+    },
+    "response": {
+      "result": {
+        "as_of_ms": 20000,
+        "flows": [
+          {
+            "allowed_actions": [],
+            "audience": {
+              "id": "agent_0123456789abcdef",
+              "kind": "agent"
+            },
+            "causes": [
+              {
+                "code": "key_not_granted",
+                "group": "permission"
+              }
+            ],
+            "disabled": null,
+            "flow_id": "example--flow-watch_fa0c99df808d3088",
+            "install_decline_reason": "keys_ended",
+            "last_run": null,
+            "made_by": {
+              "kind": "module",
+              "module": "prefrontal"
+            },
+            "managed_by": {
+              "kind": "module",
+              "module": "prefrontal"
+            },
+            "owner": "agent_0123456789abcdef",
+            "params": {},
+            "projected": true,
+            "purpose": "Review or install a catalog flow",
+            "state": "pending_approval",
+            "title": "example--flow-watch_fa0c99df808d3088",
+            "trigger": "every 1 minute",
+            "version": 1,
+            "when": {
+              "repeats": true,
+              "schedule": {
+                "interval": "1m"
+              }
+            }
+          }
+        ],
+        "removed_count": 0,
+        "removed_next_cursor": null,
+        "workspace_membership": "unavailable"
+      }
+    }
+  },
+  "overview-first-waiting.json": {
+    "request": {
+      "method": "flow.overview",
+      "params": {
+        "agent_id": "agent_0123456789abcdef"
+      }
+    },
+    "response": {
+      "result": {
+        "as_of_ms": 20000,
+        "flows": [
+          {
+            "allowed_actions": [],
+            "audience": {
+              "id": "agent_0123456789abcdef",
+              "kind": "agent"
+            },
+            "causes": [
+              {
+                "code": "waiting_for_key",
+                "group": "wait"
+              }
+            ],
+            "disabled": null,
+            "flow_id": "example--flow-watch_fa0c99df808d3088",
+            "last_run": null,
+            "made_by": {
+              "kind": "module",
+              "module": "prefrontal"
+            },
+            "managed_by": {
+              "kind": "module",
+              "module": "prefrontal"
+            },
+            "owner": "agent_0123456789abcdef",
+            "params": {},
+            "projected": true,
+            "purpose": "Review or install a catalog flow",
+            "state": "pending_approval",
+            "title": "example--flow-watch_fa0c99df808d3088",
+            "trigger": "every 1 minute",
+            "version": 1,
+            "waiting_on": "keys",
+            "when": {
+              "repeats": true,
+              "schedule": {
+                "interval": "1m"
+              }
+            }
+          }
+        ],
+        "removed_count": 0,
+        "removed_next_cursor": null,
+        "workspace_membership": "unavailable"
+      }
+    }
+  }
+}

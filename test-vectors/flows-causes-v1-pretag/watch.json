@@ -1,0 +1,270 @@
+{
+  "changes": {
+    "as_of_ms": 1777593601000,
+    "base": "170d25315febeb58b640ad2cab8dc3f47e6fb8b6fd75dfa74292eab0901de97a",
+    "digest": "9e8880f809339e6b4f741b6d3d60adb1bfa1f3981c095fb1e7aced4107970018",
+    "flows": [
+      {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
+        "audience": {
+          "kind": "global"
+        },
+        "disabled": null,
+        "flow_id": "flow-watch-synthetic",
+        "last_run": {
+          "at_ms": 1777593601000,
+          "causes": [
+            {
+              "code": "run_failed",
+              "group": "other"
+            }
+          ],
+          "outcome": "failed"
+        },
+        "owner": null,
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic watch flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      }
+    ],
+    "frame": "changes",
+    "gone": [],
+    "removed_count": 0,
+    "removed_next_cursor": null
+  },
+  "error": {
+    "code": "internal",
+    "detail": {
+      "causes": [
+        {
+          "code": "flow_read_failed",
+          "group": "other"
+        }
+      ]
+    },
+    "message": "corrupt store value: manifest does not decode: invalid length 1, expected struct Manifest with 32 elements at line 1 column 2"
+  },
+  "snapshot": {
+    "body": {
+      "as_of_ms": 1777593601000,
+      "flows": [
+        {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
+          "audience": {
+            "kind": "global"
+          },
+          "disabled": null,
+          "flow_id": "flow-a",
+          "last_run": null,
+          "owner": null,
+          "purpose": "A test flow.",
+          "state": "enabled",
+          "title": "Synthetic watch flow",
+          "trigger": "on plexus pull_request_review",
+          "version": 1,
+          "when": {
+            "events": [
+              {
+                "module": "plexus",
+                "name": "pull_request_review"
+              }
+            ],
+            "repeats": true
+          }
+        },
+        {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
+          "audience": {
+            "kind": "global"
+          },
+          "disabled": null,
+          "flow_id": "flow-b",
+          "last_run": null,
+          "owner": null,
+          "purpose": "A test flow.",
+          "state": "enabled",
+          "title": "Synthetic watch flow",
+          "trigger": "on plexus pull_request_review",
+          "version": 1,
+          "when": {
+            "events": [
+              {
+                "module": "plexus",
+                "name": "pull_request_review"
+              }
+            ],
+            "repeats": true
+          }
+        },
+        {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
+          "audience": {
+            "kind": "global"
+          },
+          "disabled": null,
+          "flow_id": "flow-c",
+          "last_run": null,
+          "owner": null,
+          "purpose": "A test flow.",
+          "state": "enabled",
+          "title": "Synthetic watch flow",
+          "trigger": "on plexus pull_request_review",
+          "version": 1,
+          "when": {
+            "events": [
+              {
+                "module": "plexus",
+                "name": "pull_request_review"
+              }
+            ],
+            "repeats": true
+          }
+        },
+        {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
+          "audience": {
+            "kind": "global"
+          },
+          "disabled": null,
+          "flow_id": "flow-watch-synthetic",
+          "last_run": {
+            "at_ms": 1777593601000,
+            "causes": [
+              {
+                "code": "run_failed",
+                "group": "other"
+              }
+            ],
+            "outcome": "failed"
+          },
+          "owner": null,
+          "purpose": "A test flow.",
+          "state": "enabled",
+          "title": "Synthetic watch flow",
+          "trigger": "on plexus pull_request_review",
+          "version": 1,
+          "when": {
+            "events": [
+              {
+                "module": "plexus",
+                "name": "pull_request_review"
+              }
+            ],
+            "repeats": true
+          }
+        },
+        {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
+          "audience": {
+            "kind": "global"
+          },
+          "disabled": null,
+          "flow_id": "flow-x",
+          "last_run": null,
+          "owner": null,
+          "purpose": "A test flow.",
+          "state": "enabled",
+          "title": "Synthetic watch flow",
+          "trigger": "on plexus pull_request_review",
+          "version": 1,
+          "when": {
+            "events": [
+              {
+                "module": "plexus",
+                "name": "pull_request_review"
+              }
+            ],
+            "repeats": true
+          }
+        },
+        {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
+          "audience": {
+            "kind": "global"
+          },
+          "disabled": null,
+          "flow_id": "flow-y",
+          "last_run": null,
+          "owner": null,
+          "purpose": "A test flow.",
+          "state": "enabled",
+          "title": "Synthetic watch flow",
+          "trigger": "on plexus pull_request_review",
+          "version": 1,
+          "when": {
+            "events": [
+              {
+                "module": "plexus",
+                "name": "pull_request_review"
+              }
+            ],
+            "repeats": true
+          }
+        },
+        {
+          "allowed_actions": [
+            "pause",
+            "uninstall"
+          ],
+          "audience": {
+            "kind": "global"
+          },
+          "disabled": null,
+          "flow_id": "flow-z",
+          "last_run": null,
+          "owner": null,
+          "purpose": "A test flow.",
+          "state": "enabled",
+          "title": "Synthetic watch flow",
+          "trigger": "on plexus pull_request_review",
+          "version": 1,
+          "when": {
+            "events": [
+              {
+                "module": "plexus",
+                "name": "pull_request_review"
+              }
+            ],
+            "repeats": true
+          }
+        }
+      ],
+      "removed_count": 0,
+      "removed_next_cursor": null
+    },
+    "digest": "9e8880f809339e6b4f741b6d3d60adb1bfa1f3981c095fb1e7aced4107970018",
+    "frame": "snapshot"
+  }
+}

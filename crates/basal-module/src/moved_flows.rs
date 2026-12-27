@@ -348,8 +348,13 @@ impl InstallFiler {
             ..
         } = error
         {
-            let name = self.catalog.module_display_name(&module).unwrap_or(module);
-            return Ok(Some(Reason::without_module(name)));
+            let name = self
+                .catalog
+                .module_display_name(&module)
+                .unwrap_or_else(|| module.clone());
+            let mut reason = Reason::without_module(name);
+            reason.module_id = Some(module);
+            return Ok(Some(reason));
         }
         let unread = matches!(
             error,

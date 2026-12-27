@@ -66,6 +66,24 @@ fn finding<'a>(output: &'a CheckOutput, id: &str, severity: Severity) -> &'a Fin
     let found = output.findings().iter().find(|f| f.id().as_str() == id);
     let found = found.unwrap_or_else(|| panic!("missing finding {id}"));
     assert_eq!(found.severity(), severity);
+    // Older versions of `ck doctor` display the summary as written.
+    let expected = match id {
+        "store.in_use" => "Automations' store is in use, so this check skipped it.",
+        "store.newer_than_program" => {
+            "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release."
+        }
+        "worker.missing" => {
+            "Automations' worker program is missing. Run `ck setup basal` to put back its current release."
+        }
+        "store.corrupt" => {
+            "Automations' database is damaged. Run `ck module stop basal`, move its data folder somewhere else, then run `ck module start basal`. It starts empty, and your Fonsos set up their automations again."
+        }
+        "run_log.damaged" => {
+            "Automations can't start: its record of unfinished runs is damaged. Run `ck module stop basal`, move the folder `run-log` out of its data folder, then run `ck module start basal`."
+        }
+        _ => panic!("unexpected finding {id}"),
+    };
+    assert_eq!(found.summary(), expected);
     assert!(
         (1..=200).contains(&found.summary().chars().count()),
         "{id} summary"
