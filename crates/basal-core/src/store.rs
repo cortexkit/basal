@@ -12,7 +12,7 @@ use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::error::{CoreError, Result};
-use crate::schema::{FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
+use crate::schema::{CHAIN, FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
 
 const STORE_OWNER_NAMESPACE: &str = "core";
 const DRY_RUN_OWNER_NAMESPACE: &str = "dry-run";
@@ -275,13 +275,12 @@ impl Store {
         }
         let outcome = store
             .inner
-            .migrate(NAMESPACE, MIGRATIONS)
+            .migrate_marked(NAMESPACE, CHAIN)
             .map_err(backend)?;
-        let program_version = crate::schema::program_version();
-        if outcome.recorded > program_version {
+        if !outcome.can_serve() {
             return Err(CoreError::Store(format!(
                 "the store's schema is at version {} but this build knows only up to {}",
-                outcome.recorded, program_version
+                outcome.migrated.recorded, outcome.migrated.chain_max
             )));
         }
         store.store_id = store.write(|tx| {

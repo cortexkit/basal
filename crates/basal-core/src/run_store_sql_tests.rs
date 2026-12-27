@@ -1,5 +1,5 @@
 use super::*;
-use crate::schema::MIGRATIONS;
+use crate::schema::{CHAIN, MIGRATIONS, NAMESPACE, program_version};
 use crate::{Config, Durability, NoHooks, Runtime, Store};
 use serde_json::json;
 use std::sync::Arc;
@@ -378,9 +378,12 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
     drop(old);
 
     let store = Store::open(&path, Durability::throwaway()).unwrap();
-    assert_eq!(schema_number(&observer), 78);
+    let outcome = CHAIN.check(&observer, NAMESPACE).unwrap();
+    assert_eq!(outcome.migrated.recorded, 78);
+    assert_eq!(outcome.needed, Some(78));
     let mut after = store_contents(&observer);
     after.remove("cortexkit_schema_version").unwrap();
+    assert_and_remove_needed(&mut after, 78);
     assert_eq!(after, before);
     drop(store);
     drop(observer);
@@ -395,16 +398,99 @@ fn ongoing_marker_v78_exceeds_v77_supported_schema() {
 
     let chain = v77_migrations();
     let old = open_migration_store(&path);
-    // The shared migrator reports the recorded version even for a shorter
-    // chain. Basal's opener uses that value to refuse a newer store.
-    let outcome = old.migrate(crate::schema::NAMESPACE, chain).unwrap();
+    // The old unmarked opener refused every store ahead of its chain.
+    let outcome = old.migrate(NAMESPACE, chain).unwrap();
     assert_eq!(outcome.recorded, 78);
     assert!(outcome.recorded > chain.last().unwrap().version);
+    let observer = crate::sqlite::open(&path).unwrap();
+    let marked_v77 = cortexkit_store::MarkedChain::new(chain, &[]);
+    assert!(!marked_v77.check(&observer, NAMESPACE).unwrap().can_serve());
+    drop(observer);
     drop(old);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn store_contents(conn: &Connection) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
+#[test]
+fn marked_store_reopens_after_a_harmless_newer_migration() {
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "marked-ahead");
+    let path = dir.join("store.db");
+    drop(Store::open(&path, Durability::throwaway()).unwrap());
+    let observer = crate::sqlite::open(&path).unwrap();
+    record_newer_migration(&observer);
+    observer
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS cortexkit_schema_needed (namespace TEXT PRIMARY KEY, version INTEGER NOT NULL);
+             INSERT OR REPLACE INTO cortexkit_schema_needed VALUES ('basal_core', 78);
+             CREATE TABLE future_data (value TEXT NOT NULL);
+             INSERT INTO future_data VALUES ('preserve me');",
+        )
+        .unwrap();
+    let before = store_contents(&observer);
+
+    drop(Store::open(&path, Durability::throwaway()).unwrap());
+
+    assert_eq!(store_contents(&observer), before);
+    drop(observer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn marked_store_refuses_ahead_without_a_known_needed_version() {
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "marked-refused");
+    let path = dir.join("store.db");
+    drop(Store::open(&path, Durability::throwaway()).unwrap());
+    let observer = crate::sqlite::open(&path).unwrap();
+    record_newer_migration(&observer);
+    for (case, sql) in [
+        (
+            "unknown needed version",
+            "UPDATE cortexkit_schema_needed SET version = (
+                 SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace = 'basal_core'
+             ) WHERE namespace = 'basal_core';",
+        ),
+        (
+            "unreadable needed version",
+            "UPDATE cortexkit_schema_needed SET version = 'unknown' WHERE namespace = 'basal_core';",
+        ),
+        (
+            "missing needed row",
+            "DELETE FROM cortexkit_schema_needed WHERE namespace = 'basal_core';",
+        ),
+        (
+            "missing needed table",
+            "DROP TABLE cortexkit_schema_needed;",
+        ),
+    ] {
+        observer.execute_batch(sql).unwrap();
+        let before = store_contents(&observer);
+        assert!(
+            matches!(
+                Store::open(&path, Durability::throwaway()),
+                Err(crate::CoreError::Store(_)),
+            ),
+            "opened a newer store with {case}"
+        );
+        assert_eq!(
+            store_contents(&observer),
+            before,
+            "changed a store with {case}"
+        );
+    }
+    drop(observer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn record_newer_migration(conn: &Connection) {
+    conn.execute(
+        "INSERT INTO cortexkit_schema_version (namespace, version, applied_at_unix) VALUES (?1, ?2, 0)",
+        (NAMESPACE, program_version() + 1),
+    )
+    .unwrap();
+}
+
+type StoreContents = BTreeMap<String, Vec<Vec<rusqlite::types::Value>>>;
+
+fn store_contents(conn: &Connection) -> StoreContents {
     let names = conn
         .prepare(
             "SELECT name FROM sqlite_schema WHERE type='table' AND name<>'cortexkit_fence' ORDER BY name",
@@ -435,6 +521,47 @@ fn store_contents(conn: &Connection) -> BTreeMap<String, Vec<Vec<rusqlite::types
         .collect()
 }
 
+fn assert_and_remove_needed(snapshot: &mut StoreContents, version: u32) {
+    use rusqlite::types::Value::{Integer, Null, Text};
+
+    let table = Text("cortexkit_schema_needed".into());
+    assert_eq!(
+        snapshot.remove("cortexkit_schema_needed").unwrap(),
+        [vec![Text(NAMESPACE.into()), Integer(version.into())]]
+    );
+    let objects: Vec<_> = snapshot
+        .get_mut("sqlite_schema")
+        .unwrap()
+        .extract_if(.., |row| row[2] == table)
+        // Compare type, name, owning table and SQL, not the physical root page.
+        .map(|row| {
+            (
+                row[0].clone(),
+                row[1].clone(),
+                row[2].clone(),
+                row[4].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        objects,
+        [
+            (
+                Text("table".into()),
+                table.clone(),
+                table.clone(),
+                Text("CREATE TABLE cortexkit_schema_needed (namespace TEXT PRIMARY KEY, version INTEGER NOT NULL)".into()),
+            ),
+            (
+                Text("index".into()),
+                Text("sqlite_autoindex_cortexkit_schema_needed_1".into()),
+                table,
+                Null,
+            ),
+        ]
+    );
+}
+
 #[test]
 fn catalog_migration_71_refuses_scoped_approval_unchanged() {
     assert_catalog_migration_refusal(
@@ -460,15 +587,26 @@ fn assert_catalog_migration_refusal(tag: &str, seed: &str, message: &str) {
     let observer = populated_v70(&path);
     observer.execute_batch(seed).unwrap();
     let before = store_contents(&observer);
-    let Err(error) = Store::open(&path, Durability::throwaway()) else {
-        panic!("migration accepted legacy catalog data");
+    let refuse = || {
+        let Err(error) = Store::open(&path, Durability::throwaway()) else {
+            panic!("migration accepted legacy catalog data");
+        };
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(schema_number(&observer), 70);
     };
-    assert!(error.to_string().contains(message), "{error}");
-    assert_eq!(schema_number(&observer), 70);
+
+    refuse();
+    let marked = store_contents(&observer);
+    let mut after = marked.clone();
+    // The full migrator records the current requirement before attempting v71.
+    assert_and_remove_needed(&mut after, 70);
+    assert_eq!(after, before, "refusal changed more than the mark");
+
+    refuse();
     assert_eq!(
         store_contents(&observer),
-        before,
-        "refusal changed the store"
+        marked,
+        "refusal changed an already marked store"
     );
     drop(observer);
     std::fs::remove_dir_all(dir).unwrap();
