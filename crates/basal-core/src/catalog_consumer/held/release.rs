@@ -67,6 +67,8 @@ pub struct ReleaseDifference {
     pub package: String,
     pub original: Option<ReleasePackage>,
     pub latest: Option<ReleasePackage>,
+    /// A package first installed during the hold can be withdrawn with neither
+    /// an original nor a latest identity.
     pub absence: Option<Absence>,
     /// Confirms only the latest identity, never the original on its own.
     pub confirmed: Option<ReleaseGeneration>,
@@ -211,7 +213,11 @@ fn differences(conn: &Connection, marker: &Marker) -> Result<ReleaseDifferences>
     let names: BTreeSet<_> = marker
         .baseline
         .keys()
-        .chain(selection.into_iter().flat_map(|s| s.packages.keys()))
+        .chain(
+            selection
+                .into_iter()
+                .flat_map(|s| s.packages.keys().chain(&s.pending_withdrawals)),
+        )
         .collect();
     let describe = |identity: &PackageIdentity| -> Result<_> {
         Ok(ReleasePackage {
@@ -226,9 +232,6 @@ fn differences(conn: &Connection, marker: &Marker) -> Result<ReleaseDifferences>
             .and_then(|s| s.packages.get(package))
             .map(describe)
             .transpose()?;
-        if original == latest && !original.as_ref().is_some_and(|p| p.denied) {
-            continue;
-        }
         let absence = latest.is_none().then(|| {
             if selection.is_some_and(|s| s.pending_withdrawals.contains(package)) {
                 Absence::Withdrawn
@@ -236,6 +239,12 @@ fn differences(conn: &Connection, marker: &Marker) -> Result<ReleaseDifferences>
                 Absence::Unconfirmed
             }
         });
+        if original == latest
+            && !original.as_ref().is_some_and(|p| p.denied)
+            && absence != Some(Absence::Withdrawn)
+        {
+            continue;
+        }
         entries.push(ReleaseDifference {
             package: package.clone(),
             original,

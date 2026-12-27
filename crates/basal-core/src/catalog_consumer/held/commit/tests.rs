@@ -3,6 +3,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
 
+use super::super::release::{Absence, ReleaseDifference, ReleaseGeneration, SelectionState};
 use super::super::{EvidenceWrite, HeldAckAction, load_state};
 use super::*;
 use crate::catalog_consumer::Commit;
@@ -243,6 +244,64 @@ fn assert_selection(store: &Store, id: &str, confirmed: &[&str], withdrawn: &[&s
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn release_differences_keep_withdrawals_for_packages_installed_during_hold() {
+    let f = catalog_runtime();
+    let rt = &f.rt;
+    let store = rt.store();
+    prepare(store, INPUTS).unwrap();
+    let differences = || {
+        store
+            .read(|conn| store.held_catalog_differences(conn, INPUTS.run_id))
+            .unwrap()
+            .unwrap()
+    };
+    assert!(differences().entries.is_empty());
+
+    apply(rt, "G", true, vec![root("a", 1)], false);
+    assert_selection(store, "G", &["example--a"], &[]);
+    let mut installed = differences().entries;
+    assert_eq!(installed.len(), 1);
+    let installed = installed.pop().unwrap();
+    assert_eq!(installed.original, None);
+    assert_eq!(
+        installed.latest.as_ref().unwrap().identity.package,
+        "example--a"
+    );
+    assert_eq!(installed.absence, None);
+
+    let (removed, _) = apply(rt, "H", true, vec![], false);
+    assert_selection(store, "H", &[], &["example--a"]);
+    let withdrawn = differences();
+    assert_eq!(withdrawn.selection, SelectionState::Selected);
+    assert_eq!(
+        withdrawn.entries,
+        vec![ReleaseDifference {
+            package: "example--a".into(),
+            original: None,
+            latest: None,
+            absence: Some(Absence::Withdrawn),
+            confirmed: None,
+        }]
+    );
+
+    save(store, &removed, &GenerationEvidence::default());
+    assert_eq!(differences(), withdrawn);
+
+    let (selected, _) = apply(rt, "J", true, vec![root("a", 1)], false);
+    assert_selection(store, "J", &["example--a"], &[]);
+    assert_eq!(
+        differences().entries,
+        vec![ReleaseDifference {
+            confirmed: Some(ReleaseGeneration {
+                id: "J".into(),
+                sequence: selected.progress().committed,
+            }),
+            ..installed
+        }]
+    );
 }
 
 #[test]
