@@ -6,6 +6,8 @@ use super::review::{Evidence, PageError, Review};
 use super::{Counts, OldRowsThrough, Reminder, ReminderOutcome::*, Summary};
 use crate::CoreError;
 
+mod vectors;
+
 const RUN: &str = "restore-run";
 
 fn summary(held: &[&str], reminders: Vec<Reminder>) -> Summary {
