@@ -241,7 +241,8 @@ fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
     assert_eq!(listed(&b, "own-review")["disabled"]["by"], "move");
     // Older apps use the reason. The code tells newer apps whether the person
     // still has to answer or the vault has yet to confirm a key.
-    let waits = json!({"by":"move","code":"waits_for_card","reason":"moved_pending_approval"});
+    let waits = json!({"by":"move","code":"waits_for_card","reason":"moved_pending_approval",
+        "causes":[{"code":"waiting_for_card","group":"wait"}]});
     assert_eq!(shown_disabled(&b, "own-review"), [waits.clone(), waits]);
     let refused = b
         .module
@@ -263,7 +264,8 @@ fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
     );
     assert_eq!(reasons(&b), ["own-review:declined"]);
     // Nothing waits for the person now, so the apps get the sentence.
-    let declined = json!({"by":"move","code":"declined","reason":"It came along when its Fonso moved here and doesn't run yet, because you declined its approval. If you want it after all, ask its Fonso to install a new version of it."});
+    let declined = json!({"by":"move","code":"declined","reason":"It came along when its Fonso moved here and doesn't run yet, because you declined its approval. If you want it after all, ask its Fonso to install a new version of it.",
+        "causes":[{"code":"approval_declined","group":"permission"}]});
     assert_eq!(
         shown_disabled(&b, "own-review"),
         [declined.clone(), declined]
@@ -367,6 +369,20 @@ fn a_moved_flow_names_the_module_that_is_missing_and_goes_on_once_it_is_there() 
                     == "It came along when its Fonso moved here and doesn't run yet, because the module Service Connections isn't running on this computer. If it isn't installed here, it has to be; then this automation starts by itself."
             })
     });
+    let waiting = b.module.rt.waiting_after_move().unwrap();
+    for id in ["own-asks", "own-review"] {
+        let reason = &waiting.iter().find(|row| row.flow_id == id).unwrap().reason;
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            json!({"code":"not_ready","module":"Service Connections"})
+        );
+        for disabled in shown_disabled(&b, id) {
+            assert_eq!(
+                disabled["causes"],
+                json!([{"code":"module_not_running","group":"wait","values":{"module":{"id":"plexus"}}}])
+            );
+        }
+    }
 
     b.catalog.set_module_missing("plexus", false);
     wait_for("two are approved by the settings", || {

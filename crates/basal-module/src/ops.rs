@@ -78,6 +78,7 @@ use crate::caller::{CORE_MODULE, Caller, OPERATOR_MODULE, PACKAGE_OWNER_MODULES}
 use crate::card::{self, CardInput, code_hash_hex};
 use crate::dryrun::{DryRunError, DryRunRequest, DryRunner, DryTrigger, Mode};
 use crate::fatal::{Fatal, install_is_storage, is_storage};
+use crate::flow_causes::{self, Fact, Stage};
 use crate::module::Module;
 
 #[path = "copy_display.rs"]
@@ -445,8 +446,16 @@ impl InstallFiler {
     /// beside the copy that now runs elsewhere, or change the archived copy
     /// a restore on this computer reopens.
     fn refuse_moving(&self, agent: &str) -> Result<(), OpError> {
+        self.refuse_moving_for(agent, None)
+    }
+
+    fn refuse_moving_for(&self, agent: &str, caller: Option<&Caller>) -> Result<(), OpError> {
         use basal_core::agent_move::{self, Hold};
 
+        let reported = |error, fact| match caller {
+            Some(caller) => flow_causes::error(caller, error, fact, Stage::BeforeChange),
+            None => error,
+        };
         let (hold, holder_box) = self
             .rt
             .store()
@@ -460,10 +469,10 @@ impl InstallFiler {
                 };
                 Ok((hold, holder_box))
             })
-            .map_err(|e| self.core_error(e))?;
+            .map_err(|e| reported(self.core_error(e), Fact::ReadFailed))?;
         match hold {
             None => Ok(()),
-            Some(Hold::Frozen { .. }) => Err(agent_moving(agent)),
+            Some(Hold::Frozen { .. }) => Err(reported(agent_moving(agent), Fact::AgentMoving)),
             Some(Hold::Moved { .. }) => {
                 let mut detail = json!({"agent_id": agent});
                 let destination = if let Some(holder_box) = holder_box {
@@ -473,19 +482,19 @@ impl InstallFiler {
                 } else {
                     String::new()
                 };
-                Err(OpError::new(
+                Err(reported(OpError::new(
                     "agent_moved",
                     format!("agent {agent} has moved to another computer{destination}; its flows run there now"),
                 )
-                .with_detail(Some(detail)))
+                .with_detail(Some(detail)), Fact::AgentMoved))
             }
-            Some(Hold::Archived { archive, .. }) => Err(OpError::new(
+            Some(Hold::Archived { archive, .. }) => Err(reported(OpError::new(
                 "agent_archived",
                 format!(
                     "agent {agent} is archived ({archive}); bring the Fonso back to change its flows"
                 ),
             )
-            .with_detail(Some(json!({"agent_id": agent, "archive_id": archive})))),
+            .with_detail(Some(json!({"agent_id": agent, "archive_id": archive}))), Fact::AgentArchived)),
         }
     }
 
@@ -744,6 +753,34 @@ impl Module {
         self.install_filer.install_error(e)
     }
 
+    fn flow_change_error(&self, caller: &Caller, error: InstallError) -> OpError {
+        if let InstallError::Store(CoreError::AgentHeld(agent)) = error {
+            // The transaction saw a hold that began after the preflight.
+            // Reuse the legacy read that distinguishes a move from an archive.
+            return self
+                .install_filer
+                .refuse_moving_for(&agent, Some(caller))
+                .err()
+                .unwrap_or_else(|| {
+                    flow_causes::error(
+                        caller,
+                        agent_moving(&agent),
+                        Fact::AgentMoving,
+                        Stage::BeforeChange,
+                    )
+                });
+        }
+        let (fact, stage) = match &error {
+            InstallError::NoSuchFlow(_) => (Fact::NotFound, Stage::BeforeChange),
+            InstallError::FlowRemoved(_) => (Fact::Removed, Stage::BeforeChange),
+            InstallError::PersonaOff(_) => (Fact::PersonaOff, Stage::BeforeChange),
+            InstallError::ManagedByCore(_) => (Fact::ManagedCopy, Stage::BeforeChange),
+            InstallError::AgentRetired { .. } => (Fact::AgentRetired, Stage::BeforeChange),
+            _ => (Fact::ChangeUnknown, Stage::ChangeMayHaveHappened),
+        };
+        flow_causes::error(caller, self.install_error(error), fact, stage)
+    }
+
     /// Runs one op for `caller`.
     pub fn handle(&self, caller: &Caller, method: &str, params: Value) -> OpResult {
         let result = match method {
@@ -848,13 +885,29 @@ impl Module {
     /// the same rule that picks the flows a move carries: its owner, or
     /// before any approval the single author of its versions.
     pub(crate) fn refuse_moving_flow(&self, flow_id: &str) -> Result<(), OpError> {
+        self.refuse_moving_flow_for(flow_id, None)
+    }
+
+    fn refuse_moving_flow_for(
+        &self,
+        flow_id: &str,
+        caller: Option<&Caller>,
+    ) -> Result<(), OpError> {
         let agent = self
             .rt
             .store()
             .read(|c| basal_core::agent_move::flow_agent(c, flow_id))
-            .map_err(|e| self.core_error(e))?;
+            .map_err(|e| {
+                let error = self.core_error(e);
+                match caller {
+                    Some(caller) => {
+                        flow_causes::error(caller, error, Fact::ReadFailed, Stage::BeforeChange)
+                    }
+                    None => error,
+                }
+            })?;
         match agent {
-            Some(agent) => self.refuse_moving(&agent),
+            Some(agent) => self.install_filer.refuse_moving_for(&agent, caller),
             None => Ok(()),
         }
     }
@@ -3620,21 +3673,29 @@ impl Module {
             on: bool,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
+        let unexpected =
+            |e| flow_causes::error(caller, e, Fact::ChangeUnknown, Stage::ChangeMayHaveHappened);
         let (changed, instances) = self
             .rt
             .switch_persona(&p.package, &p.persona_id, p.on, &caller.label())
-            .map_err(|e| self.core_error(e))?
+            .map_err(|e| unexpected(self.core_error(e)))?
             .ok_or_else(|| {
-                OpError::new(
-                    "persona_unknown",
-                    format!(
-                        "package {} has no record for persona {}",
-                        p.package, p.persona_id
+                flow_causes::error(
+                    caller,
+                    OpError::new(
+                        "persona_unknown",
+                        format!(
+                            "package {} has no record for persona {}",
+                            p.package, p.persona_id
+                        ),
                     ),
+                    Fact::PersonaUnknown,
+                    Stage::BeforeChange,
                 )
             })?;
         let cards = if p.on {
-            self.sweep_persona_cards(&p.package, &p.persona_id)?
+            self.sweep_persona_cards(&p.package, &p.persona_id)
+                .map_err(unexpected)?
         } else {
             Vec::new()
         };
@@ -3669,12 +3730,12 @@ impl Module {
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
         let actor = self.switch_actor(caller, "flow.disable", &p.flow_id)?;
-        self.refuse_moving_flow(&p.flow_id)?;
+        self.refuse_moving_flow_for(&p.flow_id, Some(caller))?;
         let reason = p.reason.unwrap_or_else(|| "disabled by request".into());
         let changed = self
             .rt
             .disable_flow(&p.flow_id, &actor, &reason)
-            .map_err(|e| self.install_error(e))?;
+            .map_err(|e| self.flow_change_error(caller, e))?;
         Ok(json!({ "flow_id": p.flow_id, "state": "disabled", "changed": changed }))
     }
 
@@ -3686,11 +3747,11 @@ impl Module {
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
         let actor = self.switch_actor(caller, "flow.enable", &p.flow_id)?;
-        self.refuse_moving_flow(&p.flow_id)?;
+        self.refuse_moving_flow_for(&p.flow_id, Some(caller))?;
         let changed = self
             .rt
             .enable_flow_as(&p.flow_id, &actor)
-            .map_err(|e| self.install_error(e))?;
+            .map_err(|e| self.flow_change_error(caller, e))?;
         Ok(json!({ "flow_id": p.flow_id, "state": "enabled", "changed": changed }))
     }
 }

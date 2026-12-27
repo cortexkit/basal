@@ -1539,11 +1539,11 @@ fn frozen_and_moved_agents_flows_refuse_every_change() {
     for (method, caller, params) in changes(&a) {
         let refused = a.module.handle(&caller, method, params).unwrap_err();
         assert_eq!(refused.code, "agent_moving", "{method}");
-        assert_eq!(
-            refused.detail,
-            Some(json!({"agent_id": AGENT, "retryable": true})),
-            "{method}"
-        );
+        let mut detail = json!({"agent_id": AGENT, "retryable": true});
+        if method == "flow.uninstall" {
+            detail["causes"] = json!([{"code":"agent_moving","group":"wait","started":"no"}]);
+        }
+        assert_eq!(refused.detail, Some(detail), "{method}");
     }
     // Nothing changed the frozen rows: the cut still describes them.
     assert_eq!(
@@ -1558,7 +1558,11 @@ fn frozen_and_moved_agents_flows_refuse_every_change() {
     for (method, caller, params) in changes(&a) {
         let refused = a.module.handle(&caller, method, params).unwrap_err();
         assert_eq!(refused.code, "agent_moved", "{method}");
-        assert_eq!(refused.detail, Some(json!({"agent_id": AGENT})), "{method}");
+        let mut detail = json!({"agent_id": AGENT});
+        if method == "flow.uninstall" {
+            detail["causes"] = json!([{"code":"agent_moved","group":"other","started":"no"}]);
+        }
+        assert_eq!(refused.detail, Some(detail), "{method}");
         assert_eq!(
             refused.message,
             format!("agent {AGENT} has moved to another computer; its flows run there now"),

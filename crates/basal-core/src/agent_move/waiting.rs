@@ -59,6 +59,9 @@ pub struct Reason {
     /// The name of the missing module, as the apps show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<String>,
+    /// Stable module ID, separate from the display label sent in public reasons.
+    #[serde(skip)]
+    pub module_id: Option<String>,
 }
 
 impl Reason {
@@ -67,6 +70,7 @@ impl Reason {
             code: code.to_owned(),
             detail,
             module: None,
+            module_id: None,
         }
     }
 
@@ -216,6 +220,8 @@ struct LastCheck {
     detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    module_id: Option<String>,
     /// The flow's agent was told what waits since this arrival, or isn't told any
     /// more (see [`crate::Runtime::tell_of_arrival`]). Every flow that still waits then
     /// carries this, so it is known until the last of them goes on.
@@ -253,6 +259,7 @@ pub(super) fn save_reason(conn: &Connection, flow_id: &str, reason: &Reason) -> 
         code: Some(reason.code.clone()),
         detail: reason.detail.clone(),
         module: reason.module.clone(),
+        module_id: reason.module_id.clone(),
         told: LastCheck::read(text.as_deref()).told,
     }
     .write(conn, flow_id)
@@ -381,6 +388,7 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
             code,
             detail: last.detail,
             module: last.module,
+            module_id: last.module_id,
         });
         let (fresh, checking, held): (bool, bool, bool) = (r.get(8)?, r.get(9)?, r.get(10)?);
         // A card says how things stand, also while the engine checks the flow.
