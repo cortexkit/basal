@@ -1,5 +1,5 @@
-//! The offline pass leaves these rows selectable. The probes identify what
-//! startup checks and senders must prevent from being selected or produced.
+//! The offline restore pass keeps pending work. These probes show how startup
+//! and delivery differ between a restored copy and a store with no restore marker.
 
 use super::{
     Inputs, Summary,
@@ -464,6 +464,8 @@ fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
     .unwrap();
     assert!(!held.uses_run_log());
     assert!(matches!(held.scheduler(), Err(CoreError::Unavailable(_))));
+    assert!(held.pending_bus_events(30).unwrap().is_empty());
+    assert_eq!(held.next_bus_event_at().unwrap(), None);
     assert_eq!(snapshot(held.store()), before);
     assert!(!f.root().join("run-log").exists());
 
@@ -692,7 +694,22 @@ fn scheduler_on_reopened_copies_plans_and_admits_nothing_after_restore() {
         let store = f.take_reopened();
         if transformed {
             assert_recovery_refused(&store);
+            let before = store.read(|c| Ok(dump(c, "schedules"))).unwrap();
+            drop(store);
+            let store = Arc::new(
+                Store::open_serving(f.root().join("core.db"), Durability::throwaway()).unwrap(),
+            );
+            let held = Runtime::new_held(
+                store.clone(),
+                Arc::new(NoIo::default()),
+                Arc::new(MockCatalog::standard()),
+                Arc::new(NoHooks),
+                config(),
+            )
+            .unwrap();
+            assert!(matches!(held.scheduler(), Err(CoreError::Unavailable(_))));
             assert_eq!(store.read(|c| count(c, "live_runs")).unwrap(), 0);
+            assert_eq!(store.read(|c| Ok(dump(c, "schedules"))).unwrap(), before);
         } else {
             let rt = runtime(store.clone(), true);
             let tick = rt.scheduler().unwrap().tick().unwrap();

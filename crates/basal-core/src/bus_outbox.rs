@@ -114,6 +114,10 @@ pub fn enqueue_late_result_wake(
 pub const BUS_KINDS: &str =
     "('flow.owner_notice','codemode.late_result_ready','attribution.fact','flow_copy_changed.v1')";
 const ORDERED_KINDS: &str = "('flow.owner_notice','flow_copy_changed.v1')";
+// Select by the restored sequence boundary before looking at payloads or retry
+// times. No ordered flow head or other outbox participates in this queue.
+const HELD_PENDING: &str =
+    "seq > ?1 AND kind = 'codemode.late_result_ready' AND bus_published_at IS NULL";
 
 // For each ordered kind, a flow's oldest unpublished event blocks later ones
 // even in backoff. Use the same filter for the wake timer so a blocked sibling
@@ -135,17 +139,27 @@ impl Runtime {
     /// means the publisher can remain asleep until an outbox commit signals it.
     pub fn next_bus_event_at(&self) -> Result<Option<i64>> {
         let now = self.config().clock.now_ms();
-        let next: Option<i64> = self.store().read(|c| {
-            let (eligible, cards) = (publishable(), owner_cards::sendable());
-            let mut stmt = c.prepare_cached(&format!(
-                "SELECT MIN(at) FROM (SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {eligible} \
-                 UNION ALL SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {cards} \
-                 UNION ALL SELECT MIN(retry_at) AS at FROM template_event_outbox WHERE published_at IS NULL
-                 UNION ALL SELECT (SELECT retry_at FROM flow_version_event_outbox
-                     WHERE published_at IS NULL ORDER BY position LIMIT 1))"
-            ))?;
-            Ok(stmt.query_row([], |r| r.get(0))?)
-        })?;
+        let next: Option<i64> = match self.store().restore_hold() {
+            crate::RestoreHold::Held(summary) => self.store().read(|c| {
+                let floor = crate::store::sqlite_integer(summary.old_rows_through.outbox)?;
+                Ok(c.prepare_cached(&format!(
+                    "SELECT MIN(bus_retry_at) FROM outbox WHERE {HELD_PENDING}"
+                ))?
+                .query_row([floor], |r| r.get(0))?)
+            })?,
+            crate::RestoreHold::Invalid(_) => return Ok(None),
+            crate::RestoreHold::Absent => self.store().read(|c| {
+                let (eligible, cards) = (publishable(), owner_cards::sendable());
+                let mut stmt = c.prepare_cached(&format!(
+                    "SELECT MIN(at) FROM (SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {eligible} \
+                     UNION ALL SELECT MIN(bus_retry_at) AS at FROM outbox WHERE {cards} \
+                     UNION ALL SELECT MIN(retry_at) AS at FROM template_event_outbox WHERE published_at IS NULL
+                     UNION ALL SELECT (SELECT retry_at FROM flow_version_event_outbox
+                         WHERE published_at IS NULL ORDER BY position LIMIT 1))"
+                ))?;
+                Ok(stmt.query_row([], |r| r.get(0))?)
+            })?,
+        };
         Ok(next.map(|at| {
             if crate::clock::timer_due(at, now, RETRY_MAX) {
                 at.min(now)
@@ -157,33 +171,42 @@ impl Runtime {
 
     pub fn pending_bus_events(&self, limit: usize) -> Result<Vec<BusEvent>> {
         let now = self.config().clock.now_ms();
+        let limit = crate::store::sqlite_integer(limit)?;
+        let before_put_back = crate::clock::set_before_put_back(now, RETRY_MAX);
+        let hold = self.store().restore_hold();
         let rows = self.store().read(|c| {
-            let (eligible, cards) = (publishable(), owner_cards::sendable());
-            let mut stmt = c.prepare_cached(&format!(
-                "SELECT seq,kind,recipient,body,bus_retry_at FROM outbox WHERE {eligible} \
-                 AND (bus_retry_at<=?1 OR bus_retry_at>?3) \
-                 UNION ALL SELECT seq,kind,recipient,body,bus_retry_at FROM outbox WHERE {cards} \
-                 AND (bus_retry_at<=?1 OR bus_retry_at>?3) \
-                 ORDER BY bus_retry_at,seq LIMIT ?2"
-            ))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        now,
-                        crate::store::sqlite_integer(limit)?,
-                        crate::clock::set_before_put_back(now, RETRY_MAX)
-                    ],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
+            let row = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            };
+            Ok(match hold {
+                crate::RestoreHold::Absent => {
+                    let (eligible, cards) = (publishable(), owner_cards::sendable());
+                    let mut stmt = c.prepare_cached(&format!(
+                        "SELECT seq,kind,recipient,body,bus_retry_at FROM outbox WHERE {eligible} \
+                         AND (bus_retry_at<=?1 OR bus_retry_at>?3) \
+                         UNION ALL SELECT seq,kind,recipient,body,bus_retry_at FROM outbox WHERE {cards} \
+                         AND (bus_retry_at<=?1 OR bus_retry_at>?3) \
+                         ORDER BY bus_retry_at,seq LIMIT ?2"
+                    ))?;
+                    stmt.query_map(params![now, limit, before_put_back], row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                }
+                crate::RestoreHold::Held(summary) => {
+                    let floor = crate::store::sqlite_integer(summary.old_rows_through.outbox)?;
+                    let mut stmt = c.prepare_cached(&format!(
+                        "SELECT seq,kind,recipient,body FROM outbox WHERE {HELD_PENDING} \
+                         AND (bus_retry_at<=?2 OR bus_retry_at>?3) ORDER BY bus_retry_at,seq LIMIT ?4"
+                    ))?;
+                    stmt.query_map(params![floor, now, before_put_back, limit], row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                }
+                crate::RestoreHold::Invalid(_) => Vec::new(),
+            })
         })?;
         rows.into_iter().filter_map(|(seq,kind,reader,body)| {
             // Old builds stored only a feed sequence. A wake is only a hint:

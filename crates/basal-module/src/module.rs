@@ -82,6 +82,7 @@ pub struct Module {
     pub metrics: Arc<Metrics>,
     pub fatal: Fatal,
     pub(crate) event_reader: Mutex<Option<crate::events::Reader>>,
+    held_retention: Mutex<Option<basal_core::codemode::retention::HeldWorker>>,
     pub(crate) catalog_worker: Mutex<Option<crate::catalog_consumer::Worker>>,
     pub(crate) catalog_use_worker: Mutex<Option<basal_core::catalog_use::Worker>>,
     pub(crate) catalog_findings: Arc<Mutex<crate::catalog_consumer::Findings>>,
@@ -403,6 +404,10 @@ impl Module {
         }
         // Nothing below can fail, and the threads this starts hold the store.
         codemode.supervisor().close_leftovers();
+        let held_retention = codemode.supervisor().start_held_retention({
+            let fatal = fatal.clone();
+            move |why: &str| fatal.raise(why)
+        });
         Ok(Self {
             rt,
             pool,
@@ -421,6 +426,7 @@ impl Module {
             metrics,
             fatal,
             event_reader: Mutex::new(None),
+            held_retention: Mutex::new(held_retention),
             catalog_worker: Mutex::new(None),
             catalog_use_worker: Mutex::new(None),
             catalog_findings: Arc::default(),
@@ -726,6 +732,7 @@ impl Module {
         let catalog_card_worker = basal_proto::util::lock(&self.catalog_card_worker).take();
         let moved_flow_worker = basal_proto::util::lock(&self.moved_flow_worker).take();
         let catalog_use_worker = basal_proto::util::lock(&self.catalog_use_worker).take();
+        let held_retention = basal_proto::util::lock(&self.held_retention).take();
         let engine = self.engine.clone();
         let pool = self.pool.clone();
         let codemode_pool = self.codemode_pool.clone();
@@ -743,6 +750,7 @@ impl Module {
             host.shutdown();
             pool.stop();
             drop(event_reader);
+            drop(held_retention);
             drop(catalog_worker);
             drop(catalog_use_worker);
             drop(catalog_card_worker);
@@ -810,6 +818,14 @@ impl Module {
     ) {
         *basal_proto::util::lock(&self.install_filer.install_settings) = settings.clone();
         self.install_settings = settings;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_retention_parked_for_test(&self) -> (Option<Duration>, usize) {
+        basal_proto::util::lock(&self.held_retention)
+            .as_ref()
+            .unwrap()
+            .parked_for_test()
     }
 
     #[cfg(test)]

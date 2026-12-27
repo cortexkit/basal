@@ -256,6 +256,14 @@ impl Reader {
         Self::start_with_catalog(rt, transport, custody, consent, None)
     }
 
+    pub(crate) fn start_held(
+        rt: Runtime,
+        transport: Arc<dyn Transport>,
+        custody: basal_core::codemode::supervisor::Supervisor,
+    ) -> Self {
+        Self::start_with_catalog(rt, transport, Some(custody), None, None)
+    }
+
     pub(crate) fn start_with_catalog(
         rt: Runtime,
         transport: Arc<dyn Transport>,
@@ -263,6 +271,9 @@ impl Reader {
         consent: Option<Arc<dyn Consent>>,
         catalog: Option<Arc<crate::catalog_consumer::Wake>>,
     ) -> Self {
+        let ordinary = matches!(rt.store().restore_hold(), basal_core::RestoreHold::Absent);
+        let consent = if ordinary { consent } else { None };
+        let catalog = if ordinary { catalog } else { None };
         let health = Arc::new(Mutex::new(Health::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(tokio::sync::Notify::new());
@@ -280,9 +291,11 @@ impl Reader {
                 runtime.spawn(recheck_after_startup(wake.clone()));
             }
             let mut diagnostics = ReaderDiagnostics::default();
-            runtime.spawn(malformed::summarize_periodically(
-                diagnostics.malformed.clone(),
-            ));
+            if ordinary {
+                runtime.spawn(malformed::summarize_periodically(
+                    diagnostics.malformed.clone(),
+                ));
+            }
             let notices_lost = || {
                 if let Some(consent) = &consent {
                     consent.card_notices_lost();
@@ -795,6 +808,8 @@ async fn commit_batch_report(
     // Decoding consults the synchronous daemon catalog. Keep it with SQLite
     // admission on the blocking pool, while the async task sends progress acks.
     let mut commit = tokio::task::spawn_blocking(move || -> CommitResult {
+        let hold = rt.store().restore_hold();
+        let ordinary = matches!(hold, basal_core::RestoreHold::Absent);
         let mut notices = Vec::new();
         let mut counts = DecodeCounts::default();
         let mut settled_ids = Vec::new();
@@ -804,8 +819,16 @@ async fn commit_batch_report(
                     if reader == "basal"
                         && subject.event == "late_result_ready"
                         && subject.version == 1
+                        && !matches!(hold, basal_core::RestoreHold::Invalid(_))
                     {
-                        match control_payload::<LateResultReady>(m, rt.catalog()) {
+                        let ready = control_payload::<LateResultReady>(m, rt.catalog());
+                        match if ordinary {
+                            ready.map(|_| ())
+                        } else {
+                            ready.and_then(|ready| {
+                                ready.validate().map_err(|error| error.to_string())
+                            })
+                        } {
                             Ok(_) => {
                                 if let Some(custody) = &custody {
                                     custody.late_result_ready(&subject.module);
@@ -817,7 +840,8 @@ async fn commit_batch_report(
                             }
                         }
                     }
-                    if reader == "basal"
+                    if ordinary
+                        && reader == "basal"
                         && subject.module == "cingulate"
                         && subject.event == "card_settled"
                         && subject.version == 1
@@ -847,6 +871,11 @@ async fn commit_batch_report(
                 {
                     continue;
                 }
+            }
+            if !ordinary {
+                // Drain the subscription without reading or admitting any
+                // other event, including claim checks and decision notices.
+                continue;
             }
             // Parse the subject before decoding so a body error still leaves the event identity
             // available to check whether the malformed notice could matter to a consumer.
@@ -889,7 +918,7 @@ async fn commit_batch_report(
         }
         // A batch can cover several settled cards; one reread covers all of
         // them from the reader's own cursor, without trusting the pointer seq.
-        if let Some(consent) = &consent {
+        if ordinary && let Some(consent) = &consent {
             wake_settled_cards(&rt, consent.as_ref(), &settled_ids)
                 .map_err(|error| error.to_string())?;
         }
@@ -963,38 +992,40 @@ async fn publish_outbox_pass(
     account: &str,
 ) -> Result<usize, OutboxError> {
     let names = AccountNames::derive(account).map_err(|e| e.to_string())?;
-    let stream = connection.stream(&names.streams().event);
-    let lifecycle = rt.pending_template_events(BATCH)?;
-    let versions = rt.pending_version_events(BATCH)?;
     let mut published = 0;
-    for event in lifecycle.into_iter().chain(versions) {
-        let subject = names
-            .event_subject("basal", &event.event_name, 1)
-            .map_err(|e| e.to_string())?;
-        let mut headers = BTreeMap::from([
-            ("flow_id".into(), event.flow_id.clone()),
-            ("seq".into(), event.seq.to_string()),
-        ]);
-        if event.event_name != basal_core::template_events::FLOW_VERSION_CHANGED {
-            headers.insert("agent".into(), event.agent_id.clone());
-        }
-        let receipt = stream
-            .publish(
-                &subject,
-                &event.event_key(),
-                ContentDigest::of_bytes(event.body.as_bytes()),
-                headers,
-            )
-            .await;
-        match receipt {
-            Ok(receipt) => {
-                tracing::debug!(target: "events", event_key=%event.event_key(), duplicate=receipt.duplicate(), "lifecycle event acknowledged");
-                rt.claim_check_event_published(&event)?;
-                published += 1;
+    if matches!(rt.store().restore_hold(), basal_core::RestoreHold::Absent) {
+        let stream = connection.stream(&names.streams().event);
+        let lifecycle = rt.pending_template_events(BATCH)?;
+        let versions = rt.pending_version_events(BATCH)?;
+        for event in lifecycle.into_iter().chain(versions) {
+            let subject = names
+                .event_subject("basal", &event.event_name, 1)
+                .map_err(|e| e.to_string())?;
+            let mut headers = BTreeMap::from([
+                ("flow_id".into(), event.flow_id.clone()),
+                ("seq".into(), event.seq.to_string()),
+            ]);
+            if event.event_name != basal_core::template_events::FLOW_VERSION_CHANGED {
+                headers.insert("agent".into(), event.agent_id.clone());
             }
-            Err(error) => {
-                rt.claim_check_event_retry(&event)?;
-                return Err(error.to_string().into());
+            let receipt = stream
+                .publish(
+                    &subject,
+                    &event.event_key(),
+                    ContentDigest::of_bytes(event.body.as_bytes()),
+                    headers,
+                )
+                .await;
+            match receipt {
+                Ok(receipt) => {
+                    tracing::debug!(target: "events", event_key=%event.event_key(), duplicate=receipt.duplicate(), "lifecycle event acknowledged");
+                    rt.claim_check_event_published(&event)?;
+                    published += 1;
+                }
+                Err(error) => {
+                    rt.claim_check_event_retry(&event)?;
+                    return Err(error.to_string().into());
+                }
             }
         }
     }
@@ -1924,6 +1955,14 @@ mod tests {
         /// Starts a plain server: a free port on first start, the same port
         /// afterwards.
         async fn start(dir: std::path::PathBuf, port: Option<String>) -> Self {
+            Self::with_jetstream(dir, port, false).await
+        }
+
+        async fn with_jetstream(
+            dir: std::path::PathBuf,
+            port: Option<String>,
+            enabled: bool,
+        ) -> Self {
             std::fs::create_dir_all(&dir).unwrap();
             let log = std::fs::OpenOptions::new()
                 .create(true)
@@ -1932,6 +1971,9 @@ mod tests {
                 .unwrap();
             let mut command = std::process::Command::new("nats-server");
             command.args(["-a", "127.0.0.1", "-p", port.as_deref().unwrap_or("-1")]);
+            if enabled {
+                command.arg("-js").arg("-sd").arg(dir.join("jetstream"));
+            }
             if port.is_none() {
                 command.arg("--ports_file_dir").arg(&dir);
             }
@@ -1983,6 +2025,319 @@ mod tests {
 
     static RECONNECT_DIR_NEXT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
+
+    async fn held_bus(case: &str) -> (ReconnectServer, NatsConnection) {
+        let dir = basal_testkit::harness::scratch(case);
+        let server = ReconnectServer::with_jetstream(dir, None, true).await;
+        let peer = Arc::new(ReconnectTransport {
+            url: server.url.clone(),
+        });
+        let credential = credential(peer.clone(), &mut None)
+            .await
+            .map_err(SessionError::into_message)
+            .unwrap();
+        let connection = connect(peer, &credential).await.unwrap();
+        (server, connection)
+    }
+
+    async fn create_event_stream(connection: &NatsConnection) -> String {
+        let name = AccountNames::derive("account")
+            .unwrap()
+            .streams()
+            .event
+            .clone();
+        jetstream::new(connection.client())
+            .create_stream(jetstream::stream::Config {
+                name: name.clone(),
+                subjects: vec!["ck.account.event.>".into()],
+                storage: jetstream::stream::StorageType::Memory,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        name
+    }
+
+    fn stage_event_store(dir: &std::path::Path, seed: impl FnOnce(&basal_core::Store)) {
+        let store = Arc::new(
+            basal_core::Store::open(dir.join("store.db"), basal_core::Durability::throwaway())
+                .unwrap(),
+        );
+        let log = dir.join("run-log");
+        basal_core::run_cutover::Migration::new(store.clone(), &log, Arc::new(basal_core::NoHooks))
+            .run()
+            .unwrap();
+        std::fs::remove_dir_all(log).unwrap();
+        seed(&store);
+        basal_core::restore_at_rest::prepare(
+            &store,
+            basal_core::restore_at_rest::Inputs {
+                run_id: "bus-restore",
+                this_computer: false,
+                restored_at_ms: 1000,
+                read_at_ms: 1000,
+            },
+        )
+        .unwrap();
+    }
+
+    fn held_event_runtime(
+        dir: &std::path::Path,
+        clock: &basal_core::Clock,
+    ) -> (Runtime, Arc<basal_core::Store>) {
+        let store = Arc::new(
+            basal_core::Store::open_serving(
+                dir.join("store.db"),
+                basal_core::Durability::throwaway(),
+            )
+            .unwrap(),
+        );
+        let rt = Runtime::new_held(
+            store.clone(),
+            Arc::new(crate::unconfigured::UnconfiguredHost::new()),
+            Arc::new(crate::unconfigured::EmptyCatalog),
+            Arc::new(basal_core::NoHooks),
+            basal_core::Config {
+                clock: clock.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (rt, store)
+    }
+
+    #[tokio::test]
+    async fn held_event_outbox_retries_only_the_new_late_wake_after_restart() {
+        use basal_core::bus_outbox::enqueue_late_result_wake;
+        use rusqlite::types::Value as SqlValue;
+
+        let (server, connection) = held_bus("held-outbox").await;
+        let clock = basal_core::Clock::manual(1000);
+        stage_event_store(&server.dir, |store| {
+            store.write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO outbox(at,kind,flow_id,recipient,body,bus_retry_at) VALUES
+                      (1,'codemode.late_result_ready','','broca','{\"seq\":1}',1),
+                      (1,'codemode.late_result_ready','','broca','not JSON',200000),
+                      (1,'flow.owner_notice','flow','', '{\"notice_id\":\"copied\"}',1);
+                     INSERT INTO flows(flow_id,created_at,owner,package) VALUES('template',1,'agent','templates');
+                     INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version,seq)
+                       VALUES('template','{}','[]',1,1,1);
+                     INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at)
+                       VALUES('template',1,'flow_instance_created','{}',1);
+                     INSERT INTO flow_version_event_outbox(position,flow_id,version,seq,body,retry_at)
+                       VALUES(1,'flow',1,1,'{}',1);",
+                )?;
+                enqueue_late_result_wake(tx, "reserved:broca", "old-key", "ok", "old-settlement", 1)
+            }).unwrap();
+        });
+
+        let (rt, _) = held_event_runtime(&server.dir, &clock);
+        let quarantined = |rt: &Runtime| {
+            rt.store()
+                .read(|conn| {
+                    [
+                        "SELECT * FROM outbox WHERE seq<=5 ORDER BY seq",
+                        "SELECT * FROM template_event_outbox",
+                        "SELECT * FROM flow_version_event_outbox",
+                    ]
+                    .map(|sql| -> basal_core::Result<Vec<Vec<SqlValue>>> {
+                        let mut stmt = conn.prepare(sql)?;
+                        let cols = stmt.column_count();
+                        Ok(stmt
+                            .query_map([], |row| (0..cols).map(|pos| row.get(pos)).collect())?
+                            .collect::<rusqlite::Result<_>>()?)
+                    })
+                    .into_iter()
+                    .collect::<basal_core::Result<Vec<_>>>()
+                })
+                .unwrap()
+        };
+        // Even a new flow row above the restored sequence boundary can't send.
+        rt.store().write(|tx| {
+            tx.execute("INSERT INTO outbox(at,kind,flow_id,body) VALUES(1000,'flow.owner_notice','flow','{}')", [])?;
+            Ok(())
+        }).unwrap();
+        let before = quarantined(&rt);
+        assert_eq!(rt.next_bus_event_at().unwrap(), None);
+        assert_eq!(
+            publish_outbox(&rt, &connection, "account").await.unwrap(),
+            0
+        );
+        rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO codemode_late_results(custodian,entry,event_id,settled_at)
+                        VALUES('reserved:broca','{}','new-settlement',1000)",
+                    [],
+                )?;
+                enqueue_late_result_wake(
+                    tx,
+                    "reserved:broca",
+                    "new-key",
+                    "ok",
+                    "new-settlement",
+                    1000,
+                )
+            })
+            .unwrap();
+        assert_eq!(rt.next_bus_event_at().unwrap(), Some(1000));
+        // The stream doesn't exist yet. Only the new wake receives backoff.
+        assert!(publish_outbox(&rt, &connection, "account").await.is_err());
+        assert_eq!(quarantined(&rt), before);
+        assert_eq!(rt.next_bus_event_at().unwrap(), Some(1250));
+        drop(rt);
+
+        let (rt, _) = held_event_runtime(&server.dir, &clock);
+        let stream = create_event_stream(&connection).await;
+        assert_eq!(rt.next_bus_event_at().unwrap(), Some(1250));
+        assert_eq!(
+            publish_outbox(&rt, &connection, "account").await.unwrap(),
+            0
+        );
+        clock.set(1250);
+        assert_eq!(
+            publish_outbox(&rt, &connection, "account").await.unwrap(),
+            1
+        );
+        assert_eq!(quarantined(&rt), before);
+        assert_eq!(rt.next_bus_event_at().unwrap(), None);
+        let stream = jetstream::new(connection.client())
+            .get_stream(stream)
+            .await
+            .unwrap();
+        let wake = stream.get_raw_message(1).await.unwrap();
+        assert_eq!(
+            wake.subject.as_str(),
+            "ck.account.event.basal.late_result_ready.v1.broca"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&wake.payload).unwrap(),
+            json!({"call_key":"new-key","outcome":"ok"})
+        );
+        assert!(stream.get_raw_message(2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn held_event_intake_acks_other_traffic_and_wakes_only_existing_provider_intake() {
+        use basal_core::channel::{ChannelError, WorkerChannel, WorkerSource};
+        use basal_core::codemode::supervisor::Supervisor;
+
+        struct NoWorkers;
+        impl WorkerSource for NoWorkers {
+            fn worker(&self) -> Result<Box<dyn WorkerChannel>, ChannelError> {
+                panic!("a hint cannot start a program")
+            }
+        }
+        struct ConsentProbe(std::sync::atomic::AtomicUsize);
+        impl Consent for ConsentProbe {
+            fn attach(&self, _: Arc<dyn basal_host::DecisionSink>) {}
+            fn card_settled(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (server, connection) = held_bus("held-intake").await;
+        stage_event_store(&server.dir, |_| {});
+        let clock = basal_core::Clock::manual(1000);
+        let (rt, store) = held_event_runtime(&server.dir, &clock);
+        let supervisor = Supervisor::new(
+            store,
+            Arc::new(crate::unconfigured::UnconfiguredTransport),
+            Arc::new(NoWorkers),
+            clock,
+            basal_proto::PreludeHash::of("test"),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(supervisor.test_late_stream("aft", true), Some((2, false)));
+        assert_eq!(
+            supervisor.test_late_stream("cerebellum", true),
+            Some((2, false))
+        );
+        let consent = Arc::new(ConsentProbe(0.into()));
+        let stream = create_event_stream(&connection).await;
+        let js = jetstream::new(connection.client());
+        let mut consumer = js
+            .get_stream(&stream)
+            .await
+            .unwrap()
+            .create_consumer(jetstream::consumer::pull::Config {
+                durable_name: Some(DURABLE.into()),
+                filter_subject: "ck.account.event.>".into(),
+                ack_policy: jetstream::consumer::AckPolicy::Explicit,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let bodies = [
+            (
+                "ck.account.event.aft.late_result_ready.v1.basal",
+                r#"{"call_key":"call:1","outcome":"ok"}"#,
+            ),
+            (
+                "ck.account.event.missing.late_result_ready.v1.basal",
+                r#"{"call_key":"call:2","outcome":"ok"}"#,
+            ),
+            (
+                "ck.account.event.cerebellum.late_result_ready.v1.other",
+                r#"{"call_key":"call:3","outcome":"ok"}"#,
+            ),
+            (
+                "ck.account.event.cingulate.card_settled.v1.basal",
+                r#"{"elicitation_id":"old-card","feed":"answers","seq":1}"#,
+            ),
+            (
+                "ck.account.event.entorhinal.changes.v1",
+                "must not be decoded",
+            ),
+            ("ck.account.event.source.changed.v2", "must not be decoded"),
+        ];
+        for (i, (subject, body)) in bodies.iter().enumerate() {
+            let mut headers = async_nats::HeaderMap::new();
+            headers.insert(MESSAGE_ID, format!("test:{i}").as_str());
+            js.publish_with_headers(*subject, headers, (*body).into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        let messages = pull(&consumer).await.unwrap();
+        assert_eq!(messages.len(), bodies.len());
+        let health = Mutex::new(Health::default());
+        let mut diagnostics = ReaderDiagnostics::default();
+        let mut guard = DeliveryGuard::bind(&mut consumer, &stream, &mut diagnostics)
+            .await
+            .unwrap();
+        let writes = rt.store().write_transactions_for_test();
+        guard
+            .commit_batch(
+                rt.clone(),
+                Some(supervisor.clone()),
+                Some(consent.clone()),
+                &health,
+                messages,
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(supervisor.test_late_stream("aft", false), Some((30, true)));
+        assert_eq!(
+            supervisor.test_late_stream("cerebellum", false),
+            Some((2, false))
+        );
+        assert_eq!(supervisor.test_late_stream("missing", false), None);
+        assert_eq!(consent.0.load(Ordering::Relaxed), 0);
+        assert_eq!(rt.store().write_transactions_for_test(), writes);
+        let health = health.into_inner().unwrap();
+        assert_eq!(
+            (health.notices, health.malformed, health.admitted),
+            (bodies.len() as u64, 0, 0)
+        );
+        let info = consumer.info().await.unwrap();
+        assert_eq!(info.num_ack_pending, 0);
+        assert_eq!(info.ack_floor.stream_sequence, bodies.len() as u64);
+    }
 
     /// The bound on the client's own retries, shown through the connection
     /// state basal watches: after the server stops, the replaced client

@@ -826,6 +826,12 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                     } else {
                         tracing::warn!(target: "catalog_use", "use-index delivery needs the daemon's machine ID");
                     }
+                } else if let Some(transport) = event_transport.as_ref() {
+                    *lock(&module.event_reader) = Some(crate::events::Reader::start_held(
+                        module.rt.clone(),
+                        transport.clone(),
+                        module.codemode.supervisor(),
+                    ));
                 }
                 module.use_install_settings(install_settings);
                 let module = Arc::new(module);
@@ -1845,8 +1851,12 @@ mod startup_tests {
             Ok(json!({"modules": []}))
         }
 
-        fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
-            self.record("management call");
+        fn management(&self, module: &str, op: &str, _: Value) -> Result<Value, WireError> {
+            self.record(if (module, op) == ("ckbus", "ckbus.credential") {
+                "bus credential"
+            } else {
+                "management call"
+            });
             Err(WireError::NeverSent("startup probe".into()))
         }
 
@@ -2627,6 +2637,7 @@ mod startup_tests {
             assert!(module.catalog_filer_sender().is_none());
             assert!(lock(&module.catalog_worker).is_none());
             assert!(lock(&module.catalog_use_worker).is_none());
+            assert!(lock(&module.event_reader).is_some());
             assert!(config.store_path.with_extension("dry").is_dir());
             assert_eq!(
                 module.engine.pass().unwrap(),
@@ -2641,13 +2652,129 @@ mod startup_tests {
             }
 
             let observer = module.engine.spawn_loop();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while lock(&probe.0).is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the held event reader should request its credential");
             handler.shutdown().await;
             observer.join().unwrap();
             assert_eq!(startup_rows(module.rt.store()), rows);
             let calls = lock(&probe.0);
-            assert!(calls.is_empty(), "unexpected startup traffic: {calls:?}");
+            assert!(
+                calls.iter().all(|call| *call == "bus credential"),
+                "unexpected startup traffic: {calls:?}"
+            );
             assert!(!dir.join("run-log").exists());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn held_startup_retention_prunes_programs_and_late_rows_without_flow_work_or_bus() {
+        use basal_core::codemode::{retention::RETENTION_MS, store as programs};
+        use rusqlite::OptionalExtension;
+
+        let dir = basal_testkit::harness::scratch("serve-held-retention");
+        let config = startup_config(dir.join("store.db"));
+        let clock = config.runtime.clock.clone();
+        let now = clock.now_ms();
+        let store = backup_store(&config, &dir);
+        seed_startup_work(&store, true);
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO codemode_late_results(custodian,entry,event_id,settled_at)
+                        VALUES('reserved:broca','{}','copied-result',?1)",
+                    [now],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        prepare_restore(&store);
+        let copied = startup_rows(&store);
+        drop(store);
+
+        let probe = Arc::new(StartupProbe::default());
+        let module = Module::start(config, probe.hosts(), probe.clone()).unwrap();
+        let store = module.rt.store();
+        assert!(lock(&module.event_reader).is_none());
+        assert_eq!(module.rt.next_bus_event_at().unwrap(), None);
+        let one_week = 7 * RETENTION_MS;
+        let delay = |ms| Some(Duration::from_millis(ms as u64));
+        assert_eq!(
+            module.held_retention_parked_for_test(),
+            (delay(one_week), 0)
+        );
+
+        store
+            .write(|tx| {
+                programs::insert_run(
+                    tx,
+                    &programs::NewRun {
+                        run_id: "new-run",
+                        agent_id: "agent-a",
+                        program: "return 1;",
+                        catalog: "[]",
+                        catalog_digest: &"a".repeat(64),
+                        description: None,
+                        limits: "{}",
+                        scope: "{}",
+                        admitted_at: now,
+                        deadline_ms: now + 100,
+                    },
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        module.codemode.supervisor().interrupt("new-run").unwrap();
+        let run_due = RETENTION_MS + 1;
+        assert_eq!(module.held_retention_parked_for_test(), (delay(run_due), 0));
+        clock.advance(run_due);
+        assert_eq!(
+            module.held_retention_parked_for_test(),
+            (delay(one_week - run_due), 1)
+        );
+        store
+            .read(|conn| {
+                let count = |table| {
+                    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                };
+                assert_eq!(count("codemode_runs")?, 0);
+                assert_eq!(count("codemode_tombstones")?, 1);
+                assert_eq!(count("codemode_late_results")?, 1);
+                Ok(())
+            })
+            .unwrap();
+
+        clock.set(now + one_week);
+        assert_eq!(module.held_retention_parked_for_test(), (None, 2));
+        store.read(|conn| {
+            let through: Option<i64> = conn.query_row(
+                "SELECT through_seq FROM codemode_late_acks WHERE custodian='reserved:broca'", [], |row| row.get(0),
+            ).optional()?;
+            assert_eq!(through, Some(1), "age deletion preserves cursor validity");
+            let late: i64 = conn.query_row("SELECT count(*) FROM codemode_late_results", [], |row| row.get(0))?;
+            assert_eq!(late, 0);
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            module.engine.pass().unwrap(),
+            crate::engine::PassReport::default()
+        );
+        assert_eq!(module.rt.next_bus_event_at().unwrap(), None);
+        assert_eq!(startup_rows(store), copied);
+        assert!(lock(&probe.0).is_empty());
+        drop(module);
+        // Shutdown joins the now-indefinitely parked worker and frees the lease.
+        drop(
+            Store::open_serving(dir.join("store.db"), basal_core::Durability::throwaway()).unwrap(),
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
