@@ -9,6 +9,7 @@ const INITIALIZATION_KEY: &str = "restore.local_initialization";
 pub(crate) struct Binding {
     pub(crate) summary: Summary,
     pub(crate) initialization: LocalInitialization,
+    pub(super) watermark: watermark::Watermark,
 }
 
 pub(crate) enum Evidence {
@@ -75,12 +76,8 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
         (None, Some(_)) => return Err(CoreError::Corrupt(format!("missing {MARKER_KEY}"))),
         (Some(_), None) => return Err(CoreError::Corrupt(format!("missing {INITIALIZATION_KEY}"))),
     };
-    let binding = Binding {
-        summary: decode(MARKER_KEY, &text)?,
-        initialization: decode(INITIALIZATION_KEY, &record)?,
-    };
-    let summary = &binding.summary;
-    let initialization = &binding.initialization;
+    let summary: Summary = decode(MARKER_KEY, &text)?;
+    let initialization: LocalInitialization = decode(INITIALIZATION_KEY, &record)?;
     if summary.version != MARKER_VERSION {
         return Err(CoreError::Corrupt(format!(
             "{MARKER_KEY}: unknown version {}",
@@ -108,7 +105,7 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
     };
     let programs = programs::ProgramExclusions::load(conn)?
         .ok_or_else(|| CoreError::Corrupt(format!("missing {}", programs::KEY)))?;
-    programs.check_held(summary, store_id)?;
+    programs.check_held(&summary, store_id)?;
     programs::check_fingerprint(
         conn,
         summary.restored_programs_count,
@@ -116,15 +113,23 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
         MARKER_KEY,
     )?;
     positions::check(conn, &summary.old_rows_through)?;
-    watermark::Watermark::load_held(conn, summary, &digest)?;
-    Ok(Evidence::Held(Box::new(binding)))
+    let watermark = watermark::Watermark::load_held(conn, &summary, &digest)?;
+    Ok(Evidence::Held(Box::new(Binding {
+        summary,
+        initialization,
+        watermark,
+    })))
 }
 
-pub(super) fn save_prepared(tx: &Transaction<'_>, summary: &Summary) -> Result<()> {
+pub(super) fn save_prepared(
+    tx: &Transaction<'_>,
+    summary: &Summary,
+    end_facts: Vec<watermark::EndFact>,
+    cutoff: Option<i64>,
+) -> Result<()> {
     let text = encode(MARKER_KEY, summary)?;
     let digest = marker_digest(&text);
-    let end_facts = watermark::capture_end_facts(tx, &summary.held_flow_ids)?;
-    watermark::Watermark::new(summary, &digest, end_facts, None)?.save(tx)?;
+    watermark::Watermark::new(summary, &digest, end_facts, cutoff)?.save(tx)?;
     save_meta(tx, MARKER_KEY, &text)?;
     LocalInitialization {
         run_id: summary.run_id.clone(),

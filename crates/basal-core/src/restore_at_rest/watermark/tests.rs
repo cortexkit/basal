@@ -6,7 +6,7 @@ use super::super::{
     prepare,
     programs_tests::simulate_release,
     review::{Evidence, Review},
-    stopped::tests::{add_flow, one_shot, schedule},
+    stopped::tests::{add_flow, manifest, one_shot, run, schedule},
 };
 use super::*;
 use crate::{Durability, RestoreHold, Store, clock::Clock};
@@ -221,6 +221,147 @@ fn captures_only_held_instances_and_keeps_their_original_ends() {
 }
 
 #[test]
+fn carry_over_preserves_missed_occurrences_and_bound_ends_after_rollback() {
+    use ReminderOutcome::{NotStarted, StartedUnknown, Upcoming};
+
+    let mut fixture = Fixture::new("watermark-carry-crossed");
+    let store = fixture.store();
+    store.set_clock(Clock::manual(220));
+    store
+        .write(|tx| {
+            for (flow, end) in [
+                ("past", 90),
+                ("watch", 160),
+                ("dropped", 190),
+                ("ongoing", i64::MAX),
+            ] {
+                add_flow(tx, flow, "template", None, false);
+                tx.execute(
+                    "UPDATE template_instances SET expires_at=?2 WHERE flow_id=?1",
+                    rusqlite::params![flow, end],
+                )?;
+            }
+            for (flow, due) in [("at-cutoff", 200), ("earlier", 120), ("waiting", 250)] {
+                add_flow(tx, flow, "own", None, false);
+                schedule(tx, flow, &one_shot(due), Some(due), false);
+            }
+            add_flow(tx, "interrupted", "own", None, false);
+            run(
+                tx,
+                "interrupted",
+                110,
+                &manifest(&one_shot(110)),
+                "{}",
+                true,
+            );
+            Ok(())
+        })
+        .unwrap();
+    let first = prepare(store, INPUTS).unwrap();
+    assert_eq!(first.counts.reminders_upcoming, 3);
+    let digest = saved_digest(store);
+    let first_watermark = load(store, &first, &digest).unwrap();
+    let crossed = Watermark::new(&first, &digest, first_watermark.end_facts, Some(200)).unwrap();
+    persist(store, &crossed);
+    let first_review = review(&first, &crossed);
+    let first_page = first_review
+        .page(&first.run_id, first_review.review_id(), 0)
+        .unwrap();
+
+    fixture.reopen(50);
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            add_flow(tx, "new", "template", None, false);
+            tx.execute_batch(
+                "UPDATE flows SET disabled_by='operator:person' WHERE flow_id='dropped';
+                 UPDATE template_instances SET incarnation=4,expires_at=400 WHERE flow_id='watch';
+                 DELETE FROM template_instances WHERE flow_id='ongoing';
+                 INSERT INTO template_instances(flow_id,params,grant_guards,expires_at)
+                     VALUES('at-cutoff','{}','[]',195);
+                 UPDATE template_instances SET expires_at=180 WHERE flow_id='new';",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let next = Inputs {
+        run_id: "watermark-carry-rolled-back",
+        restored_at_ms: 50,
+        ..INPUTS
+    };
+    let second = prepare(store, next).unwrap();
+    let loaded = load(store, &second, &saved_digest(store)).unwrap();
+    assert_eq!(
+        second
+            .reminders
+            .iter()
+            .map(|r| (r.flow_id.as_str(), r.outcome))
+            .collect::<Vec<_>>(),
+        [
+            ("at-cutoff", NotStarted),
+            ("earlier", NotStarted),
+            ("interrupted", StartedUnknown),
+            ("waiting", Upcoming)
+        ]
+    );
+    assert_eq!(loaded.cutoff, Some(160));
+    assert_eq!(
+        loaded.end_facts(),
+        [
+            fact("new", 3, Some(180)),
+            fact("ongoing", 3, None),
+            fact("past", 3, Some(90)),
+            fact("watch", 3, Some(160)),
+        ]
+    );
+    assert_eq!(loaded.next_boundary(&second), Some(180));
+    let second_review = review(&second, &loaded);
+    let second_page = second_review
+        .page(&second.run_id, second_review.review_id(), 0)
+        .unwrap();
+    assert_eq!(second_page["reminders"], first_page["reminders"]);
+}
+
+#[test]
+fn carry_over_preserves_an_end_crossed_by_the_restore_time_alone() {
+    let fixture = Fixture::new("watermark-carry-floor");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            add_flow(tx, "watch", "template", None, false);
+            tx.execute(
+                "UPDATE template_instances SET expires_at=100 WHERE flow_id='watch'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let first = prepare(store, INPUTS).unwrap();
+    assert_eq!(
+        load(store, &first, &saved_digest(store)).unwrap().cutoff,
+        None
+    );
+
+    for (run_id, restored_at_ms, expected_cutoff) in
+        [("earlier", 50, Some(100)), ("at-end", 100, None)]
+    {
+        let next = prepare(
+            store,
+            Inputs {
+                run_id,
+                restored_at_ms,
+                ..INPUTS
+            },
+        )
+        .unwrap();
+        let watermark = load(store, &next, &saved_digest(store)).unwrap();
+        assert_eq!(watermark.end_facts(), [fact("watch", 3, Some(100))]);
+        assert_eq!(watermark.cutoff, expected_cutoff);
+        assert_eq!(watermark.next_boundary(&next), None);
+    }
+}
+
+#[test]
 fn earlier_restore_after_release_uses_fresh_watermark_and_keeps_program_floor() {
     let mut fixture = Fixture::new("watermark-released");
     let store = fixture.store();
@@ -359,7 +500,10 @@ fn rejects_damage_and_checks_semantics_even_with_a_recomputed_checksum() {
     ];
     fixture
         .store()
-        .write(|tx| binding::save_prepared(tx, &summary))
+        .write(|tx| {
+            let end_facts = capture_end_facts(tx, &summary.held_flow_ids)?;
+            binding::save_prepared(tx, &summary, end_facts, None)
+        })
         .unwrap();
     let digest = saved_digest(fixture.store());
     let valid = || {
