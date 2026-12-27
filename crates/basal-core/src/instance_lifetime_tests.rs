@@ -461,6 +461,119 @@ fn owed(f: &TestRuntime) -> Vec<String> {
 }
 
 #[test]
+fn a_moved_paused_watch_runs_its_missing_setup_once_on_resume() {
+    use crate::agent_move;
+    use crate::decisions::{Answered, CardState, KEEP};
+
+    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HOLD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let operator = crate::Actor::Operator("operator".into());
+    for (choice, state) in [
+        (Some(KEEP), CardState::Declined),
+        (None, CardState::Expired),
+    ] {
+        let source = runtime();
+        store_template(&source);
+        let first = create(&source);
+        let flow = first["flow_id"].as_str().unwrap();
+        source.rt.uninstall_flow(flow).unwrap();
+        source.rt.config().clock.set(NOW + 1);
+        assert_eq!(create(&source)["paused"], true);
+        let path = basal_host::DecisionPath::Consent("cingulate".into());
+        let card = source.rt.decisions_due().unwrap().remove(0);
+        assert_eq!(card.flow_id, flow);
+        source
+            .rt
+            .select_decision_path(card.seq, &path, true)
+            .unwrap();
+        source
+            .rt
+            .decision_raised(card.seq, card.revision, "resume-card")
+            .unwrap();
+        let answer = basal_host::DecisionAnswer {
+            grant_context: Some(card.context().unwrap()),
+            elicitation_id: "resume-card".into(),
+            choice: choice.map(str::to_owned),
+            presence_verified: true,
+            dedup_key: Some(card.dedup_key),
+            flow_id: card.flow_id,
+            version: card.version,
+            decision: card.kind,
+            run_id: None,
+            call_key: None,
+        };
+        assert_eq!(
+            source.rt.answer_decision_on(&path, &answer).unwrap(),
+            Answered::Now(state)
+        );
+        assert_eq!(creations(&source), ["created:1"]);
+        assert_eq!(owed(&source), ["2"]);
+
+        let bytes = source
+            .rt
+            .store()
+            .write(|tx| {
+                agent_move::freeze(tx, "BASAL", CUT, NOW + 1)?.unwrap();
+                let bytes = agent_move::encode(tx, "BASAL", CUT)?.unwrap();
+                if choice.is_some() {
+                    agent_move::release(tx, "BASAL", CUT, "destination", NOW + 1)?;
+                } else {
+                    agent_move::archive(tx, "BASAL", CUT, "archive", NOW + 1)?;
+                }
+                Ok(bytes)
+            })
+            .unwrap();
+        let staged = agent_move::stream::decode(&bytes).unwrap();
+        let destination = runtime();
+        store_template(&destination);
+        destination.rt.config().clock.set(NOW + 1);
+        destination
+            .rt
+            .store()
+            .write(|tx| {
+                agent_move::activate(tx, "BASAL", CUT, &staged, NOW + 1)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            destination.rt.check_moved_flows(None).unwrap().approved,
+            [flow]
+        );
+        assert!(!destination.rt.flow(flow).unwrap().unwrap().enabled);
+        destination
+            .rt
+            .store()
+            .write(|tx| {
+                agent_move::freeze(tx, "BASAL", HOLD, NOW + 1)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(destination.rt.enable_flow_as(flow, &operator).is_err());
+        assert!(creations(&destination).is_empty());
+
+        destination
+            .rt
+            .store()
+            .write(|tx| agent_move::lift(tx, "BASAL", HOLD, NOW + 1))
+            .unwrap();
+        destination.rt.agent_move_changed();
+        assert!(
+            creations(&destination).is_empty(),
+            "lifting the hold is not Resume"
+        );
+        assert!(destination.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_eq!(
+            creations(&destination),
+            ["created:2"],
+            "Resume owes the moved lifetime's setup"
+        );
+        destination.rt.enable_flow_as(flow, &operator).unwrap();
+        assert_eq!(creations(&destination), ["created:2"]);
+        assert!(owed(&destination).is_empty());
+    }
+}
+
+#[test]
 fn a_resume_stands_although_the_creation_run_is_not_admitted() {
     let operator = crate::Actor::Operator("operator".into());
     let f = runtime();

@@ -66,19 +66,26 @@ fn an_unknown_format_is_incompatible_before_anything_else_is_read() {
     ));
 }
 
-fn with_instance_end(format: &str, expires_at: Option<Value>) -> Vec<u8> {
-    let bytes = edited(&sample(), 0, |h| h["format"] = json!(format));
-    let at = frames(&bytes)
+fn instance_frame(bytes: &[u8]) -> usize {
+    frames(bytes)
         .unwrap()
         .iter()
         .position(|body| serde_json::from_slice::<Value>(body).unwrap()["kind"] == "instance")
-        .unwrap();
-    edited(&bytes, at, |instance| match expires_at {
-        Some(end) => instance["expires_at"] = end,
-        None => {
-            instance.as_object_mut().unwrap().remove("expires_at");
-        }
-    })
+        .unwrap()
+}
+
+fn with_instance_end(format: &str, expires_at: Option<Value>) -> Vec<u8> {
+    let bytes = edited(&sample(), 0, |h| h["format"] = json!(format));
+    edited(
+        &bytes,
+        instance_frame(&bytes),
+        |instance| match expires_at {
+            Some(end) => instance["expires_at"] = end,
+            None => {
+                instance.as_object_mut().unwrap().remove("expires_at");
+            }
+        },
+    )
 }
 
 #[test]
@@ -127,6 +134,73 @@ fn both_move_formats_refuse_missing_or_invalid_instance_ends() {
             );
         }
     }
+}
+
+#[test]
+fn only_v2_accepts_a_true_creation_marker_on_an_instance() {
+    let bytes = sample();
+    let at = instance_frame(&bytes);
+    let marked = edited(&bytes, at, |instance| {
+        instance["creation_missing"] = json!(true)
+    });
+    let staged = decode(&marked).unwrap();
+    assert_eq!(
+        staged.of_kind("instance").next().unwrap()["creation_missing"],
+        true
+    );
+
+    let v1 = edited(&marked, 0, |header| header["format"] = json!(FORMAT_V1));
+    assert!(
+        matches!(decode(&v1), Err(DecodeError::Damaged(message)) if message.contains("creation_missing"))
+    );
+    for bad in [
+        Value::Null,
+        json!(false),
+        json!(1),
+        json!("true"),
+        json!([]),
+        json!({}),
+    ] {
+        let invalid = edited(&bytes, at, |instance| {
+            instance["creation_missing"] = bad.clone()
+        });
+        assert!(
+            matches!(decode(&invalid), Err(DecodeError::Damaged(message)) if message.contains("creation_missing")),
+            "accepted {bad}"
+        );
+    }
+    let invalid = edited(&bytes, 1, |flow| flow["creation_missing"] = json!(true));
+    assert!(
+        matches!(decode(&invalid), Err(DecodeError::Damaged(message)) if message.contains("creation_missing"))
+    );
+}
+
+#[test]
+fn a_stale_creation_marker_leaves_the_unmarked_v2_stream_unchanged() {
+    let conn = migrated();
+    populate(&conn);
+    conn.execute("UPDATE template_instances SET incarnation=2", [])
+        .unwrap();
+    let encode = || {
+        crate::agent_move::encode(&conn, AGENT, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap()
+            .unwrap()
+    };
+    let bytes = encode();
+    let staged = decode(&bytes).unwrap();
+    assert!(
+        !staged
+            .of_kind("instance")
+            .next()
+            .unwrap()
+            .contains_key("creation_missing")
+    );
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES('creation_missing:remind-at_0011223344556677','1')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(encode(), bytes);
 }
 
 #[test]

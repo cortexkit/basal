@@ -1098,6 +1098,9 @@ fn write_flow_frames(
         &[&id],
     )? {
         instance.insert("kind".into(), json!("instance"));
+        if crate::templates::creation_missing(conn, id)? {
+            instance.insert("creation_missing".into(), json!(true));
+        }
         if let Err(message) = writer.frame(&Value::Object(instance)) {
             return Ok(Err(message));
         }
@@ -1352,7 +1355,7 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
         [flow_id],
     )?;
     tx.execute("DELETE FROM template_instances WHERE flow_id=?1", [flow_id])?;
-    // The incoming copy can bring the same lifetime with its creation run done.
+    // The incoming instance supplies its own evidence that its creation run is missing.
     tx.execute(
         "DELETE FROM meta WHERE key=?1",
         [crate::templates::missing_creation_key(flow_id)],
@@ -1819,7 +1822,12 @@ fn write_staged(
             {
                 continue;
             }
-            let mut row = match values(record, columns, &["kind"], kind) {
+            let row = if kind == "instance" {
+                stream::instance_values(record)
+            } else {
+                values(record, columns, &["kind"], kind)
+            };
+            let mut row = match row {
                 Ok(row) => row,
                 Err(m) => return rejected(m),
             };
@@ -1849,6 +1857,19 @@ fn write_staged(
             };
             if let Err(error) = insert(tx, "INSERT", table, columns, row, &current_version) {
                 return Ok(Err(ActivateRefusal::Rejected(error.to_string())));
+            }
+            if kind == "instance"
+                && record.get("creation_missing").and_then(Value::as_bool) == Some(true)
+            {
+                let id = record["flow_id"].as_str().expect("an inserted instance id");
+                // Resume looks for the lifetime actually written here, which can
+                // be higher than the source's lifetime number.
+                tx.execute(
+                    "INSERT INTO meta(key,value)
+                     SELECT ?1,CAST(incarnation AS TEXT) FROM template_instances WHERE flow_id=?2
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![crate::templates::missing_creation_key(id), id],
+                )?;
             }
         }
     }

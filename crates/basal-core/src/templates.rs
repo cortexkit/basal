@@ -1424,7 +1424,7 @@ fn owing_creation(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<St
 }
 
 /// Whether the instance's current lifetime still lacks its creation run.
-fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
+pub(crate) fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM meta m JOIN template_instances t ON t.flow_id=?2
              WHERE m.key=?1 AND m.value=CAST(t.incarnation AS TEXT))",
