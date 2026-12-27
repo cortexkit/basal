@@ -32,7 +32,9 @@ Say it in the chat with your Fonso. These come ready-made. Name the project or t
 | Review comments on a repository's pull requests | "Look at new review comments as they come in." |
 | Failed checks on GitHub | "Tell me when a check on this repository fails." |
 
-You approve each of these once. After that, every Fonso can use it for itself without asking again. It ends by itself when its job is done or its time is up, after a year at the latest. A new version of one needs your approval again.
+You approve a ready-made automation once. Then each Fonso can use it for itself. If you remove a watch or reminder, [bringing it back](#see-pause-and-remove-automations) can require your approval again.
+
+A watch ends when its job is done or its time is up. A template can also allow a watch to run until you stop it. Both the template and Agent Coordination on the same computer must support this. Updating doesn't remove an existing end date.
 
 The regular news, the review comments and the failed checks need a repository that belongs to one of the Fonso's projects, or to its GitHub bot. For these, CortexKit's GitHub app is enough, and so is a GitHub key under **Sign-ins & keys**. The same goes for one pull request or issue in such a repository. You need a key to wait for a release, or for anything in a repository that isn't one of the Fonso's projects. A repository outside its projects must be public, and the Fonso can wait there for at most 30 days. The regular news checks its repository when it starts, and the Fonso hears at once if nothing will come. All of them work better with a GitHub bot: without one, the Fonso writes on GitHub under your name, and is told of its own comments, too.
 
@@ -56,11 +58,13 @@ An automation that uses files on your computer, changes something through anothe
 
 ### See, pause and remove automations
 
-In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu button at the top left, then **Flows**. Pick an automation to see what it may do and how its last runs went.
+In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu button at the top left, then **Flows**. A reminder shows the first words of its note. A watch shows the file, repository or GitHub item it watches. Pick an automation to see what it may do and how its last runs went.
 
 - **Pause:** press **Pause**. It stops at once, even in the middle of a run, and stays off until you press **Resume**. Its Fonso can't turn it on again. You can also ask the Fonso that owns it, "Pause the automation that watches my releases." Then the Fonso can turn it on again too.
-- **Resume:** press **Resume**. It runs again from its next time on. It doesn't make up for what it missed while it was paused.
-- **Remove:** press **Uninstall** in its details, and once more to confirm. The automation stops. Its history stays for a while. If a Fonso brings back an automation it wrote, you get a new approval card. A ready-made reminder or watch with the same settings comes back paused. Press **Resume** to start it. A different note or interval makes it a new watch, which can run without a card. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
+- **Resume:** if a reminder fell due while paused and hasn't expired, **Resume** sends it right away. A repeating automation starts again at its next scheduled time. It skips runs it missed while paused.
+- **Remove:** press **Uninstall** in its details, and once more to confirm. The automation stops. Its history stays for a while. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
+
+If the same Fonso sets up the same kind of watch again for that file, repository or GitHub item, it stays paused until you approve it. Changing the note, interval or condition doesn't change this rule. For a reminder, both the time and the text must match. Check the settings on the card before you press **Resume**. If the Fonso brings back an automation it wrote itself, you get a new approval card.
 
 ## Features
 
@@ -107,7 +111,7 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 
 **An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. The card of an automation that uses a key expires after a day. If you haven't answered it by then, a new one appears by itself, unless you have uninstalled the automation or the Fonso has changed it since. While its Fonso is archived, the new card appears when you bring the Fonso back. If you find no card, for example because the key has been deleted, tell the Fonso: "Please set up that automation again." If you removed that automation before, there may be no card: it can come back paused under **Flows**. Press **Resume** there to start it.
 
-**A Fonso moved to another computer, and an automation doesn't run there.** A Fonso's automations move with it, with their settings, what they stored and any pause of yours. Give them a few minutes. What happens then depends on the automation:
+**A Fonso moved to another computer, and an automation doesn't run there.** Update Automations on both computers before a move. A Fonso's automations move with it, with their settings, what they stored and any pause of yours. Give them a few minutes. What happens then depends on the automation:
 
 - **One from the Catalog,** such as a reminder or a file watch, goes on by itself, also if this computer has a newer version of it. A run that fell due during the move is made up for. If the Catalog package isn't installed on this computer, install it there.
 - **One that the Fonso wrote** has to be allowed on the new computer too. If your settings allow it, it starts without a word. Otherwise you get a card. If you decline it, you aren't asked again.

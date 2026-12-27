@@ -1921,7 +1921,7 @@ and its `kv` state isn't kept; the same reply counts each one as
 `"catalog_copy": n`. If the package is uninstalled only between `import` and
 `activate`, basal logs a warning that names the flow. Operator flows with no owner agent never move.
 
-Basal serves the contract (`cortexkit-role-agent-data` 0.4.2, all ten ops) on
+Basal serves the contract (`cortexkit-role-agent-data` 0.5.1) on
 the internal service `agent-data`, declared in the manifest with
 `agent-data/v1` in `capabilities.provides`. Only `reserved:entorhinal` on an
 unscoped route is served; every other caller is refused `caller_forbidden`
@@ -1929,8 +1929,10 @@ before its request is read. `describe` declares ref kind `agent` and one store,
 `basal-flows`, with `sync_class: "agent"`; one ref `{ref_kind: "agent", ref:
 <agent_id>}` covers all of the agent's flows. It also declares `archive: true`
 (basal accepts a release to an archive file) and `formats: {writes: {agent:
-"basal-flows/1"}, reads: ["basal-flows/1"]}`, the same format `prepare`
-names on each item.
+"basal-flows/2"}, reads: ["basal-flows/1", "basal-flows/2"]}`. `prepare`
+names `basal-flows/2` on every item. The second format permits an instance
+without an end date. Update the receiving computer before a move, even if
+every copy has an end date.
 
 - **Source.** `busy` reports `run_active` for a live run or a planned run that
   hasn't started yet, `reconcile_open`
@@ -1948,7 +1950,7 @@ names on each item.
   `prepare` rechecks that and freezes the agent in one store transaction: its flows admit nothing, due schedule times pass
   unplanned (the schedule's `missed` policy settles them if the move is
   aborted), and matching events wait in the flow's backlog. The flows are
-  encoded as a `basal-flows/1` stream (capped at 64 MiB; a larger agent is
+  encoded as a `basal-flows/2` stream (capped at 64 MiB; a larger agent is
   refused `not_exportable`, and so is one whose stream basal can't read back:
   both lift the freeze) and admitted through Engram's session door (the
   `session-door` internal service of the `engram` module, the only path an
