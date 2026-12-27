@@ -2,16 +2,17 @@ use rusqlite::params;
 
 use super::*;
 use crate::restore_at_rest::{
-    Inputs, MARKER_KEY,
+    Inputs, MARKER_KEY, ReminderOutcome,
     interrupted::tests::Fixture,
     prepare,
     programs_tests::simulate_release,
     stopped::{
         RESTORE_HOLD,
-        tests::{add_flow, one_shot, schedule},
+        tests::{add_flow, manifest, one_shot, schedule},
     },
+    watermark::advance::{Outcome, advance},
 };
-use crate::{Durability, RestoreHold, Store};
+use crate::{Durability, RestoreHold, Store, clock::Clock, schedule::tick::fire_trigger_id};
 
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "candidate-read",
@@ -262,22 +263,30 @@ const SCRIPT: &str = "return 1;";
 const MANIFEST: &str = "{}";
 
 fn approve_own(tx: &Transaction<'_>, flow: &str) -> Result<()> {
-    let hash = crate::ids::code_hash(SCRIPT, MANIFEST);
+    approve_own_manifest(tx, flow, MANIFEST)
+}
+
+fn approve_own_manifest(tx: &Transaction<'_>, flow: &str, manifest: &str) -> Result<()> {
+    let hash = crate::ids::code_hash(SCRIPT, manifest);
     tx.execute(
         "INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,
                               approval_ref,install_id)
          VALUES (?1,2,?2,?3,?4,'author-a','approved',1,'approved',?1)",
-        params![flow, hash.as_slice(), MANIFEST, SCRIPT],
+        params![flow, hash.as_slice(), manifest, SCRIPT],
     )?;
     Ok(())
 }
 
 fn approve_package(tx: &Transaction<'_>) -> Result<()> {
-    let hash = crate::ids::code_hash(SCRIPT, MANIFEST);
+    approve_package_manifest(tx, MANIFEST)
+}
+
+fn approve_package_manifest(tx: &Transaction<'_>, manifest: &str) -> Result<()> {
+    let hash = crate::ids::code_hash(SCRIPT, manifest);
     tx.execute(
         "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
          VALUES ('flow',2,?1,?2,?3,1)",
-        params![SCRIPT, MANIFEST, hash.as_slice()],
+        params![SCRIPT, manifest, hash.as_slice()],
     )?;
     tx.execute_batch(
         "INSERT INTO package_approvals(package,version,code_hash,state,install_id)
@@ -644,4 +653,245 @@ fn undecodable_approval_aborts_the_whole_read_even_for_a_refused_flow() {
         read_snapshot(store).unwrap_err(),
         CoreError::Store("invalid restore candidate approved payload".into()),
     );
+}
+
+fn advance_cutoff(store: &Store, clock: &Clock, now: i64) -> (bool, Option<i64>) {
+    clock.set(now);
+    match store.write(|tx| advance(tx, None)).unwrap() {
+        Outcome::Ready {
+            recorded,
+            next_due_ms,
+            ..
+        } => (recorded, next_due_ms),
+        Outcome::NotHeld => panic!("expected a held binding"),
+    }
+}
+
+#[test]
+fn finite_end_expires_without_reminders_at_equality_and_stays_expired_after_rollback() {
+    let fixture = standing_fixture("template", approve_package);
+    let store = fixture.store();
+    let clock = Clock::manual(74_999);
+    store.set_clock(clock.clone());
+
+    for (now, recorded, next, expired) in [
+        (74_999, false, Some(75_000), false),
+        (75_000, true, None, true),
+        (75_001, false, None, true),
+        (74_999, false, None, true),
+    ] {
+        assert_eq!(advance_cutoff(store, &clock, now), (recorded, next));
+        let snapshot = read_snapshot(store).unwrap().unwrap();
+        assert!(snapshot.binding.summary.reminders.is_empty());
+        let row = &snapshot.rows[0];
+        assert_eq!(row.time.expired, expired, "at {now}");
+        assert_eq!(row.locally_eligible, !expired, "at {now}");
+    }
+}
+
+#[test]
+fn instance_end_facts_are_bound_even_when_the_current_row_changes() {
+    let fixture = standing_fixture("template", approve_package);
+    eligibility_cases(
+        fixture.store(),
+        &[
+            ("", true),
+            ("UPDATE template_instances SET expiry_notified=1", false),
+            ("UPDATE template_instances SET incarnation=4", false),
+            ("UPDATE template_instances SET expires_at=150000", false),
+            ("DELETE FROM template_instances", false),
+        ],
+    );
+    let store = fixture.store();
+    let clock = Clock::manual(60_000);
+    store.set_clock(clock.clone());
+    store
+        .write(|tx| {
+            tx.execute("UPDATE template_instances SET expires_at=60000", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(advance_cutoff(store, &clock, 60_000), (false, Some(75_000)));
+    let snapshot = read_snapshot(store).unwrap().unwrap();
+    assert!(!snapshot.rows[0].locally_eligible);
+    assert!(!snapshot.rows[0].time.expired);
+
+    let fixture = standing_fixture("own", |tx| approve_own(tx, "flow"));
+    eligibility_cases(
+        fixture.store(),
+        &[
+            ("", true),
+            (
+                "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,incarnation,current_version,seq)
+                 VALUES('flow','{}','[]',75000,3,2,9)",
+                false,
+            ),
+        ],
+    );
+
+    for (end, eligible) in [(INPUTS.restored_at_ms, false), (i64::MAX, true)] {
+        let fixture = standing_fixture("template", |tx| {
+            approve_package(tx)?;
+            tx.execute("UPDATE template_instances SET expires_at=?1", [end])?;
+            Ok(())
+        });
+        let store = fixture.store();
+        let clock = Clock::manual(INPUTS.restored_at_ms);
+        store.set_clock(clock.clone());
+        assert_eq!(
+            advance_cutoff(store, &clock, INPUTS.restored_at_ms),
+            (false, None)
+        );
+        let snapshot = read_snapshot(store).unwrap().unwrap();
+        assert_eq!(snapshot.rows[0].locally_eligible, eligible);
+    }
+}
+
+#[test]
+fn one_shots_need_the_exact_bound_upcoming_reminder_until_cutoff() {
+    const DUE: i64 = 25_001;
+    const RECURRING: &str = r#"{"interval":"1h"}"#;
+    let fixture = Fixture::new("candidate-one-shot");
+    let store = fixture.store();
+    let clock = Clock::manual(DUE - 1);
+    store.set_clock(clock.clone());
+    store
+        .write(|tx| {
+            let at = one_shot(DUE);
+            let late = one_shot(DUE + 1);
+            let shot = manifest(&at);
+            let late_shot = manifest(&late);
+            let recurring = manifest(RECURRING);
+            let at = Some(at.as_str());
+            let due = Some(DUE);
+            let event = r#"{"trigger":{"events":[{"module":"example"}]}}"#;
+            let trigger = fire_trigger_id(jiff::Timestamp::from_millisecond(DUE).unwrap());
+            for (flow, approved, stored, next_due, disabled) in [
+                ("waiting", shot.as_str(), at, due, false),
+                ("consumed-next", &shot, at, due, false),
+                ("consumed-no-fire", &shot, at, None, false),
+                ("consumed-no-row", &shot, None, None, false),
+                ("disabled", &shot, at, due, true),
+                ("wrong-due", &late_shot, Some(late.as_str()), due, false),
+                ("wrong-kind", event, at, due, false),
+                ("event", event, None, None, false),
+                ("recurring", &recurring, Some(RECURRING), None, true),
+                ("recurring-no-row", &recurring, None, None, false),
+            ] {
+                add_flow(tx, flow, "own", None, false);
+                approve_own_manifest(tx, flow, approved)?;
+                if let Some(spec) = stored {
+                    schedule(tx, flow, spec, next_due, disabled);
+                }
+                if flow.starts_with("consumed-") {
+                    tx.execute(
+                        "INSERT INTO trigger_inbox VALUES(?1,?2,0,?1,?3)",
+                        params![flow, trigger, DUE],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let summary = prepare(store, INPUTS).unwrap();
+    let reminders: Vec<_> = summary
+        .reminders
+        .iter()
+        .map(|r| (r.flow_id.as_str(), r.due_ms, r.outcome))
+        .collect();
+    assert_eq!(
+        reminders,
+        ["waiting", "wrong-due", "wrong-kind"].map(|id| (id, DUE, ReminderOutcome::Upcoming)),
+    );
+
+    for (now, recorded, next, waiting_eligible) in [
+        (DUE - 1, false, Some(DUE), true),
+        (DUE, true, None, false),
+        (DUE + 1, false, None, false),
+        (DUE - 1, false, None, false),
+    ] {
+        assert_eq!(advance_cutoff(store, &clock, now), (recorded, next));
+        let snapshot = read_snapshot(store).unwrap().unwrap();
+        let eligible: Vec<_> = snapshot
+            .rows
+            .iter()
+            .filter(|r| r.locally_eligible)
+            .map(|r| r.flow_id.as_str())
+            .collect();
+        let mut expected = vec!["event", "recurring", "recurring-no-row"];
+        if waiting_eligible {
+            expected.push("waiting");
+        }
+        assert_eq!(eligible, expected, "at {now}");
+    }
+}
+
+#[test]
+fn one_shot_resolves_the_stored_instance_binding_and_compares_exact_milliseconds() {
+    let fixture = standing_fixture("template", |tx| {
+        approve_package_manifest(tx, &manifest(r#"{"at":"$params.at"}"#))?;
+        tx.execute_batch(
+            r#"UPDATE template_instances SET params='{"at":"1970-01-01T00:00:25.123+00:00"}';
+               UPDATE flows SET params='{"at":"1970-01-01T00:00:25.123Z"}';"#,
+        )?;
+        schedule(tx, "flow", &one_shot(25_123), Some(25_123), false);
+        Ok(())
+    });
+    eligibility_cases(
+        fixture.store(),
+        &[
+            ("", true),
+            ("DELETE FROM schedules", true),
+            ("UPDATE template_instances SET params='{}'", false),
+            (
+                "DELETE FROM schedules; UPDATE template_instances SET params='{}'",
+                false,
+            ),
+            (
+                r#"UPDATE schedules SET spec='{"at":"1970-01-01T00:00:25.124Z"}'"#,
+                false,
+            ),
+            (r#"UPDATE schedules SET spec='{"interval":"1h"}'"#, false),
+        ],
+    );
+}
+
+#[test]
+fn corrupt_schedule_facts_abort_the_snapshot_even_when_the_automation_is_refused() {
+    let fixture = standing_fixture("template", |tx| {
+        approve_package_manifest(tx, &manifest(r#"{"at":"$params.at"}"#))?;
+        schedule(tx, "flow", &one_shot(25_000), None, true);
+        Ok(())
+    });
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            tx.execute_batch("UPDATE template_instances SET expiry_notified=1")?;
+            for (sql, error) in [
+                (
+                    r#"UPDATE schedules SET spec='{"at":["private-schedule-sentinel"]}'"#,
+                    "invalid restore candidate schedule",
+                ),
+                (
+                    r#"UPDATE schedules SET spec='{"interval":"private-interval-sentinel"}'"#,
+                    "invalid restore candidate schedule",
+                ),
+                (
+                    r#"UPDATE template_instances SET params='{"at":"private-binding-sentinel"}'"#,
+                    "invalid restore candidate one-shot binding",
+                ),
+                (
+                    r#"DROP TRIGGER package_versions_no_update;
+                       UPDATE package_versions SET manifest='{"trigger":"private-manifest-sentinel"}'"#,
+                    "invalid restore candidate approved schedule",
+                ),
+            ] {
+                tx.execute_batch("SAVEPOINT invalid_timing")?;
+                tx.execute_batch(sql)?;
+                assert_eq!(read(tx).unwrap_err(), CoreError::Corrupt(error.into()));
+                tx.execute_batch("ROLLBACK TO invalid_timing; RELEASE invalid_timing")?;
+            }
+            Ok(())
+        })
+        .unwrap();
 }

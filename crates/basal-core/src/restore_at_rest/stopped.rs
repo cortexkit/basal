@@ -121,7 +121,7 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str, context: &str) -> Result<T
     serde_json::from_str(text).map_err(|err| evidence_error(context, err))
 }
 
-fn manifest_schedule(manifest: &Value, context: &str) -> Result<Option<ScheduleSpec>> {
+pub(super) fn manifest_schedule(manifest: &Value, context: &str) -> Result<Option<ScheduleSpec>> {
     // Decode the schedule field, not today's full manifest format. Older
     // snapshots can omit a trigger, but a malformed trigger is not evidence
     // that the schedule was ordinary.

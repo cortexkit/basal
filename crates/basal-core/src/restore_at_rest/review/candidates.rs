@@ -14,6 +14,7 @@ use super::super::{
 mod standing;
 #[cfg(test)]
 mod tests;
+mod time;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -29,6 +30,7 @@ pub(crate) struct Candidate {
     pub(crate) package: Option<String>,
     pub(crate) approved_version: Option<u32>,
     pub(crate) standing: standing::Facts,
+    pub(crate) time: time::Facts,
     pub(crate) locally_eligible: bool,
 }
 
@@ -66,18 +68,24 @@ pub(crate) fn read(tx: &Transaction<'_>) -> Result<Option<Candidates>> {
                  AND EXISTS (SELECT 1 FROM catalog_installs i WHERE i.package=f.package)
          FROM flows f WHERE f.flow_id=?1",
     )?;
+    let times = time::ReviewTimes::new(&binding);
     let mut rows = Vec::with_capacity(binding.summary.held_flow_ids.len());
     for flow_id in &binding.summary.held_flow_ids {
         let mut query = statement.query([flow_id])?;
         let row = query
             .next()?
             .ok_or_else(|| CoreError::Corrupt("missing restore candidate flow".into()))?;
-        rows.push(candidate(tx, flow_id, row)?);
+        rows.push(candidate(tx, flow_id, row, &times)?);
     }
     Ok(Some(Candidates { binding, rows }))
 }
 
-fn candidate(tx: &Transaction<'_>, flow_id: &str, row: &Row<'_>) -> Result<Candidate> {
+fn candidate(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    row: &Row<'_>,
+    times: &time::ReviewTimes<'_>,
+) -> Result<Candidate> {
     const INVALID_VERSION: &str = "invalid restore candidate approved version";
     let package: Option<String> = decode_field(row, 0, "invalid restore candidate package")?;
     let approved_version = decode_field(row, 1, INVALID_VERSION)?;
@@ -96,14 +104,16 @@ fn candidate(tx: &Transaction<'_>, flow_id: &str, row: &Row<'_>) -> Result<Candi
         _ => Kind::Ordinary,
     };
 
-    let standing = standing::read(tx, flow_id, package.as_deref(), approved_version)?;
-    let locally_eligible = standing.allows(approved_version, registered_package);
+    let (standing, manifest) = standing::read(tx, flow_id, package.as_deref(), approved_version)?;
+    let time = times.read(tx, flow_id, manifest.as_deref())?;
+    let locally_eligible = standing.allows(approved_version, registered_package) && time.allows();
     Ok(Candidate {
         flow_id: flow_id.into(),
         kind,
         package,
         approved_version,
         standing,
+        time,
         locally_eligible,
     })
 }

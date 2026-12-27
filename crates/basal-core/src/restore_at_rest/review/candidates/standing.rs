@@ -86,16 +86,19 @@ pub(super) fn read(
     flow_id: &str,
     package: Option<&str>,
     approved_version: Option<u32>,
-) -> Result<Facts> {
+) -> Result<(Facts, Option<String>)> {
     let current = serving::serving_current(tx, flow_id)
         .map_err(|error| redact(error, "invalid restore candidate current approval"))?;
-    let approval = serving::serving_approval(tx, flow_id)
+    let (approval, manifest) = serving::serving_approval(tx, flow_id)
         .map_err(|error| redact(error, "invalid restore candidate approved payload"))?
-        .map(|(source, approval)| Approval {
-            source,
-            version: approval.version,
-            hash: approval.code_hash,
-            payload_hash: ids::code_hash(&approval.script, &approval.manifest),
+        .map_or((None, None), |(source, approval)| {
+            let facts = Approval {
+                source,
+                version: approval.version,
+                hash: approval.code_hash,
+                payload_hash: ids::code_hash(&approval.script, &approval.manifest),
+            };
+            (Some(facts), Some(approval.manifest))
         });
     let package_approval = match package.zip(approved_version) {
         Some((package, version)) => read_package_approval(tx, package, version)?,
@@ -120,7 +123,7 @@ pub(super) fn read(
         .next()?
         .ok_or_else(|| CoreError::Corrupt("missing restore candidate flow".into()))?;
     let flag = |index| decode_field(row, index, "invalid restore candidate restrictions");
-    Ok(Facts {
+    let facts = Facts {
         current,
         approval,
         package_approval,
@@ -132,7 +135,8 @@ pub(super) fn read(
         owner_retired: flag(3)?,
         unresolved_grant_loss: flag(4)?,
         persona_off,
-    })
+    };
+    Ok((facts, manifest))
 }
 
 fn read_package_approval(
