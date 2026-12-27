@@ -929,27 +929,7 @@ impl Module {
             RestoreHereRead::Inventory(inventory) => inventory,
             RestoreHereRead::Failed(failure) => return restore_here_failure_result(failure),
         };
-        let ownerless_flow_ids = inventory.ownerless_flow_ids;
-        if ownerless_flow_ids.len() > RESTORE_HERE_MAX_IDS {
-            return Ok(restore_here_refusal("here_too_large"));
-        }
-        let reply = if ownerless_flow_ids.is_empty() {
-            json!({"here_now":[]})
-        } else {
-            json!({"here_now":[{
-                "what":"automations",
-                "count":ownerless_flow_ids.len(),
-                "ids":ownerless_flow_ids,
-            }]})
-        };
-        // The wire reply body for `restore.here` is the bare object (no
-        // `{"result":...}` envelope); its complete line adds a newline byte.
-        let encoded = serde_json::to_vec(&reply)
-            .map_err(|_| OpError::new("internal", "restore.here could not encode its reply"))?;
-        if encoded.len() + 1 > RESTORE_HERE_MAX_LINE_BYTES {
-            return Ok(restore_here_refusal("here_too_large"));
-        }
-        Ok(reply)
+        restore_here_rows(inventory.ids)
     }
 
     // ---- packages and instances ---------------------------------------
@@ -3718,6 +3698,30 @@ pub(crate) fn restore_here_not_permitted() -> OpError {
     )
 }
 
+fn restore_here_rows(ids: Vec<String>) -> OpResult {
+    if ids.len() > RESTORE_HERE_MAX_IDS {
+        return Ok(restore_here_refusal("here_too_large"));
+    }
+    let reply = if ids.is_empty() {
+        json!({"here_now":[]})
+    } else {
+        // The plan must cover all ids, including those beyond the first
+        // 200 shown to the person. The digest includes every id.
+        let Ok(row) = cortexkit_restore::answer::HereNow::from_all("automations", ids, None) else {
+            return Ok(restore_here_refusal("here_unreadable"));
+        };
+        json!({"here_now":[row]})
+    };
+    // The wire reply body for `restore.here` is the bare object (no
+    // `{"result":...}` envelope); its complete line adds a newline byte.
+    let encoded = serde_json::to_vec(&reply)
+        .map_err(|_| OpError::new("internal", "restore.here could not encode its reply"))?;
+    if encoded.len() + 1 > RESTORE_HERE_MAX_LINE_BYTES {
+        return Ok(restore_here_refusal("here_too_large"));
+    }
+    Ok(reply)
+}
+
 fn restore_here_refusal(code: &str) -> Value {
     json!({"here_now":[],"refused":{"code":code}})
 }
@@ -4515,6 +4519,37 @@ mod flow_list_tests {
 mod restore_here_failure_tests {
     use super::*;
     use basal_core::restore_inventory::RestoreInventoryError;
+
+    #[test]
+    fn complete_reply_including_newline_fits_exactly_or_refuses() {
+        // Escaping quotes in JSON can reach the line limit even with every
+        // individual id below the restore protocol's 200-byte maximum.
+        let mut exact: Vec<_> = (0..200).map(|i| format!("flow_{i:03}")).collect();
+        let line_len = |ids: &[String]| {
+            serde_json::to_vec(
+                &serde_json::json!({"here_now":[{"what":"automations","count":ids.len(),"ids":ids}]}),
+            )
+            .unwrap()
+            .len()
+                + 1
+        };
+        let mut pad = 65_536 - line_len(&exact);
+        for id in &mut exact {
+            let quotes = (pad / 2).min(180);
+            id.push_str(&"\"".repeat(quotes));
+            pad -= quotes * 2;
+        }
+        exact[0].push_str(&"x".repeat(pad));
+        assert_eq!(line_len(&exact), 65_536);
+        let reply = super::restore_here_rows(exact.clone()).unwrap();
+        cortexkit_restore::run::HereReply::from_value(reply.clone()).unwrap();
+        assert_eq!(serde_json::to_vec(&reply).unwrap().len() + 1, 65_536);
+        exact[2].push('x');
+        assert_eq!(
+            super::restore_here_rows(exact).unwrap(),
+            serde_json::json!({"here_now":[],"refused":{"code":"here_too_large"}})
+        );
+    }
 
     fn with_code(error: rusqlite::Error, new_code: rusqlite::ErrorCode) -> rusqlite::Error {
         match error {

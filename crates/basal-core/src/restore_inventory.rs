@@ -6,26 +6,28 @@
 //! makes no service lookups, so an offline command can use it on a stopped
 //! store and the running module can use it through its store's read lock.
 
-use std::collections::BTreeSet;
 use std::fmt;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row};
+use sha2::{Digest, Sha256};
 
 use crate::decisions;
 
 /// What a restore of this computer's automation store would put at risk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreLossInventory {
-    /// Sorted, deduplicated flow ids of current local automations owned by no
-    /// Fonso (`operator` or a `local:...` author). Never truncated here.
-    pub ownerless_flow_ids: Vec<String>,
-    /// Sorted, deduplicated Fonso ids owning at least one current local
-    /// automation. This says nothing about which computer made a Fonso or
-    /// where it lives now: an offline caller checks these ids against the
-    /// confirmed plan held by SUBC (the service driving the restore). Never
-    /// truncated here.
-    pub fonso_owner_ids: BTreeSet<String>,
+    /// Opaque ids of all current local automations, sorted and never truncated.
+    pub ids: Vec<String>,
+}
+
+// Flow ids can contain private project names. Keep this domain fixed: the
+// service compares the running module's answer with a later offline check.
+fn restore_id(flow_id: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"basal/restore/automation/v1\0");
+    digest.update(flow_id.as_bytes());
+    format!("{:x}", digest.finalize())
 }
 
 /// Why [`read_restore_loss_inventory`] could not return an inventory.
@@ -79,8 +81,9 @@ fn owner_column(row: &Row<'_>, index: usize) -> Result<Option<String>, RestoreIn
     }
 }
 
-/// Reads current local automations and divides them into ownerless flow ids
-/// and the Fonso ids that own the rest.
+/// Reads every current local automation. A list of lost Fonsos alone would
+/// miss local copies owned by archived Fonsos and can't prove a subset when
+/// the service shows only the first 200 ids.
 ///
 /// Current records are `flows` rows that are not removed, not move-away
 /// tombstones, not held as moved to another computer, not retired (on the flow
@@ -132,8 +135,7 @@ pub fn read_restore_loss_inventory(
     let mut retired =
         conn.prepare("SELECT 1 FROM retired_agent_confirmations WHERE agent_id=?1")?;
 
-    let mut ownerless_flow_ids = Vec::new();
-    let mut fonso_owner_ids = BTreeSet::new();
+    let mut ids = Vec::new();
 
     while let Some(row) = rows.next()? {
         let flow_id: String = row.get(0)?;
@@ -186,19 +188,11 @@ pub fn read_restore_loss_inventory(
             continue;
         }
 
-        if is_fonso {
-            fonso_owner_ids.insert(owner);
-        } else {
-            ownerless_flow_ids.push(flow_id);
-        }
+        ids.push(restore_id(&flow_id));
     }
 
-    ownerless_flow_ids.sort();
-    ownerless_flow_ids.dedup();
-    Ok(RestoreLossInventory {
-        ownerless_flow_ids,
-        fonso_owner_ids,
-    })
+    ids.sort_unstable();
+    Ok(RestoreLossInventory { ids })
 }
 
 #[cfg(test)]
@@ -208,6 +202,12 @@ mod tests {
     use rusqlite::{Transaction, params};
 
     const NOW: i64 = 50_000;
+
+    fn expected(flows: &[&str]) -> Vec<String> {
+        let mut ids: Vec<_> = flows.iter().map(|id| restore_id(id)).collect();
+        ids.sort_unstable();
+        ids
+    }
 
     struct Fixture {
         store: Option<Store>,
@@ -379,20 +379,17 @@ mod tests {
         let inventory = f.read(NOW).unwrap();
         assert_eq!(f.store().write_transactions_for_test(), writes_before);
         assert_eq!(
-            inventory.ownerless_flow_ids,
-            [
+            inventory.ids,
+            expected(&[
+                "fonso-a-disabled",
+                "fonso-b-enabled",
+                "fonso-c-pending",
+                "fonso-d-moved-in",
                 "local-approved",
                 "local-pending-no-card",
                 "op-approved",
-                "op-pending"
-            ]
-        );
-        assert_eq!(
-            inventory.fonso_owner_ids,
-            ["agent_a", "agent_b", "agent_c", "agent_d"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>()
+                "op-pending",
+            ])
         );
     }
 
@@ -503,18 +500,14 @@ mod tests {
         });
 
         let inventory = f.read(NOW).unwrap();
-        assert_eq!(inventory.ownerless_flow_ids, Vec::<String>::new());
         assert_eq!(
-            inventory.fonso_owner_ids,
-            [
-                "agent_archived",
-                "agent_frozen",
-                "agent_live",
-                "agent_live_after"
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>()
+            inventory.ids,
+            expected(&[
+                "archived-hold",
+                "frozen-hold",
+                "instance-live",
+                "rehomed-after-retirement",
+            ])
         );
     }
 
@@ -550,10 +543,9 @@ mod tests {
             card(tx, "fonso-fallback-pending", 2, "agent_pending", "pending");
         });
         let inventory = f.read(NOW).unwrap();
-        assert_eq!(inventory.ownerless_flow_ids, ["fallback-pending"]);
         assert_eq!(
-            inventory.fonso_owner_ids,
-            ["agent_pending".to_owned()].into_iter().collect()
+            inventory.ids,
+            expected(&["fallback-pending", "fonso-fallback-pending"])
         );
 
         let ambiguous_authors = Fixture::new("ambiguous-authors");
@@ -645,10 +637,10 @@ mod tests {
         let changes_before = conn.total_changes();
         let inventory = read_restore_loss_inventory(&conn, NOW).unwrap();
         assert_eq!(conn.total_changes(), changes_before);
-        assert_eq!(inventory.ownerless_flow_ids.len(), 1005);
-        assert_eq!(inventory.ownerless_flow_ids[0], "flow_0000");
-        assert_eq!(inventory.ownerless_flow_ids[1004], "flow_1004");
-        assert!(inventory.fonso_owner_ids.is_empty());
+        assert_eq!(inventory.ids.len(), 1005);
+        assert!(inventory.ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(inventory.ids.contains(&restore_id("flow_0000")));
+        assert!(inventory.ids.contains(&restore_id("flow_1004")));
         drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
     }

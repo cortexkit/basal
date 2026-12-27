@@ -27,6 +27,19 @@ use tokio::net::{TcpListener, TcpStream};
 const FONSO_A: &str = "agent_00000000000000a1";
 const FONSO_B: &str = "agent_00000000000000b2";
 
+fn opaque_ids(names: &[&str]) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    let mut ids: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let bytes = format!("basal/restore/automation/v1\0{name}");
+            format!("{:x}", Sha256::digest(bytes))
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 fn seed_approved(tx: &Transaction<'_>, id: &str, owner: &str) {
     tx.execute(
         "INSERT INTO flows(flow_id,owner,state,approved_version,created_at)
@@ -90,8 +103,8 @@ fn manifest_and_docs_declare_a_local_query_only() {
     for key in [
         "here_unreadable",
         "here_too_large",
-        "ownerless_flow_ids",
-        "fonso_owner_ids",
+        "ids_sha256",
+        "basal/restore/automation/v1",
     ] {
         assert!(docs.contains(key), "docs/ops.md omits {key}");
     }
@@ -131,10 +144,15 @@ fn module_dispatch_handles_empty_pending_fonso_and_refuses_other_callers() {
         .unwrap();
 
     let reply = call_local(json!({})).unwrap();
+    let ids = opaque_ids(&[
+        "flow-local-pending",
+        "flow-op-approved",
+        "flow-fonso-approved",
+        "flow-fonso-pending",
+    ]);
     assert_eq!(
         reply,
-        json!({"here_now":[{"what":"automations","count":2,
-            "ids":["flow-local-pending","flow-op-approved"]}]})
+        json!({"here_now":[{"what":"automations","count":4,"ids":ids}]})
     );
 
     let now = f.module.rt.config().clock.now_ms();
@@ -149,12 +167,7 @@ fn module_dispatch_handles_empty_pending_fonso_and_refuses_other_callers() {
         })
         .unwrap()
         .unwrap();
-    assert_eq!(
-        full.ownerless_flow_ids,
-        ["flow-local-pending", "flow-op-approved"]
-    );
-    assert!(full.fonso_owner_ids.contains("SYNAPSE"));
-    assert!(full.fonso_owner_ids.contains(FONSO_A));
+    assert_eq!(full.ids, ids);
 
     for params in [
         Value::Null,
@@ -191,7 +204,7 @@ fn module_dispatch_handles_empty_pending_fonso_and_refuses_other_callers() {
 }
 
 #[test]
-fn oversized_and_byte_boundary_refusals_never_truncate() {
+fn large_rows_commit_to_all_ids_and_oversized_replies_are_refused() {
     let f = common::fixture("restore-here-too-many", common::Options::default());
     f.module
         .rt
@@ -213,7 +226,18 @@ fn oversized_and_byte_boundary_refusals_never_truncate() {
         .handle(&Caller::Local, "restore.here", json!({}))
         .unwrap();
     assert_eq!(ok["here_now"][0]["count"], 1000);
-    assert_eq!(ok["here_now"][0]["ids"].as_array().unwrap().len(), 1000);
+    let row = &ok["here_now"][0];
+    assert_eq!(row["ids"].as_array().unwrap().len(), 200);
+    // Computed with Python's hashlib, independently of the Rust writer.
+    assert_eq!(
+        row["ids"][199],
+        "2f2a6e40019d7f0e863daab53a8c3631d49bda9fb2fce1dea626d6ddda625f53"
+    );
+    assert_eq!(
+        row["ids_sha256"],
+        "70f3ba4b18922d674e5c48c71cefaf121aa0ec6a05522e955a721a852fd9de47"
+    );
+    cortexkit_restore::run::HereReply::from_value(ok.clone()).unwrap();
     let line_bytes = serde_json::to_vec(&ok).unwrap().len() + 1;
     assert!(line_bytes <= 65_536, "1000 short ids fit: {line_bytes}");
 
@@ -237,70 +261,6 @@ fn oversized_and_byte_boundary_refusals_never_truncate() {
         refused,
         json!({"here_now":[],"refused":{"code":"here_too_large"}})
     );
-
-    let b = common::fixture("restore-here-byte-limit", common::Options::default());
-    let base = [
-        "flow_a".to_owned(),
-        "flow_b".to_owned(),
-        "flow_c".to_owned(),
-    ];
-    let line_len = |ids: &[String; 3]| {
-        serde_json::to_vec(&json!({"here_now":[{"what":"automations","count":3,"ids":ids}]}))
-            .unwrap()
-            .len()
-            + 1
-    };
-    let pad = 65_536 - line_len(&base);
-    let exact = [
-        base[0].clone(),
-        base[1].clone(),
-        format!("{}{}", base[2], "x".repeat(pad)),
-    ];
-    assert_eq!(line_len(&exact), 65_536);
-    b.module
-        .rt
-        .store()
-        .write(|tx| {
-            for id in &exact {
-                tx.execute(
-                    "INSERT INTO flows(flow_id,owner,approved_version,created_at)
-                     VALUES (?1,'operator',1,1)",
-                    [id],
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    let exact_reply = b
-        .module
-        .handle(&Caller::Local, "restore.here", json!({}))
-        .unwrap();
-    assert_eq!(exact_reply["here_now"][0]["count"], 3);
-    assert_eq!(
-        serde_json::to_vec(&exact_reply).unwrap().len() + 1,
-        65_536,
-        "complete line including newline fits exactly"
-    );
-
-    b.module
-        .rt
-        .store()
-        .write(|tx| {
-            tx.execute(
-                "UPDATE flows SET flow_id=?1 WHERE flow_id=?2",
-                rusqlite::params![format!("{}x", exact[2]), exact[2]],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    let over = b
-        .module
-        .handle(&Caller::Local, "restore.here", json!({}))
-        .unwrap();
-    assert_eq!(
-        over,
-        json!({"here_now":[],"refused":{"code":"here_too_large"}})
-    );
 }
 
 #[test]
@@ -320,7 +280,9 @@ fn ownership_indeterminate_and_store_errors_stay_separate_and_recover() {
         .unwrap();
     assert_eq!(
         baseline,
-        json!({"here_now":[{"what":"automations","count":1,"ids":["flow-good"]}]})
+        json!({"here_now":[{"what":"automations","count":1,"ids":[
+            "cf175f20a5159ae335e05945b67c3dcfd529f72fedb106a89deadaeab76ca793"
+        ]}]})
     );
 
     f.module
@@ -512,7 +474,9 @@ fn replies_and_logs_never_disclose_fonso_or_flow_details() {
     assert_eq!(ok, recovered);
     assert_eq!(
         ok,
-        json!({"here_now":[{"what":"automations","count":1,"ids":["flow_ownerless_visible"]}]})
+        json!({"here_now":[{"what":"automations","count":3,"ids":opaque_ids(&[
+            "flow_ownerless_visible", "flow_fonso_hidden_marker77", "flow_fonso_pending_hidden"
+        ])}]})
     );
     assert_eq!(
         indeterminate,
@@ -567,9 +531,7 @@ fn replies_and_logs_never_disclose_fonso_or_flow_details() {
         "ParamValueMarker77",
         "flow_ownerless_visible",
     ] {
-        if secret != "flow_ownerless_visible" {
-            assert!(!replies.contains(secret), "reply leaked {secret}");
-        }
+        assert!(!replies.contains(secret), "reply leaked {secret}");
         assert!(!captured_logs.contains(secret), "logs leaked {secret}");
     }
 }
@@ -893,7 +855,9 @@ async fn wire_replies_are_bare_objects_and_route_stamps_gate_access() {
             assert_eq!(ty, FrameType::Response, "{value}");
             assert_eq!(
                 value,
-                json!({"here_now":[{"what":"automations","count":1,"ids":["flow-route-ownerless"]}]})
+                json!({"here_now":[{"what":"automations","count":2,"ids":opaque_ids(&[
+                    "flow-route-fonso", "flow-route-ownerless"
+                ])}]})
             );
             assert!(value.get("result").is_none());
             assert!(raw_len < 65_536);
@@ -902,7 +866,7 @@ async fn wire_replies_are_bare_objects_and_route_stamps_gate_access() {
             store
                 .write(|tx| {
                     tx.execute(
-                        "UPDATE flows SET removed=1,removed_by='operator' WHERE flow_id='flow-route-ownerless'",
+                        "UPDATE flows SET removed=1,removed_by='operator' WHERE flow_id IN ('flow-route-ownerless','flow-route-fonso')",
                         [],
                     )?;
                     Ok(())
@@ -914,7 +878,7 @@ async fn wire_replies_are_bare_objects_and_route_stamps_gate_access() {
             store
                 .write(|tx| {
                     tx.execute(
-                        "UPDATE flows SET removed=0,removed_by=NULL WHERE flow_id='flow-route-ownerless'",
+                        "UPDATE flows SET removed=0,removed_by=NULL WHERE flow_id IN ('flow-route-ownerless','flow-route-fonso')",
                         [],
                     )?;
                     Ok(())

@@ -129,20 +129,24 @@ of `Caller::Local` changes for other operations.
 
 The reply body on the wire is the bare JSON object itself, **not** wrapped in a
 `{"result":…}` envelope; every other management operation keeps its existing
-`{"result":…}` wrapper. When ownerless automations exist:
+`{"result":…}` wrapper. When local automations exist, the reply has this shape
+(ids shortened here):
 
 ```json
 {"here_now":[{"what":"automations","count":2,"ids":["flow-a","flow-b"]}]}
 ```
 
-`ids` holds only current local `flow_id` values of automations that belong to
-no Fonso: flows whose authority owner (`flows.owner`, otherwise the single
-author of their versions in `agent_move_flow_agents`) is `operator` or a
-`local:…` author. Owners are checked against unresolved pending installs too,
-so a pending version by another author is never treated as operator/local. A
-current flow with missing or conflicting owner evidence fails closed instead of
-being guessed ownerless. `count` always equals `ids.len()`, `ids` is sorted
-lexicographically and deduplicated, and `what` is always `"automations"`.
+`count` includes every current local automation, including each Fonso's own
+copies. The list of Fonsos alone would not cover every automation, for example
+one belonging to an archived Fonso. Missing or conflicting owner evidence
+refuses the query because the owner determines whether a copy is still local.
+
+Each id is the lowercase hexadecimal SHA-256 of the UTF-8 bytes of
+`basal/restore/automation/v1`, one zero byte, then the UTF-8 bytes of `flow_id`.
+The running and offline readers use the same ids. They sort by byte value and
+report at most the first 200. For more than 200, `count` still covers the full
+set and `ids_sha256` is the lowercase hexadecimal SHA-256 of all sorted ids,
+each followed by a line feed. A change outside the first 200 changes the digest.
 
 Included are current enabled, disabled and pending/unapproved automations (a
 flow row created by an install whose approval is still pending counts, and a
@@ -176,7 +180,7 @@ lists or guessed answers:
   unresolved pending installs). An indeterminate owner is never guessed to be
   ownerless, and this refusal never authorizes replacement.
 - `{"here_now":[],"refused":{"code":"here_too_large"}}` (also a bare success
-  body) when there are more than 1000 ownerless ids or the complete encoded
+  body) when there are more than 1000 local automations or the complete encoded
   management line would exceed 64 KiB (65,536 bytes), counting the bare reply
   object's encoded bytes plus the trailing newline byte. The limit is
   inclusive; a reply of exactly 65,536 bytes including that newline is allowed.
@@ -192,10 +196,10 @@ All `{"here_now":…}` bodies are bare objects on the wire (no `{"result":…}`
 wrapper), including `here_unreadable`, `here_too_large` and
 `{"what":"unreadable"}`. `store_failure`, `invalid_params` and `not_permitted`
 are standard error frames.
-Results are never truncated or paged, and refusals never carry partial `ids`.
+Refusals never carry partial `ids`.
 The reply contains no automation names or titles, notes, parameters, paths,
-actions, authors, scripts, run data or Fonso ids (neither owner Fonso ids nor
-ids of Fonso-owned flows), and `restore.here` logs nothing of its own. It only
+actions, authors, scripts, run data, Fonso ids or raw flow ids.
+`restore.here` logs nothing of its own. It only
 reads basal's SQLite store and makes no service lookups or writes.
 
 For the later offline command (run with the service stopped and an open
@@ -204,18 +208,14 @@ For the later offline command (run with the service stopped and an open
 ```rust
 basal_core::restore_inventory::read_restore_loss_inventory(conn: &Connection, now_ms: i64)
     -> Result<RestoreLossInventory, RestoreInventoryError>
-// RestoreLossInventory { ownerless_flow_ids: Vec<String>, fonso_owner_ids: BTreeSet<String> }
+// RestoreLossInventory { ids: Vec<String> }
 // RestoreInventoryError::Sqlite(rusqlite::Error) | RestoreInventoryError::IndeterminateOwnership
 ```
 
-Both fields are sorted/deduplicated and never truncated by this function;
-`now_ms` is the caller's clock reading. `fonso_owner_ids` is the set of distinct
-Fonso owner ids of the counted local automations. It is only a candidate set for
-review: basal's store cannot prove which computer made a Fonso or where that
-Fonso lives now, so the offline caller must verify ownership and coverage
-against the confirmed plan held by SUBC (the service driving the restore,
-whose `ck` command-line client issues `restore.here`) separately.
-`fonso_owner_ids` is never returned by `restore.here`.
+The function returns the full sorted set. The offline check uses it to
+compare losses with the confirmed plan, without the online 1000-id limit.
+`now_ms` is the caller's clock reading.
+
 
 ## flow tool
 
