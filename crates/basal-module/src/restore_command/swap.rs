@@ -90,6 +90,25 @@ async fn place_with(
     inventory_scratch: &Path,
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
 ) -> Result<Counts, RestoreError> {
+    place_observed(
+        locked,
+        call,
+        staged,
+        inventory_scratch,
+        read,
+        &mut disk::unobserved,
+    )
+    .await
+}
+
+async fn place_observed(
+    locked: &LockedStep,
+    call: &Call,
+    staged: &StagedRestore,
+    inventory_scratch: &Path,
+    read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+    observer: &mut impl disk::Observe,
+) -> Result<Counts, RestoreError> {
     let step = locked.checked_step();
     let paths = PlacePaths::checked(step, call)?;
     if staged.verified_handoff().checked_step() != step
@@ -131,19 +150,20 @@ async fn place_with(
     locked.check_local_loss(now, inventory_scratch)?;
 
     // Staging synced the pair and its folder, not the folder's own entry.
-    disk::sync_parent(&paths.stage).map_err(before_disk)?;
+    disk::sync_parent(&paths.stage, observer).map_err(before_disk)?;
     let bytes = record_bytes(&intent).map_err(before_disk)?;
     locked
         .recheck_with(call, read)
         .await
         .map_err(|_| run_unknown())?;
-    let temporary = write_record_temporary(paths.undo, INTENT, &bytes).map_err(before_disk)?;
+    let temporary =
+        write_record_temporary(paths.undo, INTENT, &bytes, observer).map_err(before_disk)?;
     // From the first publication attempt on, even a disk failure can mean
     // that a new name is visible. Never report that the old data is unchanged.
-    disk::publish(&temporary, &paths.undo.join(INTENT)).map_err(|_| swap_failed())?;
+    disk::publish(&temporary, &paths.undo.join(INTENT), observer).map_err(|_| swap_failed())?;
 
     let ready = paths.undo.join(READY);
-    disk::move_directory(&paths.stage, &ready).map_err(|_| swap_failed())?;
+    disk::move_directory(&paths.stage, &ready, observer).map_err(|_| swap_failed())?;
     intent.check_pair(&ready).map_err(|_| swap_failed())?;
     locked
         .recheck_with(call, read)
@@ -153,9 +173,10 @@ async fn place_with(
         return Err(swap_unknown());
     }
     if intent.original_present {
-        disk::move_directory(paths.data, &paths.undo.join(ORIGINAL)).map_err(|_| swap_failed())?;
+        disk::move_directory(paths.data, &paths.undo.join(ORIGINAL), observer)
+            .map_err(|_| swap_failed())?;
     }
-    disk::move_directory(&ready, paths.data).map_err(|_| swap_failed())?;
+    disk::move_directory(&ready, paths.data, observer).map_err(|_| swap_failed())?;
     intent.check_pair(paths.data).map_err(|_| swap_failed())?;
 
     let receipt = record_bytes(&Installed {
@@ -167,9 +188,9 @@ async fn place_with(
         .recheck_with(call, read)
         .await
         .map_err(|_| swap_unknown())?;
-    let temporary =
-        write_record_temporary(paths.undo, INSTALLED, &receipt).map_err(|_| swap_failed())?;
-    disk::publish(&temporary, &paths.undo.join(INSTALLED)).map_err(|_| swap_failed())?;
+    let temporary = write_record_temporary(paths.undo, INSTALLED, &receipt, observer)
+        .map_err(|_| swap_failed())?;
+    disk::publish(&temporary, &paths.undo.join(INSTALLED), observer).map_err(|_| swap_failed())?;
     Ok(intent.counts)
 }
 
@@ -291,9 +312,14 @@ fn record_bytes(record: &impl Serialize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write_record_temporary(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+fn write_record_temporary(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    observer: &mut impl disk::Observe,
+) -> io::Result<PathBuf> {
     let (temporary, file) = create_record_temporary(dir, name, 0)?;
-    sync_record_temporary(file, bytes)?;
+    sync_record_temporary(file, &temporary, bytes, observer)?;
     Ok(temporary)
 }
 
@@ -307,12 +333,19 @@ fn create_record_temporary(dir: &Path, name: &str, attempt: u64) -> io::Result<(
     Ok((temporary, file))
 }
 
-fn sync_record_temporary(mut file: File, bytes: &[u8]) -> io::Result<()> {
+fn sync_record_temporary(
+    mut file: File,
+    temporary: &Path,
+    bytes: &[u8],
+    observer: &mut impl disk::Observe,
+) -> io::Result<()> {
     if file_location(&file)?.1 != 1 {
         return Err(ErrorKind::InvalidData.into());
     }
     file.write_all(bytes)?;
-    file.sync_all()
+    disk::observe(observer, disk::Operation::SyncFile, temporary, || {
+        file.sync_all()
+    })
 }
 
 fn before_disk(error: io::Error) -> RestoreError {

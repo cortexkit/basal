@@ -15,6 +15,8 @@ use super::super::test_support::{
 use super::*;
 use crate::restore_lock::RestoreLock;
 
+#[path = "swap_interruption_tests.rs"]
+mod interruption_tests;
 #[path = "swap_undo_tests.rs"]
 mod undo_tests;
 
@@ -644,21 +646,24 @@ fn rename_primitive_exclusively_moves_whole_directories_and_records() {
     let to = private_dir(other_parent.join("to $ # café"));
     fs::write(from.join("private file"), PRIVATE_NOTE).unwrap();
     let before = snapshot(&from);
-    assert!(disk::move_directory(&from, &to).is_err());
+    assert!(disk::move_directory(&from, &to, &mut disk::unobserved).is_err());
     assert_eq!(snapshot(&from), before);
     assert_eq!(snapshot(&to).len(), 1);
     fs::remove_dir(&to).unwrap();
-    disk::move_directory(&from, &to).unwrap();
+    disk::move_directory(&from, &to, &mut disk::unobserved).unwrap();
     assert!(!from.exists());
     assert_eq!(snapshot(&to), before);
 
-    let temporary = write_record_temporary(root.path(), INTENT, b"new proof").unwrap();
+    let temporary =
+        write_record_temporary(root.path(), INTENT, b"new proof", &mut disk::unobserved).unwrap();
     let intent = root.path().join(INTENT);
     fs::write(&intent, b"old proof").unwrap();
-    assert!(disk::publish(&temporary, &intent).is_err());
+    assert!(disk::publish(&temporary, &intent, &mut disk::unobserved).is_err());
     assert_eq!(fs::read(&intent).unwrap(), b"old proof");
     assert_eq!(fs::read(&temporary).unwrap(), b"new proof");
-    assert!(write_record_temporary(root.path(), INTENT, b"other bytes").is_err());
+    let duplicate =
+        write_record_temporary(root.path(), INTENT, b"other bytes", &mut disk::unobserved);
+    assert!(duplicate.is_err());
     assert_eq!(fs::read(&temporary).unwrap(), b"new proof");
 }
 
@@ -705,7 +710,7 @@ async fn fresh_place_never_follows_a_directory_link_even_with_a_trailing_separat
         link.display(),
         std::path::MAIN_SEPARATOR_STR
     ));
-    assert!(disk::move_directory(&trailing_link, &destination).is_err());
+    assert!(disk::move_directory(&trailing_link, &destination, &mut disk::unobserved).is_err());
     assert!(!destination.exists());
     assert_eq!(snapshot(&untouched), before);
     remove_directory_link(&link);
