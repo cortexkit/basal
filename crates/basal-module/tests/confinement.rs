@@ -109,6 +109,7 @@ fn a_worker_that_refuses_to_start_names_its_reason() {
         ),
         "{error}"
     );
+    assert!(error.contains("exit status: 70"), "{error}");
     std::fs::remove_dir_all(dir).expect("remove fixture");
 }
 
