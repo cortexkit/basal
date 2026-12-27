@@ -79,7 +79,7 @@ fn codemode_handler_attests_via_real_sdk_and_replaces_the_describe_connection() 
         .build()
         .unwrap();
     let dir = common::scratch("codemode-sdk-scope");
-    let store_path = dir.join("basal.db");
+    let store_path = dir.join("data/basal.db");
     let connection = ScopeConnection::default();
     let host_connection = connection.clone();
     let descriptions = Arc::new(Mutex::new(Vec::<Value>::new()));

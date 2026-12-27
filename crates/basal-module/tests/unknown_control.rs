@@ -110,7 +110,7 @@ async fn unknown_control_field_is_refused_and_the_following_health_check_is_answ
         storage_namespace: "core".into(),
         isolation: cortexkit_store_types::Isolation::Module,
         backend: cortexkit_store_types::StorageBackend::Sqlite {
-            path: temp.0.join("store.db").to_string_lossy().into_owned(),
+            path: temp.0.join("data/store.db").to_string_lossy().into_owned(),
         },
     };
 

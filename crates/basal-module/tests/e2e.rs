@@ -417,7 +417,7 @@ mod privacy {
                 storage_namespace: "core".into(),
                 isolation: cortexkit_store_types::Isolation::Module,
                 backend: cortexkit_store_types::StorageBackend::Sqlite {
-                    path: dir.0.join("store.db").to_string_lossy().into_owned(),
+                    path: dir.0.join("data/store.db").to_string_lossy().into_owned(),
                 },
             };
             let ack = Frame::build(

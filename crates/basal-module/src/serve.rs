@@ -2706,8 +2706,9 @@ mod startup_tests {
     #[tokio::test]
     async fn held_startup_serves_without_recovering_copied_work() {
         let dir = basal_testkit::harness::scratch("serve-held-start");
-        let config = startup_config(dir.join("store.db"));
-        let store = backup_store(&config, &dir);
+        let data = dir.join("data");
+        let config = startup_config(data.join("store.db"));
+        let store = backup_store(&config, &data);
         seed_startup_work(&store, true);
         prepare_restore(&store);
         let original_id = store.store_id().to_owned();
@@ -2793,7 +2794,7 @@ mod startup_tests {
                 calls.iter().all(|call| *call == "bus credential"),
                 "unexpected startup traffic: {calls:?}"
             );
-            assert!(!dir.join("run-log").exists());
+            assert!(!data.join("run-log").exists());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3048,7 +3049,7 @@ mod startup_tests {
             }),
         )
         .with_event_reader(transport);
-        start(dir.join("store.db"), Some("local".into()), &handler);
+        start(dir.join("data/store.db"), Some("local".into()), &handler);
         let first = tokio::time::timeout(Duration::from_secs(5), read.recv()).await;
         let first_sync = tokio::time::timeout(Duration::from_secs(5), sync.recv()).await;
         handler.shutdown().await;
