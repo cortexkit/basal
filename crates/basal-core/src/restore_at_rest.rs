@@ -25,6 +25,7 @@
 pub(crate) mod binding;
 mod interrupted;
 mod positions;
+mod programs;
 pub mod review;
 mod serving;
 mod stopped;
@@ -33,6 +34,8 @@ mod stopped;
 mod barriers;
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+pub(crate) mod programs_tests;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]
@@ -43,6 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
+use self::binding::Evidence;
 use crate::{CoreError, Result, Store};
 
 pub(crate) use binding::load_binding;
@@ -155,20 +159,20 @@ pub fn prepare(store: &Store, inputs: Inputs<'_>) -> Result<Summary> {
     // A repeat needs only a read, not even an empty write transaction.
     if let Some(summary) = store.read(|conn| {
         let tx = conn.unchecked_transaction()?;
-        let summary = load_binding(&tx)?.map(|binding| binding.summary);
+        let summary = load_binding(&tx)?.repeat(inputs)?.cloned();
         tx.commit()?;
         Ok(summary)
-    })? && is_repeat(&summary, inputs)?
-    {
+    })? {
         store.cache_restore_summary(&summary);
         return Ok(summary);
     }
     store.write_after_commit(
         |tx| {
             // Check the binding again in the snapshot used for carry-forward.
-            match load_binding(tx)?.map(|binding| binding.summary) {
-                Some(summary) if is_repeat(&summary, inputs)? => Ok(summary),
-                earlier => prepare_in_tx(tx, inputs, earlier),
+            let evidence = load_binding(tx)?;
+            match evidence.repeat(inputs)? {
+                Some(summary) => Ok(summary.clone()),
+                None => prepare_in_tx(tx, inputs, evidence),
             }
         },
         |summary| store.cache_restore_summary(summary),
@@ -195,28 +199,46 @@ impl Summary {
     }
 }
 
-fn is_repeat(summary: &Summary, inputs: Inputs<'_>) -> Result<bool> {
-    if summary.run_id != inputs.run_id {
-        return Ok(false);
+impl Evidence {
+    fn repeat(&self, inputs: Inputs<'_>) -> Result<Option<&Summary>> {
+        match self {
+            Self::Released(record) if record.run_id == inputs.run_id => Err(CoreError::Invalid(
+                "restore run id was already released".into(),
+            )),
+            Self::Held(binding) if binding.summary.run_id == inputs.run_id => {
+                if binding.summary.inputs() != inputs {
+                    return Err(CoreError::Invalid(
+                        "restore run id was already used with different inputs".into(),
+                    ));
+                }
+                Ok(Some(&binding.summary))
+            }
+            _ => Ok(None),
+        }
     }
-    if summary.inputs() != inputs {
-        return Err(CoreError::Invalid(
-            "restore run id was already used with different inputs".into(),
-        ));
-    }
-    Ok(true)
 }
 
-fn prepare_in_tx(
-    tx: &Transaction<'_>,
-    inputs: Inputs<'_>,
-    earlier: Option<Summary>,
-) -> Result<Summary> {
+fn prepare_in_tx(tx: &Transaction<'_>, inputs: Inputs<'_>, evidence: Evidence) -> Result<Summary> {
+    let (earlier, released_floors) = match evidence {
+        Evidence::Pristine => (None, None),
+        Evidence::Held(binding) => (Some(binding.summary), None),
+        Evidence::Released(record) => (
+            None,
+            Some(OldRowsThrough {
+                codemode_late_results: record.codemode_late_results,
+                ..OldRowsThrough::default()
+            }),
+        ),
+    };
     let restored_at_ms = inputs.restored_at_ms;
     let classified = stopped::classify_reminders(tx, restored_at_ms)?;
     let flows = PausedFlows::read(tx)?;
-    let old_rows_through = positions::reserve(tx, earlier.as_ref().map(|s| &s.old_rows_through))?;
-    let (restored_programs_count, restored_programs_digest) = binding::exclude_programs(tx)?;
+    let prior_floors = earlier
+        .as_ref()
+        .map(|s| &s.old_rows_through)
+        .or(released_floors.as_ref());
+    let old_rows_through = positions::reserve(tx, prior_floors)?;
+    let (restored_programs_count, restored_programs_digest) = programs::exclude_programs(tx)?;
     let replacement_checks_pending = !inputs.this_computer
         || earlier
             .as_ref()

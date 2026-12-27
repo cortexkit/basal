@@ -97,6 +97,52 @@ impl Fixture {
         Arc::new(store)
     }
 
+    fn simulate_release_and_reopen(&self) -> Arc<Store> {
+        let held = self.serving();
+        let id = held.store_id().to_owned();
+        held.write(|tx| {
+            let key = "restore.program_exclusions";
+            let text: String =
+                tx.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))?;
+            let mut record: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(record["disposition"]["identity"]["store_id"], id);
+            record["disposition"] = json!({"state":"released", "store_id":id});
+            let body = json!([
+                record["version"],
+                record["run_id"],
+                record["disposition"],
+                record["restored_programs_count"],
+                record["restored_programs_digest"],
+                record["codemode_late_results"],
+            ]);
+            let mut checksum = blake3::Hasher::new();
+            checksum.update(b"basal.restore.program_exclusions.v1\0");
+            checksum.update(body.to_string().as_bytes());
+            record["checksum"] = json!(checksum.finalize().to_hex().to_string());
+            tx.execute(
+                "UPDATE meta SET value=?1 WHERE key=?2",
+                params![record.to_string(), key],
+            )?;
+            assert_eq!(
+                tx.execute(
+                    "DELETE FROM meta WHERE key IN
+                ('restore.at_rest','restore.local_initialization')",
+                    []
+                )?,
+                2
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(held.restore_hold(), RestoreHold::Held(_)));
+        drop(held);
+        let released =
+            Store::open_serving(self.root.join("store.db"), Durability::throwaway()).unwrap();
+        assert_eq!(released.store_id(), id);
+        assert!(matches!(released.restore_hold(), RestoreHold::Absent));
+        Arc::new(released)
+    }
+
     fn start(&self, store: Arc<Store>) -> Codemode {
         let mut pool = crate::pool::PoolConfig::new("missing", crate::process::WorkerLaunch::Plain);
         pool.warm_spares = 0;
@@ -446,4 +492,148 @@ fn held_reopen_recovers_only_local_programs_scopes_and_unpublished_replies() {
     again.stop().unwrap();
     assert_eq!(serving.write_transactions_for_test(), before);
     assert_eq!(f.core.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn released_chat_reads_local_results_but_never_copied_or_pruned_programs() {
+    let f = Fixture::new();
+    let staged = f.staged();
+    let copied = run_id("agent", "old-key");
+    let pruned = run_id("agent", "pruned-key");
+    let saved =
+        json!({"answer":"completed","result_retained":true,"result":"copied secret"}).to_string();
+    staged
+        .write(|tx| {
+            for (id, key) in [(&copied, "old-key"), (&pruned, "pruned-key")] {
+                seed_run(tx, id, false, Some("\"copied secret\""))?;
+                seed_carrier(tx, id, key, false, true, Some(&saved))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.prepare(staged);
+
+    let store = f.simulate_release_and_reopen();
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO codemode_tombstones(run_id,pruned_at) VALUES (?1,?2)",
+                params![pruned, NOW],
+            )?;
+            tx.execute("DELETE FROM codemode_runs WHERE run_id=?1", [&pruned])?;
+            seed_run(tx, "local", false, Some("42"))?;
+            seed_carrier(tx, "local", "local-key", false, true, None)
+        })
+        .unwrap();
+    let codemode = f.start(store.clone());
+    assert!(codemode.supervisor.held_retention_signal().is_none());
+    let broca = route(false);
+    let before = store.write_transactions_for_test();
+    for (id, key) in [(&copied, "old-key"), (&pruned, "pruned-key")] {
+        let refusal = codemode
+            .read_on_with_origin(&broca, &read_on(id))
+            .unwrap_err();
+        let InvocationRefusal::Restored(refusal) = refusal else {
+            panic!("expected a copied-program read refusal, got {refusal:?}");
+        };
+        assert_eq!(refusal.code, "run_not_found");
+        for cancelled in [false, true] {
+            let refusal = codemode
+                .begin_watched(
+                    &broca,
+                    &keyed(key),
+                    || cancelled,
+                    |_| panic!("a copied program entered admission"),
+                )
+                .err()
+                .unwrap();
+            let InvocationRefusal::Restored(refusal) = refusal else {
+                panic!("expected a copied-program refusal, got {refusal:?}");
+            };
+            assert_eq!(refusal.code, "unknown_run");
+        }
+        assert_eq!(
+            codemode.withdraw(&broca, &withdraw_key(key)).unwrap(),
+            json!({"answer":"completed","outcome":"unknown","result_retained":false})
+        );
+    }
+    assert_eq!(store.write_transactions_for_test(), before);
+    let reply = codemode.read_on(&broca, &read_on("local")).unwrap();
+    assert!(reply["content"][0]["text"].as_str().unwrap().contains("42"));
+    codemode.stop().unwrap();
+}
+
+#[test]
+fn released_chat_late_results_and_acknowledgements_exclude_the_copied_prefix() {
+    let f = Fixture::new();
+    let staged = f.staged();
+    let old_entry = json!({"call_key":"copied","result":"copied secret"}).to_string();
+    staged.write(|tx| {
+        tx.execute("INSERT INTO codemode_late_results(custodian,entry,event_id,settled_at)
+            VALUES ('reserved:broca',?1,'copied',?2)", params![old_entry, NOW])?;
+        tx.execute("INSERT INTO codemode_late_acks(custodian,through_seq) VALUES ('reserved:broca',40)", [])?;
+        Ok(())
+    }).unwrap();
+    f.prepare(staged);
+    let store = f.simulate_release_and_reopen();
+    let codemode = f.start(store.clone());
+    let broca = route(false);
+    let empty = codemode.late(&broca, json!({})).unwrap();
+    assert_eq!(empty["entries"], json!([]));
+    assert_eq!(empty["cursor"]["seq"], 0);
+    let copied_cursor = json!({"provider_incarnation":codemode.incarnation,"seq":40});
+    let before = store.write_transactions_for_test();
+    assert!(
+        codemode
+            .late(&broca, json!({"since":copied_cursor}))
+            .is_err()
+    );
+    assert!(
+        codemode
+            .ack(&broca, json!({"through":copied_cursor}))
+            .is_err()
+    );
+    assert_eq!(store.write_transactions_for_test(), before);
+
+    store
+        .write(|tx| {
+            seed_run(tx, "local", false, Some("42"))?;
+            seed_carrier(tx, "local", "local-key", false, false, None)
+        })
+        .unwrap();
+    codemode.publish_recovered().unwrap();
+    let page = codemode
+        .late(&broca, json!({"since":empty["cursor"]}))
+        .unwrap();
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["entries"][0]["call_key"], "local-key");
+    assert_eq!(page["cursor"]["seq"], 41);
+    let before = store.write_transactions_for_test();
+    assert_eq!(
+        codemode
+            .ack(&broca, json!({"through":copied_cursor}))
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(store.write_transactions_for_test(), before);
+    codemode
+        .ack(&broca, json!({"through":page["cursor"]}))
+        .unwrap();
+    store
+        .read(|conn| {
+            let left = conn
+                .prepare("SELECT seq,entry FROM codemode_late_results")?
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(left, [(1, old_entry)]);
+            let through: i64 = conn.query_row(
+                "SELECT through_seq FROM codemode_late_acks WHERE custodian='reserved:broca'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(through, 41);
+            Ok(())
+        })
+        .unwrap();
+    codemode.stop().unwrap();
 }

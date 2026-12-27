@@ -1065,10 +1065,9 @@ pub fn restored_tool_refusal(
     store: &Store,
     invocation: &ToolInvocation<'_>,
 ) -> Result<Option<Refusal>> {
-    if invocation.call_key.is_none() || matches!(store.restore_hold(), crate::RestoreHold::Absent) {
+    if invocation.call_key.is_none() || store.restored_program_floor()?.is_none() {
         return Ok(None);
     }
-    store::check_restore_binding(store)?;
     store.read(|conn| {
         let record = carrier_run(conn, invocation)?;
         Ok(copied_key(conn, invocation.run_id, record.as_deref())?.then(restored_run))

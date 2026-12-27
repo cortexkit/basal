@@ -92,7 +92,7 @@ fn copied_positions(conn: &Connection) -> Result<OldRowsThrough> {
 
 pub(super) fn check(conn: &Connection, floors: &OldRowsThrough) -> Result<()> {
     check_floor(conn, OUTBOX, floors.outbox)?;
-    check_floor(conn, LATE_RESULTS, floors.codemode_late_results)?;
+    check_late_floor(conn, floors.codemode_late_results)?;
     sqlite_position(
         "flow_version_event_outbox",
         floors.flow_version_event_outbox,
@@ -101,6 +101,10 @@ pub(super) fn check(conn: &Connection, floors: &OldRowsThrough) -> Result<()> {
         sqlite_position("template_event_outbox", floor)?;
     }
     Ok(())
+}
+
+pub(super) fn check_late_floor(conn: &Connection, floor: u64) -> Result<()> {
+    check_floor(conn, LATE_RESULTS, floor)
 }
 
 fn max_position(conn: &Connection, sql: &str) -> Result<u64> {

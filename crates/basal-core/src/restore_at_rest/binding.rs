@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use super::{MARKER_KEY, MARKER_VERSION, Summary, positions, validate};
+use super::{MARKER_KEY, MARKER_VERSION, Summary, positions, programs, validate};
 use crate::{CoreError, Result};
 
 const INITIALIZATION_KEY: &str = "restore.local_initialization";
@@ -9,6 +9,12 @@ const INITIALIZATION_KEY: &str = "restore.local_initialization";
 pub(crate) struct Binding {
     pub(crate) summary: Summary,
     pub(crate) initialization: LocalInitialization,
+}
+
+pub(crate) enum Evidence {
+    Pristine,
+    Held(Box<Binding>),
+    Released(programs::ProgramExclusions),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -26,20 +32,33 @@ pub(crate) enum InitializationState {
     Initialized { store_id: String },
 }
 
+impl Binding {
+    pub(crate) fn initialize(&mut self, tx: &Transaction<'_>, store_id: &str) -> Result<()> {
+        self.initialization.state = InitializationState::Initialized {
+            store_id: store_id.into(),
+        };
+        self.initialization.save(tx)?;
+        programs::ProgramExclusions::save_held(tx, &self.summary, Some(store_id))
+    }
+}
+
 impl LocalInitialization {
-    pub(crate) fn save(&self, tx: &Transaction<'_>) -> Result<()> {
+    fn save(&self, tx: &Transaction<'_>) -> Result<()> {
         save_meta(tx, INITIALIZATION_KEY, &encode(INITIALIZATION_KEY, self)?)
     }
 }
 
 /// Reads and validates all restore evidence in the caller's SQLite snapshot.
-/// Only a store with no evidence returns `None`.
-pub(crate) fn load_binding(conn: &Connection) -> Result<Option<Binding>> {
+pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
     let text = meta(conn, MARKER_KEY)?;
     let record = meta(conn, INITIALIZATION_KEY)?;
     let (text, record) = match (text, record) {
         (Some(text), Some(record)) => (text, record),
         (None, None) => {
+            if let Some(record) = programs::ProgramExclusions::load(conn)? {
+                record.check_released(conn)?;
+                return Ok(Evidence::Released(record));
+            }
             let exists: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM restored_programs)",
                 [],
@@ -50,7 +69,7 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Option<Binding>> {
                     "restored_programs exists without {MARKER_KEY}"
                 )))
             } else {
-                Ok(None)
+                Ok(Evidence::Pristine)
             };
         }
         (None, Some(_)) => return Err(CoreError::Corrupt(format!("missing {MARKER_KEY}"))),
@@ -77,21 +96,28 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Option<Binding>> {
             "{INITIALIZATION_KEY} does not match {MARKER_KEY}"
         )));
     }
-    if let InitializationState::Initialized { store_id } = &initialization.state
-        && (store_id.is_empty() || meta(conn, "store_id")?.as_ref() != Some(store_id))
-    {
-        return Err(CoreError::Corrupt(format!(
-            "{INITIALIZATION_KEY} does not match the stored store_id"
-        )));
-    }
-    let (count, digest) = fingerprint(conn)?;
-    if count != summary.restored_programs_count || digest != summary.restored_programs_digest {
-        return Err(CoreError::Corrupt(format!(
-            "restored_programs does not match {MARKER_KEY}"
-        )));
-    }
+    let store_id = match &initialization.state {
+        InitializationState::NotInitialized => None,
+        InitializationState::Initialized { store_id } => {
+            if store_id.is_empty() || meta(conn, "store_id")?.as_ref() != Some(store_id) {
+                return Err(CoreError::Corrupt(format!(
+                    "{INITIALIZATION_KEY} does not match the stored store_id"
+                )));
+            }
+            Some(store_id.as_str())
+        }
+    };
+    let programs = programs::ProgramExclusions::load(conn)?
+        .ok_or_else(|| CoreError::Corrupt(format!("missing {}", programs::KEY)))?;
+    programs.check_held(summary, store_id)?;
+    programs::check_fingerprint(
+        conn,
+        summary.restored_programs_count,
+        &summary.restored_programs_digest,
+        MARKER_KEY,
+    )?;
     positions::check(conn, &summary.old_rows_through)?;
-    Ok(Some(binding))
+    Ok(Evidence::Held(Box::new(binding)))
 }
 
 pub(super) fn save_prepared(tx: &Transaction<'_>, summary: &Summary) -> Result<()> {
@@ -102,44 +128,21 @@ pub(super) fn save_prepared(tx: &Transaction<'_>, summary: &Summary) -> Result<(
         marker_digest: marker_digest(&text),
         state: InitializationState::NotInitialized,
     }
-    .save(tx)
-}
-
-pub(super) fn exclude_programs(tx: &Transaction<'_>) -> Result<(u64, String)> {
-    tx.execute_batch(
-        "INSERT OR IGNORE INTO restored_programs SELECT run_id FROM codemode_runs;
-         INSERT OR IGNORE INTO restored_programs SELECT run_id FROM codemode_tool_calls;
-         INSERT OR IGNORE INTO restored_programs SELECT run_id FROM codemode_scopes;",
-    )?;
-    fingerprint(tx)
-}
-
-fn fingerprint(conn: &Connection) -> Result<(u64, String)> {
-    let mut statement = conn.prepare("SELECT run_id FROM restored_programs ORDER BY run_id")?;
-    let mut ids = statement.query([])?;
-    let mut hash = blake3::Hasher::new();
-    let mut count = 0;
-    while let Some(row) = ids.next()? {
-        let id: String = row.get(0)?;
-        // Frame each UTF-8 id so different boundaries cannot hash to the same input.
-        hash.update(&(id.len() as u64).to_le_bytes());
-        hash.update(id.as_bytes());
-        count += 1;
-    }
-    Ok((count, hash.finalize().to_hex().to_string()))
+    .save(tx)?;
+    programs::ProgramExclusions::save_held(tx, summary, None)
 }
 
 fn marker_digest(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
-fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+pub(super) fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
         .optional()?)
 }
 
-fn save_meta(tx: &Transaction<'_>, key: &str, text: &str) -> Result<()> {
+pub(super) fn save_meta(tx: &Transaction<'_>, key: &str, text: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO meta(key,value) VALUES (?1,?2)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -148,14 +151,14 @@ fn save_meta(tx: &Transaction<'_>, key: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn decode<T: serde::de::DeserializeOwned>(key: &str, text: &str) -> Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(key: &str, text: &str) -> Result<T> {
     if !text.trim_start().starts_with('{') {
         return Err(CoreError::Corrupt(format!("{key}: expected a JSON object")));
     }
     serde_json::from_str(text).map_err(|error| CoreError::Corrupt(format!("{key}: {error}")))
 }
 
-fn encode(key: &str, value: &impl Serialize) -> Result<String> {
+pub(super) fn encode(key: &str, value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value)
         .map_err(|error| CoreError::Store(format!("cannot encode {key}: {error}")))
 }

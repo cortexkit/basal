@@ -11,7 +11,7 @@ use basal_core::channel::{ChannelError, WorkerChannel, WorkerSource};
 use basal_core::codemode::admission::{self, Admission};
 use basal_core::codemode::supervisor::{Hold, Supervisor};
 use basal_core::codemode::{READ_ON, RESULT_NOT_KEPT, store};
-use basal_core::{Clock, CoreError, RestoreHold, Store};
+use basal_core::{Clock, CoreError, Store};
 use basal_host::Host;
 use basal_host::tool_reply::omit_app_causes;
 use cortexkit_role_tool_provider::call::ToolCallRequest;
@@ -1588,13 +1588,10 @@ fn sql_integer(value: u64) -> Result<i64, CoreError> {
 }
 
 fn late_restore_floor(store: &Store) -> Result<Option<i64>, ErrorBody> {
-    match store.restore_hold() {
-        RestoreHold::Absent => Ok(None),
-        RestoreHold::Held(summary) => sql_integer(summary.old_rows_through.codemode_late_results)
-            .map(Some)
-            .map_err(storage),
-        RestoreHold::Invalid(reason) => Err(storage(CoreError::Invalid(reason.to_string()))),
-    }
+    store
+        .restored_program_floor()
+        .and_then(|floor| floor.map(sql_integer).transpose())
+        .map_err(storage)
 }
 
 fn first_late_seq(floor: Option<i64>) -> i64 {

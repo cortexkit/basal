@@ -3,7 +3,7 @@ use super::{
     interrupted::tests::{Fixture, dump_entire_store, new_program, rich_fixture},
     prepare,
 };
-use crate::{CoreError, codemode::store::insert_run};
+use crate::{CoreError, Durability, codemode::store::insert_run};
 use rusqlite::params;
 use serde_json::{Value, json};
 
@@ -130,17 +130,17 @@ fn offline_repeat_does_not_absorb_local_program_and_new_restore_keeps_exclusions
         })
     );
 
-    f.store().write(|tx| {
-        assert!(insert_run(tx, &new_program("local", 20_000), None)?);
-        // Simulate ordinary pruning of the only source for `scope` and a
-        // completed serving open before the offline retry.
-        tx.execute_batch(
-            "DELETE FROM codemode_scopes WHERE run_id='scope';
-             UPDATE meta SET value=json_set(value,'$.state','initialized','$.store_id',
-               (SELECT value FROM meta WHERE key='store_id')) WHERE key='restore.local_initialization';",
-        )?;
-        Ok(())
-    }).unwrap();
+    drop(f.take_reopened());
+    let serving = Store::open_serving(f.root().join("core.db"), Durability::throwaway()).unwrap();
+    serving
+        .write(|tx| {
+            assert!(insert_run(tx, &new_program("local", 20_000), None)?);
+            // Simulate ordinary pruning of the only source for `scope`.
+            tx.execute("DELETE FROM codemode_scopes WHERE run_id='scope'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    drop(serving);
     f.reopen(99_000);
     let before = dump_entire_store(f.store());
     let writes = f.store().write_transactions_for_test();

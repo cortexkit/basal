@@ -577,11 +577,7 @@ pub enum OwnedRun {
 /// a backup separately, even after pruning, so the service can skip display
 /// work for these results without changing the reply.
 pub fn owned_run(store: &crate::Store, run_id: &str, owner: RunOwner<'_>) -> Result<OwnedRun> {
-    let has_restore = match store.restore_hold() {
-        crate::RestoreHold::Held(_) => true,
-        crate::RestoreHold::Absent => false,
-        crate::RestoreHold::Invalid(reason) => return Err(CoreError::Corrupt(reason.to_string())),
-    };
+    let has_restore = store.restored_program_floor()?.is_some();
     let (own, key) = owner.rows();
     let (restored, status, ended_at): (bool, Option<String>, Option<i64>) = store.read(|conn| {
         Ok(conn.query_row(

@@ -5,6 +5,10 @@ use basal_host::transport::RunToolOptions;
 use serde::Deserialize;
 use std::sync::Weak;
 
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod restore_tests;
+
 #[derive(Clone)]
 pub(in crate::codemode::supervisor) struct Target {
     pub run: String,
@@ -479,10 +483,10 @@ impl Custody {
     }
 
     fn page_can_ack(&self, page: &Page) -> bool {
-        match self.store.restore_hold() {
-            crate::RestoreHold::Absent => return true,
-            crate::RestoreHold::Invalid(_) => return false,
-            crate::RestoreHold::Held(_) => {}
+        match self.store.restored_program_floor() {
+            Ok(None) => return true,
+            Err(_) => return false,
+            Ok(Some(_)) => {}
         }
         self.store
             .read(|conn| {

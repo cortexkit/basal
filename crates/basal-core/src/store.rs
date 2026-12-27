@@ -12,7 +12,10 @@ use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::error::{CoreError, Result};
-use crate::restore_at_rest::{self, binding::InitializationState};
+use crate::restore_at_rest::{
+    self,
+    binding::{Evidence, InitializationState},
+};
 use crate::schema::{CHAIN, FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
 
 const STORE_OWNER_NAMESPACE: &str = "core";
@@ -118,11 +121,18 @@ pub struct Pragmas {
     pub journal_mode_wal: bool,
 }
 
-/// Restore evidence loaded from this store's SQLite snapshot.
+/// Automation review hold loaded from this store's SQLite snapshot.
 #[derive(Debug, Clone)]
 pub enum RestoreHold {
     Absent,
     Held(Arc<restore_at_rest::Summary>),
+    Invalid(Arc<str>),
+}
+
+enum CachedRestore {
+    Pristine,
+    Held(Arc<restore_at_rest::Summary>),
+    Released { program_floor: u64 },
     Invalid(Arc<str>),
 }
 
@@ -139,7 +149,7 @@ pub struct Store {
     cut: AtomicBool,
     pub(crate) catalog_use_sender: AtomicBool,
     store_id: String,
-    restore_hold: Mutex<RestoreHold>,
+    restore: Mutex<CachedRestore>,
     pub(crate) restore_preparation: Mutex<()>,
     clock: Mutex<crate::clock::Clock>,
     fresh: bool,
@@ -259,7 +269,7 @@ impl Store {
             cut: AtomicBool::new(false),
             catalog_use_sender: AtomicBool::new(false),
             store_id: String::new(),
-            restore_hold: Mutex::new(RestoreHold::Absent),
+            restore: Mutex::new(CachedRestore::Pristine),
             restore_preparation: Mutex::new(()),
             clock: Mutex::new(crate::clock::Clock::system()),
             fresh: false,
@@ -329,9 +339,9 @@ impl Store {
                 outcome.migrated.recorded, outcome.migrated.chain_max
             )));
         }
-        let (id, hold) = store.write(|tx| load_identity(tx, serving))?;
+        let (id, restore) = store.write(|tx| load_identity(tx, serving))?;
         store.store_id = id;
-        *store.restore_hold.get_mut().unwrap() = hold;
+        *store.restore.get_mut().unwrap() = restore;
         Ok(store)
     }
 
@@ -339,10 +349,27 @@ impl Store {
         &self.store_id
     }
 
-    /// The validated restore binding, without reading the database again.
+    /// The validated automation hold, without reading the database again.
     /// Only a serving open also checks the held rows and the run-log path.
     pub fn restore_hold(&self) -> RestoreHold {
-        self.restore_hold.lock().unwrap().clone()
+        match &*self.restore.lock().unwrap() {
+            CachedRestore::Pristine | CachedRestore::Released { .. } => RestoreHold::Absent,
+            CachedRestore::Held(summary) => RestoreHold::Held(summary.clone()),
+            CachedRestore::Invalid(reason) => RestoreHold::Invalid(reason.clone()),
+        }
+    }
+
+    /// Validated copied-program evidence. `Some(0)` still means program IDs
+    /// are excluded; only a pristine store has no exclusion record.
+    pub fn restored_program_floor(&self) -> Result<Option<u64>> {
+        match &*self.restore.lock().unwrap() {
+            CachedRestore::Pristine => Ok(None),
+            CachedRestore::Held(summary) => {
+                Ok(Some(summary.old_rows_through.codemode_late_results))
+            }
+            CachedRestore::Released { program_floor } => Ok(Some(*program_floor)),
+            CachedRestore::Invalid(reason) => Err(CoreError::Corrupt(reason.to_string())),
+        }
     }
 
     pub(crate) fn require_unheld(&self) -> Result<()> {
@@ -358,7 +385,7 @@ impl Store {
     }
 
     pub(crate) fn cache_restore_summary(&self, summary: &restore_at_rest::Summary) {
-        *self.restore_hold.lock().unwrap() = RestoreHold::Held(Arc::new(summary.clone()));
+        *self.restore.lock().unwrap() = CachedRestore::Held(Arc::new(summary.clone()));
     }
 
     pub fn overview_changes(&self) -> &std::sync::Arc<crate::overview_changes::OverviewChanges> {
@@ -616,22 +643,22 @@ impl Store {
     }
 }
 
-fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, RestoreHold)> {
+fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, CachedRestore)> {
     let binding = restore_at_rest::load_binding(tx);
     let existing: Option<String> = tx
         .query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| {
             r.get(0)
         })
         .optional()?;
-    let (id, hold) = match binding {
-        Ok(None) => {
+    let (id, restore) = match binding {
+        Ok(Evidence::Pristine) => {
             let id = match existing {
                 Some(id) => id,
                 None => save_fresh_store_id(tx, None)?,
             };
-            (id, RestoreHold::Absent)
+            (id, CachedRestore::Pristine)
         }
-        Ok(Some(mut binding)) => {
+        Ok(Evidence::Held(mut binding)) => {
             let mut id = match existing {
                 Some(id) if id.len() == 16 => id,
                 invalid => {
@@ -650,32 +677,39 @@ fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, Restore
                     InitializationState::NotInitialized
                 ) {
                     id = save_fresh_store_id(tx, Some(&id))?;
-                    binding.initialization.state = InitializationState::Initialized {
-                        store_id: id.clone(),
-                    };
-                    binding.initialization.save(tx)?;
+                    binding.initialize(tx, &id)?;
                 }
             }
-            (id, RestoreHold::Held(Arc::new(binding.summary)))
+            (id, CachedRestore::Held(Arc::new(binding.summary)))
+        }
+        Ok(Evidence::Released(record)) => {
+            let id =
+                existing.ok_or_else(|| CoreError::Corrupt("missing restored store_id".into()))?;
+            (
+                id,
+                CachedRestore::Released {
+                    program_floor: record.codemode_late_results,
+                },
+            )
         }
         Err(error) => return invalid_restore_open(serving, existing, error),
     };
     tx.execute_batch(crate::schema::CODEMODE_CATALOGS)?;
-    Ok((id, hold))
+    Ok((id, restore))
 }
 
 fn invalid_restore_open(
     serving: bool,
     existing: Option<String>,
     error: CoreError,
-) -> Result<(String, RestoreHold)> {
+) -> Result<(String, CachedRestore)> {
     if serving {
         return Err(error);
     }
     // Keep an invalid store inspectable without creating or replacing its identity.
     Ok((
         existing.unwrap_or_default(),
-        RestoreHold::Invalid(error.to_string().into()),
+        CachedRestore::Invalid(error.to_string().into()),
     ))
 }
 

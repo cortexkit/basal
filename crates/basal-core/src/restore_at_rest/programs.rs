@@ -1,0 +1,185 @@
+use rusqlite::{Connection, Transaction};
+use serde::{Deserialize, Serialize};
+
+use super::{Summary, binding, positions};
+use crate::{CoreError, Result};
+
+pub(super) const KEY: &str = "restore.program_exclusions";
+const VERSION: u32 = 1;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProgramExclusions {
+    version: u32,
+    pub(super) run_id: String,
+    disposition: Disposition,
+    restored_programs_count: u64,
+    restored_programs_digest: String,
+    pub(crate) codemode_late_results: u64,
+    checksum: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum Disposition {
+    Held { identity: LocalIdentity },
+    Released { store_id: String },
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum LocalIdentity {
+    Pending {},
+    Initialized { store_id: String },
+}
+
+impl ProgramExclusions {
+    pub(super) fn load(conn: &Connection) -> Result<Option<Self>> {
+        let Some(text) = binding::meta(conn, KEY)? else {
+            return Ok(None);
+        };
+        let record: Self = binding::decode(KEY, &text)?;
+        if record.version != VERSION {
+            return Err(record_error("unknown version"));
+        }
+        if record.checksum != record.checksum()? {
+            return Err(record_error("checksum does not match"));
+        }
+        Ok(Some(record))
+    }
+
+    pub(super) fn save_held(
+        tx: &Transaction<'_>,
+        summary: &Summary,
+        store_id: Option<&str>,
+    ) -> Result<()> {
+        Self {
+            version: VERSION,
+            run_id: summary.run_id.clone(),
+            disposition: Self::held(store_id),
+            restored_programs_count: summary.restored_programs_count,
+            restored_programs_digest: summary.restored_programs_digest.clone(),
+            codemode_late_results: summary.old_rows_through.codemode_late_results,
+            checksum: String::new(),
+        }
+        .save(tx)
+    }
+
+    pub(super) fn check_held(&self, summary: &Summary, store_id: Option<&str>) -> Result<()> {
+        if self.disposition != Self::held(store_id)
+            || self.run_id != summary.run_id
+            || self.restored_programs_count != summary.restored_programs_count
+            || self.restored_programs_digest != summary.restored_programs_digest
+            || self.codemode_late_results != summary.old_rows_through.codemode_late_results
+        {
+            return Err(record_error("does not match the restore hold binding"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_released(&self, conn: &Connection) -> Result<()> {
+        let Disposition::Released { store_id } = &self.disposition else {
+            return Err(CoreError::Corrupt(format!(
+                "restored_programs exists without {}: {KEY} is held",
+                super::MARKER_KEY
+            )));
+        };
+        if self.run_id.is_empty() {
+            return Err(record_error("missing restore run id"));
+        }
+        if store_id.len() != 16
+            || !store_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || binding::meta(conn, "store_id")?.as_ref() != Some(store_id)
+        {
+            return Err(record_error("does not match the stored store_id"));
+        }
+        check_fingerprint(
+            conn,
+            self.restored_programs_count,
+            &self.restored_programs_digest,
+            KEY,
+        )?;
+        positions::check_late_floor(conn, self.codemode_late_results)
+    }
+
+    fn held(store_id: Option<&str>) -> Disposition {
+        Disposition::Held {
+            identity: match store_id {
+                None => LocalIdentity::Pending {},
+                Some(id) => LocalIdentity::Initialized {
+                    store_id: id.into(),
+                },
+            },
+        }
+    }
+
+    fn save(mut self, tx: &Transaction<'_>) -> Result<()> {
+        self.checksum = self.checksum()?;
+        binding::save_meta(tx, KEY, &binding::encode(KEY, &self)?)
+    }
+
+    pub(super) fn checksum(&self) -> Result<String> {
+        // Check the whole record for accidental damage, including a changed
+        // floor or disposition that would still be valid in isolation.
+        let body = binding::encode(
+            KEY,
+            &(
+                self.version,
+                &self.run_id,
+                &self.disposition,
+                self.restored_programs_count,
+                &self.restored_programs_digest,
+                self.codemode_late_results,
+            ),
+        )?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"basal.restore.program_exclusions.v1\0");
+        hash.update(body.as_bytes());
+        Ok(hash.finalize().to_hex().to_string())
+    }
+}
+
+pub(super) fn exclude_programs(tx: &Transaction<'_>) -> Result<(u64, String)> {
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO restored_programs SELECT run_id FROM codemode_runs;
+         INSERT OR IGNORE INTO restored_programs SELECT run_id FROM codemode_tool_calls;
+         INSERT OR IGNORE INTO restored_programs SELECT run_id FROM codemode_scopes;",
+    )?;
+    fingerprint(tx)
+}
+
+pub(super) fn check_fingerprint(
+    conn: &Connection,
+    expected_count: u64,
+    expected_digest: &str,
+    key: &str,
+) -> Result<()> {
+    let (count, digest) = fingerprint(conn)?;
+    if count != expected_count || digest != expected_digest {
+        return Err(CoreError::Corrupt(format!(
+            "restored_programs does not match {key}"
+        )));
+    }
+    Ok(())
+}
+
+fn fingerprint(conn: &Connection) -> Result<(u64, String)> {
+    let mut statement = conn.prepare("SELECT run_id FROM restored_programs ORDER BY run_id")?;
+    let mut ids = statement.query([])?;
+    let mut hash = blake3::Hasher::new();
+    let mut count = 0;
+    while let Some(row) = ids.next()? {
+        let id: String = row.get(0)?;
+        // Frame each UTF-8 id so different boundaries cannot hash to the same input.
+        hash.update(&(id.len() as u64).to_le_bytes());
+        hash.update(id.as_bytes());
+        count += 1;
+    }
+    Ok((count, hash.finalize().to_hex().to_string()))
+}
+
+fn record_error(message: &str) -> CoreError {
+    CoreError::Corrupt(format!("{KEY}: {message}"))
+}
