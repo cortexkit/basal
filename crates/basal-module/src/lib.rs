@@ -46,6 +46,7 @@ pub mod process;
 // Exercise evidence capture in ordinary unit tests without enabling a kill
 // switch in deployed binaries, which still require the explicit feature.
 mod flow_tool;
+pub mod restore_command;
 #[cfg(any(test, feature = "rig-kill-hook"))]
 pub mod rig_kill;
 mod schema_history;
