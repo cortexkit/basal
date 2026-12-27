@@ -1,5 +1,85 @@
 use super::*;
 
+pub(super) async fn ongoing(rig: &Rig, agent: &Agent, tag: &str) -> Case {
+    let mut case = Case::new("packages: Agent Coordination tracks an ongoing watch until it ends");
+    let id = format!("rig-ongoing-{tag}");
+    let package = Flow {
+        manifest: json!({
+            "id":id,"version":1,"purpose":"Test an ongoing watch.",
+            "explanation":"Run once a minute until the Fonso ends this watch.",
+            "trigger":{"schedule":{"cron":"* * * * *"}},
+            "template":{"max_lifetime":"until_stopped","max_per_agent":1},
+            "params":{"note":{"type":"string","max_bytes":100}}
+        })
+        .to_string(),
+        id,
+        version: 1,
+        script: "return params.note;".into(),
+    };
+    let registered = rig
+        .client
+        .basal_as_operator("package.register", install_params(&package))
+        .await;
+    if !case.check(
+        "register the ongoing template",
+        registered.as_ref().is_ok_and(|v| v["state"] == "pending"),
+        evidence(&registered),
+    ) {
+        return case;
+    }
+    settle_card(rig, &mut case, &package, &registered.unwrap(), "allow").await;
+    if !case.passed() {
+        return case;
+    }
+    let created = rig
+        .flow(
+            agent,
+            "instantiate",
+            json!({"template":package.id,"params":{"note":"ongoing"}}),
+        )
+        .await;
+    if !case.check(
+        "omitting the duration gives a new copy with a null end",
+        created.as_ref().is_ok_and(|v| {
+            v["new"] == true
+                && v.get("expires_at") == Some(&Value::Null)
+                && v["flow_id"].is_string()
+        }),
+        evidence(&created),
+    ) {
+        return case;
+    }
+    let row = created.unwrap();
+    let id = row["flow_id"].as_str().unwrap();
+    let live = poll(Duration::from_secs(125), || async {
+        let (seq, ran) = rig.basal.ongoing_copy(id).ok()?;
+        let (state, ongoing, observed) = rig.core.template_copy(id).ok()??;
+        (ran && ongoing && state == "live" && seq == observed).then_some(seq)
+    })
+    .await;
+    case.check(
+        "the watch ran and both stores show the same ongoing copy",
+        live.is_some(),
+        json!({"basal":rig.basal.ongoing_copy(id),"reader":rig.core.template_copy(id)}),
+    );
+    let end = rig.flow(agent, "end", json!({"flow_id":id})).await;
+    case.check("the Fonso ends the watch", end.is_ok(), evidence(&end));
+    if let Some(previous) = live {
+        let ended = poll(Duration::from_secs(90), || async {
+            let (seq, _) = rig.basal.ongoing_copy(id).ok()?;
+            let (state, _, observed) = rig.core.template_copy(id).ok()??;
+            (state == "ended" && seq > previous && observed == seq).then_some(seq)
+        })
+        .await;
+        case.check(
+            "Agent Coordination observes the end at the new sequence",
+            ended.is_some(),
+            json!({"basal":rig.basal.ongoing_copy(id),"reader":rig.core.template_copy(id)}),
+        );
+    }
+    case
+}
+
 pub(super) async fn registration(rig: &Rig, tag: &str) -> Case {
     let mut case = Case::new("packages: registration is immutable and accepts only $self grants");
     let package = flows::package(&format!("rig-register-{tag}"));

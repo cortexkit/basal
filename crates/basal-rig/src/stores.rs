@@ -58,6 +58,17 @@ pub struct Receipt {
 }
 
 impl CoreStore {
+    pub fn template_copy(&self, id: &str) -> Result<Option<(String, bool, i64)>, String> {
+        open(&self.path)?
+            .query_row(
+                "SELECT state,expires_at IS NULL,seq FROM flow_template_instance WHERE flow_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
     /// Read the run scope core stored for this run instead of trusting basal's
     /// reply to prove that core closed the scope.
     pub fn codemode_scope(&self, run_id: &str) -> Result<Option<Value>, String> {
@@ -160,6 +171,17 @@ pub struct Call {
 }
 
 impl BasalStore {
+    pub fn ongoing_copy(&self, id: &str) -> Result<(i64, bool), String> {
+        open(&self.path)?
+            .query_row(
+                "SELECT seq, EXISTS(SELECT 1 FROM run_history WHERE flow_id=?1 AND state='succeeded')
+                 FROM template_instances WHERE flow_id=?1 AND expires_at IS NULL",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())
+    }
+
     /// Resolve a package's local card ID to the provider's answerable ID and
     /// read the decision for that same immutable version.
     pub fn package_card(

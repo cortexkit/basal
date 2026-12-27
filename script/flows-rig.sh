@@ -1894,13 +1894,13 @@ PY
 }
 
 # Count the presence calls in suite order: workspace, global, board.read,
-# local install, scoped install, crash, scoped actions, and package lifecycle.
+# local install, scoped install, crash, scoped actions, ongoing watch and package lifecycle.
 # The declined card only records its choice; Cingulate sends no presence prompt.
 card_presence_count() {
   case "$1:$2" in
-    1:*) echo 1 ;;
-    0:staged) echo 6 ;;
-    0:*) echo 8 ;;
+    1:*) echo 2 ;;
+    0:staged) echo 7 ;;
+    0:*) echo 9 ;;
   esac
 }
 

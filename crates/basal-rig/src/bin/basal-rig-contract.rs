@@ -1877,6 +1877,7 @@ async fn suite(
             "--packages selects only setup, the package group and its cleanup; this is not a full-suite run.",
         ));
         cases.push(package_cases::registration(&rig, &tag).await);
+        cases.push(package_cases::ongoing(&rig, &agent, &tag).await);
         cases.extend(package_cases::lifecycle(&rig, &agent, args, &tag).await);
         cases.push(
             cleanup_flows(
@@ -1974,6 +1975,7 @@ async fn suite(
     );
     cases.push(ownership::cross_agent(&rig, &agent, &tag, &machine_id).await);
     cases.push(package_cases::registration(&rig, &tag).await);
+    cases.push(package_cases::ongoing(&rig, &agent, &tag).await);
     cases.extend(package_cases::lifecycle(&rig, &agent, args, &tag).await);
 
     let cleanup_ids = vec![
