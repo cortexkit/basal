@@ -171,7 +171,7 @@ impl Fixture {
     }
 }
 
-const KEY_REPLACED: &str = "The saved key was replaced. If you want to restore access for a Fonso-written automation, submit a higher version for approval rather than resubmitting the same version.";
+const KEY_REPLACED: &str = "The saved key was replaced. For an automation you wrote, only a new version can request approval again.";
 
 fn refused(code: &str) -> Value {
     json!({"result":{"error":{"code":code,"class":"permanent"}}})
@@ -264,7 +264,7 @@ fn not_found_does_not_imply_the_saved_key_was_deleted_or_replaced() {
         f.result(),
         json!({
             "code":"not_found","dataCode":"not_found",
-            "message":"The automation could not use the saved key for this request. Check the request and its permission. If you want to restore access for a Fonso-written automation, submit a higher version for approval rather than resubmitting the same version."
+            "message":"Could not use the saved key. Check the target, method and permission. For an automation you wrote, only a new version can request approval again."
         })
     );
     assert!(f.owner_notices().is_empty());

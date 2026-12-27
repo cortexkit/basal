@@ -313,17 +313,14 @@ pub fn is_key_unavailable_or_replaced(code: &str) -> bool {
     matches!(code, "not_found" | "credential_replaced")
 }
 
-/// Compatibility name for [`is_key_unavailable_or_replaced`].
-pub use is_key_unavailable_or_replaced as key_gone;
-
 /// What a script is told when the vault refuses a key with `code`.
 pub(crate) fn refusal_message(code: &str) -> &'static str {
     match code {
         "not_found" => {
-            "The automation could not use the saved key for this request. Check the request and its permission. If you want to restore access for a Fonso-written automation, submit a higher version for approval rather than resubmitting the same version."
+            "Could not use the saved key. Check the target, method and permission. For an automation you wrote, only a new version can request approval again."
         }
         "credential_replaced" => {
-            "The saved key was replaced. If you want to restore access for a Fonso-written automation, submit a higher version for approval rather than resubmitting the same version."
+            "The saved key was replaced. For an automation you wrote, only a new version can request approval again."
         }
         _ => "secret use was refused",
     }

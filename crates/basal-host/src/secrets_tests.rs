@@ -1207,7 +1207,7 @@ fn secret_use_wire_missing_grant_stays_final_while_revocations_are_pending() {
             recorded_while_closed("missing-flow-grant"),
         ),
         "not_found",
-        "The automation could not use the saved key for this request. Check the request and its permission. If you want to restore access for a Fonso-written automation, submit a higher version for approval rather than resubmitting the same version.",
+        "Could not use the saved key. Check the target, method and permission. For an automation you wrote, only a new version can request approval again.",
     );
 }
 
