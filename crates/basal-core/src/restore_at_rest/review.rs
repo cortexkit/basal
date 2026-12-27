@@ -8,10 +8,7 @@ use serde_json::{Value, json};
 use super::{Reminder, ReminderOutcome, Summary};
 use crate::{CoreError, Result};
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "No production caller of the candidate read yet")
-)]
+#[cfg(test)]
 pub(crate) mod candidates;
 
 const MAX_PAGE_ROWS: usize = 100;
