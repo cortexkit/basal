@@ -78,6 +78,7 @@ struct Args {
     /// Staged ck-basal has neither the kill switch nor journal evidence.
     no_kill_hook: bool,
     packages: bool,
+    ongoing_agent: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -96,6 +97,13 @@ fn parse_args() -> Result<Args, String> {
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         values.insert(flag, PathBuf::from(value));
+    }
+    let ongoing_agent = values
+        .remove("--ongoing-agent")
+        .map(|id| id.into_os_string().into_string().map_err(|_| "invalid agent"))
+        .transpose()?;
+    if ongoing_agent.is_some() && (packages || ongoing_agent.as_deref() == Some("")) {
+        return Err("--ongoing-agent requires an agent and runs alone".into());
     }
     let mut take = |flag: &str| {
         values
@@ -120,6 +128,7 @@ fn parse_args() -> Result<Args, String> {
         project_root: take("--project-root")?,
         no_kill_hook,
         packages,
+        ongoing_agent,
     };
     match values.keys().next() {
         Some(unknown) => Err(format!("unknown argument {unknown}")),
@@ -1852,6 +1861,16 @@ async fn suite(
         kill_file: args.kill_file.clone(),
     };
 
+    if let Some(id) = &args.ongoing_agent {
+        summary.insert("selection".into(), json!("ongoing-agent"));
+        cases.push(Case::skipped(
+            "head hire, Fonso-scoped tools and all other groups",
+            "The operator creates and ends one watch for an existing test Fonso.",
+        ));
+        cases.push(package_cases::ongoing_for(&rig, None, id, &tag).await);
+        rig.client.close().await;
+        return Ok(());
+    }
     let mut setup = Case::new("setup: reset and hire the test head");
     reset(&rig, &mut setup).await;
     let agent = hire_agent(&rig, &mut setup, &tag, args).await;

@@ -1,6 +1,15 @@
 use super::*;
 
 pub(super) async fn ongoing(rig: &Rig, agent: &Agent, tag: &str) -> Case {
+    ongoing_for(rig, Some(agent), &agent.id, tag).await
+}
+
+pub(super) async fn ongoing_for(
+    rig: &Rig,
+    agent: Option<&Agent>,
+    owner: &str,
+    tag: &str,
+) -> Case {
     let mut case = Case::new("packages: Agent Coordination tracks an ongoing watch until it ends");
     let id = format!("rig-ongoing-{tag}");
     let package = Flow {
@@ -31,17 +40,18 @@ pub(super) async fn ongoing(rig: &Rig, agent: &Agent, tag: &str) -> Case {
     if !case.passed() {
         return case;
     }
-    let created = rig
-        .flow(
-            agent,
-            "instantiate",
-            json!({"template":package.id,"params":{"note":"ongoing"}}),
-        )
-        .await;
+    let mut params = json!({"template":package.id,"params":{"note":"ongoing"}});
+    let created = if let Some(agent) = agent {
+        rig.flow(agent, "instantiate", params).await
+    } else {
+        params["agent_id"] = json!(owner);
+        rig.client.basal_as_operator("flow.instantiate", params).await
+    };
     if !case.check(
         "omitting the duration gives a new copy with a null end",
         created.as_ref().is_ok_and(|v| {
             v["new"] == true
+                && v["agent_id"] == owner
                 && v.get("expires_at") == Some(&Value::Null)
                 && v["flow_id"].is_string()
         }),
@@ -62,9 +72,14 @@ pub(super) async fn ongoing(rig: &Rig, agent: &Agent, tag: &str) -> Case {
         live.is_some(),
         json!({"basal":rig.basal.ongoing_copy(id),"reader":rig.core.template_copy(id)}),
     );
-    let end = rig.flow(agent, "end", json!({"flow_id":id})).await;
+    let params = json!({"flow_id":id});
+    let end = if let Some(agent) = agent {
+        rig.flow(agent, "end", params).await
+    } else {
+        rig.client.basal_as_operator("flow.instance.end", params).await
+    };
     case.check(
-        "the Fonso ends the watch",
+        "the caller ends the watch",
         end.as_ref()
             .is_ok_and(|v| v["flow_id"] == id && v["ended"] == true),
         evidence(&end),
