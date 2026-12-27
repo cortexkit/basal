@@ -1,18 +1,23 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use basal_core::{Durability, NoHooks, Store, run_cutover};
 use cortexkit_restore::call::Call;
 use cortexkit_restore::folder::{Computer, DOCUMENT_NAME, FolderEntry, Handoff};
 use cortexkit_restore::plan::{Plan, SCHEMA};
 use cortexkit_restore::run::{Phase, RestoreRunReply, restore_document_sha256};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use super::handoff::{LEASE_FILE, LEASE_ID, STORE_FILE, STORE_ID};
 
 pub(super) const RUN_ID: &str = "Private Run: not a backup id";
+pub(super) const PRIVATE_NOTE: &str = "private note about the copied automations";
 
 pub(super) struct RunFixture {
     pub root: TempDir,
@@ -25,13 +30,26 @@ pub(super) struct RunFixture {
 
 impl RunFixture {
     pub fn new(phase: Phase) -> Self {
+        Self::at(phase, false)
+    }
+
+    fn at(phase: Phase, separate_homes: bool) -> Self {
         let root = tempfile::Builder::new()
             .prefix("private-restore-")
             .tempdir()
             .unwrap();
-        let data = root.path().join("private-data");
-        let handoff = root.path().join("private-backup");
-        let undo = root.path().join("private-undo");
+        let (source_home, destination_home) = if separate_homes {
+            let source = root.path().join("private-source-home");
+            let destination = root.path().join("private-destination-home");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&destination).unwrap();
+            (source, destination)
+        } else {
+            (root.path().to_owned(), root.path().to_owned())
+        };
+        let data = destination_home.join("private-data");
+        let handoff = source_home.join("private-backup");
+        let undo = destination_home.join("private-undo");
         let call = run_call(phase, &handoff, &undo);
         let mut reply = json!({
             "op": RestoreRunReply::OP,
@@ -127,10 +145,48 @@ impl HandoffFixture {
         store_contents: &[u8],
         lease_contents: &[u8],
     ) -> Self {
-        let mut run = RunFixture::new(phase);
+        Self::with_run(
+            RunFixture::new(phase),
+            this_computer,
+            format,
+            store_contents,
+            lease_contents,
+        )
+    }
+
+    pub fn across_homes(phase: Phase, store_contents: &[u8], lease_contents: &[u8]) -> Self {
+        let run = RunFixture::at(phase, true);
+        fs::create_dir(&run.data).unwrap();
+        fs::write(
+            run.data.join(STORE_FILE),
+            b"private destination store bytes",
+        )
+        .unwrap();
+        fs::write(
+            run.data.join(LEASE_FILE),
+            b"private destination lease bytes",
+        )
+        .unwrap();
+        fs::create_dir_all(run.undo.join("private-prior-generation")).unwrap();
+        fs::write(
+            run.undo.join("private-prior-generation/private-note"),
+            PRIVATE_NOTE,
+        )
+        .unwrap();
+        Self::with_run(run, false, None, store_contents, lease_contents)
+    }
+
+    fn with_run(
+        mut run: RunFixture,
+        this_computer: bool,
+        format: Option<u64>,
+        store_contents: &[u8],
+        lease_contents: &[u8],
+    ) -> Self {
         run.reply["plan"]["this_computer"] = json!(this_computer);
         sign_plan(&mut run.reply);
         let mut store = FolderEntry::new(STORE_ID, "items/private-store");
+        store.extra.insert("note".into(), json!(PRIVATE_NOTE));
         store.to = Some(STORE_FILE.into());
         store.to_is = Some("file".into());
         store.read_at_ms = Some(STORE_READ_AT_MS);
@@ -173,9 +229,74 @@ impl HandoffFixture {
         fs::write(self.run.handoff.join(DOCUMENT_NAME), &bytes).unwrap();
         self.run.reply["step"]["document_sha256"] = json!(restore_document_sha256(&bytes));
     }
+
+    pub fn original_trees(&self) -> [Tree; 3] {
+        [&self.run.handoff, &self.run.data, &self.run.undo].map(|root| snapshot(root))
+    }
 }
 
 pub(super) fn single_file_digest(name: &str, bytes: &[u8]) -> String {
     let hash = restore_document_sha256(bytes);
     restore_document_sha256(format!("{hash}  {name}\n").as_bytes())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum TreeEntry {
+    Directory,
+    File([u8; 32]),
+    Link(PathBuf),
+}
+
+pub(super) type Tree = BTreeMap<PathBuf, TreeEntry>;
+
+pub(super) fn snapshot(root: &Path) -> Tree {
+    fn visit(root: &Path, path: &Path, tree: &mut Tree) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        let entry = if metadata.is_symlink() {
+            TreeEntry::Link(fs::read_link(path).unwrap())
+        } else if metadata.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                visit(root, &entry.unwrap().path(), tree);
+            }
+            TreeEntry::Directory
+        } else {
+            assert!(metadata.is_file());
+            TreeEntry::File(Sha256::digest(fs::read(path).unwrap()).into())
+        };
+        tree.insert(path.strip_prefix(root).unwrap().to_owned(), entry);
+    }
+
+    let mut tree = Tree::new();
+    visit(root, root, &mut tree);
+    tree
+}
+
+pub(super) fn converted_store_pair(seed: impl FnOnce(&Store)) -> (Vec<u8>, Vec<u8>) {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join(STORE_FILE);
+    let store = Arc::new(Store::open(&path, Durability::default()).unwrap());
+    run_cutover::Migration::new(
+        store.clone(),
+        temporary.path().join("run-log"),
+        Arc::new(NoHooks),
+    )
+    .run()
+    .unwrap();
+    assert_eq!(
+        run_cutover::phase(&store).unwrap(),
+        run_cutover::Phase::Done
+    );
+    seed(&store);
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0);
+    conn.close().unwrap();
+    (
+        fs::read(path).unwrap(),
+        fs::read(temporary.path().join(LEASE_FILE)).unwrap(),
+    )
 }

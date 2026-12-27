@@ -8,4 +8,6 @@ pub mod stage;
 pub use error::{RestoreError, RestoreErrorKind};
 
 #[cfg(test)]
+mod proof_tests;
+#[cfg(test)]
 mod test_support;
