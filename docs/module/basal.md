@@ -79,6 +79,8 @@ If the same Fonso sets up the same kind of watch again for that file, repository
 
 **Your keys.** An automation never sees a key. When it reads a website with one of your keys, Automations adds the key to that one request and forgets it. If the website sends the key back, Automations takes it out before the automation sees the answer.
 
+**After undoing an update.** If undo restores an older copy of your automations, the vault can still list a key permission for an automation that disappeared. A new installation cannot use that permission, even with the same name and version. Restoring the original installation from a backup could make the permission usable again.
+
 **What stays on your computer.** Your automations, your approvals and short records of the runs. Records of runs are deleted after 90 days, and those of a Fonso's own programs after 24 hours.
 
 **When it isn't clear whether something happened.** If the connection breaks while an automation changes something, Automations doesn't simply try again, because it could happen twice. You get a card and decide.
@@ -120,7 +122,7 @@ Its Fonso gets a message about the ones that still wait after a few minutes. You
 
 If an automation has waited for more than a week when it can start again, it doesn't make up for the runs it missed. A reminder whose time is more than a week past doesn't come any more, and its Fonso is told that it has expired.
 
-**A Fonso can't be moved or archived because of an automation.** If the message says that a flow waits for an install card's answer, an automation of this Fonso has a card that you haven't answered. Press **Approvals**, answer the card, and try again. Or open the automation under **Flows** and press **Uninstall**.
+**A Fonso can't be moved or archived because of an automation.** If the message says that a flow waits for an install card's answer, an automation of this Fonso has a card that you haven't answered. Press **Approvals**, answer the card, and try again. Or open the automation under **Flows** and press **Uninstall**. If the Fonso has a watch without an end date, update Agent Coordination on the receiving computer before moving the Fonso or restoring its archive.
 
 **An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. If a key that it uses was deleted or replaced, the message comes after the first. For an automation that runs about once a day, the message comes after the second. For something that comes only once, such as a reminder or a merged pull request, it comes after the first. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
 
