@@ -1,0 +1,311 @@
+use serde_json::{Value, json};
+
+use super::super::{
+    MARKER_KEY, MARKER_VERSION, Reminder,
+    interrupted::tests::Fixture,
+    review::{Evidence, Review},
+    stopped::tests::add_flow,
+};
+use super::*;
+use crate::Store;
+
+fn summary(held: &[&str], reminders: Vec<Reminder>) -> Summary {
+    Summary {
+        version: MARKER_VERSION,
+        run_id: "watermark-run".into(),
+        this_computer: false,
+        restored_at_ms: 100,
+        read_at_ms: 200,
+        replacement_checks_pending: true,
+        counts: Default::default(),
+        held_flow_ids: held.iter().map(|id| (*id).into()).collect(),
+        reminders,
+        old_rows_through: Default::default(),
+        restored_programs_count: 0,
+        restored_programs_digest: "program-set".into(),
+    }
+}
+
+fn reminder(trigger: &str, due_ms: i64, outcome: ReminderOutcome) -> Reminder {
+    Reminder {
+        flow_id: "reminder".into(),
+        trigger_id: trigger.into(),
+        due_ms,
+        outcome,
+        agent_id: None,
+        note: None,
+    }
+}
+
+fn fact(flow_id: &str, incarnation: i64, end_ms: Option<i64>) -> EndFact {
+    EndFact {
+        flow_id: flow_id.into(),
+        incarnation,
+        end_ms,
+    }
+}
+
+fn write_summary(store: &Store, summary: &Summary) -> String {
+    // Whitespace makes the stored text's digest differ from a re-encoding.
+    let text = serde_json::to_string_pretty(summary).unwrap();
+    store
+        .write(|tx| binding::save_meta(tx, MARKER_KEY, &text))
+        .unwrap();
+    let stored = store
+        .read(|conn| binding::meta(conn, MARKER_KEY))
+        .unwrap()
+        .unwrap();
+    blake3::hash(stored.as_bytes()).to_hex().to_string()
+}
+
+fn persist(store: &Store, watermark: &Watermark) {
+    store.write(|tx| watermark.save(tx)).unwrap();
+}
+
+fn load(store: &Store, summary: &Summary, digest: &str) -> Result<Watermark> {
+    store.read(|conn| Watermark::load_held(conn, summary, digest))
+}
+
+fn assert_corrupt(result: Result<Watermark>, reason: &str) {
+    match result {
+        Err(CoreError::Corrupt(message)) => assert_eq!(message, format!("{KEY}: {reason}")),
+        other => panic!("expected a corrupt watermark, got {other:?}"),
+    }
+}
+
+fn review(summary: &Summary, watermark: &Watermark) -> Review {
+    let evidence = summary
+        .held_flow_ids
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                Evidence {
+                    identity_digest: [0; 32],
+                    eligible: false,
+                },
+            )
+        })
+        .collect();
+    Review::new(summary, watermark.effective_cutoff(summary), &evidence).unwrap()
+}
+
+#[test]
+fn captures_only_held_instances_and_keeps_their_original_ends() {
+    let fixture = Fixture::new("watermark-capture");
+    let store = fixture.store();
+    let summary = summary(&["ongoing", "finite", "absent"], vec![]);
+    let digest = write_summary(store, &summary);
+    let captured = store
+        .write(|tx| {
+            add_flow(tx, "finite", "template", None, false);
+            add_flow(tx, "ongoing", "template", None, false);
+            add_flow(tx, "absent", "own", None, false);
+            add_flow(tx, "unlisted", "template", None, false);
+            tx.execute(
+                "UPDATE template_instances SET expires_at=?1 WHERE flow_id='ongoing'",
+                [i64::MAX],
+            )?;
+            capture_end_facts(tx, &summary.held_flow_ids)
+        })
+        .unwrap();
+    let expected = [fact("finite", 3, Some(75_000)), fact("ongoing", 3, None)];
+    assert_eq!(captured, expected);
+
+    let record = Watermark::new(
+        &summary,
+        &digest,
+        captured.into_iter().rev().collect(),
+        Some(75_000),
+    )
+    .unwrap();
+    persist(store, &record);
+    store
+        .write(|tx| {
+            tx.execute("UPDATE template_instances SET expires_at=90000, incarnation=4 WHERE flow_id='finite'", [])?;
+            tx.execute("DELETE FROM template_instances WHERE flow_id='ongoing'", [])?;
+            tx.execute(
+                "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES('absent','{}','[]',80000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let loaded = load(store, &summary, &digest).unwrap();
+    assert_eq!(loaded.end_facts(), expected);
+    assert_eq!(loaded.summary_digest(), digest);
+    assert_eq!(loaded.effective_cutoff(&summary), 75_000);
+    assert_eq!(loaded.next_boundary(&summary), None);
+    assert_eq!(loaded.latest_crossing(&summary, 100_000), None);
+}
+
+#[test]
+fn finite_end_crosses_without_a_reminder_and_the_restore_time_is_a_floor() {
+    let summary = summary(&["old", "at-restore", "ongoing", "watch"], vec![]);
+    let facts = vec![
+        fact("old", 1, Some(80)),
+        fact("at-restore", 1, Some(100)),
+        fact("ongoing", 1, None),
+        fact("watch", 1, Some(150)),
+    ];
+    let watermark = Watermark::new(&summary, "digest", facts.clone(), None).unwrap();
+    assert_eq!(watermark.effective_cutoff(&summary), 100);
+    assert_eq!(watermark.next_boundary(&summary), Some(150));
+    assert_eq!(watermark.latest_crossing(&summary, 149), None);
+    assert_eq!(watermark.latest_crossing(&summary, 150), Some(150));
+    assert_eq!(watermark.latest_crossing(&summary, 151), Some(150));
+
+    let crossed = Watermark::new(&summary, "digest", facts, Some(150)).unwrap();
+    assert_eq!(crossed.next_boundary(&summary), None);
+    assert_eq!(crossed.latest_crossing(&summary, i64::MAX), None);
+    assert_eq!(review(&summary, &crossed).status()["restore"]["missed"], 0);
+}
+
+#[test]
+fn tied_occurrences_and_ends_cross_together_and_survive_clock_rollback() {
+    use ReminderOutcome::Upcoming;
+
+    let fixture = Fixture::new("watermark-tie");
+    let store = fixture.store();
+    let summary = summary(
+        &["reminder", "watch"],
+        vec![
+            reminder("one", 150, Upcoming),
+            reminder("two", 150, Upcoming),
+            reminder("later", 200, Upcoming),
+        ],
+    );
+    let digest = write_summary(store, &summary);
+    let facts = vec![fact("watch", 1, Some(150))];
+    let initial = Watermark::new(&summary, &digest, facts.clone(), None).unwrap();
+    assert_eq!(initial.next_boundary(&summary), Some(150));
+    assert_eq!(initial.latest_crossing(&summary, 149), None);
+    assert_eq!(initial.latest_crossing(&summary, 150), Some(150));
+    assert_eq!(initial.latest_crossing(&summary, 210), Some(200));
+    assert_eq!(review(&summary, &initial).status()["restore"]["missed"], 0);
+
+    let crossed = Watermark::new(&summary, &digest, facts, Some(150)).unwrap();
+    persist(store, &crossed);
+    let loaded = load(store, &summary, &digest).unwrap();
+    assert_eq!(loaded.effective_cutoff(&summary), 150);
+    assert_eq!(loaded.latest_crossing(&summary, 110), None);
+    assert_eq!(loaded.next_boundary(&summary), Some(200));
+    assert_eq!(review(&summary, &loaded).status()["restore"]["missed"], 2);
+}
+
+#[test]
+fn rejects_damage_and_checks_semantics_even_with_a_recomputed_checksum() {
+    use ReminderOutcome::{NotStarted, StartedUnknown, Upcoming};
+
+    let fixture = Fixture::new("watermark-invalid");
+    let store = fixture.store();
+    let summary = summary(
+        &["a", "b", "reminder"],
+        vec![
+            reminder("past", 110, NotStarted),
+            reminder("interrupted", 120, StartedUnknown),
+            reminder("next", 150, Upcoming),
+        ],
+    );
+    let digest = write_summary(store, &summary);
+    let valid = || {
+        Watermark::new(
+            &summary,
+            &digest,
+            vec![fact("a", 1, Some(130)), fact("b", 2, None)],
+            Some(130),
+        )
+        .unwrap()
+    };
+    persist(store, &valid());
+    assert!(load(store, &summary, &digest).is_ok());
+    let reencoded = serde_json::to_string(&summary).unwrap();
+    let wrong_digest = blake3::hash(reencoded.as_bytes()).to_hex().to_string();
+    assert_corrupt(
+        load(store, &summary, &wrong_digest),
+        "does not match the restore hold binding",
+    );
+
+    type Edit = fn(&mut Watermark);
+    let damage: [Edit; 3] = [
+        |r| r.checksum.clear(),
+        |r| r.cutoff = Some(150),
+        |r| r.end_facts[1].incarnation += 1,
+    ];
+    for edit in damage {
+        let mut record = valid();
+        edit(&mut record);
+        persist(store, &record);
+        assert_corrupt(load(store, &summary, &digest), "checksum does not match");
+    }
+
+    let wrong_binding = "does not match the restore hold binding";
+    let wrong_cutoff = "cutoff does not match a review boundary";
+    let wrong_ends = "invalid bound instance ends";
+    let cases: [(&str, Edit); 10] = [
+        ("unknown version", |r| r.version = VERSION + 1),
+        (wrong_binding, |r| r.run_id = "other-run".into()),
+        (wrong_binding, |r| r.summary_digest = "other-summary".into()),
+        (wrong_cutoff, |r| r.cutoff = Some(125)),
+        (wrong_cutoff, |r| r.cutoff = Some(110)),
+        (wrong_cutoff, |r| r.cutoff = Some(120)),
+        (wrong_ends, |r| r.end_facts.swap(0, 1)),
+        (wrong_ends, |r| r.end_facts[1].flow_id = "a".into()),
+        (wrong_ends, |r| r.end_facts[1].flow_id = "unlisted".into()),
+        (wrong_ends, |r| r.end_facts[1].end_ms = Some(i64::MAX)),
+    ];
+    for (reason, edit) in cases {
+        let mut record = valid();
+        edit(&mut record);
+        record.checksum = record.checksum().unwrap();
+        persist(store, &record);
+        assert_corrupt(load(store, &summary, &digest), reason);
+    }
+}
+
+#[test]
+fn missing_or_malformed_records_are_corrupt_without_leaking_stored_text() {
+    const SECRET: &str = "private-stored-value";
+
+    let fixture = Fixture::new("watermark-malformed");
+    let store = fixture.store();
+    let summary = summary(&[SECRET], vec![]);
+    let digest = write_summary(store, &summary);
+    assert_corrupt(load(store, &summary, &digest), "missing record");
+
+    let record = Watermark::new(&summary, &digest, vec![fact(SECRET, 1, None)], None).unwrap();
+    assert!(!format!("{record:?}").contains(SECRET));
+    assert!(!format!("{:?}", record.end_facts()[0]).contains(SECRET));
+    let original = serde_json::to_value(&record).unwrap();
+    let mut wrong_type = original.clone();
+    wrong_type["cutoff"] = json!(SECRET);
+    let mut missing_cutoff = original.clone();
+    missing_cutoff.as_object_mut().unwrap().remove("cutoff");
+    let mut missing_end = original;
+    missing_end["end_facts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("end_ms");
+    for text in [wrong_type, missing_cutoff, missing_end]
+        .iter()
+        .map(Value::to_string)
+        .chain(["{".into()])
+    {
+        store
+            .write(|tx| binding::save_meta(tx, KEY, &text))
+            .unwrap();
+        assert_corrupt(load(store, &summary, &digest), "invalid record");
+    }
+
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE meta SET value=?1 WHERE key=?2",
+                rusqlite::params![SECRET.as_bytes(), KEY],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_corrupt(load(store, &summary, &digest), "expected JSON text");
+}
