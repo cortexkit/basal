@@ -12,6 +12,44 @@ use serde_json::{Value, json};
 #[path = "flow_grant_v11_tests.rs"]
 mod v11;
 
+#[test]
+fn recorded_vault_path_rules() {
+    for file in [
+        include_str!("../../../test-vectors/vault-flow-grant-paths-v1/vault-060.json"),
+        include_str!("../../../test-vectors/vault-flow-grant-paths-v1/vault-070.json"),
+    ] {
+        let cases: Vec<Value> = serde_json::from_str(file).unwrap();
+        assert_eq!(cases.len(), 5);
+        let names = ["all", "exact", "child", "narrow", "sibling"];
+        for (case, expected) in cases.iter().zip(names) {
+            assert_eq!(case["case"], expected);
+            let vault = Vault::fleet();
+            let consent = vault.consent();
+            let flow = json!({"flow_id":"release watcher", "version":3,
+                "code_hash":"0a".repeat(32),"install_id":"install-one"});
+            let secret = json!({"name":"mango-key","target":case["target"],"methods":["GET"]});
+            vault.answer(Ok(case["reply"].clone()));
+            let result = consent.prepare_install_statement(&flow, &secret, None);
+            match expected {
+                "all" | "exact" => {
+                    let CarriedApproval::Grant { grant } = result.unwrap().carried else {
+                        panic!("expected a grant for {expected}");
+                    };
+                    assert_eq!(
+                        grant.payload_b64url,
+                        case["reply"]["grant"]["payload_b64url"]
+                    );
+                    assert_eq!(grant.record_b64url, case["reply"]["grant"]["record_b64url"]);
+                }
+                "child" | "narrow" => assert_eq!(refusal(result).0, "secret_statement_mismatch"),
+                "sibling" => assert_eq!(refusal(result).0, "not_found"),
+                _ => unreachable!(),
+            }
+            assert_eq!(vault_requests(&vault)[0]["target"], case["target"]);
+        }
+    }
+}
+
 fn vault_requests(vault: &Vault) -> Vec<Value> {
     vault
         .calls()
