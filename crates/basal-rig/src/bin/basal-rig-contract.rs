@@ -8,7 +8,7 @@
 //! ```text
 //! basal-rig-contract --core-store <file> --basal-store <file>
 //!     --machine-id <file> --kill-file <file> --results <file>
-//!     --project-id <pj-…> [--no-kill-hook] [--packages]
+//!     --project-id <pj-…> [--no-kill-hook] [--packages | --ongoing-agent <id>]
 //!     --project-root <rig project directory>
 //! ```
 //!
@@ -18,9 +18,12 @@
 //! `--packages` runs only setup, packages and cleanup, with the other groups
 //! reported as not run. Its results never claim a complete suite pass.
 //!
-//! The rig runs core's projects registry as production does, against the
-//! rig's entorhinal, so the test agent is a head of the project
-//! `--project-id` names (flows-rig.sh registers it there). The supervised
+//! `--ongoing-agent <id>` tests only a watch without an end date. The scripted
+//! operator starts and ends it for an existing test assistant in the rig,
+//! identified by agent ID. This checks both stores without a hire or a chat.
+//!
+//! In the other modes, Agent Coordination hires a head for the project that
+//! `flows-rig.sh` registered with the rig's own Entorhinal. The supervised
 //! runner stand-in carries the agent's calls on the hired head's scope.
 //!
 //! The connection file comes from `SUBC_CONNECTION_FILE`, which the rig sets.
