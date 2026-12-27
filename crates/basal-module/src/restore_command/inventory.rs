@@ -24,6 +24,71 @@ const WAL_FILE: &str = "store.db-wal";
 const SHM_FILE: &str = "store.db-shm";
 const JOURNAL_FILE: &str = "store.db-journal";
 
+/// A private, uniquely named sibling reserved only for inventory, never for a swap.
+pub(super) struct InventoryScratch(PathBuf);
+
+impl InventoryScratch {
+    pub(super) fn create<'a>(
+        data: &'a Path,
+        other_protected: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Self, RestoreError> {
+        if !is_absolute_clean(data) || data.file_name().is_none() {
+            return Err(unreadable());
+        }
+        let parent = data.parent().ok_or_else(unreadable)?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| unreadable())?;
+        let scratch = parent.join(format!(
+            ".basal-restore-inventory-{:032x}",
+            u128::from_be_bytes(nonce)
+        ));
+        check_disjoint(&scratch, std::iter::once(data).chain(other_protected))
+            .map_err(|_| unreadable())?;
+
+        // A data folder can be a mount point even though it has a sibling.
+        // An absent folder would be created on the parent's volume.
+        let data: PathBuf = data.components().collect();
+        match directory_volume(&data) {
+            Ok(data_volume) => {
+                let resolved_parent = fs::canonicalize(parent).map_err(|_| unreadable())?;
+                if directory_volume(&resolved_parent).map_err(|_| unreadable())? != data_volume {
+                    return Err(unreadable());
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(unreadable()),
+        }
+
+        subc_os::create_private_directory_exclusive(&scratch).map_err(|_| unreadable())?;
+        Ok(Self(scratch))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for InventoryScratch {
+    fn drop(&mut self) {
+        // The parent is trusted and stable while the restore runs. Never follow
+        // a link or recursively clean a directory, even at our reserved name.
+        if !fs::symlink_metadata(&self.0)
+            .is_ok_and(|meta| meta.is_dir() && !is_link_or_reparse(&meta))
+        {
+            return;
+        }
+        for name in [STORE_FILE, WAL_FILE, SHM_FILE, JOURNAL_FILE] {
+            let file = self.0.join(name);
+            if fs::symlink_metadata(&file)
+                .is_ok_and(|meta| meta.is_file() && !is_link_or_reparse(&meta))
+            {
+                let _ = fs::remove_file(file);
+            }
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 /// Reads local automation inventory for a runless `--here` before a plan exists.
 /// Holds the sibling restore lock without creating a data folder or changing the store.
 ///

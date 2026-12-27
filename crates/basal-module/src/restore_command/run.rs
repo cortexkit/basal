@@ -23,6 +23,7 @@ const MODULE: &str = "basal";
 const STORE_FILE: &str = "store.db";
 
 /// A checked snapshot of the service step. It does not authorize replacing any data.
+#[derive(Clone)]
 pub struct CheckedStep {
     run_id: String,
     plan_sha256: String,

@@ -26,7 +26,7 @@ pub struct StagedRestore {
     writer_lease_path: PathBuf,
     store_sha256: String,
     writer_lease_sha256: String,
-    counts: Counts,
+    summary: Summary,
 }
 
 impl StagedRestore {
@@ -55,7 +55,11 @@ impl StagedRestore {
     }
 
     pub fn counts(&self) -> &Counts {
-        &self.counts
+        &self.summary.counts
+    }
+
+    pub(super) fn summary(&self) -> &Summary {
+        &self.summary
     }
 }
 
@@ -156,7 +160,7 @@ fn stage_inner(
         writer_lease_path,
         store_sha256,
         writer_lease_sha256,
-        counts: summary.counts,
+        summary,
     })
 }
 
@@ -337,7 +341,7 @@ pub(super) fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-fn preflight(path: &Path) -> Result<(), RestoreError> {
+pub(super) fn preflight(path: &Path) -> Result<(), RestoreError> {
     let unreadable_sqlite = |_| unreadable();
     let conn = open_immutable(path).map_err(unreadable_sqlite)?;
     let has_owner: bool = conn
