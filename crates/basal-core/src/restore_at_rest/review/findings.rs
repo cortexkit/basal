@@ -9,14 +9,14 @@ use crate::Result;
 mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Permission {
+pub enum Permission {
     Cleared = 1,
     Refused = 2,
     Unavailable = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Replacement {
+pub enum Replacement {
     Cleared = 1,
     Refused = 2,
     Unavailable = 3,
@@ -24,12 +24,12 @@ pub(crate) enum Replacement {
 }
 
 #[derive(Clone)]
-pub(crate) struct Finding {
-    pub(crate) flow_id: String,
-    pub(crate) candidate_digest: [u8; 32],
-    pub(crate) facts_digest: [u8; 32],
-    pub(crate) permission: Permission,
-    pub(crate) replacement: Replacement,
+pub struct Finding {
+    pub flow_id: String,
+    pub candidate_digest: [u8; 32],
+    pub facts_digest: [u8; 32],
+    pub permission: Permission,
+    pub replacement: Replacement,
 }
 
 impl fmt::Debug for Finding {
@@ -39,7 +39,7 @@ impl fmt::Debug for Finding {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rejection {
+pub enum Rejection {
     InvalidSet,
     DigestMismatch,
     ReplacementRequired,
@@ -55,7 +55,7 @@ impl fmt::Debug for Rejection {
     }
 }
 
-pub(crate) enum Join {
+pub enum Join {
     Review(Review),
     Rejected(Rejection),
 }

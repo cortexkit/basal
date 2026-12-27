@@ -7,10 +7,9 @@ use rusqlite::{Row, Transaction, types::FromSql};
 use crate::catalog_consumer::held::release::set::{CatalogEvidenceEpoch, CatalogPackageEvidence};
 use crate::{CoreError, Result, Store};
 
-use super::super::{
-    binding::{self, Binding, Evidence},
-    serving::validate_serving,
-};
+#[cfg(test)]
+use super::super::binding::{self, Evidence};
+use super::super::{binding::Binding, serving::validate_serving};
 use super::digest;
 
 mod catalog;
@@ -19,8 +18,10 @@ pub(super) mod standing;
 pub(super) mod tests;
 pub(super) mod time;
 
+pub use standing::Owner;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     Ordinary,
     Packaged,
     CatalogCopy,
@@ -107,6 +108,7 @@ impl LocalCandidate {
 /// from a valid held binding with zero rows.
 /// Capture the Catalog epoch before establishing a read snapshot, or on entry
 /// to a transaction that already holds SQLite's writer.
+#[cfg(test)]
 pub(crate) fn read(
     store: &Store,
     tx: &Transaction<'_>,
@@ -115,6 +117,16 @@ pub(crate) fn read(
     let Evidence::Held(binding) = binding::load_binding(tx)? else {
         return Ok(None);
     };
+    read_bound(store, tx, epoch, binding).map(Some)
+}
+
+/// Read candidates using the binding already validated in this transaction.
+pub(super) fn read_bound(
+    store: &Store,
+    tx: &Transaction<'_>,
+    epoch: CatalogEvidenceEpoch,
+    binding: Box<Binding>,
+) -> Result<Candidates> {
     validate_serving(tx, &binding)?;
 
     let mut statement = tx.prepare_cached(
@@ -149,7 +161,7 @@ pub(crate) fn read(
             row.finish(&binding, catalog)
         })
         .collect();
-    Ok(Some(Candidates { binding, rows }))
+    Ok(Candidates { binding, rows })
 }
 
 fn candidate(

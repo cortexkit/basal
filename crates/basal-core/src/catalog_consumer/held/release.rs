@@ -11,7 +11,6 @@ use crate::{Result, Store};
 
 pub use crate::restore_at_rest::catalog::PackageIdentity;
 
-#[cfg(test)]
 pub(crate) mod set;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

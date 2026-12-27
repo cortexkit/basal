@@ -8,10 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::{ReminderOutcome, Summary, binding};
 use crate::{CoreError, Result, templates};
 
-// The snapshot read and advancement have no production callers yet.
-#[cfg(test)]
 pub(super) mod advance;
-#[cfg(test)]
 pub(super) mod read;
 #[cfg(test)]
 mod tests;
@@ -109,7 +106,6 @@ impl Watermark {
         binding::save_meta(tx, KEY, &binding::encode(KEY, self)?)
     }
 
-    #[cfg(test)]
     pub(super) fn summary_digest(&self) -> &str {
         &self.summary_digest
     }
@@ -124,19 +120,16 @@ impl Watermark {
             .max(summary.restored_at_ms)
     }
 
-    #[cfg(test)]
     pub(super) fn latest_crossing(&self, summary: &Summary, observed_at_ms: i64) -> Option<i64> {
         self.uncrossed_boundaries(summary)
             .filter(|&boundary| boundary <= observed_at_ms)
             .max()
     }
 
-    #[cfg(test)]
     pub(super) fn next_boundary(&self, summary: &Summary) -> Option<i64> {
         self.uncrossed_boundaries(summary).min()
     }
 
-    #[cfg(test)]
     fn uncrossed_boundaries(&self, summary: &Summary) -> impl Iterator<Item = i64> {
         let cutoff = self.effective_cutoff(summary);
         self.boundaries(summary).filter(move |&ms| ms > cutoff)

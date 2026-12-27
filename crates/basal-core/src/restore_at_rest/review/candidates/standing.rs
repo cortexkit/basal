@@ -6,7 +6,7 @@ use crate::{CoreError, Result, ids, persona_off, standing as serving};
 
 use super::decode_field;
 
-pub(crate) enum Owner {
+pub enum Owner {
     Agent(String),
     Ownerless,
     Indeterminate,

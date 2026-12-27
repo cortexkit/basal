@@ -4,9 +4,13 @@ use std::fmt;
 
 use rusqlite::Transaction;
 
-use super::read::{self, Crossing, Snapshot};
+use super::read::Crossing;
+#[cfg(test)]
+use super::read::{self, Snapshot};
+#[cfg(test)]
+use crate::Store;
 use crate::{
-    CoreError, Result, Store, clock,
+    CoreError, Result, clock,
     restore_at_rest::binding::{self, Binding, Evidence},
 };
 
@@ -81,6 +85,7 @@ pub(in crate::restore_at_rest) fn advance(
 }
 
 /// Reads the committed cutoff and opens a writer only for an observed crossing.
+#[cfg(test)]
 pub(in crate::restore_at_rest) fn read_store(store: &Store) -> Result<Outcome> {
     let snapshot = store.read(|conn| {
         let tx = conn.unchecked_transaction()?;
