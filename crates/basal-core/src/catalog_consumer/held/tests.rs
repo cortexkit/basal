@@ -9,6 +9,7 @@ use crate::restore_at_rest::{Inputs, prepare};
 use crate::{Durability, RestoreHold};
 
 mod release;
+mod set_read;
 
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "copy",
