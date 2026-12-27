@@ -8,32 +8,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-11-arm, windows-latest]
+        os: [windows-11-arm]
+        trial: [1, 2]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - name: Observe the public worker from installation through the first restart interval
-        shell: powershell
+        shell: bash
         env:
           CK_RELEASE_INDEX_URL: https://cortexkit.io/releases/v1/index.json
         run: |
+          set -euo pipefail
+          printf 'Git Bash %s, arch %s\n' "$(uname -m)" "$PROCESSOR_ARCHITECTURE"
+          tmp=$(cygpath -u "$RUNNER_TEMP")
+          ck="$(cygpath -u "$LOCALAPPDATA")/CortexKit/cmd/ck.exe"
+          cat > "$tmp/watch.ps1" <<'PS'
           $ErrorActionPreference = 'Stop'
-          $installer = Join-Path $env:RUNNER_TEMP 'install.ps1'
-          Invoke-WebRequest 'https://cortexkit.io/install.ps1' -UseBasicParsing -OutFile $installer
-          if ((Get-FileHash $installer).Hash -ne '29f183b114f9fd397ead72b69b55990d94962ccc8531feb5dceb19982090f009') { throw 'Installer changed' }
           $root = Join-Path $env:LOCALAPPDATA 'cortexkit'
-          $ck = Join-Path $root 'cmd\ck.exe'
           $started = Get-Date
           Register-WmiEvent -Query "SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName='ck-basal-worker.exe'" -SourceIdentifier workerExit | Out-Null
           try {
-            $ErrorActionPreference = 'Continue'
-            powershell -NoProfile -File $installer *> "$env:RUNNER_TEMP\installation.txt"
-            Write-Host "Installer exit: $LASTEXITCODE"
-            if (!(Test-Path $ck)) { throw 'Installer did not place ck' }
-            & $ck setup --yes *> "$env:RUNNER_TEMP\setup.txt"
-            Write-Host "Setup exit: $LASTEXITCODE"
+            Set-Content "$env:RUNNER_TEMP\watch-started" 'ready'
+            while (!(Test-Path "$env:RUNNER_TEMP\setup-returned") -and ((Get-Date) - $started).TotalMinutes -lt 12) { Start-Sleep 2 }
           } finally {
-            $ErrorActionPreference = 'Stop'
             Start-Sleep -Seconds 75
             foreach ($exe in 'ck-basal.exe','ck-basal-worker.exe') {
               $file = Join-Path $root "bin\$exe"
@@ -58,5 +55,18 @@ jobs:
             Get-ChildItem -Path $root -Filter '*basal*.log' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
               Select-String -Path $_.FullName -Pattern 'window station mode=|spawning a worker failed:|basal is serving' | ForEach-Object { Write-Host $_.Line }
             }
-            if ($workers.Count -eq 0) { throw 'No warm worker' }
+            if ($workers.Count -ne 2) { throw 'Unexpected warm worker count' }
           }
+          PS
+          powershell -NoProfile -File "$tmp/watch.ps1" &
+          watcher=$!
+          for n in {1..30}; do test ! -f "$tmp/watch-started" || break; sleep 1; done
+          test -f "$tmp/watch-started"
+          powershell -NoProfile -Command '$env:PROCESSOR_ARCHITECTURE; [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture; [Runtime.InteropServices.RuntimeInformation]::OSArchitecture'
+          curl -fsSL https://cortexkit.io/install.ps1 -o "$tmp/install.ps1"
+          echo "29f183b114f9fd397ead72b69b55990d94962ccc8531feb5dceb19982090f009  $tmp/install.ps1" | sha256sum -c -
+          powershell -NoProfile -Command '& ([scriptblock]::Create([IO.File]::ReadAllText("$env:RUNNER_TEMP\install.ps1")))' > "$tmp/install.log" 2>&1 || echo "Installer exit $?"
+          "$ck" setup --yes > "$tmp/setup.log" 2>&1 || echo "Setup exit $?"
+          touch "$tmp/setup-returned"
+          "$ck" --json health > "$tmp/health.json" || echo "Health exit $?"
+          wait "$watcher"
