@@ -170,16 +170,43 @@ pub struct Call {
     pub request: Option<Value>,
 }
 
+fn ongoing_copy(conn: &Connection, id: &str) -> Result<(i64, bool), String> {
+    let (seq, ran, stored_end) = conn
+        .query_row(
+            "SELECT seq, EXISTS(SELECT 1 FROM run_history WHERE flow_id=?1 AND state='succeeded'), expires_at
+             FROM template_instances WHERE flow_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    // For a watch with no end, prefrontal stores NULL in expires_at, but
+    // basal stores an integer that instance_deadline decodes as None.
+    if basal_core::templates::instance_deadline(stored_end).is_some() {
+        return Err("the watch has a finite end".into());
+    }
+    Ok((seq, ran))
+}
+
+#[test]
+fn ongoing_watch_checks_the_stored_deadline_and_its_own_run() {
+    let c = basal_core::sqlite::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE template_instances(flow_id TEXT,seq INTEGER,expires_at INTEGER NOT NULL);
+         CREATE TABLE run_history(flow_id TEXT,state TEXT);
+         INSERT INTO template_instances VALUES ('watch',7,9223372036854775807),('other',9,123);
+         INSERT INTO run_history VALUES ('watch','failed'),('other','succeeded');",
+    )
+    .unwrap();
+    assert_eq!(ongoing_copy(&c, "watch"), Ok((7, false)));
+    assert!(ongoing_copy(&c, "other").is_err());
+    c.execute_batch("INSERT INTO run_history VALUES ('watch','succeeded');")
+        .unwrap();
+    assert_eq!(ongoing_copy(&c, "watch"), Ok((7, true)));
+}
+
 impl BasalStore {
     pub fn ongoing_copy(&self, id: &str) -> Result<(i64, bool), String> {
-        open(&self.path)?
-            .query_row(
-                "SELECT seq, EXISTS(SELECT 1 FROM run_history WHERE flow_id=?1 AND state='succeeded')
-                 FROM template_instances WHERE flow_id=?1 AND expires_at IS NULL",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|e| e.to_string())
+        ongoing_copy(&open(&self.path)?, id)
     }
 
     /// Resolve a package's local card ID to the provider's answerable ID and

@@ -63,7 +63,12 @@ pub(super) async fn ongoing(rig: &Rig, agent: &Agent, tag: &str) -> Case {
         json!({"basal":rig.basal.ongoing_copy(id),"reader":rig.core.template_copy(id)}),
     );
     let end = rig.flow(agent, "end", json!({"flow_id":id})).await;
-    case.check("the Fonso ends the watch", end.is_ok(), evidence(&end));
+    case.check(
+        "the Fonso ends the watch",
+        end.as_ref()
+            .is_ok_and(|v| v["flow_id"] == id && v["ended"] == true),
+        evidence(&end),
+    );
     if let Some(previous) = live {
         let ended = poll(Duration::from_secs(90), || async {
             let (seq, _) = rig.basal.ongoing_copy(id).ok()?;
