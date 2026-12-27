@@ -13,16 +13,16 @@ const KEY: &str = "restore.catalog";
 const VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PackageIdentity {
-    pub(crate) package: String,
-    pub(crate) item_id: String,
-    pub(crate) version: u32,
+pub struct PackageIdentity {
+    pub package: String,
+    pub item_id: String,
+    pub version: u32,
     // Older Catalog rows can lack the Catalog version or archive digest.
     // Only the baseline permits missing fields, so they cannot match a selection.
-    pub(crate) catalog_semver: Option<String>,
-    pub(crate) incarnation: String,
-    pub(crate) code_hash: [u8; 32],
-    pub(crate) archive_sha256: Option<String>,
+    pub catalog_semver: Option<String>,
+    pub incarnation: String,
+    pub code_hash: [u8; 32],
+    pub archive_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

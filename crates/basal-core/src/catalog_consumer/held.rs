@@ -17,6 +17,7 @@ use crate::restore_at_rest::catalog::{
 use crate::{CoreError, Result, Store};
 
 mod commit;
+pub mod release;
 #[cfg(test)]
 mod tests;
 pub use commit::HeldCommit;

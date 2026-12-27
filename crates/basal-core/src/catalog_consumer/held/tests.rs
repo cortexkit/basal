@@ -2,10 +2,13 @@ use std::sync::mpsc;
 
 use serde_json::json;
 
+use super::release::{Qualification, ReleaseEvidenceError, ReleaseGeneration};
 use super::*;
 use crate::codemode::store::tests::{TempStore, prepare_restore, temp_store};
 use crate::restore_at_rest::{Inputs, prepare};
 use crate::{Durability, RestoreHold};
+
+mod release;
 
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "copy",
@@ -649,19 +652,37 @@ fn release_transaction_fences_the_evidence_writer_even_with_cached_hold() {
     let original = marker(store);
     let (release_ready, release_started) = mpsc::channel();
     let (read_ready, read_finished) = mpsc::channel();
+    let path = f.dir.path().join("core.db");
+    let a = identity("a");
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
             release_started.recv().unwrap();
             store.mark_held_catalog_evidence_unsaved();
+            let other = Connection::open(path).unwrap();
+            other.busy_timeout(std::time::Duration::ZERO).unwrap();
+            assert_eq!(
+                other
+                    .execute_batch("BEGIN IMMEDIATE")
+                    .unwrap_err()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
             read_ready.send(()).unwrap();
             store.record_held_catalog_evidence(&expected, &GenerationEvidence::default(), false)
         });
-        store.write(|tx| {
-            assert_eq!(store.read_held_catalog_state(tx)?.unwrap().marker, original);
+        let expected_marker = &original;
+        store.write(move |tx| {
+            assert_eq!(&store.read_held_catalog_state(tx)?.unwrap().marker, expected_marker);
+            assert_eq!(store.held_catalog_qualification(tx, INPUTS.run_id, &a)?, Qualification::Qualified(ReleaseGeneration { id: "G".into(), sequence: 1 }));
+            let confirmed = store.held_catalog_differences(tx, INPUTS.run_id)?.unwrap();
+            assert!(confirmed.entries.iter().any(|e| e.package == a.package && e.confirmed.is_some()));
             release_ready.send(()).unwrap();
             read_finished.recv().unwrap();
-            assert_eq!(load_state(tx)?.unwrap().marker, original);
+            assert_eq!(&load_state(tx)?.unwrap().marker, expected_marker);
             assert!(store.read_held_catalog_state(tx)?.unwrap().marker.confirmation.is_none());
+            assert_eq!(store.held_catalog_qualification(tx, INPUTS.run_id, &a)?, Qualification::NoConfirmedGeneration);
+            let suppressed = store.held_catalog_differences(tx, INPUTS.run_id)?.unwrap();
+            assert!(suppressed.entries.iter().all(|e| e.confirmed.is_none()));
             tx.execute("DELETE FROM meta WHERE key IN ('restore.at_rest', 'restore.local_initialization')", [])?;
             Ok(())
         }).unwrap();
@@ -674,6 +695,10 @@ fn release_transaction_fences_the_evidence_writer_even_with_cached_hold() {
     assert!(store.held_catalog_progress().unwrap().is_none());
     let persisted = store
         .read(|conn| {
+            assert_eq!(
+                store.held_catalog_differences(conn, INPUTS.run_id)?,
+                Err(ReleaseEvidenceError::MissingOrInvalid)
+            );
             Ok(conn.query_row(
                 "SELECT value FROM meta WHERE key='restore.catalog'",
                 [],
