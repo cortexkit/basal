@@ -1,0 +1,276 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "basal",
+  "causes": [
+    {
+      "code": "agent_archived",
+      "group": "wait",
+      "about": "The Fonso that owns this automation is archived.",
+      "values": []
+    },
+    {
+      "code": "agent_moved",
+      "group": "other",
+      "about": "The Fonso has moved to another computer.",
+      "values": []
+    },
+    {
+      "code": "agent_moving",
+      "group": "wait",
+      "about": "The Fonso is moving to another computer.",
+      "values": []
+    },
+    {
+      "code": "agent_retired",
+      "group": "not_found",
+      "about": "This automation needs a Fonso that has been retired.",
+      "values": []
+    },
+    {
+      "code": "approval_declined",
+      "group": "permission",
+      "about": "You declined the request to run this automation.",
+      "values": []
+    },
+    {
+      "code": "approval_expired",
+      "group": "wait",
+      "about": "The approval request ended without an answer.",
+      "values": []
+    },
+    {
+      "code": "bus_unreachable",
+      "group": "connection",
+      "about": "The message bus cannot be reached. The duration is the length of the outage, when known.",
+      "values": [
+        {
+          "name": "duration",
+          "type": "duration",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "event_reader_retrying",
+      "group": "wait",
+      "about": "Automations is trying to receive events again. Some automations may start late.",
+      "values": []
+    },
+    {
+      "code": "flow_action_not_permitted",
+      "group": "permission",
+      "about": "This request does not have permission to change the automation.",
+      "values": []
+    },
+    {
+      "code": "flow_change_unknown",
+      "group": "other",
+      "about": "Automations could not confirm whether the change took effect.",
+      "values": []
+    },
+    {
+      "code": "flow_needs_reconcile",
+      "group": "other",
+      "about": "Automations cannot tell whether a step of this automation finished.",
+      "values": []
+    },
+    {
+      "code": "flow_not_found",
+      "group": "not_found",
+      "about": "Automations could not find this automation.",
+      "values": []
+    },
+    {
+      "code": "flow_read_failed",
+      "group": "other",
+      "about": "Automations could not read the requested information.",
+      "values": []
+    },
+    {
+      "code": "flow_removed",
+      "group": "not_found",
+      "about": "This automation has been removed.",
+      "values": []
+    },
+    {
+      "code": "key_not_granted",
+      "group": "permission",
+      "about": "This automation did not get permission to use a key it needs.",
+      "values": []
+    },
+    {
+      "code": "managed_copy",
+      "group": "permission",
+      "about": "You cannot remove this automation from the Flows page.",
+      "values": []
+    },
+    {
+      "code": "module_not_running",
+      "group": "wait",
+      "about": "A required module is not running on this computer.",
+      "values": [
+        {
+          "name": "module",
+          "type": "thing",
+          "of": "module"
+        }
+      ]
+    },
+    {
+      "code": "move_check_pending",
+      "group": "wait",
+      "about": "Automations could not finish checking this automation on the new computer.",
+      "values": []
+    },
+    {
+      "code": "move_install_failed",
+      "group": "settings",
+      "about": "This automation could not be installed on the new computer.",
+      "values": []
+    },
+    {
+      "code": "move_not_checked",
+      "group": "wait",
+      "about": "Automations has not checked this automation on the new computer yet.",
+      "values": []
+    },
+    {
+      "code": "move_package_missing",
+      "group": "not_found",
+      "about": "This computer has no approved version of the package this automation needs.",
+      "values": []
+    },
+    {
+      "code": "move_reason_unknown",
+      "group": "other",
+      "about": "Automations could not tell why this automation is still waiting after the move.",
+      "values": []
+    },
+    {
+      "code": "move_settings_invalid",
+      "group": "settings",
+      "about": "The settings of this automation do not work on the new computer.",
+      "values": []
+    },
+    {
+      "code": "move_version_mismatch",
+      "group": "update",
+      "about": "The same package version contains different instructions on this computer.",
+      "values": []
+    },
+    {
+      "code": "operator_required",
+      "group": "permission",
+      "about": "Only the person who manages this computer can do that.",
+      "values": []
+    },
+    {
+      "code": "permission_lost",
+      "group": "permission",
+      "about": "This automation lost a permission it needs.",
+      "values": []
+    },
+    {
+      "code": "permissions_refused",
+      "group": "permission",
+      "about": "The service refused permission records. The count is the number of records refused, when available.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "persona_off",
+      "group": "settings",
+      "about": "The persona that provides this automation is off.",
+      "values": []
+    },
+    {
+      "code": "persona_unknown",
+      "group": "not_found",
+      "about": "This package has no automation for that persona.",
+      "values": []
+    },
+    {
+      "code": "rate_paused",
+      "group": "limit",
+      "about": "Automations paused this automation because it repeatedly reached its limit.",
+      "values": []
+    },
+    {
+      "code": "restarting_after_error",
+      "group": "defect",
+      "about": "Automations stopped after an error and needs to restart.",
+      "values": []
+    },
+    {
+      "code": "run_cancelled",
+      "group": "other",
+      "about": "The run was cancelled. Some steps may have finished.",
+      "values": []
+    },
+    {
+      "code": "run_engine_mismatch",
+      "group": "update",
+      "about": "This run cannot continue because the program that runs it has changed.",
+      "values": []
+    },
+    {
+      "code": "run_failed",
+      "group": "other",
+      "about": "The run failed. Some steps may have finished.",
+      "values": []
+    },
+    {
+      "code": "run_log_damaged",
+      "group": "disk",
+      "about": "Automations cannot start because its record of unfinished runs is damaged.",
+      "values": []
+    },
+    {
+      "code": "start_failed",
+      "group": "defect",
+      "about": "Automations could not start.",
+      "values": []
+    },
+    {
+      "code": "starting",
+      "group": "wait",
+      "about": "Automations is starting.",
+      "values": []
+    },
+    {
+      "code": "stopping",
+      "group": "wait",
+      "about": "Automations is stopping.",
+      "values": []
+    },
+    {
+      "code": "waiting_for_card",
+      "group": "wait",
+      "about": "This automation needs your approval.",
+      "values": []
+    },
+    {
+      "code": "waiting_for_key",
+      "group": "wait",
+      "about": "A key this automation needs has not been confirmed yet.",
+      "values": []
+    },
+    {
+      "code": "worker_missing",
+      "group": "not_found",
+      "about": "The program that runs your automations is missing.",
+      "values": []
+    },
+    {
+      "code": "worker_start_failed",
+      "group": "defect",
+      "about": "Automations could not start the program that runs your automations.",
+      "values": []
+    }
+  ]
+}
