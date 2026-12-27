@@ -131,8 +131,9 @@ impl OpError {
     pub(crate) fn restore_pending() -> Self {
         Self::new(
             "restore_pending",
-            "Basal is holding automations after a restore; retry after release",
+            "Automations is waiting for review after a restore. Try again after the review.",
         )
+        .with_detail(Some(json!({"retryable": true})))
     }
 
     fn with_detail(mut self, detail: Option<Value>) -> Self {

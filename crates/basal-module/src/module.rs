@@ -112,7 +112,9 @@ impl Module {
     pub(crate) fn guard_flow_tool(&self) -> Result<(), subc_protocol::ErrorBody> {
         if self.automations_held() {
             let refusal = crate::ops::OpError::restore_pending();
-            return Err(subc_protocol::ErrorBody::new(refusal.code, refusal.message));
+            let mut error = subc_protocol::ErrorBody::new(refusal.code, refusal.message);
+            error.detail = refusal.detail;
+            return Err(error);
         }
         Ok(())
     }

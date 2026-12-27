@@ -2114,6 +2114,9 @@ mod startup_tests {
         let (kind, reply) = request_reply(harness, route, body.clone()).await;
         assert_eq!(kind, FrameType::Error, "{body}: {reply}");
         assert_eq!(reply["code"], code, "{body}: {reply}");
+        if code == "restore_pending" {
+            assert_eq!(reply["detail"]["retryable"], true, "{body}: {reply}");
+        }
     }
 
     fn reserved(module_id: &str) -> Principal {
@@ -2169,6 +2172,36 @@ mod startup_tests {
         )
         .await;
         let caller = Caller::Operator;
+        // Agent Coordination must keep the saved automation settings and retry
+        // after review. Record both operations under its actual caller role.
+        let coordination = request_route(
+            &mut harness,
+            9,
+            management.clone(),
+            reserved(caller::CORE_MODULE),
+            None,
+        )
+        .await;
+        let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors");
+        let mut exchanges = Vec::new();
+        for name in ["register-first-persona.json", "ensure-alfonso.json"] {
+            let mut request: Value = serde_json::from_slice(
+                &std::fs::read(vectors.join("package-persona-v1").join(name)).unwrap(),
+            )
+            .unwrap();
+            request.as_object_mut().unwrap().remove("reply").unwrap();
+            let (kind, error) = request_reply(&mut harness, coordination, request.clone()).await;
+            assert_eq!(kind, FrameType::Error);
+            assert_eq!(error["code"], "restore_pending");
+            assert_eq!(error["detail"]["retryable"], true);
+            exchanges.push(json!({"request":request,"error":error}));
+        }
+        let path = vectors.join("restore-pending-v1.json");
+        let recording = serde_json::to_string_pretty(&exchanges).unwrap() + "\n";
+        if std::env::var_os("BASAL_CAPTURE_RESTORE_PENDING").is_some() {
+            std::fs::write(&path, &recording).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), recording);
         for &(method, _, _) in crate::manifest::OPERATIONS {
             if matches!(
                 method,
