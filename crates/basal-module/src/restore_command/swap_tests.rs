@@ -15,6 +15,9 @@ use super::super::test_support::{
 use super::*;
 use crate::restore_lock::RestoreLock;
 
+#[path = "swap_undo_tests.rs"]
+mod undo_tests;
+
 const PRIVATE_FLOW: &str = "Private local automation name";
 
 fn private_dir(path: PathBuf) -> PathBuf {
