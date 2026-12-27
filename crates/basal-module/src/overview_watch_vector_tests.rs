@@ -153,6 +153,11 @@ async fn overview_watch_vectors_carry_run_causes_in_snapshots_and_changes() {
     let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
     let corr = request(&mut harness, route, METHOD, json!({"changes":true})).await;
     let opened = snapshot(&mut harness, corr).await;
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/flows-overview-watch-v2/snapshot.json"
+    ))
+    .unwrap();
+    assert_eq!(opened, recorded, "starting snapshot for the changes frame");
     let clock = &f.clock;
     clock.set(T0 + 1_000);
     f.module

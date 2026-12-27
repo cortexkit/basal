@@ -1,4 +1,5 @@
 use super::*;
+use basal_core::agent_move::waiting::{self, Due};
 
 const PHONE_LEGACY: &str = "phone-extra-legacy.json";
 
@@ -69,7 +70,11 @@ fn extra_vectors() -> BTreeMap<String, Value> {
             Ok(())
         }).unwrap();
     }
-    // Both rows have the same legacy display label, but only one has a module ID.
+    // Keep the stored reasons out of reach of the move worker, including while
+    // the manual clock advances to finish the synthetic runs below.
+    let retry_at = T0 + 60_000;
+    // The old and new module rows share a legacy display label, but only the
+    // new row has a valid module ID.
     for (id, reason, module_id) in [
         ("legacy-move", "not_ready", None),
         ("module-move", "not_ready", Some("synthetic-module")),
@@ -91,9 +96,13 @@ fn extra_vectors() -> BTreeMap<String, Value> {
         }
         f.module.rt.store().write(|tx| {
             tx.execute("UPDATE flows SET state='disabled',disabled_by='move',disabled_reason='moved_pending_approval',disabled_at=?2 WHERE flow_id=?1", params![id,T0])?;
-            tx.execute(r#"INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since,checked_at,last_check)
-                VALUES (?1,?2,'cut-synthetic',1,zeroblob(32),'{"state":"enabled"}',?3,?3,?4)"#,
-                params![id,OWNER,T0,last.to_string()])?;
+            tx.execute(r#"INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since,checked_at,retry_at,last_check)
+                VALUES (?1,?2,'cut-synthetic',1,zeroblob(32),'{"state":"enabled"}',?3,?3,?4,?5)"#,
+                params![id,OWNER,T0,retry_at,last.to_string()])?;
+            let flow = json!([id]).to_string();
+            let pending = waiting::list(tx, Some(&flow), T0)?;
+            assert_eq!(pending.len(), 1, "{id} must be listed as waiting");
+            assert_eq!(pending[0].due, Due::Never, "{id} must not be eligible for a new look");
             Ok(())
         }).unwrap();
     }
