@@ -408,9 +408,12 @@ impl Shared {
         let result = tokio::task::spawn_blocking(move || shared.read())
             .await
             .unwrap_or_else(|e| {
-                Err(OpError::new(
-                    "internal",
-                    format!("overview read thread ended: {e}"),
+                use crate::flow_causes::{self, Fact, Stage};
+                Err(flow_causes::error(
+                    &self.caller,
+                    OpError::new("internal", format!("overview read thread ended: {e}")),
+                    Fact::ReadFailed,
+                    Stage::Read,
                 ))
             });
         let number = {

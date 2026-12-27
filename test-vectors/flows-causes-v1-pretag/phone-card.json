@@ -1,0 +1,131 @@
+{
+  "allowed_actions": [
+    "uninstall"
+  ],
+  "audience": null,
+  "causes": [
+    {
+      "code": "waiting_for_card",
+      "group": "wait"
+    }
+  ],
+  "disabled": null,
+  "flow_id": "flow-history",
+  "installs": [
+    {
+      "approval": {
+        "kind": "card"
+      },
+      "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "requested_at_ms": 1777593600006,
+      "requested_by": "local",
+      "state": "pending",
+      "version": 6
+    },
+    {
+      "approval": {
+        "kind": "card"
+      },
+      "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decided_at_ms": 1777593600006,
+      "requested_at_ms": 1777593600005,
+      "requested_by": "operator",
+      "state": "stale",
+      "version": 5
+    },
+    {
+      "approval": {
+        "kind": "card"
+      },
+      "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decided_at_ms": 1777593600005,
+      "requested_at_ms": 1777593600004,
+      "requested_by": "operator",
+      "state": "rejected",
+      "version": 4
+    },
+    {
+      "approval": {
+        "kind": "card"
+      },
+      "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decided_at_ms": 1777593600004,
+      "requested_at_ms": 1777593600003,
+      "requested_by": "operator",
+      "state": "expired",
+      "version": 3
+    },
+    {
+      "approval": {
+        "kind": "card"
+      },
+      "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decided_at_ms": 1777593600003,
+      "requested_at_ms": 1777593600002,
+      "requested_by": "operator",
+      "state": "declined",
+      "version": 2
+    },
+    {
+      "approval": {
+        "kind": "policy",
+        "rule": "synthetic-rule"
+      },
+      "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "decided_at_ms": 1777593600001,
+      "requested_at_ms": 1777593600000,
+      "requested_by": "agent_phone_owner",
+      "state": "approved",
+      "version": 1
+    }
+  ],
+  "last_run": null,
+  "manifest": {
+    "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+    "id": "flow-history",
+    "ops": [
+      {
+        "module": "mock",
+        "op": "echo"
+      },
+      {
+        "module": "mock",
+        "op": "send"
+      }
+    ],
+    "purpose": "A test flow.",
+    "sinks": [
+      {
+        "agent": "Target",
+        "digest_max": "piggyback"
+      }
+    ],
+    "title": "Pending title",
+    "trigger": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review",
+          "version": 1
+        }
+      ]
+    },
+    "version": 6
+  },
+  "owner": null,
+  "purpose": "A test flow.",
+  "runs": [],
+  "state": "pending_approval",
+  "title": "Pending title",
+  "trigger": "on plexus pull_request_review",
+  "version": 6,
+  "when": {
+    "events": [
+      {
+        "module": "plexus",
+        "name": "pull_request_review"
+      }
+    ],
+    "repeats": true
+  }
+}

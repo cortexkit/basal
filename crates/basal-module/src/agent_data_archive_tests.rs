@@ -68,11 +68,11 @@ fn archive_agent(door: &FakeDoor, a: &Computer) -> Value {
 
 fn assert_archived_refusal(error: crate::ops::OpError, what: &str) {
     assert_eq!(error.code, "agent_archived", "{what}");
-    assert_eq!(
-        error.detail,
-        Some(json!({"agent_id": AGENT, "archive_id": ARCHIVE_ID})),
-        "{what}"
-    );
+    let mut detail = json!({"agent_id": AGENT, "archive_id": ARCHIVE_ID});
+    if what == "flow.uninstall" {
+        detail["causes"] = json!([{"code":"agent_archived","group":"wait","started":"no"}]);
+    }
+    assert_eq!(error.detail, Some(detail), "{what}");
     assert_eq!(
         error.message,
         format!(
