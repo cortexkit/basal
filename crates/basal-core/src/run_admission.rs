@@ -385,14 +385,16 @@ impl RunAdmission {
         })
     }
 
+    // Take the store and clock from the preview itself. Even an identical
+    // approved version in another store must never receive the preview inputs.
     pub(crate) fn admit_preview(
-        &self,
         preview: &PreparedPreview<'_>,
         trigger_id: &str,
         trigger: JsonText,
-        ctx: &AdmitContext,
     ) -> Result<Admission> {
-        self.batch(|tx| {
+        let admission = preview.scratch().staged_admission();
+        let ctx = preview.scratch().admit_context()?;
+        admission.batch(|tx| {
             let flow = preview.flow_id();
             let approved = install::approved(tx, flow)?;
             let approved = approved
@@ -400,13 +402,13 @@ impl RunAdmission {
                 .filter(|approved| preview.matches_approval(approved))
                 .ok_or_else(|| CoreError::Invalid("prepared preview approval changed".into()))?;
             fire(tx, || {
-                self.current_attempt(
+                admission.current_attempt(
                     tx,
                     flow,
                     trigger_id,
                     trigger,
                     "manual",
-                    ctx,
+                    &ctx,
                     None,
                     Some(approved),
                     Some(preview.inputs()),

@@ -1500,7 +1500,7 @@ impl Runtime {
         }
         Ok(())
     }
-    fn publish_admission(&self, admission: Admission) -> Result<Admission> {
+    pub(crate) fn publish_admission(&self, admission: Admission) -> Result<Admission> {
         self.register_admission(&admission)?;
         self.shared.signal.bump();
         Ok(admission)
