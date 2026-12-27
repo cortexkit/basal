@@ -589,7 +589,7 @@ fn seed_on_create(rt: &Runtime) -> Value {
 
 #[test]
 fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
-    use crate::decisions::{Answered, CardState, KEEP, REENABLE};
+    use crate::decisions::{Answered, CardState, KEEP};
     let f = Fixture::new("removed-watch-answer");
     let template = "cortexkit--flow-watch-github";
     let manifest = json!({
@@ -625,22 +625,7 @@ fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
         assert!(
             matches!(&context,basal_host::DecisionContext::ResumeRemoved{params,..} if params == &reply["params"])
         );
-        f.rt.select_decision_path(card.seq, &path, true).unwrap();
-        let elicitation_id = format!("decision-{}", card.seq);
-        f.rt.decision_raised(card.seq, card.revision, &elicitation_id)
-            .unwrap();
-        basal_host::DecisionAnswer {
-            grant_context: Some(context),
-            elicitation_id,
-            choice: Some(REENABLE.into()),
-            presence_verified: true,
-            dedup_key: Some(card.dedup_key),
-            flow_id: card.flow_id,
-            version: card.version,
-            decision: card.kind,
-            run_id: None,
-            call_key: None,
-        }
+        raise_resume_decision(&f, &path, card)
     };
     let answer = |a| f.rt.answer_decision_on(&path, a).unwrap();
     let first = start("original");
@@ -693,6 +678,30 @@ fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
     f.rt.config().clock.set(3_601_001);
     assert_eq!(answer(&late), Answered::Now(CardState::Stale));
     assert!(!f.rt.flow(&late.flow_id).unwrap().unwrap().enabled);
+}
+
+fn raise_resume_decision(
+    f: &Fixture,
+    path: &basal_host::DecisionPath,
+    card: crate::decisions::DecisionRecord,
+) -> basal_host::DecisionAnswer {
+    let context = card.context().unwrap();
+    f.rt.select_decision_path(card.seq, path, true).unwrap();
+    let elicitation_id = format!("decision-{}", card.seq);
+    f.rt.decision_raised(card.seq, card.revision, &elicitation_id)
+        .unwrap();
+    basal_host::DecisionAnswer {
+        grant_context: Some(context),
+        elicitation_id,
+        choice: Some(crate::decisions::REENABLE.into()),
+        presence_verified: true,
+        dedup_key: Some(card.dedup_key),
+        flow_id: card.flow_id,
+        version: card.version,
+        decision: card.kind,
+        run_id: None,
+        call_key: None,
+    }
 }
 
 #[test]
@@ -938,6 +947,270 @@ fn operator_removal_matches_new_lifetimes_without_widening_the_removed_filter() 
     );
     let id = crate::templates::instance_id("github-ci-watch", "BASAL", &request);
     assert!(f.rt.flow(&id).unwrap().is_none());
+}
+
+#[test]
+fn operator_removal_crosses_both_names_of_a_superseded_template() {
+    let f = Fixture::new("operator-removal-superseded-template");
+    seed_watch_replacement(&f);
+    let original = start_watch(&f, "watch-github", "BASAL", 7, "original");
+    let original_id = original["flow_id"].as_str().unwrap();
+    f.rt.uninstall_flow(original_id).unwrap();
+    f.rt.supersede_package(
+        crate::packages::PackageRegistrar::Reconciler(crate::packages::PackageReconciler::Core),
+        "watch-github",
+        "cortexkit--flow-watch-github",
+    )
+    .unwrap();
+
+    for (name, note) in [
+        ("watch-github", "using the old name"),
+        ("cortexkit--flow-watch-github", "using the new name"),
+    ] {
+        let held = start_watch(&f, name, "BASAL", 7, note);
+        assert_ne!(held["flow_id"], original_id);
+        assert_eq!(held["template"], "cortexkit--flow-watch-github");
+        assert_eq!(held["paused"], true, "request via {name}");
+        assert_eq!(held["next_fire_at_ms"], Value::Null);
+        if name == "watch-github" {
+            assert_eq!(held["moved_from"], name);
+        } else {
+            assert!(held.get("moved_from").is_none());
+        }
+        assert!(f.ids().is_empty());
+    }
+    let cards = f.rt.decisions_due().unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(cards.iter().all(|card| matches!(
+        card.context().unwrap(),
+        basal_host::DecisionContext::ResumeRemoved { template, .. }
+            if template == "cortexkit--flow-watch-github"
+    )));
+    assert!(
+        start_watch(&f, "watch-github", "BASAL", 8, "other target")
+            .get("paused")
+            .is_none()
+    );
+}
+
+#[test]
+fn operator_removal_by_the_new_name_is_honored_by_the_builtin_template() {
+    let f = Fixture::new("operator-removal-prefixed-template");
+    seed_watch_replacement(&f);
+    let unreadable = start_watch(&f, "watch-github", "BASAL", 8, "unreadable");
+    let original = start_watch(&f, "cortexkit--flow-watch-github", "BASAL", 7, "original");
+    let original_id = original["flow_id"].as_str().unwrap();
+    let unreadable_id = unreadable["flow_id"].as_str().unwrap();
+    for id in [unreadable_id, original_id] {
+        f.rt.uninstall_flow(id).unwrap();
+    }
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE template_instances SET params='{}' WHERE flow_id=?1",
+                [unreadable_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let held = start_watch(&f, "watch-github", "BASAL", 7, "changed settings");
+    assert_ne!(held["flow_id"], original_id);
+    assert_eq!(held["template"], "watch-github");
+    assert_eq!(held["paused"], true);
+    assert_eq!(held["next_fire_at_ms"], Value::Null);
+    assert!(f.ids().is_empty());
+    assert!(
+        start_watch(&f, "watch-github", "ALF", 7, "other owner")
+            .get("paused")
+            .is_none()
+    );
+}
+
+fn watch_manifest(id: &str, version: u32) -> Value {
+    json!({
+        "id":id,"version":version,"purpose":"Wait for one issue.",
+        "explanation":"Exercises creation and scheduled runs without external effects.",
+        "trigger":{"on_create":true,"schedule":{"interval":"5m"}},
+        "params":{
+            "repo":{"type":"string","max_bytes":200},"kind":{"type":"enum","values":["issue","pr"]},
+            "number":{"type":"integer","min":1,"max":1000},"note":{"type":"string","max_bytes":100}
+        },"template":{"max_per_agent":10,"max_lifetime":"1d"}
+    })
+}
+
+fn watch_params(number: u32, note: &str) -> Value {
+    json!({"repo":"acme/example","kind":"issue","number":number,"note":note})
+}
+
+fn seed_watch_replacement(f: &Fixture) {
+    let script = "return true;";
+    f.rt.register_approved_package_fixture(script, &watch_manifest("watch-github", 1).to_string())
+        .unwrap();
+    let package = "cortexkit--flow-watch-github";
+    let manifest = watch_manifest(package, 1).to_string();
+    let hash = crate::ids::code_hash(script, &manifest);
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+                 VALUES (?1,1,'@cortexkit/flow-watch-github','first',?2,?3,?4,0,'[]',1,1)",
+                rusqlite::params![package, hash.as_slice(), script, manifest],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn start_watch(f: &Fixture, name: &str, agent: &str, number: u32, note: &str) -> Value {
+    f.rt.instantiate(name, 1, agent, &watch_params(number, note), "1h")
+        .unwrap()
+}
+
+#[test]
+fn operator_removal_question_follows_operator_and_module_changes_to_a_live_copy() {
+    use crate::decisions::{Answered, CardState};
+    use crate::packages::InstanceMaker::{Module, Operator};
+
+    let f = Fixture::new("operator-removal-question-updated");
+    let template = "watch-github";
+    for (version, script) in [(1, "return 1;"), (2, "return 2;")] {
+        crate::test_support::seed_stored_version(
+            &f.rt,
+            script,
+            &watch_manifest(template, version).to_string(),
+            true,
+        )
+        .unwrap();
+    }
+    let original = start_watch(&f, template, "BASAL", 7, "original");
+    f.rt.uninstall_flow(original["flow_id"].as_str().unwrap())
+        .unwrap();
+    let held = start_watch(&f, template, "BASAL", 7, "held");
+    let id = held["flow_id"].as_str().unwrap();
+    let values = &held["params"];
+    let update = |version, lifetime, maker| {
+        f.rt.instantiate_selected(template, Some(version), "BASAL", values, lifetime, maker)
+            .map(|(reply, _)| reply)
+    };
+    let path = basal_host::DecisionPath::Consent("cingulate".into());
+    let raised = |version, expires_at| {
+        let cards = f.rt.decision_cards().unwrap();
+        let open: Vec<_> = cards
+            .into_iter()
+            .filter(|card| card.state == CardState::Open)
+            .collect();
+        assert_eq!(open.len(), 1);
+        let card = open.into_iter().next().unwrap();
+        assert_eq!(card.flow_id, id);
+        assert_eq!(card.version, version);
+        let basal_host::DecisionContext::ResumeRemoved {
+            params,
+            expires_at: end,
+            ..
+        } = card.context().unwrap()
+        else {
+            panic!("expected a resume question for {id}");
+        };
+        assert_eq!(&params, values);
+        assert_eq!(end, expires_at, "resume question expires_at");
+        raise_resume_decision(&f, &path, card)
+    };
+    let original = raised(1, held["expires_at"].as_i64());
+    assert_eq!(
+        update(1, "1h", Operator).unwrap()["expires_at"],
+        held["expires_at"]
+    );
+    assert!(matches!(
+        update(2, "2d", Module { module: "core" }),
+        Err(crate::templates::TemplateError::Refused(r)) if r.code == "lifetime_too_long"
+    ));
+    let cards = f.rt.decision_cards().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].state, CardState::Open);
+    assert_eq!(Some(&cards[0].dedup_key), original.dedup_key.as_ref());
+
+    let extended = update(1, "2h", Operator).unwrap();
+    assert_eq!(extended["flow_id"], id);
+    assert_eq!(extended["paused"], true);
+    assert_ne!(extended["expires_at"], held["expires_at"]);
+    let later = raised(1, extended["expires_at"].as_i64());
+    let upgraded = update(2, "2h", Module { module: "core" }).unwrap();
+    assert_eq!(upgraded["flow_id"], id);
+    assert_eq!(upgraded["paused"], true);
+    assert_eq!(upgraded["expires_at"], extended["expires_at"]);
+    let latest = raised(2, extended["expires_at"].as_i64());
+
+    let answer = |a| f.rt.answer_decision_on(&path, a).unwrap();
+    for old in [&original, &later] {
+        assert_ne!(old.dedup_key, latest.dedup_key);
+        assert_eq!(answer(old), Answered::AlreadyAnswered(CardState::Stale));
+    }
+    assert!(!f.rt.flow(id).unwrap().unwrap().enabled);
+    assert!(f.ids().is_empty());
+    assert_eq!(answer(&latest), Answered::Now(CardState::Applied));
+    assert!(f.rt.flow(id).unwrap().unwrap().enabled);
+    assert_eq!(f.ids().len(), 1);
+}
+
+#[test]
+fn operator_removal_question_is_not_added_for_an_operator_request_decline_or_normal_pause() {
+    use crate::decisions::{Answered, CardState, KEEP};
+    use crate::install::Actor;
+    use crate::packages::InstanceMaker::Operator;
+
+    let f = Fixture::new("operator-removal-no-new-question");
+    let template = "watch-github";
+    crate::test_support::seed_stored_version(
+        &f.rt,
+        "return true;",
+        &watch_manifest(template, 1).to_string(),
+        true,
+    )
+    .unwrap();
+    let update = |number, note, lifetime| {
+        f.rt.instantiate_selected(
+            template,
+            Some(1),
+            "BASAL",
+            &watch_params(number, note),
+            lifetime,
+            Operator,
+        )
+        .unwrap()
+        .0
+    };
+    let original = start_watch(&f, template, "BASAL", 7, "original");
+    f.rt.uninstall_flow(original["flow_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(update(7, "operator request", "1h")["paused"], true);
+    assert!(f.rt.decision_cards().unwrap().is_empty());
+
+    let held = start_watch(&f, template, "BASAL", 7, "declined");
+    let path = basal_host::DecisionPath::Consent("cingulate".into());
+    let card = f.rt.decisions_due().unwrap().pop().unwrap();
+    assert_eq!(held["flow_id"], card.flow_id);
+    let mut answer = raise_resume_decision(&f, &path, card);
+    answer.choice = Some(KEEP.into());
+    assert_eq!(
+        f.rt.answer_decision_on(&path, &answer).unwrap(),
+        Answered::Now(CardState::Declined)
+    );
+    assert_eq!(update(7, "declined", "2h")["paused"], true);
+
+    let normal = start_watch(&f, template, "BASAL", 8, "normal pause");
+    f.rt.disable_flow(
+        normal["flow_id"].as_str().unwrap(),
+        &Actor::Operator("operator".into()),
+        "normal pause",
+    )
+    .unwrap();
+    let extended = update(8, "normal pause", "2h");
+    assert_eq!(extended["flow_id"], normal["flow_id"]);
+    assert_eq!(extended["paused"], true);
+    let cards = f.rt.decision_cards().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].state, CardState::Declined);
 }
 
 #[test]

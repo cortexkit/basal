@@ -2254,8 +2254,25 @@ impl crate::Runtime {
                 } else if has_creation {
                     notes.setup_kept = creation_admitted(tx, &id)?;
                 }
-                if own && waiting.is_none() && stopped_by_person && event.is_some() {
-                    crate::decisions::resume::request(tx, &id, now, target_removal.is_some())?;
+                // Only the owner's request can raise the first resume question.
+                // If an operator or module changes a live copy, any open question
+                // must refer to the new version and end date.
+                let can_update_question = !starting
+                    && matches!(
+                        maker,
+                        packages::InstanceMaker::Operator | packages::InstanceMaker::Module { .. }
+                    );
+                if (own || can_update_question)
+                    && waiting.is_none()
+                    && stopped_by_person
+                    && event.is_some()
+                {
+                    crate::decisions::resume::request(
+                        tx,
+                        &id,
+                        now,
+                        own && target_removal.is_some(),
+                    )?;
                 }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
                 let deadline = instance_deadline(expiry);

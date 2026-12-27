@@ -1,7 +1,9 @@
 use rusqlite::{Transaction, params};
 use serde_json::Value;
+use std::borrow::Cow;
 
 pub(crate) const REASON: &str = "recreated_after_operator_removal";
+const CATALOG_PREFIX: &str = "cortexkit--flow-";
 
 pub(super) enum Removal {
     None,
@@ -21,36 +23,35 @@ pub(super) fn matching_removal(
     let Some(target) = Target::from_params(template, values) else {
         return Ok(Removal::None);
     };
-    // The single-template flow-id range uses the primary key. Look up the
-    // settings by id only after filtering to this owner and operator removals.
+    // Both names for this built-in target have their own bounded primary-key
+    // range. Do not look up removals from other template families.
+    let alternate = match template.strip_prefix(CATALOG_PREFIX) {
+        Some(builtin) => Cow::Borrowed(builtin),
+        None => Cow::Owned(format!("{CATALOG_PREFIX}{template}")),
+    };
     let mut statement = tx.prepare_cached(
         "SELECT f.removed_by,t.params FROM flows f
          CROSS JOIN template_instances t ON t.flow_id=f.flow_id
          WHERE f.flow_id>=?1 AND f.flow_id<?2 AND f.package=?3 AND f.owner=?4
            AND (f.removed_by='operator' OR f.removed_by GLOB 'operator:*')",
     )?;
-    // In the binary ordering, the byte after '_' is '`'.
-    let mut rows = statement.query(params![
-        format!("{template}_"),
-        format!("{template}`"),
-        template,
-        agent
-    ])?;
     let mut result = Removal::None;
-    while let Some(row) = rows.next()? {
-        let stored: String = row.get(1)?;
-        let parsed = serde_json::from_str::<Value>(&stored).ok();
-        let Some(previous) = parsed
-            .as_ref()
-            .and_then(|v| Target::from_params(template, v))
-        else {
-            // An unreadable removal is not proof of a different target. A
-            // definite match elsewhere can still take the normal Resume path.
-            result = Removal::Unreadable;
-            continue;
-        };
-        if target.overlaps(&previous) {
-            return Ok(Removal::Matched(row.get(0)?));
+    for name in [template, alternate.as_ref()] {
+        // In the binary ordering, the byte after '_' is '`'.
+        let mut rows =
+            statement.query(params![format!("{name}_"), format!("{name}`"), name, agent])?;
+        while let Some(row) = rows.next()? {
+            let stored: String = row.get(1)?;
+            let parsed = serde_json::from_str::<Value>(&stored).ok();
+            let Some(previous) = parsed.as_ref().and_then(|v| Target::from_params(name, v)) else {
+                // Remember unreadable removals, but let a definite match in
+                // either range bring the copy back paused for the operator.
+                result = Removal::Unreadable;
+                continue;
+            };
+            if target.overlaps(&previous) {
+                return Ok(Removal::Matched(row.get(0)?));
+            }
         }
     }
     Ok(result)
@@ -75,9 +76,7 @@ enum Target<'a> {
 impl<'a> Target<'a> {
     fn from_params(template: &str, values: &'a Value) -> Option<Self> {
         let setting = |key| values.get(key).and_then(Value::as_str);
-        let name = template
-            .strip_prefix("cortexkit--flow-")
-            .unwrap_or(template);
+        let name = template.strip_prefix(CATALOG_PREFIX).unwrap_or(template);
         Some(match name {
             "watch-file" => Self::File(setting("path")?),
             "watch-git" => Self::GitRepo(setting("repo")?),
