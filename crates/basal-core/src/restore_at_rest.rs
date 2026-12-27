@@ -25,6 +25,7 @@
 pub(crate) mod binding;
 mod interrupted;
 mod positions;
+pub mod review;
 mod serving;
 mod stopped;
 
@@ -32,6 +33,8 @@ mod stopped;
 mod barriers;
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+mod review_tests;
 #[cfg(test)]
 mod serving_tests;
 
