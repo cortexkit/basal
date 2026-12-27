@@ -1,0 +1,38 @@
+name: Windows worker placement trial
+on:
+  push:
+    branches: [check/arm-worker-placement]
+permissions:
+  contents: read
+jobs:
+  placement:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            arch: arm64
+            digest: 482c1e6b8be486bbafc8129311f9b0b6a4914294fb73247c8a58136d7fc64a1f
+          - os: windows-latest
+            arch: x64
+            digest: 26a95843cb1e63eea48c216fc038cbe988a3cfce857eba9aa5c02c15d4cf89fe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compare two private placements of the same released program
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:LOCALAPPDATA ('ckdev-trial-' + [guid]::NewGuid())
+          $zip = Join-Path $env:RUNNER_TEMP 'worker.zip'
+          Invoke-WebRequest 'https://github.com/cortexkit/basal/releases/download/v0.1.1/ck-basal-worker-windows-${{ matrix.arch }}.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '${{ matrix.digest }}') { throw 'Wrong worker archive' }
+          Expand-Archive $zip -DestinationPath $root
+          $env:TRIAL_ROOT = $root
+          rustup toolchain install stable --profile minimal
+          rustc +stable -vV
+          cargo +stable test --locked -p basal-worker --test windows_placement -- --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
