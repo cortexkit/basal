@@ -1,10 +1,11 @@
-//! Verifies inputs for a stopped restore without changing the original data.
+//! Verifies and applies a service-confirmed restore while the module is stopped.
 
 mod error;
 pub mod handoff;
 mod inventory;
 pub mod run;
 pub mod stage;
+pub mod swap;
 
 pub use error::{RestoreError, RestoreErrorKind};
 

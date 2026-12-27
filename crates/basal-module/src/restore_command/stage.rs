@@ -13,6 +13,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use super::handoff::{LEASE_FILE, STORE_FILE, VerifiedEntry, VerifiedHandoff};
+use super::inventory::file_location;
 use super::run::{folder_key, is_absolute_clean, is_link_or_reparse, overlaps};
 use super::{RestoreError, RestoreErrorKind};
 
@@ -140,7 +141,7 @@ fn stage_inner(
 
     checkpoint(&store_path)?;
     observe(StageStep::Checkpointed)?;
-    check_staged_pair(scratch)?;
+    check_staged_pair(scratch).map_err(|error| write_error(error, None))?;
     sync_staged_pair(scratch, [&store_path, &writer_lease_path])?;
     observe(StageStep::BeforeFinalRead)?;
     if read_summary(&store_path)? != summary {
@@ -289,7 +290,7 @@ fn verify_bytes(path: &Path, entry: &VerifiedEntry) -> Result<(), RestoreError> 
     Ok(())
 }
 
-fn hash_file(path: &Path) -> io::Result<String> {
+pub(super) fn hash_file(path: &Path) -> io::Result<String> {
     let mut file = open_regular(path, false)?;
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
@@ -398,26 +399,28 @@ fn close_checked(conn: Connection) -> Result<(), RestoreError> {
     conn.close().map_err(|(_, error)| checkpoint_error(error))
 }
 
-fn check_staged_pair(scratch: &Path) -> Result<(), RestoreError> {
+pub(super) fn check_staged_pair(scratch: &Path) -> io::Result<()> {
+    check_directory(scratch)?;
     let mut store = false;
     let mut lease = false;
-    for item in fs::read_dir(scratch).map_err(|_| stage_failed())? {
-        let item = item.map_err(|_| stage_failed())?;
+    for item in fs::read_dir(scratch)? {
+        let item = item?;
         let name = item.file_name();
         match name.to_str() {
             Some(STORE_FILE) => store = true,
             Some(LEASE_FILE) => lease = true,
-            _ => return Err(stage_failed()),
+            _ => return Err(io::ErrorKind::InvalidData.into()),
         }
-        let meta = fs::symlink_metadata(item.path()).map_err(|_| stage_failed())?;
-        if !meta.is_file() || is_link_or_reparse(&meta) {
-            return Err(stage_failed());
+        let file = open_regular(&item.path(), false)?;
+        // A write to the installed pair must not reach an alias of the old data.
+        if file_location(&file)?.1 != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
         }
     }
     if store && lease {
         Ok(())
     } else {
-        Err(stage_failed())
+        Err(io::ErrorKind::InvalidData.into())
     }
 }
 

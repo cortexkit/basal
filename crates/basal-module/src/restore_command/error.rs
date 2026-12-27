@@ -5,12 +5,14 @@ use cortexkit_restore::answer::{Answer, codes};
 use cortexkit_restore::plan::NotInPlan;
 
 const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
+const RESTORE_SWAP_FAILED: &str = "restore_swap_failed";
 
 /// A restore-command refusal category. Contains no service or filesystem data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RestoreErrorKind {
     RunUnknown,
+    SwapRunUnknown,
     InUse,
     LockUnavailable,
     NoDestination,
@@ -19,6 +21,7 @@ pub enum RestoreErrorKind {
     UpdateRequired,
     NoRoom,
     StageFailed,
+    SwapFailed,
     HereUnreadable,
     PlanChanged,
 }
@@ -49,7 +52,7 @@ impl RestoreError {
 
     pub const fn code(&self) -> &'static str {
         match self.0 {
-            RestoreErrorKind::RunUnknown => codes::RUN_UNKNOWN,
+            RestoreErrorKind::RunUnknown | RestoreErrorKind::SwapRunUnknown => codes::RUN_UNKNOWN,
             RestoreErrorKind::InUse => codes::IN_USE,
             RestoreErrorKind::LockUnavailable => codes::HERE_UNREADABLE,
             RestoreErrorKind::NoDestination => codes::NO_DESTINATION,
@@ -58,6 +61,7 @@ impl RestoreError {
             RestoreErrorKind::UpdateRequired => codes::UPDATE_REQUIRED,
             RestoreErrorKind::NoRoom => codes::NO_ROOM,
             RestoreErrorKind::StageFailed => RESTORE_STAGE_FAILED,
+            RestoreErrorKind::SwapFailed => RESTORE_SWAP_FAILED,
             RestoreErrorKind::HereUnreadable => codes::HERE_UNREADABLE,
             RestoreErrorKind::PlanChanged => codes::PLAN_CHANGED,
         }
@@ -67,6 +71,9 @@ impl RestoreError {
         match self.0 {
             RestoreErrorKind::RunUnknown => {
                 "The restore service did not confirm this step. The original data is unchanged."
+            }
+            RestoreErrorKind::SwapRunUnknown => {
+                "The restore step could not be confirmed. Nothing further was moved."
             }
             RestoreErrorKind::InUse => {
                 "The Automations data is in use. The original data is unchanged."
@@ -89,6 +96,9 @@ impl RestoreError {
             RestoreErrorKind::StageFailed => {
                 "Could not prepare the copy. The original data is unchanged."
             }
+            RestoreErrorKind::SwapFailed => {
+                "Could not finish moving the restore data. Run undo; you can repeat undo if needed."
+            }
             RestoreErrorKind::HereUnreadable => {
                 "Could not read the local automation records. The original data is unchanged."
             }
@@ -104,7 +114,7 @@ impl RestoreError {
         }
         match self.0 {
             RestoreErrorKind::NoRoom => Answer::no_room(self.sentence(), self.needs_bytes(), None),
-            RestoreErrorKind::StageFailed => {
+            RestoreErrorKind::StageFailed | RestoreErrorKind::SwapFailed => {
                 let causes = Causes::new(vec![Cause::new(self.code(), "disk")])
                     .expect("one fixed restore cause");
                 Answer::refused(self.code(), self.sentence()).with_causes(&causes)
