@@ -839,11 +839,20 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                         tracing::warn!(target: "catalog_use", "use-index delivery needs the daemon's machine ID");
                     }
                 } else if let Some(transport) = event_transport.as_ref() {
+                    let catalog = crate::catalog_consumer::Worker::start(
+                        module.rt.clone(),
+                        module.flow_transport.clone(),
+                        module.catalog_findings.clone(),
+                        None,
+                        &module.fatal,
+                    );
                     *lock(&module.event_reader) = Some(crate::events::Reader::start_held(
                         module.rt.clone(),
                         transport.clone(),
                         module.codemode.supervisor(),
+                        catalog.wake(),
                     ));
+                    *lock(&module.catalog_worker) = Some(catalog);
                 }
                 module.use_install_settings(install_settings);
                 let module = Arc::new(module);
@@ -1961,6 +1970,7 @@ mod reader_health_tests {
 mod startup_tests {
     use super::*;
     use basal_core::{Store, restore_at_rest};
+    use basal_host::catalog_consumer::StatusSubscription;
     use basal_host::transport::{Transport, WireError};
     use subc_client_rs::test_support::{BindIdentity, FrameType, ModuleHarness, RouteTarget};
 
@@ -1990,12 +2000,24 @@ mod startup_tests {
         }
 
         fn management(&self, module: &str, op: &str, _: Value) -> Result<Value, WireError> {
-            self.record(if (module, op) == ("ckbus", "ckbus.credential") {
-                "bus credential"
-            } else {
-                "management call"
-            });
+            match (module, op) {
+                ("entorhinal", "catalog.install_generation") => {
+                    self.record("install generation");
+                    return Ok(json!({"generation":0,"ready":[],"active":null,"locked":[]}));
+                }
+                ("entorhinal", "catalog.read_blob") => self.record("blob read"),
+                ("ckbus", "ckbus.credential") => self.record("bus credential"),
+                _ => self.record("management call"),
+            }
             Err(WireError::NeverSent("startup probe".into()))
+        }
+
+        fn open_catalog_status_watch(
+            &self,
+            _: Option<&str>,
+        ) -> Result<Option<Box<dyn StatusSubscription>>, WireError> {
+            self.record("status watch");
+            Ok(None)
         }
 
         fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
@@ -2774,7 +2796,7 @@ mod startup_tests {
             assert!(matches!(handler.health().await.status, HealthStatus::Ok));
             assert!(!module.rt.uses_run_log());
             assert!(module.catalog_filer_sender().is_none());
-            assert!(lock(&module.catalog_worker).is_none());
+            assert!(lock(&module.catalog_worker).is_some());
             assert!(lock(&module.catalog_use_worker).is_none());
             assert!(lock(&module.event_reader).is_some());
             assert!(config.store_path.with_extension("dry").is_dir());
@@ -2791,19 +2813,25 @@ mod startup_tests {
             }
 
             let observer = module.engine.spawn_loop();
+            let startup_calls = ["bus credential", "install generation", "status watch"];
             tokio::time::timeout(Duration::from_secs(5), async {
-                while lock(&probe.0).is_empty() {
+                while !startup_calls
+                    .iter()
+                    .all(|call| lock(&probe.0).contains(call))
+                {
                     tokio::task::yield_now().await;
                 }
             })
             .await
-            .expect("the held event reader should request its credential");
+            .expect("the held reader and Catalog worker should start");
             handler.shutdown().await;
             observer.join().unwrap();
             assert_eq!(startup_rows(module.rt.store()), rows);
             let calls = lock(&probe.0);
             assert!(
-                calls.iter().all(|call| *call == "bus credential"),
+                calls
+                    .iter()
+                    .all(|call| startup_calls.contains(call) || *call == "blob read"),
                 "unexpected startup traffic: {calls:?}"
             );
             assert!(!data.join("run-log").exists());

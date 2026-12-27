@@ -1284,6 +1284,7 @@ pub(crate) struct Wake {
     changed: Condvar,
     clock: Clock,
     hold_until_ms: Option<i64>,
+    held: bool,
 }
 
 impl Wake {
@@ -1466,11 +1467,26 @@ pub(crate) async fn follow_install_markers<W: RegisterWatch>(
         if matches!(error, BusError::Denied { .. }) {
             delay = MAX_DELAY;
             if !warned_denied {
-                tracing::warn!(%error, "permission denied watching entorhinal.changes / catalog.install");
+                if wake.held {
+                    tracing::warn!(
+                        code = "watch_denied",
+                        "held catalog install marker watch denied"
+                    );
+                } else {
+                    tracing::warn!(%error, "permission denied watching entorhinal.changes / catalog.install");
+                }
                 warned_denied = true;
             }
         } else if last_warning.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
-            tracing::warn!(%error, ?delay, "retrying watch on entorhinal.changes / catalog.install");
+            if wake.held {
+                tracing::warn!(
+                    code = "watch_unavailable",
+                    ?delay,
+                    "retrying held catalog install marker watch"
+                );
+            } else {
+                tracing::warn!(%error, ?delay, "retrying watch on entorhinal.changes / catalog.install");
+            }
             last_warning = Some(tokio::time::Instant::now());
         }
         tokio::time::sleep(delay).await;
@@ -1557,6 +1573,7 @@ impl Worker {
         let wake = Arc::new(Wake {
             clock,
             hold_until_ms,
+            held,
             ..Wake::default()
         });
         wake.marker(); // Startup also resumes a committed but unacknowledged activation.

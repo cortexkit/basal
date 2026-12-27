@@ -11,6 +11,8 @@ use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
 #[path = "catalog_held_refresh_tests.rs"]
 mod refresh_cases;
+#[path = "catalog_held_service_tests.rs"]
+mod service;
 
 const INCARNATION: &str = "41414141414141414141414141414141";
 const SCRIPT: &str = "return 'same script';";
@@ -88,6 +90,17 @@ struct Held {
 
 impl Held {
     fn open(fixture: Fixture) -> Self {
+        let (catalog, transport, dir) = Self::stage(fixture);
+        let module = Self::serving_module(catalog.clone(), transport.clone());
+        Self {
+            module,
+            transport,
+            catalog,
+            _dir: dir,
+        }
+    }
+
+    fn stage(fixture: Fixture) -> (Arc<CheckedCatalog>, Arc<ReviewTransport>, TestDir) {
         let Fixture {
             module,
             catalog,
@@ -117,13 +130,7 @@ impl Held {
             next_blob: Mutex::default(),
             observe_request: Mutex::default(),
         });
-        let module = Self::serving_module(catalog.clone(), transport.clone());
-        Self {
-            module,
-            transport,
-            catalog,
-            _dir: dir,
-        }
+        (catalog, transport, dir)
     }
 
     fn serving_module(
