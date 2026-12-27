@@ -2,7 +2,7 @@
 
 ## Intro
 
-With Automations, your Fonsos can keep an eye on things and remember dates while you do something else. A Fonso is an AI partner that you work with in CortexKit. You tell it in the chat what you want, for example "Remind me on Friday at nine to check the release" or "Tell me when this pull request is merged". The Fonso sets up an automation for it, and you see all of them under **Flows** in the Alfonso app.
+With Automations, your Fonsos can keep an eye on things and remember dates while you do something else. A Fonso is an AI partner that you work with in CortexKit. You tell it in the chat what you want, for example "Remind me on Friday at nine to check the release" or "Tell me when this pull request is merged". The Fonso sets up an automation for it, and you see all of them under **Automations** in the Alfonso app.
 
 ## What it does
 
@@ -58,7 +58,7 @@ An automation that uses files on your computer, changes something through anothe
 
 ### See, pause and remove automations
 
-In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu button at the top left, then **Flows**. A reminder shows the first words of its note. A watch shows the file, repository or GitHub item it watches. Pick an automation to see what it may do and how its last runs went.
+In the sidebar of the Alfonso app, open **Automations**. On the iPhone, tap the menu button at the top left, then **Automations**. A reminder shows the first words of its note. A watch shows the file, repository or GitHub item it watches. Pick an automation to see what it may do and how its last runs went.
 
 - **Pause:** press **Pause**. It stops at once, even in the middle of a run, and stays off until you press **Resume**. Its Fonso can't turn it on again. You can also ask the Fonso that owns it, "Pause the automation that watches my releases." Then the Fonso can turn it on again too.
 - **Resume:** if a reminder fell due while paused and hasn't expired, **Resume** sends it right away. A repeating automation starts again at its next scheduled time. It skips runs it missed while paused.
@@ -111,26 +111,26 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 
 ## Troubleshooting
 
-**An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. The card of an automation that uses a key expires after a day. If you haven't answered it by then, a new one appears by itself, unless you have uninstalled the automation or the Fonso has changed it since. While its Fonso is archived, the new card appears when you bring the Fonso back. If you find no card, for example because the key has been deleted, tell the Fonso: "Please set up that automation again." If you removed that automation before, there may be no card: it can come back paused under **Flows**. Press **Resume** there to start it.
+**An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. The card of an automation that uses a key expires after a day. If you haven't answered it by then, a new one appears by itself, unless you have uninstalled the automation or the Fonso has changed it since. While its Fonso is archived, the new card appears when you bring the Fonso back. If you find no card, for example because the key has been deleted, tell the Fonso: "Please set up that automation again." If you removed that automation before, there may be no card: it can come back paused under **Automations**. Press **Resume** there to start it.
 
 **A Fonso moved to another computer, and an automation doesn't run there.** Update Automations on both computers before a move. A Fonso's automations move with it, with their settings, what they stored and any pause of yours. Give them a few minutes. What happens then depends on the automation:
 
 - **One from the Catalog,** such as a reminder or a file watch, goes on by itself, also if this computer has a newer version of it. A run that fell due during the move is made up for. If the Catalog package isn't installed on this computer, install it there.
 - **One that the Fonso wrote** has to be allowed on the new computer too. If your settings allow it, it starts without a word. Otherwise you get a card. If you decline it, you aren't asked again.
 
-Its Fonso gets a message about the ones that still wait after a few minutes. You can also open one under **Flows**: it says why. If you update Automations before Agent Coordination, this message comes after the update of Agent Coordination, if that is within a week of the move. Often something is missing on the new computer, such as a folder, a project or a CortexKit module. Put it there, and Automations tries again by itself within an hour. A file or Git watch also needs its project: until you have added that on the new computer, the watch waits. A file watch keeps the full path of its file, with every folder in it. If the file is somewhere else on the new computer, tell the Fonso: "Please set up that file watch again for the new place."
+Its Fonso gets a message about the ones that still wait after a few minutes. You can also open one under **Automations**: it says why. If you update Automations before Agent Coordination, this message comes after the update of Agent Coordination, if that is within a week of the move. Often something is missing on the new computer, such as a folder, a project or a CortexKit module. Put it there, and Automations tries again by itself within an hour. A file or Git watch also needs its project: until you have added that on the new computer, the watch waits. A file watch keeps the full path of its file, with every folder in it. If the file is somewhere else on the new computer, tell the Fonso: "Please set up that file watch again for the new place."
 
 If an automation has waited for more than a week when it can start again, it doesn't make up for the runs it missed. A reminder whose time is more than a week past doesn't come any more, and its Fonso is told that it has expired.
 
-**A Fonso can't be moved or archived because of an automation.** If the message says that a flow waits for an install card's answer, an automation of this Fonso has a card that you haven't answered. Press **Approvals**, answer the card, and try again. Or open the automation under **Flows** and press **Uninstall**. If the Fonso has a watch without an end date, update Agent Coordination on the receiving computer before moving the Fonso or restoring its archive.
+**A Fonso can't be moved or archived because of an automation.** If an automation is waiting for approval, open **Approvals**, answer its card and try again. Or open the automation under **Automations** and press **Uninstall**. If the Fonso has a watch without an end date, update Agent Coordination on the receiving computer before moving the Fonso or restoring its archive.
 
-**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. If the vault refuses a saved key with `not_found` or `credential_replaced`, the message comes after the first failure. For an automation that runs about once a day, the message comes after the second. For something that comes only once, such as a reminder or a merged pull request, it comes after the first. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
+**An automation keeps failing.** Its Fonso normally gets a message after three failed runs in a row and another when it works again. For an automation that runs about once a day, the first message comes after the second failure. For a one-time event, such as a reminder or a merged pull request, it comes after the first failure. The Fonso also hears about the first failure if the vault says a saved key is unavailable for this request (`not_found`) or has been replaced (`credential_replaced`). Open the automation under **Automations** to see what went wrong, or ask the Fonso to look into it.
 
 **An automation could not use a saved key.** If the failure says `not_found`, ask the Fonso to check what the automation requested and whether it has permission for that request. The code doesn't say that the key was deleted or replaced. `credential_replaced` means the saved key was replaced. If you want to restore access for an automation that your Fonso wrote, ask it to submit a higher version for approval, not the same version again. If the automation comes from the Catalog, its version is set by the Catalog.
 
 **The computer was off or asleep when a reminder was due.** The reminder comes once the computer runs again, if that is within a week. A reminder that you set almost a year ahead can have less time. After that, it doesn't come any more.
 
-**An automation was paused without you.** That happens to one that runs far too often. Its Fonso gets a message, and you get a card to turn it on again. You can also press **Resume** under **Flows**. Find out first why it ran so often.
+**An automation was paused without you.** That happens to one that runs far too often. Its Fonso gets a message, and you get a card to turn it on again. You can also press **Resume** under **Automations**. Find out first why it ran so often.
 
 **A card asks whether something happened.** The connection broke while the automation changed something. Look at the place in question first, for example on GitHub. Then choose:
 
@@ -159,7 +159,7 @@ If nobody decides within a day, this run ends, its Fonso gets a message, and the
 2. Move the folder `run-log` to another place, and keep it.
 3. Run `ck module start basal`.
 
-An automation that was in the middle of a run doesn't run again by itself. Check what it had already changed. Then uninstall it under **Flows** and ask the Fonso to set it up again. Approve it, or press **Resume** if it comes back paused. If it has no **Uninstall**, turn it off where you turned it on, and on again.
+An automation that was in the middle of a run doesn't run again by itself. Check what it had already changed. Then uninstall it under **Automations** and ask the Fonso to set it up again. Approve it, or press **Resume** if it comes back paused. If it has no **Uninstall**, turn it off where you turned it on, and on again.
 
 **`ck doctor` says that Automations' database is damaged.** This version can't repair it. Automations can start again with an empty one. In a terminal:
 

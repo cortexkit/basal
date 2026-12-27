@@ -368,7 +368,7 @@ one copy doesn't resume another. The uninstall puts matching requests on hold
 until the original instance itself is resumed. A copy already paused stays
 paused even if it ends and is requested again. If its card has closed and
 the original removal no longer applies, the person can still press **Resume**
-on that copy in **Flows**. Extending an existing live copy neither pauses
+on that copy in **Automations**. Extending an existing live copy neither pauses
 it nor lifts a pause. An ordinary pause, expiry, or end does not put other
 copies on hold.
 
