@@ -23,6 +23,7 @@
 //! the held startup and delivery paths, not ordinary recovery or senders.
 
 pub(crate) mod binding;
+pub(crate) mod catalog;
 mod interrupted;
 mod positions;
 mod serving;
@@ -152,9 +153,10 @@ pub fn prepare(store: &Store, inputs: Inputs<'_>) -> Result<Summary> {
     // A repeat needs only a read, not even an empty write transaction.
     if let Some(summary) = store.read(|conn| {
         let tx = conn.unchecked_transaction()?;
-        let summary = load_binding(&tx)?.map(|binding| binding.summary);
+        let binding = load_binding(&tx)?;
+        catalog::Preparation::read(&tx, binding.as_ref())?;
         tx.commit()?;
-        Ok(summary)
+        Ok(binding.map(|binding| binding.summary))
     })? && is_repeat(&summary, inputs)?
     {
         store.cache_restore_summary(&summary);
@@ -163,9 +165,11 @@ pub fn prepare(store: &Store, inputs: Inputs<'_>) -> Result<Summary> {
     store.write_after_commit(
         |tx| {
             // Check the binding again in the snapshot used for carry-forward.
-            match load_binding(tx)?.map(|binding| binding.summary) {
+            let binding = load_binding(tx)?;
+            let catalog = catalog::Preparation::read(tx, binding.as_ref())?;
+            match binding.map(|binding| binding.summary) {
                 Some(summary) if is_repeat(&summary, inputs)? => Ok(summary),
-                earlier => prepare_in_tx(tx, inputs, earlier),
+                earlier => prepare_in_tx(tx, inputs, earlier, catalog),
             }
         },
         |summary| store.cache_restore_summary(summary),
@@ -208,6 +212,7 @@ fn prepare_in_tx(
     tx: &Transaction<'_>,
     inputs: Inputs<'_>,
     earlier: Option<Summary>,
+    catalog: catalog::Preparation,
 ) -> Result<Summary> {
     let restored_at_ms = inputs.restored_at_ms;
     let classified = stopped::classify_reminders(tx, restored_at_ms)?;
@@ -283,6 +288,7 @@ fn prepare_in_tx(
         restored_programs_digest,
     };
     binding::save_prepared(tx, &summary)?;
+    catalog.save(tx, inputs.run_id)?;
     Ok(summary)
 }
 

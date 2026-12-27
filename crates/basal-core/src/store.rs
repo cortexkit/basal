@@ -655,6 +655,7 @@ fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, Restore
                     };
                     binding.initialization.save(tx)?;
                 }
+                restore_at_rest::catalog::clear_confirmation_on_open(tx, &binding)?;
             }
             (id, RestoreHold::Held(Arc::new(binding.summary)))
         }

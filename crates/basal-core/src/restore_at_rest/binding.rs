@@ -139,7 +139,7 @@ fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-fn save_meta(tx: &Transaction<'_>, key: &str, text: &str) -> Result<()> {
+pub(super) fn save_meta(tx: &Transaction<'_>, key: &str, text: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO meta(key,value) VALUES (?1,?2)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -148,14 +148,14 @@ fn save_meta(tx: &Transaction<'_>, key: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn decode<T: serde::de::DeserializeOwned>(key: &str, text: &str) -> Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(key: &str, text: &str) -> Result<T> {
     if !text.trim_start().starts_with('{') {
         return Err(CoreError::Corrupt(format!("{key}: expected a JSON object")));
     }
     serde_json::from_str(text).map_err(|error| CoreError::Corrupt(format!("{key}: {error}")))
 }
 
-fn encode(key: &str, value: &impl Serialize) -> Result<String> {
+pub(super) fn encode(key: &str, value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value)
         .map_err(|error| CoreError::Store(format!("cannot encode {key}: {error}")))
 }
