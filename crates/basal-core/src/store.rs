@@ -351,6 +351,20 @@ impl Store {
         &self.store_id
     }
 
+    /// Binding for cards filed by this store. Held and invalid stores cannot file.
+    pub fn consent_restore_store(&self) -> Result<Option<&str>> {
+        match &*self.restore.lock().unwrap() {
+            CachedRestore::Pristine => Ok(None),
+            CachedRestore::Released { .. } => Ok(Some(self.store_id())),
+            CachedRestore::Held(_) => Err(CoreError::Unavailable(
+                "restore is holding consent filing".into(),
+            )),
+            CachedRestore::Invalid(reason) => Err(CoreError::Corrupt(format!(
+                "invalid restore evidence: {reason}"
+            ))),
+        }
+    }
+
     /// The validated automation hold, without reading the database again.
     /// Only a serving open also checks the held rows and the run-log path.
     pub fn restore_hold(&self) -> RestoreHold {

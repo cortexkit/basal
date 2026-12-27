@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Core's refusal of a scope author whose scope it does not own, or that
@@ -366,12 +366,13 @@ const CONSENT_REQUEST_ENVELOPE_MAX_BYTES: usize = 1_310_720;
 /// The builder refuses invalid options, expiry, facts, or typed decision bodies
 /// before sending them. This version does not assume support for `no_answer`.
 pub fn decision_request(card: &DecisionCard) -> Result<Value, ConsentError> {
-    decision_request_for_provider(card, false)
+    decision_request_for_provider(card, false, None)
 }
 
 pub(crate) fn decision_request_for_provider(
     card: &DecisionCard,
     supports_card_no_answer: bool,
+    restore_store: Option<&str>,
 ) -> Result<Value, ConsentError> {
     let refused = |why: &str| {
         Err(ConsentError::Refused(format!(
@@ -485,6 +486,9 @@ pub(crate) fn decision_request_for_provider(
     }
     if supports_card_no_answer && let Some(text) = &card.no_answer {
         request["no_answer"] = json!(text);
+    }
+    if let Some(store_id) = restore_store {
+        request["binding"] = json!({"restore_store":store_id});
     }
     let envelope = json!({"method":"consent.request","params":request});
     if serde_json::to_vec(&envelope)
@@ -1120,6 +1124,7 @@ pub fn author_kind(author: &Value) -> Result<AuthorKind, ConsentError> {
 }
 struct State {
     transport: Arc<dyn Transport>,
+    restore_store: OnceLock<Option<String>>,
     sink: Mutex<Option<Arc<dyn DecisionSink>>>,
     poll_started: AtomicBool,
     card_settled_seen: AtomicBool,
@@ -1198,6 +1203,10 @@ impl PollDelays {
 }
 
 impl State {
+    fn restore_store(&self) -> Option<&str> {
+        self.restore_store.get().and_then(Option::as_deref)
+    }
+
     /// Waits for a new card, an announced answer or the stop, at most `limit`.
     /// Returns whether something woke it.
     fn wait(&self, seen: u64, limit: Duration) -> bool {
@@ -1304,6 +1313,7 @@ impl CoreConsent {
             catalog: crate::subc_catalog::SubcCatalog::new(transport.clone()),
             state: Arc::new(State {
                 transport,
+                restore_store: OnceLock::new(),
                 sink: Mutex::new(None),
                 poll_started: AtomicBool::new(false),
                 card_settled_seen: AtomicBool::new(false),
@@ -1325,6 +1335,10 @@ impl CoreConsent {
     }
     pub(crate) fn supports_card_no_answer(&self, provider: &str) -> bool {
         provider == "cingulate" && self.catalog.cached_provides(provider, "card-no-answer/v1")
+    }
+
+    pub(crate) fn restore_store(&self) -> Option<&str> {
+        self.state.restore_store()
     }
 
     /// Whether a key approval may ask the vault for a grant: Approvals must be
@@ -1579,6 +1593,7 @@ fn apply_record(
     sink: &dyn DecisionSink,
     path: &DecisionPath,
     record: &Value,
+    pristine: bool,
 ) -> Result<Option<&'static str>, ConsentError> {
     if matches!(record["kind"].as_str(), Some("flow_install" | "package")) {
         let Some(answer) = install_answer(record) else {
@@ -1592,6 +1607,7 @@ fn apply_record(
     if record.get("flow_decision").is_none() {
         if record["state"] == "expired"
             && record["settled_at"].is_i64()
+            && (pristine || record.get("binding").is_none())
             && let Some(id) = record["elicitation_id"].as_str()
         {
             let matched = sink.expire_install_on(path, id).map_err(sink_error)?
@@ -1612,6 +1628,22 @@ fn apply_record(
         ))
     })?;
     Ok((!matched).then_some("unmatched_decision_answer"))
+}
+
+fn record_matches_restore_store(record: &Value, restore_store: Option<&str>) -> bool {
+    match (restore_store, record["binding"].get("restore_store")) {
+        (None, None) => true,
+        (Some(expected), Some(Value::String(actual))) => expected == actual,
+        // A retention tombstone carries no card body or binding. It can only
+        // take the exact-id expiry path in apply_record, never apply a choice.
+        (Some(_), None) => {
+            record.as_object().is_some_and(|fields| fields.len() == 3)
+                && record["state"] == "expired"
+                && record["settled_at"].is_i64()
+                && record["elicitation_id"].is_string()
+        }
+        _ => false,
+    }
 }
 
 fn sink_error(error: crate::SinkError) -> ConsentError {
@@ -1694,8 +1726,14 @@ fn poll_consent_pages(
             .transpose()?;
         let mut problem = None;
         let mut finding = None;
+        let restore_store = state.restore_store();
         for record in records {
-            match apply_record(sink, path, record) {
+            // A card left at Approvals can have the same key as a new card.
+            // Skip its answer before the sink can match it or refuse the new card.
+            if !record_matches_restore_store(record, restore_store) {
+                continue;
+            }
+            match apply_record(sink, path, record, restore_store.is_none()) {
                 Err(error) => {
                     problem.get_or_insert(error);
                 }
@@ -1727,6 +1765,21 @@ fn poll_consent_pages(
     }
 }
 impl Consent for CoreConsent {
+    fn bind_restore_store(&self, store_id: Option<&str>) -> Result<(), ConsentError> {
+        if self
+            .state
+            .restore_store
+            .get_or_init(|| store_id.map(str::to_owned))
+            .as_deref()
+            != store_id
+        {
+            return Err(ConsentError::Unavailable(
+                "the consent adapter is already bound to another store".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn supports_card_presence(&self, provider: &str) -> bool {
         provider == "cingulate" && self.catalog.cached_provides(provider, "card-presence/v1")
     }

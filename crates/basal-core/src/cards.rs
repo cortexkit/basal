@@ -906,6 +906,21 @@ impl Runtime {
         statements: &[PreparedStatement],
     ) -> Result<bool> {
         let (table, key) = table(attempt.kind);
+        let stamped;
+        let request = if let Some(store_id) = self.store().consent_restore_store()? {
+            let mut request = request.clone();
+            let binding = request
+                .get_mut("binding")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| {
+                    CoreError::Invalid("install request has no binding object".into())
+                })?;
+            binding.insert("restore_store".into(), Value::String(store_id.into()));
+            stamped = request;
+            &stamped
+        } else {
+            request
+        };
         let dedup = request["dedup_key"]
             .as_str()
             .ok_or_else(|| CoreError::Invalid("install request has no dedup key".into()))?;
@@ -934,15 +949,33 @@ impl Runtime {
     /// possible delivery, not proof that the previous process sent nothing.
     pub fn mark_install_sending(&self, attempt: &FilingAttempt) -> Result<Option<Value>> {
         let (table, key) = table(attempt.kind);
+        let restore_store = self.store().consent_restore_store()?;
         self.store().write(|tx| {
             if !current_attempt(tx, attempt)? {
                 return Ok(None);
             }
-            tx.query_row(&format!("UPDATE {table} SET send_result=CASE WHEN sending=1 THEN 'unknown' ELSE send_result END,sending=1,\
+            let request = tx.query_row(&format!("UPDATE {table} SET send_result=CASE WHEN sending=1 THEN 'unknown' ELSE send_result END,sending=1,\
                 dedup_key=COALESCE(json_extract(request,'$.dedup_key'),dedup_key) \
                 WHERE {key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4 AND request IS NOT NULL AND send_result IS NOT 'filed' RETURNING request"),
                 params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id], |row| row.get::<_,String>(0))
-                .optional()?.map(|raw| serde_json::from_str(&raw).map_err(|error| CoreError::Corrupt(error.to_string()))).transpose()
+                .optional()?;
+            let Some(request) = request else {
+                return Ok(None);
+            };
+            let request: Value = serde_json::from_str(&request)
+                .map_err(|error| CoreError::Corrupt(error.to_string()))?;
+            let mark = request["binding"].get("restore_store");
+            let matches_store = match (restore_store, mark) {
+                (Some(expected), Some(Value::String(actual))) => expected == actual,
+                (None, None) => true,
+                _ => false,
+            };
+            if !matches_store {
+                // Roll back the sending mark. A copied request must not be sent
+                // or repaired: the provider may already have its original bytes.
+                return Err(CoreError::Corrupt("install request belongs to a different restore store".into()));
+            }
+            Ok(Some(request))
         })
     }
 

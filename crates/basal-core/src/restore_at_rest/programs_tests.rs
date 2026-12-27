@@ -1,5 +1,11 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
+use basal_host::{
+    DecisionPath, MockCatalog,
+    consent::{InstallAnswer, InstallChoice, InstallKind},
+    mock::MockHost,
+    transport::WireError,
+};
 use rusqlite::{Transaction, types::Value as SqlValue};
 use serde_json::{Value, json};
 
@@ -10,7 +16,12 @@ use super::{
     programs::{self, PendingCause, ProgramExclusions, ReleaseChoice, ReleaseResult},
     released_receipt,
 };
-use crate::{CoreError, Durability, RestoreHold, Store, codemode::store::insert_run};
+use crate::{
+    CoreError, Durability, NoHooks, RestoreHold, Runtime, Store,
+    cards::Filing,
+    catalog_copy_cards::{self, Reservation},
+    codemode::store::insert_run,
+};
 
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "program-exclusions",
@@ -89,6 +100,10 @@ fn refuse(root: &Path, message: &str) -> CoreError {
     let inspection = Store::open(root.join("core.db"), Durability::throwaway()).unwrap();
     assert!(matches!(inspection.restore_hold(), RestoreHold::Invalid(_)));
     assert!(inspection.restored_program_floor().is_err());
+    assert!(matches!(
+        inspection.consent_restore_store(),
+        Err(CoreError::Corrupt(_))
+    ));
     error
 }
 
@@ -205,6 +220,10 @@ fn released_program_record_carries_pruned_exclusions_and_floor_into_another_rest
 
     let held = open(f.root()).unwrap();
     let id = held.store_id().to_owned();
+    assert!(matches!(
+        held.consent_restore_store(),
+        Err(CoreError::Unavailable(_))
+    ));
     assert!(held.held_catalog_progress().unwrap().is_some());
     exec(
         &held,
@@ -214,11 +233,19 @@ fn released_program_record_carries_pruned_exclusions_and_floor_into_another_rest
     );
     simulate_release(&held);
     assert!(matches!(held.restore_hold(), RestoreHold::Held(_)));
+    assert!(
+        held.consent_restore_store().is_err(),
+        "release takes effect on reopen"
+    );
     assert!(held.held_catalog_progress().unwrap().is_none());
     drop(held);
 
     let released = open(f.root()).unwrap();
     assert_eq!(released.store_id(), id);
+    assert_eq!(
+        released.steps_for_test(|| released.consent_restore_store().unwrap()),
+        (Some(id.as_str()), 0)
+    );
     assert!(matches!(released.restore_hold(), RestoreHold::Absent));
     let (floor, steps) = released.steps_for_test(|| released.restored_program_floor().unwrap());
     assert_eq!((floor, steps), (Some(91), 0));
@@ -259,6 +286,17 @@ fn released_program_record_carries_pruned_exclusions_and_floor_into_another_rest
     assert_ne!(second_open.store_id(), id);
     assert!(matches!(second_open.restore_hold(), RestoreHold::Held(_)));
     assert_eq!(second_open.restored_program_floor().unwrap(), Some(91));
+    simulate_release(&second_open);
+    drop(second_open);
+    let second_released = open(f.root()).unwrap();
+    assert_eq!(
+        second_released.consent_restore_store().unwrap(),
+        Some(second_released.store_id())
+    );
+    assert_ne!(
+        second_released.consent_restore_store().unwrap(),
+        Some(id.as_str())
+    );
 }
 
 #[test]
@@ -272,10 +310,197 @@ fn pristine_store_does_not_create_program_evidence_or_query_for_the_floor() {
     assert_eq!(store.store_id(), id);
     assert!(matches!(store.restore_hold(), RestoreHold::Absent));
     assert_eq!(
+        store.steps_for_test(|| store.consent_restore_store().unwrap()),
+        (None, 0)
+    );
+    assert_eq!(
         store.steps_for_test(|| store.restored_program_floor().unwrap()),
         (None, 0)
     );
     assert_eq!(snapshot_without_lease(&store), before);
+}
+
+#[test]
+fn consent_install_requests_keep_their_binding_and_bytes_across_retries() {
+    for restored in [false, true] {
+        let mut f = Fixture::new("consent-install-binding");
+        if restored {
+            prepare(
+                f.store(),
+                Inputs {
+                    this_computer: true,
+                    ..INPUTS
+                },
+            )
+            .unwrap();
+        }
+        drop(f.take_reopened());
+        if restored {
+            simulate_release(&open(f.root()).unwrap());
+        }
+        let store = Arc::new(if restored {
+            open(f.root()).unwrap()
+        } else {
+            Store::open_serving(f.root().join("pristine.db"), Durability::throwaway()).unwrap()
+        });
+        let rt = Runtime::new(
+            store.clone(),
+            Arc::new(MockHost::new()),
+            Arc::new(MockCatalog::standard()),
+            Arc::new(NoHooks),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        store.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO flows(flow_id,created_at,owner) VALUES ('flow',0,'agent-a');
+                 INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+                 VALUES ('flow',1,zeroblob(32),'{}','return 1','operator','validated',1);
+                 INSERT INTO package_versions(package,version,code_hash,manifest,script,registered_at)
+                 VALUES ('pack',1,zeroblob(32),'{}','return 1',1);
+                 INSERT INTO package_approvals(package,version,code_hash) VALUES ('pack',1,zeroblob(32));
+                 INSERT INTO catalog_installs(package,version,code_hash,manifest,script,item_id,incarnation,state_epoch,op_kinds,generation,installed)
+                 VALUES ('catalog',1,zeroblob(32),'{}','return 1','item','incarnation',1,'[]',1,1);
+                 INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq)
+                 VALUES ('copy','catalog','agent-a','on',1);",
+            )?;
+            catalog_copy_cards::reserve(tx, Reservation {
+                flow_id: "copy", agent: "agent-a", version: 1, hash: &[0; 32],
+                intent_seq: 1, origin: "ensure", ensure_generation: Some(1), now: 1,
+            })?;
+            Ok(())
+        }).unwrap();
+
+        for (kind, id, table) in [
+            (InstallKind::Flow, "flow", "install_cards"),
+            (InstallKind::Package, "pack", "package_cards"),
+            (InstallKind::CatalogCopy, "copy", "catalog_copy_cards"),
+        ] {
+            let Filing::Send(attempt) = rt
+                .begin_install_filing(kind, id, 1, "cingulate", &json!({}))
+                .unwrap()
+            else {
+                panic!("expected a reserved attempt for {id}");
+            };
+            let dedup_key = format!("{id}:v1:a1");
+            let original = json!({"dedup_key":dedup_key,"binding":{"attempt":1,"install_id":attempt.install_id},"require_presence":true});
+            let mut expected = original.clone();
+            if restored {
+                expected["binding"]["restore_store"] = json!(store.store_id());
+            }
+            assert!(rt.store_install_request(&attempt, &original, &[]).unwrap());
+            let select = format!(
+                "SELECT request,binding,dedup_key,sending,send_result FROM {table} WHERE card_id=?1"
+            );
+            let stored = || {
+                store
+                    .read(|conn| {
+                        Ok(conn.query_row(&select, [&attempt.card.card_id], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, bool>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                            ))
+                        })?)
+                    })
+                    .unwrap()
+            };
+            let (request, binding, dedup, ..) = stored();
+            assert_eq!(request, expected.to_string());
+            assert_eq!(binding, expected["binding"].to_string());
+            assert_eq!(dedup, dedup_key);
+            assert_eq!(
+                rt.mark_install_sending(&attempt).unwrap(),
+                Some(expected.clone())
+            );
+            assert!(
+                !rt.finish_install_send(&attempt, &Err(WireError::Unknown("reply lost".into())))
+                    .unwrap()
+            );
+            let Filing::Send(retry) = rt.install_filing(kind, id, 1).unwrap() else {
+                panic!("expected a retry for {id}");
+            };
+            assert_eq!(retry.request.as_ref(), Some(&expected));
+            assert_eq!(
+                rt.mark_install_sending(&retry).unwrap(),
+                Some(expected.clone())
+            );
+            assert!(
+                !rt.finish_install_send(
+                    &retry,
+                    &Err(WireError::Unknown("reply lost again".into()))
+                )
+                .unwrap()
+            );
+
+            let overwrite_request = |request: &Value| {
+                store
+                    .write(|tx| {
+                        tx.execute(
+                            &format!("UPDATE {table} SET request=?2 WHERE card_id=?1"),
+                            rusqlite::params![attempt.card.card_id, request.to_string()],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap()
+            };
+            for wrong in [Some(json!("copied-store")), Some(Value::Null), None] {
+                if wrong.is_none() && !restored {
+                    continue;
+                }
+                let mut stale = expected.clone();
+                let binding = stale["binding"].as_object_mut().unwrap();
+                if let Some(mark) = wrong {
+                    binding.insert("restore_store".into(), mark);
+                } else {
+                    binding.remove("restore_store");
+                }
+                overwrite_request(&stale);
+                let before = stored();
+                assert!(matches!(
+                    rt.mark_install_sending(&retry),
+                    Err(CoreError::Corrupt(_))
+                ));
+                assert_eq!(
+                    stored(),
+                    before,
+                    "a stale retry must not be changed or restamped"
+                );
+            }
+            overwrite_request(&expected);
+
+            if kind == InstallKind::Package {
+                // There is no confirmed id after the lost sends. Matching the
+                // current binding by the unchanged key still applies the answer.
+                let path = DecisionPath::Consent("cingulate".into());
+                assert!(
+                    rt.answer_install_on(
+                        &path,
+                        &InstallAnswer {
+                            kind,
+                            elicitation_id: "accepted-without-reply".into(),
+                            dedup_key: Some(dedup_key),
+                            subject: id.into(),
+                            version: 1,
+                            code_hash: "00".repeat(32),
+                            binding: expected["binding"].clone(),
+                            attempt: 1,
+                            choice: InstallChoice::Approved,
+                            presence_verified: true,
+                        }
+                    )
+                    .unwrap()
+                );
+                assert!(matches!(
+                    rt.install_filing(kind, id, 1).unwrap(),
+                    Filing::Approved { .. }
+                ));
+            }
+        }
+    }
 }
 
 #[test]

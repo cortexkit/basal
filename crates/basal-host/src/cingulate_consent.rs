@@ -56,6 +56,10 @@ impl Consent for CingulateConsent {
         self.core.set_machine_id(machine_id);
     }
 
+    fn bind_restore_store(&self, store_id: Option<&str>) -> Result<(), ConsentError> {
+        self.core.bind_restore_store(store_id)
+    }
+
     fn install_catalog(&self) -> Result<(String, Vec<serde_json::Value>), ConsentError> {
         self.core.install_catalog()
     }
@@ -115,8 +119,11 @@ impl Consent for CingulateConsent {
     ) -> Result<String, ConsentError> {
         let DecisionPath::Consent(provider) = path;
         // Validate the full decision body even though Cingulate stores it opaquely.
-        let request =
-            decision_request_for_provider(card, self.core.supports_card_no_answer(provider))?;
+        let request = decision_request_for_provider(
+            card,
+            self.core.supports_card_no_answer(provider),
+            self.core.restore_store(),
+        )?;
         // The engine records the decision's endpoint before calling this method.
         // Wake the shared answer poller before sending: a lost reply must not
         // leave those durable pending cards unpolled.

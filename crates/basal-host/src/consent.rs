@@ -689,6 +689,17 @@ pub trait Consent: Send + Sync {
     /// refused.
     fn set_machine_id(&self, _machine_id: &str) {}
 
+    /// Binds card requests and their answer feed to basal's validated store.
+    /// An adapter that does not implement this binding may only serve a pristine store.
+    fn bind_restore_store(&self, store_id: Option<&str>) -> Result<(), ConsentError> {
+        if store_id.is_some() {
+            return Err(ConsentError::Unavailable(
+                "the consent adapter does not support a restored store".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn prepare_install_statement(
         &self,
         _flow: &serde_json::Value,
