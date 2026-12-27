@@ -1,6 +1,6 @@
 //! Read-only projection of verified restore evidence for a held store.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use serde_json::{Value, json};
@@ -9,9 +9,14 @@ use super::{Reminder, ReminderOutcome, Summary};
 use crate::{CoreError, Result};
 
 pub(crate) mod candidates;
+#[cfg(test)]
+pub(super) mod cause_tests;
 mod composition;
 mod digest;
 pub(crate) mod findings;
+mod reason;
+
+use reason::Reason;
 
 pub use candidates::{Kind, Owner};
 pub use composition::{
@@ -42,6 +47,7 @@ pub struct Review {
     review_id: String,
     held_flow_ids: BTreeSet<String>,
     would_resume: BTreeSet<String>,
+    reasons: HashMap<String, Reason>,
     missed: Vec<Reminder>,
 }
 
@@ -107,12 +113,15 @@ impl Review {
         frame(&mut hash, &serialized);
         hash.update(&(evidence.len() as u64).to_le_bytes());
         let mut would_resume = BTreeSet::new();
+        let mut reasons = HashMap::new();
         for (flow_id, flow) in evidence {
             frame(&mut hash, flow_id.as_bytes());
             hash.update(&flow.identity_digest);
             hash.update(&[u8::from(flow.eligible)]);
             if flow.eligible {
                 would_resume.insert(flow_id.clone());
+            } else {
+                reasons.insert(flow_id.clone(), Reason::NotVerified);
             }
         }
 
@@ -142,7 +151,11 @@ impl Review {
                 ReminderOutcome::StartedUnknown => 2,
             }]);
             if outcome != ReminderOutcome::Upcoming {
-                would_resume.remove(&reminder.flow_id);
+                if would_resume.remove(&reminder.flow_id) {
+                    reasons.insert(reminder.flow_id.clone(), Reason::ReminderMissed);
+                } else if let Some(reason) = reasons.get_mut(&reminder.flow_id) {
+                    *reason = Reason::ReminderMissed;
+                }
                 missed.push(Reminder {
                     outcome,
                     ..reminder.clone()
@@ -158,6 +171,7 @@ impl Review {
             review_id: hash.finalize().to_hex().to_string(),
             held_flow_ids,
             would_resume,
+            reasons,
             missed,
         })
     }
@@ -239,14 +253,18 @@ impl Review {
         Ok(answer)
     }
 
-    /// The decision for a held flow, without its identity evidence or reminders.
+    /// The decision and, if it stays off, the cause for a held flow.
     pub fn row(&self, flow_id: &str) -> Option<Value> {
         self.held_flow_ids.contains(flow_id).then(|| {
-            json!({
+            let row = json!({
                 "run": self.run,
                 "review_id": self.review_id,
                 "would_resume": self.would_resume.contains(flow_id),
-            })
+            });
+            match self.reasons.get(flow_id) {
+                Some(reason) => reason.add_to_row(row),
+                None => row,
+            }
         })
     }
 }

@@ -1,0 +1,811 @@
+{
+  "cause_rows": {
+    "catalog": {
+      "causes": [
+        {
+          "code": "restore_package_unconfirmed",
+          "group": "wait"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    },
+    "folder": {
+      "causes": [
+        {
+          "code": "restore_folder_needed",
+          "group": "settings"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    },
+    "grant": {
+      "causes": [
+        {
+          "code": "permission_lost",
+          "group": "permission"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    },
+    "permission": {
+      "causes": [
+        {
+          "code": "restore_permission_needed",
+          "group": "permission"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    },
+    "persona": {
+      "causes": [
+        {
+          "code": "persona_off",
+          "group": "settings"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    },
+    "reminder": {
+      "causes": [
+        {
+          "code": "restore_reminder_missed",
+          "group": "other"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    },
+    "retired-flow": {
+      "causes": [
+        {
+          "code": "agent_retired",
+          "group": "not_found"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    },
+    "retired-owner": {
+      "causes": [
+        {
+          "code": "agent_retired",
+          "group": "not_found"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    },
+    "unverified": {
+      "causes": [
+        {
+          "code": "restore_not_verified",
+          "group": "other"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    },
+    "watch": {
+      "causes": [
+        {
+          "code": "restore_time_ended",
+          "group": "other"
+        }
+      ],
+      "review_id": "07341700e686b794b2934449ff57da07c788510f1002c30587043d502b691a5c",
+      "run": "candidate-read",
+      "would_resume": false
+    }
+  },
+  "deadline": {
+    "after": {
+      "page": {
+        "next_offset": null,
+        "reminders": [
+          {
+            "at_ms": 120,
+            "flow_id": "reminder-upcoming",
+            "outcome": "not_started"
+          }
+        ],
+        "restore": {
+          "count": 0,
+          "missed": 1,
+          "review_id": "d0c92331fcf1c27c35181a02c85328f1623f3cba6b41fc14aec6a7ee6aa3483d",
+          "run": "restore-run"
+        }
+      },
+      "row": {
+        "causes": [
+          {
+            "code": "restore_reminder_missed",
+            "group": "other"
+          }
+        ],
+        "review_id": "d0c92331fcf1c27c35181a02c85328f1623f3cba6b41fc14aec6a7ee6aa3483d",
+        "run": "restore-run",
+        "would_resume": false
+      },
+      "status": {
+        "restore": {
+          "count": 0,
+          "missed": 1,
+          "review_id": "d0c92331fcf1c27c35181a02c85328f1623f3cba6b41fc14aec6a7ee6aa3483d",
+          "run": "restore-run"
+        }
+      }
+    },
+    "before": {
+      "page": {
+        "next_offset": null,
+        "reminders": [],
+        "restore": {
+          "count": 1,
+          "missed": 0,
+          "review_id": "d3737b23fdf8981798c0c29a378300993d6b485c98a5af913e215248cac507be",
+          "run": "restore-run"
+        }
+      },
+      "row": {
+        "review_id": "d3737b23fdf8981798c0c29a378300993d6b485c98a5af913e215248cac507be",
+        "run": "restore-run",
+        "would_resume": true
+      },
+      "status": {
+        "restore": {
+          "count": 1,
+          "missed": 0,
+          "review_id": "d3737b23fdf8981798c0c29a378300993d6b485c98a5af913e215248cac507be",
+          "run": "restore-run"
+        }
+      }
+    }
+  },
+  "mixed": {
+    "page": {
+      "next_offset": null,
+      "reminders": [
+        {
+          "agent_id": "Fonso",
+          "at_ms": 90,
+          "flow_id": "reminder-note",
+          "note": "  Café 🧭\nSend a note  ",
+          "outcome": "not_started",
+          "title": "Café 🧭 Send a note"
+        },
+        {
+          "at_ms": 91,
+          "flow_id": "reminder-unknown",
+          "outcome": "started_unknown"
+        }
+      ],
+      "restore": {
+        "count": 1,
+        "missed": 2,
+        "review_id": "0b5eb2d7298e60d2710c26918a67825b5c08b15250980518fbd241d7a7d2d536",
+        "run": "restore-run"
+      }
+    },
+    "rows": {
+      "automation-blocked": {
+        "causes": [
+          {
+            "code": "restore_not_verified",
+            "group": "other"
+          }
+        ],
+        "review_id": "0b5eb2d7298e60d2710c26918a67825b5c08b15250980518fbd241d7a7d2d536",
+        "run": "restore-run",
+        "would_resume": false
+      },
+      "automation-ready": {
+        "review_id": "0b5eb2d7298e60d2710c26918a67825b5c08b15250980518fbd241d7a7d2d536",
+        "run": "restore-run",
+        "would_resume": true
+      },
+      "reminder-note": {
+        "causes": [
+          {
+            "code": "restore_reminder_missed",
+            "group": "other"
+          }
+        ],
+        "review_id": "0b5eb2d7298e60d2710c26918a67825b5c08b15250980518fbd241d7a7d2d536",
+        "run": "restore-run",
+        "would_resume": false
+      },
+      "reminder-unknown": {
+        "causes": [
+          {
+            "code": "restore_reminder_missed",
+            "group": "other"
+          }
+        ],
+        "review_id": "0b5eb2d7298e60d2710c26918a67825b5c08b15250980518fbd241d7a7d2d536",
+        "run": "restore-run",
+        "would_resume": false
+      }
+    },
+    "status": {
+      "restore": {
+        "count": 1,
+        "missed": 2,
+        "review_id": "0b5eb2d7298e60d2710c26918a67825b5c08b15250980518fbd241d7a7d2d536",
+        "run": "restore-run"
+      }
+    }
+  },
+  "pagination": {
+    "pages": [
+      {
+        "next_offset": 100,
+        "reminders": [
+          {
+            "at_ms": 0,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 1,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 2,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 3,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 4,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 5,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 6,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 7,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 8,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 9,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 10,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 11,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 12,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 13,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 14,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 15,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 16,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 17,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 18,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 19,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 20,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 21,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 22,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 23,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 24,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 25,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 26,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 27,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 28,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 29,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 30,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 31,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 32,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 33,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 34,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 35,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 36,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 37,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 38,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 39,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 40,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 41,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 42,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 43,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 44,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 45,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 46,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 47,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 48,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 49,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 50,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 51,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 52,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 53,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 54,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 55,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 56,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 57,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 58,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 59,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 60,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 61,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 62,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 63,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 64,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 65,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 66,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 67,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 68,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 69,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 70,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 71,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 72,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 73,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 74,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 75,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 76,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 77,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 78,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 79,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 80,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 81,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 82,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 83,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 84,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 85,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 86,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 87,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 88,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 89,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 90,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 91,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 92,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 93,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 94,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 95,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 96,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 97,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 98,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          },
+          {
+            "at_ms": 99,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          }
+        ],
+        "restore": {
+          "count": 0,
+          "missed": 101,
+          "review_id": "8b56e370e65cdbdd902c5cee0ec7d8c389224df41fecca29164354b1ab6d1876",
+          "run": "restore-run"
+        }
+      },
+      {
+        "next_offset": null,
+        "reminders": [
+          {
+            "at_ms": 100,
+            "flow_id": "reminder-many",
+            "outcome": "not_started"
+          }
+        ],
+        "restore": {
+          "count": 0,
+          "missed": 101,
+          "review_id": "8b56e370e65cdbdd902c5cee0ec7d8c389224df41fecca29164354b1ab6d1876",
+          "run": "restore-run"
+        }
+      }
+    ],
+    "status": {
+      "restore": {
+        "count": 0,
+        "missed": 101,
+        "review_id": "8b56e370e65cdbdd902c5cee0ec7d8c389224df41fecca29164354b1ab6d1876",
+        "run": "restore-run"
+      }
+    }
+  },
+  "zero_missed": {
+    "page": {
+      "next_offset": null,
+      "reminders": [],
+      "restore": {
+        "count": 0,
+        "missed": 0,
+        "review_id": "bdf46a27a5a5e88b465367d8fb91bc0015d3ceffe2fcc7b60951cb6096560029",
+        "run": "restore-run"
+      }
+    },
+    "status": {
+      "restore": {
+        "count": 0,
+        "missed": 0,
+        "review_id": "bdf46a27a5a5e88b465367d8fb91bc0015d3ceffe2fcc7b60951cb6096560029",
+        "run": "restore-run"
+      }
+    }
+  }
+}
