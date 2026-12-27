@@ -16,6 +16,10 @@ use super::{
     findings::{self, Finding, Join},
 };
 
+mod reuse;
+
+pub use reuse::{Recompute, recompute};
+
 /// Capture this for the same store before establishing the read snapshot.
 pub struct CatalogEpoch<'a> {
     store: &'a Store,

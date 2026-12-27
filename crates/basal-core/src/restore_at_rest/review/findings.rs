@@ -84,42 +84,81 @@ impl Finding {
 /// as a value so the caller can still commit a watermark update recording that
 /// a reminder became due or a held instance reached its end.
 pub(crate) fn join(candidates: &Candidates, findings: &[Finding]) -> Result<Join> {
+    match validate(candidates, findings) {
+        Ok(validated) => validated.review().map(Join::Review),
+        Err(rejection) => Ok(Join::Rejected(rejection)),
+    }
+}
+
+pub(super) struct Validated<'a> {
+    candidates: &'a Candidates,
+    ordered: Vec<&'a Finding>,
+}
+
+impl fmt::Debug for Validated<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Validated").finish_non_exhaustive()
+    }
+}
+
+pub(super) fn validate<'a>(
+    candidates: &'a Candidates,
+    findings: &'a [Finding],
+) -> std::result::Result<Validated<'a>, Rejection> {
     if findings.len() != candidates.rows.len() {
-        return Ok(Join::Rejected(Rejection::InvalidSet));
+        return Err(Rejection::InvalidSet);
     }
     let mut by_id = BTreeMap::new();
     for finding in findings {
         if by_id.insert(finding.flow_id.as_str(), finding).is_some() {
-            return Ok(Join::Rejected(Rejection::InvalidSet));
+            return Err(Rejection::InvalidSet);
         }
     }
 
-    let summary = &candidates.binding.summary;
-    let mut evidence = BTreeMap::new();
+    let checks_pending = candidates.binding.summary.replacement_checks_pending;
+    let mut ordered = Vec::with_capacity(findings.len());
     for row in &candidates.rows {
         let Some(finding) = by_id.remove(row.flow_id.as_str()) else {
-            return Ok(Join::Rejected(Rejection::InvalidSet));
+            return Err(Rejection::InvalidSet);
         };
         if finding.candidate_digest != row.digest {
-            return Ok(Join::Rejected(Rejection::DigestMismatch));
+            return Err(Rejection::DigestMismatch);
         }
-        if finding.replacement == Replacement::NotRequired && summary.replacement_checks_pending {
-            return Ok(Join::Rejected(Rejection::ReplacementRequired));
+        if finding.replacement == Replacement::NotRequired && checks_pending {
+            return Err(Rejection::ReplacementRequired);
         }
-        evidence.insert(
-            row.flow_id.clone(),
-            Evidence {
-                identity_digest: finding.identity_digest(),
-                eligible: row.locally_eligible
-                    && finding.permission == Permission::Cleared
-                    && matches!(
-                        finding.replacement,
-                        Replacement::Cleared | Replacement::NotRequired
-                    ),
-            },
-        );
+        ordered.push(finding);
     }
+    Ok(Validated {
+        candidates,
+        ordered,
+    })
+}
 
-    let cutoff = candidates.binding.watermark.effective_cutoff(summary);
-    Review::new(summary, cutoff, &evidence).map(Join::Review)
+impl Validated<'_> {
+    pub(super) fn review(self) -> Result<Review> {
+        let binding = &self.candidates.binding;
+        let evidence = self
+            .candidates
+            .rows
+            .iter()
+            .zip(self.ordered)
+            .map(|(row, finding)| {
+                (
+                    row.flow_id.clone(),
+                    Evidence {
+                        identity_digest: finding.identity_digest(),
+                        eligible: row.locally_eligible
+                            && finding.permission == Permission::Cleared
+                            && matches!(
+                                finding.replacement,
+                                Replacement::Cleared | Replacement::NotRequired
+                            ),
+                    },
+                )
+            })
+            .collect();
+        let cutoff = binding.watermark.effective_cutoff(&binding.summary);
+        Review::new(&binding.summary, cutoff, &evidence)
+    }
 }

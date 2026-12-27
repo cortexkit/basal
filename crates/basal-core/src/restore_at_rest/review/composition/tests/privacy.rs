@@ -69,6 +69,12 @@ fn composed_debug_and_errors_redact_private_text_but_the_reminder_page_keeps_its
     assert!(!page.to_string().contains(SCRIPT));
     assert!(!page.to_string().contains(SETTINGS));
 
+    let current = store
+        .write(|tx| recompute(store, tx, review.review_id(), &findings))
+        .unwrap();
+    assert!(matches!(current, Recompute::Current(_)));
+    assert_redacted(&format!("{current:?}"));
+
     findings[0].flow_id = NOTE.into();
     let rejected = snapshot.join(&findings).unwrap();
     assert!(matches!(rejected, Join::Rejected(Rejection::InvalidSet)));
