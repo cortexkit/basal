@@ -1017,9 +1017,17 @@ fn catalog_install_approval_keeps_cards_for_net_secrets_and_other_audiences() {
             m[field] = value;
             install(&f, m, "return 1;");
         }
+        // Without a configured vault, the background card worker treats
+        // preparation as uncertain and replaces the reservation. Count
+        // attempts only after the worker has filed the card successfully.
+        let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+        let consent = Arc::new(CoreConsent::new(peer.clone()));
+        let f = reopen(f, consent, Arc::new(RevokeHost::default()), false);
         let pending = ensure(&f.module, ensure_params(1)).unwrap();
         assert_eq!(pending["state"], "pending", "{field}");
         assert!(pending["approval"].is_null(), "{field}");
+        filed(&f.module, &pending);
+        assert_eq!(peer.requests.lock().unwrap().len(), 1, "{field}");
         assert_eq!(count(&f.module, "catalog_copy_cards"), 1, "{field}");
     }
     let f = Fixture::new();
