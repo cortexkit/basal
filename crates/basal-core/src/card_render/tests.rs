@@ -1730,6 +1730,46 @@ fn a_flow_card_says_for_whom_the_flow_works() {
 }
 
 #[test]
+fn a_single_audience_names_the_same_recipient_on_install_and_update() {
+    let registry = names(&[("ag_alba", "Alba"), ("ag_basil", "Basil")]);
+    let details = FlowDetails {
+        agent_names: &registry,
+        ..details()
+    };
+    let make = |version, id: &str| {
+        let mut raw = manifest(version);
+        raw["audience"] = json!({"kind":"agent","id":id});
+        raw["sinks"] = json!([{"agent":"$audience","digest_max":"wake"}]);
+        raw["trigger"] = json!({"schedule":{"interval":"600s","missed":"skip"}});
+        raw.to_string()
+    };
+    let first = make(1, "ag_alba");
+    let card = flow(&input(&first, &[]), &details).unwrap();
+    assert_eq!(fact_value(&card, "Works for"), Some("Alba"));
+    assert_eq!(capability_row(&card, "Notifies"), "Alba, waking it");
+    assert_eq!(capability_row(&card, "Runs"), "Every 10 minutes");
+    assert_eq!(card["flow_install"]["manifest_json"], first);
+
+    let second = make(2, "ag_basil");
+    let mut update = input(&second, &[]);
+    update.history = History {
+        has_earlier_version: true,
+        approved: Some(Version {
+            manifest_json: &first,
+            script: SCRIPT,
+        }),
+    };
+    let card = flow(&update, &details).unwrap();
+    assert_eq!(
+        card["comparison"]["rows"],
+        json!([
+            {"label":"Notifies","change":"removed","before":"Alba, waking it"},
+            {"label":"Notifies","change":"added","after":"Basil, waking it"}
+        ])
+    );
+}
+
+#[test]
 fn a_flow_card_names_every_listed_fonso_and_changes_only_display_text() {
     let mut raw = manifest(1);
     raw["purpose"] = json!("Tell ag_basil about ag_alba.");

@@ -56,6 +56,9 @@ pub(super) struct Secret {
 pub(super) struct Sink {
     pub kind: Option<String>,
     pub agent: Option<String>,
+    /// A change of audience can change the recipient even when both versions
+    /// say `$audience`. Compare the id, never the displayed name.
+    pub audience_recipient: Option<String>,
     pub room: Option<String>,
     pub delivery: Option<String>,
     pub break_through: bool,
@@ -405,9 +408,17 @@ impl FlowCardFacts {
                             }),
                     );
             }
+            let audience = &manifest["audience"];
+            let audience_recipient = if sink["agent"] == "$audience" && audience["kind"] == "agent"
+            {
+                string(audience, "id").filter(|id| !id.starts_with('$'))
+            } else {
+                None
+            };
             facts.sinks.insert(Sink {
                 kind: string(sink, "kind"),
                 agent: string(sink, "agent"),
+                audience_recipient,
                 room: string(sink, "room_id"),
                 delivery: string(sink, "digest_max"),
                 break_through: sink["break_through"].as_bool() == Some(true),

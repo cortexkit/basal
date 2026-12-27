@@ -485,6 +485,9 @@ fn filed_install_requests_say_for_whom_a_flow_works_and_name_its_recipients() {
             );
         }
         let notified = notifies(&request);
+        if works_for == Some(AGENT_NAME) {
+            assert!(notified.contains(&AGENT_NAME), "{name}: {notified:?}");
+        }
         assert!(notified.contains(&recipient), "{name}: {notified:?}");
         assert_eq!(
             request["params"]["flow_install"]["manifest_json"],
@@ -497,11 +500,12 @@ fn filed_install_requests_say_for_whom_a_flow_works_and_name_its_recipients() {
     let moved = moved_card(&room_flow("moved-room-queue", &[OTHER_ID]));
     assert_eq!(author_fact(&moved), AGENT_NAME);
     assert_eq!(fact(&moved, "Works for"), Some(AGENT_NAME));
+    assert!(notifies(&moved).contains(&AGENT_NAME));
     assert!(notifies(&moved).contains(&OTHER_MENTION));
     vectors.push(("moved.json", moved));
 
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/basal-flow-install-cards-v1.14");
+        .join("../../test-vectors/basal-flow-install-cards-v1.15");
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
     let mut sums = String::new();
     for (name, request) in vectors {
