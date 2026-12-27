@@ -10,10 +10,12 @@ const BUDGET: Duration = Duration::from_secs(5);
 const NAMED_ID: &str = "9f8405f81a72fafbba4d45fb33404834";
 
 fn cases() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../test-vectors/replacement-v1-pretag/cases.json"
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/replacement-v1/cases.json"
     ))
-    .unwrap()
+    .unwrap();
+    assert_eq!(vectors["version"], "replacement-v1");
+    vectors
 }
 
 fn studio(state: State) -> Replacement {
