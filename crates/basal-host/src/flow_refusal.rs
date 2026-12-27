@@ -310,7 +310,18 @@ impl FlowRefusal {
         }
     }
     pub fn outcome(&self) -> crate::HostOutcome {
-        let mut outcome=crate::HostOutcome::rejected(basal_proto::JsonText::new(serde_json::json!({"code":self.reason.as_str(),"module":self.provider,"action":self.action,"message":self.message(),"detail":self.detail}).to_string()).expect("bounded refusal payload"));
+        let value = crate::tool_reply::refusal_text(&mut serde_json::json!({
+            "code": self.reason.as_str(), "module": self.provider, "action": self.action,
+            "message": self.message(), "detail": self.detail
+        }))
+        .unwrap_or_else(|_| {
+            crate::rejection_text(
+                self.reason.as_str(),
+                "The refusal was too large to display.",
+            )
+            .expect("fixed refusal code and message")
+        });
+        let mut outcome = crate::HostOutcome::rejected(value);
         // A typed unsent refusal proves no inference spent any tokens.
         outcome.usage = Some(crate::TokenUsage {
             input_tokens: Some(0),
@@ -365,10 +376,13 @@ impl FlowRefusal {
         refusal.message = Some(body.message.as_str().into());
         // Grant references must reach the store intact: it hashes oversized
         // references instead of truncating authority-bearing bytes.
-        refusal.detail = body
-            .detail
-            .clone()
-            .filter(|d| refusal.grant_absent() || d.to_string().len() <= 4096);
+        refusal.detail = if refusal.grant_absent() {
+            body.detail.clone()
+        } else {
+            body.detail
+                .as_ref()
+                .and_then(|detail| crate::tool_reply::bounded_detail(detail, 4096))
+        };
         if refusal.grant_absent() {
             refusal.lost_grant()?;
         }
@@ -510,6 +524,43 @@ mod tests {
         assert_eq!(decoded.reason, RefusalReason::ResourceBusy);
         assert_eq!(decoded.retry_after_ms, Some(250));
         assert_eq!(decoded.detail, body.detail);
+    }
+
+    #[test]
+    fn translation_data_does_not_change_busy_retry_or_displace_its_detail() {
+        let busy = ResourceBusy::new("browser_profile", Holder::flow("flow-a"), 10, 250);
+        let original = serde_json::to_value(busy).unwrap();
+        for size in [8, 4096] {
+            let mut detail = original.clone();
+            detail["causes"] = json!([{"code":"busy","values":{"name":"x".repeat(size)}}]);
+            let body = ErrorBody::new("resource_busy", "busy").with_detail(detail.clone());
+            let refusal = FlowRefusal::decode(&body).unwrap().unwrap();
+            assert_eq!(refusal.retry_after_ms, Some(250));
+            if size == 8 {
+                assert_eq!(refusal.detail, Some(detail));
+            } else {
+                assert_eq!(refusal.detail.as_ref(), Some(&original));
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_grant_stays_intact_even_when_only_its_code_fits_the_script_reply() {
+        let large = "x".repeat(basal_proto::MAX_VALUE_BYTES);
+        for grant in ["small", large.as_str()] {
+            let body = ErrorBody::new("module_grant_absent", "no grant").with_detail(json!({
+                "grant":grant,"grant_label":"example","causes":[large]
+            }));
+            let refusal = FlowRefusal::decode(&body).unwrap().unwrap();
+            let value: Value = serde_json::from_str(refusal.outcome().value.as_str()).unwrap();
+            assert_eq!(value["code"], "module_grant_absent");
+            if grant == "small" {
+                assert_eq!(value["detail"]["grant"], grant);
+            } else {
+                assert!(value.get("detail").is_none());
+            }
+            assert_eq!(refusal.detail, body.detail);
+        }
     }
 
     #[test]

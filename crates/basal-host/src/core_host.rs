@@ -121,9 +121,11 @@ pub(crate) fn outcome(result: Result<Value, WireError>) -> Result<Dispatched, Tr
             code,
             message,
             detail,
-        }) => JsonText::new(json!({"code":code,"message":message,"detail":detail}).to_string())
-            .map(|v| Dispatched::Completed(HostOutcome::rejected(v)))
-            .map_err(unreadable),
+        }) => crate::tool_reply::refusal_text(&mut json!({
+            "code":code,"message":message,"detail":detail
+        }))
+        .map(|v| Dispatched::Completed(HostOutcome::rejected(v)))
+        .map_err(unreadable),
         Ok(value) => JsonText::new(value.to_string())
             .map(|v| Dispatched::Completed(HostOutcome::fulfilled(v)))
             .map_err(unreadable),

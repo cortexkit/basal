@@ -4,6 +4,55 @@ use crate::transport::WireError;
 use cortexkit_role_tool_provider::result::{ContentPart, ResultFormat, ToolResult};
 use serde_json::Value;
 
+/// Keep the full record when it fits. If the app's translation data alone
+/// would displace a retry hint or a refusal reason, keep the original fields.
+pub(crate) fn bounded_detail(detail: &Value, limit: usize) -> Option<Value> {
+    if detail.to_string().len() <= limit {
+        return Some(detail.clone());
+    }
+    let fields = detail.as_object()?;
+    if !fields.contains_key("causes") || fields.len() == 1 {
+        return None;
+    }
+    let rest = Value::Object(
+        fields
+            .iter()
+            .filter(|(key, _)| *key != "causes")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    (rest.to_string().len() <= limit).then_some(rest)
+}
+
+/// Remove only the app metadata from a copy of a refusal, never from a
+/// successful tool value. True means the whole detail was removed.
+pub fn omit_app_causes(item: &mut Value) -> bool {
+    let Some(fields) = item.as_object_mut() else {
+        return false;
+    };
+    if let Some(detail) = fields.get_mut("detail").and_then(Value::as_object_mut)
+        && detail.remove("causes").is_some()
+        && detail.is_empty()
+    {
+        fields.remove("detail");
+        return true;
+    }
+    false
+}
+
+/// Do not let a previously readable refusal become an unknown outcome just
+/// because the provider started including translations.
+pub fn refusal_text(
+    error: &mut Value,
+) -> Result<basal_proto::JsonText, basal_proto::ValueTooLarge> {
+    let full = basal_proto::JsonText::new(error.to_string());
+    if full.is_err() && error.pointer("/detail/causes").is_some() {
+        omit_app_causes(error);
+        return basal_proto::JsonText::new(error.to_string());
+    }
+    full
+}
+
 pub enum Reply {
     Final(Result<Value, WireError>),
     /// `reason` is the provider's snake_case reason, such as `consent`.

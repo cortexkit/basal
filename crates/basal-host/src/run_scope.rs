@@ -910,11 +910,9 @@ pub fn catalog_from_snapshot(
             .and_then(|answer| answer.as_ref().err())
             .and_then(|error| match error {
                 WireError::RefusedDetails { detail, .. }
-                    if *reason == RefusalReason::CatalogUnreadable
-                        && detail.is_object()
-                        && detail.to_string().len() <= 1024 =>
+                    if *reason == RefusalReason::CatalogUnreadable && detail.is_object() =>
                 {
-                    Some(detail.clone())
+                    crate::tool_reply::bounded_detail(detail, 1024)
                 }
                 _ => None,
             });
@@ -2239,6 +2237,21 @@ mod call_mode_tests {
                 "codemode can't use mock_read from provider mock: its tool.catalog could not be read for this run: refused (invalid_request): broca does not serve this route target"
             );
         }
+    }
+
+    #[test]
+    fn catalog_refusal_keeps_the_reason_when_only_causes_cross_the_limit() {
+        let provider = Provider::answering(Err(WireError::RefusedDetails {
+            code: "codemode_chat_unavailable".into(),
+            message: "unavailable".into(),
+            detail: json!({"reason":"pending","causes":[{"name":"x".repeat(1024)}]}),
+        }));
+        let resolved = resolve(
+            &provider,
+            &daemon(&[CALL_MODES_CAPABILITY]),
+            &[entry("read")],
+        );
+        assert_eq!(gap(&resolved).detail, Some(json!({"reason":"pending"})));
     }
 
     #[test]

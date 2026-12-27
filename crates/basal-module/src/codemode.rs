@@ -13,6 +13,7 @@ use basal_core::codemode::supervisor::{Hold, Supervisor};
 use basal_core::codemode::{READ_ON, RESULT_NOT_KEPT};
 use basal_core::{Clock, CoreError, Store};
 use basal_host::Host;
+use basal_host::tool_reply::omit_app_causes;
 use cortexkit_role_tool_provider::call::ToolCallRequest;
 use cortexkit_role_tool_provider::result::MAX_MODEL_VISIBLE_BYTES;
 use cortexkit_role_tool_provider::{call, late_results, ops::TOOL_STOP_SESSION, withdraw};
@@ -837,23 +838,6 @@ fn not_kept(result: &Value) -> String {
         .and_then(|warning| warning["message"].as_str())
         .map(|message| format!("{message}\n"))
         .unwrap_or_default()
-}
-
-/// Only the apps use causes to translate an error. Work on the report, not
-/// the saved refusal or the program's own value. Return true only if causes
-/// were the entire detail: an originally empty object must stay present.
-fn omit_app_causes(item: &mut Value) -> bool {
-    let Some(fields) = item.as_object_mut() else {
-        return false;
-    };
-    if let Some(detail) = fields.get_mut("detail").and_then(Value::as_object_mut)
-        && detail.remove("causes").is_some()
-        && detail.is_empty()
-    {
-        fields.remove("detail");
-        return true;
-    }
-    false
 }
 
 /// Leaves out warnings about tools the program never called, and adds what
