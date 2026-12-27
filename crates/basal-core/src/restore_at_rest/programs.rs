@@ -1,5 +1,10 @@
+use std::fmt;
+
 use rusqlite::{Connection, Transaction};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 
 use super::{Summary, binding, positions};
 use crate::{CoreError, Result};
@@ -22,8 +27,113 @@ pub(crate) struct ProgramExclusions {
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum Disposition {
-    Held { identity: LocalIdentity },
-    Released { store_id: String },
+    Held {
+        identity: LocalIdentity,
+    },
+    Released {
+        store_id: String,
+        #[serde(deserialize_with = "decode_result")]
+        result: ReleaseResult,
+    },
+}
+
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ReleaseResult {
+    NoReviewNeeded {},
+    Reviewed {
+        review_id: String,
+        #[serde(deserialize_with = "decode_choice")]
+        choice: ReleaseChoice,
+        #[serde(deserialize_with = "decode_pending")]
+        pending: Vec<PendingCause>,
+    },
+}
+
+impl fmt::Debug for ReleaseResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReleaseResult").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReleaseChoice {
+    SwitchBackOn,
+    KeepAllOff,
+}
+
+// Match the cause codes in Summary::todo, in lexicographic order.
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(super) enum PendingCause {
+    #[serde(rename = "restore_automations_paused")]
+    AutomationsPaused,
+    #[serde(rename = "restore_reminders_due")]
+    RemindersDue,
+    #[serde(rename = "restore_reminders_unfinished")]
+    RemindersUnfinished,
+}
+
+fn decode_result<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<ReleaseResult, D::Error> {
+    struct ResultObject;
+
+    impl<'de> Visitor<'de> for ResultObject {
+        type Value = ReleaseResult;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a release result object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<ReleaseResult, A::Error> {
+            ReleaseResult::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ResultObject)
+}
+
+// Serde's enum decoder can also accept single-key objects. Only strings are
+// valid for a stored choice or pending cause code.
+fn decode_choice<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<ReleaseChoice, D::Error> {
+    ReleaseChoice::deserialize(String::deserialize(deserializer)?.into_deserializer())
+}
+
+fn decode_pending<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<PendingCause>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .into_iter()
+        .map(|code| PendingCause::deserialize(code.into_deserializer()))
+        .collect()
+}
+
+impl ReleaseResult {
+    fn validate(&self) -> Result<()> {
+        let Self::Reviewed {
+            review_id, pending, ..
+        } = self
+        else {
+            return Ok(());
+        };
+        if review_id.len() != 64
+            || !review_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(record_error("invalid released review id"));
+        }
+        if pending.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(record_error("invalid released pending causes"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -78,7 +188,7 @@ impl ProgramExclusions {
     }
 
     pub(super) fn check_released(&self, conn: &Connection) -> Result<()> {
-        let Disposition::Released { store_id } = &self.disposition else {
+        let Disposition::Released { store_id, result } = &self.disposition else {
             return Err(CoreError::Corrupt(format!(
                 "restored_programs exists without {}: {KEY} is held",
                 super::MARKER_KEY
@@ -95,6 +205,7 @@ impl ProgramExclusions {
         {
             return Err(record_error("does not match the stored store_id"));
         }
+        result.validate()?;
         check_fingerprint(
             conn,
             self.restored_programs_count,
@@ -102,6 +213,34 @@ impl ProgramExclusions {
             KEY,
         )?;
         positions::check_late_floor(conn, self.codemode_late_results)
+    }
+
+    pub(super) fn reviewed(&self) -> Option<(&str, ReleaseChoice)> {
+        let Disposition::Released {
+            result: ReleaseResult::Reviewed {
+                review_id, choice, ..
+            },
+            ..
+        } = &self.disposition
+        else {
+            return None;
+        };
+        Some((review_id, *choice))
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_release_for_test(
+        mut self,
+        tx: &Transaction<'_>,
+        store_id: &str,
+        result: ReleaseResult,
+    ) -> Result<()> {
+        assert_eq!(self.disposition, Self::held(Some(store_id)));
+        self.disposition = Disposition::Released {
+            store_id: store_id.into(),
+            result,
+        };
+        self.save(tx)
     }
 
     fn held(store_id: Option<&str>) -> Disposition {

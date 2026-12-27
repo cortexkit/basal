@@ -1,5 +1,6 @@
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::{MARKER_KEY, MARKER_VERSION, Summary, positions, programs, validate, watermark};
 use crate::{CoreError, Result};
@@ -119,6 +120,34 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
         initialization,
         watermark,
     })))
+}
+
+/// Reads the completed backup review for exactly `run`, if it is still current.
+/// Uses the caller's transaction if open, or makes one read snapshot otherwise.
+pub fn released_receipt(conn: &Connection, run: &str) -> Result<Option<Value>> {
+    let tx = if conn.is_autocommit() {
+        Some(Transaction::new_unchecked(
+            conn,
+            TransactionBehavior::Deferred,
+        )?)
+    } else {
+        None
+    };
+    let Evidence::Released(record) = load_binding(tx.as_deref().unwrap_or(conn))? else {
+        return Ok(None);
+    };
+    if record.run_id != run {
+        return Ok(None);
+    }
+    Ok(record.reviewed().map(|(review_id, choice)| {
+        json!({
+            "restore": null,
+            "released": true,
+            "run": record.run_id,
+            "review_id": review_id,
+            "choice": choice,
+        })
+    }))
 }
 
 pub(super) fn save_prepared(

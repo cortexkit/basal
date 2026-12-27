@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use super::{
     Inputs, MARKER_KEY, binding,
     interrupted::tests::{Fixture, dump_entire_store, new_program},
-    prepare, programs,
+    prepare,
+    programs::{self, PendingCause, ProgramExclusions, ReleaseChoice, ReleaseResult},
+    released_receipt,
 };
 use crate::{CoreError, Durability, RestoreHold, Store, codemode::store::insert_run};
 
@@ -17,13 +19,26 @@ const INPUTS: Inputs<'static> = Inputs {
     read_at_ms: 20_000,
 };
 const INITIALIZATION_KEY: &str = "restore.local_initialization";
+const REVIEW_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn reviewed(choice: ReleaseChoice) -> ReleaseResult {
+    ReleaseResult::Reviewed {
+        review_id: REVIEW_ID.into(),
+        choice,
+        pending: vec![
+            PendingCause::AutomationsPaused,
+            PendingCause::RemindersDue,
+            PendingCause::RemindersUnfinished,
+        ],
+    }
+}
 
 fn record(conn: &rusqlite::Connection) -> crate::Result<Value> {
     Ok(serde_json::from_str(&binding::meta(conn, programs::KEY)?.unwrap()).unwrap())
 }
 
 fn recheck(record: &mut Value) {
-    let typed: programs::ProgramExclusions = serde_json::from_value(record.clone()).unwrap();
+    let typed: ProgramExclusions = serde_json::from_value(record.clone()).unwrap();
     record["checksum"] = json!(typed.checksum().unwrap());
 }
 
@@ -32,16 +47,14 @@ fn store_record(tx: &Transaction<'_>, record: &Value) -> crate::Result<()> {
 }
 
 pub(crate) fn simulate_release(store: &Store) {
+    simulate_release_with(store, ReleaseResult::NoReviewNeeded {});
+}
+
+fn simulate_release_with(store: &Store, result: ReleaseResult) {
     store
         .write(|tx| {
-            let mut record = record(tx)?;
-            assert_eq!(
-                record["disposition"]["identity"]["store_id"],
-                store.store_id()
-            );
-            record["disposition"] = json!({"state":"released", "store_id":store.store_id()});
-            recheck(&mut record);
-            store_record(tx, &record)?;
+            let record = ProgramExclusions::load(tx)?.expect("prepared program record");
+            record.save_release_for_test(tx, store.store_id(), result)?;
             assert_eq!(
                 tx.execute(
                     "DELETE FROM meta WHERE key IN (?1,?2)",
@@ -77,6 +90,98 @@ fn refuse(root: &Path, message: &str) -> CoreError {
     assert!(matches!(inspection.restore_hold(), RestoreHold::Invalid(_)));
     assert!(inspection.restored_program_floor().is_err());
     error
+}
+
+#[test]
+fn released_receipt_returns_only_the_current_exact_review_after_reopen() {
+    for (choice, label) in [
+        (ReleaseChoice::SwitchBackOn, "switch_back_on"),
+        (ReleaseChoice::KeepAllOff, "keep_all_off"),
+    ] {
+        let mut f = Fixture::new(label);
+        prepare(f.store(), INPUTS).unwrap();
+        drop(f.take_reopened());
+        let held = open(f.root()).unwrap();
+        let result = reviewed(choice);
+        assert_eq!(format!("{result:?}"), "ReleaseResult { .. }");
+        simulate_release_with(&held, result);
+        assert_eq!(
+            held.read(record).unwrap()["disposition"],
+            json!({
+                "state": "released",
+                "store_id": held.store_id(),
+                "result": {
+                    "state": "reviewed",
+                    "review_id": REVIEW_ID,
+                    "choice": label,
+                    "pending": [
+                        "restore_automations_paused",
+                        "restore_reminders_due",
+                        "restore_reminders_unfinished",
+                    ],
+                },
+            })
+        );
+        drop(held);
+
+        let released = open(f.root()).unwrap();
+        let expected = Some(json!({
+            "restore": null,
+            "released": true,
+            "run": INPUTS.run_id,
+            "review_id": REVIEW_ID,
+            "choice": label,
+        }));
+        released
+            .read(|conn| {
+                assert_eq!(released_receipt(conn, INPUTS.run_id)?, expected);
+                assert!(conn.is_autocommit());
+                let tx = conn.unchecked_transaction()?;
+                assert_eq!(released_receipt(&tx, INPUTS.run_id)?, expected);
+                assert_eq!(released_receipt(&tx, "PROGRAM-EXCLUSIONS")?, None);
+                assert_eq!(released_receipt(&tx, "")?, None);
+                Ok(())
+            })
+            .unwrap();
+
+        let next = Inputs {
+            run_id: "second-restore",
+            ..INPUTS
+        };
+        prepare(&released, next).unwrap();
+        released
+            .read(|conn| {
+                assert_eq!(released_receipt(conn, INPUTS.run_id)?, None);
+                assert_eq!(released_receipt(conn, next.run_id)?, None);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn released_receipt_is_absent_for_pristine_held_and_no_review_needed() {
+    let assert_absent = |store: &Store| {
+        assert_eq!(
+            store
+                .read(|conn| released_receipt(conn, INPUTS.run_id))
+                .unwrap(),
+            None
+        );
+    };
+    let mut f = Fixture::new("no-review-receipt");
+    assert_absent(f.store());
+    prepare(f.store(), INPUTS).unwrap();
+    assert_absent(f.store());
+    drop(f.take_reopened());
+    let held = open(f.root()).unwrap();
+    simulate_release(&held);
+    assert_eq!(
+        held.read(record).unwrap()["disposition"]["result"],
+        json!({"state": "no_review_needed"})
+    );
+    drop(held);
+    assert_absent(&open(f.root()).unwrap());
 }
 
 #[test]
@@ -219,6 +324,7 @@ fn held_program_record_requires_all_evidence_even_with_no_copied_ids() {
     forged["disposition"] = json!({
         "state": "released",
         "store_id": forged["disposition"]["identity"]["store_id"],
+        "result": {"state": "no_review_needed"},
     });
     f.reopen(20_000);
     let inspection = f.take_reopened();
@@ -279,10 +385,16 @@ fn released_program_record_rejects_malformed_or_damaged_evidence() {
         ),
         ("unknown_field", json!(false), false, malformed),
         ("version", json!("private-program-value"), false, malformed),
+        (
+            "run_id",
+            json!(""),
+            true,
+            "restore.program_exclusions: missing restore run id",
+        ),
         ("disposition", json!({"state":"released"}), false, malformed),
         (
             "disposition",
-            json!({"state":"released","store_id":good["disposition"]["store_id"],"identity":{"state":"pending"}}),
+            json!({"state":"released","store_id":good["disposition"]["store_id"],"result":good["disposition"]["result"],"identity":{"state":"pending"}}),
             false,
             malformed,
         ),
@@ -337,6 +449,104 @@ fn released_program_record_rejects_malformed_or_damaged_evidence() {
         .unwrap();
     drop(inspection);
     refuse(f.root(), "restored_programs does not match");
+}
+
+#[test]
+fn released_receipt_rejects_checksum_and_semantic_damage() {
+    let mut f = Fixture::new("damaged-review-receipt");
+    prepare(f.store(), INPUTS).unwrap();
+    drop(f.take_reopened());
+    let serving = open(f.root()).unwrap();
+    simulate_release_with(&serving, reviewed(ReleaseChoice::SwitchBackOn));
+    let good = serving.read(record).unwrap();
+
+    let checksum = "checksum does not match";
+    let bad_id = "invalid released review id";
+    let bad_pending = "invalid released pending causes";
+    for (field, value, recompute, message) in [
+        ("choice", json!("keep_all_off"), false, checksum),
+        ("review_id", json!("f".repeat(64)), false, checksum),
+        ("pending", json!([]), false, checksum),
+        ("review_id", json!("a".repeat(63)), true, bad_id),
+        ("review_id", json!("a".repeat(65)), true, bad_id),
+        ("review_id", json!("A".repeat(64)), true, bad_id),
+        ("review_id", json!("g".repeat(64)), true, bad_id),
+        (
+            "pending",
+            json!(["restore_reminders_due", "restore_reminders_due"]),
+            true,
+            bad_pending,
+        ),
+        (
+            "pending",
+            json!(["restore_reminders_unfinished", "restore_automations_paused"]),
+            true,
+            bad_pending,
+        ),
+    ] {
+        let mut edited = good.clone();
+        edited["disposition"]["result"][field] = value;
+        if recompute {
+            recheck(&mut edited);
+        }
+        serving.write(|tx| store_record(tx, &edited)).unwrap();
+        for run in [INPUTS.run_id, "another-run"] {
+            assert_eq!(
+                serving
+                    .read(|conn| released_receipt(conn, run))
+                    .unwrap_err(),
+                CoreError::Corrupt(format!("restore.program_exclusions: {message}"))
+            );
+        }
+    }
+}
+
+#[test]
+fn released_receipt_rejects_old_and_unknown_shapes() {
+    let mut f = Fixture::new("unknown-review-receipt");
+    prepare(f.store(), INPUTS).unwrap();
+    drop(f.take_reopened());
+    let serving = open(f.root()).unwrap();
+    simulate_release_with(&serving, reviewed(ReleaseChoice::KeepAllOff));
+    let good = serving.read(record).unwrap();
+
+    let old = json!({"state": "released", "store_id": serving.store_id()});
+    let with_result =
+        |result| json!({"state": "released", "store_id": serving.store_id(), "result": result});
+    let review = |choice: Value, pending| json!({"state": "reviewed", "review_id": REVIEW_ID, "choice": choice, "pending": pending});
+    for (index, disposition) in [
+        old,
+        with_result(Value::Null),
+        with_result(json!({"state": "unknown-review-state"})),
+        with_result(json!({"state": "no_review_needed", "pending": []})),
+        with_result(json!({"state": "reviewed", "review_id": REVIEW_ID, "choice": "keep_all_off"})),
+        with_result(review(json!("private-choice-text"), json!([]))),
+        with_result(review(json!("keep_all_off"), json!(["private-cause-text"]))),
+        with_result(review(json!({"keep_all_off": null}), json!([]))),
+        with_result(review(
+            json!("keep_all_off"),
+            json!([{"restore_reminders_due": null}]),
+        )),
+        with_result(json!(["reviewed", REVIEW_ID, "keep_all_off", []])),
+        with_result(json!({
+            "state": "reviewed", "review_id": REVIEW_ID, "choice": "keep_all_off",
+            "pending": [], "note": "private-note-text",
+        })),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut edited = good.clone();
+        edited["disposition"] = disposition;
+        serving.write(|tx| store_record(tx, &edited)).unwrap();
+        assert_eq!(
+            serving
+                .read(|conn| released_receipt(conn, INPUTS.run_id))
+                .unwrap_err(),
+            CoreError::Corrupt("restore.program_exclusions: invalid record".into()),
+            "shape case {index}"
+        );
+    }
 }
 
 #[test]
