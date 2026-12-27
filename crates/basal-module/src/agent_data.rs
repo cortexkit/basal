@@ -1172,7 +1172,7 @@ impl AgentData {
             return Err(busy_refusal(&agent, busy));
         }
         if let Some(why) = local {
-            return Err(advanced(&agent, &why));
+            return Err(advanced(&why));
         }
         if let Some(collision) = collision {
             return Err(collided(&collision));
@@ -1248,7 +1248,7 @@ impl AgentData {
             .read(|c| fork_without_item(c, agent))
             .map_err(store_error)?;
         if let Some(why) = fork {
-            return Err(advanced(agent, &why));
+            return Err(advanced(&why));
         }
         let reply = to_value(ImportReply::new(vec![]));
         let cut = Cut {
@@ -1381,7 +1381,7 @@ impl AgentData {
                     Ok(fingerprint) => fingerprint,
                     Err(ActivateRefusal::Busy(busy)) => return Ok(Err(busy_refusal(&agent, busy))),
                     Err(ActivateRefusal::Advanced) => {
-                        return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
+                        return Ok(Err(advanced(&why_advanced(tx, &agent)?)));
                     }
                     Err(ActivateRefusal::Collision(collision)) => {
                         return Ok(Err(collided(&collision)));
@@ -1437,13 +1437,13 @@ impl AgentData {
                 // A live flow used since `import` would be lost beside the
                 // agent's copy elsewhere.
                 if let Some(why) = fork_without_item(tx, &agent)? {
-                    return Ok(Err(advanced(&agent, &why)));
+                    return Ok(Err(advanced(&why)));
                 }
                 let fingerprint = match agent_move::activate(tx, &agent, cut_id, &empty, now)? {
                     Ok(fingerprint) => fingerprint,
                     Err(ActivateRefusal::Busy(busy)) => return Ok(Err(busy_refusal(&agent, busy))),
                     Err(ActivateRefusal::Advanced) => {
-                        return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
+                        return Ok(Err(advanced(&why_advanced(tx, &agent)?)));
                     }
                     Err(ActivateRefusal::Collision(collision)) => {
                         return Ok(Err(collided(&collision)));
@@ -1499,7 +1499,7 @@ impl AgentData {
                 // they should still match the archive's cut; if anything
                 // changed them, reopening would lose that data silently.
                 if agent_move::local(tx, &agent)? == Local::Advanced {
-                    return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
+                    return Ok(Err(advanced(&why_advanced(tx, &agent)?)));
                 }
                 let lost = agent_move::copies_to_detach(tx, &agent)?;
                 agent_move::reopen_with_schedule(tx, &agent, source, now, &rt.config().schedule)?;
@@ -1798,7 +1798,8 @@ fn busy_refusal(agent: &str, busy: agent_move::Busy) -> Refusal {
 /// Why live flows that match the last cut can't stay when the incoming cut
 /// carries no basal item: they would keep running here beside the agent's
 /// copy elsewhere.
-const NO_ITEM_REASON: &str = "this computer still has the Fonso's automations, and the incoming move carries none to replace them";
+const NO_ITEM_REASON: &str =
+    "The destination has automations for this Fonso, but the move includes none.";
 
 /// An `advanced` answer with `reason` as its operator text, or without one
 /// if the role contract refuses the text.
@@ -1808,12 +1809,9 @@ fn advanced_entry(reason: Option<&str>) -> DivergedEntry {
         .unwrap_or_else(|| DivergedEntry::new(DivergedState::Advanced))
 }
 
-/// `local_advanced`, naming what this computer holds that the cut lacks.
-fn advanced(agent: &str, why: &str) -> Refusal {
-    refuse(
-        RefusalCode::LocalAdvanced,
-        format!("this computer's flows for agent {agent} have data the cut doesn't hold: {why}"),
-    )
+/// Both computers display the same reason, including a change detected only at import.
+fn advanced(why: &str) -> Refusal {
+    refuse(RefusalCode::LocalAdvanced, why)
 }
 
 /// Why a cut without a basal item can't replace the agent's live flows
@@ -1836,14 +1834,16 @@ fn why_advanced(conn: &rusqlite::Connection, agent: &str) -> basal_core::Result<
 }
 
 fn collided(collision: &agent_move::Collision) -> Refusal {
-    refuse(
-        RefusalCode::LocalAdvanced,
-        format!(
-            "flow {} already exists on this computer and belongs to {}; rename or remove one of them, then move again",
-            collision.flow_id,
-            collision.owner.as_deref().unwrap_or("no recorded owner"),
+    let id = &collision.flow_id;
+    let reason = match &collision.owner {
+        Some(owner) => format!(
+            "The destination already has an automation with the same ID ({id}). It belongs to {owner}."
         ),
-    )
+        None => format!(
+            "The destination already has an automation with the same ID ({id}). Its owner is unknown."
+        ),
+    };
+    refuse(RefusalCode::LocalAdvanced, reason)
 }
 
 /// Writes `bytes` to `path` in a directory only this user can read, and

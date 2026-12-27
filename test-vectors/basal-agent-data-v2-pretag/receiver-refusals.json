@@ -31,7 +31,7 @@
   {
     "error": {
       "code": "local_advanced",
-      "message": "flow f-vector already exists on this computer and belongs to agent_other; rename or remove one of them, then move again"
+      "message": "The destination already has an automation with the same ID (f-vector). It belongs to agent_other."
     },
     "name": "import-flow-id-clash",
     "request": {
