@@ -1,0 +1,338 @@
+//! Reads the stopped destination without changing it or preparing a replacement.
+
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Seek};
+use std::path::{Path, PathBuf};
+
+use basal_core::restore_inventory::{RestoreInventoryError, read_restore_loss_inventory};
+use basal_core::schema;
+use cortexkit_restore::answer::HereNow;
+use cortexkit_restore::run::Phase;
+use rusqlite::{Connection, Error, ErrorCode, OpenFlags, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+use super::handoff::STORE_FILE;
+use super::run::{CheckedStep, LockedStep, is_link_or_reparse};
+use super::stage::{check_disjoint, check_empty_scratch, copy_entry, open_immutable, open_regular};
+use super::{RestoreError, RestoreErrorKind};
+
+const WAL_FILE: &str = "store.db-wal";
+const SHM_FILE: &str = "store.db-shm";
+const JOURNAL_FILE: &str = "store.db-journal";
+
+impl LockedStep {
+    /// Counts all current local automations for Here, Check or Place without
+    /// writing to the destination. Only opaque IDs, not names, are returned.
+    ///
+    /// If there is a WAL, the caller provides an existing empty, private scratch
+    /// directory that nobody else can change. Ancestor resolution must stay stable
+    /// during the read. The caller owns cleanup, including on refusal.
+    pub fn local_inventory(
+        &self,
+        now_ms: i64,
+        scratch: &Path,
+    ) -> Result<Vec<HereNow>, RestoreError> {
+        local_inventory(self.checked_step(), now_ms, scratch, |_| Ok(()))
+    }
+
+    /// Takes a fresh local inventory and checks it against the service-confirmed
+    /// Place plan. Requires the same scratch and path conditions as
+    /// [`Self::local_inventory`]. Does not recheck the service step or release the lock.
+    pub fn check_local_loss(&self, now_ms: i64, scratch: &Path) -> Result<(), RestoreError> {
+        let step = self.checked_step();
+        if step.phase() != Phase::Place {
+            return Err(RestoreError::new(RestoreErrorKind::RunUnknown));
+        }
+        step.check_loss(&self.local_inventory(now_ms, scratch)?)
+    }
+}
+
+fn local_inventory(
+    step: &CheckedStep,
+    now_ms: i64,
+    scratch: &Path,
+    after_copy: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Vec<HereNow>, RestoreError> {
+    if !matches!(step.phase(), Phase::Here | Phase::Check | Phase::Place) {
+        return Err(RestoreError::new(RestoreErrorKind::RunUnknown));
+    }
+    let data: PathBuf = step.data_folder().components().collect();
+    match fs::symlink_metadata(&data) {
+        Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        _ => return Err(unreadable()),
+    }
+
+    let path = data.join(STORE_FILE);
+    let Some(main) = local_file(&path)? else {
+        return if fs::read_dir(&data)
+            .map_err(|_| unreadable())?
+            .next()
+            .is_none()
+        {
+            Ok(Vec::new())
+        } else {
+            Err(unreadable())
+        };
+    };
+    if nonempty_file(&data.join(JOURNAL_FILE))?.is_some() {
+        return Err(unreadable());
+    }
+    let wal = nonempty_file(&data.join(WAL_FILE))?;
+    // Validate the sidecar even though private SQLite must rebuild its own SHM.
+    let shm = nonempty_file(&data.join(SHM_FILE))?;
+
+    if let Some(wal) = wal {
+        let staged = copy_with_wal(step, scratch, main, wal, after_copy)?;
+        let conn = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|_| unreadable())?;
+        conn.pragma_update(None, "temp_store", "MEMORY")
+            .map_err(|_| unreadable())?;
+        // SQLite can ignore even an intact WAL if the main file is in rollback
+        // mode. Refuse rather than mistaking a main-only read for the inventory.
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|_| unreadable())?;
+        if journal_mode != "wal" {
+            return Err(unreadable());
+        }
+        read_rows(conn, now_ms).map_err(|_| unreadable())
+    } else if shm.is_some() {
+        // A nonempty index without its WAL leaves the original state in doubt.
+        Err(unreadable())
+    } else {
+        match open_immutable(&path)
+            .map_err(Into::into)
+            .and_then(|conn| read_rows(conn, now_ms))
+        {
+            Err(RestoreInventoryError::Sqlite(Error::SqliteFailure(code, _)))
+                if matches!(
+                    code.code,
+                    ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+                ) =>
+            {
+                Ok(vec![HereNow::unreadable_store()])
+            }
+            result => result.map_err(|_| unreadable()),
+        }
+    }
+}
+
+fn read_rows(conn: Connection, now_ms: i64) -> Result<Vec<HereNow>, RestoreInventoryError> {
+    conn.pragma_update(None, "query_only", true)?;
+    conn.pragma_update(None, "trusted_schema", false)?;
+    check_schema(&conn)?;
+    let inventory = read_restore_loss_inventory(&conn, now_ms)?;
+    if inventory.ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    HereNow::from_all("automations", inventory.ids, None)
+        .map(|row| vec![row])
+        .map_err(|_| Error::InvalidQuery.into())
+}
+
+fn check_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let objects_ok: bool = conn.query_row(
+        "SELECT COUNT(*) = 10 FROM sqlite_schema
+         WHERE (type = 'table' AND name IN (
+           'cortexkit_owner', 'cortexkit_schema_version', 'flows', 'installs',
+           'install_cards', 'template_instances', 'instance_revocations',
+           'agent_move_holds', 'retired_agent_confirmations'))
+           OR (type = 'view' AND name = 'agent_move_flow_agents')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !objects_ok {
+        return Err(Error::InvalidQuery);
+    }
+    conn.query_row(
+        "SELECT 1 FROM cortexkit_owner
+         WHERE id = 1 AND module_id = 'basal' AND storage_namespace = 'core'
+           AND (SELECT COUNT(*) FROM cortexkit_owner) = 1",
+        [],
+        |_| Ok(()),
+    )?;
+    let (version, valid): (i64, bool) = conn.query_row(
+        "SELECT MAX(version), MIN(version) > 0 AND COUNT(*) = COUNT(DISTINCT version)
+           AND COUNT(*) = COUNT(CASE WHEN typeof(version) = 'integer' THEN 1 END)
+         FROM cortexkit_schema_version WHERE namespace = ?1",
+        [schema::NAMESPACE],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    // These versions have the same tables and view for the loss query. Version
+    // 78 marked support for ongoing watches; 79 added restored-program evidence.
+    if !valid || !matches!(version, 77..=79) {
+        return Err(Error::InvalidQuery);
+    }
+    let needed_object: Option<String> = conn
+        .query_row(
+            "SELECT type FROM sqlite_schema WHERE name = 'cortexkit_schema_needed'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match (version, needed_object.as_deref()) {
+        (77, None) => Ok(()),
+        (_, Some("table")) => conn.query_row(
+            "SELECT version FROM cortexkit_schema_needed WHERE namespace = ?1
+             GROUP BY namespace HAVING COUNT(*) = 1",
+            [schema::NAMESPACE],
+            |row| {
+                if row.get::<_, i64>(0)? == version {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidQuery)
+                }
+            },
+        ),
+        _ => Err(Error::InvalidQuery),
+    }
+}
+
+fn local_file(path: &Path) -> Result<Option<File>, RestoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unreadable()),
+    }
+    let file = open_regular(path, false).map_err(|_| unreadable())?;
+    // A hard-linked database can have a different set of sidecars at its other
+    // name, so its committed contents cannot be inferred from this folder.
+    if file_location(&file).map_err(|_| unreadable())?.1 != 1 {
+        return Err(unreadable());
+    }
+    Ok(Some(file))
+}
+
+fn nonempty_file(path: &Path) -> Result<Option<File>, RestoreError> {
+    let Some(file) = local_file(path)? else {
+        return Ok(None);
+    };
+    Ok((file.metadata().map_err(|_| unreadable())?.len() > 0).then_some(file))
+}
+
+fn copy_with_wal(
+    step: &CheckedStep,
+    scratch: &Path,
+    mut main: File,
+    mut wal: File,
+    after_copy: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<PathBuf, RestoreError> {
+    check_wal_main_header(&mut main).map_err(|_| unreadable())?;
+    check_empty_scratch(scratch).map_err(|_| unreadable())?;
+    check_disjoint(
+        scratch,
+        [
+            Some(step.data_folder()),
+            step.undo_folder(),
+            step.handoff_folder(),
+        ]
+        .into_iter()
+        .flatten(),
+    )
+    .map_err(|_| unreadable())?;
+    let folder: PathBuf = scratch.components().collect();
+    let main_volume = file_location(&main).map_err(|_| unreadable())?.0;
+    if main_volume != file_location(&wal).map_err(|_| unreadable())?.0
+        || main_volume != directory_volume(&folder).map_err(|_| unreadable())?
+    {
+        return Err(unreadable());
+    }
+
+    let main_path = folder.join(STORE_FILE);
+    let wal_path = folder.join(WAL_FILE);
+    let main_expected = fingerprint(&mut main).map_err(|_| unreadable())?;
+    let wal_expected = fingerprint(&mut wal).map_err(|_| unreadable())?;
+    let bytes = main_expected.0.saturating_add(wal_expected.0);
+    copy_entry(main, &main_path, bytes).map_err(|_| unreadable())?;
+    copy_entry(wal, &wal_path, bytes).map_err(|_| unreadable())?;
+    after_copy(&folder).map_err(|_| unreadable())?;
+
+    // SQLite can open a truncated WAL and skip its missing committed frames.
+    // Verify both copies before letting SQLite read or recover the private pair.
+    for (path, expected) in [(&main_path, main_expected), (&wal_path, wal_expected)] {
+        let mut file = local_file(path)?.ok_or_else(unreadable)?;
+        if fingerprint(&mut file).map_err(|_| unreadable())? != expected {
+            return Err(unreadable());
+        }
+    }
+    Ok(main_path)
+}
+
+fn check_wal_main_header(main: &mut File) -> io::Result<()> {
+    let mut header = [0; 20];
+    main.read_exact(&mut header)?;
+    // SQLite can report WAL mode once it attaches a sidecar, even if the main
+    // header was in rollback mode. Bytes 18 and 19 must both name the WAL format.
+    if &header[..16] != b"SQLite format 3\0" || header[18..] != [2, 2] {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    main.rewind()
+}
+
+fn fingerprint(file: &mut File) -> io::Result<(u64, [u8; 32])> {
+    let expected_len = file.metadata()?.len();
+    let mut hash = Sha256::new();
+    let len = io::copy(file, &mut hash)?;
+    if len != expected_len {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    file.rewind()?;
+    Ok((len, hash.finalize().into()))
+}
+
+#[cfg(unix)]
+fn file_location(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.nlink()))
+}
+
+#[cfg(unix)]
+fn directory_volume(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(fs::metadata(path)?.dev())
+}
+
+#[cfg(windows)]
+fn file_location(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the File keeps the handle live and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.dwVolumeSerialNumber.into(), info.nNumberOfLinks.into()))
+}
+
+#[cfg(windows)]
+fn directory_volume(path: &Path) -> io::Result<u64> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir() || is_link_or_reparse(&metadata) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    file_location(&dir).map(|(volume, _)| volume)
+}
+
+fn unreadable() -> RestoreError {
+    RestoreError::new(RestoreErrorKind::HereUnreadable)
+}
+
+#[cfg(test)]
+#[path = "inventory_tests.rs"]
+mod tests;
