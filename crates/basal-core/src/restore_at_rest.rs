@@ -235,12 +235,12 @@ fn prepare_in_tx(
                 {
                     reminder.outcome = ReminderOutcome::NotStarted;
                 }
-                insert_reminder(&mut reminders, reminder);
+                reminders.insert(reminder_key(&reminder), reminder);
             }
         }
     }
     for reminder in classified {
-        insert_reminder(&mut reminders, reminder);
+        merge_classified(&mut reminders, reminder);
     }
 
     let stopped = stopped::stop_flows(tx, restored_at_ms)?;
@@ -286,11 +286,20 @@ fn prepare_in_tx(
     Ok(summary)
 }
 
-fn insert_reminder(reminders: &mut BTreeMap<(String, String), Reminder>, reminder: Reminder) {
-    reminders.insert(
-        (reminder.flow_id.clone(), reminder.trigger_id.clone()),
-        reminder,
-    );
+fn reminder_key(reminder: &Reminder) -> (String, String) {
+    (reminder.flow_id.clone(), reminder.trigger_id.clone())
+}
+
+fn merge_classified(reminders: &mut BTreeMap<(String, String), Reminder>, reminder: Reminder) {
+    let key = reminder_key(&reminder);
+    // A live run can establish a start where the earlier copy had none.
+    // Otherwise keep the carried record intact, including missing fields.
+    if reminders.get(&key).is_none_or(|carried| {
+        carried.outcome != ReminderOutcome::StartedUnknown
+            && reminder.outcome == ReminderOutcome::StartedUnknown
+    }) {
+        reminders.insert(key, reminder);
+    }
 }
 
 struct PausedFlows {
@@ -350,6 +359,287 @@ mod tests {
             .into_iter()
             .filter(|(table, _)| table != "cortexkit_fence")
             .collect()
+    }
+
+    fn reminder_params(due_ms: i64, note: impl Into<Value>) -> Value {
+        let mut bindings: Value = serde_json::from_str(&one_shot(due_ms)).unwrap();
+        bindings["note"] = note.into();
+        bindings["other"] = json!("not reminder evidence");
+        bindings
+    }
+
+    fn bind_reminder(
+        tx: &Transaction<'_>,
+        flow: &str,
+        template: &str,
+        bindings: &Value,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE flows SET package=?2 WHERE flow_id=?1",
+            rusqlite::params![flow, template],
+        )?;
+        tx.execute(
+            "UPDATE template_instances SET params=?2 WHERE flow_id=?1",
+            rusqlite::params![flow, bindings.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn reminder_manifest(template: &str) -> String {
+        json!({"id": template, "trigger": {"schedule":{"at":"$params.at"}}}).to_string()
+    }
+
+    fn pinned_reminder(
+        tx: &Transaction<'_>,
+        flow: &str,
+        due_ms: i64,
+        template: &str,
+        bindings: &Value,
+        agent: &Value,
+    ) -> Result<()> {
+        run(
+            tx,
+            flow,
+            due_ms,
+            &reminder_manifest(template),
+            &bindings.to_string(),
+            true,
+        );
+        tx.execute(
+            "UPDATE live_runs SET self_input=?2, template_incarnation=1 WHERE run_id=?1",
+            rusqlite::params![flow, agent.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn reminder_record(summary: &Summary, flow: &str) -> Value {
+        serde_json::to_value(
+            summary
+                .reminders
+                .iter()
+                .find(|r| r.flow_id == flow)
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn prepare_keeps_only_exact_bound_reminder_notes() {
+        let mut f = Fixture::new("reminder-notes");
+        let past = 8_000;
+        let future = 12_000;
+        let pinned = "  Grüße 🌱\n見てね  ";
+        let limit = "é".repeat(2048);
+        f.store().write(|tx| {
+            for (flow, template, due, bindings) in [
+                ("active", "cortexkit--flow-remind-at", future, reminder_params(future, &*limit)),
+                ("too-long", "remind-at", past, reminder_params(past, format!("{limit}x"))),
+                ("not-text", "remind-at", past, reminder_params(past, json!({"text":"secret"}))),
+                ("wrong-time", "remind-at", past, reminder_params(past + 1, "not this occurrence")),
+                ("unrelated", "another-template", past, reminder_params(past, "not a reminder template")),
+            ] {
+                add_flow(tx, flow, "template", None, false);
+                bind_reminder(tx, flow, template, &bindings)?;
+                schedule(tx, flow, &one_shot(due), Some(due), false);
+            }
+            add_flow(tx, "planned", "template", None, false);
+            bind_reminder(tx, "planned", "remind-at", &reminder_params(past, "from the queued copy"))?;
+            tx.execute(
+                "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+                 VALUES('remind-at',1,'return 1;',?1,zeroblob(32),1)",
+                [reminder_manifest("remind-at")],
+            )?;
+            schedule(tx, "planned", r#"{"interval":"1h"}"#, None, false);
+            fire(tx, "planned", 1, past);
+            add_flow(tx, "plain", "own", None, false);
+            schedule(tx, "plain", &one_shot(past), Some(past), false);
+            add_flow(tx, "no-instance", "package", None, false);
+            tx.execute("UPDATE flows SET package='remind-at' WHERE flow_id='no-instance'", [])?;
+            schedule(tx, "no-instance", &one_shot(past), Some(past), false);
+            tx.execute(
+                "UPDATE flows SET owner=CASE flow_id WHEN 'plain' THEN 'operator' ELSE NULL END,
+                    params=?1 WHERE flow_id IN ('plain','no-instance')",
+                [reminder_params(past, "not a template binding").to_string()],
+            )?;
+            for flow in ["interrupted", "paused-waiting", "missing-pinned-note"] {
+                add_flow(tx, flow, "template", Some("operator:person"), false);
+                bind_reminder(tx, flow, "cortexkit--flow-remind-at", &reminder_params(past, "current note"))?;
+                schedule(tx, flow, &one_shot(past), Some(past), true);
+                fire(tx, flow, 2, past);
+            }
+            pinned_reminder(tx, "interrupted", past, "remind-at", &reminder_params(past, pinned), &json!({"agent_id":"pinned-agent"}))?;
+            pinned_reminder(tx, "missing-pinned-note", past, "remind-at", &json!({"at":"1970-01-01T00:00:08Z"}), &Value::Null)?;
+            Ok(())
+        }).unwrap();
+
+        let summary = prepare(f.store(), INPUTS).unwrap();
+        let interrupted = reminder_record(&summary, "interrupted");
+        assert_eq!(
+            interrupted,
+            json!({
+                "flow_id":"interrupted", "trigger_id":"schedule:1970-01-01T00:00:08Z",
+                "due_ms":8000, "outcome":"started_unknown", "agent_id":"pinned-agent", "note":pinned
+            })
+        );
+        assert_eq!(reminder_record(&summary, "active")["note"], limit);
+        let planned = reminder_record(&summary, "planned");
+        assert_eq!(planned["note"], "from the queued copy");
+        assert_eq!(planned["agent_id"], "agent-a");
+        for flow in [
+            "wrong-time",
+            "too-long",
+            "not-text",
+            "unrelated",
+            "plain",
+            "no-instance",
+            "missing-pinned-note",
+        ] {
+            assert!(
+                reminder_record(&summary, flow).get("note").is_none(),
+                "{flow}"
+            );
+        }
+        assert!(reminder_record(&summary, "plain").get("agent_id").is_none());
+        assert!(
+            reminder_record(&summary, "no-instance")
+                .get("agent_id")
+                .is_none()
+        );
+        assert_eq!(
+            reminder_record(&summary, "missing-pinned-note")["agent_id"],
+            "agent-a"
+        );
+        assert!(
+            !summary
+                .reminders
+                .iter()
+                .any(|r| r.flow_id == "paused-waiting")
+        );
+        assert_eq!(
+            serde_json::to_value(summary.todo()).unwrap(),
+            json!([
+                {"code":"restore_automations_paused","group":"settings","values":{"count":8}},
+                {"code":"restore_reminders_due","group":"other","values":{"count":7}},
+                {"code":"restore_reminders_unfinished","group":"other","values":{"count":2}}
+            ])
+        );
+        assert_eq!(
+            marker(f.store())["reminders"],
+            serde_json::to_value(&summary.reminders).unwrap()
+        );
+        f.reopen(88_000);
+        assert_eq!(prepare(f.store(), INPUTS).unwrap(), summary);
+    }
+
+    #[test]
+    fn carried_waiting_reminder_wins_over_later_waiting_evidence() {
+        let earlier = reminder("waiting", 8_000, ReminderOutcome::NotStarted);
+        let later = Reminder {
+            note: Some("a later note".into()),
+            agent_id: Some("later-agent".into()),
+            ..earlier.clone()
+        };
+        let key = reminder_key(&earlier);
+        let mut reminders = BTreeMap::from([(key.clone(), earlier.clone())]);
+        merge_classified(&mut reminders, later);
+        assert_eq!(reminders[&key], earlier);
+    }
+
+    #[test]
+    fn chained_restore_preserves_settled_reminder_evidence() {
+        let mut f = Fixture::new("reminder-chain");
+        let due = 12_000;
+        let template = "cortexkit--flow-remind-at";
+        let original = reminder_params(due, "from the first backup");
+        f.store()
+            .write(|tx| {
+                for flow in ["carry", "reclassified", "settled"] {
+                    add_flow(tx, flow, "template", None, false);
+                    bind_reminder(tx, flow, template, &original)?;
+                    schedule(tx, flow, &one_shot(due), Some(due), false);
+                }
+                pinned_reminder(
+                    tx,
+                    "settled",
+                    due,
+                    template,
+                    &original,
+                    &json!({"agent_id":"first-agent"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let first = prepare(f.store(), INPUTS).unwrap();
+        assert_eq!(first.counts.reminders_upcoming, 2);
+        assert_eq!(first.counts.runs_closed, 1);
+        f.reopen(88_000);
+
+        let later = reminder_params(due, "from the later instance");
+        f.store().write(|tx| {
+            for flow in ["carry", "reclassified", "settled"] {
+                bind_reminder(tx, flow, template, &later)?;
+            }
+            tx.execute_batch(
+                "UPDATE flows SET owner='later-agent' WHERE flow_id IN ('carry','settled');
+                 UPDATE flows SET owner=NULL WHERE flow_id='reclassified';",
+            )?;
+            // A retry can have pinned a later incarnation for the same trigger.
+            tx.execute(
+                "INSERT INTO live_runs(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,
+                    trigger,attempt,admitted_at,admit_seq,admit_epoch,admit_segment,admit_offset,
+                    deadline_ms,self_input,params_input,grant_guards,template_incarnation,end_instance)
+                 SELECT 'retry',flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,
+                    trigger,1,20000,admit_seq+1,1,1,0,5000,'{\"agent_id\":\"later-agent\"}',?1,'[]',2,0
+                 FROM run_history WHERE run_id='settled'",
+                [later.to_string()],
+            )?;
+            pinned_reminder(tx, "reclassified", due, template, &one_shot(due).parse().unwrap(), &Value::Null)?;
+            Ok(())
+        }).unwrap();
+
+        let second = prepare(
+            f.store(),
+            Inputs {
+                run_id: "another-restore",
+                restored_at_ms: due,
+                ..INPUTS
+            },
+        )
+        .unwrap();
+        assert_eq!(second.held_flow_ids, ["carry", "reclassified", "settled"]);
+        assert!(second.replacement_checks_pending);
+        assert_eq!(
+            reminder_record(&second, "settled"),
+            reminder_record(&first, "settled")
+        );
+        let mut carried = reminder_record(&first, "carry");
+        carried["outcome"] = json!("not_started");
+        assert_eq!(reminder_record(&second, "carry"), carried);
+        let reclassified = reminder_record(&second, "reclassified");
+        assert_eq!(reclassified["outcome"], "started_unknown");
+        assert!(reclassified.get("note").is_none());
+        assert!(reclassified.get("agent_id").is_none());
+        assert_eq!(second.counts.runs_closed, 2);
+        assert_eq!(
+            marker(f.store())["reminders"],
+            serde_json::to_value(&second.reminders).unwrap()
+        );
+        let work: (i64, i64, i64, i64, i64) = f
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT (SELECT count(*) FROM live_runs), (SELECT count(*) FROM schedule_fires),
+                         (SELECT count(*) FROM outbox), (SELECT count(*) FROM template_event_outbox),
+                         (SELECT count(*) FROM tombstones WHERE kind='trigger')",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(work, (0, 0, 0, 0, 2));
+        assert!(
+            matches!(f.store().restore_hold(), crate::RestoreHold::Held(summary) if *summary == second)
+        );
     }
 
     #[test]
@@ -453,10 +743,10 @@ mod tests {
                 "restored_at_ms": 10_000, "read_at_ms": 20_000, "replacement_checks_pending": true,
                 "counts": summary.counts, "held_flow_ids": summary.held_flow_ids,
                 "reminders": [
-                    {"flow_id":"a-past", "trigger_id":summary.reminders[0].trigger_id, "due_ms":8000, "outcome":"not_started"},
-                    {"flow_id":"b-exact", "trigger_id":summary.reminders[1].trigger_id, "due_ms":10000, "outcome":"not_started"},
-                    {"flow_id":"c-future", "trigger_id":summary.reminders[2].trigger_id, "due_ms":12000, "outcome":"upcoming"},
-                    {"flow_id":"d-person", "trigger_id":summary.reminders[3].trigger_id, "due_ms":6000, "outcome":"started_unknown"},
+                    {"flow_id":"a-past", "trigger_id":summary.reminders[0].trigger_id, "due_ms":8000, "outcome":"not_started", "agent_id":"agent-a"},
+                    {"flow_id":"b-exact", "trigger_id":summary.reminders[1].trigger_id, "due_ms":10000, "outcome":"not_started", "agent_id":"agent-a"},
+                    {"flow_id":"c-future", "trigger_id":summary.reminders[2].trigger_id, "due_ms":12000, "outcome":"upcoming", "agent_id":"agent-a"},
+                    {"flow_id":"d-person", "trigger_id":summary.reminders[3].trigger_id, "due_ms":6000, "outcome":"started_unknown", "agent_id":"agent-a"},
                 ],
                 "old_rows_through": {"outbox":3, "codemode_late_results":1, "flow_version_event_outbox":17, "template_event_outbox":{"flow-tpl":9}},
                 "restored_programs_count": 3,

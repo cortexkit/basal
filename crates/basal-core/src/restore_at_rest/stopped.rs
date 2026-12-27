@@ -32,6 +32,10 @@ pub struct Reminder {
     pub trigger_id: String,
     pub due_ms: i64,
     pub outcome: ReminderOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -102,11 +106,10 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str, context: &str) -> Result<T
     serde_json::from_str(text).map_err(|err| evidence_error(context, err))
 }
 
-fn manifest_schedule(manifest: &str, context: &str) -> Result<Option<ScheduleSpec>> {
+fn manifest_schedule(manifest: &Value, context: &str) -> Result<Option<ScheduleSpec>> {
     // Decode the schedule field, not today's full manifest format. Older
     // snapshots can omit a trigger, but a malformed trigger is not evidence
     // that the schedule was ordinary.
-    let manifest: Value = decode(manifest, context)?;
     let manifest = manifest
         .as_object()
         .ok_or_else(|| evidence_error(context, "manifest is not an object"))?;
@@ -129,24 +132,52 @@ fn decode_spec(spec: Value, context: &str) -> Result<ScheduleSpec> {
     serde_json::from_value(spec).map_err(|err| evidence_error(context, err))
 }
 
-fn is_one_shot(at: Option<String>, allow_param: bool, context: &str) -> Result<bool> {
+fn one_shot_at(at: Option<String>, allow_param: bool, context: &str) -> Result<Option<String>> {
     let Some(at) = at else {
-        return Ok(false);
+        return Ok(None);
     };
     if timestamp(&at).is_some()
         || (allow_param && at.strip_prefix("$params.").is_some_and(|s| !s.is_empty()))
     {
-        Ok(true)
+        Ok(Some(at))
     } else {
         Err(evidence_error(context, "invalid one-shot time"))
     }
 }
 
+fn is_reminder_template(id: Option<&str>) -> bool {
+    matches!(id, Some("remind-at" | "cortexkit--flow-remind-at"))
+}
+
+fn reminder_note(bindings: &Value, due: Timestamp) -> Option<String> {
+    if bindings
+        .get("at")
+        .and_then(Value::as_str)
+        .and_then(timestamp)
+        != Some(due)
+    {
+        return None;
+    }
+    bindings
+        .get("note")?
+        .as_str()
+        .filter(|note| note.len() <= 4096)
+        .map(str::to_owned)
+}
+
+fn agent_id(owner: Option<String>) -> Option<String> {
+    owner.filter(|id| {
+        !id.is_empty() && !crate::install::is_operator(id) && !id.starts_with("local:")
+    })
+}
+
 fn classify_live(tx: &Transaction<'_>, reminders: &mut Reminders) -> Result<()> {
     let mut stmt = tx.prepare(
-        "SELECT r.run_id,r.flow_id,r.trigger_id,r.trigger,r.params_input,s.manifest
+        "SELECT r.run_id,r.flow_id,r.trigger_id,r.trigger,r.params_input,s.manifest,
+                r.self_input,r.template_incarnation IS NOT NULL,f.owner
          FROM live_runs r LEFT JOIN run_snapshots s ON s.snapshot_id=r.snapshot_id
             AND s.flow_id=r.flow_id AND s.flow_version=r.flow_version
+         LEFT JOIN flows f ON f.flow_id=r.flow_id
          WHERE r.trigger_kind='schedule'",
     )?;
     let mut rows = stmt.query([])?;
@@ -156,20 +187,23 @@ fn classify_live(tx: &Transaction<'_>, reminders: &mut Reminders) -> Result<()> 
         let manifest: String = row
             .get::<_, Option<String>>(5)?
             .ok_or_else(|| evidence_error(&context, "missing snapshot manifest"))?;
+        let manifest: Value = decode(&manifest, &context)?;
         let Some(at) = manifest_schedule(&manifest, &context)?.and_then(|spec| spec.at) else {
             continue;
         };
-        let bindings: Value;
-        let at = if let Some(name) = at.strip_prefix("$params.") {
-            bindings = decode(&row.get::<_, String>(4)?, &context)?;
-            bindings.get(name).and_then(Value::as_str).ok_or_else(|| {
+        let bound_name = at.strip_prefix("$params.");
+        let pinned: Value;
+        let (at, bindings) = if let Some(name) = bound_name {
+            pinned = decode(&row.get::<_, String>(4)?, &context)?;
+            let at = pinned.get(name).and_then(Value::as_str).ok_or_else(|| {
                 evidence_error(
                     &context,
                     format_args!("missing or invalid binding for {name}"),
                 )
-            })?
+            })?;
+            (at, Some(&pinned))
         } else {
-            &at
+            (at.as_str(), None)
         };
         let at = timestamp(at).ok_or_else(|| evidence_error(&context, "invalid one-shot time"))?;
         let payload: Value = decode(&row.get::<_, String>(3)?, &context)?;
@@ -187,6 +221,24 @@ fn classify_live(tx: &Transaction<'_>, reminders: &mut Reminders) -> Result<()> 
         let flow_id: String = row.get(1)?;
         let trigger_id: String = row.get(2)?;
         require_trigger_id(&trigger_id, due, &context)?;
+        let self_input: Option<Value> = serde_json::from_str(&row.get::<_, String>(6)?).ok();
+        let owner = match self_input
+            .as_ref()
+            .and_then(|input| input["agent_id"].as_str())
+        {
+            Some(id) => Some(id.to_owned()),
+            None => row.get(8)?,
+        };
+        // The current instance may be a different copy from the one that ran.
+        // Only the pinned manifest and inputs can identify the run's note.
+        let note = if bound_name == Some("at")
+            && row.get::<_, bool>(7)?
+            && is_reminder_template(manifest.get("id").and_then(Value::as_str))
+        {
+            bindings.and_then(|bindings| reminder_note(bindings, due))
+        } else {
+            None
+        };
         reminders.insert(
             (flow_id.clone(), trigger_id.clone()),
             Reminder {
@@ -194,6 +246,8 @@ fn classify_live(tx: &Transaction<'_>, reminders: &mut Reminders) -> Result<()> 
                 trigger_id,
                 due_ms: due.as_millisecond(),
                 outcome: ReminderOutcome::StartedUnknown,
+                agent_id: agent_id(owner),
+                note,
             },
         );
     }
@@ -240,15 +294,15 @@ fn classify_planned(
         let at = if same_version {
             decode_spec(decode(&evidence, &context)?, &context)?.at
         } else {
-            manifest_schedule(&evidence, &context)?.and_then(|spec| spec.at)
+            manifest_schedule(&decode(&evidence, &context)?, &context)?.and_then(|spec| spec.at)
         };
-        if is_one_shot(at, !same_version, &context)? {
+        if let Some(at) = one_shot_at(at, !same_version, &context)? {
             let trigger_id: String = row.get(1)?;
             let due_ms: i64 = row.get(2)?;
             let due =
                 Timestamp::from_millisecond(due_ms).map_err(|e| evidence_error(&context, e))?;
             require_trigger_id(&trigger_id, due, &context)?;
-            add_waiting(tx, reminders, flow_id, trigger_id, due_ms, restored_at_ms)?;
+            add_waiting(tx, reminders, flow_id, trigger_id, &at, due, restored_at_ms)?;
         }
     }
     Ok(())
@@ -269,7 +323,7 @@ fn classify_active(
         let spec: String = row.get(2)?;
         let context = format!("active schedule of {flow_id}");
         let at = decode_spec(decode(&spec, &context)?, &context)?.at;
-        if is_one_shot(at, false, &context)? {
+        if let Some(at) = one_shot_at(at, false, &context)? {
             let due_ms: i64 = row.get(1)?;
             let due =
                 Timestamp::from_millisecond(due_ms).map_err(|e| evidence_error(&context, e))?;
@@ -278,7 +332,8 @@ fn classify_active(
                 reminders,
                 flow_id,
                 fire_trigger_id(due),
-                due_ms,
+                &at,
+                due,
                 restored_at_ms,
             )?;
         }
@@ -291,7 +346,8 @@ fn add_waiting(
     reminders: &mut Reminders,
     flow_id: String,
     trigger_id: String,
-    due_ms: i64,
+    at: &str,
+    due: Timestamp,
     restored_at_ms: i64,
 ) -> Result<()> {
     let Entry::Vacant(entry) = reminders.entry((flow_id.clone(), trigger_id.clone())) else {
@@ -311,6 +367,24 @@ fn add_waiting(
             |r| r.get(0),
         )?;
     if !consumed {
+        let (owner, package, bindings): (Option<String>, Option<String>, Option<String>) = tx
+            .prepare_cached(
+                "SELECT f.owner,f.package,t.params FROM flows f
+                 LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1",
+            )?
+            .query_row([&flow_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        // A planned fire can outlast the schedule version that created it.
+        // Only copy a note if that schedule and the stored binding agree on the time.
+        let note = if is_reminder_template(package.as_deref())
+            && (at == "$params.at" || timestamp(at) == Some(due))
+        {
+            bindings
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .and_then(|bindings| reminder_note(&bindings, due))
+        } else {
+            None
+        };
+        let due_ms = due.as_millisecond();
         entry.insert(Reminder {
             flow_id,
             trigger_id,
@@ -320,6 +394,8 @@ fn add_waiting(
             } else {
                 ReminderOutcome::Upcoming
             },
+            agent_id: agent_id(owner),
+            note,
         });
     }
     Ok(())
@@ -693,6 +769,8 @@ pub(super) mod tests {
             trigger_id: fire_trigger_id(stamp(due_ms)),
             due_ms,
             outcome,
+            agent_id: Some("agent-a".into()),
+            note: None,
         }
     }
 
