@@ -8,6 +8,8 @@ basal never places its own binaries. In this fleet the operator places every mod
 
 The [Release workflow](../.github/workflows/release.yml) uses [`script/release-build.sh`](../script/release-build.sh) to build `ck-basal` and `ck-basal-worker` from the same clean commit, without test hooks. It verifies both programs' reported revision and publishes a ZIP and SHA-256 checksum per program and platform. `ck setup` uses the release manifest to install the two programs side by side.
 
+Each release also includes one copy of `module-basal.md` and the Automations cause list, `causes-basal.json`, with a `.sha256` file for each. These are separate downloads, not files inside the program ZIPs or install targets in the release manifest. `ck-basal --causes` prints the exact bytes of `causes-basal.json` from that build, without a running daemon.
+
 The five targets are built and verified on native runners: `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64` and `windows-arm64`. There is no Intel Mac release.
 
 The Linux release binaries support glibc 2.28 or newer, and need a kernel with Landlock (5.13 or newer, see [docs/sandbox.md](sandbox.md#linux)). The release builds target that version and check the glibc requirements of both binaries before packaging.
@@ -24,7 +26,7 @@ A version is built once. To release one:
 1. **Build:** start the workflow by hand on a commit of `main`. It makes the final packages and publishes nothing. They are the run's `release-assets` artifact.
 2. **Test** exactly those files. Start only one such run for a commit: with two, nobody could tell which files were tested, and the release stops.
 3. **Rehearse (optional):** start the workflow on the same commit with `rehearse_publishing`. It does what a tag does and stops before it publishes.
-4. **Publish:** push the tag `v<version>` on the same commit. It builds nothing. It takes the packages of that run, checks every ZIP, the module page and the manifest against the commit, and publishes them.
+4. **Publish:** push the tag `v<version>` on the same commit. It builds nothing. It takes the packages of that run, verifies the ZIPs and checksums, and checks the module page, cause list and manifest against the commit before publishing.
 
 A tag publishes only when the push CI run for its commit passed the production worker suites on Linux (both architectures) and macOS, and all six native Windows jobs (two suites on each of `windows-latest`, `windows-2022` and `windows-11-arm`). `BASAL_REQUIRES_CORE` names the oldest public core version that the release works with.
 

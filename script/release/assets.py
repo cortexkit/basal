@@ -23,6 +23,8 @@ VC_RUNTIME_PREFIXES = ("vcruntime", "msvcp", "concrt", "vcomp", "vccorlib")
 # The public module page is published beside the binaries under this name.
 MODULE_PAGE = Path(__file__).resolve().parents[2] / "docs" / "module" / "basal.md"
 MODULE_PAGE_ASSET = "module-basal.md"
+CAUSE_LIST = Path(__file__).resolve().parents[2] / "crates" / "basal-module" / "causes-basal.json"
+CAUSE_LIST_ASSET = "causes-basal.json"
 MANIFEST = "release-manifest.json"
 WORKFLOW = ".github/workflows/release.yml"
 SCHEMA = Path(__file__).resolve().parents[2] / "crates/basal-core/src/run_cutover/schema.rs"
@@ -398,11 +400,12 @@ def assemble(args):
             shutil.copyfile(path, args.output / path.name)
             shutil.copyfile(sidecar, args.output / sidecar.name)
 
-    # The page comes from the checked-out revision, not from the build jobs, and
-    # gets the same checksum sidecar format as each ZIP.
-    page = args.output / MODULE_PAGE_ASSET
-    shutil.copyfile(MODULE_PAGE, page)
-    (args.output / f"{MODULE_PAGE_ASSET}.sha256").write_bytes(checksum(page))
+    # Standalone assets come from the checked-out revision, not from the build
+    # jobs, and use the same checksum sidecar format as each ZIP.
+    for source, name in ((MODULE_PAGE, MODULE_PAGE_ASSET), (CAUSE_LIST, CAUSE_LIST_ASSET)):
+        asset = args.output / name
+        shutil.copyfile(source, asset)
+        (args.output / f"{name}.sha256").write_bytes(checksum(asset))
     (args.output / MANIFEST).write_text(manifest, encoding="utf-8")
     print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(list(args.output.iterdir()))} files in {args.output}")
 
@@ -429,12 +432,18 @@ def check_release(args):
     validate_revision(args.revision)
     page = args.directory / MODULE_PAGE_ASSET
     sidecar = args.directory / f"{MODULE_PAGE_ASSET}.sha256"
+    causes = args.directory / CAUSE_LIST_ASSET
+    causes_sidecar = args.directory / f"{CAUSE_LIST_ASSET}.sha256"
     manifest = args.directory / MANIFEST
-    archives = check_archives(args.directory, (page.name, sidecar.name, manifest.name))
+    archives = check_archives(args.directory, (page.name, sidecar.name, causes.name, causes_sidecar.name, manifest.name))
     if page.read_bytes() != MODULE_PAGE.read_bytes():
         raise ValueError(f"{page}: differs from {MODULE_PAGE} at {args.revision}")
     if sidecar.read_bytes() != checksum(page):
         raise ValueError(f"{sidecar}: checksum does not match the page")
+    if causes.read_bytes() != CAUSE_LIST.read_bytes():
+        raise ValueError(f"{causes}: differs from {CAUSE_LIST} at {args.revision}")
+    if causes_sidecar.read_bytes() != checksum(causes):
+        raise ValueError(f"{causes_sidecar}: checksum does not match the cause list")
     if manifest.read_text(encoding="utf-8") != release_manifest(args.revision):
         raise ValueError(f"{manifest}: isn't the manifest of {args.revision}")
     for path in (manifest, *archives):

@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! ck-basal --manifest        print the subc manifest as JSON and exit
+//! ck-basal --causes          print the Automations cause list as JSON and exit
 //! ck-basal --version         print the version and build revision and exit
 //! ck-basal --subc <file>     serve (how the supervisor starts it)
 //! ck-basal doctor            diagnose the installation and store without a daemon
@@ -13,6 +14,7 @@
 mod doctor;
 mod engram_catalog;
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -32,10 +34,11 @@ use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, registry::Regist
 /// startup, so offline `--help` never needs a daemon connection.
 fn print_help() {
     println!(
-        "usage: ck-basal --manifest | ck-basal --version | ck-basal --subc <connection file> | ck-basal --help"
+        "usage: ck-basal --manifest | ck-basal --causes | ck-basal --version | ck-basal --subc <connection file> | ck-basal --help"
     );
     println!("  --subc <connection file>  started by the daemon; serve over the connection file");
     println!("  --manifest                print the module manifest as JSON and exit");
+    println!("  --causes                  print the Automations cause list as JSON and exit");
     println!("  --version                 print the version and build revision and exit");
     println!("  doctor --help             show offline diagnostics commands");
     println!("  --help, -h                print this help and exit");
@@ -55,6 +58,16 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return ExitCode::SUCCESS;
+    }
+    if args == ["--causes"] {
+        // Keep the output byte-for-byte identical to the standalone release asset.
+        return match io::stdout().write_all(include_bytes!("../causes-basal.json")) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("ck-basal: cannot write the cause list: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     #[cfg(target_os = "macos")]
     {
@@ -87,7 +100,7 @@ fn main() -> ExitCode {
                 eprintln!("ck-basal: unknown option {unknown}; see ck-basal --help");
             } else {
                 eprintln!(
-                    "usage: ck-basal --manifest | ck-basal --version | ck-basal --subc <connection file>"
+                    "usage: ck-basal --manifest | ck-basal --causes | ck-basal --version | ck-basal --subc <connection file>"
                 );
             }
             ExitCode::from(64)
