@@ -40,6 +40,11 @@ pub(crate) struct Facts {
     pub(crate) upcoming: bool,
 }
 
+pub(in crate::restore_at_rest::review) struct InstanceSettings {
+    pub(in crate::restore_at_rest::review) params: String,
+    pub(in crate::restore_at_rest::review) grant_guards: String,
+}
+
 impl Facts {
     pub(super) fn allows(&self) -> bool {
         !self.expired
@@ -83,7 +88,7 @@ impl<'a> ReviewTimes<'a> {
         tx: &Transaction<'_>,
         flow_id: &str,
         manifest: Option<&str>,
-    ) -> Result<Facts> {
+    ) -> Result<(Facts, Option<InstanceSettings>)> {
         let bound_end = self
             .ends
             .binary_search_by_key(&flow_id, |fact| fact.flow_id.as_str())
@@ -98,7 +103,7 @@ impl<'a> ReviewTimes<'a> {
 
         let mut statement = tx.prepare_cached(
             "SELECT i.flow_id IS NOT NULL,i.incarnation,i.expires_at,i.expiry_notified,i.params,
-                    s.flow_id IS NOT NULL,s.spec
+                    s.flow_id IS NOT NULL,s.spec,i.grant_guards
              FROM flows f LEFT JOIN template_instances i USING(flow_id)
                           LEFT JOIN schedules s USING(flow_id)
              WHERE f.flow_id=?1",
@@ -108,14 +113,17 @@ impl<'a> ReviewTimes<'a> {
             .next()?
             .ok_or_else(|| CoreError::Corrupt("missing restore candidate flow".into()))?;
         const INVALID_END: &str = "invalid restore candidate instance end";
-        let (current_end, params) = if decode_field(row, 0, INVALID_END)? {
+        let (current_end, settings) = if decode_field(row, 0, INVALID_END)? {
             let end = End {
                 incarnation: decode_field(row, 1, INVALID_END)?,
                 end_ms: templates::instance_deadline(decode_field(row, 2, INVALID_END)?),
             };
             let notified = decode_field(row, 3, INVALID_END)?;
-            let params: String = decode_field(row, 4, INVALID_BINDING)?;
-            (Some(CurrentEnd { end, notified }), Some(params))
+            let settings = InstanceSettings {
+                params: decode_field(row, 4, INVALID_BINDING)?,
+                grant_guards: decode_field(row, 7, "invalid restore candidate grant guards")?,
+            };
+            (Some(CurrentEnd { end, notified }), Some(settings))
         } else {
             (None, None)
         };
@@ -126,7 +134,7 @@ impl<'a> ReviewTimes<'a> {
             None
         };
         let approved_schedule = manifest
-            .map(|manifest| approved_timing(manifest, params.as_deref()))
+            .map(|manifest| approved_timing(manifest, settings.as_ref().map(|s| s.params.as_str())))
             .transpose()?;
         // The schedule's next fire is mutable and can survive consumption.
         // Require an Upcoming reminder for this flow and time from the offline restore summary.
@@ -134,14 +142,15 @@ impl<'a> ReviewTimes<'a> {
             Some(Timing::OneShot(Some(at))) => self.upcoming.contains(&(flow_id, at)),
             _ => false,
         };
-        Ok(Facts {
+        let facts = Facts {
             bound_end,
             current_end,
             expired,
             stored_schedule,
             approved_schedule,
             upcoming,
-        })
+        };
+        Ok((facts, settings))
     }
 }
 

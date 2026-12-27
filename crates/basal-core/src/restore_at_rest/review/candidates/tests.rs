@@ -14,14 +14,16 @@ use crate::restore_at_rest::{
 };
 use crate::{Durability, RestoreHold, Store, clock::Clock, schedule::tick::fire_trigger_id};
 
-const INPUTS: Inputs<'static> = Inputs {
+pub(in crate::restore_at_rest::review) const INPUTS: Inputs<'static> = Inputs {
     run_id: "candidate-read",
     this_computer: false,
     restored_at_ms: 10_000,
     read_at_ms: 20_000,
 };
 
-fn read_snapshot(store: &Store) -> Result<Option<Candidates>> {
+pub(in crate::restore_at_rest::review) fn read_snapshot(
+    store: &Store,
+) -> Result<Option<Candidates>> {
     store.read(|conn| {
         let epoch = store.capture_held_catalog_epoch();
         let tx = conn.unchecked_transaction()?;
@@ -33,7 +35,10 @@ fn read_snapshot(store: &Store) -> Result<Option<Candidates>> {
     })
 }
 
-fn read_writer(store: &Store, tx: &Transaction<'_>) -> Result<Option<Candidates>> {
+pub(in crate::restore_at_rest::review) fn read_writer(
+    store: &Store,
+    tx: &Transaction<'_>,
+) -> Result<Option<Candidates>> {
     read(store, tx, store.capture_held_catalog_epoch())
 }
 
@@ -270,7 +275,10 @@ fn redacts_candidate_debug_and_bound_summary_decode_error() {
 const SCRIPT: &str = "return 1;";
 const MANIFEST: &str = "{}";
 
-fn approve_own(tx: &Transaction<'_>, flow: &str) -> Result<()> {
+pub(in crate::restore_at_rest::review) fn approve_own(
+    tx: &Transaction<'_>,
+    flow: &str,
+) -> Result<()> {
     approve_own_manifest(tx, flow, MANIFEST)
 }
 
@@ -285,7 +293,7 @@ fn approve_own_manifest(tx: &Transaction<'_>, flow: &str, manifest: &str) -> Res
     Ok(())
 }
 
-fn approve_package(tx: &Transaction<'_>) -> Result<()> {
+pub(in crate::restore_at_rest::review) fn approve_package(tx: &Transaction<'_>) -> Result<()> {
     approve_package_manifest(tx, MANIFEST)
 }
 
@@ -663,7 +671,11 @@ fn undecodable_approval_aborts_the_whole_read_even_for_a_refused_flow() {
     );
 }
 
-fn advance_cutoff(store: &Store, clock: &Clock, now: i64) -> (bool, Option<i64>) {
+pub(in crate::restore_at_rest::review) fn advance_cutoff(
+    store: &Store,
+    clock: &Clock,
+    now: i64,
+) -> (bool, Option<i64>) {
     clock.set(now);
     match store.write(|tx| advance(tx, None)).unwrap() {
         Outcome::Ready {

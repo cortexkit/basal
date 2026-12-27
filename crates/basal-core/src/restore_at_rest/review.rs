@@ -10,6 +10,8 @@ use crate::{CoreError, Result};
 
 #[cfg(test)]
 pub(crate) mod candidates;
+#[cfg(test)]
+mod digest;
 
 const MAX_PAGE_ROWS: usize = 100;
 const MAX_PAGE_BYTES: usize = 64 * 1024;
