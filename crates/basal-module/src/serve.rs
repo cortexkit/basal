@@ -57,6 +57,9 @@ enum Phase {
 
 type RouteKey = (u16, u32);
 
+/// Admission to the dedicated Catalog route, proven by the daemon's bind stamp.
+pub(crate) struct CatalogConsumerRoute(());
+
 /// The daemon records the route's principal, scope and operator-app stamp
 /// when binding it. Bind identity can exclude a stamped app but cannot
 /// establish one (see [`crate::caller::caller_for_route`]).
@@ -152,12 +155,20 @@ impl Routes {
             .map(|stamp| agent_data_admitted(stamp.principal.as_ref(), stamp.scope.as_ref()))
     }
 
-    /// Whether the route reaches the `catalog-consumer` service, which serves
-    /// only its own two operations.
-    fn catalog_consumer(&self, handle: &RouteHandle) -> bool {
-        lock(&self.stamps)
+    /// The Catalog service serves only its own operations. A held request also
+    /// needs proof that the same stamp names unscoped Entorhinal.
+    fn catalog_consumer(&self, handle: &RouteHandle) -> (bool, Option<CatalogConsumerRoute>) {
+        let stamps = lock(&self.stamps);
+        let Some(stamp) = stamps
             .get(&(handle.channel, handle.epoch))
-            .is_some_and(|stamp| stamp.catalog_consumer)
+            .filter(|stamp| stamp.catalog_consumer)
+        else {
+            return (false, None);
+        };
+        let admitted = stamp.scope.is_none()
+            && matches!(&stamp.principal, Some(Principal::Reserved { module_id })
+                if module_id == basal_host::catalog_consumer::MODULE);
+        (true, admitted.then_some(CatalogConsumerRoute(())))
     }
 
     fn diagnostics_admitted(&self, handle: &RouteHandle) -> bool {
@@ -828,11 +839,20 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                         tracing::warn!(target: "catalog_use", "use-index delivery needs the daemon's machine ID");
                     }
                 } else if let Some(transport) = event_transport.as_ref() {
+                    let catalog = crate::catalog_consumer::Worker::start(
+                        module.rt.clone(),
+                        module.flow_transport.clone(),
+                        module.catalog_findings.clone(),
+                        None,
+                        &module.fatal,
+                    );
                     *lock(&module.event_reader) = Some(crate::events::Reader::start_held(
                         module.rt.clone(),
                         transport.clone(),
                         module.codemode.supervisor(),
+                        catalog.wake(),
                     ));
+                    *lock(&module.catalog_worker) = Some(catalog);
                 }
                 module.use_install_settings(install_settings);
                 let module = Arc::new(module);
@@ -948,7 +968,8 @@ impl ModuleHandler for BasalHandler {
         if let Some(refusal) = flow_scope_gate(flow_scoped, &request.method) {
             return refusal;
         }
-        if self.routes.catalog_consumer(&ctx.route_handle())
+        let (catalog_service, catalog_route) = self.routes.catalog_consumer(&ctx.route_handle());
+        if catalog_service
             && !basal_host::catalog_consumer::SERVICE_OPS.contains(&request.method.as_str())
         {
             return HandlerOutcome::Error {
@@ -988,7 +1009,7 @@ impl ModuleHandler for BasalHandler {
         if method == "diagnostics.findings" && !diagnostics_admitted {
             return op_error_outcome(crate::ops::OpError::not_permitted(&method, &caller));
         }
-        if let Err(error) = module.guard_management(&method) {
+        if let Err(error) = module.guard_management(&method, catalog_route.as_ref()) {
             return op_error_outcome(error);
         }
         if method == crate::overview_watch::METHOD {
@@ -1005,7 +1026,7 @@ impl ModuleHandler for BasalHandler {
             if method == "diagnostics.findings" {
                 module.diagnostics_findings(params)
             } else {
-                module.handle(&caller, &method, params)
+                module.handle_management(&caller, &method, params, catalog_route.as_ref())
             }
         })
         .await;
@@ -1949,6 +1970,7 @@ mod reader_health_tests {
 mod startup_tests {
     use super::*;
     use basal_core::{Store, restore_at_rest};
+    use basal_host::catalog_consumer::StatusSubscription;
     use basal_host::transport::{Transport, WireError};
     use subc_client_rs::test_support::{BindIdentity, FrameType, ModuleHarness, RouteTarget};
 
@@ -1978,12 +2000,24 @@ mod startup_tests {
         }
 
         fn management(&self, module: &str, op: &str, _: Value) -> Result<Value, WireError> {
-            self.record(if (module, op) == ("ckbus", "ckbus.credential") {
-                "bus credential"
-            } else {
-                "management call"
-            });
+            match (module, op) {
+                ("entorhinal", "catalog.install_generation") => {
+                    self.record("install generation");
+                    return Ok(json!({"generation":0,"ready":[],"active":null,"locked":[]}));
+                }
+                ("entorhinal", "catalog.read_blob") => self.record("blob read"),
+                ("ckbus", "ckbus.credential") => self.record("bus credential"),
+                _ => self.record("management call"),
+            }
             Err(WireError::NeverSent("startup probe".into()))
+        }
+
+        fn open_catalog_status_watch(
+            &self,
+            _: Option<&str>,
+        ) -> Result<Option<Box<dyn StatusSubscription>>, WireError> {
+            self.record("status watch");
+            Ok(None)
         }
 
         fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
@@ -2409,7 +2443,7 @@ mod startup_tests {
                 &mut harness,
                 catalog,
                 json!({"method":method,"params":{}}),
-                "restore_pending",
+                "invalid_params",
             )
             .await;
         }
@@ -2762,7 +2796,7 @@ mod startup_tests {
             assert!(matches!(handler.health().await.status, HealthStatus::Ok));
             assert!(!module.rt.uses_run_log());
             assert!(module.catalog_filer_sender().is_none());
-            assert!(lock(&module.catalog_worker).is_none());
+            assert!(lock(&module.catalog_worker).is_some());
             assert!(lock(&module.catalog_use_worker).is_none());
             assert!(lock(&module.event_reader).is_some());
             assert!(config.store_path.with_extension("dry").is_dir());
@@ -2779,19 +2813,25 @@ mod startup_tests {
             }
 
             let observer = module.engine.spawn_loop();
+            let startup_calls = ["bus credential", "install generation", "status watch"];
             tokio::time::timeout(Duration::from_secs(5), async {
-                while lock(&probe.0).is_empty() {
+                while !startup_calls
+                    .iter()
+                    .all(|call| lock(&probe.0).contains(call))
+                {
                     tokio::task::yield_now().await;
                 }
             })
             .await
-            .expect("the held event reader should request its credential");
+            .expect("the held reader and Catalog worker should start");
             handler.shutdown().await;
             observer.join().unwrap();
             assert_eq!(startup_rows(module.rt.store()), rows);
             let calls = lock(&probe.0);
             assert!(
-                calls.iter().all(|call| *call == "bus credential"),
+                calls
+                    .iter()
+                    .all(|call| startup_calls.contains(call) || *call == "blob read"),
                 "unexpected startup traffic: {calls:?}"
             );
             assert!(!data.join("run-log").exists());

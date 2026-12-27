@@ -99,6 +99,7 @@ fn released_program_record_carries_pruned_exclusions_and_floor_into_another_rest
 
     let held = open(f.root()).unwrap();
     let id = held.store_id().to_owned();
+    assert!(held.held_catalog_progress().unwrap().is_some());
     exec(
         &held,
         "INSERT INTO codemode_tombstones(run_id,pruned_at) VALUES ('copied',20000);
@@ -107,6 +108,7 @@ fn released_program_record_carries_pruned_exclusions_and_floor_into_another_rest
     );
     simulate_release(&held);
     assert!(matches!(held.restore_hold(), RestoreHold::Held(_)));
+    assert!(held.held_catalog_progress().unwrap().is_none());
     drop(held);
 
     let released = open(f.root()).unwrap();
@@ -135,6 +137,8 @@ fn released_program_record_carries_pruned_exclusions_and_floor_into_another_rest
         ..INPUTS
     };
     let second = prepare(&released, next).unwrap();
+    let progress = released.held_catalog_progress().unwrap().unwrap();
+    assert_eq!(progress.run_id(), next.run_id);
     assert_eq!(second.restored_programs_count, 2);
     assert_eq!(second.old_rows_through.codemode_late_results, 91);
     assert!(!second.replacement_checks_pending);

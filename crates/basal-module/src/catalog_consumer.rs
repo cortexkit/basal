@@ -5,7 +5,7 @@
 use basal_core::catalog_consumer::{
     ActiveReconcile, Commit, Error as CoreError, PreparedRoot, Progress, RevokedPin, Root,
 };
-use basal_core::{Clock, Runtime, card_render, clock::Watcher};
+use basal_core::{Clock, RestoreHold, Runtime, card_render, clock::Watcher};
 use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::guarded;
 use basal_host::transport::{Transport, WireError};
@@ -22,7 +22,10 @@ use std::time::{Duration, Instant};
 use crate::caller::Caller;
 use crate::manifest::MODULE_ID;
 use crate::module::Module;
-use crate::ops::{OpError, OpResult};
+use crate::ops::{ManagementAccess, OpError, OpResult};
+
+#[path = "catalog_held_refresh.rs"]
+mod held_refresh;
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 /// How many bytes of archives stay in memory between two checks.
@@ -247,17 +250,18 @@ impl Module {
     pub(crate) fn op_catalog_consumer(
         &self,
         caller: &Caller,
+        op: &str,
         params: Value,
-        prefetch: bool,
+        access: ManagementAccess,
     ) -> OpResult {
-        let op = if prefetch {
-            "catalog_consumer.prefetch"
-        } else {
-            "catalog_consumer.check"
-        };
         if !matches!(caller, Caller::Module { module_id } if module_id == wire::MODULE) {
             return Err(OpError::not_permitted(op, caller));
         }
+        let held = matches!(access, ManagementAccess::HeldCatalog);
+        if held {
+            self.require_held_catalog_progress()?;
+        }
+        let prefetch = op == "catalog_consumer.prefetch";
         let review = params.get("review").cloned();
         // The caller opts in to skips by listing the codes it can read. A
         // caller that predates skips sends nothing and keeps getting
@@ -303,13 +307,19 @@ impl Module {
                 "status must be \"added\" or \"present\"",
             ));
         }
-        match self.check_catalog(
+        let result = self.check_catalog(
             p.packages,
             prefetch,
             compact_v2,
             skip_module_off,
             growth_text,
-        ) {
+        );
+        if held {
+            // Prefetch and checks with no flows can finish without a Core review
+            // read. Archive work still must not authorize an invalid or gone hold.
+            self.require_held_catalog_progress()?;
+        }
+        match result {
             Ok(reply) => Ok(reply),
             Err(Failure::Content(refusal)) => {
                 let accepted = if prefetch { "ready" } else { "ok" };
@@ -329,9 +339,26 @@ impl Module {
             Err(Failure::Transient(error)) => {
                 Err(OpError::new("catalog_unavailable", error.to_string()))
             }
+            Err(Failure::Store(basal_core::CoreError::Unavailable(_))) if held => {
+                Err(OpError::restore_pending())
+            }
             Err(Failure::Store(error)) => {
                 Err(OpError::new("storage_unavailable", error.to_string()))
             }
+        }
+    }
+
+    fn require_held_catalog_progress(&self) -> Result<(), OpError> {
+        let store = self.rt.store();
+        match store.held_catalog_progress() {
+            Ok(Some(progress))
+                if matches!(store.restore_hold(), RestoreHold::Held(summary)
+                if summary.run_id == progress.run_id()) =>
+            {
+                Ok(())
+            }
+            Ok(_) | Err(basal_core::CoreError::Unavailable(_)) => Err(OpError::restore_pending()),
+            Err(error) => Err(OpError::new("storage_unavailable", error.to_string())),
         }
     }
 
@@ -962,6 +989,23 @@ impl RetryWarnings {
         let error = &retry.failure;
         tracing::debug!(target: "catalog_consumer", generation_id, code, ?error, ?delay, "retrying install target read or acknowledgement");
     }
+
+    fn log_held_retry(&mut self, retry: &Retry, delay: Duration, now: Instant) {
+        const WARN_INTERVAL: Duration = Duration::from_secs(60 * 60);
+        let code = match retry.failure.as_ref() {
+            Failure::Read(error) if error.refusal_code().is_some() => "catalog_refused",
+            _ => retry.code(),
+        };
+        self.0
+            .retain(|_, warned| now.duration_since(*warned) < WARN_INTERVAL);
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.0.entry((retry.generation_id.clone(), code.into()))
+        {
+            entry.insert(now);
+            tracing::warn!(target: "catalog_consumer", code, "held install set consumer retrying after failure");
+        }
+        tracing::debug!(target: "catalog_consumer", code, ?delay, "retrying held install refresh");
+    }
 }
 
 // Returns true if the peer refused a stale commitment and we need another read.
@@ -1240,6 +1284,7 @@ pub(crate) struct Wake {
     changed: Condvar,
     clock: Clock,
     hold_until_ms: Option<i64>,
+    held: bool,
 }
 
 impl Wake {
@@ -1257,13 +1302,31 @@ impl Wake {
     }
 
     fn hold_omissions(&self, packages: &[String]) {
+        if let Some(until_ms) = self.schedule_omission_recheck() {
+            tracing::info!(target: "catalog_consumer", ?packages, until_ms, "holding startup catalog omissions");
+        }
+    }
+
+    fn hold_held_omissions(&self, count: usize) {
+        if count != 0 && self.schedule_omission_recheck().is_some() {
+            tracing::info!(target: "catalog_consumer", count, "holding startup catalog omissions under restore hold");
+        }
+    }
+
+    fn schedule_omission_recheck(&self) -> Option<i64> {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         if pending.reconcile_at_ms.is_none()
             && let Some(until_ms) = self.hold_until_ms
         {
             pending.reconcile_at_ms = Some(until_ms);
-            tracing::info!(target: "catalog_consumer", ?packages, until_ms, "holding startup catalog omissions");
+            return Some(until_ms);
         }
+        None
+    }
+
+    fn omissions_held(&self) -> bool {
+        self.hold_until_ms
+            .is_some_and(|until| self.clock.now_ms() < until)
     }
 
     fn reconcile_delay(&self, pending: &Pending) -> Option<Duration> {
@@ -1404,11 +1467,26 @@ pub(crate) async fn follow_install_markers<W: RegisterWatch>(
         if matches!(error, BusError::Denied { .. }) {
             delay = MAX_DELAY;
             if !warned_denied {
-                tracing::warn!(%error, "permission denied watching entorhinal.changes / catalog.install");
+                if wake.held {
+                    tracing::warn!(
+                        code = "watch_denied",
+                        "held catalog install marker watch denied"
+                    );
+                } else {
+                    tracing::warn!(%error, "permission denied watching entorhinal.changes / catalog.install");
+                }
                 warned_denied = true;
             }
         } else if last_warning.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
-            tracing::warn!(%error, ?delay, "retrying watch on entorhinal.changes / catalog.install");
+            if wake.held {
+                tracing::warn!(
+                    code = "watch_unavailable",
+                    ?delay,
+                    "retrying held catalog install marker watch"
+                );
+            } else {
+                tracing::warn!(%error, ?delay, "retrying watch on entorhinal.changes / catalog.install");
+            }
             last_warning = Some(tokio::time::Instant::now());
         }
         tokio::time::sleep(delay).await;
@@ -1420,6 +1498,7 @@ fn follow_status(
     transport: &dyn Transport,
     wake: &Wake,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    held: bool,
 ) {
     let min_delay = Duration::from_millis(250);
     let mut delay = min_delay;
@@ -1442,7 +1521,14 @@ fn follow_status(
                     }
                     Ok(None) => return,
                     Err(error) => {
-                        tracing::debug!(?error, "Entorhinal catalog status watch ended");
+                        if held {
+                            tracing::debug!(
+                                code = "watch_ended",
+                                "held catalog status watch ended"
+                            );
+                        } else {
+                            tracing::debug!(?error, "Entorhinal catalog status watch ended");
+                        }
                         // A close can hide a change. Re-read the install set,
                         // but wait for an actual status push to retry a refused ack.
                         wake.marker();
@@ -1451,6 +1537,12 @@ fn follow_status(
                 }
             },
             Ok(None) => return,
+            Err(_) if held => {
+                tracing::debug!(
+                    code = "watch_unavailable",
+                    "opening held catalog status watch"
+                );
+            }
             Err(error) => tracing::debug!(?error, "opening Entorhinal catalog status watch"),
         }
         if wake.backoff(delay).stopped {
@@ -1475,11 +1567,13 @@ impl Worker {
         filer: Option<std::sync::mpsc::SyncSender<()>>,
         fatal: &crate::fatal::Fatal,
     ) -> Self {
+        let held = !matches!(rt.store().restore_hold(), RestoreHold::Absent);
         let clock = rt.config().clock.clone();
         let hold_until_ms = Some(clock.now_ms().saturating_add(STARTUP_OMISSION_HOLD_MS));
         let wake = Arc::new(Wake {
             clock,
             hold_until_ms,
+            held,
             ..Wake::default()
         });
         wake.marker(); // Startup also resumes a committed but unacknowledged activation.
@@ -1488,7 +1582,7 @@ impl Worker {
         let status_transport = transport.clone();
         let (status_stop, stop) = tokio::sync::watch::channel(false);
         let status_thread = guarded::spawn("catalog-status", fatal.on_panic(), move || {
-            follow_status(status_transport.as_ref(), &status_wake, stop);
+            follow_status(status_transport.as_ref(), &status_wake, stop, held);
         })
         .expect("failed to spawn thread");
         let thread = guarded::spawn("catalog-installs", fatal.on_panic(), move || {
@@ -1496,16 +1590,30 @@ impl Worker {
             let clock_watcher: Watcher = Arc::new(move || clock_wake.clock_moved());
             thread_wake.clock.watch(&clock_watcher);
             let mut warnings = RetryWarnings::default();
+            let mut held_refresh = held_refresh::Refresh::default();
             while thread_wake.wait() {
                 let mut delay = Duration::from_millis(250);
-                while let Err(retry) =
-                    refresh(&rt, transport.as_ref(), &findings, &thread_wake, || {
-                        if let Some(filer) = &filer {
-                            let _ = filer.try_send(());
-                        }
-                    })
-                {
-                    warnings.log_retry(&retry, delay, Instant::now());
+                loop {
+                    let result = if held {
+                        held_refresh.read_and_apply(
+                            &rt,
+                            transport.as_ref(),
+                            &findings,
+                            &thread_wake,
+                        )
+                    } else {
+                        refresh(&rt, transport.as_ref(), &findings, &thread_wake, || {
+                            if let Some(filer) = &filer {
+                                let _ = filer.try_send(());
+                            }
+                        })
+                    };
+                    let Err(retry) = result else { break };
+                    if held {
+                        warnings.log_held_retry(&retry, delay, Instant::now());
+                    } else {
+                        warnings.log_retry(&retry, delay, Instant::now());
+                    }
                     if !thread_wake.retry_after(delay) {
                         return;
                     }

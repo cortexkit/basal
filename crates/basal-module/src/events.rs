@@ -260,8 +260,9 @@ impl Reader {
         rt: Runtime,
         transport: Arc<dyn Transport>,
         custody: basal_core::codemode::supervisor::Supervisor,
+        catalog: Arc<crate::catalog_consumer::Wake>,
     ) -> Self {
-        Self::start_with_catalog(rt, transport, Some(custody), None, None)
+        Self::start_with_catalog(rt, transport, Some(custody), None, Some(catalog))
     }
 
     pub(crate) fn start_with_catalog(
@@ -273,7 +274,6 @@ impl Reader {
     ) -> Self {
         let ordinary = matches!(rt.store().restore_hold(), basal_core::RestoreHold::Absent);
         let consent = if ordinary { consent } else { None };
-        let catalog = if ordinary { catalog } else { None };
         let health = Arc::new(Mutex::new(Health::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(tokio::sync::Notify::new());
@@ -1470,7 +1470,7 @@ async fn reader_loop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use subc_client_rs::{HealthAnswer, HealthReport, HealthStatus};
 
@@ -2003,7 +2003,7 @@ mod tests {
 
     /// A real NATS server for the reconnect bound, killed and removed on
     /// drop even when the test panics.
-    struct ReconnectServer {
+    pub(crate) struct ReconnectServer {
         child: std::process::Child,
         dir: std::path::PathBuf,
         url: String,
@@ -2114,6 +2114,28 @@ mod tests {
             .await
             .unwrap();
         name
+    }
+
+    pub(crate) async fn held_catalog_bus() -> (ReconnectServer, NatsConnection, Arc<dyn Transport>)
+    {
+        let (server, connection) = held_bus("held-catalog-service").await;
+        let stream = create_event_stream(&connection).await;
+        jetstream::new(connection.client())
+            .get_stream(stream)
+            .await
+            .unwrap()
+            .create_consumer(jetstream::consumer::pull::Config {
+                durable_name: Some(DURABLE.into()),
+                filter_subject: "ck.account.event.>".into(),
+                ack_policy: jetstream::consumer::AckPolicy::Explicit,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let transport = Arc::new(ReconnectTransport {
+            url: server.url.clone(),
+        });
+        (server, connection, transport)
     }
 
     fn stage_event_store(dir: &std::path::Path, seed: impl FnOnce(&basal_core::Store)) {

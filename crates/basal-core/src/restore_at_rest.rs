@@ -23,6 +23,7 @@
 //! the held startup and delivery paths, not ordinary recovery or senders.
 
 pub(crate) mod binding;
+pub(crate) mod catalog;
 mod interrupted;
 mod positions;
 mod programs;
@@ -159,7 +160,9 @@ pub fn prepare(store: &Store, inputs: Inputs<'_>) -> Result<Summary> {
     // A repeat needs only a read, not even an empty write transaction.
     if let Some(summary) = store.read(|conn| {
         let tx = conn.unchecked_transaction()?;
-        let summary = load_binding(&tx)?.repeat(inputs)?.cloned();
+        let evidence = load_binding(&tx)?;
+        catalog::Preparation::read(&tx, &evidence)?;
+        let summary = evidence.repeat(inputs)?.cloned();
         tx.commit()?;
         Ok(summary)
     })? {
@@ -170,9 +173,10 @@ pub fn prepare(store: &Store, inputs: Inputs<'_>) -> Result<Summary> {
         |tx| {
             // Check the binding again in the snapshot used for carry-forward.
             let evidence = load_binding(tx)?;
+            let catalog = catalog::Preparation::read(tx, &evidence)?;
             match evidence.repeat(inputs)? {
                 Some(summary) => Ok(summary.clone()),
-                None => prepare_in_tx(tx, inputs, evidence),
+                None => prepare_in_tx(tx, inputs, evidence, catalog),
             }
         },
         |summary| store.cache_restore_summary(summary),
@@ -218,7 +222,12 @@ impl Evidence {
     }
 }
 
-fn prepare_in_tx(tx: &Transaction<'_>, inputs: Inputs<'_>, evidence: Evidence) -> Result<Summary> {
+fn prepare_in_tx(
+    tx: &Transaction<'_>,
+    inputs: Inputs<'_>,
+    evidence: Evidence,
+    catalog: catalog::Preparation,
+) -> Result<Summary> {
     let (earlier, released_floors) = match evidence {
         Evidence::Pristine => (None, None),
         Evidence::Held(binding) => (Some(binding.summary), None),
@@ -308,6 +317,7 @@ fn prepare_in_tx(tx: &Transaction<'_>, inputs: Inputs<'_>, evidence: Evidence) -
         restored_programs_digest,
     };
     binding::save_prepared(tx, &summary)?;
+    catalog.save(tx, inputs.run_id)?;
     Ok(summary)
 }
 

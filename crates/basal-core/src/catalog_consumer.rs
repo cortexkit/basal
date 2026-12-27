@@ -2,16 +2,20 @@
 //! generation with the writer free, then applies the prepared data atomically.
 
 use basal_host::catalog::OpKind;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 
 use crate::classify_cost::{self, ToolPolicies, ToolPolicy};
 use crate::grant_growth::{self, GrantVersion, Growth};
 use crate::manifest::{IntakeKind, ManifestError};
 use crate::packages::RegistrationIntake;
 use crate::persona::{BoundViolation, OpKinds, OpObservation};
-use crate::{CoreError, InstallError, Manifest, Runtime, install, packages};
+use crate::restore_at_rest::catalog::Marker;
+use crate::{CoreError, InstallError, Manifest, RestoreHold, Runtime, install, packages};
+
+pub mod held;
 
 #[derive(Debug)]
 pub enum Error {
@@ -362,7 +366,7 @@ fn progress(conn: &Connection) -> crate::Result<Progress> {
 
 // Repeated under the write lock: another writer could register the id or
 // store this version while validation was reading the catalogs.
-fn check_identity(conn: &Connection, root: &Root, hash: &[u8; 32]) -> Result<bool, Error> {
+fn check_identity(conn: &Connection, root: &Root, hash: &[u8; 32]) -> Result<Option<i64>, Error> {
     if packages::is_registered(conn, &root.package)? {
         return Err(Error::content(
             "id",
@@ -371,19 +375,30 @@ fn check_identity(conn: &Connection, root: &Root, hash: &[u8; 32]) -> Result<boo
     }
     let stored = conn
         .query_row(
-            "SELECT code_hash FROM catalog_installs WHERE package=?1 AND version=?2",
+            "SELECT code_hash,generation FROM catalog_installs WHERE package=?1 AND version=?2",
             params![root.package, root.version],
-            |row| row.get::<_, Vec<u8>>(0),
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?)),
         )
         .optional()?;
     match stored {
-        Some(stored) if stored != hash => Err(Error::content(
+        Some((stored, _)) if stored != hash => Err(Error::content(
             "version",
             "this version already has different bytes",
         )),
-        Some(_) => Ok(true),
-        None => Ok(false),
+        Some((_, generation)) => Ok(Some(generation)),
+        None => Ok(None),
     }
+}
+
+fn held_review_unavailable() -> CoreError {
+    CoreError::Unavailable("restore Catalog evidence is unavailable".into())
+}
+
+fn pending_withdrawal(marker: &Marker, package: &str) -> bool {
+    marker
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.pending_withdrawals.contains(package))
 }
 
 impl Runtime {
@@ -404,7 +419,22 @@ impl Runtime {
     /// computer, matched by its Basal id `package` or its catalog name
     /// `item_id`.
     pub fn catalog_package_installed(&self, package: &str, item_id: &str) -> Result<bool, Error> {
-        Ok(self.store().read(|conn| {
+        Ok(self.read_catalog_review(|conn, held| {
+            if let Some(marker) = held {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT package FROM catalog_installs
+                     WHERE installed=1 AND (package=?1 OR item_id=?2) AND generation>?3",
+                )?;
+                let mut matches =
+                    stmt.query(params![package, item_id, marker.preparation_sequence])?;
+                while let Some(row) = matches.next()? {
+                    let name: String = row.get(0)?;
+                    if !pending_withdrawal(marker, &name) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
             Ok(conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM catalog_installs
                  WHERE installed=1 AND (package=?1 OR item_id=?2))",
@@ -414,11 +444,28 @@ impl Runtime {
         })?)
     }
 
-    fn prepare_catalog_root_inner(
+    fn read_catalog_review<T>(
         &self,
-        root: Root,
-        require_present: bool,
-    ) -> Result<PreparedRoot, Error> {
+        read: impl FnOnce(&Connection, Option<&Marker>) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        let store = self.store();
+        match store.restore_hold() {
+            RestoreHold::Absent => store.read(|conn| read(conn, None)),
+            RestoreHold::Invalid(_) => Err(held_review_unavailable()),
+            RestoreHold::Held(summary) => store.read(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                let state = store
+                    .read_held_catalog_state(&tx)?
+                    .filter(|state| state.position.run_id() == summary.run_id)
+                    .ok_or_else(held_review_unavailable)?;
+                let result = read(&tx, Some(&state.marker))?;
+                tx.commit()?;
+                Ok(result)
+            }),
+        }
+    }
+
+    fn catalog_intake(&self, root: &Root) -> Result<RegistrationIntake, Error> {
         let RegistrationIntake { manifest, hash } =
             RegistrationIntake::new(&root.script, &root.manifest).map_err(|error| match error {
                 packages::PackageError::Install(error) => validate_error(error),
@@ -450,7 +497,16 @@ impl Runtime {
                  through the catalog yet. Install this flow as your own flow instead.",
             ));
         }
-        let stored = self.store().read(|conn| {
+        Ok(RegistrationIntake { manifest, hash })
+    }
+
+    fn prepare_catalog_root_inner(
+        &self,
+        root: Root,
+        require_present: bool,
+    ) -> Result<PreparedRoot, Error> {
+        let intake = self.catalog_intake(&root)?;
+        let reuse = self.read_catalog_review(|conn, held| {
             if require_present {
                 // Historical rows do not prove this catalog version is installed now.
                 let matches: bool = conn.query_row(
@@ -461,7 +517,7 @@ impl Runtime {
                         root.version,
                         root.item_id,
                         root.catalog_semver,
-                        hash.as_slice()
+                        intake.hash.as_slice()
                     ],
                     |row| row.get(0),
                 )?;
@@ -472,9 +528,24 @@ impl Runtime {
                     )));
                 }
             }
-            Ok(check_identity(conn, &root, &hash))
+            Ok(check_identity(conn, &root, &intake.hash).map(|stored| {
+                // A present entry is for display, not a review of a new grant.
+                stored.is_some_and(|generation| {
+                    require_present
+                        || held.is_none_or(|marker| generation > marker.preparation_sequence)
+                })
+            }))
         })??;
-        let observed = if stored {
+        self.finish_catalog_preparation(root, intake, reuse)
+    }
+
+    fn finish_catalog_preparation(
+        &self,
+        root: Root,
+        RegistrationIntake { manifest, hash }: RegistrationIntake,
+        reuse_observation: bool,
+    ) -> Result<PreparedRoot, Error> {
+        let observed = if reuse_observation {
             None
         } else {
             Some(self.observe_catalog_root(&manifest)?)
@@ -538,14 +609,22 @@ impl Runtime {
     }
 
     pub fn review_catalog_root(&self, prepared: &PreparedRoot) -> Result<Review, Error> {
-        Ok(self.store().read(|conn| {
+        let epoch = &self.store().held_catalog_evidence_epoch;
+        let before = epoch.load(Ordering::Acquire);
+        Ok(self.read_catalog_review(|conn, held| {
             let package = &prepared.root.package;
+            let copied_through = held.map(|marker| marker.preparation_sequence);
+            let new_review = || Review { code_hash: prepared.hash, previous: None, update: None, asks_nothing_new: false };
+            if held.is_some_and(|marker| pending_withdrawal(marker, package)) {
+                return Ok(new_review());
+            }
             let active = conn.query_row(
-                "SELECT version,manifest,script,op_kinds FROM catalog_installs WHERE package=?1 AND installed=1",
-                [package], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+                "SELECT version,manifest,script,op_kinds FROM catalog_installs
+                 WHERE package=?1 AND installed=1 AND (?2 IS NULL OR generation>?2)",
+                params![package, copied_through], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
             ).optional()?;
             let Some((version, previous, script, kinds)) = active else {
-                return Ok(Review { code_hash: prepared.hash, previous: None, update: None, asks_nothing_new: false });
+                return Ok(new_review());
             };
             let (update, asks_nothing_new) = if version == prepared.root.version { (None, false) } else {
                 let prev = Manifest::parse_stored(&previous).map_err(|e| CoreError::Corrupt(e.to_string()))?;
@@ -553,9 +632,13 @@ impl Runtime {
                 let stored;
                 let next_observed = if let Some(observed) = &prepared.observed { observed } else {
                     let kinds: String = conn.query_row(
-                        "SELECT op_kinds FROM catalog_installs WHERE package=?1 AND version=?2",
-                        params![package, prepared.root.version], |row| row.get(0),
-                    )?;
+                        "SELECT op_kinds FROM catalog_installs WHERE package=?1 AND version=?2
+                         AND (?3 IS NULL OR generation>?3)",
+                        params![package, prepared.root.version, copied_through], |row| row.get(0),
+                    ).map_err(|error| match error {
+                        rusqlite::Error::QueryReturnedNoRows if held.is_some() => held_review_unavailable(),
+                        other => other.into(),
+                    })?;
                     stored = Observations::load(conn, package, prepared.root.version, &kinds)?;
                     &stored
                 };
@@ -570,6 +653,18 @@ impl Runtime {
                     && prev.trigger == prepared.manifest.trigger
                     && prev.secrets.is_none()
                     && prepared.manifest.secrets.is_none();
+                let asks_nothing_new = if let Some(marker) = held.filter(|_| asks_nothing_new) {
+                    match (&marker.selection, &marker.confirmation) {
+                        (Some(selection), Some(confirmation)) => confirmation
+                            .packages.get(package).is_some_and(|identity| identity.version == version)
+                            && held::selected_rows_match(conn, selection)?
+                            // An entire evidence save can race this SQLite snapshot.
+                            && before & 1 == 0 && epoch.load(Ordering::Acquire) == before,
+                        _ => false,
+                    }
+                } else {
+                    asks_nothing_new
+                };
                 (Some(Update {
                     wider: !growth.is_empty(),
                     clears_values: prev.state_epoch != prepared.manifest.state_epoch,
@@ -642,13 +737,15 @@ impl Runtime {
             if progress.committed_id.as_deref() == Some(id) {
                 return Ok(Ok(Commit::Ignored));
             }
-            let sequence = progress.committed.checked_add(1)
-                .ok_or_else(|| CoreError::Corrupt("catalog commit sequence exhausted".into()))?;
+            let sequence = next_sequence(&progress)?;
             let mut packages = BTreeSet::new();
             let mut existing = Vec::with_capacity(roots.len());
             for entry in roots {
                 if !packages.insert(entry.root.package.as_str()) {
-                    return Ok(Err(Error::content("id", format!("generation repeats {}", entry.root.package))));
+                    return Ok(Err(Error::content(
+                        "id",
+                        format!("generation repeats {}", entry.root.package),
+                    )));
                 }
                 match check_identity(tx, &entry.root, &entry.hash) {
                     Ok(stored) => existing.push(stored),
@@ -660,14 +757,22 @@ impl Runtime {
             let mut observation_changed = false;
             for entry in roots {
                 if !observation_changed && let Some(observed) = &entry.observed {
-                    observation_changed = observation_disagrees(tx, observed)?;
+                    observation_changed = observation_disagrees(tx, observed, None)?;
                 }
             }
             // A ready target can change the installed version of a package it
             // includes, but it cannot uninstall an omitted package.
-            let previous = tx.prepare("SELECT package,version,json_type(manifest,'$.params') IS 'object'
-                                       FROM catalog_installs WHERE installed=1")?
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, (row.get::<_, u32>(1)?, row.get::<_, bool>(2)?))))?
+            let previous = tx
+                .prepare(
+                    "SELECT package,version,json_type(manifest,'$.params') IS 'object'
+                                       FROM catalog_installs WHERE installed=1",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (row.get::<_, u32>(1)?, row.get::<_, bool>(2)?),
+                    ))
+                })?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
             let now = self.config().clock.now_ms();
             let mut reserved_cards = false;
@@ -677,34 +782,29 @@ impl Runtime {
                 if let Some(&(version, _)) = previous.get(&root.package)
                     && version != root.version
                 {
-                    tx.execute("UPDATE catalog_installs SET installed=0 WHERE package=?1 AND version=?2",
-                        params![root.package, version])?;
-                }
-                let connect_refs = entry.connect_ref.as_ref().map(|reference| serde_json::json!(reference).to_string());
-                if stored {
                     tx.execute(
-                        "UPDATE catalog_installs SET item_id=?3, incarnation=?4, generation=?5, installed=1,
-                            catalog_semver=?6, archive_sha256=?7, connect_refs=?8 WHERE package=?1 AND version=?2",
-                        params![root.package, root.version, root.item_id, root.incarnation, sequence,
-                            root.catalog_semver, root.archive_sha256, connect_refs],
+                        "UPDATE catalog_installs SET installed=0 WHERE package=?1 AND version=?2",
+                        params![root.package, version],
                     )?;
+                }
+                let write = if stored.is_some() {
+                    InstallWrite::Reuse
                 } else {
-                    let observed = entry.observed.as_ref().ok_or_else(|| CoreError::Corrupt("catalog version disappeared after preparation".into()))?;
-                    tx.execute(
-                        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,catalog_semver,archive_sha256,connect_refs)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?13)",
-                        params![root.package, root.version, root.item_id, root.incarnation, entry.hash.as_slice(), root.script,
-                            root.manifest, entry.manifest.state_epoch, observed.encode_kinds()?, sequence,
-                            root.catalog_semver, root.archive_sha256, connect_refs],
-                    )?;
-                    classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)?;
-                }
+                    InstallWrite::Insert
+                };
+                write_catalog_install(tx, entry, sequence, write)?;
                 // A degraded active closure can name a pin that the ready
                 // closure installs for the first time. Do not serve it between
                 // committing the ready generation and recording revocation.
                 if revoked_pins.iter().any(|pin| pin.matches_root(root))
                     && let Some((_, runs)) = packages::update_catalog_install_pin(
-                        tx, &root.package, root.version, packages::CatalogPinState::Revoked, now, now, Some(sequence),
+                        tx,
+                        &root.package,
+                        root.version,
+                        packages::CatalogPinState::Revoked,
+                        now,
+                        now,
+                        Some(sequence),
                     )?
                 {
                     revoked_runs.extend(runs);
@@ -714,12 +814,18 @@ impl Runtime {
                 {
                     if was_template != entry.manifest.params.is_some() {
                         kind_changes.push(KindChange {
-                            package: root.package.clone(), from_version: version, to_version: root.version,
+                            package: root.package.clone(),
+                            from_version: version,
+                            to_version: root.version,
                         });
                     }
-                    reserved_cards |= packages::catalog_copies::replace_first_use(tx, &root.package, now)?;
+                    reserved_cards |=
+                        packages::catalog_copies::replace_first_use(tx, &root.package, now)?;
                     reserved_cards |= packages::catalog_copies::replace_approved_copies(
-                        tx, &root.package, now, &self.config().schedule,
+                        tx,
+                        &root.package,
+                        now,
+                        &self.config().schedule,
                     )?;
                 }
                 // Instances that moved here may wait for exactly this version.
@@ -729,9 +835,12 @@ impl Runtime {
             // needs an acknowledgement. Still advance the local sequence so an
             // older in-flight read can't reinstall flows after this commit.
             let no_ack_needed = acknowledged || (roots.is_empty() && previous.is_empty());
-            tx.execute("UPDATE catalog_generation SET committed=?1, committed_id=?2,
-                acked=CASE WHEN ?3 THEN ?1 ELSE acked END", params![sequence, id, no_ack_needed])?;
-            Ok(Ok(Commit::Applied { observation_changed, reserved_cards, kind_changes }))
+            write_catalog_progress(tx, sequence, id, no_ack_needed)?;
+            Ok(Ok(Commit::Applied {
+                observation_changed,
+                reserved_cards,
+                kind_changes,
+            }))
         })??;
         if matches!(result, Commit::Applied { .. }) {
             self.removal_captured(&revoked_runs)?;
@@ -903,22 +1012,116 @@ impl Runtime {
     /// Settle the pending acknowledgement on success or a terminal refusal.
     pub fn record_catalog_ack(&self, sequence: i64, id: &str) -> crate::Result<()> {
         self.store().write(|tx| {
-            tx.execute(
-                "UPDATE catalog_generation SET acked=?1 WHERE committed=?1 AND committed_id=?2 AND acked<?1",
-                params![sequence, id],
-            )?;
+            settle_catalog_ack(tx, sequence, id)?;
             Ok(())
         })
     }
 }
 
-fn observation_disagrees(conn: &Connection, observed: &Observations) -> crate::Result<bool> {
+#[derive(Clone, Copy)]
+enum InstallWrite {
+    Insert,
+    Reuse,
+    RepairCopy,
+}
+
+fn write_catalog_install(
+    tx: &Transaction<'_>,
+    entry: &PreparedRoot,
+    sequence: i64,
+    write: InstallWrite,
+) -> crate::Result<()> {
+    let root = &entry.root;
+    let connect_refs = entry
+        .connect_ref
+        .as_ref()
+        .map(|reference| serde_json::json!(reference).to_string());
+    if !matches!(write, InstallWrite::Insert) {
+        tx.execute(
+            "UPDATE catalog_installs SET item_id=?3, incarnation=?4, generation=?5, installed=1,
+                catalog_semver=?6, archive_sha256=?7, connect_refs=?8 WHERE package=?1 AND version=?2",
+            params![root.package, root.version, root.item_id, root.incarnation, sequence,
+                root.catalog_semver, root.archive_sha256, connect_refs],
+        )?;
+    }
+    if matches!(write, InstallWrite::Reuse) {
+        return Ok(());
+    }
+    let observed = entry.observed.as_ref().ok_or_else(|| {
+        let reason = match write {
+            InstallWrite::RepairCopy => "copied catalog version needs a fresh observation",
+            _ => "catalog version disappeared after preparation",
+        };
+        CoreError::Corrupt(reason.into())
+    })?;
+    let kinds = observed.encode_kinds()?;
+    if matches!(write, InstallWrite::RepairCopy) {
+        tx.execute(
+            "UPDATE catalog_installs SET script=?3, manifest=?4, state_epoch=?5, op_kinds=?6
+             WHERE package=?1 AND version=?2
+               AND (script<>?3 OR manifest<>?4 OR state_epoch<>?5 OR op_kinds<>?6)",
+            params![
+                root.package,
+                root.version,
+                root.script,
+                root.manifest,
+                entry.manifest.state_epoch,
+                kinds
+            ],
+        )?;
+        return classify_cost::repair_catalog(tx, &root.package, root.version, &observed.policies);
+    }
+    tx.execute(
+        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,catalog_semver,archive_sha256,connect_refs)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?13)",
+        params![root.package, root.version, root.item_id, root.incarnation, entry.hash.as_slice(), root.script,
+            root.manifest, entry.manifest.state_epoch, kinds, sequence,
+            root.catalog_semver, root.archive_sha256, connect_refs],
+    )?;
+    classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)
+}
+
+fn next_sequence(progress: &Progress) -> crate::Result<i64> {
+    progress
+        .committed
+        .checked_add(1)
+        .ok_or_else(|| CoreError::Corrupt("catalog commit sequence exhausted".into()))
+}
+
+fn write_catalog_progress(
+    tx: &Transaction<'_>,
+    sequence: i64,
+    id: &str,
+    no_ack_needed: bool,
+) -> crate::Result<()> {
+    tx.execute(
+        "UPDATE catalog_generation SET committed=?1, committed_id=?2,
+        acked=CASE WHEN ?3 THEN ?1 ELSE acked END",
+        params![sequence, id, no_ack_needed],
+    )?;
+    Ok(())
+}
+
+fn settle_catalog_ack(tx: &Transaction<'_>, sequence: i64, id: &str) -> crate::Result<bool> {
+    Ok(tx.execute(
+        "UPDATE catalog_generation SET acked=?1 WHERE committed=?1 AND committed_id=?2 AND acked<?1",
+        params![sequence, id],
+    )? != 0)
+}
+
+fn observation_disagrees(
+    conn: &Connection,
+    observed: &Observations,
+    after_sequence: Option<i64>,
+) -> crate::Result<bool> {
     if observed.kinds.is_empty() {
         return Ok(false);
     }
-    let mut statement = conn
-        .prepare("SELECT package,version,op_kinds FROM catalog_installs WHERE op_kinds != '[]'")?;
-    let mut rows = statement.query([])?;
+    let mut statement = conn.prepare(
+        "SELECT package,version,op_kinds FROM catalog_installs WHERE op_kinds != '[]'
+         AND (?1 IS NULL OR generation > ?1)",
+    )?;
+    let mut rows = statement.query([after_sequence])?;
     while let Some(row) = rows.next()? {
         let package: String = row.get(0)?;
         let kinds: String = row.get(2)?;

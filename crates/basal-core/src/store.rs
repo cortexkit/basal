@@ -148,6 +148,7 @@ pub struct Store {
     pub(crate) schedule_starts: crate::schedule::table::Starts,
     cut: AtomicBool,
     pub(crate) catalog_use_sender: AtomicBool,
+    pub(crate) held_catalog_evidence_epoch: std::sync::atomic::AtomicU64,
     store_id: String,
     restore: Mutex<CachedRestore>,
     pub(crate) restore_preparation: Mutex<()>,
@@ -268,6 +269,7 @@ impl Store {
             schedule_starts: Default::default(),
             cut: AtomicBool::new(false),
             catalog_use_sender: AtomicBool::new(false),
+            held_catalog_evidence_epoch: std::sync::atomic::AtomicU64::new(0),
             store_id: String::new(),
             restore: Mutex::new(CachedRestore::Pristine),
             restore_preparation: Mutex::new(()),
@@ -679,6 +681,7 @@ fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, CachedR
                     id = save_fresh_store_id(tx, Some(&id))?;
                     binding.initialize(tx, &id)?;
                 }
+                restore_at_rest::catalog::clear_confirmation_on_open(tx, &binding)?;
             }
             (id, CachedRestore::Held(Arc::new(binding.summary)))
         }

@@ -28,6 +28,8 @@ mod asks;
 mod copy_cards;
 #[path = "catalog_flow_view_tests.rs"]
 mod flow_view;
+#[path = "catalog_held_review_tests.rs"]
+mod held_review;
 #[path = "catalog_template_tests.rs"]
 mod templates;
 
@@ -256,6 +258,7 @@ struct Entorhinal {
     blob_failures: AtomicUsize,
     ack_failures: AtomicUsize,
     ack_replies: Mutex<BTreeMap<String, Result<Value, WireError>>>,
+    expected_pending_removals_at_ack: AtomicUsize,
     status_watch: Mutex<Option<StatusWatchPeer>>,
     /// Modules the daemon reports as turned off by the operator.
     modules_off: Mutex<BTreeSet<String>>,
@@ -335,7 +338,12 @@ impl Transport for Entorhinal {
                     params["generation"], committed,
                     "ack must follow its commit"
                 );
-                assert_eq!(pending, 0, "ack must follow the captured run removals");
+                assert_eq!(
+                    usize::try_from(pending).unwrap(),
+                    self.expected_pending_removals_at_ack
+                        .load(Ordering::Acquire),
+                    "unexpected pending run removals at acknowledgement"
+                );
                 if consume(&self.ack_failures) {
                     return Err(WireError::TimedOut("ack reply lost".into()));
                 }
@@ -412,7 +420,7 @@ impl Fixture {
     fn open_configured(
         db: &Path,
         catalog: Arc<dyn Catalog>,
-        entorhinal: Arc<Entorhinal>,
+        transport: Arc<dyn Transport>,
         consent: Arc<dyn basal_host::Consent>,
         host: Arc<dyn basal_host::Host>,
         start_workers: bool,
@@ -441,7 +449,7 @@ impl Fixture {
             },
             Hosts {
                 host,
-                transport: entorhinal,
+                transport,
                 catalog,
                 consent,
                 hooks,
@@ -498,6 +506,7 @@ impl Fixture {
             blob_failures: 0.into(),
             ack_failures: 0.into(),
             ack_replies: Mutex::default(),
+            expected_pending_removals_at_ack: 0.into(),
             status_watch: Mutex::default(),
             modules_off: Mutex::default(),
         });
