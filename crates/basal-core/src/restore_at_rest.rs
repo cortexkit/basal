@@ -52,6 +52,7 @@ use self::binding::Evidence;
 use crate::{CoreError, Result, Store};
 
 pub(crate) use binding::load_binding;
+pub use binding::released_receipt;
 pub(crate) use serving::validate_serving;
 pub use stopped::{Reminder, ReminderOutcome};
 
