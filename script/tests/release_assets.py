@@ -604,6 +604,10 @@ exec cat -- "$4"
         expected = {f"{binary}-{target}.zip{suffix}"
                     for binary in BINARIES for target in TARGETS for suffix in ("", ".sha256")}
         self.assertEqual({p.name for p in release.glob("*.zip*")}, expected)
+        self.assertEqual({p.name for p in release.iterdir()}, expected | {
+            "module-basal.md", "module-basal.md.sha256", "causes-basal.json", "causes-basal.json.sha256",
+            "release-manifest.json",
+        })
 
     def test_a_tag_publishes_a_finished_folder_only_whole_and_unchanged(self):
         self.make_inventory()
@@ -618,6 +622,9 @@ exec cat -- "$4"
                 ("extra.txt", b"", "unexpected \\['extra.txt'\\]"),
                 ("module-basal.md", b"another page", "differs from"),
                 ("module-basal.md.sha256", b"wrong", "checksum does not match the page"),
+                ("causes-basal.json", None, r"wrong asset inventory: missing \['causes-basal\.json'\]"),
+                ("causes-basal.json.sha256", None, r"wrong asset inventory: missing \['causes-basal\.json\.sha256'\]"),
+                ("causes-basal.json.sha256", b"wrong", "checksum does not match the cause list"),
                 ("release-manifest.json", b"{}", "isn't the manifest of"),
             ):
                 with self.subTest(name=name, removed=contents is None):
@@ -630,6 +637,17 @@ exec cat -- "$4"
             assets.check_release(check)
             with self.assertRaisesRegex(ValueError, "isn't the manifest of"):
                 assets.check_release(argparse.Namespace(directory=release, revision="b" * 40))
+
+    def test_a_tag_refuses_a_changed_cause_list_even_with_a_matching_checksum(self):
+        self.make_inventory()
+        release = self.root / "release"
+        with patch.dict(os.environ, {"BASAL_REQUIRES_CORE": "1.2.3"}):
+            self.assemble(release)
+            published = release / "causes-basal.json"
+            published.write_bytes(published.read_bytes() + b"\n")
+            published.with_suffix(".json.sha256").write_bytes(assets.checksum(published))
+            with self.assertRaisesRegex(ValueError, r"causes-basal\.json: differs from"):
+                assets.check_release(argparse.Namespace(directory=release, revision=REVISION))
 
     def test_a_tag_takes_the_one_manual_run_of_its_commit(self):
         def tested(*runs):
@@ -691,6 +709,16 @@ exec cat -- "$4"
         self.assertEqual(published.read_bytes(), page.read_bytes())
         digest = hashlib.sha256(page.read_bytes()).hexdigest()
         self.assertEqual((output / "module-basal.md.sha256").read_text(), f"{digest}  module-basal.md\n")
+
+    def test_assembly_publishes_the_exact_cause_list_with_a_checksum_sidecar(self):
+        self.make_inventory()
+        output = self.root / "release"
+        with patch.dict(os.environ, {"BASAL_REQUIRES_CORE": "1.2.3"}):
+            self.assemble(output)
+        source = (CHECKOUT / "crates/basal-module/causes-basal.json").read_bytes()
+        self.assertEqual((output / "causes-basal.json").read_bytes(), source)
+        digest = hashlib.sha256(source).hexdigest()
+        self.assertEqual((output / "causes-basal.json.sha256").read_bytes(), f"{digest}  causes-basal.json\n".encode())
 
     def test_assembly_refuses_a_corrupt_windows_archive(self):
         self.make_inventory()
