@@ -78,6 +78,9 @@ fn run(req: ActivationRequest) -> Report {
                             }).to_string()).unwrap())
                             }
                         }
+                        CallKind::Tool { name } if name == "reject" => {
+                            (Settlement::Rejected, call.args.clone())
+                        }
                         _ => (Settlement::Fulfilled, call.args.clone()),
                     };
                 worker
@@ -110,6 +113,54 @@ fn value(report: &Report) -> Value {
         ActivationResult::Completed { value } => serde_json::from_str(value.as_str()).unwrap(),
         other => panic!("expected completion: {other:?}"),
     }
+}
+
+#[test]
+fn script_refusal_hides_translation_causes() {
+    let mut req = request(
+        r#"
+        const failures = [
+            { detail: { consent: 'approved', causes: ['translation note'], nested: { causes: [1] } },
+              causes: 'top-level data' },
+            { detail: { causes: null } },
+            { detail: {} },
+            { detail: 'keep me' },
+            { detail: null },
+            { detail: [] },
+            {},
+        ];
+        const observed = [];
+        for (const data of failures) {
+            try {
+                await tools.reject(data);
+                observed.push('fulfilled');
+            } catch (e) {
+                observed.push([e.detail, e.data, Object.hasOwn(e.data, 'detail'),
+                    e.detail === e.data.detail]);
+            }
+        }
+        return { observed, success: await tools.echo({ detail: { causes: ['ordinary value'] } }) };
+        "#,
+    );
+    req.tools.push("reject".into());
+    let result = value(&run(req));
+    let mixed = json!({"consent": "approved", "nested": {"causes": [1]}});
+    assert_eq!(
+        result["observed"],
+        json!([
+            [mixed, {"detail": mixed, "causes": "top-level data"}, true, true],
+            [null, {}, false, true],
+            [{}, {"detail": {}}, true, true],
+            ["keep me", {"detail": "keep me"}, true, true],
+            [null, {"detail": null}, true, true],
+            [[], {"detail": []}, true, true],
+            [null, {}, false, true],
+        ])
+    );
+    assert_eq!(
+        result["success"],
+        json!({"detail": {"causes": ["ordinary value"]}})
+    );
 }
 
 #[test]
