@@ -158,6 +158,41 @@ fn ongoing_handler_requires_advertisement_only_to_start_without_end() {
 }
 
 #[test]
+fn registry_outage_explains_what_to_retry_without_creating_a_copy() {
+    let dir = basal_testkit::harness::scratch("template-registry-retry");
+    let catalog = Arc::new(MockCatalog::standard());
+    let module = start_with_catalog(
+        &dir,
+        Arc::new(Coordination(Mutex::new(Some(true)))),
+        Clock::manual(NOW),
+        catalog.clone(),
+    );
+    register(&module, "watch", "1d", 2);
+    let context = head_context();
+    let attempt = |key| {
+        let mut args = request("watch", "retry");
+        args["expires_in"] = json!("1h");
+        module.flow_tool(&context, &tool_request(args, key))
+    };
+    catalog.fail_agent_registry(Some(WireError::TimedOut("agent.list".into())));
+    let error = attempt("first").unwrap_err();
+    assert_eq!(error.code, "agent_registry_unavailable");
+    assert_eq!(error.detail, Some(json!({"retryable":true})));
+    assert!(
+        error.message.contains("didn't create or change"),
+        "{error:?}"
+    );
+    assert!(error.message.contains("Try again in a few seconds"));
+    catalog.fail_agent_registry(None);
+    assert_eq!(attempt("first").unwrap_err().message, error.message);
+    assert_eq!(instance_count(&module), 0);
+    assert_eq!(attempt("new").unwrap()["structuredContent"]["new"], true);
+    assert_eq!(instance_count(&module), 1);
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn ongoing_tool_records_success_and_refusal_without_reexecuting_either() {
     let dir = basal_testkit::harness::scratch("ongoing-tool-ledger");
     let clock = Clock::manual(NOW);
