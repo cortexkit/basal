@@ -172,6 +172,36 @@ fn advertised_consent_provider_receives_the_request() {
 }
 
 #[test]
+fn restored_decision_request_changes_only_its_binding_and_counts_it_in_the_envelope() {
+    let path = DecisionPath::Consent("cingulate".into());
+    let transport = RecordingTransport::new(json!({"modules":[]}));
+    let pristine = CingulateConsent::new(Arc::new(transport.clone()));
+    let restored = CingulateConsent::new(Arc::new(transport.clone()));
+    let store_id = "0123456789abcdef";
+    restored.bind_restore_store(Some(store_id)).unwrap();
+    assert!(restored.bind_restore_store(None).is_err());
+    let mut card = grant_card();
+    pristine.raise_decision_on(&path, &card).unwrap();
+    restored.raise_decision_on(&path, &card).unwrap();
+    let calls = transport.calls();
+    assert!(calls[0].2.get("binding").is_none());
+    assert_eq!(calls[0].2["dedup_key"], "grant-loss");
+    let mut expected = calls[0].2.clone();
+    expected["binding"] = json!({"restore_store":store_id});
+    assert_eq!(calls[1].2, expected);
+
+    let pristine_size =
+        serde_json::to_vec(&json!({"method":"consent.request","params":calls[0].2}))
+            .unwrap()
+            .len();
+    card.prompt.push_str(&"x".repeat(1_310_720 - pristine_size));
+    pristine.raise_decision_on(&path, &card).unwrap();
+    let error = restored.raise_decision_on(&path, &card).unwrap_err();
+    assert!(matches!(error, ConsentError::Refused(message) if message.contains("envelope limit")));
+    assert_eq!(transport.calls().len(), 3);
+}
+
+#[test]
 fn decision_request_includes_no_answer_only_when_cingulate_advertises_it() {
     let text = "Checking continues in the background.";
     let mut card = grant_card();

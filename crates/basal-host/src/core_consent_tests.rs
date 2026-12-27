@@ -15,6 +15,7 @@ pub(super) struct Waiting {
 struct Wire {
     calls: Arc<Mutex<Vec<&'static str>>>,
     page: Mutex<Value>,
+    lost_request: Mutex<Option<Value>>,
     fail_ack: AtomicBool,
     modules: Mutex<Option<Value>>,
     changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -49,12 +50,16 @@ impl Transport for Wire {
     fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
         panic!("unexpected tool")
     }
-    fn management(&self, module: &str, op: &str, _: Value) -> Result<Value, WireError> {
+    fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
         assert_eq!(
             module, "cingulate",
             "answers are read from the card's provider"
         );
         match op {
+            "consent.request" => {
+                *self.lost_request.lock().unwrap() = Some(params);
+                Err(WireError::Unknown("accepted but reply lost".into()))
+            }
             "consent.answers" => {
                 self.calls.lock().unwrap().push("answers");
                 Ok(self.page.lock().unwrap().clone())
@@ -134,6 +139,169 @@ fn setup(open: bool, answered: bool) -> (Arc<Wire>, Arc<Sink>, mpsc::Receiver<()
         inventory: tx,
     });
     (wire, sink, rx)
+}
+
+#[derive(Default)]
+struct RestoreSink {
+    calls: Mutex<Vec<(String, String)>>,
+    cursor: Mutex<i64>,
+    acked: Mutex<i64>,
+}
+
+impl DecisionSink for RestoreSink {
+    fn decision_paths(&self) -> Result<Vec<DecisionPath>, crate::SinkError> {
+        Ok(vec![cingulate()])
+    }
+
+    fn has_open_cards_on(&self, _: &DecisionPath) -> Result<bool, crate::SinkError> {
+        Ok(true)
+    }
+
+    fn decide(&self, _: &crate::DecisionEvent) -> Result<(), crate::SinkError> {
+        panic!("the feed must use the provider's recorded answer")
+    }
+
+    fn answer_install_on(
+        &self,
+        path: &DecisionPath,
+        answer: &InstallAnswer,
+    ) -> Result<bool, crate::SinkError> {
+        assert_eq!(*path, cingulate());
+        assert_eq!(answer.dedup_key.as_deref(), Some("unchanged-key"));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("install".into(), answer.elicitation_id.clone()));
+        Ok(true)
+    }
+
+    fn answer_on(
+        &self,
+        path: &DecisionPath,
+        answer: &DecisionAnswer,
+    ) -> Result<(), crate::SinkError> {
+        assert_eq!(*path, cingulate());
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("decision".into(), answer.elicitation_id.clone()));
+        Ok(())
+    }
+
+    fn expire_record_on(&self, path: &DecisionPath, id: &str) -> Result<bool, crate::SinkError> {
+        assert_eq!(*path, cingulate());
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("expire".into(), id.into()));
+        Ok(true)
+    }
+
+    fn save_answer_page(
+        &self,
+        _: &DecisionPath,
+        cursor: i64,
+        finding: Option<&str>,
+    ) -> Result<(), crate::SinkError> {
+        assert_eq!(finding, None);
+        *self.cursor.lock().unwrap() = cursor;
+        Ok(())
+    }
+
+    fn answer_acked(&self, _: &DecisionPath, cursor: i64) -> Result<(), crate::SinkError> {
+        assert_eq!(*self.cursor.lock().unwrap(), cursor);
+        *self.acked.lock().unwrap() = cursor;
+        Ok(())
+    }
+}
+
+#[test]
+fn restored_answer_page_skips_foreign_records_even_after_a_lost_filing_reply() {
+    let wire = Arc::new(Wire::default());
+    let consent = CoreConsent::new(wire.clone());
+    let store_id = "0123456789abcdef";
+    consent.bind_restore_store(Some(store_id)).unwrap();
+    let sink = Arc::new(RestoreSink::default());
+    consent.attach(sink.clone());
+
+    let request = json!({
+        "kind":"flow_install","dedup_key":"unchanged-key",
+        "flow_install":{"flow_id":"flow","version":1,"code_hash":"ab".repeat(32)},
+        "binding":{"attempt":1,"restore_store":store_id}
+    });
+    let card = InstallCard {
+        card_id: "local".into(),
+        flow_id: "flow".into(),
+        version: 1,
+        fields: json!({}),
+    };
+    assert!(matches!(
+        consent.file_install("cingulate", &request, &card),
+        Err(WireError::Unknown(_))
+    ));
+    let mut current = wire.lost_request.lock().unwrap().take().unwrap();
+    current["elicitation_id"] = json!("current-install");
+    current["state"] = json!("answered");
+    current["answered_choice_id"] = json!("approve");
+
+    // The old answer has the same dedup key and complete body as the send
+    // that lost its reply; its provider id alone cannot distinguish the two.
+    let mut old = current.clone();
+    old["elicitation_id"] = json!("old-install");
+    old["binding"]["restore_store"] = json!("fedcba9876543210");
+    let mut unmarked = current.clone();
+    unmarked["binding"]
+        .as_object_mut()
+        .unwrap()
+        .remove("restore_store");
+    let mut null_mark = current.clone();
+    null_mark["binding"]["restore_store"] = Value::Null;
+
+    let decision = json!({"elicitation_id":"current-decision","state":"answered",
+        "answered_choice_id":"reenable","flow_decision":{"decision":"reenable","flow_id":"flow","version":1},
+        "binding":{"restore_store":store_id}});
+    let mut non_string = decision.clone();
+    non_string["binding"]["restore_store"] = json!(17);
+    let tombstone = json!({"elicitation_id":"retained","state":"expired","settled_at":10});
+    let mut not_a_tombstone = tombstone.clone();
+    not_a_tombstone["elicitation_id"] = json!("current-decision");
+    not_a_tombstone["dedup_key"] = json!("stale-decision-key");
+
+    *wire.page.lock().unwrap() = json!({"cursor":8,"records":[
+        old, unmarked, null_mark, non_string, not_a_tombstone, tombstone, current, decision
+    ]});
+    consent.poll_once().unwrap();
+    assert_eq!(
+        *sink.calls.lock().unwrap(),
+        [
+            ("expire".into(), "retained".into()),
+            ("install".into(), "current-install".into()),
+            ("decision".into(), "current-decision".into()),
+        ]
+    );
+    assert_eq!(*sink.acked.lock().unwrap(), 8);
+    assert_eq!(*wire.calls.lock().unwrap(), ["answers", "ack"]);
+}
+
+#[test]
+fn pristine_answer_page_accepts_only_absent_restore_marks() {
+    let wire = Arc::new(Wire::default());
+    let consent = CoreConsent::new(wire.clone());
+    let sink = Arc::new(RestoreSink::default());
+    consent.attach(sink.clone());
+    let legacy = json!({"elicitation_id":"legacy","state":"answered","answered_choice_id":"reenable",
+        "flow_decision":{"decision":"reenable","flow_id":"flow","version":1}});
+    let mut marked = legacy.clone();
+    marked["binding"] = json!({"restore_store":"0123456789abcdef"});
+    let mut null_mark = legacy.clone();
+    null_mark["binding"] = json!({"restore_store":null});
+    *wire.page.lock().unwrap() = json!({"cursor":3,"records":[marked, null_mark, legacy]});
+    consent.poll_once().unwrap();
+    assert_eq!(
+        *sink.calls.lock().unwrap(),
+        [("decision".into(), "legacy".into())]
+    );
+    assert_eq!(*sink.acked.lock().unwrap(), 3);
 }
 
 #[test]

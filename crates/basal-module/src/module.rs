@@ -259,6 +259,13 @@ impl Module {
             hooks,
         } = prepared;
         hosts.hooks = hooks;
+        if recovered.is_some() {
+            let store_id = store.consent_restore_store().map_err(|e| e.to_string())?;
+            hosts
+                .consent
+                .bind_restore_store(store_id)
+                .map_err(|e| format!("binding consent to the store: {e}"))?;
+        }
         let runtime_config = Config {
             auto_resume: false,
             ..config.runtime
