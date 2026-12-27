@@ -20,7 +20,7 @@ struct Token {
 // delimiters the same way single-quoted strings do.
 fn lex(source: &str, cursor: &mut usize, end: Option<u8>, javascript: bool) -> Vec<Token> {
     let bytes = source.as_bytes();
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
     while *cursor < bytes.len() {
         let at = *cursor;
         let rest = &source[at..];
@@ -85,6 +85,37 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>, javascript: bool) -> V
             token.text = source[start..start + length].to_owned();
             token.string = true;
             *cursor = start + length + closing.len();
+        } else if javascript
+            && byte == b'/'
+            && tokens.last().is_none_or(|last| {
+                !last.string
+                    && matches!(
+                        last.text.as_str(),
+                        "=" | "," | ":" | "!" | "&" | "|" | "return"
+                    )
+            })
+        {
+            // A quote in a pattern such as /"/ is not a string opener. Only
+            // recognize a pattern where an expression can start, not after a
+            // value: division must not hide SQL in the next operand.
+            *cursor += 1;
+            let mut in_class = false;
+            loop {
+                let ch = source[*cursor..]
+                    .chars()
+                    .next()
+                    .expect("regular expression end");
+                *cursor += ch.len_utf8();
+                match ch {
+                    '\\' => *cursor += source[*cursor..].chars().next().unwrap().len_utf8(),
+                    '[' => in_class = true,
+                    ']' => in_class = false,
+                    '/' if !in_class => break,
+                    '\n' | '\r' => panic!("unterminated JavaScript regular expression"),
+                    _ => {}
+                }
+            }
+            token.text = source[at..*cursor].to_owned();
         } else if javascript && byte == b'`' {
             // JavaScript template literals hold text where quotes, comments
             // and brackets carry no code meaning; only an escape, the closing
@@ -111,7 +142,7 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>, javascript: bool) -> V
                         *cursor += 1;
                         break;
                     }
-                    b'\\' => push_escape(source, bytes, cursor, &mut literal),
+                    b'\\' => push_escape(source, bytes, cursor, &mut literal, javascript),
                     b'$' if bytes.get(*cursor + 1) == Some(&b'{') => {
                         if !literal.is_empty() {
                             token.inner.push(Token {
@@ -140,7 +171,7 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>, javascript: bool) -> V
             *cursor += 1;
             while bytes.get(*cursor).is_some_and(|b| *b != quote) {
                 if bytes[*cursor] == b'\\' {
-                    push_escape(source, bytes, cursor, &mut token.text);
+                    push_escape(source, bytes, cursor, &mut token.text, javascript);
                 } else {
                     let character = source[*cursor..].chars().next().unwrap();
                     token.text.push(character);
@@ -170,7 +201,13 @@ fn lex(source: &str, cursor: &mut usize, end: Option<u8>, javascript: bool) -> V
     tokens
 }
 
-fn push_escape(source: &str, bytes: &[u8], cursor: &mut usize, text: &mut String) {
+fn push_escape(
+    source: &str,
+    bytes: &[u8],
+    cursor: &mut usize,
+    text: &mut String,
+    javascript: bool,
+) {
     *cursor += 1;
     let escaped = bytes[*cursor];
     *cursor += 1;
@@ -179,6 +216,9 @@ fn push_escape(source: &str, bytes: &[u8], cursor: &mut usize, text: &mut String
             let start = *cursor;
             let digits = if escaped == b'x' {
                 *cursor += 2;
+                &source[start..*cursor]
+            } else if javascript && bytes[start] != b'{' {
+                *cursor += 4;
                 &source[start..*cursor]
             } else {
                 assert_eq!(bytes[*cursor], b'{');
@@ -976,6 +1016,33 @@ fn included_javascript_single_quotes_hide_delimiters_but_not_sql() {
     assert_eq!(dropped.violations.len(), 1, "{dropped:?}");
     assert!(
         dropped.violations[0].contains("prelude.js:4: SQL references dropped table or view runs")
+    );
+}
+
+#[test]
+fn included_javascript_patterns_and_unicode_escapes_do_not_hide_sql() {
+    let fixture = Fixture::new(&[
+        (
+            "basal-worker/src/lib.rs",
+            r#"const JS: &str = include_str!("prelude.js");"#,
+        ),
+        (
+            "basal-worker/src/prelude.js",
+            r#"
+            text.replace(/</g, '\u2039').replace(/"/g, "'");
+            const pattern = /[/'"]\//;
+            const ratio = amount / query('SELECT * FROM \u006bv') / 2;
+            if (!/^[\u0000-\u007f]+$/.test(text)) query(`SELECT * FROM r\u0075ns`);
+        "#,
+        ),
+    ]);
+    let kv = scan(&fixture.0);
+    assert_eq!(kv.violations.len(), 1, "{kv:?}");
+    assert!(kv.violations[0].contains("prelude.js:4: kv SQL outside"));
+    let dropped = scan_runtime(&fixture.0);
+    assert_eq!(dropped.violations.len(), 1, "{dropped:?}");
+    assert!(
+        dropped.violations[0].contains("prelude.js:5: SQL references dropped table or view runs")
     );
 }
 
