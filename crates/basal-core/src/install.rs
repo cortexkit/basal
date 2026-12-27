@@ -285,7 +285,17 @@ impl std::fmt::Display for InstallError {
                 f,
                 "The manifest's ops must list {module}.{op}, which reads the event's body"
             )?,
-            Self::UnknownOp { module, op } => write!(f, "{module} has no op {op}")?,
+            Self::UnknownOp { module, op } => {
+                write!(f, "{module} does not offer {op} to automations")?;
+                // The automation list omits plugin tools that need approval,
+                // so their absence does not mean the name is wrong.
+                if module == "plexus" {
+                    write!(
+                        f,
+                        ". Automations cannot ask for approval during a run, so they can use only plugin tools marked read-only"
+                    )?;
+                }
+            }
             Self::PluginNeedsFonso { module, op } => write!(
                 f,
                 "{module}.{op} is a plugin tool, which only a flow of one Fonso can use"

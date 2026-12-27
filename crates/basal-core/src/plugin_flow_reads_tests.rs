@@ -157,6 +157,27 @@ fn an_undeclared_op_no_plugin_row_lists_stays_unknown() {
 }
 
 #[test]
+fn a_missing_plugin_tool_might_still_be_available_in_chat() {
+    let op = "local_clock_time";
+    let Err(error) = install(
+        &manifest(op, None),
+        "ALF",
+        &catalog(),
+        false,
+        &mut Default::default(),
+    ) else {
+        panic!("a tool absent from the automation list must be refused");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("does not offer local_clock_time to automations"),
+        "{message}"
+    );
+    assert!(message.contains("marked read-only"), "{message}");
+    assert!(message.contains("UnknownOp"), "{message}");
+}
+
+#[test]
 fn a_flow_owned_by_no_single_fonso_cannot_use_plugins() {
     let refusals = [
         ("operator", None),
