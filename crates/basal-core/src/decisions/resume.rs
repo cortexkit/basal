@@ -113,15 +113,24 @@ impl Runtime {
     }
 }
 
+fn open_question(conn: &Connection, flow: &str) -> Result<Option<DecisionRecord>> {
+    super::first(
+        conn,
+        "WHERE kind='reenable' AND flow_id=?1 AND state='open' ORDER BY instance DESC",
+        [flow],
+    )
+}
+
+pub(crate) fn awaiting_resume(conn: &Connection, flow: &str) -> Result<bool> {
+    Ok(open_question(conn, flow)?
+        .is_some_and(|card| matches!(card.context(), Ok(DecisionContext::ResumeRemoved { .. }))))
+}
+
 /// The request is part of the same commit as the pause. A retry of the same
 /// instance must not ask again after a decline. If the end date or version
 /// changes while the question is open, only the new question can resume it.
 pub(crate) fn request(tx: &Transaction<'_>, flow: &str, now: i64, new_request: bool) -> Result<()> {
-    let open = super::first(
-        tx,
-        "WHERE kind='reenable' AND flow_id=?1 AND state='open' ORDER BY instance DESC",
-        [flow],
-    )?;
+    let open = open_question(tx, flow)?;
     let mut replace = false;
     if let Some(card) = open {
         if matches!(card.context(), Ok(DecisionContext::ResumeRemoved { .. })) {
