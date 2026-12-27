@@ -27,6 +27,15 @@ pub(super) async fn undo_with(
     call: &Call,
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
 ) -> Result<UndoOutcome, RestoreError> {
+    undo_observed(locked, call, read, &mut disk::unobserved).await
+}
+
+pub(super) async fn undo_observed(
+    locked: &LockedStep,
+    call: &Call,
+    read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+    observer: &mut impl disk::Observe,
+) -> Result<UndoOutcome, RestoreError> {
     let step = locked.checked_step();
     let undo = step.undo_folder().ok_or_else(swap_unknown)?;
     if step.phase() != Phase::Undo
@@ -97,7 +106,7 @@ pub(super) async fn undo_with(
             return Err(swap_unknown());
         }
         // The last publication may have stopped after rename but before sync.
-        disk::sync_parent(&undo.join(UNDONE)).map_err(|_| swap_failed())?;
+        disk::sync_parent(&undo.join(UNDONE), observer).map_err(|_| swap_failed())?;
         return Ok(outcome);
     }
 
@@ -107,20 +116,20 @@ pub(super) async fn undo_with(
         .await
         .map_err(|_| swap_unknown())?;
     if !entries.undoing {
-        publish_proof(undo, UNDOING, &receipt_bytes)?;
+        publish_proof(undo, UNDOING, &receipt_bytes, observer)?;
     }
     // An observed rename does not prove its parent syncs ran. Stabilize the
     // layout before using it, including an undoing receipt visible on retry.
     // Each subsequent directory move also syncs both parents.
-    disk::sync_parent(&undo.join(INTENT)).map_err(|_| swap_failed())?;
-    disk::sync_parent(data).map_err(|_| swap_failed())?;
+    disk::sync_parent(&undo.join(INTENT), observer).map_err(|_| swap_failed())?;
+    disk::sync_parent(data, observer).map_err(|_| swap_failed())?;
     if progress.take {
-        disk::move_directory(data, &undo.join(TAKEN_BACK)).map_err(|_| swap_failed())?;
+        disk::move_directory(data, &undo.join(TAKEN_BACK), observer).map_err(|_| swap_failed())?;
     }
     if progress.return_original {
-        disk::move_directory(&undo.join(ORIGINAL), data).map_err(|_| swap_failed())?;
+        disk::move_directory(&undo.join(ORIGINAL), data, observer).map_err(|_| swap_failed())?;
     }
-    publish_proof(undo, UNDONE, &done_bytes)?;
+    publish_proof(undo, UNDONE, &done_bytes, observer)?;
     Ok(outcome)
 }
 
@@ -371,7 +380,12 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, RestoreErro
     serde_json::from_slice(bytes).map_err(|_| swap_unknown())
 }
 
-fn publish_proof(undo: &Path, name: &str, bytes: &[u8]) -> Result<(), RestoreError> {
+fn publish_proof(
+    undo: &Path,
+    name: &str,
+    bytes: &[u8],
+    observer: &mut impl disk::Observe,
+) -> Result<(), RestoreError> {
     for attempt in 0..=u64::MAX {
         let (temporary, file) = match create_record_temporary(undo, name, attempt) {
             Ok(pair) => pair,
@@ -380,8 +394,8 @@ fn publish_proof(undo: &Path, name: &str, bytes: &[u8]) -> Result<(), RestoreErr
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(_) => return Err(swap_failed()),
         };
-        sync_record_temporary(file, bytes).map_err(|_| swap_failed())?;
-        return disk::publish(&temporary, &undo.join(name)).map_err(|_| swap_failed());
+        sync_record_temporary(file, &temporary, bytes, observer).map_err(|_| swap_failed())?;
+        return disk::publish(&temporary, &undo.join(name), observer).map_err(|_| swap_failed());
     }
     Err(swap_failed())
 }

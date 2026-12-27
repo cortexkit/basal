@@ -4,6 +4,41 @@ use std::path::{Path, PathBuf};
 
 use super::is_link_or_reparse;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum Operation {
+    Rename,
+    SyncFile,
+    SyncParent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum Edge {
+    Before,
+    After,
+}
+
+pub(super) trait Observe: FnMut(Operation, Edge, &Path) -> io::Result<()> {}
+impl<F: FnMut(Operation, Edge, &Path) -> io::Result<()>> Observe for F {}
+
+// The command entry points use a no-op; tests can stop at an exact boundary
+// while still running the same filesystem operations and error paths.
+pub(super) fn unobserved(_: Operation, _: Edge, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+pub(super) fn observe(
+    observer: &mut impl Observe,
+    operation: Operation,
+    path: &Path,
+    action: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    observer(operation, Edge::Before, path)?;
+    action()?;
+    observer(operation, Edge::After, path)
+}
+
 fn leaf_path(path: &Path) -> io::Result<PathBuf> {
     // A trailing separator can hide a directory symlink from a no-follow stat.
     path.parent()
@@ -48,31 +83,37 @@ pub(super) fn check_private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn move_directory(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn move_directory(
+    from: &Path,
+    to: &Path,
+    observer: &mut impl Observe,
+) -> io::Result<()> {
     let from = leaf_path(from)?;
     let to = leaf_path(to)?;
     directory_metadata(&from)?;
-    publish(&from, &to)
+    publish(&from, &to, observer)
 }
 
-pub(super) fn publish(from: &Path, to: &Path) -> io::Result<()> {
-    rename_to_empty_name(from, to)?;
+pub(super) fn publish(from: &Path, to: &Path, observer: &mut impl Observe) -> io::Result<()> {
+    observe(observer, Operation::Rename, to, || {
+        rename_to_empty_name(from, to)
+    })?;
     // Sync the new name before the disappearance of the old one. A record is
     // published within one directory, which needs only one sync.
-    sync_parent(to)?;
+    sync_parent(to, observer)?;
     if from.parent() != to.parent() {
-        sync_parent(from)?;
+        sync_parent(from, observer)?;
     }
     Ok(())
 }
 
-pub(super) fn sync_parent(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    File::open(path.parent().ok_or(ErrorKind::InvalidInput)?)?.sync_all()?;
-    // MoveFileExW supplies the write-through guarantee on Windows.
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+pub(super) fn sync_parent(path: &Path, observer: &mut impl Observe) -> io::Result<()> {
+    observe(observer, Operation::SyncParent, path, || {
+        #[cfg(unix)]
+        File::open(path.parent().ok_or(ErrorKind::InvalidInput)?)?.sync_all()?;
+        // MoveFileExW supplies the write-through guarantee on Windows.
+        Ok(())
+    })
 }
 
 #[cfg(unix)]

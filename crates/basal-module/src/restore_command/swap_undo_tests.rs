@@ -5,7 +5,7 @@ const UNDOING: &str = "undoing";
 const UNDONE: &str = "undone";
 const TAKEN_BACK: &str = "taken-back";
 
-fn undo_reply(run: &RunFixture) -> (Call, Value) {
+pub(super) fn undo_reply(run: &RunFixture) -> (Call, Value) {
     let call = run_call(Phase::Undo, &run.handoff, &run.undo);
     let mut reply = run.reply.clone();
     let step = reply["step"].as_object_mut().unwrap();
@@ -15,13 +15,13 @@ fn undo_reply(run: &RunFixture) -> (Call, Value) {
     (call, reply)
 }
 
-async fn hold_undo(call: &Call, reply: &Value) -> LockedStep {
+pub(super) async fn hold_undo(call: &Call, reply: &Value) -> LockedStep {
     LockedStep::acquire_with(call, async |call| check_step(call, reply.clone()))
         .await
         .unwrap()
 }
 
-async fn run_undo(run: &RunFixture) -> Result<UndoOutcome, RestoreError> {
+pub(super) async fn run_undo(run: &RunFixture) -> Result<UndoOutcome, RestoreError> {
     let (call, reply) = undo_reply(run);
     let held = hold_undo(&call, &reply).await;
     undo_with(&held, &call, &async |call| {
@@ -31,7 +31,7 @@ async fn run_undo(run: &RunFixture) -> Result<UndoOutcome, RestoreError> {
     .await
 }
 
-fn optional_tree(path: &Path) -> Option<Tree> {
+pub(super) fn optional_tree(path: &Path) -> Option<Tree> {
     path.exists().then(|| snapshot(path))
 }
 
