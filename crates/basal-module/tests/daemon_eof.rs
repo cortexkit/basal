@@ -105,7 +105,7 @@ fn supervised_binary_exits_cleanly_after_daemon_eof() {
                 storage_namespace: "core".into(),
                 isolation: cortexkit_store_types::Isolation::Module,
                 backend: cortexkit_store_types::StorageBackend::Sqlite {
-                    path: dir.0.join("store.db").to_string_lossy().into_owned(),
+                    path: dir.0.join("data/store.db").to_string_lossy().into_owned(),
                 },
             };
             write_frame(
@@ -341,9 +341,11 @@ fn daemon_eof_waits_for_a_store_transaction_to_commit() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let store =
-        basal_core::Store::open(dir.0.join("store.db"), basal_core::Durability::throwaway())
-            .expect("shutdown released the writer lease");
+    let store = basal_core::Store::open(
+        dir.0.join("data/store.db"),
+        basal_core::Durability::throwaway(),
+    )
+    .expect("shutdown released the writer lease");
     let value: i64 = store
         .read(|conn| Ok(conn.query_row("SELECT value FROM eof_commit", [], |row| row.get(0))?))
         .unwrap();
@@ -410,7 +412,7 @@ fn startup_transaction_child() {
             let storage = cortexkit_store_types::StorageDescriptor {
                 module_id:"basal".into(), storage_namespace:"core".into(),
                 isolation:cortexkit_store_types::Isolation::Module,
-                backend:cortexkit_store_types::StorageBackend::Sqlite { path:root.join("store.db").to_string_lossy().into_owned() },
+                backend:cortexkit_store_types::StorageBackend::Sqlite { path:root.join("data/store.db").to_string_lossy().into_owned() },
             };
             write_frame(&mut stream, &frame(FrameType::HelloAck, hello.header.corr, json!({
                 "negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":[], "storage":storage

@@ -526,6 +526,8 @@ impl Harness for Subject {
         self.join_stopped().await;
         std::fs::create_dir_all(state_root).unwrap();
         let root = state_root.to_path_buf();
+        // Keep the data directory's sibling restore lock inside the fixture.
+        let db_file = root.join("data/basal.db");
         let core = Arc::new(MockCore {
             clock: self
                 .clock
@@ -622,7 +624,7 @@ impl Harness for Subject {
             storage_namespace: "core".into(),
             isolation: cortexkit_store_types::Isolation::Module,
             backend: cortexkit_store_types::StorageBackend::Sqlite {
-                path: root.join("basal.db").to_string_lossy().into_owned(),
+                path: db_file.to_string_lossy().into_owned(),
             },
         };
         write_frame(&mut stream,&frame(FrameType::HelloAck,0,hello.header.corr,json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION,"subc_ops":[],"subc_capabilities":[],"storage":storage}))).await.unwrap();
@@ -649,7 +651,7 @@ impl Harness for Subject {
                 channel: AtomicU16::new(1),
             }),
             core,
-            db_file: root.join("basal.db"),
+            db_file,
             previous_stop_fixture: Mutex::default(),
             stop_fixture_sequence: AtomicU64::default(),
             provider: Some(provider),

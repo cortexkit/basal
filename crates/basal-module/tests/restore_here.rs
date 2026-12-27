@@ -778,7 +778,7 @@ async fn wire_replies_are_bare_objects_and_route_stamps_gate_access() {
 
     let slot_for_daemon = store_slot.clone();
     let calls_for_daemon = transport_calls.clone();
-    let store_db_for_daemon = dir.join("store.db");
+    let store_db_for_daemon = dir.join("data/store.db");
     let daemon = tokio::spawn(async move {
         tokio::time::timeout(Duration::from_secs(45), async move {
             let (mut stream, _) = listener.accept().await.unwrap();

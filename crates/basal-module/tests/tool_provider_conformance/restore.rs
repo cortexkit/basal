@@ -249,7 +249,8 @@ async fn clean_stop(subject: &Subject, mut live: Live) {
 async fn real_starts_quarantine_the_backup_and_only_unmarked_start_recovers() {
     for (held, empty) in [(true, false), (true, true), (false, false)] {
         let root = common::scratch("restore-start-stop");
-        let store = staged_backup(&root);
+        let data = root.join("data");
+        let store = staged_backup(&data);
         if !empty {
             seed_flow_work(&store);
             seed_program_work(&store);
@@ -317,7 +318,7 @@ async fn real_starts_quarantine_the_backup_and_only_unmarked_start_recovers() {
                 .await;
             }
             clean_stop(&subject, live).await;
-            let inspection = offline(&root);
+            let inspection = offline(&data);
             if held {
                 assert_eq!(
                     inspection
@@ -342,9 +343,9 @@ async fn real_starts_quarantine_the_backup_and_only_unmarked_start_recovers() {
                         .all(|(module, op, _)| (module.as_str(), op.as_str())
                             == ("ckbus", "ckbus.credential"))
                 );
-                assert!(!root.join("run-log").exists());
+                assert!(!data.join("run-log").exists());
             } else {
-                assert!(root.join("run-log").is_dir());
+                assert!(data.join("run-log").is_dir());
                 let recovered = inspection.read(|c| Ok(rows(c,
                     "SELECT state,history_lost FROM flows JOIN live_runs USING(flow_id) WHERE run_id='copied-flow-run'"))).unwrap();
                 assert_eq!(
@@ -483,7 +484,8 @@ async fn served_new_programs_remain_local_until_a_different_restore() {
     use cortexkit_role_tool_provider::stop_session::StopSessionArguments;
 
     let root = common::scratch("restore-chain");
-    let store = staged_backup(&root);
+    let data = root.join("data");
+    let store = staged_backup(&data);
     seed_program_work(&store);
     let r1 = restore_at_rest::prepare(&store, R1).unwrap();
     let original_id = store.store_id().to_owned();
@@ -617,7 +619,7 @@ async fn served_new_programs_remain_local_until_a_different_restore() {
             .any(|(_, op, body)| op == "codemode.run_scope.close" && body["run_id"] == local_id)
     );
 
-    let store = offline(&root);
+    let store = offline(&data);
     let wake = u64::try_from(
         store
             .read(|c| {
@@ -632,7 +634,7 @@ async fn served_new_programs_remain_local_until_a_different_restore() {
     )
     .unwrap();
     assert!(wake > r1.old_rows_through.outbox);
-    let observer = Connection::open(root.join("basal.db")).unwrap();
+    let observer = Connection::open(data.join("basal.db")).unwrap();
     let data_version = || {
         observer
             .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
@@ -715,6 +717,6 @@ async fn served_new_programs_remain_local_until_a_different_restore() {
         drop(route);
         clean_stop(&subject, live).await;
     }
-    assert!(!root.join("run-log").exists());
+    assert!(!data.join("run-log").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
