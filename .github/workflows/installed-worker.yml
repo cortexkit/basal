@@ -8,8 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-11-arm]
-        trial: [1, 2]
+        os: [windows-11-arm, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -20,8 +19,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = Join-Path $env:RUNNER_TEMP 'install.ps1'
-          Invoke-WebRequest 'https://cortexkit.io/install.ps1' -UseBasicParsing -OutFile $installer
-          if ((Get-FileHash $installer).Hash -ne '29f183b114f9fd397ead72b69b55990d94962ccc8531feb5dceb19982090f009') { throw 'Installer changed' }
+          Invoke-WebRequest 'https://raw.githubusercontent.com/cortexkit/subconscious/584fce680318fcccff99a6fe3c808f6124489ee0/scripts/install/install.ps1' -UseBasicParsing -OutFile $installer
+          if ((Get-FileHash $installer).Hash -ne '3014f63d2e111b6c2e6987a93251a6126205a223dac97c9bee857cb69f22cc80') { throw 'Installer changed' }
           $trial = Join-Path $env:RUNNER_TEMP 'run.sh'
           $script = @'
           set -eu
@@ -42,10 +41,17 @@ jobs:
             Write-Host "Trial exit: $LASTEXITCODE"
           } finally {
             Start-Sleep -Seconds 75
+            $expected = if ($env:RUNNER_ARCH -eq 'ARM64') {
+              @('22804c818701789638e7a7bd7bd9d6327a5872d9d16c10d8a723698c049af02c','3a0292f3fdd4254f750342a7a15eb0b5042507243f560b2da836a2c0888ab3ca')
+            } else {
+              @('99220bbfe6add97f7b29cea3268b8b3a278bd914ca92c23a44bae033fcbbabe6','ac6e1c45813c695df2f99a7361c72155b08caaf9165c2c1d390a82d505aaa522')
+            }
+            $seen = @()
             foreach ($exe in 'ck-basal.exe','ck-basal-worker.exe') {
               $file = Join-Path $root "bin\$exe"
               if (Test-Path $file) {
                 Write-Host $exe (Get-FileHash $file).Hash
+                $seen += (Get-FileHash $file).Hash
                 icacls $file
               }
             }
@@ -66,4 +72,5 @@ jobs:
               Select-String -Path $_.FullName -Pattern 'window station mode=|spawning a worker failed:|basal is serving' | ForEach-Object { Write-Host $_.Line }
             }
             if ($workers.Count -ne 2) { throw 'Unexpected warm worker count' }
+            if (($seen -join ',') -ne ($expected -join ',')) { throw 'Not the native pair' }
           }
