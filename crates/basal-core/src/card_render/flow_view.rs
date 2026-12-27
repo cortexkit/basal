@@ -342,15 +342,7 @@ mod tests {
         use super::super::{Presentation, structure};
 
         let mut card = Presentation::default();
-        structure::attach(
-            &mut card,
-            manifest,
-            "",
-            false,
-            None,
-            catalog,
-            &AgentNames::default(),
-        );
+        structure::attach(&mut card, manifest, "", false, None, catalog, None);
         card.capabilities
             .unwrap()
             .rows

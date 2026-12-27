@@ -538,14 +538,14 @@ fn prepare(
         .or_else(|| raw["purpose"].as_str().filter(|text| !text.is_empty()));
     let ordinary_flow = names.is_some();
     let ids_only = AgentNames::default();
-    let names = names.unwrap_or(&ids_only);
+    let labels = names.unwrap_or(&ids_only);
     let mut presentation = Presentation {
         facts: facts::manifest_facts(
             &raw,
             &hash,
             flow,
             ordinary_flow,
-            names,
+            labels,
             catalog_self_audience,
         )?,
         explanation: explanation.map(|text| Preview {
@@ -583,7 +583,10 @@ fn prepare(
         if reset {
             facts::reset(&mut presentation.facts, raw["template"].is_object());
         }
-        let agents = flow.deferred_digest_agents.iter().map(|id| names.label(id));
+        let agents = flow
+            .deferred_digest_agents
+            .iter()
+            .map(|id| labels.label(id));
         facts::delivery(&mut presentation.facts, agents);
     } else {
         if reset {

@@ -276,6 +276,15 @@ fn represented_by_read_grant(manifest: &Value, op: &Op) -> bool {
 
 impl FlowCardFacts {
     pub(super) fn extract(manifest: &Value, script: Option<&str>, catalog: &[Value]) -> Self {
+        Self::from_manifest(manifest, script, catalog, false)
+    }
+
+    fn from_manifest(
+        manifest: &Value,
+        script: Option<&str>,
+        catalog: &[Value],
+        ordinary_flow: bool,
+    ) -> Self {
         let mut facts = Self {
             script_hash: script.map(|script| blake3::hash(script.as_bytes()).to_hex().to_string()),
             file_reads: string_set(manifest.pointer("/fs/read")),
@@ -409,12 +418,14 @@ impl FlowCardFacts {
                     );
             }
             let audience = &manifest["audience"];
-            let audience_recipient = if sink["agent"] == "$audience" && audience["kind"] == "agent"
-            {
-                string(audience, "id").filter(|id| !id.starts_with('$'))
-            } else {
-                None
-            };
+            // Only an ordinary install card names the recipient. Catalog
+            // reviews compare the declared audience and delivery separately.
+            let audience_recipient =
+                if ordinary_flow && sink["agent"] == "$audience" && audience["kind"] == "agent" {
+                    string(audience, "id").filter(|id| !id.starts_with('$'))
+                } else {
+                    None
+                };
             facts.sinks.insert(Sink {
                 kind: string(sink, "kind"),
                 agent: string(sink, "agent"),
@@ -768,9 +779,14 @@ pub(super) fn attach(
     update: bool,
     prior: Option<(&Value, &str)>,
     catalog: &[Value],
-    names: &AgentNames,
+    names: Option<&AgentNames>,
 ) {
-    let facts = FlowCardFacts::extract(manifest, Some(script), catalog);
+    let extract = |raw: &Value, source: &str| {
+        FlowCardFacts::from_manifest(raw, Some(source), catalog, names.is_some())
+    };
+    let ids_only = AgentNames::default();
+    let names = names.unwrap_or(&ids_only);
+    let facts = extract(manifest, script);
     let mut warnings: Vec<_> = facts
         .missing_events
         .iter()
@@ -796,12 +812,7 @@ pub(super) fn attach(
         })
         .map(str::to_owned);
     if let Some((prior, prior_script)) = prior {
-        let rows = compare(
-            &FlowCardFacts::extract(prior, Some(prior_script), catalog),
-            &facts,
-            catalog,
-            names,
-        );
+        let rows = compare(&extract(prior, prior_script), &facts, catalog, names);
         if !rows.is_empty() {
             card.comparison = Some(Comparison {
                 against: bounded(
