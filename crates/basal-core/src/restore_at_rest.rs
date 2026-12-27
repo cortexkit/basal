@@ -37,6 +37,8 @@ mod barriers;
 #[cfg(test)]
 mod binding_tests;
 #[cfg(test)]
+mod move_tests;
+#[cfg(test)]
 pub(crate) mod programs_tests;
 #[cfg(test)]
 mod queues;
@@ -226,6 +228,36 @@ impl Evidence {
     }
 }
 
+/// Fonsos and Projects won't resume a move found in a backup. A freeze can
+/// predate its first checkpoint. Keep an aborted checkpoint even then, so a
+/// delayed request can't resume the move or get a cached success. A completed
+/// move or archive still determines whose copy this is.
+fn end_unfinished_moves(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM agent_move_replies WHERE cut_id IN
+             (SELECT cut_id FROM agent_move_cuts WHERE step IN ('prepared','exported','imported'))",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO agent_move_cuts(cut_id,agent_id,side,step,refs,updated_at)
+         SELECT cut_id,agent_id,'source','aborted',
+                json_array(json_object('ref_kind','agent','ref',agent_id)),?1
+         FROM agent_move_holds h WHERE kind='frozen' AND NOT EXISTS
+             (SELECT 1 FROM agent_move_cuts c WHERE c.cut_id=h.cut_id)",
+        [now],
+    )?;
+    tx.execute(
+        "UPDATE agent_move_cuts SET step='aborted',updated_at=?1,session_ref=NULL,
+                end_offset=NULL,digest=NULL,fingerprint=NULL,dropped=NULL
+         WHERE step IN ('prepared','exported','imported')",
+        [now],
+    )?;
+    // Ordinary abort reconciles the Catalog and can ask for new approvals.
+    // The restored copy must stay quiet until its owner's review instead.
+    tx.execute("DELETE FROM agent_move_holds WHERE kind='frozen'", [])?;
+    Ok(())
+}
+
 fn prepare_in_tx(
     tx: &Transaction<'_>,
     inputs: Inputs<'_>,
@@ -244,6 +276,7 @@ fn prepare_in_tx(
         ),
     };
     let restored_at_ms = inputs.restored_at_ms;
+    end_unfinished_moves(tx, restored_at_ms)?;
     let classified = stopped::classify_reminders(tx, restored_at_ms)?;
     let flows = PausedFlows::read(tx)?;
     let prior_floors = earlier

@@ -445,15 +445,22 @@ fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
                     "package_cards",
                     "catalog_copy_cards",
                     "decision_cards",
-                    "agent_move_holds",
                 ]
                 .map(|table| dump(c, table)))
             })
             .unwrap()
     };
     let before = snapshot(f.store());
+    let frozen = |store: &Store| {
+        store
+            .read(|conn| crate::agent_move::hold(conn, "moving"))
+            .unwrap()
+            .is_some()
+    };
+    assert!(frozen(f.store()));
     let summary = prepare(f.store(), INPUTS).unwrap();
     let store = f.take_reopened();
+    assert!(!frozen(&store));
     assert_eq!(snapshot(&store), before);
     assert_eq!(summary.old_rows_through.outbox, 14);
     assert_eq!(summary.old_rows_through.flow_version_event_outbox, 5);
@@ -469,6 +476,7 @@ fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
     assert!(!held.uses_run_log());
     assert!(matches!(held.scheduler(), Err(CoreError::Unavailable(_))));
     assert!(held.pending_bus_events(30).unwrap().is_empty());
+    assert!(!frozen(held.store()));
     assert_eq!(held.next_bus_event_at().unwrap(), None);
     assert_eq!(snapshot(held.store()), before);
     assert!(!f.root().join("run-log").exists());
@@ -482,6 +490,7 @@ fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
         })
         .unwrap();
     let store = control.take_reopened();
+    assert!(frozen(&store));
     let rt = runtime(store.clone(), false);
     let bus = || {
         rt.pending_bus_events(30)
