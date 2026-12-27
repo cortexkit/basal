@@ -27,7 +27,7 @@ CAUSE_LIST = Path(__file__).resolve().parents[2] / "crates" / "basal-module" / "
 CAUSE_LIST_ASSET = "causes-basal.json"
 MANIFEST = "release-manifest.json"
 WORKFLOW = ".github/workflows/release.yml"
-SCHEMA = Path(__file__).resolve().parents[2] / "crates/basal-core/src/run_cutover/schema.rs"
+STORE_NEEDED = Path(__file__).with_name("store-needed.txt")
 CHECKOUT = Path(__file__).resolve().parents[2]
 # Trailing separators keep /home/runnership and similarly prefixed sibling folders
 # out of these roots; the checkout root adds its own separator below.
@@ -420,8 +420,8 @@ def release_manifest(revision):
         "ck-basal": {"reports": revision},
         "ck-basal-worker": {"reports": None},
     }}
-    # `ck upgrade` copies the stores named here before it replaces a program,
-    # so an undo can put back the store that the older build understands.
+    # A rise tells `ck upgrade` to take a copy for undo. Restoring that copy
+    # would lose newer work, so only incompatible steps should raise it.
     manifest["stores"] = {"store.db": store_schema()}
     manifest["requires_core"] = core_floor()
     return json.dumps(manifest, indent=2) + "\n"
@@ -487,11 +487,11 @@ def tested_run(args):
 
 
 def store_schema() -> int:
-    """The store version this source creates: its newest migration."""
-    versions = [int(v) for v in re.findall(r"^\s*version:\s*(\d+),", SCHEMA.read_text(encoding="utf-8"), re.MULTILINE)]
-    if not versions:
-        raise ValueError(f"{SCHEMA}: no migration versions found")
-    return max(versions)
+    """The minimum reader, checked against MarkedChain::needed by basal-core."""
+    text = STORE_NEEDED.read_bytes()
+    if not re.fullmatch(rb"[1-9][0-9]{0,9}\n", text) or int(text) > 0xFFFFFFFF:
+        raise ValueError(f"{STORE_NEEDED}: invalid minimum store reader")
+    return int(text)
 
 
 def main():

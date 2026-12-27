@@ -145,6 +145,17 @@ The staged `ck-basal` has no kill switch, so the contract suite cannot run its c
 
 ## Rollback
 
+For public releases, `stores.store.db` in `release-manifest.json` is the minimum
+database step a reader must understand, not the latest step applied. The
+`release_store` test checks `script/release/store-needed.txt` against the
+startup chain's `needed()` value. A step is required unless explicitly marked
+harmless. Before marking one harmless, test both directions: the older program
+can still use the migrated data, and the newer program can read what the older
+one wrote without running the migration again. Step 78 is required: programs
+before it cannot read a watch without an end date. An undo across that boundary
+restores a snapshot, so changes since the update can be lost and waiting work
+can happen again.
+
 - **First placement:** disable basal in the daemon's config (`"enabled": false` in its `subc.jsonc` entry, or remove the entry) and remove `ck-basal` and `ck-basal-worker` from `~/.local/share/cortexkit/bin`. basal's store, `<data_home>/cortexkit/basal/store.db`, holds only what basal wrote since; keep it for diagnosis or delete it with the binaries.
 - **Later placements:** with `--place`, place-module.sh keeps the previous binary as `~/.local/share/cortexkit/staging/<binary>.rollback-<timestamp>` with its sidecar (the newest three per binary are kept), and the operator places it back with `--older`. `--older` only waives the currency arm: the rollback still passes every other arm, so its marker and control are chosen against the binary being rolled back. Roll back both binaries together: the module and the worker speak a protocol to each other and are built and tested as a pair.
 - **Migrating update:** the ck-basal invocation includes `--migrates <store>`, which makes place-module.sh snapshot the live store before changing the binary. Rollback is the **old binary AND the store backup together**, with both binaries restored as a pair. A binary-only rollback fails closed: `basal_core::Store::open` returns "the store's schema is at version N but this build knows only up to M". Stop basal before restoring the store backup, restore both old binaries and the matching store snapshot, then restart. Never restore a store underneath the running module. If the schema did not rise, the card requests no migration snapshot.

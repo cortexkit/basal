@@ -688,14 +688,15 @@ exec cat -- "$4"
         with self.assertRaisesRegex(ValueError, "no finished run made packages"):
             tested(*page)
 
-    def test_the_store_version_is_the_newest_migration(self):
-        schema = self.root / "schema.rs"
-        with patch.object(assets, "SCHEMA", schema):
-            schema.write_text("        version: 1,\n        version: 2,\n        version: 7,\n")
-            self.assertEqual(assets.store_schema(), 7)
-            schema.write_text("pub const NOTHING: u32 = 1;\n")
-            with self.assertRaisesRegex(ValueError, "no migration versions"):
-                assets.store_schema()
+    def test_the_store_requirement_is_the_minimum_reader(self):
+        needed = self.root / "store-needed.txt"
+        with patch.object(assets, "STORE_NEEDED", needed):
+            needed.write_bytes(b"78\n")
+            self.assertEqual(assets.store_schema(), 78)
+            for bad in (b"", b"0\n", b"-1\n", b"78\n79\n", b"4294967296\n"):
+                needed.write_bytes(bad)
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid minimum store reader"):
+                    assets.store_schema()
 
     def test_assembly_publishes_the_module_page_with_a_checksum_sidecar(self):
         self.assertTrue(assets.MODULE_PAGE.is_file(), assets.MODULE_PAGE)
