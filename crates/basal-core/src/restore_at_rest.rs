@@ -231,7 +231,7 @@ fn prepare_in_tx(
 ) -> Result<Summary> {
     let (earlier, released_floors) = match evidence {
         Evidence::Pristine => (None, None),
-        Evidence::Held(binding) => (Some(binding.summary), None),
+        Evidence::Held(binding) => (Some(binding), None),
         Evidence::Released(record) => (
             None,
             Some(OldRowsThrough {
@@ -245,34 +245,54 @@ fn prepare_in_tx(
     let flows = PausedFlows::read(tx)?;
     let prior_floors = earlier
         .as_ref()
-        .map(|s| &s.old_rows_through)
+        .map(|binding| &binding.summary.old_rows_through)
         .or(released_floors.as_ref());
     let old_rows_through = positions::reserve(tx, prior_floors)?;
     let (restored_programs_count, restored_programs_digest) = programs::exclude_programs(tx)?;
     let replacement_checks_pending = !inputs.this_computer
         || earlier
             .as_ref()
-            .is_some_and(|s| s.replacement_checks_pending);
+            .is_some_and(|binding| binding.summary.replacement_checks_pending);
 
     let mut held = BTreeSet::new();
     let mut reminders = BTreeMap::new();
+    let mut end_facts = Vec::new();
+    let mut cutoff = None;
     if let Some(earlier) = earlier {
-        held.extend(earlier.held_flow_ids.into_iter().filter(|id| {
+        let previous_cutoff = earlier.watermark.effective_cutoff(&earlier.summary);
+        held.extend(earlier.summary.held_flow_ids.into_iter().filter(|id| {
             flows
                 .disabled
                 .get(id)
                 .is_some_and(|owner| owner == stopped::RESTORE_HOLD)
         }));
-        for mut reminder in earlier.reminders {
+        for mut reminder in earlier.summary.reminders {
             if flows.disabled.contains_key(&reminder.flow_id) {
                 if reminder.outcome == ReminderOutcome::Upcoming
-                    && reminder.due_ms <= restored_at_ms
+                    && reminder.due_ms <= restored_at_ms.max(previous_cutoff)
                 {
                     reminder.outcome = ReminderOutcome::NotStarted;
                 }
                 reminders.insert(reminder_key(&reminder), reminder);
             }
         }
+        // Keep the original template ends for carried flows, including the
+        // absence of an instance. Only newly held flows read current rows.
+        end_facts.extend(
+            earlier
+                .watermark
+                .end_facts()
+                .iter()
+                .filter(|fact| held.contains(&fact.flow_id))
+                .cloned(),
+        );
+        // Carried reminders now record their settled outcomes. Only a carried
+        // end can still need a cutoff above the new restore time.
+        cutoff = end_facts
+            .iter()
+            .filter_map(|fact| fact.end_ms)
+            .filter(|&end| restored_at_ms < end && end <= previous_cutoff)
+            .max();
     }
     for reminder in classified {
         merge_classified(&mut reminders, reminder);
@@ -302,6 +322,7 @@ fn prepare_in_tx(
             ReminderOutcome::Upcoming => counts.reminders_upcoming += 1,
         }
     }
+    end_facts.extend(watermark::capture_end_facts(tx, &stopped.held_flow_ids)?);
     held.extend(stopped.held_flow_ids);
     let summary = Summary {
         version: MARKER_VERSION,
@@ -317,7 +338,7 @@ fn prepare_in_tx(
         restored_programs_count,
         restored_programs_digest,
     };
-    binding::save_prepared(tx, &summary)?;
+    binding::save_prepared(tx, &summary, end_facts, cutoff)?;
     catalog.save(tx, inputs.run_id)?;
     Ok(summary)
 }

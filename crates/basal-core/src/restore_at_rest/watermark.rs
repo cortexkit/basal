@@ -109,12 +109,10 @@ impl Watermark {
         &self.summary_digest
     }
 
-    #[cfg(test)]
     pub(super) fn end_facts(&self) -> &[EndFact] {
         &self.end_facts
     }
 
-    #[cfg(test)]
     pub(super) fn effective_cutoff(&self, summary: &Summary) -> i64 {
         self.cutoff
             .unwrap_or(summary.restored_at_ms)
