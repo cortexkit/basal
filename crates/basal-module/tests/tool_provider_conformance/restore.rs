@@ -374,6 +374,8 @@ fn damaged_restore_evidence_refuses_full_start_before_provider_work() {
         ("UPDATE meta SET value='{' WHERE key='restore.at_rest'", "restore.at_rest"),
         ("UPDATE meta SET value=json_set(value,'$.version',2) WHERE key='restore.at_rest'", "unknown version"),
         ("DELETE FROM meta WHERE key='restore.at_rest'", "missing restore.at_rest"),
+        ("DELETE FROM meta WHERE key='restore.review_watermark'", "restore.review_watermark: missing record"),
+        ("UPDATE meta SET value=json_set(value,'$.version','private-review-text') WHERE key='restore.review_watermark'", "restore.review_watermark: invalid record"),
         ("DELETE FROM restored_programs WHERE run_id=(SELECT min(run_id) FROM restored_programs)", "restored_programs does not match"),
         ("UPDATE sqlite_sequence SET seq=0 WHERE name='outbox'", "outbox: allocator below restore floor"),
         ("INSERT INTO outbox(at,kind,flow_id,body) VALUES(1,'flow.owner_notice','copied-flow','{}')", "outbox: copied position above restore floor"),
@@ -417,6 +419,7 @@ fn damaged_restore_evidence_refuses_full_start_before_provider_work() {
             |_, _| panic!("a refused startup cannot initialize its hosts"),
         )
         .err().expect("damaged evidence must refuse startup");
+        assert!(!failure.contains("private-review-text"));
         assert!(failure.contains(message), "{damage}: {failure}");
         assert!(core.transport_calls.lock().unwrap().is_empty());
         assert_eq!(core.host.total_sends(), 0);

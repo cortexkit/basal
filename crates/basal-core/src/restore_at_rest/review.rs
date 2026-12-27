@@ -8,6 +8,18 @@ use serde_json::{Value, json};
 use super::{Reminder, ReminderOutcome, Summary};
 use crate::{CoreError, Result};
 
+pub(crate) mod candidates;
+mod composition;
+mod digest;
+pub(crate) mod findings;
+
+pub use candidates::{Kind, Owner};
+pub use composition::{
+    Advancement, CandidateDescriptor, CatalogEpoch, Snapshot, SnapshotRead, read_snapshot,
+    read_store,
+};
+pub use findings::{Finding, Join, Permission, Rejection, Replacement};
+
 const MAX_PAGE_ROWS: usize = 100;
 const MAX_PAGE_BYTES: usize = 64 * 1024;
 

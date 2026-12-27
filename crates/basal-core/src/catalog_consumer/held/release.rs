@@ -11,6 +11,8 @@ use crate::{Result, Store};
 
 pub use crate::restore_at_rest::catalog::PackageIdentity;
 
+pub(crate) mod set;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseGeneration {
     pub id: String,
@@ -107,22 +109,26 @@ fn usable_confirmation<'a>(
     Ok(None)
 }
 
-fn qualify(
-    conn: &Connection,
-    marker: &Marker,
-    identity: &PackageIdentity,
-) -> Result<Qualification> {
-    if marker.identity_denied(conn, identity)? {
-        return Ok(Qualification::Revoked);
-    }
-    if marker
+fn is_withdrawn(marker: &Marker, package: &str) -> bool {
+    marker
         .selection
         .as_ref()
-        .is_some_and(|selection| selection.pending_withdrawals.contains(&identity.package))
-    {
+        .is_some_and(|selection| selection.pending_withdrawals.contains(package))
+}
+
+fn qualify<'a>(
+    marker: &'a Marker,
+    identity: &PackageIdentity,
+    denied: bool,
+    confirmation: impl FnOnce() -> Result<Option<&'a Confirmation>>,
+) -> Result<Qualification> {
+    if denied {
+        return Ok(Qualification::Revoked);
+    }
+    if is_withdrawn(marker, &identity.package) {
         return Ok(Qualification::Withdrawn);
     }
-    let Some(confirmation) = usable_confirmation(conn, marker)? else {
+    let Some(confirmation) = confirmation()? else {
         return Ok(Qualification::NoConfirmedGeneration);
     };
     let Some(selected) = marker
@@ -159,7 +165,12 @@ impl Store {
         if !self.release_evidence_is_current(epoch) {
             return Ok(Qualification::NoConfirmedGeneration);
         }
-        let result = qualify(conn, &marker, identity)?;
+        let result = qualify(
+            &marker,
+            identity,
+            marker.identity_denied(conn, identity)?,
+            || usable_confirmation(conn, &marker),
+        )?;
         if self.release_evidence_is_current(epoch) {
             Ok(result)
         } else {

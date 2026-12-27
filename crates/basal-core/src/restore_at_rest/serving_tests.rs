@@ -8,6 +8,7 @@ use super::{
         RESTORE_HOLD,
         tests::{add_flow, manifest, one_shot, run},
     },
+    watermark::capture_end_facts,
 };
 use crate::{
     CoreError, Durability, NoHooks, RestoreHold, Runtime, Store,
@@ -311,7 +312,10 @@ fn first_open_checks_copied_positions_even_when_the_binding_matches() {
             "outbox"
         };
         f.store()
-            .write(|tx| binding::save_prepared(tx, &summary))
+            .write(|tx| {
+                let end_facts = capture_end_facts(tx, &summary.held_flow_ids)?;
+                binding::save_prepared(tx, &summary, end_facts, None)
+            })
             .unwrap();
         drop(f.take_reopened());
         refuse(
@@ -409,7 +413,7 @@ fn serving_validates_listed_holds_without_adopting_other_pauses() {
                 summary.held_flow_ids.push("listed".into());
             }
             store
-                .write(|tx| binding::save_prepared(tx, &summary))
+                .write(|tx| binding::save_prepared(tx, &summary, Vec::new(), None))
                 .unwrap();
         } else {
             exec(&store, sql);

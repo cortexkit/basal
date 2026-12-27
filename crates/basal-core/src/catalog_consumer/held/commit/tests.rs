@@ -12,6 +12,7 @@ use crate::restore_at_rest::{Inputs, prepare};
 use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{RestoreHold, Store};
 
+mod candidates;
 mod review;
 
 const INPUTS: Inputs<'static> = Inputs {

@@ -69,13 +69,14 @@ fn snapshot_without_lease(store: &Store) -> Vec<(String, Vec<Vec<SqlValue>>)> {
     snapshot
 }
 
-fn refuse(root: &Path, message: &str) {
+fn refuse(root: &Path, message: &str) -> CoreError {
     let error = open(root).map(|_| ()).unwrap_err();
     assert!(matches!(error, CoreError::Corrupt(_)), "{error}");
     assert!(error.to_string().contains(message), "{error}");
     let inspection = Store::open(root.join("core.db"), Durability::throwaway()).unwrap();
     assert!(matches!(inspection.restore_hold(), RestoreHold::Invalid(_)));
     assert!(inspection.restored_program_floor().is_err());
+    error
 }
 
 #[test]
@@ -268,44 +269,46 @@ fn released_program_record_rejects_malformed_or_damaged_evidence() {
     drop(serving);
     drop(open(f.root()).unwrap());
 
+    let malformed = "restore.program_exclusions: invalid record";
     for (field, value, recompute, message) in [
-        ("version", json!(2), false, "unknown version"),
-        ("unknown_field", json!(false), false, "unknown field"),
         (
-            "disposition",
-            json!({"state":"released"}),
+            "version",
+            json!(2),
             false,
-            "missing field `store_id`",
+            "restore.program_exclusions: unknown version",
         ),
+        ("unknown_field", json!(false), false, malformed),
+        ("version", json!("private-program-value"), false, malformed),
+        ("disposition", json!({"state":"released"}), false, malformed),
         (
             "disposition",
             json!({"state":"released","store_id":good["disposition"]["store_id"],"identity":{"state":"pending"}}),
             false,
-            "unknown field",
+            malformed,
         ),
         (
             "codemode_late_results",
             json!(1),
             false,
-            "checksum does not match",
+            "restore.program_exclusions: checksum does not match",
         ),
         (
             "codemode_late_results",
             json!(91_u64 + 1),
             true,
-            "allocator below restore floor",
+            "codemode_late_results: allocator below restore floor",
         ),
         (
             "codemode_late_results",
             json!(i64::MAX as u64),
             true,
-            "no higher position left",
+            "codemode_late_results: no higher position left",
         ),
         (
             "restored_programs_digest",
             json!("0".repeat(64)),
             true,
-            "restored_programs does not match",
+            "restored_programs does not match restore.program_exclusions",
         ),
     ] {
         f.reopen(20_000);
@@ -317,7 +320,10 @@ fn released_program_record_rejects_malformed_or_damaged_evidence() {
         }
         inspection.write(|tx| store_record(tx, &edited)).unwrap();
         drop(inspection);
-        refuse(f.root(), message);
+        assert_eq!(
+            refuse(f.root(), message),
+            CoreError::Corrupt(message.into())
+        );
     }
 
     f.reopen(20_000);

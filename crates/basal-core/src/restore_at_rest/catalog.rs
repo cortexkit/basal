@@ -12,6 +12,11 @@ mod tests;
 const KEY: &str = "restore.catalog";
 const VERSION: u32 = 1;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HELD_MARKER_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageIdentity {
     pub package: String,
@@ -82,6 +87,8 @@ fn corrupt(reason: &str) -> CoreError {
 impl Marker {
     /// Reads evidence against a durable binding loaded in the same snapshot.
     pub(crate) fn load_held(conn: &Connection, binding: &Binding) -> Result<Self> {
+        #[cfg(test)]
+        HELD_MARKER_LOADS.set(HELD_MARKER_LOADS.get() + 1);
         let marker = Self::decode(conn)?.ok_or_else(|| corrupt("missing marker"))?;
         marker.validate(conn, binding, &committed(conn)?)?;
         Ok(marker)
@@ -161,15 +168,18 @@ impl Marker {
         Ok(())
     }
 
+    pub(crate) fn pin_denied(&self, identity: &PackageIdentity) -> bool {
+        identity
+            .pin()
+            .is_some_and(|pin| self.denials.contains(&pin))
+    }
+
     pub(crate) fn identity_denied(
         &self,
         conn: &Connection,
         identity: &PackageIdentity,
     ) -> Result<bool> {
-        if identity
-            .pin()
-            .is_some_and(|pin| self.denials.contains(&pin))
-        {
+        if self.pin_denied(identity) {
             return Ok(true);
         }
         Ok(conn
