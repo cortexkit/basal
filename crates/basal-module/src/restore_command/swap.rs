@@ -1,7 +1,8 @@
-//! Places a staged copy under the locked service step. An interrupted placement
-//! is never resumed: the service retains the undo directory and handles retry.
+//! Places or takes back a staged copy under the locked service step. An
+//! interrupted placement is never resumed: the service retains the undo
+//! directory and handles retry after Undo.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use basal_core::restore_at_rest::Counts;
 use cortexkit_restore::call::{Call, CallKind};
 use cortexkit_restore::run::Phase;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::handoff::{LEASE_FILE, STORE_FILE};
@@ -22,6 +23,10 @@ use super::{RestoreError, RestoreErrorKind};
 
 #[path = "swap_disk.rs"]
 mod disk;
+#[path = "swap_undo.rs"]
+mod undo_impl;
+
+pub use undo_impl::{UndoOutcome, undo};
 
 const INTENT: &str = "intent.json";
 const INSTALLED: &str = "installed";
@@ -97,16 +102,16 @@ async fn place_with(
     let intent = Intent {
         version: RECORD_VERSION,
         run: run_identity(step),
-        plan_sha256: step.plan_sha256(),
+        plan_sha256: step.plan_sha256().into(),
         confirmed_at_ms: step.confirmed_at_ms().ok_or_else(run_unknown)?,
         this_computer: step.this_computer(),
         destination: path_identity(paths.data),
         undo: path_identity(paths.undo),
         handoff: path_identity(paths.handoff),
-        document_sha256: step.document_sha256().ok_or_else(run_unknown)?,
+        document_sha256: step.document_sha256().ok_or_else(run_unknown)?.into(),
         original_present,
-        store_sha256: staged.store_sha256(),
-        writer_lease_sha256: staged.writer_lease_sha256(),
+        store_sha256: staged.store_sha256().into(),
+        writer_lease_sha256: staged.writer_lease_sha256().into(),
         counts: staged.counts().clone(),
     };
     intent.check_pair(&paths.stage).map_err(before_disk)?;
@@ -241,24 +246,25 @@ fn identity(domain: &[u8], fields: &[&[u8]]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-#[derive(Serialize)]
-struct Intent<'a> {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
     version: u8,
     run: String,
-    plan_sha256: &'a str,
+    plan_sha256: String,
     confirmed_at_ms: u64,
     this_computer: bool,
     destination: String,
     undo: String,
     handoff: String,
-    document_sha256: &'a str,
+    document_sha256: String,
     original_present: bool,
-    store_sha256: &'a str,
-    writer_lease_sha256: &'a str,
+    store_sha256: String,
+    writer_lease_sha256: String,
     counts: Counts,
 }
 
-impl Intent<'_> {
+impl Intent {
     fn check_pair(&self, folder: &Path) -> io::Result<()> {
         check_staged_pair(folder)?;
         if hash_file(&folder.join(STORE_FILE))? != self.store_sha256
@@ -270,7 +276,8 @@ impl Intent<'_> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Installed {
     version: u8,
     intent_sha256: String,
@@ -285,14 +292,27 @@ fn record_bytes(record: &impl Serialize) -> io::Result<Vec<u8>> {
 }
 
 fn write_record_temporary(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    let temporary = dir.join(format!(".{name}.tmp"));
-    let mut file = disk::create_record(&temporary)?;
+    let (temporary, file) = create_record_temporary(dir, name, 0)?;
+    sync_record_temporary(file, bytes)?;
+    Ok(temporary)
+}
+
+fn create_record_temporary(dir: &Path, name: &str, attempt: u64) -> io::Result<(PathBuf, File)> {
+    let temporary = if attempt == 0 {
+        dir.join(format!(".{name}.tmp"))
+    } else {
+        dir.join(format!(".{name}.{attempt}.tmp"))
+    };
+    let file = disk::create_record(&temporary)?;
+    Ok((temporary, file))
+}
+
+fn sync_record_temporary(mut file: File, bytes: &[u8]) -> io::Result<()> {
     if file_location(&file)?.1 != 1 {
         return Err(ErrorKind::InvalidData.into());
     }
     file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(temporary)
+    file.sync_all()
 }
 
 fn before_disk(error: io::Error) -> RestoreError {

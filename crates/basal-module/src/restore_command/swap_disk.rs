@@ -92,6 +92,30 @@ pub(super) fn create_record(path: &Path) -> io::Result<File> {
     subc_os::windows_acl::create_private_file(path)
 }
 
+#[cfg(unix)]
+pub(super) fn check_private_record(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no arguments or memory access.
+    let owner = unsafe { libc::geteuid() };
+    if metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn check_private_record(file: &File) -> io::Result<()> {
+    subc_os::windows_acl::verify_owner_only(file).map_err(|error| {
+        if error.kind() == ErrorKind::PermissionDenied {
+            ErrorKind::InvalidData.into()
+        } else {
+            error
+        }
+    })
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_to_empty_name(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
