@@ -1,0 +1,258 @@
+use super::{RestoreLock, lock_path};
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+
+fn acquire_error(data: &Path) -> io::Error {
+    RestoreLock::acquire(data).err().expect("lock was acquired")
+}
+
+#[test]
+fn stays_locked_through_absence_and_swap_until_drop() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("basal");
+    let sibling = root.path().join(".basal.restore.lock");
+    let held = RestoreLock::acquire(&data).unwrap();
+    assert!(!data.exists());
+    assert!(sibling.is_file());
+    assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+
+    let staged = root.path().join("staged");
+    let retired = root.path().join("retired");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(&staged).unwrap();
+    assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+    fs::rename(&data, &retired).unwrap();
+    assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+    fs::rename(&staged, &data).unwrap();
+    assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+    assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+
+    drop(held);
+    assert!(sibling.is_file());
+    fs::write(&sibling, b"leave existing bytes in place").unwrap();
+    let held_again = RestoreLock::acquire(&data).unwrap();
+    drop(held_again);
+    assert_eq!(
+        fs::read(&sibling).unwrap(),
+        b"leave existing bytes in place"
+    );
+}
+
+#[test]
+fn unrelated_folders_have_distinct_locks_and_keep_their_names() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("básal [A] & B");
+    let second = root.path().join("básal [A] & C");
+    let _first = RestoreLock::acquire(&first).unwrap();
+    let _second = RestoreLock::acquire(&second).unwrap();
+    assert!(root.path().join(".básal [A] & B.restore.lock").is_file());
+    assert!(root.path().join(".básal [A] & C.restore.lock").is_file());
+}
+
+#[test]
+fn refuses_missing_parent_and_non_directory_data() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("missing");
+    assert_eq!(
+        acquire_error(&parent.join("basal")).kind(),
+        ErrorKind::NotFound
+    );
+    assert!(!parent.exists());
+
+    let data = root.path().join("basal");
+    fs::write(&data, b"not a directory").unwrap();
+    assert_eq!(acquire_error(&data).kind(), ErrorKind::InvalidInput);
+    assert!(!root.path().join(".basal.restore.lock").exists());
+}
+
+#[test]
+fn refuses_directory_at_lock_path() {
+    let root = tempfile::tempdir().unwrap();
+    let sibling = root.path().join(".basal.restore.lock");
+    fs::create_dir(&sibling).unwrap();
+    let _error = acquire_error(&root.path().join("basal"));
+    assert!(sibling.is_dir());
+}
+
+#[test]
+fn refuses_linked_data_leaf_but_resolves_alias_of_trusted_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("parent");
+    let data = parent.join("basal");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&data).unwrap();
+    let linked_data = root.path().join("linked-data");
+    link_directory(&linked_data, &data);
+    assert_eq!(acquire_error(&linked_data).kind(), ErrorKind::InvalidInput);
+    assert_eq!(
+        acquire_error(&linked_data.join("")).kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(!root.path().join(".linked-data.restore.lock").exists());
+    assert!(!parent.join(".basal.restore.lock").exists());
+
+    let linked_parent = root.path().join("linked-parent");
+    link_directory(&linked_parent, &parent);
+    let alias = linked_parent.join("basal");
+    assert_eq!(lock_path(&alias).unwrap(), lock_path(&data).unwrap());
+    let _held = RestoreLock::acquire(&data).unwrap();
+    assert_eq!(acquire_error(&alias).kind(), ErrorKind::WouldBlock);
+}
+
+#[cfg(unix)]
+fn link_directory(link: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_directory(link: &Path, target: &Path) {
+    // Directory junctions don't need Developer Mode or symlink privileges.
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "mklink /J failed: {output:?}");
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn new_lock_is_private_and_existing_broad_mode_is_not_changed() {
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        let (data_name, lock_name) = (
+            OsStr::from_bytes(b"basal-\xff"),
+            OsStr::from_bytes(b".basal-\xff.restore.lock"),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (data_name, lock_name) = (OsStr::new("basal"), OsStr::new(".basal.restore.lock"));
+        let data = root.path().join(data_name);
+        let sibling = root.path().join(lock_name);
+        drop(RestoreLock::acquire(&data).unwrap());
+        assert_eq!(
+            fs::metadata(&sibling).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(acquire_error(&data).kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::metadata(&sibling).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[test]
+    fn refuses_symbolic_and_hard_link_lock_files() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("basal");
+        let sibling = root.path().join(".basal.restore.lock");
+        let target = root.path().join("ordinary");
+        fs::write(&target, b"untouched").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        symlink(&target, &sibling).unwrap();
+        assert_eq!(acquire_error(&data).kind(), ErrorKind::PermissionDenied);
+        fs::remove_file(&sibling).unwrap();
+
+        fs::hard_link(&target, &sibling).unwrap();
+        assert_eq!(acquire_error(&data).kind(), ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn refuses_fifo_at_lock_path() {
+        let root = tempfile::tempdir().unwrap();
+        let sibling = root.path().join(".basal.restore.lock");
+        let path = CString::new(sibling.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is a NUL-terminated name in the isolated test directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            acquire_error(&root.path().join("basal")).kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use subc_os::windows_acl::verify_owner_only;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    #[test]
+    fn new_lock_is_private_and_existing_broad_dacl_is_not_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("basal");
+        let sibling = root.path().join(".basal.restore.lock");
+        drop(RestoreLock::acquire(&data).unwrap());
+        verify_owner_only(&fs::File::open(&sibling).unwrap()).unwrap();
+
+        let output = Command::new("icacls.exe")
+            .arg(&sibling)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "icacls grant failed: {output:?}");
+        assert_eq!(acquire_error(&data).kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            verify_owner_only(&fs::File::open(&sibling).unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn refuses_junction_at_lock_path() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("ordinary");
+        let sibling = root.path().join(".basal.restore.lock");
+        fs::create_dir(&target).unwrap();
+        link_directory(&sibling, &target);
+        let _error = acquire_error(&root.path().join("basal"));
+        assert!(target.is_dir());
+    }
+
+    #[test]
+    fn existing_short_name_uses_the_long_name_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("basal long directory name");
+        fs::create_dir(&data).unwrap();
+        let wide: Vec<u16> = data.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: wide is NUL-terminated; a null output and length zero query the size.
+        let size = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        assert_ne!(size, 0, "GetShortPathNameW: {}", io::Error::last_os_error());
+        let mut short = vec![0; size as usize];
+        // SAFETY: short is writable and its length matches the size passed to Windows.
+        let written = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), size) };
+        assert!(
+            written > 0 && written < size,
+            "GetShortPathNameW: {}",
+            io::Error::last_os_error()
+        );
+        let alias = PathBuf::from(OsString::from_wide(&short[..written as usize]));
+        if alias.file_name() == data.file_name() {
+            eprintln!("8.3 alias unavailable on the temporary volume");
+            return;
+        }
+        let _held = RestoreLock::acquire(&alias).unwrap();
+        assert!(
+            root.path()
+                .join(".basal long directory name.restore.lock")
+                .is_file()
+        );
+        assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+    }
+}
