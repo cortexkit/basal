@@ -240,6 +240,12 @@
       "values": []
     },
     {
+      "code": "restore_swap_failed",
+      "group": "disk",
+      "about": "Could not finish moving the restore data. Run undo; you can repeat undo if needed.",
+      "values": []
+    },
+    {
       "code": "run_cancelled",
       "group": "other",
       "about": "The run was cancelled. Some steps may have finished.",

@@ -23,6 +23,7 @@ const MODULE: &str = "basal";
 const STORE_FILE: &str = "store.db";
 
 /// A checked snapshot of the service step. It does not authorize replacing any data.
+#[derive(Clone)]
 pub struct CheckedStep {
     run_id: String,
     plan_sha256: String,
@@ -43,6 +44,10 @@ impl CheckedStep {
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    pub(super) fn plan_sha256(&self) -> &str {
+        &self.plan_sha256
     }
 
     pub fn data_folder(&self) -> &Path {
@@ -82,9 +87,12 @@ impl PartialEq for CheckedStep {
         self.run_id == other.run_id
             && self.plan_sha256 == other.plan_sha256
             && self.phase == other.phase
-            && self.data_folder == other.data_folder
-            && self.handoff_folder == other.handoff_folder
-            && self.undo_folder == other.undo_folder
+            // Path equality normalizes some spellings; the transaction binds
+            // the exact strings supplied by the service.
+            && self.data_folder.as_os_str() == other.data_folder.as_os_str()
+            && self.handoff_folder().map(Path::as_os_str)
+                == other.handoff_folder().map(Path::as_os_str)
+            && self.undo_folder().map(Path::as_os_str) == other.undo_folder().map(Path::as_os_str)
             && self.document_sha256 == other.document_sha256
             && self.confirmed_at_ms == other.confirmed_at_ms
             && self.this_computer == other.this_computer
@@ -101,7 +109,7 @@ impl fmt::Debug for CheckedStep {
 
 /// Read from the same user's local service even when Automations is stopped.
 /// A lost connection, an older service and a missing run all refuse the step.
-async fn current_step(call: &Call) -> Result<CheckedStep, RestoreError> {
+pub(super) async fn current_step(call: &Call) -> Result<CheckedStep, RestoreError> {
     let run = requested_run(call)?;
     let timeout = Duration::from_secs(5);
     let reply = tokio::time::timeout(timeout, async {
@@ -155,7 +163,15 @@ impl LockedStep {
     /// Ask again immediately before placement. Preparing a large store can
     /// take long enough for the restore service to have stopped the run.
     pub async fn recheck(&self, call: &Call) -> Result<(), RestoreError> {
-        self.step.require_same(&current_step(call).await?)
+        self.recheck_with(call, &current_step).await
+    }
+
+    pub(super) async fn recheck_with(
+        &self,
+        call: &Call,
+        read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+    ) -> Result<(), RestoreError> {
+        self.step.require_same(&read(call).await?)
     }
 }
 

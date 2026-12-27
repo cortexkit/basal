@@ -68,6 +68,45 @@ fn h_flag_prints_usage() {
 }
 
 #[test]
+fn invalid_restore_arguments_never_start_the_service_or_print_an_answer() {
+    for args in [
+        &["restore", "--here", "--undo", "folder"][..],
+        &["restore", "--subc", "connection"],
+        &["restore", "--run", "example", "--json"],
+    ] {
+        let out = output(args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage: restore"));
+    }
+}
+
+#[test]
+fn restore_cannot_take_a_destination_or_undo_authority_from_a_folder() {
+    let private = tempfile::tempdir().unwrap();
+    let path = private.path().to_str().unwrap();
+    for args in [
+        ["restore", "--undo", path, "--json"],
+        ["restore", path, "--replace", "--json"],
+        ["restore", path, "--check", "--json"],
+    ] {
+        let out = output(&args);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(!text.contains(private.path().file_name().unwrap().to_str().unwrap()));
+        let answer: cortexkit_restore::answer::Answer = serde_json::from_str(&text).unwrap();
+        answer.validate().unwrap();
+        assert_eq!(
+            answer.result,
+            cortexkit_restore::answer::AnswerResult::Refused
+        );
+        assert!(private.path().read_dir().unwrap().next().is_none());
+    }
+}
+
+#[test]
 fn causes_prints_exact_bytes_offline_without_creating_state() {
     let home = tempfile::tempdir().expect("create isolated home");
     let root = home.path();
