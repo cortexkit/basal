@@ -31,8 +31,12 @@ use crate::pool::{ProcessSpawner, Spawn};
 pub type Configure = Box<dyn Fn(PathBuf) -> ModuleConfig + Send + Sync>;
 /// Builds the hosts the module runs with.
 pub type MakeHosts = Box<dyn Fn() -> Hosts + Send + Sync>;
+/// Initializes local storage before serving. Flow hosts are absent during a hold.
 pub type InitializeHosts = Box<
-    dyn Fn(Arc<basal_core::Store>, Arc<basal_core::run_host::RecoveredHosts>) -> Result<(), String>
+    dyn Fn(
+            Arc<basal_core::Store>,
+            Option<Arc<basal_core::run_host::RecoveredHosts>>,
+        ) -> Result<(), String>
         + Send
         + Sync,
 >;
@@ -767,13 +771,19 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                     drop(module);
                     return;
                 }
-                // A vault grant on an install card must be held on this
-                // computer; the filer checks it against the daemon's ID.
-                if let Some(machine_id) = machine_id.as_deref().filter(|id| !id.is_empty()) {
-                    module.consent.set_machine_id(machine_id);
+                let ordinary = matches!(
+                    module.rt.store().restore_hold(),
+                    basal_core::RestoreHold::Absent
+                );
+                if ordinary {
+                    // A vault grant on an install card must be held on this
+                    // computer; the filer checks it against the daemon's ID.
+                    if let Some(machine_id) = machine_id.as_deref().filter(|id| !id.is_empty()) {
+                        module.consent.set_machine_id(machine_id);
+                    }
+                    ready();
                 }
-                ready();
-                if let Some(transport) = event_transport.as_ref() {
+                if ordinary && let Some(transport) = event_transport.as_ref() {
                     let catalog = crate::catalog_consumer::Worker::start(
                         module.rt.clone(),
                         module.flow_transport.clone(),
@@ -807,7 +817,9 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                 module.use_install_settings(install_settings);
                 let module = Arc::new(module);
                 module.fatal.when_raised(move |why| on_store_failure(why));
-                module.engine.spawn_loop();
+                if ordinary {
+                    module.engine.spawn_loop();
+                }
                 tracing::info!(target: "engine", "basal is serving");
                 *phase = Phase::Ready(module);
             }
@@ -1137,12 +1149,19 @@ impl ModuleHandler for BasalHandler {
                     let metrics = module.metrics.to_json();
                     // The daemon refuses every record with this code when
                     // `flow_scope_authority_owners` doesn't name basal.
-                    let refused = module
-                        .rt
-                        .flow_scope_issues()
-                        .iter()
-                        .filter(|issue| issue.code == "scope_attribute_not_permitted")
-                        .count();
+                    let refused = if matches!(
+                        module.rt.store().restore_hold(),
+                        basal_core::RestoreHold::Absent
+                    ) {
+                        module
+                            .rt
+                            .flow_scope_issues()
+                            .iter()
+                            .filter(|issue| issue.code == "scope_attribute_not_permitted")
+                            .count()
+                    } else {
+                        0
+                    };
                     ready_health(metrics, pool.spawn_error, refused, events, Instant::now())
                 }
             },
@@ -1783,7 +1802,411 @@ mod reader_health_tests {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+    use basal_core::{Store, restore_at_rest};
     use basal_host::transport::{Transport, WireError};
+
+    #[derive(Default)]
+    struct StartupProbe(Mutex<Vec<&'static str>>);
+
+    impl StartupProbe {
+        fn record(&self, call: &'static str) {
+            lock(&self.0).push(call);
+        }
+
+        fn hosts(self: &Arc<Self>) -> Hosts {
+            Hosts {
+                host: self.clone(),
+                transport: self.clone(),
+                consent: self.clone(),
+                catalog: Arc::new(basal_host::MockCatalog::standard()),
+                hooks: Arc::new(basal_core::NoHooks),
+            }
+        }
+    }
+
+    impl Transport for StartupProbe {
+        fn catalog(&self) -> Result<Value, WireError> {
+            self.record("catalog read");
+            Ok(json!({"modules": []}))
+        }
+
+        fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
+            self.record("management call");
+            Err(WireError::NeverSent("startup probe".into()))
+        }
+
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            self.record("tool call");
+            Err(WireError::NeverSent("startup probe".into()))
+        }
+
+        fn supports_flow_authority(&self) -> bool {
+            self.record("scope authority setup");
+            false
+        }
+
+        fn supports_identity_watch(&self) -> bool {
+            self.record("identity watch setup");
+            false
+        }
+    }
+
+    impl basal_host::Host for StartupProbe {
+        fn attach(&self, _: Arc<dyn basal_host::CompletionSink>) {
+            self.record("flow host attach");
+        }
+
+        fn on_catalog_change(&self, _: Arc<dyn Fn() + Send + Sync>) {
+            self.record("flow catalog callback");
+        }
+
+        fn classify(&self, _: &basal_proto::CallKind) -> basal_host::CallClass {
+            self.record("flow classify");
+            basal_host::CallClass::Query
+        }
+
+        fn dispatch(
+            &self,
+            _: &basal_host::CallRequest,
+        ) -> Result<basal_host::Dispatched, basal_host::TransportError> {
+            self.record("flow dispatch");
+            Err(basal_host::TransportError::unsent("startup probe"))
+        }
+
+        fn secret_revoke(&self, _: Value) -> Result<Value, WireError> {
+            self.record("secret revocation");
+            Ok(json!({"status":"revoked","grants":1}))
+        }
+
+        fn now_ms(&self) -> f64 {
+            120_000.0
+        }
+
+        fn random(&self) -> f64 {
+            0.5
+        }
+    }
+
+    impl basal_host::Consent for StartupProbe {
+        fn attach(&self, _: Arc<dyn basal_host::DecisionSink>) {
+            self.record("consent attach");
+        }
+
+        fn set_machine_id(&self, _: &str) {
+            self.record("consent machine setup");
+        }
+    }
+
+    impl Spawn for StartupProbe {
+        fn spawn(&self) -> Result<crate::process::WorkerProcess, crate::process::SpawnError> {
+            self.record("worker spawn");
+            Err(crate::process::SpawnError::Exec("startup probe".into()))
+        }
+    }
+
+    fn startup_config(path: PathBuf) -> ModuleConfig {
+        let mut pool = crate::pool::PoolConfig::new("unused", crate::process::WorkerLaunch::Plain);
+        pool.warm_spares = 0;
+        ModuleConfig {
+            dry_run: crate::dryrun::DryRunConfig::new(path.with_extension("dry")),
+            store_path: path,
+            durability: basal_core::Durability::throwaway(),
+            runtime: basal_core::Config {
+                clock: basal_core::Clock::manual(120_000),
+                ..Default::default()
+            },
+            pool,
+            engine: Default::default(),
+        }
+    }
+
+    fn backup_store(config: &ModuleConfig, dir: &std::path::Path) -> Arc<Store> {
+        let store = Arc::new(config.open_store().unwrap());
+        let run_log = dir.join("run-log");
+        basal_core::run_cutover::Migration::new(
+            store.clone(),
+            &run_log,
+            Arc::new(basal_core::NoHooks),
+        )
+        .run()
+        .unwrap();
+        std::fs::remove_dir_all(run_log).unwrap();
+        store
+    }
+
+    fn prepare_restore(store: &Store) {
+        restore_at_rest::prepare(
+            store,
+            restore_at_rest::Inputs {
+                run_id: "startup-restore",
+                this_computer: false,
+                restored_at_ms: 100_000,
+                read_at_ms: 120_000,
+            },
+        )
+        .unwrap();
+    }
+
+    fn seed_startup_work(store: &Store, copied_work: bool) {
+        let manifest = json!({
+            "id":"old-flow", "version":1, "purpose":"Run recovery", "explanation":"Startup fixture",
+            "trigger":{"events":[{"module":"source","name":"changed","version":1}]},
+        })
+        .to_string();
+        let hash = basal_core::ids::code_hash("return 1;", &manifest);
+        store.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO flows(flow_id,created_at,owner,approved_version,first_approved_at)
+                 VALUES('old-flow',1,'agent-a',1,1);",
+            )?;
+            tx.execute(
+                "INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,approval_ref,state,installed_at,approved_at)
+                 VALUES('old-flow',1,?1,?2,'return 1;','operator','test','approved',1,1)",
+                rusqlite::params![hash.as_slice(), manifest],
+            )?;
+            tx.execute(
+                "INSERT INTO run_snapshots(snapshot_id,flow_id,flow_version,code_hash,script,manifest)
+                 VALUES(1,'old-flow',1,?1,'return 1;',?2)",
+                rusqlite::params![hash.as_slice(), manifest],
+            )?;
+            tx.execute_batch(
+                "INSERT INTO live_runs(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,
+                     trigger,attempt,admitted_at,admit_seq,admit_epoch,admit_segment,admit_offset,
+                     deadline_ms,self_input,params_input,grant_guards,end_instance)
+                 VALUES('old-run','old-flow',1,1,'event:test.run','event','{}',0,1,1,1,1,0,500000,'null','{}','[]',0);
+                 INSERT INTO trigger_inbox(flow_id,trigger_id,attempt,run_id,admitted_at)
+                 VALUES('old-flow','event:test.run',0,'old-run',1);",
+            )?;
+            if !copied_work {
+                return Ok(());
+            }
+            tx.execute_batch(
+                "INSERT INTO classify_costs(kind,run_id,position,created_at,reserved,charged,args)
+                 VALUES('flow','old-run',0,1,1,1,'{\"kept\":true}');
+                 INSERT INTO outbox(at,kind,flow_id,body) VALUES
+                    (1,'secret.revoke_flow_grants','old-flow','{\"version\":1,\"request\":{}}'),
+                    (1,'secret.flow_install_status','old-flow','{}'),
+                    (1,'flow.owner_notice','old-flow','{}'),
+                    (1,'refusal_committed','old-flow','{}');
+                 INSERT INTO flows(flow_id,created_at,owner,package) VALUES('old-template',1,'agent-a','templates');
+                 INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version,seq)
+                 VALUES('old-template','{}','[]',9000,1,1);
+                 INSERT INTO template_event_outbox(flow_id,seq,event_name,body,retry_at)
+                 VALUES('old-template',1,'flow_instance_created','{}',1);
+                 INSERT INTO flow_version_event_outbox(position,flow_id,version,seq,body,retry_at)
+                 VALUES(1,'old-flow',1,1,'{}',1);
+                 INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,run_id,version,state,next_poll_at,lost_at)
+                 VALUES('old-flow','provider','a','test',1,'old-run',1,'polling',1,1);
+                 INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,created_at,
+                     attempt,install_id,send_result,request_id,request,provider)
+                 VALUES('old-card','old-flow',1,zeroblob(32),'operator','{}','pending',1,
+                     1,'old-install','filed','provider-card','{}','approvals');
+                 INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at,
+                     elicitation_id,revision,raised_revision)
+                 VALUES('old-decision','reenable','old-flow',1,1,'{}','open',1,'provider-decision',3,3);
+                 INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+                 VALUES('old-package',1,'return 1;','{}',zeroblob(32),1);
+                 INSERT INTO package_approvals(package,version,code_hash) VALUES('old-package',1,zeroblob(32));
+                 INSERT INTO package_cards(package,version,card_id,code_hash,author,card,state,created_at,
+                     send_result,request_id,request,provider)
+                 VALUES('old-package',1,'old-package-card',zeroblob(32),'operator','{}','pending',1,
+                     'filed','provider-package','{}','approvals');
+                 INSERT INTO catalog_copy_cards(flow_id,version,attempt,card_id,origin,code_hash,install_id,
+                     intent_seq,state,created_at,send_result,request_id,request,provider)
+                 VALUES('old-flow',1,1,'old-copy-card','ensure',zeroblob(32),'copy-install',1,'pending',1,
+                     'filed','provider-copy','{}','approvals');
+                 INSERT INTO agent_move_holds(agent_id,kind,cut_id,at) VALUES('moving','frozen','prepared',1);
+                 INSERT INTO codemode_scopes(run_id,request,opened)
+                 VALUES('copied-program','{\"run_id\":\"copied-program\",\"expires_at_ms\":9999999}',
+                     '{\"scope\":{\"epoch\":7},\"expires_at_ms\":9999999}');",
+            )?;
+            Ok(())
+        }).unwrap();
+    }
+
+    fn startup_rows(store: &Store) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+        store
+            .read(|conn| {
+                [
+                    "flows",
+                    "live_runs",
+                    "run_history",
+                    "classify_costs",
+                    "outbox",
+                    "template_instances",
+                    "template_event_outbox",
+                    "flow_version_event_outbox",
+                    "flow_grant_losses",
+                    "install_cards",
+                    "decision_cards",
+                    "package_approvals",
+                    "package_cards",
+                    "catalog_copy_cards",
+                    "agent_move_holds",
+                    "codemode_scopes",
+                ]
+                .into_iter()
+                .map(|table| {
+                    let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
+                    let columns = stmt.column_count();
+                    Ok(stmt
+                        .query_map([], |row| (0..columns).map(|pos| row.get(pos)).collect())?
+                        .collect::<rusqlite::Result<_>>()?)
+                })
+                .collect()
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn held_startup_serves_without_recovering_copied_work() {
+        let dir = basal_testkit::harness::scratch("serve-held-start");
+        let config = startup_config(dir.join("store.db"));
+        let store = backup_store(&config, &dir);
+        seed_startup_work(&store, true);
+        prepare_restore(&store);
+        let original_id = store.store_id().to_owned();
+        let rows = startup_rows(&store);
+        assert!(
+            rows[1].is_empty(),
+            "preparation must stop the copied live run"
+        );
+        drop(store);
+
+        let mut serving_id = None;
+        for retry in [true, false] {
+            let probe = Arc::new(StartupProbe::default());
+            let handler = BasalHandler::new(
+                Box::new(startup_config),
+                Box::new({
+                    let probe = probe.clone();
+                    move || probe.hosts()
+                }),
+            )
+            .with_ready_hosts(Box::new({
+                let probe = probe.clone();
+                move || probe.record("adapter polling started")
+            }));
+            let ids = Arc::new(Mutex::new(Vec::new()));
+            let handler = handler
+                .with_store_initializer(Box::new({
+                    let ids = ids.clone();
+                    move |store, recovered| {
+                        assert!(recovered.is_none());
+                        let mut ids = lock(&ids);
+                        ids.push(store.store_id().to_owned());
+                        if retry && ids.len() == 1 {
+                            return Err("test initializer retries once".into());
+                        }
+                        Ok(())
+                    }
+                }))
+                .with_event_reader(probe.clone());
+
+            start(config.store_path.clone(), Some("local".into()), &handler);
+            let startup = lock(&handler.startup).take().unwrap();
+            startup.join().unwrap();
+            let module = {
+                let phase = lock(&handler.phase);
+                let Phase::Ready(module) = &*phase else {
+                    panic!("a validated restore should serve");
+                };
+                module.clone()
+            };
+            assert!(matches!(handler.health().await.status, HealthStatus::Ok));
+            assert!(!module.rt.uses_run_log());
+            assert!(module.catalog_filer_sender().is_none());
+            assert!(lock(&module.catalog_worker).is_none());
+            assert!(lock(&module.catalog_use_worker).is_none());
+            assert!(config.store_path.with_extension("dry").is_dir());
+            assert_eq!(
+                module.engine.pass().unwrap(),
+                crate::engine::PassReport::default()
+            );
+            {
+                let ids = lock(&ids);
+                assert_eq!(ids.len(), if retry { 2 } else { 1 });
+                let id = serving_id.get_or_insert_with(|| ids[0].clone());
+                assert_ne!(id.as_str(), original_id);
+                assert!(ids.iter().all(|observed| observed == id));
+            }
+
+            let observer = module.engine.spawn_loop();
+            handler.shutdown().await;
+            observer.join().unwrap();
+            assert_eq!(startup_rows(module.rt.store()), rows);
+            let calls = lock(&probe.0);
+            assert!(calls.is_empty(), "unexpected startup traffic: {calls:?}");
+            assert!(!dir.join("run-log").exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn held_startup_accepts_an_empty_restore() {
+        let dir = basal_testkit::harness::scratch("empty-held-start");
+        let mut config = startup_config(dir.join("store.db"));
+        config.pool.warm_spares = 1;
+        let store = backup_store(&config, &dir);
+        prepare_restore(&store);
+        drop(store);
+        let probe = Arc::new(StartupProbe::default());
+        let mut calls = 0;
+        let module =
+            Module::start_with_store(config, probe.hosts(), probe.clone(), |_, recovered| {
+                assert!(recovered.is_none());
+                calls += 1;
+                Ok(())
+            })
+            .expect("an empty held restore starts without flow recovery");
+        assert_eq!(calls, 1);
+        drop(module);
+        assert!(lock(&probe.0).is_empty());
+        assert!(!dir.join("run-log").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn held_startup_control_recovers_an_unmarked_live_run() {
+        let dir = basal_testkit::harness::scratch("ordinary-start-control");
+        let config = startup_config(dir.join("store.db"));
+        let store = backup_store(&config, &dir);
+        seed_startup_work(&store, false);
+        let id = store.store_id().to_owned();
+        drop(store);
+        let spawner = Arc::new(ProcessSpawner::new(&config.pool));
+        let probe = Arc::new(StartupProbe::default());
+        let mut calls = 0;
+        let module =
+            Module::start_with_store(config, probe.hosts(), spawner, |store, recovered| {
+                assert!(recovered.is_some());
+                assert_eq!(store.store_id(), id);
+                calls += 1;
+                Ok(())
+            })
+            .expect("ordinary store still recovers");
+        assert_eq!(calls, 1);
+        assert!(module.rt.uses_run_log());
+        assert_eq!(
+            module.rt.run("old-run").unwrap().state,
+            basal_core::model::RunState::NeedsReconcile
+        );
+        module.rt.store().read(|conn| {
+            let (state, history_lost): (String, i64) = conn.query_row(
+                "SELECT state, history_lost FROM flows JOIN live_runs USING(flow_id) WHERE run_id='old-run'",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!((state.as_str(), history_lost), ("enabled", 1));
+            Ok(())
+        }).unwrap();
+        let calls = lock(&probe.0);
+        assert!(calls.contains(&"flow host attach"));
+        assert!(calls.contains(&"consent attach"));
+        drop(calls);
+        drop(module);
+        assert!(dir.join("run-log").is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     struct InstallTargetPeer {
         reads: tokio::sync::mpsc::UnboundedSender<()>,

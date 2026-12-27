@@ -314,7 +314,7 @@ struct Inner {
     rt: Runtime,
     pool: Pool,
     consent: Arc<dyn Consent>,
-    scheduler: Scheduler,
+    scheduler: Option<Scheduler>,
     config: EngineConfig,
     metrics: Arc<Metrics>,
     fatal: Fatal,
@@ -420,12 +420,18 @@ impl Engine {
     ) -> Result<Self, CoreError> {
         let scheduler = rt.scheduler()?;
         Ok(Self::with_scheduler(
-            rt, pool, consent, config, metrics, fatal, scheduler,
+            rt,
+            pool,
+            consent,
+            config,
+            metrics,
+            fatal,
+            Some(scheduler),
         ))
     }
 
-    /// Startup can validate the scheduler before binding adapters, then attach
-    /// the real runtime without leaving any fallible preparation afterward.
+    /// With no scheduler the engine is dormant: it does not subscribe to work
+    /// or run either loop. A held module still shares its readers and shutdown.
     pub(crate) fn with_scheduler(
         rt: Runtime,
         pool: Pool,
@@ -433,17 +439,19 @@ impl Engine {
         config: EngineConfig,
         metrics: Arc<Metrics>,
         fatal: Fatal,
-        scheduler: Scheduler,
+        scheduler: Option<Scheduler>,
     ) -> Self {
         let wake = Arc::new(Wake::default());
-        let weak = Arc::downgrade(&wake);
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(wake) = weak.upgrade() {
-                wake.notify();
-            }
-        });
-        rt.on_work(notify.clone());
-        pool.on_change(notify);
+        if scheduler.is_some() {
+            let weak = Arc::downgrade(&wake);
+            let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Some(wake) = weak.upgrade() {
+                    wake.notify();
+                }
+            });
+            rt.on_work(notify.clone());
+            pool.on_change(notify);
+        }
         Self {
             inner: Arc::new(Inner {
                 rt,
@@ -488,6 +496,9 @@ impl Engine {
     /// returned.
     pub fn pass(&self) -> Result<PassReport, String> {
         self.check_alive()?;
+        if self.inner.scheduler.is_none() {
+            return Ok(PassReport::default());
+        }
         self.ask_modules()?;
         let mut report = self.advance_flows()?;
         self.raise_decisions(&mut CardRetries::default())
@@ -547,6 +558,9 @@ impl Engine {
 
     fn advance_flows(&self) -> Result<PassReport, String> {
         let inner = &self.inner;
+        let Some(scheduler) = &inner.scheduler else {
+            return Ok(PassReport::default());
+        };
         let fatal = |e: CoreError| self.fail(e);
         // Moved flows waiting for local approval.
         let moved = inner.rt.check_due_moved_flows().map_err(fatal)?;
@@ -557,7 +571,7 @@ impl Engine {
             let _ = wake.try_send(());
         }
         inner.rt.drain_event_backlog().map_err(fatal)?;
-        let tick = inner.scheduler.tick().map_err(fatal)?;
+        let tick = scheduler.tick().map_err(fatal)?;
         let mut admitted: Vec<String> = tick.new_runs().into_iter().map(str::to_owned).collect();
         let mut started = Vec::new();
         // Deleting old programs may take many commits, so whatever is due
@@ -565,7 +579,7 @@ impl Engine {
         let expired = inner
             .rt
             .enforce_deadlines_after(|| {
-                let tick = inner.scheduler.tick()?;
+                let tick = scheduler.tick()?;
                 admitted.extend(tick.new_runs().into_iter().map(str::to_owned));
                 started.extend(self.start_runs()?);
                 Ok(())
@@ -1032,6 +1046,9 @@ impl Engine {
 
     /// Stops the loop even when no timer or store work is due.
     pub fn stop(&self) {
+        if self.inner.scheduler.is_none() {
+            return;
+        }
         {
             let mut state = self
                 .inner
@@ -1248,6 +1265,11 @@ impl Engine {
     /// The production loops: work signals and the earliest timer, with a slow
     /// fallback. The observer watches the flow loop.
     pub fn spawn_loop(&self) -> EngineLoop {
+        if self.inner.scheduler.is_none() {
+            let (done, receiver) = std::sync::mpsc::channel();
+            let _ = done.send(Ok(()));
+            return EngineLoop { done: receiver };
+        }
         let mut threads = self.inner.threads.lock().unwrap_or_else(|p| p.into_inner());
         let threads = threads.as_mut().expect("cannot start a stopped engine");
         if let Some(transport) = basal_proto::util::lock(&self.inner.flow_scope_authority).take() {

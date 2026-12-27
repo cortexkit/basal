@@ -1,7 +1,7 @@
 //! The module assembled: store, runtime, pool, engine, dry runner and the
-//! consent plane. Recovery runs right after the runtime exists, before
-//! anything can read or drive a run, so no run a previous process left
-//! `running` is mistaken for one in progress.
+//! consent plane. Ordinary startup recovers flow runs before serving, so a
+//! run a previous process left `running` is not mistaken for one in progress.
+//! Held startup leaves flow execution off and starts the chat program service.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use basal_core::cards::{Decided, Decision};
 use basal_core::decisions::Answered;
-use basal_core::{Config, Durability, Hooks, InstallError, Runtime, Store};
+use basal_core::run_host::RecoveredHosts;
+use basal_core::{Config, Durability, Hooks, InstallError, RestoreHold, Runtime, Store};
 use basal_host::{
     CardDecision, Catalog, Consent, DecisionAnswer, DecisionEvent, DecisionSink, Host, SinkError,
 };
@@ -87,7 +88,7 @@ pub struct Module {
     pub(crate) catalog_archives: crate::catalog_consumer::Archives,
     /// The `agent-data/v1` participant Entorhinal moves agents through.
     pub agent_data: crate::agent_data::AgentData,
-    decisions: Arc<DecisionApplier>,
+    decisions: Option<Arc<DecisionApplier>>,
     /// How long drop waits for shutdown to release the module's threads.
     /// Tests shorten it to exercise a stalled shutdown quickly.
     pub(crate) shutdown_grace: Duration,
@@ -99,7 +100,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(60);
 
 pub(crate) struct PreparedStore {
     store: Arc<Store>,
-    recovered: Arc<basal_core::run_host::RecoveredHosts>,
+    recovered: Option<Arc<RecoveredHosts>>,
     hooks: Arc<dyn basal_core::Hooks>,
 }
 
@@ -164,10 +165,9 @@ impl Module {
         }
     }
 
-    /// Opens the store, recovers, and builds the rest. Nothing reads or
-    /// drives a run before `Runtime::recover` has put every run a previous
-    /// process left `running` back in line. The engine's loop is not
-    /// started here: the caller starts it (production) or pumps it (tests).
+    /// Opens the store and builds the module. Ordinary starts recover old flow
+    /// runs before serving; held starts build only their readers. The caller
+    /// starts the ordinary engine loop or pumps it on demand.
     pub fn start(
         config: ModuleConfig,
         hosts: Hosts,
@@ -176,10 +176,9 @@ impl Module {
         Self::start_with_store(config, hosts, spawner, |_, _| Ok(()))
     }
 
-    /// Prepare the store, orphan recovery, scheduler and scratch directory
-    /// before binding adapters. Bind before attaching completion sinks: a host
-    /// can poll saved calls immediately when attached. A preparation failure
-    /// therefore cannot retain an adapter's writer lease or start pool workers.
+    /// Classify the store before attempting flow recovery or binding adapters.
+    /// A failed preparation cannot retain an adapter's writer lease or start
+    /// pool workers.
     pub(crate) fn prepare(
         config: &ModuleConfig,
         hooks: Arc<dyn basal_core::Hooks>,
@@ -189,8 +188,16 @@ impl Module {
                 format!("opening the store at {}: {e}", config.store_path.display())
             })?,
         );
-        let recovered = Runtime::recover_hosts(store.clone(), hooks.clone(), &config.runtime)
-            .map_err(|e| format!("migrating/recovering flow runs: {e}"))?;
+        let recovered = match store.restore_hold() {
+            RestoreHold::Absent => Some(
+                Runtime::recover_hosts(store.clone(), hooks.clone(), &config.runtime)
+                    .map_err(|e| format!("migrating/recovering flow runs: {e}"))?,
+            ),
+            RestoreHold::Held(_) => None,
+            RestoreHold::Invalid(reason) => {
+                return Err(format!("invalid restore evidence: {reason}"));
+            }
+        };
         Ok(PreparedStore {
             store,
             recovered,
@@ -202,10 +209,7 @@ impl Module {
         config: ModuleConfig,
         hosts: Hosts,
         spawner: Arc<dyn Spawn>,
-        initialize: impl FnOnce(
-            Arc<Store>,
-            Arc<basal_core::run_host::RecoveredHosts>,
-        ) -> Result<(), String>,
+        initialize: impl FnOnce(Arc<Store>, Option<Arc<RecoveredHosts>>) -> Result<(), String>,
     ) -> Result<Self, String> {
         let prepared = Self::prepare(&config, hosts.hooks.clone())?;
         Self::start_prepared(config, hosts, spawner, prepared, initialize)
@@ -216,10 +220,7 @@ impl Module {
         mut hosts: Hosts,
         spawner: Arc<dyn Spawn>,
         prepared: PreparedStore,
-        initialize: impl FnOnce(
-            Arc<Store>,
-            Arc<basal_core::run_host::RecoveredHosts>,
-        ) -> Result<(), String>,
+        initialize: impl FnOnce(Arc<Store>, Option<Arc<RecoveredHosts>>) -> Result<(), String>,
     ) -> Result<Self, String> {
         let PreparedStore {
             store,
@@ -261,34 +262,52 @@ impl Module {
             crate::dryrun::is_scratch_name,
         );
         initialize(store.clone(), recovered.clone())?;
-        let codemode = crate::codemode::Codemode::new(
-            store.clone(),
-            &hosts,
-            codemode_pool.clone(),
-            &runtime_config,
-        )
-        .map_err(|error| format!("recovering codemode runs: {error}"))?;
-        codemode
-            .supervisor()
-            .on_intake_panic(Arc::new(fatal.on_panic()));
-        let rt = Runtime::new_staged(
-            recovered,
-            hosts.host.clone(),
-            hosts.catalog.clone(),
-            hosts.hooks,
-            None,
-            runtime_config.clone(),
-        )
-        .map_err(|e| format!("configuring recovered flow runtime: {e}"))?;
-        rt.recover()
-            .map_err(|e| format!("requeueing recovered flow runs: {e}"))?;
-        rt.warn_untracked_fleet_cards()
-            .map_err(|e| format!("checking pending fleet approval entries: {e}"))?;
-        rt.recover_unprepared_install_attempts()
-            .map_err(|e| format!("recovering unsent install attempts: {e}"))?;
-        let scheduler = rt
-            .scheduler()
-            .map_err(|e| format!("building scheduler: {e}"))?;
+        let make_codemode = || {
+            let codemode = crate::codemode::Codemode::new(
+                store.clone(),
+                &hosts,
+                codemode_pool.clone(),
+                &runtime_config,
+            )
+            .map_err(|error| format!("recovering codemode runs: {error}"))?;
+            codemode
+                .supervisor()
+                .on_intake_panic(Arc::new(fatal.on_panic()));
+            Ok::<_, String>(codemode)
+        };
+        let (rt, scheduler, codemode) = if let Some(recovered) = recovered {
+            let codemode = make_codemode()?;
+            let rt = Runtime::new_staged(
+                recovered,
+                hosts.host.clone(),
+                hosts.catalog.clone(),
+                hosts.hooks.clone(),
+                None,
+                runtime_config.clone(),
+            )
+            .map_err(|e| format!("configuring recovered flow runtime: {e}"))?;
+            rt.recover()
+                .map_err(|e| format!("requeueing recovered flow runs: {e}"))?;
+            rt.warn_untracked_fleet_cards()
+                .map_err(|e| format!("checking pending fleet approval entries: {e}"))?;
+            rt.recover_unprepared_install_attempts()
+                .map_err(|e| format!("recovering unsent install attempts: {e}"))?;
+            let scheduler = rt
+                .scheduler()
+                .map_err(|e| format!("building scheduler: {e}"))?;
+            (rt, Some(scheduler), codemode)
+        } else {
+            let rt = Runtime::new_held(
+                store.clone(),
+                hosts.host.clone(),
+                hosts.catalog.clone(),
+                hosts.hooks.clone(),
+                runtime_config.clone(),
+            )
+            .map_err(|e| format!("configuring held flow runtime: {e}"))?;
+            (rt, None, make_codemode()?)
+        };
+        let ordinary = scheduler.is_some();
         let engine = Engine::with_scheduler(
             rt.clone(),
             pool.clone(),
@@ -319,28 +338,38 @@ impl Module {
             transport: hosts.transport.clone(),
             serial: Mutex::new(()),
         });
-        engine.stage_identity_watch(hosts.transport.clone());
-        engine.stage_flow_scope_authority(hosts.transport.clone());
-        let catalog_card_worker = crate::catalog_card_worker::Worker::start(install_filer.clone());
-        let decisions = Arc::new(DecisionApplier {
-            rt: Mutex::new(Some(rt.clone())),
-            fatal: fatal.clone(),
-            catalog_filer: catalog_card_worker.sender(),
-        });
-        hosts.consent.attach(decisions.clone());
-        // Moved flows still waiting for approval are checked again once the
-        // engine runs, in case an approval arrived while basal was down.
-        rt.recheck_moved_flows(None, None)
-            .map_err(|e| format!("scheduling moved-flow approval checks: {e}"))?;
-        // That check wakes this worker for each flow that still waits.
-        let moved_flow_worker = crate::ops::moved_flows::Worker::start(install_filer.clone());
-        engine.stage_moved_flows(moved_flow_worker.sender());
-        if let Some(wake) = moved_flow_worker.sender() {
-            hosts.host.on_catalog_change(Arc::new(move || {
-                // A full channel holds a wake that the worker hasn't taken yet.
-                let _ = wake.try_send(());
-            }));
-        }
+        let (catalog_card_worker, moved_flow_worker, decisions) = if ordinary {
+            engine.stage_identity_watch(hosts.transport.clone());
+            engine.stage_flow_scope_authority(hosts.transport.clone());
+            let catalog_card_worker =
+                crate::catalog_card_worker::Worker::start(install_filer.clone());
+            let decisions = Arc::new(DecisionApplier {
+                rt: Mutex::new(Some(rt.clone())),
+                fatal: fatal.clone(),
+                catalog_filer: catalog_card_worker.sender(),
+            });
+            hosts.consent.attach(decisions.clone());
+            // Moved flows still waiting for approval are checked again once the
+            // engine runs, in case an approval arrived while basal was down.
+            rt.recheck_moved_flows(None, None)
+                .map_err(|e| format!("scheduling moved-flow approval checks: {e}"))?;
+            // That check wakes this worker for each flow that still waits.
+            let moved_flow_worker = crate::ops::moved_flows::Worker::start(install_filer.clone());
+            engine.stage_moved_flows(moved_flow_worker.sender());
+            if let Some(wake) = moved_flow_worker.sender() {
+                hosts.host.on_catalog_change(Arc::new(move || {
+                    // A full channel holds a wake that the worker hasn't taken yet.
+                    let _ = wake.try_send(());
+                }));
+            }
+            (
+                Some(catalog_card_worker),
+                Some(moved_flow_worker),
+                Some(decisions),
+            )
+        } else {
+            (None, None, None)
+        };
         let agent_data = crate::agent_data::AgentData::new(
             Arc::new(basal_host::door::TransportDoor(hosts.transport.clone())),
             hosts.transport.clone(),
@@ -349,9 +378,15 @@ impl Module {
                 .parent()
                 .map_or_else(|| PathBuf::from("agent-move"), |dir| dir.join("agent-move")),
         )
-        .with_catalog_filer(catalog_card_worker.sender());
-        agent_data.sweep(&rt);
-        pool.replenish();
+        .with_catalog_filer(
+            catalog_card_worker
+                .as_ref()
+                .and_then(crate::catalog_card_worker::Worker::sender),
+        );
+        if ordinary {
+            agent_data.sweep(&rt);
+            pool.replenish();
+        }
         // Nothing below can fail, and the threads this starts hold the store.
         codemode.supervisor().close_leftovers();
         Ok(Self {
@@ -362,8 +397,8 @@ impl Module {
             flow_transport: hosts.transport,
             flow_calls: Default::default(),
             install_filer,
-            catalog_card_worker: Mutex::new(Some(catalog_card_worker)),
-            moved_flow_worker: Mutex::new(Some(moved_flow_worker)),
+            catalog_card_worker: Mutex::new(catalog_card_worker),
+            moved_flow_worker: Mutex::new(moved_flow_worker),
             install_settings,
             engine,
             dry,
@@ -707,11 +742,13 @@ impl Module {
             codemode_pool.stop();
             engine.join_threads();
             rt.quiesce();
-            decisions
-                .rt
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take();
+            if let Some(decisions) = &decisions {
+                decisions
+                    .rt
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+            }
             drop((engine, pool, rt, decisions));
             let _ = done.send(());
         });

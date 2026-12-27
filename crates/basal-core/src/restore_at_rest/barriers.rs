@@ -450,7 +450,22 @@ fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
     );
     assert_untouched_outbox_coverage(&store, &summary);
     assert_recovery_refused(&store);
-    assert_eq!(snapshot(&store), before);
+    drop(store);
+
+    let serving =
+        Arc::new(Store::open_serving(f.root().join("core.db"), Durability::throwaway()).unwrap());
+    let held = Runtime::new_held(
+        serving,
+        Arc::new(NoIo::default()),
+        Arc::new(MockCatalog::standard()),
+        Arc::new(NoHooks),
+        config(),
+    )
+    .unwrap();
+    assert!(!held.uses_run_log());
+    assert!(matches!(held.scheduler(), Err(CoreError::Unavailable(_))));
+    assert_eq!(snapshot(held.store()), before);
+    assert!(!f.root().join("run-log").exists());
 
     let mut control = Fixture::new("sender-inventory-unmarked");
     control

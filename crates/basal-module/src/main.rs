@@ -261,8 +261,10 @@ fn serve() -> ExitCode {
     .with_daemon_capabilities(daemon_capabilities)
     .with_store_initializer(Box::new(move |_shared, _recovered| {
         #[cfg(feature = "rig-kill-hook")]
-        if std::env::var("BASAL_RIG_RETAIN_DETAIL").as_deref() == Ok("1") {
-            _recovered
+        if let Some(recovered) = _recovered
+            && std::env::var("BASAL_RIG_RETAIN_DETAIL").as_deref() == Ok("1")
+        {
+            recovered
                 .registry()
                 .retain_detail_for_test(_shared)
                 .map_err(|error| error.to_string())?;

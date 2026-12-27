@@ -37,7 +37,7 @@ use crate::kv::KvLimits;
 use crate::model::{CallRow, Run, RunState, StoredClass};
 use crate::rate::RateLimits;
 use crate::runs::Lease;
-use crate::store::Store;
+use crate::store::{RestoreHold, Store};
 
 #[cfg(test)]
 #[path = "runtime_regressions.rs"]
@@ -448,31 +448,8 @@ impl Runtime {
         store.require_unheld()?;
         let directory = store.read(crate::store::run_log_path)?;
         crate::run_cutover::Migration::new(store.clone(), &directory, hooks.clone()).run()?;
-        // Existing run-log stores may predate these indexes. They are additive,
-        // so no version bump is needed and older builds can still open the store.
-        // outbox_waiting holds only rows still waiting, for the queries that run
-        // on every engine pass; published bus events stay in the table for 30
-        // days and would otherwise be read each time. The three below it answer
-        // questions of every engine pass too: whether the clock was put back
-        // behind a schedule's last change, whether a sent event is old enough to
-        // delete, and which lost permissions are still checked.
-        // codemode_tool_calls_owed holds only the calls whose caller still waits
-        // for a late result. Every start asks for them, and the table keeps a
-        // row for each `codemode` call that ever carried a call key.
         store.write(|tx| {
-            tx.execute_batch(
-                "CREATE INDEX IF NOT EXISTS run_history_flow_ended
-                 ON run_history(flow_id, ended_at DESC, admit_seq DESC, run_id DESC);
-                 CREATE INDEX IF NOT EXISTS outbox_waiting ON outbox(kind, seq)
-                 WHERE delivered_at IS NULL AND bus_published_at IS NULL;
-                 CREATE INDEX IF NOT EXISTS schedules_updated ON schedules(state, updated_at);
-                 CREATE INDEX IF NOT EXISTS template_event_published
-                 ON template_event_outbox(published_at) WHERE published_at IS NOT NULL;
-                 CREATE INDEX IF NOT EXISTS flow_grant_losses_polling
-                 ON flow_grant_losses(flow_id, provider, grant_key) WHERE state='polling';
-                 CREATE INDEX IF NOT EXISTS codemode_tool_calls_owed
-                 ON codemode_tool_calls(run_id) WHERE published=0;",
-            )?;
+            Self::ensure_startup_indexes(tx)?;
             // Earlier builds kept the input of settled flow model calls. The
             // limit keeps a start short; later starts clear what is left.
             tx.execute(
@@ -522,6 +499,54 @@ impl Runtime {
             hooks,
             config.clock.clone(),
         )?))
+    }
+
+    // Older stores may lack these additive indexes. In particular, program
+    // recovery must be able to find the small set of unpublished replies
+    // without scanning every keyed call that the store has ever seen.
+    fn ensure_startup_indexes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS run_history_flow_ended
+             ON run_history(flow_id, ended_at DESC, admit_seq DESC, run_id DESC);
+             CREATE INDEX IF NOT EXISTS outbox_waiting ON outbox(kind, seq)
+             WHERE delivered_at IS NULL AND bus_published_at IS NULL;
+             CREATE INDEX IF NOT EXISTS schedules_updated ON schedules(state, updated_at);
+             CREATE INDEX IF NOT EXISTS template_event_published
+             ON template_event_outbox(published_at) WHERE published_at IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS flow_grant_losses_polling
+             ON flow_grant_losses(flow_id, provider, grant_key) WHERE state='polling';
+             CREATE INDEX IF NOT EXISTS codemode_tool_calls_owed
+             ON codemode_tool_calls(run_id) WHERE published=0;",
+        )?;
+        Ok(())
+    }
+
+    /// Builds the flow readers for a held serving store. There is no run log,
+    /// recovery, worker source or host attachment, and execution stays disabled.
+    pub fn new_held(
+        store: Arc<Store>,
+        host: Arc<dyn Host>,
+        catalog: Arc<dyn Catalog>,
+        hooks: Arc<dyn Hooks>,
+        config: Config,
+    ) -> Result<Self> {
+        match store.restore_hold() {
+            RestoreHold::Held(_) => {}
+            RestoreHold::Absent => {
+                return Err(CoreError::Invalid(
+                    "a held runtime requires a restore".into(),
+                ));
+            }
+            RestoreHold::Invalid(reason) => {
+                return Err(CoreError::Corrupt(format!(
+                    "invalid restore evidence: {reason}"
+                )));
+            }
+        }
+        store.write(Self::ensure_startup_indexes)?;
+        Ok(Self::new_inner(
+            store, host, catalog, hooks, None, config, None,
+        ))
     }
 
     /// Staged construction requires completed registry recovery before attach
@@ -634,15 +659,17 @@ impl Runtime {
             fs_temps: crate::retention::FsTemps::default(),
         });
         let config = Arc::new(config);
-        let work = Arc::downgrade(&shared);
-        shared.host.on_catalog_change(Arc::new(move || {
-            if let Some(shared) = work.upgrade() {
-                // Only the access records depend on the daemon's connection
-                // and catalog. Every other wait that ends when a module is
-                // back has a timer of its own, which a wake-up can't shorten.
-                shared.store.overview_changes().scope.ring_daemon();
-            }
-        }));
+        if matches!(shared.store.restore_hold(), RestoreHold::Absent) {
+            let work = Arc::downgrade(&shared);
+            shared.host.on_catalog_change(Arc::new(move || {
+                if let Some(shared) = work.upgrade() {
+                    // Only the access records depend on the daemon's connection
+                    // and catalog. Every other wait that ends when a module is
+                    // back has a timer of its own, which a wake-up can't shorten.
+                    shared.store.overview_changes().scope.ring_daemon();
+                }
+            }));
+        }
         let rt = Self { shared, config };
         {}
         rt
@@ -721,9 +748,9 @@ impl Runtime {
         )
     }
 
-    /// All runtime construction is log-backed.
+    /// Whether this runtime was built with recovered run-log hosts.
     pub fn uses_run_log(&self) -> bool {
-        true
+        self.shared.staged_hosts.is_some()
     }
 
     /// Stop this runtime's execution writes before closing hosts or workers.
@@ -799,6 +826,7 @@ impl Runtime {
 
     /// A scheduler sharing this runtime's clock and admission limits.
     pub fn scheduler(&self) -> Result<crate::schedule::Scheduler> {
+        self.store().require_unheld()?;
         let ctx = self.admit_context()?;
         Ok(crate::schedule::Scheduler::new(
             self.clone(),
