@@ -983,8 +983,9 @@ fn a_list_that_is_gone_is_reported_not_read_as_empty() {
     ));
 }
 
-/// Opens `path` the way a build without the shared lists does: the same
-/// migrations and version check, and nothing more.
+/// Isolate list storage from version compatibility. This reader knows the
+/// current migrations but neither shares lists nor records the minimum
+/// required reader version.
 fn open_as_previous_build(path: &std::path::Path) -> cortexkit_store::SqliteStore {
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
     crate::sqlite::initialize().unwrap();
@@ -1030,7 +1031,7 @@ fn an_existing_store_gets_the_list_table_and_the_previous_build_still_opens_it()
     let dir = crate::test_support::timestamp_scratch("codemode-store", "existing-v76");
     let path = dir.join("core.db");
     let previous = open_as_previous_build(&path);
-    let before = previous
+    let mut expected = previous
         .with_conn(|c| {
             assert_eq!(added(c)?, 0);
             c.execute(
@@ -1043,6 +1044,18 @@ fn an_existing_store_gets_the_list_table_and_the_previous_build_still_opens_it()
         .unwrap();
     drop(previous);
 
+    // Opening the store now records the minimum required reader version.
+    // Expect exactly its table and index so any other schema change fails.
+    expected.push((
+        "cortexkit_schema_needed".into(),
+        Some(
+            "CREATE TABLE cortexkit_schema_needed (namespace TEXT PRIMARY KEY, version INTEGER NOT NULL)"
+                .into(),
+        ),
+    ));
+    expected.push(("sqlite_autoindex_cortexkit_schema_needed_1".into(), None));
+    expected.sort_unstable();
+
     let store = Store::open(&path, Durability::throwaway()).unwrap();
     assert_eq!(store.read(|c| Ok(added(c)?)).unwrap(), 3);
     assert_eq!(own_and_read(&store, "old").1, READ_TOOL);
@@ -1053,7 +1066,15 @@ fn an_existing_store_gets_the_list_table_and_the_previous_build_still_opens_it()
     let previous = open_as_previous_build(&path);
     previous
         .with_conn(|c| {
-            assert_eq!(schema(c)?, before);
+            assert_eq!(schema(c)?, expected);
+            assert_eq!(
+                c.query_row(
+                    "SELECT version FROM cortexkit_schema_needed WHERE namespace = ?1",
+                    [crate::schema::NAMESPACE],
+                    |row| row.get::<_, u32>(0),
+                )?,
+                crate::schema::CHAIN.needed()
+            );
             // The previous build loads this column with each run and passes it
             // on as text; it writes whole lists itself.
             let own: String = c.query_row(
