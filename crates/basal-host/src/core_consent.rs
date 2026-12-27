@@ -1209,7 +1209,7 @@ impl State {
                 break;
             }
             #[cfg(test)]
-            self.waiting.lock().unwrap().left.replace(left);
+            self.waiting.lock().unwrap().left.replace((seen, left));
             wake = self
                 .cond
                 .wait_timeout(wake, left)
@@ -1338,11 +1338,11 @@ impl CoreConsent {
             )
     }
 
-    /// A decision card is about to be sent: start the poller if it is not
-    /// running yet, and wake it.
+    /// Record the wake before starting a reader. Otherwise a fast first
+    /// pass can finish before the wake and read the same page twice.
     pub(crate) fn raised(&self) {
-        self.start_polling();
         self.state.raised();
+        self.start_polling();
     }
     #[cfg(test)]
     pub(crate) fn raised_epoch(&self) -> u64 {
@@ -2115,10 +2115,10 @@ impl Consent for CoreConsent {
             .unchecked
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = open.unwrap_or_default().into_iter().collect();
+        self.state.raised();
         if !idle {
             self.start_polling();
         }
-        self.state.raised();
     }
 
     fn card_settled(&self) {
