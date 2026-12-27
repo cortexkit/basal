@@ -24,7 +24,7 @@
 #   script/flows-rig.sh stop     [--dry-run]
 #   script/flows-rig.sh manifest [--dry-run]
 #   script/flows-rig.sh credential --key-file <path> [--dry-run]
-#   script/flows-rig.sh test     [--packages] [--dry-run]
+#   script/flows-rig.sh test     [--packages | --ongoing-agent <id>] [--dry-run]
 #
 # --dry-run prints every command the subcommand would run and every file it
 # would write, with the file's content, and changes nothing.
@@ -65,6 +65,9 @@
 #             the manifest. It fails if any check failed.
 #             --packages runs only setup, the package group and its cleanup;
 #             the report marks the other groups as not run, not as a full pass.
+#             --ongoing-agent <id> selects just the watch without an end date.
+#             Give the agent ID of an existing test assistant in the rig. The
+#             scripted operator starts and ends the watch without a new hire.
 #             Full runs include codemode, using a real core-owned agent scope and a
 #             rig-only agent-run-scopes/v1 probe. It checks identity, catalog,
 #             console output, return value, CPU exhaustion and scope closure.
@@ -376,7 +379,7 @@ os.execvp(sys.argv[1], sys.argv[1:])' \
 }
 
 # `ck` against the rig. SUBC_CONNECTION_FILE is exclusive in ck's discovery
-# (it never falls back to another daemon), and any `daemon: <path>` line ck
+# (it never falls back to another daemon), and any service path that ck
 # prints must name the rig's connection file. ck prints that line only after
 # a module mutation; for read verbs, check_daemon_identity compares pids.
 rig_ck() {
@@ -385,7 +388,7 @@ rig_ck() {
     die "ck $* failed"
   }
   printf '%s\n' "$out"
-  named=$(printf '%s\n' "$out" | sed -n 's/^daemon: \(\/.*\)$/\1/p')
+  named=$(printf '%s\n' "$out" | sed -En 's/^(service|daemon): (\/.*)$/\2/p')
   if [ -n "$named" ] && [ "$named" != "$CONN" ]; then
     die "ck $* answered from $named, not the rig's $CONN"
   fi
@@ -1453,7 +1456,7 @@ check_daemon_identity() {
   [ "$(conn_pid)" = "$expected" ] || die "$CONN names pid $(conn_pid), not the rig daemon $expected"
   out=$(rig_ck daemon)
   printf '%s\n' "$out"
-  answered=$(printf '%s\n' "$out" | sed -n 's/^daemon .* · pid \([0-9][0-9]*\) · .*/\1/p')
+  answered=$(printf '%s\n' "$out" | sed -En 's/^(service|daemon) .* · pid ([0-9]+) · .*/\2/p')
   [ "$answered" = "$expected" ] || die "ck reached daemon pid '$answered', not the rig daemon $expected"
 }
 
@@ -1778,7 +1781,11 @@ PY
 # project and card approvals. Keep the operator events beside the contract report.
 cmd_test() (
   packages=0
-  if [ $# -eq 1 ]; then
+  ongoing_agent=''
+  if [ $# -eq 2 ] && [ "$1" = --ongoing-agent ]; then
+    case "$2" in ''|-*) usage ;; esac
+    ongoing_agent=$2
+  elif [ $# -eq 1 ]; then
     case "$1" in
       --packages) packages=1 ;;
       *) usage ;;
@@ -1800,6 +1807,8 @@ cmd_test() (
     say "    --results $dir/contract.json"
     if [ "$packages" = 1 ]; then
       say "    --packages (only setup, packages and cleanup; other groups not run)"
+    elif [ -n "$ongoing_agent" ]; then
+      say "    --ongoing-agent $ongoing_agent (one watch for an existing test Fonso, no hire)"
     fi
     say "    [--no-kill-hook, only when place --from-stage placed a staged ck-basal]"
     say "  (output into $dir/contract.log)"
@@ -1817,6 +1826,7 @@ cmd_test() (
   started=1
   staged=$(basal_mode)
   presence_count=$(card_presence_count "$packages" "$staged")
+  if [ -n "$ongoing_agent" ]; then presence_count=1; fi
   project=$(ensure_project "$stamp" "$presence_count")
   IFS='	' read -r project_id project_root <<EOF
 $project
@@ -1834,6 +1844,8 @@ EOF
   fi
   if [ "$packages" = 1 ]; then
     set -- "$@" --packages
+  elif [ -n "$ongoing_agent" ]; then
+    set -- "$@" --ongoing-agent "$ongoing_agent"
   fi
   say "running the contract suite (output: $dir/contract.log)"
   set +e
@@ -1894,13 +1906,13 @@ PY
 }
 
 # Count the presence calls in suite order: workspace, global, board.read,
-# local install, scoped install, crash, scoped actions, and package lifecycle.
+# local install, scoped install, crash, scoped actions, ongoing watch and package lifecycle.
 # The declined card only records its choice; Cingulate sends no presence prompt.
 card_presence_count() {
   case "$1:$2" in
-    1:*) echo 1 ;;
-    0:staged) echo 6 ;;
-    0:*) echo 8 ;;
+    1:*) echo 2 ;;
+    0:staged) echo 7 ;;
+    0:*) echo 9 ;;
   esac
 }
 
@@ -1987,8 +1999,8 @@ home = home.resolve()
 if root.is_relative_to(home):
     paths.append(quote("~/" + root.relative_to(home).as_posix()))
 expected = {
-    f'approve a request from {requester}: Register and approve project "{root.name}": {path} (requested by a local program)'
-    for requester in ("Agents and Projects", "entorhinal") for path in paths
+    f'approve a request from Fonsos and Projects: Register and approve project "{root.name}": {path} (requested by a local program)'
+    for path in paths
 }
 prompt, answer = events[:2]
 text = prompt.get("text")
@@ -2014,7 +2026,7 @@ for i, card in enumerate(cards, start=1):
         fail(f"missing verified presence for card {card_id!r}, choice {choice!r}")
     seen.add(card_id)
     prompt, answer = events[2*i:2*i+2]
-    expected = "approve a request from Approvals: Approve the request shown in Alfonso (requested by a local program)"
+    expected = "approve a request from Approvals: Approve the request shown in Alfonso (requested by Alfonso)"
     if prompt.get("event") != "prompt_shown" or prompt.get("text") != expected:
         fail(f"unexpected presence prompt for card {card_id!r}")
     if answer.get("event") != "provider_returned" or answer.get("result") != "approved":

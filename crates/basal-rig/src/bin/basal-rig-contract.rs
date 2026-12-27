@@ -8,7 +8,7 @@
 //! ```text
 //! basal-rig-contract --core-store <file> --basal-store <file>
 //!     --machine-id <file> --kill-file <file> --results <file>
-//!     --project-id <pj-…> [--no-kill-hook] [--packages]
+//!     --project-id <pj-…> [--no-kill-hook] [--packages | --ongoing-agent <id>]
 //!     --project-root <rig project directory>
 //! ```
 //!
@@ -18,9 +18,12 @@
 //! `--packages` runs only setup, packages and cleanup, with the other groups
 //! reported as not run. Its results never claim a complete suite pass.
 //!
-//! The rig runs core's projects registry as production does, against the
-//! rig's entorhinal, so the test agent is a head of the project
-//! `--project-id` names (flows-rig.sh registers it there). The supervised
+//! `--ongoing-agent <id>` tests only a watch without an end date. The scripted
+//! operator starts and ends it for an existing test assistant in the rig,
+//! identified by agent ID. This checks both stores without a hire or a chat.
+//!
+//! In the other modes, Agent Coordination hires a head for the project that
+//! `flows-rig.sh` registered with the rig's own Entorhinal. The supervised
 //! runner stand-in carries the agent's calls on the hired head's scope.
 //!
 //! The connection file comes from `SUBC_CONNECTION_FILE`, which the rig sets.
@@ -78,6 +81,7 @@ struct Args {
     /// Staged ck-basal has neither the kill switch nor journal evidence.
     no_kill_hook: bool,
     packages: bool,
+    ongoing_agent: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -96,6 +100,17 @@ fn parse_args() -> Result<Args, String> {
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         values.insert(flag, PathBuf::from(value));
+    }
+    let ongoing_agent = values
+        .remove("--ongoing-agent")
+        .map(|id| {
+            id.into_os_string()
+                .into_string()
+                .map_err(|_| "invalid agent")
+        })
+        .transpose()?;
+    if ongoing_agent.is_some() && (packages || ongoing_agent.as_deref() == Some("")) {
+        return Err("--ongoing-agent requires an agent and runs alone".into());
     }
     let mut take = |flag: &str| {
         values
@@ -120,6 +135,7 @@ fn parse_args() -> Result<Args, String> {
         project_root: take("--project-root")?,
         no_kill_hook,
         packages,
+        ongoing_agent,
     };
     match values.keys().next() {
         Some(unknown) => Err(format!("unknown argument {unknown}")),
@@ -1852,6 +1868,16 @@ async fn suite(
         kill_file: args.kill_file.clone(),
     };
 
+    if let Some(id) = &args.ongoing_agent {
+        summary.insert("selection".into(), json!("ongoing-agent"));
+        cases.push(Case::skipped(
+            "head hire, Fonso-scoped tools and all other groups",
+            "The operator creates and ends one watch for an existing test Fonso.",
+        ));
+        cases.push(package_cases::ongoing_for(&rig, None, id, &tag).await);
+        rig.client.close().await;
+        return Ok(());
+    }
     let mut setup = Case::new("setup: reset and hire the test head");
     reset(&rig, &mut setup).await;
     let agent = hire_agent(&rig, &mut setup, &tag, args).await;
@@ -1877,6 +1903,7 @@ async fn suite(
             "--packages selects only setup, the package group and its cleanup; this is not a full-suite run.",
         ));
         cases.push(package_cases::registration(&rig, &tag).await);
+        cases.push(package_cases::ongoing(&rig, &agent, &tag).await);
         cases.extend(package_cases::lifecycle(&rig, &agent, args, &tag).await);
         cases.push(
             cleanup_flows(
@@ -1974,6 +2001,7 @@ async fn suite(
     );
     cases.push(ownership::cross_agent(&rig, &agent, &tag, &machine_id).await);
     cases.push(package_cases::registration(&rig, &tag).await);
+    cases.push(package_cases::ongoing(&rig, &agent, &tag).await);
     cases.extend(package_cases::lifecycle(&rig, &agent, args, &tag).await);
 
     let cleanup_ids = vec![

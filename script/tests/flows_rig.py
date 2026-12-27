@@ -64,6 +64,23 @@ cmd_start
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("refusing: port 8791 is already taken by pid 25910", result.stderr)
 
+    def test_service_identity_must_match_the_launched_pid(self):
+        with tempfile.TemporaryDirectory() as home:
+            for label in ("daemon", "service"):
+                for pid in (123, 1234):
+                    with self.subTest(label=label, pid=pid):
+                        result = self.run_shell('''
+guard_port_ours() { :; }
+conn_pid() { echo 123; }
+rig_ck() { echo "$LABEL 0.78.0 · pid $ANSWER · up 1s"; }
+check_daemon_identity 123
+''', home, {"LABEL": label, "ANSWER": str(pid)})
+                        if pid == 123:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                        else:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("not the rig daemon 123", result.stderr)
+
     def test_start_rejects_production_daemon_even_under_the_ckdev_name(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''
@@ -749,7 +766,7 @@ rig_projects() {
       python3 - "$3" "$4" <<'PY' > "$dir/operator-events.jsonl"
 import json, sys
 name, root = sys.argv[1:]
-print(json.dumps({"event": "prompt_shown", "text": f'approve a request from Agents and Projects: Register and approve project "{name}": "{root}" (requested by a local program)'}))
+print(json.dumps({"event": "prompt_shown", "text": f'approve a request from Fonsos and Projects: Register and approve project "{name}": "{root}" (requested by a local program)'}))
 print(json.dumps({"event": "provider_returned", "result": "approved"}))
 PY
       ;;
@@ -766,16 +783,17 @@ printf '#!/bin/sh\nexit 0\n' > "$CONTRACT"
 chmod 755 "$CONTRACT"
 rig_env() {
   printf '%s\n' "$@" > "$RIG/captured-argv"
-  printf '%s\n' '{"event":"prompt_shown","text":"approve a request from Approvals: Approve the request shown in Alfonso (requested by a local program)"}' '{"event":"provider_returned","result":"approved"}' >> "$dir/operator-events.jsonl"
+  printf '%s\n' '{"event":"prompt_shown","text":"approve a request from Approvals: Approve the request shown in Alfonso (requested by Alfonso)"}' '{"event":"provider_returned","result":"approved"}' >> "$dir/operator-events.jsonl"
   printf '%s\n' '{"passed":true,"cases":[{"case":"fixture","checks":[{"passed":true}],"evidence":{"presence_answer":{"request":{"elicitationId":"el_test","choiceId":"allow"},"reply":{"ok":{"ok":true,"elicitation":{"elicitationId":"el_test","answeredChoiceId":"allow","presence":"verified"}}}}}}]}' > "$dir/contract.json"
 }
-cmd_test --packages
+cmd_test --ongoing-agent agent_example
 ''', home)
             self.assertEqual(result.returncode, 0, result.stderr)
             rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
             args = (rig / "captured-argv").read_text().splitlines()
             self.assertEqual(args[args.index("--rig-root") + 1], str(rig))
             self.assertEqual(args[args.index("--project-id") + 1], "pj_fixture")
+            self.assertEqual(args[args.index("--ongoing-agent") + 1], "agent_example")
             self.assertEqual(args[args.index("--project-root") + 1],
                              str((rig / "home/registered folders/basal-rig-20260101t000000z").resolve()))
             self.assertEqual((rig / "runtime/operator-script").read_bytes(), b"approve\napprove\n")
@@ -785,7 +803,7 @@ cmd_test --packages
             rig = Path(home) / "Work/Projects/CortexKit-scratch/ckdev-flows"
             log = rig / "results/sample/operator-events.jsonl"
             log.parent.mkdir(parents=True)
-            text = 'approve a request from Agents and Projects: Register and approve project "basal-rig-sample": "~/projects/basal-rig-sample" (requested by a local program)'
+            text = 'approve a request from Fonsos and Projects: Register and approve project "basal-rig-sample": "~/projects/basal-rig-sample" (requested by a local program)'
             prompt = {"event": "prompt_shown", "text": text}
             approved = {"event": "provider_returned", "result": "approved"}
             shell = 'guard_all_paths; check_project_operator_events "$RESULTS/sample/operator-events.jsonl" "$PROJECTS/basal-rig-sample"'
@@ -817,8 +835,8 @@ cmd_test --packages
             result_dir.mkdir(parents=True)
             log = result_dir / "operator-events.jsonl"
             report = result_dir / "contract.json"
-            project = {"event": "prompt_shown", "text": 'approve a request from Agents and Projects: Register and approve project "basal-rig-sample": "~/projects/basal-rig-sample" (requested by a local program)'}
-            card = {"event": "prompt_shown", "text": "approve a request from Approvals: Approve the request shown in Alfonso (requested by a local program)"}
+            project = {"event": "prompt_shown", "text": 'approve a request from Fonsos and Projects: Register and approve project "basal-rig-sample": "~/projects/basal-rig-sample" (requested by a local program)'}
+            card = {"event": "prompt_shown", "text": "approve a request from Approvals: Approve the request shown in Alfonso (requested by Alfonso)"}
             approved = {"event": "provider_returned", "result": "approved"}
             expected = [project, approved, card, approved]
             shell = ('guard_all_paths; check_project_operator_events '
@@ -829,6 +847,7 @@ cmd_test --packages
                 (expected + [card, approved], "verified", "el_1", "exactly 1 card prompts"),
                 (expected[:2], "verified", "el_1", "exactly 1 card prompts"),
                 ([project, approved, dict(card, text="unexpected"), approved], "verified", "el_1", "unexpected presence prompt"),
+                ([project, approved, dict(card, text=card["text"].replace("by Alfonso", "by a local program")), approved], "verified", "el_1", "unexpected presence prompt"),
                 ([project, approved, card, dict(approved, result="declined")], "verified", "el_1", "did not approve card"),
                 (expected, None, "el_1", "missing verified presence"),
                 (expected, "verified", "el_other", "missing verified presence"),
@@ -925,6 +944,8 @@ cmd_test --packages
             dry = self.run_shell('DRY=1; cmd_test --packages', home)
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertIn("--packages (only setup, packages and cleanup; other groups not run)", dry.stdout)
+            counts = self.run_shell('card_presence_count 1 rig-build; card_presence_count 0 staged; card_presence_count 0 rig-build', home)
+            self.assertEqual(counts.stdout.splitlines(), ["2", "7", "9"])
 
     def test_core_revision_comes_from_the_manifest_and_must_match(self):
         with tempfile.TemporaryDirectory() as home:
