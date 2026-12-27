@@ -316,13 +316,16 @@ pub(crate) fn values(
 pub(crate) fn instance_values(
     record: &Map<String, Value>,
 ) -> std::result::Result<Vec<SqlValue>, String> {
-    if record
-        .get("creation_missing")
-        .is_some_and(|value| value.as_bool() != Some(true))
+    let row = values(record, INSTANCE, &["kind", "creation_missing"], "instance")?;
+    if let Some(marker) = record.get("creation_missing")
+        && !marker
+            .as_i64()
+            .zip(record["incarnation"].as_i64())
+            .is_some_and(|(source, incarnation)| (1..=incarnation).contains(&source))
     {
-        return Err("instance.creation_missing must be true when present".into());
+        return Err("instance.creation_missing must be a positive integer no greater than instance.incarnation".into());
     }
-    values(record, INSTANCE, &["kind", "creation_missing"], "instance")
+    Ok(row)
 }
 
 fn valid_copy_params(text: &str) -> bool {

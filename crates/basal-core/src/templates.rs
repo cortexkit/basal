@@ -1402,6 +1402,32 @@ pub(crate) fn missing_creation_key(flow: &str) -> String {
     format!("creation_missing:{flow}")
 }
 
+pub(crate) fn creation_source_key(flow: &str) -> String {
+    format!("creation_source:{flow}")
+}
+
+/// A moved lifetime can have a higher local number but still owe its original
+/// creation trigger. The binding is valid only for the local lifetime it names.
+pub(crate) fn creation_source_incarnation(
+    conn: &rusqlite::Connection,
+    flow: &str,
+) -> crate::Result<i64> {
+    let (incarnation, binding): (i64, Option<String>) = conn.query_row(
+        "SELECT t.incarnation,m.value FROM template_instances t
+         LEFT JOIN meta m ON m.key=?2 WHERE t.flow_id=?1",
+        rusqlite::params![flow, creation_source_key(flow)],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if let Some((bound, source)) = binding.as_deref().and_then(|value| value.split_once(':'))
+        && bound.parse::<i64>().ok() == Some(incarnation)
+        && let Ok(source) = source.parse::<i64>()
+        && (1..=incarnation).contains(&source)
+    {
+        return Ok(source);
+    }
+    Ok(incarnation)
+}
+
 /// The live instances that are switched on although their creation run is noted
 /// as missing. That happens if an earlier build, which doesn't know the note, was
 /// put back and switched the instance on, or if the run couldn't be admitted at
@@ -1436,12 +1462,7 @@ pub(crate) fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate
 /// Whether the creation run of the instance's current lifetime was admitted on
 /// this computer. The record of a trigger outlives its run.
 fn creation_admitted(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
-    let incarnation: i64 = conn.query_row(
-        "SELECT incarnation FROM template_instances WHERE flow_id=?1",
-        [flow],
-        |r| r.get(0),
-    )?;
-    let trigger = crate::run_admission::creation_trigger(incarnation);
+    let trigger = crate::run_admission::creation_trigger(creation_source_incarnation(conn, flow)?);
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2)
              OR EXISTS(SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?3)",
@@ -2166,6 +2187,9 @@ impl crate::Runtime {
                     (1, 0)
                 };
                 tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version,incarnation,seq) VALUES (?1,?2,?3,?5,?6,?7,?8) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version,incarnation,seq])?;
+                if starting {
+                    tx.execute("DELETE FROM meta WHERE key=?1", [creation_source_key(&id)])?;
+                }
                 if replaced {
                     crate::agent_move::lift_replaced(tx, &id)?;
                 }

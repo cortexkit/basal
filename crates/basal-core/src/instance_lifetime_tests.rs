@@ -460,6 +460,32 @@ fn owed(f: &TestRuntime) -> Vec<String> {
     )
 }
 
+fn answer_watch_resume(
+    f: &TestRuntime,
+    flow: &str,
+    choice: Option<&str>,
+) -> crate::decisions::Answered {
+    let path = basal_host::DecisionPath::Consent("cingulate".into());
+    let card = f.rt.decisions_due().unwrap().remove(0);
+    assert_eq!(card.flow_id, flow);
+    f.rt.select_decision_path(card.seq, &path, true).unwrap();
+    f.rt.decision_raised(card.seq, card.revision, "resume-card")
+        .unwrap();
+    let answer = basal_host::DecisionAnswer {
+        grant_context: Some(card.context().unwrap()),
+        elicitation_id: "resume-card".into(),
+        choice: choice.map(str::to_owned),
+        presence_verified: true,
+        dedup_key: Some(card.dedup_key),
+        flow_id: card.flow_id,
+        version: card.version,
+        decision: card.kind,
+        run_id: None,
+        call_key: None,
+    };
+    f.rt.answer_decision_on(&path, &answer).unwrap()
+}
+
 #[test]
 fn a_moved_paused_watch_runs_its_missing_setup_once_on_resume() {
     use crate::agent_move;
@@ -479,31 +505,8 @@ fn a_moved_paused_watch_runs_its_missing_setup_once_on_resume() {
         source.rt.uninstall_flow(flow).unwrap();
         source.rt.config().clock.set(NOW + 1);
         assert_eq!(create(&source)["paused"], true);
-        let path = basal_host::DecisionPath::Consent("cingulate".into());
-        let card = source.rt.decisions_due().unwrap().remove(0);
-        assert_eq!(card.flow_id, flow);
-        source
-            .rt
-            .select_decision_path(card.seq, &path, true)
-            .unwrap();
-        source
-            .rt
-            .decision_raised(card.seq, card.revision, "resume-card")
-            .unwrap();
-        let answer = basal_host::DecisionAnswer {
-            grant_context: Some(card.context().unwrap()),
-            elicitation_id: "resume-card".into(),
-            choice: choice.map(str::to_owned),
-            presence_verified: true,
-            dedup_key: Some(card.dedup_key),
-            flow_id: card.flow_id,
-            version: card.version,
-            decision: card.kind,
-            run_id: None,
-            call_key: None,
-        };
         assert_eq!(
-            source.rt.answer_decision_on(&path, &answer).unwrap(),
+            answer_watch_resume(&source, flow, choice),
             Answered::Now(state)
         );
         assert_eq!(creations(&source), ["created:1"]);
@@ -570,6 +573,155 @@ fn a_moved_paused_watch_runs_its_missing_setup_once_on_resume() {
         destination.rt.enable_flow_as(flow, &operator).unwrap();
         assert_eq!(creations(&destination), ["created:2"]);
         assert!(owed(&destination).is_empty());
+    }
+}
+
+#[test]
+fn restoring_a_paused_watch_uses_its_original_creation_trigger() {
+    use crate::agent_move;
+    use crate::decisions::{Answered, CardState};
+
+    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const AWAY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let operator = crate::Actor::Operator("operator".into());
+
+    let source = runtime();
+    store_template(&source);
+    let first = create(&source);
+    let flow = first["flow_id"].as_str().unwrap();
+    source.rt.uninstall_flow(flow).unwrap();
+    source.rt.config().clock.set(NOW + 1);
+    assert_eq!(create(&source)["paused"], true);
+    assert_eq!(
+        answer_watch_resume(&source, flow, None),
+        Answered::Now(CardState::Expired)
+    );
+    assert_eq!(owed(&source), ["2"]);
+    let bytes = source
+        .rt
+        .store()
+        .write(|tx| {
+            agent_move::freeze(tx, "BASAL", CUT, NOW + 1)?.unwrap();
+            let bytes = agent_move::encode(tx, "BASAL", CUT)?.unwrap();
+            agent_move::archive(tx, "BASAL", CUT, "archive", NOW + 1)?;
+            Ok(bytes)
+        })
+        .unwrap();
+    let older = agent_move::stream::decode(&bytes).unwrap();
+
+    for floor in [3, 2] {
+        let receiver = runtime();
+        store_template(&receiver);
+        receiver.rt.config().clock.set(NOW + 2);
+        let apply_cut = || {
+            receiver
+                .rt
+                .store()
+                .write(|tx| {
+                    agent_move::activate(tx, "BASAL", CUT, &older, NOW + 2)?.unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                receiver.rt.check_moved_flows(None).unwrap().approved,
+                [flow]
+            );
+            assert!(!receiver.rt.flow(flow).unwrap().unwrap().enabled);
+        };
+        let move_away = || {
+            receiver.rt.end_instance(flow).unwrap();
+            receiver
+                .rt
+                .store()
+                .write(|tx| {
+                    agent_move::freeze(tx, "BASAL", AWAY, NOW + 2)?.unwrap();
+                    agent_move::release(tx, "BASAL", AWAY, "away", NOW + 2)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let resume = || assert!(receiver.rt.enable_flow_as(flow, &operator).unwrap());
+        let running = || {
+            texts(
+                &receiver,
+                "SELECT trigger_id||':'||template_incarnation FROM live_runs",
+            )
+        };
+        let tombstoned = |incarnation| {
+            let key = crate::admission::trigger_key(flow, &format!("created:{incarnation}"));
+            receiver
+                .rt
+                .store()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?1)",
+                        [&key],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+
+        apply_cut();
+        if floor == 3 {
+            receiver.rt.end_instance(flow).unwrap();
+            assert_eq!(create(&receiver)["paused"], true);
+        }
+        resume();
+        assert_eq!(running(), [format!("created:{floor}:{floor}")]);
+        move_away();
+        apply_cut();
+        assert!(tombstoned(floor));
+        assert!(running().is_empty());
+        if floor == 3 {
+            assert!(!tombstoned(2));
+            let (_, notes) = receiver
+                .rt
+                .instantiate_selected(
+                    "on-create",
+                    Some(1),
+                    "BASAL",
+                    &json!({}),
+                    "1h",
+                    InstanceMaker::Agent { agent_id: "BASAL" },
+                )
+                .unwrap();
+            assert!(
+                !notes.setup_kept,
+                "the floor's trigger is not the owed setup"
+            );
+            resume();
+            assert_eq!(
+                running(),
+                ["created:2:3"],
+                "the older setup has its own trigger despite the floor"
+            );
+            assert_eq!(
+                texts(
+                    &receiver,
+                    "SELECT value FROM meta WHERE key LIKE 'creation_source:%'"
+                ),
+                ["3:2"]
+            );
+            move_away();
+            apply_cut();
+            assert!(tombstoned(2));
+        }
+
+        resume();
+        assert!(running().is_empty(), "the original setup already ran here");
+        assert!(owed(&receiver).is_empty());
+        receiver.rt.end_instance(flow).unwrap();
+        assert!(create(&receiver).get("paused").is_none());
+        let next = floor + 1;
+        assert_eq!(running(), [format!("created:{next}:{next}")]);
+        assert!(
+            texts(
+                &receiver,
+                "SELECT key FROM meta WHERE key LIKE 'creation_source:%'"
+            )
+            .is_empty()
+        );
     }
 }
 

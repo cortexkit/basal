@@ -590,6 +590,20 @@ fn a_moved_creation_marker_names_the_receivers_incarnation_after_its_floor() {
         .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| r.get(0))
         .unwrap();
     assert_eq!(marker, "3");
+
+    let check_export = |source| {
+        let again = staged_from(&conn, CUT);
+        let instance = again.of_kind("instance").next().unwrap();
+        assert_eq!(instance["incarnation"], 3);
+        assert_eq!(instance["creation_missing"], source);
+    };
+    check_export(1);
+    conn.execute(
+        "UPDATE meta SET value='2:1' WHERE key=?1",
+        [crate::templates::creation_source_key(flow)],
+    )
+    .unwrap();
+    check_export(3);
 }
 
 #[test]

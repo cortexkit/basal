@@ -137,16 +137,16 @@ fn both_move_formats_refuse_missing_or_invalid_instance_ends() {
 }
 
 #[test]
-fn only_v2_accepts_a_true_creation_marker_on_an_instance() {
+fn only_v2_accepts_an_original_creation_incarnation_on_an_instance() {
     let bytes = sample();
     let at = instance_frame(&bytes);
     let marked = edited(&bytes, at, |instance| {
-        instance["creation_missing"] = json!(true)
+        instance["creation_missing"] = json!(1)
     });
     let staged = decode(&marked).unwrap();
     assert_eq!(
         staged.of_kind("instance").next().unwrap()["creation_missing"],
-        true
+        1
     );
 
     let v1 = edited(&marked, 0, |header| header["format"] = json!(FORMAT_V1));
@@ -155,9 +155,13 @@ fn only_v2_accepts_a_true_creation_marker_on_an_instance() {
     );
     for bad in [
         Value::Null,
+        json!(true),
         json!(false),
-        json!(1),
-        json!("true"),
+        json!(-1),
+        json!(0),
+        json!(2),
+        json!(0.5),
+        json!("1"),
         json!([]),
         json!({}),
     ] {
@@ -169,7 +173,7 @@ fn only_v2_accepts_a_true_creation_marker_on_an_instance() {
             "accepted {bad}"
         );
     }
-    let invalid = edited(&bytes, 1, |flow| flow["creation_missing"] = json!(true));
+    let invalid = edited(&bytes, 1, |flow| flow["creation_missing"] = json!(1));
     assert!(
         matches!(decode(&invalid), Err(DecodeError::Damaged(message)) if message.contains("creation_missing"))
     );
