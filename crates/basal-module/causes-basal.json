@@ -206,6 +206,12 @@
       ]
     },
     {
+      "code": "restore_changed",
+      "group": "settings",
+      "about": "The restore or the set of automations to switch back on has changed. Review it again before choosing.",
+      "values": []
+    },
+    {
       "code": "restore_reminders_due",
       "group": "other",
       "about": "These reminders were due by restore time. The backup has no start for them. The original computer might have sent them later.",
