@@ -85,7 +85,7 @@ unicode-general-category = "1.1"
 # (such as keeping the consumer's launch nonce current after an in-place
 # daemon upgrade) land without an edit here; the rest stay pinned exactly.
 subc-client-rs = "0.52.33"
-subc-os = "=0.1.94"
+subc-os = "=0.1.95"
 subc-protocol = "=0.40.16"
 subc-transport = "=0.20.4"
 async-trait = "0.1"
