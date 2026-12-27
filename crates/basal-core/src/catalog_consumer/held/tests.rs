@@ -103,6 +103,7 @@ fn flow(name: &str, root: bool) -> Value {
 
 fn active_read() -> Value {
     json!({
+        "generation": 42,
         "active": {"generation_id": "G", "state": "active", "consumers": ["basal"],
             "closure": [flow("a", true), flow("b", false)]},
         "ready": [], "locked": [{"name": "@example/a", "incarnation": "inc-a"}]
@@ -369,6 +370,7 @@ fn denials_survive_bad_neighbors_failure_restart_and_a_new_incarnation() {
     let mut outside = flow("outside", false);
     outside["incarnation"] = json!("new-inc");
     let read = json!({
+        "generation": 43,
         "active":{"generation_id":"H", "state":"active", "consumers":["basal"], "closure":[outside, flow("b", false)]},
         "ready":[], "locked":[]
     });
@@ -426,6 +428,48 @@ fn a_revoked_row_is_denied_even_if_the_pin_changes_or_the_store_reopens() {
 
 fn withdrawn(store: &Store) -> BTreeSet<String> {
     marker(store).selection.unwrap().pending_withdrawals
+}
+
+#[test]
+fn unreadable_journal_generation_cannot_confirm_withdraw_or_match_ready() {
+    let f = fixture();
+    let store = &f.store;
+    let valid = active_read();
+    let selection = marker(store).selection.unwrap();
+    for generation in [
+        None,
+        Some(json!(null)),
+        Some(json!("42")),
+        Some(json!(42.5)),
+        Some(json!(i64::MAX as u64 + 1)),
+    ] {
+        refresh(store, &valid, true);
+        assert_eq!(confirmed(store), ["example--a", "example--b"]);
+        let mut read = valid.clone();
+        if let Some(generation) = generation {
+            read["generation"] = generation;
+        } else {
+            read.as_object_mut().unwrap().remove("generation");
+        }
+        refresh(store, &read, false);
+        assert_eq!(
+            confirmed(store),
+            Vec::<String>::new(),
+            "unreadable journal generation retained confirmation"
+        );
+        assert!(withdrawn(store).is_empty());
+
+        read["ready"] = json!([valid["active"]]);
+        assert!(!GenerationEvidence::decode(&read).ready_matches_selection(&selection));
+    }
+    refresh(store, &valid, false);
+    assert_eq!(
+        withdrawn(store),
+        BTreeSet::from(["example--omitted".into()])
+    );
+    let mut valid = valid;
+    valid["ready"] = json!([valid["active"]]);
+    assert!(GenerationEvidence::decode(&valid).ready_matches_selection(&selection));
 }
 
 #[test]

@@ -170,6 +170,7 @@ impl Store {
 /// or unreadable read. An unreadable ready entry still occupies its list slot.
 #[derive(Default)]
 pub struct GenerationEvidence<'a> {
+    journal_position: Option<i64>,
     active: Option<Active<'a>>,
     ready: Option<Vec<Target<'a>>>,
     locked: Option<BTreeMap<&'a str, Vec<&'a str>>>,
@@ -207,6 +208,7 @@ impl<'a> GenerationEvidence<'a> {
     pub fn decode(reply: &'a Value) -> Self {
         let active = &reply["active"];
         Self {
+            journal_position: reply["generation"].as_i64(),
             active: active.is_object().then(|| Active {
                 target: Target::decode(active),
                 state: active["state"].as_str(),
@@ -247,7 +249,17 @@ impl<'a> GenerationEvidence<'a> {
         }
     }
 
+    /// The Catalog journal position is required for generation decisions. It
+    /// is not the generation ID or the local commit sequence. Revocations that
+    /// match pins in the active closure can still be recorded without it.
+    pub fn has_readable_journal_position(&self) -> bool {
+        self.journal_position.is_some()
+    }
+
     pub(super) fn ready_matches_selection(&self, selection: &Selection) -> bool {
+        if !self.has_readable_journal_position() {
+            return false;
+        }
         let (Some([target]), Some(locked)) = (self.ready.as_deref(), &self.locked) else {
             return false;
         };
@@ -535,6 +547,9 @@ fn evaluate(
     marker: &Marker,
     read: &GenerationEvidence<'_>,
 ) -> Result<(Option<Confirmation>, BTreeSet<String>)> {
+    if !read.has_readable_journal_position() {
+        return Ok((None, BTreeSet::new()));
+    }
     if let (Some(selection), Some(active), Some(ready), Some(locked)) =
         (&marker.selection, &read.active, &read.ready, &read.locked)
         && active.in_force()
