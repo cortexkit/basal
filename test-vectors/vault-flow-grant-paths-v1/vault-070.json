@@ -1,0 +1,186 @@
+[
+  {
+    "case": "all",
+    "reply": {
+      "binding": {
+        "destination": {
+          "kind": "agent_api_key",
+          "use": {
+            "host": "example.com",
+            "location": "authorization_bearer",
+            "path_prefix": ""
+          }
+        },
+        "holder": {
+          "code_hash": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "flow_id": "release watcher",
+          "install_id": "install-one",
+          "kind": "flow",
+          "machine_id": "deadbeef100000000000000000000000",
+          "version": 3
+        },
+        "methods": [
+          "GET"
+        ],
+        "name": "mango-key"
+      },
+      "deliver_until_ms": 1700086400000,
+      "grant": {
+        "payload_b64url": "eyJjb21wdXRlcnMiOlsiZGVhZGJlZWYxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjM1MTQyYjE5MjdlNDNmZjRiYWJlNzBlMzRiYjBjYmMwIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiY29kZV9oYXNoIjoiMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYSIsImZsb3dfaWQiOiJyZWxlYXNlIHdhdGNoZXIiLCJpbnN0YWxsX2lkIjoiaW5zdGFsbC1vbmUiLCJraW5kIjoiZmxvdyIsIm1hY2hpbmVfaWQiOiJkZWFkYmVlZjEwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsInZlcnNpb24iOjN9LCJtZXRob2RzIjpbIkdFVCJdLCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7Imhvc3QiOiJleGFtcGxlLmNvbSIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJwYXRoX3ByZWZpeCI6IiJ9fSwiaWQiOiJtYW5nby1rZXkiLCJraW5kIjoic2VjcmV0In19XX0",
+        "record_b64url": "eyJjb21wdXRlcnMiOlsiZGVhZGJlZWYxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTcwMDA4NjQwMDAwMCwiZmxlZXRfaWQiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImlkIjoiMzUxNDJiMTkyN2U0M2ZmNGJhYmU3MGUzNGJiMGNiYzAiLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDAwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiMzFhMTcyZWE2NTYwNWZmY2E2NTRhMzg1MTI4MWFmMjM0MGVmOWY5NWRkYWY2Nzc3M2RhOWY1ODM5N2NiNDI4MSJ9"
+      },
+      "request_id": "01HF7YAT00N3D4BSQ3JEM5K5YW"
+    },
+    "saved": {
+      "host": "example.com"
+    },
+    "target": {
+      "host": "example.com",
+      "path": "/",
+      "scheme": "https"
+    }
+  },
+  {
+    "case": "exact",
+    "reply": {
+      "binding": {
+        "destination": {
+          "kind": "agent_api_key",
+          "use": {
+            "host": "example.com",
+            "location": "authorization_bearer",
+            "path_prefix": "/demo"
+          }
+        },
+        "holder": {
+          "code_hash": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "flow_id": "release watcher",
+          "install_id": "install-one",
+          "kind": "flow",
+          "machine_id": "deadbeef100000000000000000000000",
+          "version": 3
+        },
+        "methods": [
+          "GET"
+        ],
+        "name": "mango-key"
+      },
+      "deliver_until_ms": 1700086400000,
+      "grant": {
+        "payload_b64url": "eyJjb21wdXRlcnMiOlsiZGVhZGJlZWYxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6ImUzN2M2NGJmMmQ5ZDhhYzMzNjU0NzQxYzJlYTQyMzkwIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiY29kZV9oYXNoIjoiMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYSIsImZsb3dfaWQiOiJyZWxlYXNlIHdhdGNoZXIiLCJpbnN0YWxsX2lkIjoiaW5zdGFsbC1vbmUiLCJraW5kIjoiZmxvdyIsIm1hY2hpbmVfaWQiOiJkZWFkYmVlZjEwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsInZlcnNpb24iOjN9LCJtZXRob2RzIjpbIkdFVCJdLCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7Imhvc3QiOiJleGFtcGxlLmNvbSIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJwYXRoX3ByZWZpeCI6Ii9kZW1vIn19LCJpZCI6Im1hbmdvLWtleSIsImtpbmQiOiJzZWNyZXQifX1dfQ",
+        "record_b64url": "eyJjb21wdXRlcnMiOlsiZGVhZGJlZWYxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTcwMDA4NjQwMDAwMCwiZmxlZXRfaWQiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImlkIjoiZTM3YzY0YmYyZDlkOGFjMzM2NTQ3NDFjMmVhNDIzOTAiLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDAwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNWI1MjUyYTYwMWE1YTFjMWY1YTA3N2ExNzMxYzgxZjY5YzgxNzFlYjE4NmYwMGI4Zjc3OTJlZmVmOTBiZDJlMSJ9"
+      },
+      "request_id": "01HF7YAT0002F14DH6659KVN0Y"
+    },
+    "saved": {
+      "host": "example.com",
+      "path_prefix": "/demo"
+    },
+    "target": {
+      "host": "example.com",
+      "path": "/demo",
+      "scheme": "https"
+    }
+  },
+  {
+    "case": "child",
+    "reply": {
+      "binding": {
+        "destination": {
+          "kind": "agent_api_key",
+          "use": {
+            "host": "example.com",
+            "location": "authorization_bearer",
+            "path_prefix": "/demo"
+          }
+        },
+        "holder": {
+          "code_hash": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "flow_id": "release watcher",
+          "install_id": "install-one",
+          "kind": "flow",
+          "machine_id": "deadbeef100000000000000000000000",
+          "version": 3
+        },
+        "methods": [
+          "GET"
+        ],
+        "name": "mango-key"
+      },
+      "deliver_until_ms": 1700086400000,
+      "grant": {
+        "payload_b64url": "eyJjb21wdXRlcnMiOlsiZGVhZGJlZWYxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjU0ZjkzNjhkZWUxMDU4MGViOTM3ZjIxMjI3MDhkY2E3IiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiY29kZV9oYXNoIjoiMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYSIsImZsb3dfaWQiOiJyZWxlYXNlIHdhdGNoZXIiLCJpbnN0YWxsX2lkIjoiaW5zdGFsbC1vbmUiLCJraW5kIjoiZmxvdyIsIm1hY2hpbmVfaWQiOiJkZWFkYmVlZjEwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsInZlcnNpb24iOjN9LCJtZXRob2RzIjpbIkdFVCJdLCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7Imhvc3QiOiJleGFtcGxlLmNvbSIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJwYXRoX3ByZWZpeCI6Ii9kZW1vIn19LCJpZCI6Im1hbmdvLWtleSIsImtpbmQiOiJzZWNyZXQifX1dfQ",
+        "record_b64url": "eyJjb21wdXRlcnMiOlsiZGVhZGJlZWYxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTcwMDA4NjQwMDAwMCwiZmxlZXRfaWQiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImlkIjoiNTRmOTM2OGRlZTEwNTgwZWI5MzdmMjEyMjcwOGRjYTciLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDAwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiYjZiMmI5ZDgyOWYxNGI0MzcxMjRmYjExODkxZjJlMzA0NDk5YjAzMDkyODZiYTYyZDIxZjZiZGFkZWY5MWE4NCJ9"
+      },
+      "request_id": "01HF7YAT00RM3D9BXVESY4B5E5"
+    },
+    "saved": {
+      "host": "example.com",
+      "path_prefix": "/demo"
+    },
+    "target": {
+      "host": "example.com",
+      "path": "/demo/child",
+      "scheme": "https"
+    }
+  },
+  {
+    "case": "narrow",
+    "reply": {
+      "binding": {
+        "destination": {
+          "kind": "agent_api_key",
+          "use": {
+            "host": "example.com",
+            "location": "authorization_bearer",
+            "path_prefix": ""
+          }
+        },
+        "holder": {
+          "code_hash": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "flow_id": "release watcher",
+          "install_id": "install-one",
+          "kind": "flow",
+          "machine_id": "deadbeef100000000000000000000000",
+          "version": 3
+        },
+        "methods": [
+          "GET"
+        ],
+        "name": "mango-key"
+      },
+      "deliver_until_ms": 1700086400000,
+      "grant": {
+        "payload_b64url": "eyJjb21wdXRlcnMiOlsiZGVhZGJlZWYxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVjaXNpb24iOiJ1c2UiLCJleHBpcmVzX2F0X21zIjpudWxsLCJncmFudF9pZCI6IjBmMmNhYWQ1YTA4ZWU0MGFhMWUxZTNkMGI5MDZkYWUwIiwiaXNzdWVyIjoiY2xhdXN0cnVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjIiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiNjg4MzAyNjlmM2RiZWFlMGZiOTVjODlhMzUyMmI3MDNhOWRkZTRjZmQ2NzNjOTlkYjY2Nzk1NGYzZTRmOGJiZSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InVzZSIsImxhYmVsIjoiVXNlIHRoaXMgc2VjcmV0In1dLCJob2xkZXIiOnsiY29kZV9oYXNoIjoiMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYTBhMGEwYSIsImZsb3dfaWQiOiJyZWxlYXNlIHdhdGNoZXIiLCJpbnN0YWxsX2lkIjoiaW5zdGFsbC1vbmUiLCJraW5kIjoiZmxvdyIsIm1hY2hpbmVfaWQiOiJkZWFkYmVlZjEwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsInZlcnNpb24iOjN9LCJtZXRob2RzIjpbIkdFVCJdLCJzdWJqZWN0Ijp7ImRlc3RpbmF0aW9uIjp7ImtpbmQiOiJhZ2VudF9hcGlfa2V5IiwidXNlIjp7Imhvc3QiOiJleGFtcGxlLmNvbSIsImxvY2F0aW9uIjoiYXV0aG9yaXphdGlvbl9iZWFyZXIiLCJwYXRoX3ByZWZpeCI6IiJ9fSwiaWQiOiJtYW5nby1rZXkiLCJraW5kIjoic2VjcmV0In19XX0",
+        "record_b64url": "eyJjb21wdXRlcnMiOlsiZGVhZGJlZWYxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTcwMDA4NjQwMDAwMCwiZmxlZXRfaWQiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImlkIjoiMGYyY2FhZDVhMDhlZTQwYWExZTFlM2QwYjkwNmRhZTAiLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDAwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiNDNjZjI0NzdkNmFhMDZkYmIwYWYxMmQ2ZDQwMjE0OTNlZDBmN2NiOWFjOTg3MzgyMzkwOWVmYmJhODBiYTQyOCJ9"
+      },
+      "request_id": "01HF7YAT00Q4A26ED6GDMYPD9Y"
+    },
+    "saved": {
+      "host": "example.com"
+    },
+    "target": {
+      "host": "example.com",
+      "path": "/demo",
+      "scheme": "https"
+    }
+  },
+  {
+    "case": "sibling",
+    "reply": {
+      "error": {
+        "class": "permanent",
+        "code": "not_found"
+      }
+    },
+    "saved": {
+      "host": "example.com",
+      "path_prefix": "/demo"
+    },
+    "target": {
+      "host": "example.com",
+      "path": "/demo2",
+      "scheme": "https"
+    }
+  }
+]
