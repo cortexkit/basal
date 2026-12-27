@@ -117,31 +117,47 @@ pub(super) struct HandoffFixture {
 
 impl HandoffFixture {
     pub fn new(phase: Phase) -> Self {
-        let run = RunFixture::new(phase);
+        Self::with_files(phase, false, None, STORE_CONTENTS, LEASE_CONTENTS)
+    }
+
+    pub fn with_files(
+        phase: Phase,
+        this_computer: bool,
+        format: Option<u64>,
+        store_contents: &[u8],
+        lease_contents: &[u8],
+    ) -> Self {
+        let mut run = RunFixture::new(phase);
+        run.reply["plan"]["this_computer"] = json!(this_computer);
+        sign_plan(&mut run.reply);
         let mut store = FolderEntry::new(STORE_ID, "items/private-store");
         store.to = Some(STORE_FILE.into());
         store.to_is = Some("file".into());
         store.read_at_ms = Some(STORE_READ_AT_MS);
-        store.digest = Some(single_file_digest(STORE_SOURCE, STORE_CONTENTS));
+        store.digest = Some(single_file_digest(STORE_SOURCE, store_contents));
+        if let Some(format) = format {
+            store.formats.insert(STORE_FILE.into(), format);
+        }
         let mut lease = FolderEntry::new(LEASE_ID, "items/private-lease");
         lease.to = Some(LEASE_FILE.into());
         lease.to_is = Some("file".into());
         lease.read_at_ms = Some(LEASE_READ_AT_MS);
-        lease.digest = Some(single_file_digest(LEASE_SOURCE, LEASE_CONTENTS));
+        lease.digest = Some(single_file_digest(LEASE_SOURCE, lease_contents));
 
         let store_folder = run.handoff.join(&store.path);
         let lease_folder = run.handoff.join(&lease.path);
         fs::create_dir_all(&store_folder).unwrap();
         fs::create_dir_all(&lease_folder).unwrap();
-        fs::write(store_folder.join(STORE_SOURCE), STORE_CONTENTS).unwrap();
-        fs::write(lease_folder.join(LEASE_SOURCE), LEASE_CONTENTS).unwrap();
-        let document = Handoff::new("basal", vec![store, lease])
+        fs::write(store_folder.join(STORE_SOURCE), store_contents).unwrap();
+        fs::write(lease_folder.join(LEASE_SOURCE), lease_contents).unwrap();
+        let mut document = Handoff::new("basal", vec![store, lease])
             .with_restore_run(RUN_ID)
             .with_undo(run.undo.to_str().unwrap())
             .with_computer(Computer {
                 machine_id: Some("private-source-computer".into()),
                 ..Computer::default()
             });
+        document.this_computer = this_computer;
         let mut fixture = Self {
             run,
             document: serde_json::to_value(document).unwrap(),

@@ -1,6 +1,9 @@
 use std::fmt;
 
+use cortexkit_causes::{Cause, Causes};
 use cortexkit_restore::answer::{Answer, codes};
+
+const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
 
 /// A restore-command refusal category. Contains no service or filesystem data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,19 +14,29 @@ pub enum RestoreErrorKind {
     FolderUnreadable,
     OtherModule,
     UpdateRequired,
+    NoRoom,
+    StageFailed,
 }
 
 /// A restore-command error safe to display or serialize as a refusal.
 #[derive(Debug)]
-pub struct RestoreError(RestoreErrorKind);
+pub struct RestoreError(RestoreErrorKind, Option<u64>);
 
 impl RestoreError {
     pub(super) const fn new(kind: RestoreErrorKind) -> Self {
-        Self(kind)
+        Self(kind, None)
+    }
+
+    pub(super) const fn no_room(needs_bytes: Option<u64>) -> Self {
+        Self(RestoreErrorKind::NoRoom, needs_bytes)
     }
 
     pub const fn kind(&self) -> RestoreErrorKind {
         self.0
+    }
+
+    pub const fn needs_bytes(&self) -> Option<u64> {
+        self.1
     }
 
     pub const fn code(&self) -> &'static str {
@@ -33,6 +46,8 @@ impl RestoreError {
             RestoreErrorKind::FolderUnreadable => codes::FOLDER_UNREADABLE,
             RestoreErrorKind::OtherModule => codes::OTHER_MODULE,
             RestoreErrorKind::UpdateRequired => codes::UPDATE_REQUIRED,
+            RestoreErrorKind::NoRoom => codes::NO_ROOM,
+            RestoreErrorKind::StageFailed => RESTORE_STAGE_FAILED,
         }
     }
 
@@ -50,11 +65,25 @@ impl RestoreError {
             RestoreErrorKind::UpdateRequired => {
                 "This copy needs a newer version of the program. The original data is unchanged."
             }
+            RestoreErrorKind::NoRoom => {
+                "There is not enough space to prepare the copy. The original data is unchanged."
+            }
+            RestoreErrorKind::StageFailed => {
+                "Could not prepare the copy. The original data is unchanged."
+            }
         }
     }
 
     pub fn refusal(&self) -> Answer {
-        Answer::refused(self.code(), self.sentence())
+        match self.0 {
+            RestoreErrorKind::NoRoom => Answer::no_room(self.sentence(), self.needs_bytes(), None),
+            RestoreErrorKind::StageFailed => {
+                let causes = Causes::new(vec![Cause::new(self.code(), "disk")])
+                    .expect("one fixed restore cause");
+                Answer::refused(self.code(), self.sentence()).with_causes(&causes)
+            }
+            _ => Answer::refused(self.code(), self.sentence()),
+        }
     }
 }
 

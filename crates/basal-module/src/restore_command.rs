@@ -3,6 +3,7 @@
 mod error;
 pub mod handoff;
 pub mod run;
+pub mod stage;
 
 pub use error::{RestoreError, RestoreErrorKind};
 
