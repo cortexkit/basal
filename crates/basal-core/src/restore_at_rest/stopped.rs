@@ -1,6 +1,9 @@
 //! Read reminder evidence and stop stored flow work without publishing anything.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
+};
 
 use jiff::Timestamp;
 use rusqlite::{Transaction, params};
@@ -26,7 +29,7 @@ pub enum ReminderOutcome {
     Upcoming,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reminder {
     pub flow_id: String,
     pub trigger_id: String,
@@ -36,6 +39,18 @@ pub struct Reminder {
     pub(crate) agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
+}
+
+impl fmt::Debug for Reminder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reminder")
+            .field("flow_id", &self.flow_id)
+            .field("trigger_id", &self.trigger_id)
+            .field("due_ms", &self.due_ms)
+            .field("outcome", &self.outcome)
+            .field("agent_id", &self.agent_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

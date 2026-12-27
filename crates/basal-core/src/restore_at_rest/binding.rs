@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use super::{MARKER_KEY, MARKER_VERSION, Summary, positions, programs, validate};
+use super::{MARKER_KEY, MARKER_VERSION, Summary, positions, programs, validate, watermark};
 use crate::{CoreError, Result};
 
 const INITIALIZATION_KEY: &str = "restore.local_initialization";
@@ -89,9 +89,8 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
     }
     validate(summary.inputs())
         .map_err(|error| CoreError::Corrupt(format!("{MARKER_KEY}: {error}")))?;
-    if initialization.run_id != summary.run_id
-        || initialization.marker_digest != marker_digest(&text)
-    {
+    let digest = marker_digest(&text);
+    if initialization.run_id != summary.run_id || initialization.marker_digest != digest {
         return Err(CoreError::Corrupt(format!(
             "{INITIALIZATION_KEY} does not match {MARKER_KEY}"
         )));
@@ -117,15 +116,19 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
         MARKER_KEY,
     )?;
     positions::check(conn, &summary.old_rows_through)?;
+    watermark::Watermark::load_held(conn, summary, &digest)?;
     Ok(Evidence::Held(Box::new(binding)))
 }
 
 pub(super) fn save_prepared(tx: &Transaction<'_>, summary: &Summary) -> Result<()> {
     let text = encode(MARKER_KEY, summary)?;
+    let digest = marker_digest(&text);
+    let end_facts = watermark::capture_end_facts(tx, &summary.held_flow_ids)?;
+    watermark::Watermark::new(summary, &digest, end_facts, None)?.save(tx)?;
     save_meta(tx, MARKER_KEY, &text)?;
     LocalInitialization {
         run_id: summary.run_id.clone(),
-        marker_digest: marker_digest(&text),
+        marker_digest: digest,
         state: InitializationState::NotInitialized,
     }
     .save(tx)?;
@@ -155,7 +158,7 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(key: &str, text: &str) -> R
     if !text.trim_start().starts_with('{') {
         return Err(CoreError::Corrupt(format!("{key}: expected a JSON object")));
     }
-    serde_json::from_str(text).map_err(|error| CoreError::Corrupt(format!("{key}: {error}")))
+    serde_json::from_str(text).map_err(|_| CoreError::Corrupt(format!("{key}: invalid record")))
 }
 
 pub(super) fn encode(key: &str, value: &impl Serialize) -> Result<String> {

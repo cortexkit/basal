@@ -86,10 +86,7 @@ impl Watermark {
             .optional()?
             .ok_or_else(|| corrupt("missing record"))?
             .ok_or_else(|| corrupt("expected JSON text"))?;
-        if !text.trim_start().starts_with('{') {
-            return Err(corrupt("expected a JSON object"));
-        }
-        let record: Self = serde_json::from_str(&text).map_err(|_| corrupt("invalid record"))?;
+        let record: Self = binding::decode(KEY, &text)?;
         if record.version != VERSION {
             return Err(corrupt("unknown version"));
         }
@@ -107,30 +104,36 @@ impl Watermark {
         binding::save_meta(tx, KEY, &binding::encode(KEY, self)?)
     }
 
+    #[cfg(test)]
     pub(super) fn summary_digest(&self) -> &str {
         &self.summary_digest
     }
 
+    #[cfg(test)]
     pub(super) fn end_facts(&self) -> &[EndFact] {
         &self.end_facts
     }
 
+    #[cfg(test)]
     pub(super) fn effective_cutoff(&self, summary: &Summary) -> i64 {
         self.cutoff
             .unwrap_or(summary.restored_at_ms)
             .max(summary.restored_at_ms)
     }
 
+    #[cfg(test)]
     pub(super) fn latest_crossing(&self, summary: &Summary, observed_at_ms: i64) -> Option<i64> {
         self.uncrossed_boundaries(summary)
             .filter(|&boundary| boundary <= observed_at_ms)
             .max()
     }
 
+    #[cfg(test)]
     pub(super) fn next_boundary(&self, summary: &Summary) -> Option<i64> {
         self.uncrossed_boundaries(summary).min()
     }
 
+    #[cfg(test)]
     fn uncrossed_boundaries(&self, summary: &Summary) -> impl Iterator<Item = i64> {
         let cutoff = self.effective_cutoff(summary);
         self.boundaries(summary).filter(move |&ms| ms > cutoff)

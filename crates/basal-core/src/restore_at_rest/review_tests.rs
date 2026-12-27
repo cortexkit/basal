@@ -64,11 +64,13 @@ fn page(review: &Review, offset: usize) -> Value {
 
 #[test]
 fn review_shapes_preserve_pinned_occurrences_and_omit_unknown_fields() {
+    const NOTE: &str = "  Pinned\nolder note 🧭  ";
     let old = Reminder {
         agent_id: Some("pinned-agent".into()),
-        note: Some("  Pinned\nolder note 🧭  ".into()),
+        note: Some(NOTE.into()),
         ..reminder("reminder", "trigger-a", 90, StartedUnknown)
     };
+    assert!(!format!("{old:?}").contains("Pinned"));
     let newer = Reminder {
         note: Some("Superseding note".into()),
         ..reminder("reminder", "trigger-b", 90, NotStarted)
@@ -82,6 +84,7 @@ fn review_shapes_preserve_pinned_occurrences_and_omit_unknown_fields() {
             old,
         ],
     );
+    assert!(!format!("{saved:?}").contains("Pinned"));
     let review = Review::new(
         &saved,
         110,
@@ -101,7 +104,7 @@ fn review_shapes_preserve_pinned_occurrences_and_omit_unknown_fields() {
             "restore": status,
             "reminders": [
                 {"flow_id": "another", "at_ms": 90, "outcome": "not_started"},
-                {"flow_id": "reminder", "agent_id": "pinned-agent", "note": "  Pinned\nolder note 🧭  ",
+                {"flow_id": "reminder", "agent_id": "pinned-agent", "note": NOTE,
                  "title": "Pinned older note 🧭", "at_ms": 90, "outcome": "started_unknown"},
                 {"flow_id": "reminder", "note": "Superseding note", "title": "Superseding note",
                  "at_ms": 90, "outcome": "not_started"},

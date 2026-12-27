@@ -47,7 +47,7 @@ fn record(store: &Store) -> Value {
     serde_json::from_str(&text(store, RECORD_KEY)).unwrap()
 }
 
-fn assert_refusal_without_writes(store: &Store, inputs: Inputs<'_>, message: &str) {
+fn assert_refusal_without_writes(store: &Store, inputs: Inputs<'_>, message: &str) -> CoreError {
     let before = dump_entire_store(store);
     let writes = store.write_transactions_for_test();
     let error = prepare(store, inputs).unwrap_err();
@@ -55,6 +55,7 @@ fn assert_refusal_without_writes(store: &Store, inputs: Inputs<'_>, message: &st
     assert!(error.to_string().contains(message), "{error}");
     assert_eq!(store.write_transactions_for_test(), writes);
     assert_eq!(dump_entire_store(store), before);
+    error
 }
 
 #[test]
@@ -294,19 +295,12 @@ fn marker_binding_covers_exact_bytes_and_every_required_field() {
     );
 
     // Bind each edited text so its structural or range check must refuse it.
+    let malformed = "restore.at_rest: invalid record";
     for (field, message) in [
-        (
-            "restored_programs_count",
-            "missing field `restored_programs_count`",
-        ),
-        (
-            "restored_programs_digest",
-            "missing field `restored_programs_digest`",
-        ),
-        (
-            "codemode_late_results",
-            "missing field `codemode_late_results`",
-        ),
+        ("restored_programs_count", malformed),
+        ("restored_programs_digest", malformed),
+        ("codemode_late_results", malformed),
+        ("version", malformed),
         (
             "outbox",
             "outbox: restore position exceeds SQLite integer range",
@@ -315,6 +309,7 @@ fn marker_binding_covers_exact_bytes_and_every_required_field() {
         let mut edited: Value = serde_json::from_str(&original).unwrap();
         match field {
             "outbox" => edited["old_rows_through"]["outbox"] = json!(i64::MAX as u64 + 1),
+            "version" => edited["version"] = json!("private-summary-value"),
             "codemode_late_results" => {
                 edited["old_rows_through"]
                     .as_object_mut()
@@ -341,6 +336,7 @@ fn marker_binding_covers_exact_bytes_and_every_required_field() {
                 Ok(())
             })
             .unwrap();
-        assert_refusal_without_writes(f.store(), R2, message);
+        let error = assert_refusal_without_writes(f.store(), R2, message);
+        assert_eq!(error, CoreError::Corrupt(message.into()));
     }
 }

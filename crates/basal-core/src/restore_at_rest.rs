@@ -30,7 +30,6 @@ mod programs;
 pub mod review;
 mod serving;
 mod stopped;
-#[cfg(test)]
 mod watermark;
 
 #[cfg(test)]
