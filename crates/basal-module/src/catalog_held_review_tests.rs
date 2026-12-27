@@ -9,6 +9,9 @@ use subc_client_rs::{RouteBindRequest, RouteHandle};
 use subc_protocol::Principal;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
+#[path = "catalog_held_refresh_tests.rs"]
+mod refresh_cases;
+
 const INCARNATION: &str = "41414141414141414141414141414141";
 const SCRIPT: &str = "return 'same script';";
 const TIMEOUT: Duration = Duration::from_secs(5);

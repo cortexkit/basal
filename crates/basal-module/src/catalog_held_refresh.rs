@@ -1,0 +1,259 @@
+//! Serial Catalog refresh while restored copies are held. Neither the ordinary
+//! activation loop nor copy reconciliation belongs on this path.
+
+use super::*;
+use basal_core::catalog_consumer::held::{
+    EvidenceWrite, GenerationEvidence, HeldCommit, HeldProgress, HeldWriteRefusal, flow_incarnation,
+};
+use std::collections::BTreeMap;
+
+struct Read {
+    position: HeldProgress,
+    reply: Result<Value, WireError>,
+}
+
+#[derive(Default)]
+pub(super) struct Refresh {
+    // Keep the entire read on a local write failure: a later read might no
+    // longer report a denial that has not made it into the marker yet.
+    unsaved: Option<Read>,
+}
+
+impl Refresh {
+    pub(super) fn read_and_apply(
+        &mut self,
+        rt: &Runtime,
+        transport: &dyn Transport,
+        findings: &Mutex<Findings>,
+        wake: &Wake,
+    ) -> Result<(), Retry> {
+        wake.begin_refresh();
+        let store = rt.store();
+        loop {
+            let Read {
+                mut position,
+                reply,
+            } = if let Some(read) = self.unsaved.take() {
+                read
+            } else {
+                let Some(position) = store
+                    .held_catalog_progress()
+                    .map_err(|error| Retry::new(None, error))?
+                else {
+                    return Ok(());
+                };
+                let reply = wire::install_generation(transport);
+                store.mark_held_catalog_evidence_unsaved();
+                Read { position, reply }
+            };
+            let evidence = reply.as_ref().map_or_else(
+                |_| GenerationEvidence::default(),
+                GenerationEvidence::decode,
+            );
+            match store.record_held_catalog_evidence(&position, &evidence, wake.omissions_held()) {
+                Ok(EvidenceWrite::Saved { omissions_held }) => {
+                    wake.hold_held_omissions(omissions_held)
+                }
+                Ok(EvidenceWrite::Refused(HeldWriteRefusal::Superseded)) => continue,
+                Ok(EvidenceWrite::Refused(HeldWriteRefusal::Unavailable)) => return Ok(()),
+                Err(error) => {
+                    self.unsaved = Some(Read { position, reply });
+                    return Err(Retry::new(None, error));
+                }
+            }
+
+            let raw = reply
+                .as_ref()
+                .map_err(|error| Retry::new(None, error.clone()))?;
+            let Some(journal) = raw["generation"].as_i64() else {
+                return Err(Retry::new(
+                    None,
+                    WireError::Unreadable("install generation has no journal position".into()),
+                ));
+            };
+            match apply_target(rt, transport, findings, wake, &mut position, raw, &evidence) {
+                Ok(Some(HeldWriteRefusal::Superseded)) => continue,
+                Ok(Some(HeldWriteRefusal::Unavailable)) => return Ok(()),
+                Ok(None) => {}
+                Err(retry) => {
+                    let Failure::Content(refusal) = retry.failure.as_ref() else {
+                        return Err(retry);
+                    };
+                    lock(findings).bad_generation = Some((
+                        Finding {
+                            generation: journal,
+                            at_ms: rt.config().clock.now_ms(),
+                            kind: FindingKind::BadGeneration {
+                                field: refusal.field.clone(),
+                            },
+                        },
+                        retry.generation_id,
+                    ));
+                    return Ok(());
+                }
+            }
+            // Ack decisions belong after evidence and any commit, using this
+            // same read and the position returned by that commit.
+            return Ok(());
+        }
+    }
+}
+
+fn apply_target(
+    rt: &Runtime,
+    transport: &dyn Transport,
+    findings: &Mutex<Findings>,
+    wake: &Wake,
+    position: &mut HeldProgress,
+    raw: &Value,
+    evidence: &GenerationEvidence<'_>,
+) -> Result<Option<HeldWriteRefusal>, Retry> {
+    let (value, active) = match raw["ready"].as_array().map(Vec::as_slice) {
+        Some([ready]) => (ready, false),
+        Some([]) => {
+            let active = &raw["active"];
+            if !matches!(active["state"].as_str(), Some("active" | "degraded")) {
+                return Ok(None);
+            }
+            (active, true)
+        }
+        _ => {
+            return Err(Retry::new(
+                None,
+                content(
+                    "",
+                    "generation",
+                    "expected at most one readable ready target",
+                ),
+            ));
+        }
+    };
+    let id = value["generation_id"].as_str().filter(|id| !id.is_empty());
+    let fail = |failure| Retry::new(id, failure);
+    let target = Target::deserialize(value)
+        .map_err(|_| fail(content("", "generation", "invalid install target")))?;
+    if active
+        && !target
+            .consumers
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| id == MODULE_ID))
+    {
+        return Ok(None);
+    }
+    // Validate the entire envelope and resolve every incarnation before the
+    // first archive read. A missing kind cannot be treated as a non-flow.
+    target
+        .flow_ids()
+        .map_err(|error| fail(content("", "closure", error.to_string())))?;
+    let locks = decode_locks(&raw["locked"]).ok_or_else(|| {
+        fail(WireError::Unreadable("install lock list is unreadable".into()).into())
+    })?;
+    let Some(packages) = packages_with_incarnations(&target, &locks).map_err(fail)? else {
+        // A lock can change without a new generation id. Never cache this
+        // refusal or skip the incarnation preflight on a later read.
+        tracing::debug!(target: "catalog_consumer", code = "incarnation_conflict", "held catalog install target refused");
+        return Ok(None);
+    };
+
+    let id = target.generation_id.as_str();
+    if position.progress().committed_id.as_deref() == Some(id)
+        || lock(findings)
+            .bad_generation
+            .as_ref()
+            .is_some_and(|(_, refused_id)| refused_id.as_deref() == Some(id))
+    {
+        return Ok(None);
+    }
+    let mut roots = Vec::with_capacity(packages.len());
+    for (package, incarnation) in packages {
+        let (root, _) = package
+            .fetch(
+                |sha256| wire::read_blob(transport, sha256, MAX_ARCHIVE_BYTES).map(Arc::new),
+                incarnation,
+            )
+            .map_err(fail)?;
+        let Some(prepared) = rt
+            .prepare_held_catalog_root(position, root)
+            .map_err(|error| fail(core_failure(&package.name, error)))?
+        else {
+            return Ok(Some(HeldWriteRefusal::Superseded));
+        };
+        roots.push(prepared.with_generation_connect_ref(package.connect_ref));
+    }
+    let commit = if active {
+        rt.commit_held_active_catalog_generation(
+            position,
+            id,
+            &roots,
+            evidence,
+            wake.omissions_held(),
+        )
+    } else {
+        rt.commit_held_catalog_generation(position, id, &roots, evidence)
+    };
+    match commit.map_err(|error| fail(core_failure("", error)))? {
+        HeldCommit::Ignored => {}
+        HeldCommit::Refused(refusal) => return Ok(Some(refusal)),
+        HeldCommit::Applied {
+            position: committed,
+            observation_changed,
+            omissions_held,
+        } => {
+            *position = committed;
+            wake.hold_held_omissions(omissions_held);
+            if observation_changed {
+                lock(findings).observation_changed = Some(Finding {
+                    generation: raw["generation"]
+                        .as_i64()
+                        .expect("journal already validated"),
+                    at_ms: rt.config().clock.now_ms(),
+                    kind: FindingKind::ObservationChanged,
+                });
+            }
+        }
+    }
+    Ok(None)
+}
+
+type Locks<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+
+fn decode_locks(value: &Value) -> Option<Locks<'_>> {
+    let mut locks = Locks::new();
+    for entry in value.as_array()? {
+        let name = entry["name"].as_str().filter(|name| !name.is_empty())?;
+        let incarnations = locks.entry(name).or_default();
+        if let Some(value) = entry.get("incarnation").filter(|value| !value.is_null()) {
+            incarnations.push(value.as_str()?);
+        }
+    }
+    Some(locks)
+}
+
+fn packages_with_incarnations(
+    target: &Target,
+    locks: &Locks<'_>,
+) -> Result<Option<Vec<(Package, String)>>, Failure> {
+    let mut packages = Vec::new();
+    for entry in target
+        .entries()?
+        .iter()
+        .filter(|entry| entry["kind"] == "flow")
+    {
+        let package = Package::decode(entry.clone())?;
+        let from_lock = locks
+            .get(package.name.as_str())
+            .into_iter()
+            .flatten()
+            .copied();
+        let Some(incarnation) = flow_incarnation(
+            entry["root"].as_bool().expect("validated root flag"),
+            package.incarnation.as_deref(),
+            from_lock,
+        )
+        .map(str::to_owned) else {
+            return Ok(None);
+        };
+        packages.push((package, incarnation));
+    }
+    Ok(Some(packages))
+}
