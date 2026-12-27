@@ -41,7 +41,7 @@ jiff-tzdb = "0.1.8"
 cortexkit-test-support = "=0.1.19"
 # The fleet's storage mechanics: open with the single-writer lease, WAL and a
 # busy timeout, and versioned migrations. Pinned exactly, as astrocyte does.
-cortexkit-store = { version = "=0.5.1", features = ["sqlite"] }
+cortexkit-store = { version = "=0.5.13", features = ["sqlite"] }
 cortexkit-store-types = "0.2.4"
 cortexkit-role-tool-provider = "=0.15.42"
 cortexkit-role-tool-display = "=0.1.19"
@@ -81,12 +81,12 @@ unicode-general-category = "1.1"
 # The module shell. subc-client-rs owns HELLO, route binding, health and the
 # frame lifecycle; subc-protocol is the manifest and route vocabulary it
 # speaks. Keep the scope-stamp reader current with the protocol.
-# subc-client-rs takes any 0.52 patch from 0.52.33 on so its patch fixes
+# subc-client-rs takes any 0.52 patch from 0.52.35 on so its patch fixes
 # (such as keeping the consumer's launch nonce current after an in-place
 # daemon upgrade) land without an edit here; the rest stay pinned exactly.
-subc-client-rs = "0.52.33"
-subc-os = "=0.1.94"
-subc-protocol = "=0.40.16"
+subc-client-rs = "0.52.35"
+subc-os = "=0.1.95"
+subc-protocol = "=0.40.19"
 subc-transport = "=0.20.4"
 async-trait = "0.1"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }
