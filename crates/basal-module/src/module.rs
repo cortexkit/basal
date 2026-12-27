@@ -105,6 +105,10 @@ pub(crate) struct PreparedStore {
     hooks: Arc<dyn basal_core::Hooks>,
 }
 
+#[cfg(test)]
+#[path = "startup_lock_tests.rs"]
+mod startup_lock_tests;
+
 impl Module {
     pub(crate) fn automations_held(&self) -> bool {
         !matches!(self.rt.store().restore_hold(), RestoreHold::Absent)
@@ -198,11 +202,19 @@ impl Module {
         config: &ModuleConfig,
         hooks: Arc<dyn basal_core::Hooks>,
     ) -> Result<PreparedStore, String> {
-        let store = Arc::new(
-            Store::open_serving(&config.store_path, config.durability).map_err(|e| {
-                format!("opening the store at {}: {e}", config.store_path.display())
-            })?,
-        );
+        let folder = config.store_path.parent().ok_or("missing store folder")?;
+        let guard = crate::restore_lock::RestoreLock::acquire(folder)
+            .map_err(|e| format!("locking the store for startup: {e}"))?;
+        let store = Store::open_locked(&config.store_path, config.durability, guard.into_file())
+            .map_err(|e| format!("opening the store at {}: {e}", config.store_path.display()))?;
+        Self::prepare_store(config, hooks, Arc::new(store))
+    }
+
+    fn prepare_store(
+        config: &ModuleConfig,
+        hooks: Arc<dyn basal_core::Hooks>,
+        store: Arc<Store>,
+    ) -> Result<PreparedStore, String> {
         let recovered = match store.restore_hold() {
             RestoreHold::Absent => Some(
                 Runtime::recover_hosts(store.clone(), hooks.clone(), &config.runtime)
@@ -226,7 +238,11 @@ impl Module {
         spawner: Arc<dyn Spawn>,
         initialize: impl FnOnce(Arc<Store>, Option<Arc<RecoveredHosts>>) -> Result<(), String>,
     ) -> Result<Self, String> {
-        let prepared = Self::prepare(&config, hosts.hooks.clone())?;
+        // The isolated harness owns its scratch folder. Only the supervised
+        // service opens a destination shared with the stopped restore command.
+        let store = Store::open_serving(&config.store_path, config.durability)
+            .map_err(|e| format!("opening the store at {}: {e}", config.store_path.display()))?;
+        let prepared = Self::prepare_store(&config, hosts.hooks.clone(), Arc::new(store))?;
         Self::start_prepared(config, hosts, spawner, prepared, initialize)
     }
 

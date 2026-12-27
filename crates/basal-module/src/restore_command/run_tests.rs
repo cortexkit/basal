@@ -10,6 +10,60 @@ use crate::restore_command::test_support::{RUN_ID, RunFixture, run_call, sign_pl
 
 const PHASES: [Phase; 4] = [Phase::Here, Phase::Check, Phase::Place, Phase::Undo];
 
+#[tokio::test]
+async fn command_locks_the_confirmed_folder_and_checks_again_before_use() {
+    use std::cell::Cell;
+
+    for phase in PHASES {
+        let fixture = RunFixture::new(phase);
+        let reads = Cell::new(0);
+        let read = async |call: &Call| {
+            if reads.get() == 1 {
+                assert_eq!(
+                    RestoreLock::acquire(&fixture.data).err().unwrap().kind(),
+                    ErrorKind::WouldBlock
+                );
+            }
+            reads.set(reads.get() + 1);
+            check_step(call, fixture.reply.clone())
+        };
+        let held = LockedStep::acquire_with(&fixture.call, &read)
+            .await
+            .unwrap();
+        assert_eq!(reads.get(), 2);
+        assert_eq!(held.checked_step().phase(), phase);
+        let refusal = LockedStep::acquire_with(&fixture.call, &read)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refusal.code(), "in_use");
+        assert_eq!(reads.get(), 3);
+        assert!(!fixture.data.exists());
+        drop(held);
+        drop(RestoreLock::acquire(&fixture.data).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_changed_plan_releases_the_lock_without_touching_data() {
+    let fixture = RunFixture::new(Phase::Place);
+    let first = std::cell::Cell::new(true);
+    let refusal = LockedStep::acquire_with(&fixture.call, async |call: &Call| {
+        let mut reply = fixture.reply.clone();
+        if !first.replace(false) {
+            reply["plan"]["backup"]["manifest_id"] = json!("different");
+            sign_plan(&mut reply);
+        }
+        check_step(call, reply)
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refusal.code(), "run_unknown");
+    assert!(!fixture.data.exists());
+    drop(RestoreLock::acquire(&fixture.data).unwrap());
+}
+
 #[test]
 fn recheck_binds_the_original_plan_destination_confirmation_and_copy() {
     let fixture = RunFixture::new(Phase::Place);

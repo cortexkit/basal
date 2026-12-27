@@ -128,6 +128,9 @@ pub enum RestoreHold {
 
 pub struct Store {
     inner: SqliteStore,
+    // Drop after SQLite closes. A request can retain this store even after
+    // the service has stopped accepting new calls.
+    _restore_lock: Option<std::fs::File>,
     overview_changes: std::sync::Arc<crate::overview_changes::OverviewChanges>,
     pub(crate) event_subscriptions: crate::events::SubscriptionDiagnostics,
     pub(crate) event_manifests: crate::events::ParsedManifests,
@@ -192,6 +195,15 @@ impl Store {
         )
     }
 
+    /// Keep the service's exclusive folder lock through the last store close.
+    /// The caller takes the lock before opening SQLite, not in the data folder
+    /// that a restore may replace.
+    pub fn open_locked(path: &Path, durability: Durability, lock: std::fs::File) -> Result<Self> {
+        let mut store = Self::open_serving(path, durability)?;
+        store._restore_lock = Some(lock);
+        Ok(store)
+    }
+
     /// Opens the store of a dry run, which nothing reads after it. Nothing in it
     /// has to survive a power loss, so neither its commits nor its run log wait
     /// for the disk. A live store can't be opened this way: its file names
@@ -238,6 +250,7 @@ impl Store {
             .map_err(backend)?;
         let mut store = Self {
             inner,
+            _restore_lock: None,
             overview_changes,
             event_subscriptions: Default::default(),
             event_manifests: Default::default(),

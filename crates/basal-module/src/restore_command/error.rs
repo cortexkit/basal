@@ -10,6 +10,8 @@ const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
 #[non_exhaustive]
 pub enum RestoreErrorKind {
     RunUnknown,
+    InUse,
+    LockUnavailable,
     NoDestination,
     FolderUnreadable,
     OtherModule,
@@ -42,6 +44,8 @@ impl RestoreError {
     pub const fn code(&self) -> &'static str {
         match self.0 {
             RestoreErrorKind::RunUnknown => codes::RUN_UNKNOWN,
+            RestoreErrorKind::InUse => codes::IN_USE,
+            RestoreErrorKind::LockUnavailable => codes::HERE_UNREADABLE,
             RestoreErrorKind::NoDestination => codes::NO_DESTINATION,
             RestoreErrorKind::FolderUnreadable => codes::FOLDER_UNREADABLE,
             RestoreErrorKind::OtherModule => codes::OTHER_MODULE,
@@ -55,6 +59,12 @@ impl RestoreError {
         match self.0 {
             RestoreErrorKind::RunUnknown => {
                 "The restore service did not confirm this step. The original data is unchanged."
+            }
+            RestoreErrorKind::InUse => {
+                "The Automations data is in use. The original data is unchanged."
+            }
+            RestoreErrorKind::LockUnavailable => {
+                "Automations could not lock its data folder. The original data is unchanged."
             }
             RestoreErrorKind::NoDestination => {
                 "The restore service did not say where to put the copy. The original data is unchanged."

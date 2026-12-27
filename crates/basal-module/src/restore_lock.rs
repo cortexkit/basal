@@ -9,10 +9,14 @@ use std::path::{Path, PathBuf};
 /// Exclusive ownership of the restore lock until this guard is dropped.
 #[must_use = "dropping the guard releases the restore lock"]
 pub struct RestoreLock {
-    _file: File,
+    file: File,
 }
 
 impl RestoreLock {
+    pub(crate) fn into_file(self) -> File {
+        self.file
+    }
+
     /// Locks `.<folder name>.restore.lock` next to `data_folder` without waiting.
     ///
     /// The caller supplies an absolute, clean directory path whose parent is
@@ -22,7 +26,7 @@ impl RestoreLock {
     pub fn acquire(data_folder: &Path) -> io::Result<Self> {
         let file = open_private(&lock_path(data_folder)?)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => Err(ErrorKind::WouldBlock.into()),
             Err(TryLockError::Error(error)) => Err(error),
         }

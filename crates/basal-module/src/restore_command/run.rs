@@ -15,6 +15,7 @@ use serde_json::Value;
 use subc_client_rs::consumer::{ConsumerOptions, SubcConsumer};
 
 use super::{RestoreError, RestoreErrorKind};
+use crate::restore_lock::RestoreLock;
 
 const MODULE: &str = "basal";
 const STORE_FILE: &str = "store.db";
@@ -75,7 +76,7 @@ impl fmt::Debug for CheckedStep {
 
 /// Read from the same user's local service even when Automations is stopped.
 /// A lost connection, an older service and a missing run all refuse the step.
-pub async fn current_step(call: &Call) -> Result<CheckedStep, RestoreError> {
+async fn current_step(call: &Call) -> Result<CheckedStep, RestoreError> {
     let run = requested_run(call)?;
     let timeout = Duration::from_secs(5);
     let reply = tokio::time::timeout(timeout, async {
@@ -92,13 +93,48 @@ pub async fn current_step(call: &Call) -> Result<CheckedStep, RestoreError> {
     check_step(call, reply)
 }
 
-impl CheckedStep {
-    /// Recheck after locking the destination and before using a staged pair.
-    /// Even the same run and folders must not carry a different backup plan.
-    pub async fn recheck(&self, call: &Call) -> Result<(), RestoreError> {
-        self.require_same(&current_step(call).await?)
+/// A stopped command must keep this guard through its last filesystem change.
+#[must_use]
+pub struct LockedStep {
+    step: CheckedStep,
+    _lock: RestoreLock,
+}
+
+impl LockedStep {
+    pub async fn acquire(call: &Call) -> Result<Self, RestoreError> {
+        Self::acquire_with(call, current_step).await
     }
 
+    async fn acquire_with(
+        call: &Call,
+        read: impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+    ) -> Result<Self, RestoreError> {
+        // The first reply tells us where to lock. It may no longer be the
+        // current step by the time we own that folder.
+        let step = read(call).await?;
+        let guard = RestoreLock::acquire(step.data_folder()).map_err(|error| {
+            RestoreError::new(if error.kind() == ErrorKind::WouldBlock {
+                RestoreErrorKind::InUse
+            } else {
+                RestoreErrorKind::LockUnavailable
+            })
+        })?;
+        step.require_same(&read(call).await?)?;
+        Ok(Self { step, _lock: guard })
+    }
+
+    pub fn checked_step(&self) -> &CheckedStep {
+        &self.step
+    }
+
+    /// Ask again immediately before placement. Preparing a large store can
+    /// take long enough for the restore service to have stopped the run.
+    pub async fn recheck(&self, call: &Call) -> Result<(), RestoreError> {
+        self.step.require_same(&current_step(call).await?)
+    }
+}
+
+impl CheckedStep {
     fn require_same(&self, fresh: &Self) -> Result<(), RestoreError> {
         if self != fresh {
             return Err(run_unknown());
