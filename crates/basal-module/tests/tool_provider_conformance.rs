@@ -3,6 +3,8 @@ mod common;
 mod display;
 #[path = "tool_provider_conformance/flow.rs"]
 mod flow;
+#[path = "tool_provider_conformance/restore.rs"]
+mod restore;
 #[path = "tool_provider_conformance/stop_session.rs"]
 mod stop_session;
 
@@ -53,6 +55,8 @@ struct MockCore {
     action_gate: Mutex<Option<bool>>,
     action_entered: tokio::sync::Notify,
     action_changed: std::sync::Condvar,
+    transport_calls: Mutex<Vec<(String, String, Value)>>,
+    ready_hosts: std::sync::atomic::AtomicBool,
     display_peer: Mutex<Option<Arc<display::Peer>>>,
     person_wait: Mutex<Option<Arc<display::PersonWait>>>,
     /// A plugin of the session hides what the tool answered.
@@ -98,6 +102,7 @@ impl Transport for MockCore {
             .expect("unexpected AFT read")
     }
     fn catalog(&self) -> Result<Value, WireError> {
+        self.record("daemon", "catalog", Value::Null);
         Ok(
             json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
             "role":"tool_provider","identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false,
@@ -108,6 +113,10 @@ impl Transport for MockCore {
         self.cached_catalog.lock().unwrap().clone()
     }
     fn management(&self, module: &str, op: &str, params: Value) -> Result<Value, WireError> {
+        self.record(module, op, params.clone());
+        if (module, op) == ("ckbus", "ckbus.credential") {
+            return Err(WireError::NeverSent("no connected test bus".into()));
+        }
         if let Some(reply) = basal_module::unconfigured::no_waiting_reply(module, op, &params) {
             return Ok(reply);
         }
@@ -158,7 +167,8 @@ impl Transport for MockCore {
             _ => panic!("unexpected core op {op}"),
         }
     }
-    fn tool(&self, module: &str, name: &str, _: Value, _: &str) -> Result<Value, WireError> {
+    fn tool(&self, module: &str, name: &str, params: Value, _: &str) -> Result<Value, WireError> {
+        self.record(module, name, params);
         assert_eq!(module, "mock");
         match name {
             "role.describe" => Ok(
@@ -203,6 +213,7 @@ impl Transport for MockCore {
         _key: &str,
         _: &basal_host::transport::RunToolOptions,
     ) -> Result<Value, WireError> {
+        self.record(module, name, input.clone());
         assert!(run.starts_with("codemode:"));
         assert_eq!((module, name), ("mock", "write_marker"));
         if let Some(person) = self.person_wait.lock().unwrap().as_ref() {
@@ -244,6 +255,15 @@ impl Transport for MockCore {
             .clone()
             .ok_or_else(|| WireError::NeverSent("no held provider".into()))?;
         Ok(person.custody(name))
+    }
+}
+
+impl MockCore {
+    fn record(&self, module: &str, op: &str, body: Value) {
+        self.transport_calls
+            .lock()
+            .unwrap()
+            .push((module.into(), op.into(), body));
     }
 }
 
@@ -399,6 +419,8 @@ impl ToolRoute for Route {
 #[derive(Default)]
 struct Subject {
     foreground: Option<Duration>,
+    clock: Option<basal_core::Clock>,
+    event_reader: bool,
     core: Mutex<Option<Arc<MockCore>>>,
     stopped: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     // The provider runs inside this test binary, so the serving process's
@@ -424,6 +446,25 @@ impl Subject {
         if let Some(why) = self.store_failure.lock().unwrap().take() {
             panic!("the provider latched a store failure: {why}");
         }
+    }
+}
+
+fn module_config(
+    store_path: std::path::PathBuf,
+    clock: basal_core::Clock,
+) -> basal_module::module::ModuleConfig {
+    let mut pool = common::pool_config(&common::Options::default());
+    pool.warm_spares = 0;
+    basal_module::module::ModuleConfig {
+        dry_run: basal_module::dryrun::DryRunConfig::new(store_path.with_file_name("dry-run")),
+        store_path,
+        durability: basal_core::Durability::throwaway(),
+        runtime: basal_core::Config {
+            clock,
+            ..Default::default()
+        },
+        pool,
+        engine: Default::default(),
     }
 }
 fn principals() -> ScopedPrincipals {
@@ -486,7 +527,10 @@ impl Harness for Subject {
         std::fs::create_dir_all(state_root).unwrap();
         let root = state_root.to_path_buf();
         let core = Arc::new(MockCore {
-            clock: basal_core::Clock::manual(common::T0),
+            clock: self
+                .clock
+                .clone()
+                .unwrap_or_else(|| basal_core::Clock::manual(common::T0)),
             marker_root: root.parent().unwrap_or(&root).to_path_buf(),
             ..Default::default()
         });
@@ -510,9 +554,6 @@ impl Harness for Subject {
         write_atomic(&file, &info).unwrap();
         let host = core.clone();
         let clock = core.clock.clone();
-        let configured_root = root.clone();
-        let (ready, prepared) = tokio::sync::oneshot::channel();
-        let ready = Arc::new(Mutex::new(Some(ready)));
         let catalog = MockCatalog::standard();
         catalog.add_named_agent("agent", "Agent");
         catalog.add_named_agent("other-agent", "Other agent");
@@ -525,24 +566,8 @@ impl Harness for Subject {
                 shell_capable: false,
             },
         );
-        let handler = BasalHandler::new(
-            Box::new(move |_| {
-                let mut pool = common::pool_config(&common::Options::default());
-                pool.warm_spares = 0;
-                basal_module::module::ModuleConfig {
-                    store_path: configured_root.join("basal.db"),
-                    durability: basal_core::Durability::throwaway(),
-                    runtime: basal_core::Config {
-                        clock: clock.clone(),
-                        ..Default::default()
-                    },
-                    pool,
-                    engine: Default::default(),
-                    dry_run: basal_module::dryrun::DryRunConfig::new(
-                        configured_root.join("dry-run"),
-                    ),
-                }
-            }),
+        let mut handler = BasalHandler::new(
+            Box::new(move |path| module_config(path, clock.clone())),
             Box::new(move || basal_module::module::Hosts {
                 host: Arc::new(host.host.clone()),
                 transport: host.clone(),
@@ -558,11 +583,13 @@ impl Harness for Subject {
                 store_failure.lock().unwrap().get_or_insert(why);
             })
         })
-        .with_ready_hosts(Box::new(move || {
-            if let Some(ready) = ready.lock().unwrap().take() {
-                let _ = ready.send(());
-            }
+        .with_ready_hosts(Box::new({
+            let core = core.clone();
+            move || core.ready_hosts.store(true, Ordering::SeqCst)
         }));
+        if self.event_reader {
+            handler = handler.with_event_reader(core.clone());
+        }
         let provider = tokio::spawn(async move {
             let (_, serving) = subc_client_rs::serve_with_handle(
                 &file,
@@ -630,9 +657,8 @@ impl Harness for Subject {
             stopped: self.stopped.clone(),
         };
         bounded("the provider becoming ready", async {
-            prepared.await.unwrap();
-            // Host setup finishes before the handler publishes its ready phase.
-            // Wait for protocol readiness before allowing any tool routes.
+            // Both ordinary and held starts become ready. Only ordinary starts
+            // call the host-ready callback.
             loop {
                 let (corr, mut reply) = live
                     .wire
