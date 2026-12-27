@@ -7,8 +7,9 @@ pub(super) struct Waiting {
     /// Where real time stands still, so that a slow machine changes nothing.
     pub stopped: Option<Instant>,
     pub skipped: Duration,
-    /// What is left of the present sleep.
-    pub left: Option<Duration>,
+    /// The wake counter and remaining time of the observed sleep. A new
+    /// wake can arrive before the reader has cleared the previous sleep.
+    pub left: Option<(u64, Duration)>,
 }
 
 #[derive(Default)]
@@ -170,8 +171,9 @@ fn left_after(consent: &CoreConsent, wire: &Wire, asked: usize) -> Duration {
         // The poller holds this lock from its last check until it sleeps.
         let wake = consent.state.wake.lock().unwrap();
         let left = consent.state.waiting.lock().unwrap().left;
-        if questions(wire) >= asked
-            && let Some(left) = left
+        if let Some((seen, left)) = left
+            && seen == wake.0
+            && questions(wire) >= asked
         {
             assert_eq!(questions(wire), asked, "one question too many");
             return left;
