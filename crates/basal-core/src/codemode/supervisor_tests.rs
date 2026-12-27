@@ -11,7 +11,7 @@ use basal_proto::{Confinement, PROTOCOL_VERSION, Primitive, Welcome};
 use super::super::admission::{Limits, Tool, Unavailable};
 use super::super::catalog::compile_input_schema;
 use super::super::start_times::StartTimes;
-use super::super::store::tests::{DIGEST, new_run};
+use super::super::store::tests::{DIGEST, new_run, prepare_restore};
 use crate::store::Durability;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -4014,21 +4014,7 @@ impl Fixture {
 fn restore_hold_allows_live_program_delivery_and_stop() {
     for stop in [false, true] {
         let f = Fixture::new();
-        let log = f.dir.join("run-log");
-        crate::run_cutover::Migration::new(f.host.store.clone(), &log, Arc::new(crate::NoHooks))
-            .run()
-            .unwrap();
-        std::fs::remove_dir_all(log).unwrap();
-        crate::restore_at_rest::prepare(
-            &f.host.store,
-            crate::restore_at_rest::Inputs {
-                run_id: "copy",
-                this_computer: false,
-                restored_at_ms: f.clock.now_ms(),
-                read_at_ms: f.clock.now_ms(),
-            },
-        )
-        .unwrap();
+        prepare_restore(&f.host.store, &f.dir);
         let (call, pull) = f.provider_held();
         save_core_scope(&f);
         assert_eq!(f.supervisor.holds("r").len(), 1);
@@ -4065,6 +4051,55 @@ fn restore_hold_allows_live_program_delivery_and_stop() {
         assert_eq!(*f.host.closes.lock().unwrap(), ["r"]);
         assert!(scope_closed(&f.host.store));
     }
+}
+
+#[test]
+fn restore_hold_finishes_a_new_program_without_acknowledging_a_mixed_page() {
+    let f = Fixture::new();
+    f.host
+        .store
+        .write(|tx| {
+            assert!(store::insert_run(tx, &new_run("copied"), None)?);
+            assert!(store::start_call(
+                tx,
+                "copied",
+                0,
+                "read",
+                0,
+                100,
+                Some("notes")
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    prepare_restore(&f.host.store, &f.dir);
+
+    let (call, pull) = f.provider_held();
+    save_core_scope(&f);
+    let old = late_entry(&store::call_key("copied", 0), "old", json!(null));
+    let new = late_entry(
+        &call.key,
+        "live",
+        json!({"content":[{"type":"text","text":"done"}],"structuredContent":{"answer":42}}),
+    );
+    // Let any unexpected provider request return instead of blocking the test.
+    f.host.custody_controlled.store(false, Ordering::SeqCst);
+    pull.reply
+        .send(Ok(late_page("i1", 2, vec![old, new])))
+        .unwrap();
+    assert_eq!(
+        f.delivery().value,
+        JsonText::new(r#"{"answer":42}"#).unwrap()
+    );
+    f.finish("42");
+    assert_eq!(f.terminal()["value"], 42);
+    assert_eq!(*f.host.closes.lock().unwrap(), ["r"]);
+    assert!(scope_closed(&f.host.store));
+    assert_eq!(
+        f.host.custody_count.load(Ordering::SeqCst),
+        1,
+        "the pull must be the only provider request; the mixed page cannot be acknowledged"
+    );
 }
 
 #[test]

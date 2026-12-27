@@ -29,8 +29,8 @@ impl Target {
 struct State {
     calls: BTreeMap<(String, String), Target>,
     live: BTreeSet<String>,
-    // Keep each run's route alive until its page has been acknowledged, even
-    // after the last call on that page has settled and left the call map.
+    // Keep each run's route alive until intake finishes the page, even after
+    // the last call on that page has settled and left the call map.
     busy: BTreeMap<(String, String), mpsc::Sender<Event>>,
 }
 
@@ -48,7 +48,16 @@ struct Pending {
 #[derive(Default)]
 struct Position {
     cursor: Option<Cursor>,
+    // Advancing the read cursor past an unsafe entry does not make it safe to
+    // acknowledge a later page: that would acknowledge the skipped entry too.
+    ack_blocked: bool,
     pending: Option<Pending>,
+}
+impl Position {
+    fn reset_cursor(&mut self) {
+        self.cursor = None;
+        self.ack_blocked = false;
+    }
 }
 #[derive(Default)]
 struct Stream {
@@ -108,8 +117,8 @@ impl Pace {
 /// Told why an intake worker panicked.
 pub(in crate::codemode::supervisor) type PanicHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-#[derive(Default)]
 pub(in crate::codemode::supervisor) struct Custody {
+    store: Arc<Store>,
     state: Mutex<State>,
     streams: Mutex<BTreeMap<String, Arc<Stream>>>,
     panicked: Mutex<Option<PanicHook>>,
@@ -120,6 +129,17 @@ pub(in crate::codemode::supervisor) struct Custody {
 }
 
 impl Custody {
+    pub(in crate::codemode::supervisor) fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            state: Mutex::default(),
+            streams: Mutex::default(),
+            panicked: Mutex::default(),
+            #[cfg(test)]
+            idle: Mutex::default(),
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(in crate::codemode::supervisor) fn test_stream_state(
         &self,
@@ -458,6 +478,37 @@ impl Custody {
         }
     }
 
+    fn page_can_ack(&self, page: &Page) -> bool {
+        match self.store.restore_hold() {
+            crate::RestoreHold::Absent => return true,
+            crate::RestoreHold::Invalid(_) => return false,
+            crate::RestoreHold::Held(_) => {}
+        }
+        self.store
+            .read(|conn| {
+                for raw in &page.entries {
+                    // This is the custodian's feed. Only an explicitly foreign
+                    // custodian lets us ignore an entry for the prefix check.
+                    if raw
+                        .get("custodian")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name != "reserved:basal")
+                    {
+                        continue;
+                    }
+                    let Some(key) = raw.get("call_key").and_then(Value::as_str) else {
+                        return Ok(false);
+                    };
+                    if !store::is_local_call_key(conn, key)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+            // A failed lookup isn't evidence that the prefix is safe to remove.
+            .is_ok_and(|safe| safe)
+    }
+
     pub(in crate::codemode::supervisor) fn pull(
         &self,
         transport: &dyn Transport,
@@ -512,7 +563,7 @@ impl Custody {
                     WireError::Refused { ref code, .. }
                     | WireError::RefusedDetails { ref code, .. },
                 ) if code == CURSOR_INCARNATION_CHANGED => {
-                    position.cursor = None;
+                    position.reset_cursor();
                     if !reread {
                         self.finished(module);
                     }
@@ -541,6 +592,9 @@ impl Custody {
                 self.finished(module);
                 return Ok(page.more);
             }
+            if !position.ack_blocked && !self.page_can_ack(&page) {
+                position.ack_blocked = true;
+            }
             let routes = position
                 .pending
                 .take()
@@ -551,6 +605,7 @@ impl Custody {
                 reread: false,
             });
         }
+        let ack_blocked = position.ack_blocked;
         let pending = position.pending.as_mut().unwrap();
         let mut seen = BTreeSet::<IntakeIdentity>::new();
         for raw in &pending.page.entries {
@@ -647,25 +702,27 @@ impl Custody {
                 }
             }
         }
-        let ack = transport.role_for_run(
-            route,
-            module,
-            "late_results.ack",
-            serde_json::to_value(AckRequest {
-                through: pending.page.cursor.clone(),
-            })
-            .unwrap(),
-            options,
-        );
-        if matches!(&ack, Err(WireError::Refused {code,..}|WireError::RefusedDetails {code,..}) if code==CURSOR_INCARNATION_CHANGED)
-        {
-            // A restart can invalidate an acknowledgement too. Keep the route
-            // barrier while rereading and deduplicating the new incarnation.
-            position.pending.as_mut().unwrap().reread = true;
-            position.cursor = None;
-            return Ok(true);
+        if !ack_blocked {
+            let ack = transport.role_for_run(
+                route,
+                module,
+                "late_results.ack",
+                serde_json::to_value(AckRequest {
+                    through: pending.page.cursor.clone(),
+                })
+                .unwrap(),
+                options,
+            );
+            if matches!(&ack, Err(WireError::Refused {code,..}|WireError::RefusedDetails {code,..}) if code==CURSOR_INCARNATION_CHANGED)
+            {
+                // A restart can invalidate an acknowledgement too. Keep the page
+                // pending so its runs keep their routes open while we reread.
+                position.pending.as_mut().unwrap().reread = true;
+                position.reset_cursor();
+                return Ok(true);
+            }
+            ack?;
         }
-        ack?;
         let pending = position.pending.take().unwrap();
         position.cursor = Some(pending.page.cursor);
         self.finished(module);
@@ -702,10 +759,12 @@ pub(in crate::codemode::supervisor) fn definitive_scope_end(error: &WireError) -
 #[cfg(test)]
 mod bus_tests {
     use super::*;
+    use crate::codemode::store::tests::temp_store;
 
     #[test]
     fn bus_wake_interrupts_future_due_time_without_changing_other_provider_caps() {
-        let custody = Custody::default();
+        let t = temp_store();
+        let custody = Custody::new(t.store.clone());
         let aft = custody.stream("aft");
         let other = custody.stream("cerebellum");
         let future = Duration::from_secs(30);

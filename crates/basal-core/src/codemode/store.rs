@@ -427,6 +427,17 @@ pub fn is_restored_program(conn: &Connection, run_id: &str) -> Result<bool> {
     )?)
 }
 
+/// A provider key is safe to acknowledge only if the journal still names a
+/// non-restored run. A pruned key cannot prove who made the call.
+pub(super) fn is_local_call_key(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM codemode_calls c WHERE c.idempotency_key = ?1
+             AND NOT EXISTS (SELECT 1 FROM restored_programs r WHERE r.run_id = c.run_id))",
+        )?
+        .query_row([key], |r| r.get(0))?)
+}
+
 pub(super) fn check_restore_binding(store: &crate::Store) -> Result<()> {
     match store.restore_hold() {
         crate::RestoreHold::Invalid(reason) => Err(CoreError::Corrupt(reason.to_string())),

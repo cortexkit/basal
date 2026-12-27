@@ -1,4 +1,5 @@
 use super::*;
+use crate::codemode::store::tests::temp_store;
 use cortexkit_role_tool_provider::late_results::LateResultsReply;
 use std::sync::atomic::AtomicUsize;
 
@@ -46,7 +47,8 @@ impl Transport for Provider {
 
 #[test]
 fn custodian_page_reaches_both_runs_before_ack_and_rechecks_held_eligibility() {
-    let custody = Custody::default();
+    let t = temp_store();
+    let custody = Custody::new(t.store.clone());
     let settled = Arc::new(AtomicUsize::new(0));
     let mut entries = Vec::new();
     let mut receivers = Vec::new();

@@ -353,6 +353,7 @@ impl Supervisor {
         _denylist: ShellDenylist,
     ) -> Result<Self> {
         store::check_restore_binding(&store)?;
+        let custody = Arc::new(held::Custody::new(store.clone()));
         let supervisor = Self(Arc::new(Shared {
             store,
             transport,
@@ -364,7 +365,7 @@ impl Supervisor {
             stopping: (Mutex::new(()), Condvar::new()),
             leftovers: Mutex::new(VecDeque::new()),
             drivers: Mutex::new(Drivers::default()),
-            custody: Arc::new(held::Custody::default()),
+            custody,
             holds: Mutex::new(BTreeMap::new()),
             terminal_changed: (Mutex::new(0), Condvar::new()),
             terminal_hook: Mutex::new(None),

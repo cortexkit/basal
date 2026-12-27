@@ -1,5 +1,6 @@
 use super::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::store::{Durability, Store};
@@ -7,24 +8,50 @@ use crate::store::{Durability, Store};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) struct TempStore {
-    pub(crate) store: Store,
-    dir: PathBuf,
+    pub(crate) store: Arc<Store>,
+    pub(crate) dir: TempStoreDir,
 }
 
-impl Drop for TempStore {
+pub(crate) struct TempStoreDir(PathBuf);
+
+impl TempStoreDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempStoreDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
 pub(crate) fn temp_store() -> TempStore {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = TempStoreDir(std::env::temp_dir().join(format!(
         "basal-codemode-store-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
-    let store = Store::open(dir.join("core.db"), Durability::throwaway()).unwrap();
+    )));
+    let store = Arc::new(Store::open(dir.path().join("core.db"), Durability::throwaway()).unwrap());
     TempStore { store, dir }
+}
+
+pub(crate) fn prepare_restore(store: &Arc<Store>, dir: &Path) {
+    let log = dir.join("run-log");
+    crate::run_cutover::Migration::new(store.clone(), &log, Arc::new(crate::NoHooks))
+        .run()
+        .unwrap();
+    std::fs::remove_dir_all(log).unwrap();
+    crate::restore_at_rest::prepare(
+        store,
+        crate::restore_at_rest::Inputs {
+            run_id: "copy",
+            this_computer: false,
+            restored_at_ms: 100,
+            read_at_ms: 100,
+        },
+    )
+    .unwrap();
 }
 
 pub(crate) const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";

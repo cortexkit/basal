@@ -1,4 +1,5 @@
 use super::*;
+use crate::codemode::store::tests::temp_store;
 use std::sync::atomic::AtomicUsize;
 
 type ReplyFn = dyn Fn(&str, Value) -> std::result::Result<Value, WireError> + Send + Sync;
@@ -112,9 +113,10 @@ impl tracing::Subscriber for IntakeLogs {
 }
 
 fn skip_entry(bad: Value) -> Vec<(tracing::Level, String)> {
+    let t = temp_store();
     let logs = IntakeLogs::default();
     let _subscriber = tracing::subscriber::set_default(logs.clone());
-    let custody = Arc::new(Custody::default());
+    let custody = Arc::new(Custody::new(t.store.clone()));
     let receiver = target(&custody, "a");
     let acked = Arc::new(AtomicUsize::new(0));
     let count = acked.clone();
@@ -197,7 +199,8 @@ fn progress_before_result_on_the_same_key_is_consumed_without_malformed_logging(
 
 #[test]
 fn another_ending_driver_cannot_fail_a_live_runs_intake() {
-    let custody = Arc::new(Custody::default());
+    let t = temp_store();
+    let custody = Arc::new(Custody::new(t.store.clone()));
     let a = target(&custody, "a");
     let b = target(&custody, "b");
     let acked = Arc::new(AtomicUsize::new(0));
@@ -243,7 +246,8 @@ fn another_ending_driver_cannot_fail_a_live_runs_intake() {
 
 #[test]
 fn one_provider_reuses_one_polling_thread_for_all_held_runs() {
-    let custody = Arc::new(Custody::default());
+    let t = temp_store();
+    let custody = Arc::new(Custody::new(t.store.clone()));
     let a = target(&custody, "a");
     let b = target(&custody, "b");
     let threads = Arc::new(Mutex::new(BTreeSet::new()));
@@ -305,7 +309,8 @@ fn one_provider_reuses_one_polling_thread_for_all_held_runs() {
 
 #[test]
 fn an_awake_provider_worker_with_no_held_targets_makes_zero_requests() {
-    let custody = Arc::new(Custody::default());
+    let t = temp_store();
+    let custody = Arc::new(Custody::new(t.store.clone()));
     let _receiver = target(&custody, "a");
     custody.mark_held("provider", "a", 0, false);
     let (idle, idled) = mpsc::channel();
@@ -338,7 +343,8 @@ fn an_awake_provider_worker_with_no_held_targets_makes_zero_requests() {
 #[test]
 fn a_panic_of_an_intake_worker_is_reported_and_its_end_is_not() {
     for broken in [true, false] {
-        let custody = Arc::new(Custody::default());
+        let t = temp_store();
+        let custody = Arc::new(Custody::new(t.store.clone()));
         let _receiver = target(&custody, "a");
         let (told, reports) = mpsc::channel();
         custody.on_panic(Arc::new(move |why: &str| {
@@ -362,5 +368,253 @@ fn a_panic_of_an_intake_worker_is_reported_and_its_end_is_not() {
         }
         custody.shutdown();
         assert!(reports.try_recv().is_err());
+    }
+}
+
+mod restore {
+    use super::*;
+    use crate::codemode::retention;
+    use crate::codemode::store::tests::{TempStore, completed, new_run, prepare_restore};
+
+    #[derive(Default)]
+    struct Feed {
+        pulls: Mutex<VecDeque<(Value, std::result::Result<Value, WireError>)>>,
+        acks: Mutex<Vec<Value>>,
+    }
+
+    impl Feed {
+        fn transport(self: &Arc<Self>) -> Provider {
+            let feed = self.clone();
+            Provider {
+                reply: Box::new(move |name, args| match name {
+                    "late_results" => {
+                        let (since, reply) = feed.pulls.lock().unwrap().pop_front().unwrap();
+                        assert_eq!(args["since"], since);
+                        reply
+                    }
+                    "late_results.ack" => {
+                        feed.acks.lock().unwrap().push(args["through"].clone());
+                        Ok(json!({}))
+                    }
+                    _ => panic!("unexpected provider operation {name}"),
+                }),
+            }
+        }
+
+        fn reply(&self, since: Value, result: std::result::Result<Value, WireError>) {
+            self.pulls.lock().unwrap().push_back((since, result));
+        }
+    }
+
+    fn cursor(incarnation: &str, seq: u64) -> Value {
+        json!({"provider_incarnation":incarnation,"seq":seq})
+    }
+
+    fn page(entries: Vec<Value>, cursor: Value, more: bool) -> Value {
+        json!({"entries":entries,"cursor":cursor,"more":more})
+    }
+
+    fn store_call(store: &Store, run: &str, ended: bool) {
+        store
+            .write(|tx| {
+                assert!(store::insert_run(tx, &new_run(run), None)?);
+                assert!(store::start_call(
+                    tx,
+                    run,
+                    0,
+                    "read",
+                    0,
+                    100,
+                    Some("provider")
+                )?);
+                if ended {
+                    assert!(store::commit_terminal(tx, run, &completed(), 100)?);
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn pull(custody: &Custody, provider: &Provider, run: &str) -> bool {
+        custody
+            .pull(provider, &format!("codemode:{run}"), "provider", &options())
+            .unwrap()
+    }
+
+    fn settle(
+        custody: &Arc<Custody>,
+        provider: &Provider,
+        run: &str,
+        receiver: mpsc::Receiver<Event>,
+    ) {
+        let driver = {
+            let custody = custody.clone();
+            let run = run.to_owned();
+            thread::spawn(move || {
+                loop {
+                    match receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        Event::CustodyChanged => continue,
+                        Event::LateAnswer { entry, ack, .. } => {
+                            assert_eq!(entry.unwrap().result, Some(json!(run)));
+                            custody.remove("provider", &run, 0);
+                            ack.send(()).unwrap();
+                            break;
+                        }
+                        _ => panic!("expected a late answer"),
+                    }
+                }
+            })
+        };
+        assert!(!pull(custody, provider, run));
+        driver.join().unwrap();
+        assert!(custody.is_idle(run), "intake must release the run's route");
+        custody.end(run);
+    }
+
+    #[test]
+    fn unsafe_prefix_survives_empty_pages_idle_time_and_basal_restart_until_provider_reset() {
+        let TempStore { store, dir } = temp_store();
+        store_call(&store, "copied", true);
+        prepare_restore(&store, dir.path());
+        drop(store);
+        let open = || {
+            Arc::new(
+                Store::open_serving(dir.path().join("core.db"), crate::Durability::throwaway())
+                    .unwrap(),
+            )
+        };
+        let feed = Arc::new(Feed::default());
+        let provider = feed.transport();
+        let i1 = |seq| cursor("i1", seq);
+        let old_page = page(vec![entry("copied", "old")], i1(1), true);
+
+        let store = open();
+        let custody = Arc::new(Custody::new(store.clone()));
+        store_call(&store, "first", false);
+        let first = target(&custody, "first");
+        feed.reply(Value::Null, Ok(old_page.clone()));
+        assert!(pull(&custody, &provider, "first"));
+        assert!(custody.is_idle("first"));
+        feed.reply(i1(1), Ok(page(vec![], i1(1), false)));
+        assert!(!pull(&custody, &provider, "first"));
+        feed.reply(i1(1), Ok(page(vec![entry("first", "first")], i1(2), false)));
+        settle(&custody, &provider, "first", first);
+        assert!(!pull(&custody, &provider, "first"));
+
+        store_call(&store, "second", false);
+        let second = target(&custody, "second");
+        feed.reply(
+            i1(2),
+            Ok(page(vec![entry("second", "second")], i1(3), false)),
+        );
+        settle(&custody, &provider, "second", second);
+        assert!(feed.acks.lock().unwrap().is_empty());
+        drop(custody);
+        drop(store);
+
+        let store = open();
+        let custody = Arc::new(Custody::new(store.clone()));
+        store_call(&store, "after-reopen", false);
+        let after_reopen = target(&custody, "after-reopen");
+        feed.reply(Value::Null, Ok(old_page));
+        assert!(pull(&custody, &provider, "after-reopen"));
+        feed.reply(
+            i1(1),
+            Ok(page(vec![entry("second", "second")], i1(3), true)),
+        );
+        assert!(pull(&custody, &provider, "after-reopen"));
+        feed.reply(
+            i1(3),
+            Ok(page(
+                vec![entry("after-reopen", "after-reopen")],
+                i1(4),
+                false,
+            )),
+        );
+        settle(&custody, &provider, "after-reopen", after_reopen);
+        assert!(feed.acks.lock().unwrap().is_empty());
+
+        store_call(&store, "new-incarnation", false);
+        let new_incarnation = target(&custody, "new-incarnation");
+        feed.reply(
+            i1(4),
+            Err(WireError::Refused {
+                code: CURSOR_INCARNATION_CHANGED.into(),
+                message: "provider restarted".into(),
+            }),
+        );
+        assert!(pull(&custody, &provider, "new-incarnation"));
+        let fresh = cursor("i2", 1);
+        feed.reply(
+            Value::Null,
+            Ok(page(
+                vec![entry("new-incarnation", "new-incarnation")],
+                fresh.clone(),
+                false,
+            )),
+        );
+        settle(&custody, &provider, "new-incarnation", new_incarnation);
+        assert_eq!(*feed.acks.lock().unwrap(), [fresh]);
+    }
+
+    #[test]
+    fn pruned_and_unreadable_entries_block_ack_without_blocking_live_delivery() {
+        for unreadable in [false, true] {
+            let t = temp_store();
+            prepare_restore(&t.store, t.dir.path());
+            let bad = if unreadable {
+                json!({"kind":"progress", "custodian":"reserved:basal", "call_key":{}})
+            } else {
+                store_call(&t.store, "pruned", true);
+                assert_eq!(
+                    retention::sweep(&t.store, 101 + retention::RETENTION_MS).unwrap(),
+                    ["pruned"]
+                );
+                entry("pruned", "expired")
+            };
+            store_call(&t.store, "live", false);
+            let custody = Arc::new(Custody::new(t.store.clone()));
+            let live = target(&custody, "live");
+            let feed = Arc::new(Feed::default());
+            feed.reply(
+                Value::Null,
+                Ok(page(
+                    vec![bad, entry("live", "live")],
+                    cursor("i1", 2),
+                    false,
+                )),
+            );
+            settle(&custody, &feed.transport(), "live", live);
+            assert!(
+                feed.acks.lock().unwrap().is_empty(),
+                "unreadable: {unreadable}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_store_acks_a_fully_matched_page_and_an_unmarked_store_still_acks_unmatched_entries() {
+        for held in [true, false] {
+            let t = temp_store();
+            if held {
+                prepare_restore(&t.store, t.dir.path());
+                store_call(&t.store, "no-live-target", true);
+            }
+            store_call(&t.store, "live", false);
+            let custody = Arc::new(Custody::new(t.store.clone()));
+            let live = target(&custody, "live");
+            let feed = Arc::new(Feed::default());
+            let head = cursor("i1", 2);
+            feed.reply(
+                Value::Null,
+                Ok(page(
+                    vec![entry("no-live-target", "recorded"), entry("live", "live")],
+                    head.clone(),
+                    false,
+                )),
+            );
+            settle(&custody, &feed.transport(), "live", live);
+            assert_eq!(*feed.acks.lock().unwrap(), [head], "held: {held}");
+        }
     }
 }
