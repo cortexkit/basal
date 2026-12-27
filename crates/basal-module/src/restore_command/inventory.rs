@@ -342,7 +342,7 @@ fn fingerprint(file: &mut File) -> io::Result<(u64, [u8; 32])> {
 }
 
 #[cfg(unix)]
-fn file_location(file: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_location(file: &File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file.metadata()?;
@@ -357,7 +357,7 @@ fn directory_volume(path: &Path) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
-fn file_location(file: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_location(file: &File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
