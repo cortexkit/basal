@@ -244,9 +244,14 @@ The refusal names a code and usually the field. Common ones:
 an undeclared event or version, a new `version` not above the approved one,
 `params_require_package` (`params` only belong in templates), and
 `sink_target_not_in_audience` (recipient outside your approved audience,
-reported at delivery). If a `net.fetch` with a `secret`, or the message that your
-flow failed, says `not_found` or `credential_replaced`, the key was deleted or
-replaced: install the flow again as a new `version` and have it approved. The
-same version stays refused. The full contracts are at
+reported at delivery). If a `net.fetch` with a `secret`, or the failure notice
+for that request, says `not_found`, the automation could not use the saved key
+for that request. Check the target, method and permission. A missing key or
+permission (including manual revocation) can also give this code; do not tell
+the user that the key was deleted or replaced. `credential_replaced` means the
+saved key was replaced. If the user wants access restored for a flow you wrote,
+submit a higher `version` for approval, not the same version. For a
+Catalog-managed flow, do not offer to change its version: the Catalog sets it.
+The full contracts are at
 https://github.com/cortexkit/basal/tree/main/docs: `manifest.md`, `script.md`,
 `templates.md` and `ops.md`.
