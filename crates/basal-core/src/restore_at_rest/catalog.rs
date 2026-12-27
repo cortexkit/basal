@@ -149,25 +149,37 @@ impl Marker {
             if confirmation.id != selection.id || confirmation.sequence != selection.sequence {
                 return Err(corrupt("confirmation does not match the selection"));
             }
-            let mut revoked_row = conn.prepare(
-                "SELECT EXISTS(SELECT 1 FROM catalog_installs
-                    WHERE package=?1 AND version=?2 AND revoked_at IS NOT NULL)",
-            )?;
             for (name, identity) in &confirmation.packages {
                 if selection.packages.get(name) != Some(identity) {
                     return Err(corrupt("confirmed identity is outside the selection"));
                 }
-                if identity
-                    .pin()
-                    .is_some_and(|pin| self.denials.contains(&pin))
-                    || revoked_row
-                        .query_row(params![name, identity.version], |row| row.get::<_, bool>(0))?
-                {
+                if self.identity_denied(conn, identity)? {
                     return Err(corrupt("confirmation includes a denied identity"));
                 }
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn identity_denied(
+        &self,
+        conn: &Connection,
+        identity: &PackageIdentity,
+    ) -> Result<bool> {
+        if identity
+            .pin()
+            .is_some_and(|pin| self.denials.contains(&pin))
+        {
+            return Ok(true);
+        }
+        Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM catalog_installs
+                WHERE package=?1 AND version=?2 AND revoked_at IS NOT NULL)",
+            )?
+            .query_row(params![identity.package, identity.version], |row| {
+                row.get(0)
+            })?)
     }
 
     pub(crate) fn save(&self, tx: &Transaction<'_>) -> Result<()> {

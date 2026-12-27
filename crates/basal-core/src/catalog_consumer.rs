@@ -13,6 +13,8 @@ use crate::packages::RegistrationIntake;
 use crate::persona::{BoundViolation, OpKinds, OpObservation};
 use crate::{CoreError, InstallError, Manifest, Runtime, install, packages};
 
+pub mod held;
+
 #[derive(Debug)]
 pub enum Error {
     Content { field: String, reason: String },
