@@ -88,6 +88,9 @@ fn causes_prints_exact_bytes_offline_without_creating_state() {
     assert!(out.stderr.is_empty(), "{out:?}");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("causes-basal.json");
     assert_eq!(out.stdout, fs::read(source).expect("read the cause list"));
+    let list = cortexkit_causes::CauseList::parse(&out.stdout).expect("valid cause list");
+    assert_eq!(list.owner, "basal");
+    assert!(!list.causes.is_empty());
     assert!(out.stdout.ends_with(b"\n"), "cause list must end with LF");
     assert!(
         fs::read_dir(root)
