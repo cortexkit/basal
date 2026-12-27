@@ -495,7 +495,9 @@ pub(crate) fn resume_reminder(tx: &Transaction, flow_id: &str, now: Timestamp) -
             "UPDATE schedules SET next_due_ms=?2, updated_at=?3 WHERE flow_id=?1",
             params![flow_id, next_due.map(to_ms), to_ms(now)],
         )?;
-        crate::template_events::enqueue_rescheduled(tx, flow_id, to_ms(now))?;
+    }
+    if !consumed {
+        crate::template_events::enqueue_after_resume(tx, flow_id, to_ms(now))?;
     }
     Ok(())
 }

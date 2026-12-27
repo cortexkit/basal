@@ -1655,6 +1655,13 @@ fn requested_end(
         _ => {}
     }
     let expiry = previous.map_or(requested, |end| requested.max(end));
+    if !live && once_at.is_some_and(|at| expiry <= at.as_millisecond()) {
+        return Err(Refusal {
+            code: "invalid_params",
+            message: Some("Choose an earlier time so the copy can run before it expires.".into()),
+            detail: json!({"field":"params"}),
+        });
+    }
     // If the previous expiry is later still, keeping it is why the copy lives
     // longer, not extra time for the one-shot.
     Ok((expiry, requested > end && expiry == requested))

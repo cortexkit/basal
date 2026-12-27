@@ -2046,6 +2046,192 @@ fn remind(
         .unwrap()
 }
 
+#[test]
+fn reminder_lifetime_must_end_after_the_scheduled_time() {
+    let f = runtime();
+    store_reminder(&f, 1, "365d");
+    let expiry = NOW + 365 * DAY;
+    let request = |at| {
+        let at = jiff::Timestamp::from_millisecond(at).unwrap().to_string();
+        f.rt.instantiate("on-create", 1, "BASAL", &json!({"at":at}), "1h")
+    };
+    let check_refusal = || {
+        let error = request(expiry).expect_err("a reminder cannot run at its exclusive expiry");
+        let TemplateError::Refused(refusal) = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(refusal.code, "invalid_params");
+        assert!(refusal.message.unwrap().contains("earlier"));
+    };
+
+    check_refusal();
+    assert!(lifecycle(&f).is_empty());
+
+    // At the same scheduled instant, a start one millisecond later still
+    // gives the reminder time to run. Removing it doesn't make it possible
+    // to start it again at the clock reading that would leave it no time.
+    f.rt.config().clock.set(NOW + 1);
+    let first = request(expiry).unwrap();
+    assert_eq!(first["next_fire_at_ms"], expiry);
+    assert_eq!(first["expires_at"], expiry + 1);
+    let flow = first["flow_id"].as_str().unwrap();
+    assert!(f.rt.uninstall_flow(flow).unwrap());
+    let before = lifecycle(&f);
+    f.rt.config().clock.set(NOW);
+    check_refusal();
+    assert_eq!(
+        texts(&f, "SELECT flow_id FROM flows WHERE removed=1"),
+        [flow]
+    );
+    assert_eq!(lifecycle(&f), before);
+}
+
+fn wait_reminder(f: &TestRuntime, at: i64) -> Value {
+    f.rt.instantiate(
+        "remind-at",
+        1,
+        "BASAL",
+        &json!({"at":jiff::Timestamp::from_millisecond(at).unwrap().to_string()}),
+        "1h",
+    )
+    .unwrap()
+}
+
+fn store_wait_reminder(f: &TestRuntime) {
+    let manifest = json!({
+        "id":"remind-at","version":1,"purpose":"Send a reminder.",
+        "explanation":"Exercises the next date announced by a resumed reminder.",
+        "trigger":{"schedule":{"at":"$params.at","missed":"once"}},
+        "params":{"at":{"type":"timestamp","max_ahead":"7d"}},
+        "template":{"max_per_agent":4,"max_lifetime":"7d","fire_is_due":true},
+        "sinks":[{"kind":"wait"}]
+    });
+    f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+        .unwrap();
+}
+
+#[test]
+fn reminder_resume_announces_its_date_after_a_manual_pause() {
+    let operator = crate::Actor::Operator("operator".into());
+    for now in [NOW, NOW + 2 * HOUR] {
+        let f = runtime();
+        store_wait_reminder(&f);
+        let at = NOW + HOUR;
+        let first = wait_reminder(&f, at);
+        let flow = first["flow_id"].as_str().unwrap();
+        let before = lifecycle(&f);
+        assert_eq!(before[0].0, CREATED);
+        assert_eq!(before[0].1["next_fire_at_ms"], at);
+        assert!(f.rt.disable_flow(flow, &operator, "manual stop").unwrap());
+        f.rt.config().clock.set(now);
+        let next_fire =
+            || f.rt.live_instances().unwrap()["instances"][0]["next_fire_at_ms"].clone();
+        assert_eq!(next_fire(), Value::Null);
+        assert_eq!(lifecycle(&f), before);
+
+        assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_eq!(next_fire(), at);
+        assert_resume_event(&f, &before, flow, at);
+        assert!(!f.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_resume_event(&f, &before, flow, at);
+    }
+}
+
+#[test]
+fn reminder_resume_request_announces_the_date_missing_from_the_created_event() {
+    use crate::decisions::{Answered, CardState, REENABLE};
+    use basal_host::{DecisionAnswer, DecisionPath};
+
+    let f = runtime();
+    store_wait_reminder(&f);
+    let at = NOW + HOUR;
+    let first = wait_reminder(&f, at);
+    let flow = first["flow_id"].as_str().unwrap();
+    assert!(f.rt.uninstall_flow(flow).unwrap());
+    let recreated = wait_reminder(&f, at);
+    assert_eq!(recreated["flow_id"], flow);
+    assert_eq!(recreated["paused"], true);
+    let before = lifecycle(&f);
+    assert_eq!(before[2].0, CREATED);
+    assert_eq!(before[2].1["flow_id"], flow);
+    assert_eq!(before[2].1.get("next_fire_at_ms"), Some(&Value::Null));
+
+    let path = DecisionPath::Consent("cingulate".into());
+    let cards = f.rt.decisions_due().unwrap();
+    let [card] = cards.as_slice() else {
+        panic!("expected one Resume request");
+    };
+    assert_eq!(card.flow_id, flow);
+    f.rt.select_decision_path(card.seq, &path, true).unwrap();
+    let elicitation_id = "resume-reminder";
+    f.rt.decision_raised(card.seq, card.revision, elicitation_id)
+        .unwrap();
+    let answer = DecisionAnswer {
+        grant_context: Some(card.context().unwrap()),
+        elicitation_id: elicitation_id.into(),
+        choice: Some(REENABLE.into()),
+        presence_verified: true,
+        dedup_key: Some(card.dedup_key.clone()),
+        flow_id: flow.into(),
+        version: card.version,
+        decision: card.kind,
+        run_id: None,
+        call_key: None,
+    };
+    let answer = || f.rt.answer_decision_on(&path, &answer).unwrap();
+    assert_eq!(answer(), Answered::Now(CardState::Applied));
+    assert_resume_event(&f, &before, flow, at);
+    assert_eq!(answer(), Answered::AlreadyAnswered(CardState::Applied));
+    assert_resume_event(&f, &before, flow, at);
+}
+
+#[test]
+fn reminder_resume_does_not_reschedule_a_consumed_or_expired_trigger() {
+    let operator = crate::Actor::Operator("operator".into());
+    for consumed in [true, false] {
+        let f = runtime();
+        store_wait_reminder(&f);
+        let at = NOW + HOUR;
+        let first = wait_reminder(&f, at);
+        let flow = first["flow_id"].as_str().unwrap();
+        if consumed {
+            f.rt.config().clock.set(at);
+            let report = f.rt.scheduler().unwrap().tick().unwrap();
+            assert_eq!(report.admitted.len(), 1);
+        }
+        assert!(f.rt.disable_flow(flow, &operator, "manual stop").unwrap());
+        let before = lifecycle(&f);
+        // A clock correction can put a consumed date in the future again.
+        // It must not be announced by Resume even then.
+        let now = if consumed {
+            NOW
+        } else {
+            first["expires_at"].as_i64().unwrap()
+        };
+        f.rt.config().clock.set(now);
+        assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_eq!(lifecycle(&f), before);
+        assert_eq!(
+            f.rt.store()
+                .read(|c| crate::template_events::next_fire_at_ms(c, flow, now))
+                .unwrap(),
+            None
+        );
+    }
+}
+
+fn assert_resume_event(f: &TestRuntime, before: &[(String, Value)], flow: &str, at: i64) {
+    let events = lifecycle(f);
+    let [(name, body)] = &events[before.len()..] else {
+        panic!("expected exactly one reschedule for {flow}");
+    };
+    assert_eq!(&events[..before.len()], before);
+    assert_eq!(name, "flow_instance_rescheduled");
+    assert_eq!(body["flow_id"], flow);
+    assert_eq!(body["next_fire_at_ms"], at);
+    assert!(body["seq"].as_i64().unwrap() > before.last().unwrap().1["seq"].as_i64().unwrap());
+}
+
 /// The instances with their ends, by their ids.
 fn ends(f: &TestRuntime) -> Vec<String> {
     let query = "SELECT flow_id||' '||expires_at FROM template_instances ORDER BY flow_id";
