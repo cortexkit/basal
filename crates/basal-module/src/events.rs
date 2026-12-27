@@ -1441,18 +1441,34 @@ async fn reader_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use subc_client_rs::{HealthReport, HealthStatus};
+    use subc_client_rs::{HealthAnswer, HealthReport, HealthStatus};
+
+    fn bus_answer(health: &Health, now: Instant) -> HealthAnswer {
+        crate::serve::ready_health(json!({}), None, 0, Some(health.clone()), now).into_answer()
+    }
 
     fn bus_health(health: &Health, now: Instant) -> HealthReport {
-        crate::serve::ready_health(json!({}), None, 0, Some(health.clone()), now)
+        bus_answer(health, now).into_parts().0
+    }
+
+    fn assert_cause(answer: &HealthAnswer, expected: Value) {
+        assert_eq!(json!(answer.causes()), json!([expected]));
     }
 
     #[test]
     fn refused_permissions_degrade_health_and_say_how_many_automations() {
         let now = Instant::now();
-        let health = |refused| crate::serve::ready_health(json!({}), None, refused, None, now);
-        assert_eq!(health(0).status, HealthStatus::Ok);
-        let report = health(2);
+        let health =
+            |refused| crate::serve::ready_health(json!({}), None, refused, None, now).into_answer();
+        let healthy = health(0);
+        assert_eq!(healthy.report().status, HealthStatus::Ok);
+        assert!(healthy.causes().is_none());
+        let answer = health(2);
+        assert_cause(
+            &answer,
+            json!({"code": "permissions_refused", "group": "permission", "values": {"count": 2}}),
+        );
+        let report = answer.report();
         assert_eq!(report.status, HealthStatus::Degraded);
         assert_eq!(
             report.detail.as_deref(),
@@ -1485,7 +1501,9 @@ mod tests {
             31_000,
         );
 
-        let before = bus_health(&health, lost + Duration::from_millis(59_999));
+        let (before, causes) =
+            bus_answer(&health, lost + Duration::from_millis(59_999)).into_parts();
+        assert!(causes.is_none());
         assert_eq!(
             before.status,
             HealthStatus::Ok,
@@ -1498,7 +1516,12 @@ mod tests {
         assert_eq!(metrics["events"]["error"], "connection refused");
 
         let at_grace = lost + Duration::from_secs(60);
-        let outage = bus_health(&health, at_grace);
+        let answer = bus_answer(&health, at_grace);
+        assert_cause(
+            &answer,
+            json!({"code": "bus_unreachable", "group": "connection", "values": {"duration": 60_000}}),
+        );
+        let outage = answer.into_parts().0;
         assert_eq!(outage.status, HealthStatus::Degraded);
         assert_eq!(outage.detail.as_deref(), Some("bus_unreachable"));
         assert_eq!(
@@ -1516,7 +1539,8 @@ mod tests {
         assert_eq!(bus_health(&health, at_grace).status, HealthStatus::Degraded);
 
         health.observe_bus_state(&NatsConnectionState::Connected);
-        let reconnected = bus_health(&health, at_grace);
+        let (reconnected, causes) = bus_answer(&health, at_grace).into_parts();
+        assert!(causes.is_none());
         assert_eq!(reconnected.status, HealthStatus::Ok);
         assert!(reconnected.detail.is_none());
         assert!(reconnected.summary.is_none());
@@ -1611,7 +1635,12 @@ mod tests {
         drop(ReaderStopped(&health, &stop));
         let health = health.into_inner().unwrap();
         let later = lost + Duration::from_secs(60);
-        let reader = bus_health(&health, later);
+        let answer = bus_answer(&health, later);
+        assert_cause(
+            &answer,
+            json!({"code": "event_reader_retrying", "group": "wait"}),
+        );
+        let reader = answer.into_parts().0;
         assert_eq!(reader.detail.as_deref(), Some("reader stopped"));
         assert_eq!(
             reader.summary.as_deref(),
@@ -1621,18 +1650,47 @@ mod tests {
         );
         assert_eq!(reader.metrics.unwrap()["bus_disconnected_since_ms"], 1_000);
 
-        let pool = crate::serve::ready_health(
+        let permissions =
+            crate::serve::ready_health(json!({}), None, 2, Some(health.clone()), later)
+                .into_answer();
+        assert_cause(
+            &permissions,
+            json!({"code": "permissions_refused", "group": "permission", "values": {"count": 2}}),
+        );
+        assert_eq!(
+            permissions.report().detail.as_deref(),
+            Some("scope_attribute_not_permitted")
+        );
+
+        let answer = crate::serve::ready_health(
             json!({}),
             Some("worker spawn failed".into()),
             2,
             Some(health),
             later,
-        );
+        )
+        .into_answer();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let x64_on_arm = crate::windows::x64_on_arm();
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let x64_on_arm = false;
+        let (code, group, summary) = if x64_on_arm {
+            (
+                "worker_needs_native_program",
+                "not_supported",
+                "Automations can't run because the x64 version of CortexKit is installed on an Arm computer. Install the Arm64 version of CortexKit.",
+            )
+        } else {
+            (
+                "worker_start_failed",
+                "defect",
+                "Cannot start automation workers, so automations may not run",
+            )
+        };
+        assert_cause(&answer, json!({"code": code, "group": group}));
+        let pool = answer.into_parts().0;
         assert_eq!(pool.detail.as_deref(), Some("worker spawn failed"));
-        assert_eq!(
-            pool.summary.as_deref(),
-            Some("Cannot start automation workers, so automations may not run")
-        );
+        assert_eq!(pool.summary.as_deref(), Some(summary));
         assert_eq!(pool.metrics.unwrap()["bus_disconnected_since_ms"], 1_000);
     }
 
