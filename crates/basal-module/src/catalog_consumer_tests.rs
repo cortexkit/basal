@@ -28,6 +28,8 @@ mod asks;
 mod copy_cards;
 #[path = "catalog_flow_view_tests.rs"]
 mod flow_view;
+#[path = "catalog_held_review_tests.rs"]
+mod held_review;
 #[path = "catalog_template_tests.rs"]
 mod templates;
 
@@ -412,7 +414,7 @@ impl Fixture {
     fn open_configured(
         db: &Path,
         catalog: Arc<dyn Catalog>,
-        entorhinal: Arc<Entorhinal>,
+        transport: Arc<dyn Transport>,
         consent: Arc<dyn basal_host::Consent>,
         host: Arc<dyn basal_host::Host>,
         start_workers: bool,
@@ -441,7 +443,7 @@ impl Fixture {
             },
             Hosts {
                 host,
-                transport: entorhinal,
+                transport,
                 catalog,
                 consent,
                 hooks,

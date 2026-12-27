@@ -57,6 +57,9 @@ enum Phase {
 
 type RouteKey = (u16, u32);
 
+/// Admission to the dedicated Catalog route, proven by the daemon's bind stamp.
+pub(crate) struct CatalogConsumerRoute(());
+
 /// The daemon records the route's principal, scope and operator-app stamp
 /// when binding it. Bind identity can exclude a stamped app but cannot
 /// establish one (see [`crate::caller::caller_for_route`]).
@@ -152,12 +155,20 @@ impl Routes {
             .map(|stamp| agent_data_admitted(stamp.principal.as_ref(), stamp.scope.as_ref()))
     }
 
-    /// Whether the route reaches the `catalog-consumer` service, which serves
-    /// only its own two operations.
-    fn catalog_consumer(&self, handle: &RouteHandle) -> bool {
-        lock(&self.stamps)
+    /// The Catalog service serves only its own operations. A held request also
+    /// needs proof that the same stamp names unscoped Entorhinal.
+    fn catalog_consumer(&self, handle: &RouteHandle) -> (bool, Option<CatalogConsumerRoute>) {
+        let stamps = lock(&self.stamps);
+        let Some(stamp) = stamps
             .get(&(handle.channel, handle.epoch))
-            .is_some_and(|stamp| stamp.catalog_consumer)
+            .filter(|stamp| stamp.catalog_consumer)
+        else {
+            return (false, None);
+        };
+        let admitted = stamp.scope.is_none()
+            && matches!(&stamp.principal, Some(Principal::Reserved { module_id })
+                if module_id == basal_host::catalog_consumer::MODULE);
+        (true, admitted.then_some(CatalogConsumerRoute(())))
     }
 
     fn diagnostics_admitted(&self, handle: &RouteHandle) -> bool {
@@ -948,7 +959,8 @@ impl ModuleHandler for BasalHandler {
         if let Some(refusal) = flow_scope_gate(flow_scoped, &request.method) {
             return refusal;
         }
-        if self.routes.catalog_consumer(&ctx.route_handle())
+        let (catalog_service, catalog_route) = self.routes.catalog_consumer(&ctx.route_handle());
+        if catalog_service
             && !basal_host::catalog_consumer::SERVICE_OPS.contains(&request.method.as_str())
         {
             return HandlerOutcome::Error {
@@ -988,7 +1000,7 @@ impl ModuleHandler for BasalHandler {
         if method == "diagnostics.findings" && !diagnostics_admitted {
             return op_error_outcome(crate::ops::OpError::not_permitted(&method, &caller));
         }
-        if let Err(error) = module.guard_management(&method) {
+        if let Err(error) = module.guard_management(&method, catalog_route.as_ref()) {
             return op_error_outcome(error);
         }
         if method == crate::overview_watch::METHOD {
@@ -1005,7 +1017,7 @@ impl ModuleHandler for BasalHandler {
             if method == "diagnostics.findings" {
                 module.diagnostics_findings(params)
             } else {
-                module.handle(&caller, &method, params)
+                module.handle_management(&caller, &method, params, catalog_route.as_ref())
             }
         })
         .await;
@@ -2409,7 +2421,7 @@ mod startup_tests {
                 &mut harness,
                 catalog,
                 json!({"method":method,"params":{}}),
-                "restore_pending",
+                "invalid_params",
             )
             .await;
         }

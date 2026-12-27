@@ -1,0 +1,564 @@
+use super::*;
+
+use basal_core::catalog_consumer::held::{EvidenceWrite, GenerationEvidence, HeldCommit};
+use basal_core::restore_at_rest;
+use basal_host::consent::{Consent, ConsentError, DecisionSink};
+use basal_host::core_consent::CoreConsent;
+use subc_client_rs::test_support::{BindIdentity, FrameType, ModuleHarness, RouteTarget};
+use subc_client_rs::{RouteBindRequest, RouteHandle};
+use subc_protocol::Principal;
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
+
+const INCARNATION: &str = "41414141414141414141414141414141";
+const SCRIPT: &str = "return 'same script';";
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+type BlobBarrier = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+struct ReviewTransport {
+    entorhinal: Arc<Entorhinal>,
+    next_blob: Mutex<Option<BlobBarrier>>,
+}
+
+impl Transport for ReviewTransport {
+    fn catalog(&self) -> Result<Value, WireError> {
+        assert_not_in_store_write();
+        Ok(
+            json!({"modules":[{"module_id":"cingulate","capabilities":{"provides":["consent/v1"]}}]}),
+        )
+    }
+
+    fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
+        if method == "catalog.read_blob" {
+            let barrier = self.next_blob.lock().unwrap().take();
+            if let Some((entered, release)) = barrier {
+                entered.send(()).unwrap();
+                release.recv_timeout(TIMEOUT).unwrap();
+            }
+        }
+        self.entorhinal.management(module, method, params)
+    }
+
+    fn tool(&self, module: &str, op: &str, args: Value, key: &str) -> Result<Value, WireError> {
+        self.entorhinal.tool(module, op, args, key)
+    }
+
+    fn module_turned_off(&self, module: &str) -> bool {
+        self.entorhinal.module_turned_off(module)
+    }
+}
+
+struct UnattachedConsent(CoreConsent);
+
+impl Consent for UnattachedConsent {
+    fn install_catalog(&self) -> Result<(String, Vec<Value>), ConsentError> {
+        self.0.install_catalog()
+    }
+
+    fn attach(&self, _: Arc<dyn DecisionSink>) {
+        panic!("a held module must not attach a consent sink")
+    }
+}
+
+struct Held {
+    module: Arc<Module>,
+    transport: Arc<ReviewTransport>,
+    _dir: TestDir,
+}
+
+impl Held {
+    fn open(fixture: Fixture) -> Self {
+        let Fixture {
+            module,
+            catalog,
+            entorhinal,
+            dir,
+            ..
+        } = fixture;
+        drop(module);
+        // A staged backup contains the store but not the serving run log.
+        std::fs::remove_dir_all(dir.0.join("run-log")).unwrap();
+        let db = entorhinal.db.clone();
+        let staged = basal_core::Store::open(&db, Durability::throwaway()).unwrap();
+        restore_at_rest::prepare(
+            &staged,
+            restore_at_rest::Inputs {
+                run_id: "catalog-held-review",
+                this_computer: false,
+                restored_at_ms: FIXTURE_START_MS - 2,
+                read_at_ms: FIXTURE_START_MS - 1,
+            },
+        )
+        .unwrap();
+        drop(staged);
+
+        let transport = Arc::new(ReviewTransport {
+            entorhinal,
+            next_blob: Mutex::default(),
+        });
+        let module = Fixture::open_configured(
+            &db,
+            catalog,
+            transport.clone(),
+            Arc::new(UnattachedConsent(CoreConsent::new(transport.clone()))),
+            Arc::new(MockHost::new()),
+            false,
+            (Fixture::config(), Arc::new(NoHooks)),
+        );
+        Self {
+            module: Arc::new(module),
+            transport,
+            _dir: dir,
+        }
+    }
+
+    async fn harness(&self) -> ModuleHarness {
+        let handler = crate::serve::BasalHandler::ready_test(self.module.clone());
+        ModuleHarness::start(|_| handler, []).await
+    }
+
+    fn block_blob(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        *self.transport.next_blob.lock().unwrap() = Some((entered, blocked));
+        (waiting, release)
+    }
+
+    fn confirm(&self, package: &Value) {
+        let id = "generation:install:held-review";
+        let mut entry = package.clone();
+        entry["incarnation"] = json!(INCARNATION);
+        let reply = json!({
+            "generation":3,
+            "ready":[],
+            "active":{"generation_id":id,"state":"active","consumers":["basal"],"closure":[entry]},
+            "locked":[{"name":package["name"],"incarnation":INCARNATION}]
+        });
+        let rt = &self.module.rt;
+        let store = rt.store();
+        let position = store.held_catalog_progress().unwrap().unwrap();
+        let read = GenerationEvidence::decode(&reply);
+        store.mark_held_catalog_evidence_unsaved();
+        assert!(matches!(
+            store
+                .record_held_catalog_evidence(&position, &read, false)
+                .unwrap(),
+            EvidenceWrite::Saved { .. }
+        ));
+        let root = fetch(package, self.transport.as_ref());
+        let prepared = rt
+            .prepare_held_catalog_root(&position, root)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            rt.commit_held_active_catalog_generation(&position, id, &[prepared], &read, false)
+                .unwrap(),
+            HeldCommit::Applied { .. }
+        ));
+    }
+}
+
+fn fetch(package: &Value, transport: &dyn Transport) -> Root {
+    Package::decode(package.clone())
+        .unwrap()
+        .fetch(
+            |digest| wire::read_blob(transport, digest, MAX_ARCHIVE_BYTES).map(Arc::new),
+            INCARNATION.into(),
+        )
+        .unwrap()
+        .0
+}
+
+fn seed(fixture: &Fixture, id: &str, packages: &[Value]) {
+    let rt = &fixture.module.rt;
+    let roots = packages
+        .iter()
+        .map(|package| {
+            rt.prepare_catalog_root(fetch(package, fixture.entorhinal.as_ref()))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let seq = rt.catalog_progress().unwrap().committed;
+    assert!(matches!(
+        rt.commit_active_catalog_generation(seq, id, &roots, &[])
+            .unwrap(),
+        Commit::Applied { .. }
+    ));
+}
+
+fn catalog_target() -> RouteTarget {
+    RouteTarget::InternalService {
+        module_id: "basal".into(),
+        service_id: wire::SERVICE_ID.into(),
+    }
+}
+
+fn reserved(module_id: &str) -> Principal {
+    Principal::Reserved {
+        module_id: module_id.into(),
+    }
+}
+
+async fn bind(
+    harness: &mut ModuleHarness,
+    channel: u16,
+    target: RouteTarget,
+    principal: Principal,
+) -> RouteHandle {
+    harness
+        .bind_route(
+            RouteBindRequest::new(
+                RouteHandle::detached(channel, 1),
+                target,
+                BindIdentity::new("ck", "held-catalog-review"),
+            )
+            .with_principal(principal),
+        )
+        .await
+}
+
+fn request(op: &str, params: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({"method":op,"params":params})).unwrap()
+}
+
+async fn reply(
+    harness: &mut ModuleHarness,
+    route: RouteHandle,
+    op: &str,
+    params: Value,
+) -> (FrameType, Value) {
+    let corr = harness.send_request(route, request(op, params)).await;
+    let frame = tokio::time::timeout(TIMEOUT, harness.read_reply(route, corr))
+        .await
+        .unwrap();
+    (
+        frame.header.ty,
+        serde_json::from_slice(&frame.body).unwrap(),
+    )
+}
+
+fn query_version(fixture: &Fixture, version: u32) -> Value {
+    let mut definition = manifest(version);
+    definition["ops"] = json!([{"module":"mock","op":"echo"}]);
+    fixture.version(NAME, &format!("{version}.0.0"), definition, SCRIPT)
+}
+
+fn echo_kind(catalog: &CheckedCatalog, kind: OpKind) {
+    catalog.mock.set_op(
+        "mock",
+        "echo",
+        OpDecl {
+            kind: Some(kind),
+            cause_echo: false,
+            shell_capable: false,
+        },
+    );
+}
+
+fn params(package: &Value, compact: bool) -> Value {
+    let mut params = check_params(std::slice::from_ref(package));
+    if compact {
+        params["review"] = json!("compact/v2");
+    }
+    params
+}
+
+const CHECK: &str = "catalog_consumer.check";
+const PREFETCH: &str = "catalog_consumer.prefetch";
+
+fn ordinary_reply(fixture: &Fixture, params: Value) -> Value {
+    fixture.module.handle(&caller(), CHECK, params).unwrap()
+}
+
+fn asks(reply: &Value, compact: bool) -> Option<&Value> {
+    let entry = if compact {
+        &reply["flows"][0]
+    } else {
+        &reply["card_facts"][NAME]
+    };
+    entry.get("asks")
+}
+
+#[tokio::test]
+async fn held_review_reply_matches_new_confirmed_and_growing_reviews() {
+    // The ordinary reference has no copied rows. It supplies full wire replies
+    // for the same package bytes and observed operation kinds, including rendered text.
+    let reference = Fixture::new();
+    echo_kind(&reference.catalog, OpKind::Query);
+    let candidate = query_version(&reference, 3);
+    let formats = [false, true];
+    let new = formats.map(|compact| ordinary_reply(&reference, params(&candidate, compact)));
+    seed(&reference, "reference-v2", &[query_version(&reference, 2)]);
+    let update = formats.map(|compact| ordinary_reply(&reference, params(&candidate, compact)));
+    echo_kind(&reference.catalog, OpKind::Mutate);
+    let growth = formats.map(|compact| ordinary_reply(&reference, params(&candidate, compact)));
+
+    let fixture = Fixture::new();
+    echo_kind(&fixture.catalog, OpKind::Query);
+    let v3 = query_version(&fixture, 3);
+    let v2 = query_version(&fixture, 2);
+    let v1 = query_version(&fixture, 1);
+    seed(&fixture, "copied-v3", std::slice::from_ref(&v3));
+    seed(&fixture, "copied-v1", &[v1]);
+    assert_eq!(fixture.installed(), vec![(ID.into(), 1)]);
+    let catalog = fixture.catalog.clone();
+    let held = Held::open(fixture);
+    let mut harness = held.harness().await;
+    let route = bind(&mut harness, 1, catalog_target(), reserved(wire::MODULE)).await;
+    let store = held.module.rt.store();
+    let before = store.write_transactions_for_test();
+    for (index, compact) in formats.into_iter().enumerate() {
+        let (kind, body) = reply(&mut harness, route, CHECK, params(&v3, compact)).await;
+        assert_eq!(kind, FrameType::Response);
+        assert_eq!(body, json!({"result":new[index]}));
+        let result = &body["result"];
+        assert_eq!(result["ok"], true);
+        assert!(asks(result, compact).is_none());
+        assert!(result["card_facts"][NAME].get("update").is_none());
+        assert!(result["flows"][0]["flow"].get("update").is_none());
+        assert!(!result["card_section"].as_str().unwrap().contains("v1"));
+    }
+    assert_eq!(store.write_transactions_for_test(), before);
+
+    held.confirm(&v2);
+    let before = store.write_transactions_for_test();
+    for (index, compact) in formats.into_iter().enumerate() {
+        let (kind, body) = reply(&mut harness, route, CHECK, params(&v3, compact)).await;
+        assert_eq!(kind, FrameType::Response);
+        assert_eq!(body, json!({"result":update[index]}));
+        assert_eq!(asks(&body["result"], compact), Some(&json!(false)));
+        assert_eq!(
+            body["result"]["card_facts"][NAME]["update"]["growth"],
+            json!([])
+        );
+    }
+
+    // The old v3 row says echo was a query; it must not hide the live mutation.
+    echo_kind(&catalog, OpKind::Mutate);
+    for (index, compact) in formats.into_iter().enumerate() {
+        let (kind, body) = reply(&mut harness, route, CHECK, params(&v3, compact)).await;
+        assert_eq!(kind, FrameType::Response);
+        assert_eq!(body, json!({"result":growth[index]}));
+        let result = &body["result"];
+        assert!(asks(result, compact).is_none());
+        assert_eq!(
+            result["card_facts"][NAME]["update"],
+            json!({
+                "wider":true,"clears_values":false,"growth":[{"kind":"op_mutate","item":"mock.echo"}]
+            })
+        );
+    }
+    assert_eq!(store.write_transactions_for_test(), before);
+}
+
+#[tokio::test]
+async fn held_review_skips_copied_installed_only_when_requested() {
+    let fixture = Fixture::new();
+    let v1 = query_version(&fixture, 1);
+    let v2 = query_version(&fixture, 2);
+    seed(&fixture, "copied-v1", std::slice::from_ref(&v1));
+    turn_off(&fixture, "mock");
+    let held = Held::open(fixture);
+    let mut harness = held.harness().await;
+    let route = bind(&mut harness, 1, catalog_target(), reserved(wire::MODULE)).await;
+    let store = held.module.rt.store();
+    let before = store.write_transactions_for_test();
+    for compact in [false, true] {
+        let unskipped = params(&v2, compact);
+        let mut skipped = unskipped.clone();
+        skipped["skip_codes"] = json!(["module_off"]);
+        let (kind, body) = reply(&mut harness, route, CHECK, skipped.clone()).await;
+        assert_eq!(kind, FrameType::Response);
+        assert_eq!(
+            body,
+            json!({"result":{"ok":true,"card_facts":{},"card_section":"","flows":[],
+            "skipped":[{"package":NAME,"version":"2.0.0","module":"mock","code":"module_off"}]}})
+        );
+        let (kind, body) = reply(&mut harness, route, CHECK, unskipped).await;
+        assert_eq!(kind, FrameType::Error);
+        assert_eq!(body["code"], "catalog_unavailable");
+
+        let mut present = v1.clone();
+        present["status"] = json!("present");
+        skipped["packages"] = json!([present]);
+        let (kind, body) = reply(&mut harness, route, CHECK, skipped).await;
+        assert_eq!(kind, FrameType::Response);
+        assert_eq!(body["result"]["ok"], true);
+        assert!(body["result"].get("skipped").is_none());
+        assert_eq!(body["result"]["flows"][0]["version"], "1.0.0");
+        assert!(asks(&body["result"], compact).is_none());
+    }
+    assert_eq!(store.write_transactions_for_test(), before);
+}
+
+fn assert_error(kind: FrameType, body: Value, code: &str) {
+    assert_eq!(kind, FrameType::Error, "{body}");
+    assert_eq!(body["code"], code, "{body}");
+    if code == "restore_pending" {
+        assert_eq!(body["detail"]["retryable"], true, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn held_review_requires_the_stamped_caller_route_and_valid_marker() {
+    let fixture = Fixture::new();
+    let package = query_version(&fixture, 1);
+    let held = Held::open(fixture);
+    let mut harness = held.harness().await;
+    let management = bind(
+        &mut harness,
+        1,
+        RouteTarget::ManagementSurface {
+            module_id: "basal".into(),
+        },
+        reserved(wire::MODULE),
+    )
+    .await;
+    let admitted = bind(&mut harness, 2, catalog_target(), reserved(wire::MODULE)).await;
+    let forbidden = bind(&mut harness, 3, catalog_target(), reserved("callosum")).await;
+    let direct = bind(&mut harness, 4, catalog_target(), Principal::Direct).await;
+    let mut scoped = RouteBindRequest::new(
+        RouteHandle::detached(5, 1),
+        catalog_target(),
+        BindIdentity::new("ck", "held-catalog-review"),
+    )
+    .with_principal(reserved(wire::MODULE));
+    scoped.scope = Some(ScopeStamp::new(
+        reserved(crate::caller::CORE_MODULE),
+        "head",
+        1,
+        ScopeKind::Head,
+    ));
+    let scoped = harness.bind_route(scoped).await;
+    let store = held.module.rt.store();
+    let before = store.write_transactions_for_test();
+    let traffic = held.transport.entorhinal.requests.lock().unwrap().len();
+    for op in [CHECK, PREFETCH] {
+        for route in [management, forbidden, direct, scoped] {
+            let (kind, body) = reply(
+                &mut harness,
+                route,
+                op,
+                check_params(std::slice::from_ref(&package)),
+            )
+            .await;
+            assert_error(kind, body, "restore_pending");
+        }
+        assert_eq!(
+            held.module
+                .handle(&caller(), op, json!({"packages":[]}))
+                .unwrap_err()
+                .code,
+            "restore_pending"
+        );
+    }
+    for op in ["flow.instance.live", "flow.instance.ensure"] {
+        let (kind, body) = reply(&mut harness, admitted, op, json!({})).await;
+        assert_error(kind, body, "unknown_method");
+        let (kind, body) = reply(&mut harness, management, op, json!({})).await;
+        assert_error(kind, body, "restore_pending");
+    }
+    assert_eq!(store.write_transactions_for_test(), before);
+
+    for corrupt in [
+        "UPDATE meta SET value='not JSON' WHERE key='restore.catalog'",
+        "DELETE FROM meta WHERE key='restore.catalog'",
+    ] {
+        store
+            .write(|tx| {
+                assert_eq!(tx.execute(corrupt, [])?, 1);
+                Ok(())
+            })
+            .unwrap();
+        let before = store.write_transactions_for_test();
+        for op in [CHECK, PREFETCH] {
+            for params in [
+                json!({"packages":[]}),
+                check_params(std::slice::from_ref(&package)),
+            ] {
+                let (kind, body) = reply(&mut harness, admitted, op, params).await;
+                assert_error(kind, body, "restore_pending");
+            }
+        }
+        assert_eq!(store.write_transactions_for_test(), before);
+    }
+    assert_eq!(
+        held.transport.entorhinal.requests.lock().unwrap().len(),
+        traffic
+    );
+}
+
+#[tokio::test]
+async fn held_review_dispatch_does_not_wait_for_an_independent_download() {
+    let fixture = Fixture::new();
+    let waiting = query_version(&fixture, 1);
+    let candidate = query_version(&fixture, 2);
+    let held = Held::open(fixture);
+    let mut harness = held.harness().await;
+    let route = bind(&mut harness, 1, catalog_target(), reserved(wire::MODULE)).await;
+    let (downloading, release) = held.block_blob();
+    let copy = held.transport.clone();
+    // Park the same uncached archive fetch the installer uses, without starting
+    // the ordinary installer on the held store.
+    let download = tokio::task::spawn_blocking(move || fetch(&waiting, copy.as_ref()));
+    tokio::time::timeout(TIMEOUT, downloading)
+        .await
+        .unwrap()
+        .unwrap();
+    let (kind, body) = reply(&mut harness, route, CHECK, params(&candidate, false)).await;
+    assert_eq!(kind, FrameType::Response);
+    assert_eq!(body["result"]["ok"], true);
+    let (kind, body) = reply(&mut harness, route, PREFETCH, check_params(&[candidate])).await;
+    assert_eq!(
+        (kind, body),
+        (FrameType::Response, json!({"result":{"ready":true}}))
+    );
+    release.send(()).unwrap();
+    assert_eq!(download.await.unwrap().version, 1);
+}
+
+#[tokio::test]
+async fn held_review_prefetch_rechecks_after_archive_work() {
+    let fixture = Fixture::new();
+    let package = query_version(&fixture, 1);
+    let held = Held::open(fixture);
+    let mut harness = held.harness().await;
+    let route = bind(&mut harness, 1, catalog_target(), reserved(wire::MODULE)).await;
+    let (downloading, release) = held.block_blob();
+    let corr = harness
+        .send_request(route, request(PREFETCH, check_params(&[package])))
+        .await;
+    tokio::time::timeout(TIMEOUT, downloading)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = held.module.rt.store();
+    store
+        .write(|tx| {
+            assert_eq!(
+                tx.execute("DELETE FROM meta WHERE key='restore.catalog'", [])?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    let before = store.write_transactions_for_test();
+    release.send(()).unwrap();
+    let frame = tokio::time::timeout(TIMEOUT, harness.read_reply(route, corr))
+        .await
+        .unwrap();
+    assert_error(
+        frame.header.ty,
+        serde_json::from_slice(&frame.body).unwrap(),
+        "restore_pending",
+    );
+    assert_eq!(store.write_transactions_for_test(), before);
+}

@@ -5,7 +5,7 @@
 use basal_core::catalog_consumer::{
     ActiveReconcile, Commit, Error as CoreError, PreparedRoot, Progress, RevokedPin, Root,
 };
-use basal_core::{Clock, Runtime, card_render, clock::Watcher};
+use basal_core::{Clock, RestoreHold, Runtime, card_render, clock::Watcher};
 use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::guarded;
 use basal_host::transport::{Transport, WireError};
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::caller::Caller;
 use crate::manifest::MODULE_ID;
 use crate::module::Module;
-use crate::ops::{OpError, OpResult};
+use crate::ops::{ManagementAccess, OpError, OpResult};
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 /// How many bytes of archives stay in memory between two checks.
@@ -247,17 +247,18 @@ impl Module {
     pub(crate) fn op_catalog_consumer(
         &self,
         caller: &Caller,
+        op: &str,
         params: Value,
-        prefetch: bool,
+        access: ManagementAccess,
     ) -> OpResult {
-        let op = if prefetch {
-            "catalog_consumer.prefetch"
-        } else {
-            "catalog_consumer.check"
-        };
         if !matches!(caller, Caller::Module { module_id } if module_id == wire::MODULE) {
             return Err(OpError::not_permitted(op, caller));
         }
+        let held = matches!(access, ManagementAccess::HeldCatalog);
+        if held {
+            self.require_held_catalog_progress()?;
+        }
+        let prefetch = op == "catalog_consumer.prefetch";
         let review = params.get("review").cloned();
         // The caller opts in to skips by listing the codes it can read. A
         // caller that predates skips sends nothing and keeps getting
@@ -303,13 +304,19 @@ impl Module {
                 "status must be \"added\" or \"present\"",
             ));
         }
-        match self.check_catalog(
+        let result = self.check_catalog(
             p.packages,
             prefetch,
             compact_v2,
             skip_module_off,
             growth_text,
-        ) {
+        );
+        if held {
+            // Prefetch and checks with no flows can finish without a Core review
+            // read. Archive work still must not authorize an invalid or gone hold.
+            self.require_held_catalog_progress()?;
+        }
+        match result {
             Ok(reply) => Ok(reply),
             Err(Failure::Content(refusal)) => {
                 let accepted = if prefetch { "ready" } else { "ok" };
@@ -329,9 +336,26 @@ impl Module {
             Err(Failure::Transient(error)) => {
                 Err(OpError::new("catalog_unavailable", error.to_string()))
             }
+            Err(Failure::Store(basal_core::CoreError::Unavailable(_))) if held => {
+                Err(OpError::restore_pending())
+            }
             Err(Failure::Store(error)) => {
                 Err(OpError::new("storage_unavailable", error.to_string()))
             }
+        }
+    }
+
+    fn require_held_catalog_progress(&self) -> Result<(), OpError> {
+        let store = self.rt.store();
+        match store.held_catalog_progress() {
+            Ok(Some(progress))
+                if matches!(store.restore_hold(), RestoreHold::Held(summary)
+                if summary.run_id == progress.run_id()) =>
+            {
+                Ok(())
+            }
+            Ok(_) | Err(basal_core::CoreError::Unavailable(_)) => Err(OpError::restore_pending()),
+            Err(error) => Err(OpError::new("storage_unavailable", error.to_string())),
         }
     }
 

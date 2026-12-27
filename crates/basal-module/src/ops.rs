@@ -757,11 +757,29 @@ impl InstallFiler {
     }
 }
 
+pub(crate) enum ManagementAccess {
+    Ordinary,
+    HeldCatalog,
+}
+
 impl Module {
-    pub(crate) fn guard_management(&self, method: &str) -> Result<(), OpError> {
+    pub(crate) fn guard_management(
+        &self,
+        method: &str,
+        catalog_route: Option<&crate::serve::CatalogConsumerRoute>,
+    ) -> Result<ManagementAccess, OpError> {
         use basal_core::RestoreHold;
         match self.rt.store().restore_hold() {
-            RestoreHold::Absent => return Ok(()),
+            RestoreHold::Absent => return Ok(ManagementAccess::Ordinary),
+            RestoreHold::Held(_)
+                if catalog_route.is_some()
+                    && matches!(
+                        method,
+                        "catalog_consumer.check" | "catalog_consumer.prefetch"
+                    ) =>
+            {
+                return Ok(ManagementAccess::HeldCatalog);
+            }
             RestoreHold::Held(_)
                 if matches!(
                     method,
@@ -772,7 +790,7 @@ impl Module {
                         | "restore.here"
                 ) =>
             {
-                return Ok(());
+                return Ok(ManagementAccess::Ordinary);
             }
             _ => {}
         }
@@ -828,14 +846,27 @@ impl Module {
 
     /// Runs one op for `caller`.
     pub fn handle(&self, caller: &Caller, method: &str, params: Value) -> OpResult {
-        if method != "diagnostics.findings" {
-            self.guard_management(method)?;
+        self.handle_management(caller, method, params, None)
+    }
+
+    pub(crate) fn handle_management(
+        &self,
+        caller: &Caller,
+        method: &str,
+        params: Value,
+        catalog_route: Option<&crate::serve::CatalogConsumerRoute>,
+    ) -> OpResult {
+        if method != "diagnostics.findings"
+            && let ManagementAccess::HeldCatalog = self.guard_management(method, catalog_route)?
+        {
+            // Refusal text can include package names and raw transport errors.
+            return self.op_catalog_consumer(caller, method, params, ManagementAccess::HeldCatalog);
         }
         let result = match method {
             "attribution.read" => self.op_attribution_read(caller, params),
             "diagnostics.findings" => {
                 if matches!(caller, Caller::Operator | Caller::Core) {
-                    self.guard_management(method)?;
+                    self.guard_management(method, None)?;
                     self.diagnostics_findings(params)
                 } else {
                     Err(OpError::not_permitted(method, caller))
@@ -847,8 +878,9 @@ impl Module {
             | "flow.instance.ensure"
             | "flow.instance.remove" => self.op_package(caller, method, params),
             "package.catalog_status" => self.op_package_catalog_status(caller, params),
-            "catalog_consumer.check" => self.op_catalog_consumer(caller, params, false),
-            "catalog_consumer.prefetch" => self.op_catalog_consumer(caller, params, true),
+            "catalog_consumer.check" | "catalog_consumer.prefetch" => {
+                self.op_catalog_consumer(caller, method, params, ManagementAccess::Ordinary)
+            }
             "flow.instantiate" => {
                 return self
                     .handle_instantiate(caller, params)
