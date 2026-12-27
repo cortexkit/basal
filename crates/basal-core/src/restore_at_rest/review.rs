@@ -15,8 +15,8 @@ pub(crate) mod findings;
 
 pub use candidates::{Kind, Owner};
 pub use composition::{
-    Advancement, CandidateDescriptor, CatalogEpoch, Snapshot, SnapshotRead, read_snapshot,
-    read_store,
+    Advancement, CandidateDescriptor, CatalogEpoch, Recompute, Snapshot, SnapshotRead,
+    read_snapshot, read_store, recompute,
 };
 pub use findings::{Finding, Join, Permission, Rejection, Replacement};
 

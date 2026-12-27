@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod privacy;
+mod reuse;
 
 const WATERMARK: &str = "restore.review_watermark";
 const END: i64 = 75_000;

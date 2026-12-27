@@ -1,0 +1,64 @@
+//! Rechecks a review in the caller's store write transaction.
+
+use std::fmt;
+
+use rusqlite::Transaction;
+
+use super::{CatalogEpoch, advance, compose};
+use crate::restore_at_rest::review::{Finding, Rejection, Review, findings};
+use crate::{Result, Store};
+
+pub enum Recompute {
+    Current(Review),
+    Stale,
+    Rejected(Rejection),
+}
+
+impl fmt::Debug for Recompute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Current(_) => f.debug_struct("Recompute::Current").finish_non_exhaustive(),
+            Self::Stale => f.write_str("Recompute::Stale"),
+            Self::Rejected(rejection) => f
+                .debug_tuple("Recompute::Rejected")
+                .field(rejection)
+                .finish(),
+        }
+    }
+}
+
+/// Recompute from findings gathered before the transaction. `tx` must come
+/// from `store.write` or `store.write_after_commit`. If a reminder became due
+/// or a held instance reached its end, the caller can commit the new cutoff
+/// even though the review is stale. Do not publish the outcome until the
+/// caller's transaction commits.
+pub fn recompute(
+    store: &Store,
+    tx: &Transaction<'_>,
+    old_review_id: &str,
+    findings: &[Finding],
+) -> Result<Recompute> {
+    let epoch = CatalogEpoch::capture(store);
+    let advance::Outcome::Ready {
+        binding,
+        effective_cutoff,
+        next_due_ms,
+        recorded: false,
+    } = advance::advance(tx, None)?
+    else {
+        return Ok(Recompute::Stale);
+    };
+
+    let snapshot = compose(tx, epoch, binding, effective_cutoff, next_due_ms)?;
+    let validated = match findings::validate(&snapshot.candidates, findings) {
+        Ok(validated) => validated,
+        Err(Rejection::DigestMismatch) => return Ok(Recompute::Stale),
+        Err(rejection) => return Ok(Recompute::Rejected(rejection)),
+    };
+    let review = validated.review()?;
+    Ok(if review.review_id() == old_review_id {
+        Recompute::Current(review)
+    } else {
+        Recompute::Stale
+    })
+}
