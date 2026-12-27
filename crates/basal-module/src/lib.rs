@@ -52,6 +52,7 @@ pub mod process;
 // switch in deployed binaries, which still require the explicit feature.
 mod flow_tool;
 pub mod restore_command;
+pub mod restore_lock;
 #[cfg(any(test, feature = "rig-kill-hook"))]
 pub mod rig_kill;
 mod schema_history;
