@@ -351,6 +351,15 @@ impl Codemode {
         context: &crate::tool::Context,
         request: &ToolCallRequest,
     ) -> Result<Value, ErrorBody> {
+        self.read_on_with_origin(context, request)
+            .map_err(super::InvocationRefusal::into_error)
+    }
+
+    pub(crate) fn read_on_with_origin(
+        &self,
+        context: &crate::tool::Context,
+        request: &ToolCallRequest,
+    ) -> Result<Value, super::InvocationRefusal> {
         check_pin(request)?;
         let (scope, agent_id) = runner(context)?;
         let (id, offset) = read_arguments(&request.arguments)?;
@@ -366,20 +375,23 @@ impl Codemode {
                 "No such result. Results can be read for 24 hours.",
             )
         };
-        let (status, ended_at) = self
-            .store
-            .read(|conn| store::owned_run(conn, id, owner))
-            .map_err(storage)?
-            .ok_or_else(not_found)?;
+        let (status, ended_at) = match store::owned_run(&self.store, id, owner).map_err(storage)? {
+            store::OwnedRun::Found(status, ended_at) => (status, ended_at),
+            store::OwnedRun::Missing => return Err(not_found().into()),
+            store::OwnedRun::Restored => {
+                return Err(super::InvocationRefusal::Restored(not_found()));
+            }
+        };
         if status == Status::Running {
             return Err(ErrorBody::new(
                 "run_not_finished",
                 "This program is still running. Its result can be read once it has finished.",
-            ));
+            )
+            .into());
         }
         // The sweep that prunes a run can be late, and mustn't extend the time.
         if ended_at.is_none_or(|at| self.clock.now_ms().saturating_sub(at) > RETENTION_MS) {
-            return Err(not_found());
+            return Err(not_found().into());
         }
         let run = self
             .supervisor

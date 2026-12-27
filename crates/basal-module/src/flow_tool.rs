@@ -223,6 +223,7 @@ impl Module {
         request: &ToolCallRequest,
         queued: &mut std::time::Duration,
     ) -> Result<Value, ErrorBody> {
+        self.guard_flow_tool()?;
         let tool = catalog_tool();
         if let Some(pin) = crate::tool::check_pin(request, &tool, &crate::schema_history::VERSIONS)?
         {

@@ -268,16 +268,21 @@ fn copied_keyed_programs_never_reattach_read_or_withdraw_saved_data() {
             std::slice::from_ref(&other)
         };
         for carrier in std::iter::once(&broca).chain(carriers) {
-            let refusal = codemode
-                .begin_watched(
-                    carrier,
-                    &keyed(key),
-                    || false,
-                    |_| panic!("a copied program entered admission"),
-                )
-                .err()
-                .unwrap();
-            assert_eq!(refusal.code, "unknown_run");
+            for cancelled in [false, true] {
+                let refusal = codemode
+                    .begin_watched(
+                        carrier,
+                        &keyed(key),
+                        || cancelled,
+                        |_| panic!("a copied program entered admission"),
+                    )
+                    .err()
+                    .unwrap();
+                let InvocationRefusal::Restored(refusal) = refusal else {
+                    panic!("expected a copied-program refusal, got {refusal:?}");
+                };
+                assert_eq!(refusal.code, "unknown_run");
+            }
             assert_eq!(
                 codemode.read_on(carrier, &read_on(id)).unwrap_err().code,
                 "run_not_found"

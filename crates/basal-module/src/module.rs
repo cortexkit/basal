@@ -105,6 +105,18 @@ pub(crate) struct PreparedStore {
 }
 
 impl Module {
+    pub(crate) fn automations_held(&self) -> bool {
+        !matches!(self.rt.store().restore_hold(), RestoreHold::Absent)
+    }
+
+    pub(crate) fn guard_flow_tool(&self) -> Result<(), subc_protocol::ErrorBody> {
+        if self.automations_held() {
+            let refusal = crate::ops::OpError::restore_pending();
+            return Err(subc_protocol::ErrorBody::new(refusal.code, refusal.message));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "test-support")]
     pub fn install_settings_for_test(
         &self,

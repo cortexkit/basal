@@ -57,6 +57,42 @@ pub(crate) struct Invocation {
     record: Option<CallRecord>,
 }
 
+/// The wire replies are identical to ordinary misses. Only the serving code
+/// needs to know that there must be no display write or observer.
+#[derive(Debug)]
+pub(crate) enum InvocationRefusal {
+    Ordinary(ErrorBody),
+    Restored(ErrorBody),
+}
+
+impl InvocationRefusal {
+    pub(crate) fn into_error(self) -> ErrorBody {
+        match self {
+            Self::Ordinary(error) | Self::Restored(error) => error,
+        }
+    }
+}
+
+impl From<ErrorBody> for InvocationRefusal {
+    fn from(error: ErrorBody) -> Self {
+        Self::Ordinary(error)
+    }
+}
+
+impl From<admission::Refusal> for InvocationRefusal {
+    fn from(refusal: admission::Refusal) -> Self {
+        let error = if let Some(field) = refusal.field {
+            crate::tool::invalid(field, refusal.message)
+        } else {
+            ErrorBody::new(refusal.code, refusal.message)
+        };
+        match refusal.origin {
+            admission::RefusalOrigin::Ordinary => Self::Ordinary(error),
+            admission::RefusalOrigin::RestoredProgram => Self::Restored(error),
+        }
+    }
+}
+
 #[derive(Default)]
 struct LateCalls {
     /// The run owed to each carrier record that chose a held answer.
@@ -204,6 +240,7 @@ impl Codemode {
         cancelled: impl Fn() -> bool,
     ) -> Result<Invocation, ErrorBody> {
         self.begin_watched(context, request, cancelled, |_| {})
+            .map_err(InvocationRefusal::into_error)
     }
 
     /// [`Self::begin_guarded`], calling `stored` as soon as this call's program
@@ -216,7 +253,7 @@ impl Codemode {
         request: &ToolCallRequest,
         cancelled: impl Fn() -> bool,
         stored: impl Fn(Invocation),
-    ) -> Result<Invocation, ErrorBody> {
+    ) -> Result<Invocation, InvocationRefusal> {
         let asked_at = std::time::Instant::now();
         let read_on = check_pin(request)?;
         let carrier = crate::tool::principal(&context.principal)?;
@@ -228,13 +265,7 @@ impl Codemode {
         let deadline = self.admission_changes.now() + admission_wait::WINDOW;
         let slot = self.admissions.key(&id);
         let _same_run = slot.lock();
-        if cancelled() {
-            self.abandon(&id)?;
-            return Err(ErrorBody::new(
-                "cancelled",
-                "codemode cancelled before admission",
-            ));
-        }
+        let interrupted = cancelled();
         let record_scope = serde_json::to_string(&context.identity()).unwrap();
         let custodian = if context.principal == subc_protocol::Principal::Direct {
             basal_host::core_identity::CORE_PRINCIPAL.to_owned()
@@ -292,6 +323,17 @@ impl Codemode {
                 asked_at,
                 cancelled: &cancelled_before_insert,
             };
+            if interrupted {
+                if let Some(refusal) =
+                    admission::restored_tool_refusal(&self.store, &attempt).map_err(storage)?
+                {
+                    return Err(refusal.into());
+                }
+                self.abandon(&id)?;
+                return Err(
+                    ErrorBody::new("cancelled", "codemode cancelled before admission").into(),
+                );
+            }
             let mut newly_tracked = None;
             let mut worker = None;
             let admission = admission::admit_tool(
@@ -318,14 +360,14 @@ impl Codemode {
                     if worker.is_some() {
                         self.unfinished_start(&id);
                     }
-                    return Err(storage(error));
+                    return Err(storage(error).into());
                 }
             };
             match admission {
                 Admission::Refused(refusal) => {
                     if let Some(capacity) = refusal.capacity {
                         if expired {
-                            return Err(admission_wait::busy(capacity));
+                            return Err(admission_wait::busy(capacity).into());
                         }
                         if tracked.is_none() {
                             // A capacity refusal has already validated the description.
@@ -339,11 +381,7 @@ impl Codemode {
                     {
                         tracked.cancelled_before_admission();
                     }
-                    return Err(if let Some(field) = refusal.field {
-                        crate::tool::invalid(field, refusal.message)
-                    } else {
-                        ErrorBody::new(refusal.code, refusal.message)
-                    });
+                    return Err(refusal.into());
                 }
                 Admission::Existing(_) => return Ok(completed_invocation()),
                 Admission::Admitted { run, start } => {

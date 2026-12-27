@@ -567,30 +567,42 @@ impl<'a> RunOwner<'a> {
     }
 }
 
-/// The status of `run_id` and when it ended, if `owner` ran it. A run of
-/// another owner looks exactly like one that never existed.
-pub fn owned_run(
-    conn: &Connection,
-    run_id: &str,
-    owner: RunOwner<'_>,
-) -> Result<Option<(Status, Option<i64>)>> {
+pub enum OwnedRun {
+    Found(Status, Option<i64>),
+    Missing,
+    Restored,
+}
+
+/// Only read the status of the caller's own runs. Report programs copied from
+/// a backup separately, even after pruning, so the service can skip display
+/// work for these results without changing the reply.
+pub fn owned_run(store: &crate::Store, run_id: &str, owner: RunOwner<'_>) -> Result<OwnedRun> {
+    let has_restore = match store.restore_hold() {
+        crate::RestoreHold::Held(_) => true,
+        crate::RestoreHold::Absent => false,
+        crate::RestoreHold::Invalid(reason) => return Err(CoreError::Corrupt(reason.to_string())),
+    };
     let (own, key) = owner.rows();
-    let row: Option<(String, Option<i64>)> = conn
-        .query_row(
+    let (restored, status, ended_at): (bool, Option<String>, Option<i64>) = store.read(|conn| {
+        Ok(conn.query_row(
             &format!(
-                "SELECT status, ended_at FROM codemode_runs WHERE {own} AND run_id = ?2
-                      AND NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id = ?2)"
+                "SELECT CASE WHEN ?3 THEN EXISTS (SELECT 1 FROM restored_programs WHERE run_id = ?2) ELSE 0 END,
+                        status, ended_at
+                 FROM (SELECT 1) LEFT JOIN codemode_runs ON run_id = ?2 AND {own}"
             ),
-            [key, run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    row.map(|(status, ended_at)| {
-        Status::parse(&status)
-            .map(|status| (status, ended_at))
-            .ok_or_else(|| CoreError::Corrupt(format!("codemode run status {status:?}")))
-    })
-    .transpose()
+            rusqlite::params![key, run_id, has_restore],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    })?;
+    if restored {
+        return Ok(OwnedRun::Restored);
+    }
+    match status {
+        None => Ok(OwnedRun::Missing),
+        Some(status) => Status::parse(&status)
+            .map(|status| OwnedRun::Found(status, ended_at))
+            .ok_or_else(|| CoreError::Corrupt(format!("codemode run status {status:?}"))),
+    }
 }
 
 /// Running runs: `(of owner, in total)`. Admission counts both in the

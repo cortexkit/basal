@@ -436,10 +436,20 @@ impl AgentData {
         self.dir.join(cut_id)
     }
 
+    pub(crate) fn guard_restore(rt: &Runtime, method: &str) -> Result<(), ErrorBody> {
+        if Op::from_method(method).is_some()
+            && !matches!(rt.store().restore_hold(), basal_core::RestoreHold::Absent)
+        {
+            return Err(unavailable("Basal is holding automations after a restore"));
+        }
+        Ok(())
+    }
+
     /// Runs one op. A refusal outside the op's row of the contract's table
     /// would be a participant bug, so any such code goes out as
     /// `unavailable`.
     pub fn handle(&self, rt: &Runtime, method: &str, params: &Value) -> Result<Value, ErrorBody> {
+        Self::guard_restore(rt, method)?;
         let Some(op) = Op::from_method(method) else {
             return Err(refuse(
                 RefusalCode::InvalidRequest,

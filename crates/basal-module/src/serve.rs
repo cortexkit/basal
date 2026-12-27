@@ -444,6 +444,10 @@ impl BasalHandler {
                 ));
             }
         };
+        if let Err(error) = crate::agent_data::AgentData::guard_restore(&module.rt, &request.method)
+        {
+            return agent_data_error(error);
+        }
         let outcome = tokio::task::spawn_blocking(move || {
             module
                 .agent_data
@@ -518,6 +522,9 @@ impl BasalHandler {
             }
         };
         if request.name == "flow" {
+            if let Err(error) = module.guard_flow_tool() {
+                return tool_error(error);
+            }
             let call = crate::display::Call::new(&context.principal, &request);
             let fields = call
                 .as_ref()
@@ -554,13 +561,18 @@ impl BasalHandler {
         let call = crate::display::Call::new(&context.principal, &request);
         let start = std::time::Instant::now();
         let transport = call.as_ref().map(|_| module.flow_transport.clone());
+        use crate::codemode::InvocationRefusal;
         if crate::codemode::is_read(&request) {
             let codemode = module.codemode.clone();
-            let result = tokio::task::spawn_blocking(move || codemode.read_on(&context, &request))
-                .await
-                .unwrap_or_else(|error| {
-                    Err(subc_protocol::ErrorBody::new("internal", error.to_string()))
-                });
+            let result = match tokio::task::spawn_blocking(move || {
+                codemode.read_on_with_origin(&context, &request)
+            })
+            .await
+            {
+                Ok(Err(InvocationRefusal::Restored(error))) => return tool_error(error),
+                Ok(result) => result.map_err(InvocationRefusal::into_error),
+                Err(error) => Err(subc_protocol::ErrorBody::new("internal", error.to_string())),
+            };
             let fields = crate::display::read_record(result.as_ref(), start.elapsed());
             let reply = tool_result_outcome(result, accepts_tool_result_v1);
             if let (Some(call), Some(transport)) = (call, transport) {
@@ -645,7 +657,8 @@ impl BasalHandler {
         abort_admission.disarm();
         let id = match started {
             Ok(Ok(id)) => id,
-            Ok(Err(error)) => return finish(Err(error), None),
+            Ok(Err(InvocationRefusal::Restored(error))) => return tool_error(error),
+            Ok(Err(InvocationRefusal::Ordinary(error))) => return finish(Err(error), None),
             Err(error) => {
                 return finish(
                     Err(subc_protocol::ErrorBody::new("internal", error.to_string())),
@@ -961,6 +974,16 @@ impl ModuleHandler for BasalHandler {
         };
         let method = request.method;
         let params = request.params;
+        let is_restore_here = method == "restore.here";
+        if is_restore_here && !self.routes.restore_here_admitted(&ctx.route_handle()) {
+            return op_error_outcome(crate::ops::restore_here_not_permitted());
+        }
+        if method == "diagnostics.findings" && !diagnostics_admitted {
+            return op_error_outcome(crate::ops::OpError::not_permitted(&method, &caller));
+        }
+        if let Err(error) = module.guard_management(&method) {
+            return op_error_outcome(error);
+        }
         if method == crate::overview_watch::METHOD {
             return crate::overview_watch::serve(
                 self.overview_watches.clone(),
@@ -971,17 +994,8 @@ impl ModuleHandler for BasalHandler {
             )
             .await;
         }
-        let is_restore_here = method == "restore.here";
-        let restore_here_admitted =
-            is_restore_here && self.routes.restore_here_admitted(&ctx.route_handle());
         let outcome = tokio::task::spawn_blocking(move || {
-            if is_restore_here && !restore_here_admitted {
-                return Err(crate::ops::restore_here_not_permitted());
-            }
             if method == "diagnostics.findings" {
-                if !diagnostics_admitted {
-                    return Err(crate::ops::OpError::not_permitted(&method, &caller));
-                }
                 module.diagnostics_findings(params)
             } else {
                 module.handle(&caller, &method, params)
@@ -1804,6 +1818,7 @@ mod startup_tests {
     use super::*;
     use basal_core::{Store, restore_at_rest};
     use basal_host::transport::{Transport, WireError};
+    use subc_client_rs::test_support::{BindIdentity, FrameType, ModuleHarness, RouteTarget};
 
     #[derive(Default)]
     struct StartupProbe(Mutex<Vec<&'static str>>);
@@ -2056,6 +2071,467 @@ mod startup_tests {
                 .collect()
             })
             .unwrap()
+    }
+
+    async fn request_route(
+        harness: &mut ModuleHarness,
+        channel: u16,
+        target: RouteTarget,
+        principal: Principal,
+        scope: Option<ScopeStamp>,
+    ) -> RouteHandle {
+        let mut bind = RouteBindRequest::new(
+            RouteHandle::detached(channel, 1),
+            target,
+            BindIdentity::new("ck", "held-request-guard"),
+        )
+        .with_principal(principal);
+        bind.scope = scope;
+        harness.bind_route(bind).await
+    }
+
+    async fn request_reply(
+        harness: &mut ModuleHarness,
+        route: RouteHandle,
+        body: Value,
+    ) -> (FrameType, Value) {
+        let corr = harness
+            .send_request(route, serde_json::to_vec(&body).unwrap())
+            .await;
+        let frame = harness.read_reply(route, corr).await;
+        (
+            frame.header.ty,
+            serde_json::from_slice(&frame.body).unwrap(),
+        )
+    }
+
+    async fn assert_request_refused(
+        harness: &mut ModuleHarness,
+        route: RouteHandle,
+        body: Value,
+        code: &str,
+    ) {
+        let (kind, reply) = request_reply(harness, route, body.clone()).await;
+        assert_eq!(kind, FrameType::Error, "{body}: {reply}");
+        assert_eq!(reply["code"], code, "{body}: {reply}");
+    }
+
+    fn reserved(module_id: &str) -> Principal {
+        Principal::Reserved {
+            module_id: module_id.into(),
+        }
+    }
+
+    fn request_head() -> ScopeStamp {
+        ScopeStamp::new(
+            reserved(caller::CORE_MODULE),
+            "head-session",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )
+        .with_attributes(
+            subc_protocol::scope::ScopeAttributes::new().with_agent_id(Some("agent-a".into())),
+        )
+        .with_owner_authorized(true)
+    }
+
+    #[tokio::test]
+    async fn held_requests_refuse_at_service_and_direct_entries_without_effects() {
+        let dir = basal_testkit::harness::scratch("held-requests");
+        let config = startup_config(dir.join("store.db"));
+        let store = backup_store(&config, &dir);
+        seed_startup_work(&store, false);
+        store.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO flow_tool_calls(carrier,call_key,agent,result,saved_at)
+                 VALUES('reserved:broca','cached-flow','agent-a','{\"Ok\":{\"old_reply\":true}}',1)",
+            )?;
+            Ok(())
+        }).unwrap();
+        prepare_restore(&store);
+        drop(store);
+
+        let probe = Arc::new(StartupProbe::default());
+        let module = Arc::new(Module::start(config, probe.hosts(), probe.clone()).unwrap());
+        let store = module.rt.store();
+        let before = store.write_transactions_for_test();
+        let handler = BasalHandler::ready_test(module.clone());
+        let mut harness = ModuleHarness::start(|_| handler, []).await;
+        let management = RouteTarget::ManagementSurface {
+            module_id: "basal".into(),
+        };
+        let operator_route = request_route(
+            &mut harness,
+            1,
+            management.clone(),
+            reserved("callosum"),
+            None,
+        )
+        .await;
+        let caller = Caller::Operator;
+        for &(method, _, _) in crate::manifest::OPERATIONS {
+            if matches!(
+                method,
+                "flow.overview"
+                    | "flow.details"
+                    | "flow.overview_watch"
+                    | "flow.health"
+                    | "restore.here"
+            ) {
+                continue;
+            }
+            let params = json!({"flow_id":"old-flow"});
+            assert_eq!(
+                module
+                    .handle(&caller, method, params.clone())
+                    .unwrap_err()
+                    .code,
+                "restore_pending",
+                "{method}"
+            );
+            assert_request_refused(
+                &mut harness,
+                operator_route,
+                json!({"method":method,"params":params}),
+                "restore_pending",
+            )
+            .await;
+        }
+        for method in ["flow.this_does_not_exist", "restore.here"] {
+            let code = if method == "restore.here" {
+                "not_permitted"
+            } else {
+                "unknown_method"
+            };
+            assert_eq!(
+                module.handle(&caller, method, json!({})).unwrap_err().code,
+                code
+            );
+            assert_request_refused(
+                &mut harness,
+                operator_route,
+                json!({"method":method,"params":{}}),
+                code,
+            )
+            .await;
+        }
+        assert_eq!(
+            module
+                .file_package_card("old-package", 1, &[0; 32], false)
+                .unwrap_err()
+                .code,
+            "restore_pending"
+        );
+
+        let internal = |service_id: &str| RouteTarget::InternalService {
+            module_id: "basal".into(),
+            service_id: service_id.into(),
+        };
+        let catalog = request_route(
+            &mut harness,
+            2,
+            internal(basal_host::catalog_consumer::SERVICE_ID),
+            reserved("entorhinal"),
+            None,
+        )
+        .await;
+        for method in ["catalog_consumer.check", "catalog_consumer.prefetch"] {
+            assert_request_refused(
+                &mut harness,
+                catalog,
+                json!({"method":method,"params":{}}),
+                "restore_pending",
+            )
+            .await;
+        }
+        let agent_data = internal(cortexkit_role_agent_data::SERVICE_ID);
+        let admitted = request_route(
+            &mut harness,
+            3,
+            agent_data.clone(),
+            reserved("entorhinal"),
+            None,
+        )
+        .await;
+        let forbidden =
+            request_route(&mut harness, 4, agent_data, reserved("callosum"), None).await;
+        let describe = json!({"method":"agent_data.describe","params":{}});
+        use cortexkit_role_agent_data::errors::RefusalCode;
+        assert_request_refused(
+            &mut harness,
+            admitted,
+            describe.clone(),
+            RefusalCode::Unavailable.as_str(),
+        )
+        .await;
+        assert_request_refused(
+            &mut harness,
+            forbidden,
+            describe,
+            RefusalCode::CallerForbidden.as_str(),
+        )
+        .await;
+        assert_eq!(
+            module
+                .agent_data
+                .handle(&module.rt, "agent_data.describe", &json!({}))
+                .unwrap_err()
+                .code,
+            RefusalCode::Unavailable
+        );
+
+        let tools = RouteTarget::ToolProvider {
+            module_id: "basal".into(),
+        };
+        let tool_route = request_route(
+            &mut harness,
+            5,
+            tools.clone(),
+            reserved("broca"),
+            Some(request_head()),
+        )
+        .await;
+        let context = crate::tool::Context {
+            principal: reserved("broca"),
+            scope: Some(request_head()),
+            bind_identity: BindIdentity::new("ck", "held-request-guard"),
+            call_mode: cortexkit_role_tool_provider::CallMode::Classic,
+            consumer_capabilities: None,
+        };
+        for action in ["disable", "events", "install", "unknown"] {
+            let body = json!({"name":"flow","arguments":{"action":action,"flow_id":"old-flow"},"call_key":"cached-flow"});
+            let request = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(
+                module
+                    .handle_tool(&context, request, Duration::ZERO)
+                    .unwrap_err()
+                    .code,
+                "restore_pending"
+            );
+            assert_request_refused(&mut harness, tool_route, body, "restore_pending").await;
+        }
+        let program_scope = ScopeStamp::new(
+            reserved(caller::CORE_MODULE),
+            "program-scope",
+            1,
+            subc_protocol::scope::ScopeKind::Ephemeral,
+        )
+        .with_attributes(
+            subc_protocol::scope::ScopeAttributes::new()
+                .with_agent_id(Some("agent-a".into()))
+                .with_run_id(Some("new-program".into())),
+        )
+        .with_owner_authorized(true);
+        let program_route = request_route(
+            &mut harness,
+            6,
+            tools,
+            reserved("basal"),
+            Some(program_scope),
+        )
+        .await;
+        assert_request_refused(
+            &mut harness,
+            program_route,
+            json!({"name":"flow","arguments":{"action":"install"}}),
+            "restore_pending",
+        )
+        .await;
+
+        assert_eq!(store.write_transactions_for_test(), before);
+        assert_eq!(*lock(&probe.0), Vec::<&str>::new());
+
+        let local = request_route(&mut harness, 7, management, Principal::Direct, None).await;
+        let (kind, reply) = request_reply(
+            &mut harness,
+            local,
+            json!({"method":"restore.here","params":{}}),
+        )
+        .await;
+        assert_eq!(kind, FrameType::Response);
+        assert!(reply["here_now"].is_array());
+        for (method, params) in [
+            ("flow.overview", json!({})),
+            ("flow.details", json!({"flow_id":"old-flow"})),
+            ("flow.health", json!({})),
+        ] {
+            assert_eq!(
+                request_reply(
+                    &mut harness,
+                    operator_route,
+                    json!({"method":method,"params":params})
+                )
+                .await
+                .0,
+                FrameType::Response,
+                "{method}"
+            );
+        }
+        let corr = harness
+            .send_request(
+                operator_route,
+                br#"{"method":"flow.overview_watch","params":{}}"#.to_vec(),
+            )
+            .await;
+        let frame = harness.next_frame().await.unwrap();
+        assert_eq!(frame.header.corr, corr);
+        assert_eq!(frame.header.ty, FrameType::StreamData);
+        let frame: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(frame["body"]["flows"][0]["flow_id"], "old-flow");
+        assert_eq!(frame["body"]["flows"][0]["allowed_actions"], json!([]));
+    }
+
+    struct DisplayProbe {
+        writes: tokio::sync::mpsc::UnboundedSender<Value>,
+        scope_gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Transport for DisplayProbe {
+        fn catalog(&self) -> Result<Value, WireError> {
+            Ok(json!({"modules":[]}))
+        }
+
+        fn cached_catalog_snapshot(
+            &self,
+        ) -> Option<Arc<basal_host::catalog_snapshot::CatalogSnapshot>> {
+            Some(basal_host::catalog_snapshot::CatalogSnapshot::from_value(json!({"modules":[{
+                "module_id":"display-probe","capabilities":{"provides":[cortexkit_role_tool_display::TOOL_DISPLAY_CAPABILITY]}
+            }]})).unwrap())
+        }
+
+        fn management(&self, _: &str, op: &str, _: Value) -> Result<Value, WireError> {
+            assert_eq!(op, "codemode.run_scope.open");
+            lock(&self.scope_gate)
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+            Err(WireError::Refused {
+                code: "fixture_refusal".into(),
+                message: "fixture ends the new program".into(),
+            })
+        }
+
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            panic!("the fixture has no provider tools")
+        }
+
+        fn display_write(&self, module: &str, arguments: Value) -> Result<Value, WireError> {
+            assert_eq!(module, "display-probe");
+            let write: cortexkit_role_tool_display::DisplayWrite =
+                serde_json::from_value(arguments.clone()).unwrap();
+            let bytes = cortexkit_role_tool_display::canonical_body(&write.body).unwrap();
+            self.writes.send(arguments).unwrap();
+            Ok(serde_json::to_value(write.write_outcome(None, &bytes).unwrap()).unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn held_requests_display_only_ordinary_misses_and_new_programs() {
+        use cortexkit_role_tool_provider::views::ViewTool;
+        let pin = |tool: cortexkit_role_tool_provider::catalog::CatalogTool| {
+            ViewTool::new(tool.name, tool.input_schema, tool.semantics)
+                .schema_pin()
+                .unwrap()
+        };
+        let codemode_pin = pin(crate::tool::catalog_tool());
+        let flow_pin = pin(crate::flow_tool::catalog_tool());
+        let dir = basal_testkit::harness::scratch("held-requests-display");
+        let config = startup_config(dir.join("store.db"));
+        let store = backup_store(&config, &dir);
+        let copied = crate::codemode::run_id("agent-a", "copied-key");
+        let pruned = crate::codemode::run_id("agent-a", "ordinary-pruned");
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO codemode_scopes(run_id,request) VALUES(?1,'{}')",
+                    [&copied],
+                )?;
+                tx.execute(
+                    "INSERT INTO codemode_tombstones(run_id,pruned_at) VALUES(?1,1)",
+                    [&pruned],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        prepare_restore(&store);
+        drop(store);
+
+        let (writes, mut display_writes) = tokio::sync::mpsc::unbounded_channel();
+        let (end_scope_open, scope_gate) = std::sync::mpsc::channel();
+        let probe = Arc::new(StartupProbe::default());
+        let mut hosts = probe.hosts();
+        hosts.transport = Arc::new(DisplayProbe {
+            writes,
+            scope_gate: Mutex::new(scope_gate),
+        });
+        let module = Arc::new(Module::start(config, hosts, probe.clone()).unwrap());
+        let handler = BasalHandler::ready_test(module.clone()).with_tool_foreground(Duration::ZERO);
+        let publisher = handler.display.clone();
+        let mut harness = ModuleHarness::start(|_| handler, []).await;
+        let route = request_route(
+            &mut harness,
+            1,
+            RouteTarget::ToolProvider {
+                module_id: "basal".into(),
+            },
+            reserved("broca"),
+            Some(request_head()),
+        )
+        .await;
+        let program = |key| json!({"name":"codemode","schema_pin":codemode_pin,"call_key":key,"arguments":{"code":"return 42;"}});
+        let read = |key, id: &str| json!({"name":"codemode","schema_pin":codemode_pin,"call_key":key,"arguments":{"run_id":id}});
+        let flow = json!({"name":"flow","schema_pin":flow_pin,"call_key":"flow-try","arguments":{"action":"list"}});
+        let store = module.rt.store();
+        let before = store.write_transactions_for_test();
+        for (request, code) in [
+            (flow, "restore_pending"),
+            (program("copied-key"), "unknown_run"),
+            (read("copied-read", &copied), "run_not_found"),
+        ] {
+            let decoded = serde_json::from_value(request.clone()).unwrap();
+            assert!(crate::display::Call::new(&reserved("broca"), &decoded).is_some());
+            assert_request_refused(&mut harness, route, request, code).await;
+            assert_eq!(
+                publisher.submissions(),
+                (0, 0),
+                "no record or deferred observer"
+            );
+        }
+        assert_eq!(store.write_transactions_for_test(), before);
+        assert_eq!(*lock(&probe.0), Vec::<&str>::new());
+
+        for (request, code, key) in [
+            (program("ordinary-pruned"), "unknown_run", "ordinary-pruned"),
+            (
+                read("ordinary-missing", "unknown-id"),
+                "run_not_found",
+                "ordinary-missing",
+            ),
+        ] {
+            assert_request_refused(&mut harness, route, request, code).await;
+            let record = tokio::time::timeout(Duration::from_secs(20), display_writes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record["call_key"], key);
+            assert_eq!(record["kind"], "record");
+        }
+        let (kind, reply) = request_reply(&mut harness, route, program("new-key")).await;
+        assert_eq!(kind, FrameType::Response);
+        assert_eq!(reply["status"], "running");
+        let record = tokio::time::timeout(Duration::from_secs(20), display_writes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record["call_key"], "new-key");
+        assert_eq!(record["kind"], "record");
+        assert_eq!(publisher.submissions(), (2, 1));
+        end_scope_open.send(()).unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(20), display_writes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(completion["call_key"], "new-key");
+        assert_eq!(completion["kind"], "completion");
     }
 
     #[tokio::test]

@@ -192,6 +192,7 @@ impl Module {
         let membership_unavailable = membership.as_ref().is_some_and(Result::is_err);
         let workspaces = membership.and_then(Result::ok).unwrap_or_default();
         let now = self.rt.config().clock.now_ms();
+        let held = self.automations_held();
         // Reconcile candidates are an in-memory snapshot, counted only in the total.
         let candidates = self.rt.reconcile_candidates();
         let removed_limit = p.removed_limit.unwrap_or(50) as usize;
@@ -210,7 +211,7 @@ impl Module {
                 let mut rows = if p.only_removed {
                     Vec::new()
                 } else {
-                    entries(c, Rows::Current, &reconcile, now)?
+                    entries(c, Rows::Current, &reconcile, now, held)?
                 };
                 if filtered {
                     removed_flows = removed_reach(c, now)?;
@@ -219,7 +220,7 @@ impl Module {
                     if p.include_removed {
                         removed_page = newest_removed(c, cursor.as_ref(), removed_limit + 1, now)?;
                         let shown = page_ids(&removed_page, removed_limit);
-                        rows.extend(entries(c, Rows::Flows(&shown), &reconcile, now)?);
+                        rows.extend(entries(c, Rows::Flows(&shown), &reconcile, now, held)?);
                     }
                 }
                 Ok(rows)
@@ -272,7 +273,7 @@ impl Module {
                     .store()
                     .read(|c| {
                         let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
-                        self::entries(c, Rows::Flows(&shown), &reconcile, now)
+                        self::entries(c, Rows::Flows(&shown), &reconcile, now, held)
                     })
                     .map_err(|e| self.core_error(e))?;
                 // A flow installed again since the first read is no longer removed.
@@ -403,6 +404,7 @@ impl Module {
         let total_start = Instant::now();
         let membership_ms: u64 = 0;
         let now = self.rt.config().clock.now_ms();
+        let held = self.automations_held();
         let candidates = self.rt.reconcile_candidates();
         let last_runs_start = Instant::now();
         let log_runs = self
@@ -417,7 +419,8 @@ impl Module {
             .read(|c| {
                 let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
                 let flow = std::slice::from_ref(&p.flow_id);
-                let Some(mut entry) = entries(c, Rows::Flows(flow), &reconcile, now)?.pop() else {
+                let Some(mut entry) = entries(c, Rows::Flows(flow), &reconcile, now, held)?.pop()
+                else {
                     return Ok(None);
                 };
                 last_runs(c, std::slice::from_mut(&mut entry.value))?;
@@ -967,6 +970,7 @@ fn entries(
     rows: Rows<'_>,
     log_reconcile: &std::collections::BTreeSet<String>,
     now: i64,
+    held: bool,
 ) -> basal_core::Result<Vec<Entry>> {
     let (scope, flows) = match rows {
         Rows::Current => ("removed=0", None),
@@ -1086,11 +1090,11 @@ fn entries(
             }),
             "audience":null,"last_run":null,
         });
-        if r.get::<_, bool>(38)? {
+        let projected = r.get::<_, bool>(38)?;
+        if projected {
             value["projected"] = json!(true);
-            // Nothing under this id can be acted on until its first approval.
-            value["allowed_actions"] = json!([]);
-        } else if removed {
+        }
+        if held || projected || removed {
             value["allowed_actions"] = json!([]);
         } else {
             value["allowed_actions"] = json!(FlowFacts::read(r, 44)?.allowed(now));

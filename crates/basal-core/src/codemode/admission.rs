@@ -184,6 +184,13 @@ pub struct Refusal {
     pub message: String,
     pub field: Option<&'static str>,
     pub capacity: Option<Capacity>,
+    pub origin: RefusalOrigin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalOrigin {
+    Ordinary,
+    RestoredProgram,
 }
 
 impl Refusal {
@@ -193,6 +200,7 @@ impl Refusal {
             message: message.into(),
             field: None,
             capacity: None,
+            origin: RefusalOrigin::Ordinary,
         }
     }
 
@@ -369,7 +377,7 @@ pub fn admit(
 
 fn known(conn: &Connection, run_id: &str) -> Result<Option<Admission>> {
     if store::is_restored_program(conn, run_id)? {
-        return Ok(Some(unknown_run()));
+        return Ok(Some(Admission::Refused(restored_run())));
     }
     retained_run(conn, run_id)
 }
@@ -384,6 +392,13 @@ fn retained_run(conn: &Connection, run_id: &str) -> Result<Option<Admission>> {
 
 fn unknown_run() -> Admission {
     Admission::Refused(Refusal::new("unknown_run", "the run was pruned"))
+}
+
+fn restored_run() -> Refusal {
+    Refusal {
+        origin: RefusalOrigin::RestoredProgram,
+        ..Refusal::new("unknown_run", "the run was pruned")
+    }
 }
 
 fn scope_shape(request: &Value) -> Checked<FlowScope> {
@@ -1026,10 +1041,37 @@ fn carrier_run(conn: &Connection, invocation: &ToolInvocation<'_>) -> Result<Opt
 
 fn key_collision() -> Admission {
     Admission::Refused(Refusal {
-        code: "invalid_request",
-        message: "this carrier already used the key for another agent".into(),
         field: Some("call_key"),
-        capacity: None,
+        ..Refusal::new(
+            "invalid_request",
+            "this carrier already used the key for another agent",
+        )
+    })
+}
+
+fn copied_key(conn: &Connection, run_id: &str, record: Option<&str>) -> Result<bool> {
+    if store::is_restored_program(conn, run_id)? {
+        return Ok(true);
+    }
+    match record.filter(|id| *id != run_id) {
+        Some(other) => store::is_restored_program(conn, other),
+        None => Ok(false),
+    }
+}
+
+/// If a cancelled request names a program copied from a backup, refuse it
+/// without changing the program or recording the caller's attachment to it.
+pub fn restored_tool_refusal(
+    store: &Store,
+    invocation: &ToolInvocation<'_>,
+) -> Result<Option<Refusal>> {
+    if invocation.call_key.is_none() || matches!(store.restore_hold(), crate::RestoreHold::Absent) {
+        return Ok(None);
+    }
+    store::check_restore_binding(store)?;
+    store.read(|conn| {
+        let record = carrier_run(conn, invocation)?;
+        Ok(copied_key(conn, invocation.run_id, record.as_deref())?.then(restored_run))
     })
 }
 
@@ -1038,16 +1080,11 @@ fn known_tool(
     invocation: &ToolInvocation<'_>,
 ) -> Result<(bool, Option<Admission>)> {
     let record = carrier_run(conn, invocation)?;
-    if store::is_restored_program(conn, invocation.run_id)? {
-        return Ok((record.is_some(), Some(unknown_run())));
+    if copied_key(conn, invocation.run_id, record.as_deref())? {
+        return Ok((record.is_some(), Some(Admission::Refused(restored_run()))));
     }
-    if let Some(other) = record.as_deref().filter(|id| *id != invocation.run_id) {
-        let refusal = if store::is_restored_program(conn, other)? {
-            unknown_run()
-        } else {
-            key_collision()
-        };
-        return Ok((true, Some(refusal)));
+    if record.as_deref().is_some_and(|id| id != invocation.run_id) {
+        return Ok((true, Some(key_collision())));
     }
     Ok((record.is_some(), retained_run(conn, invocation.run_id)?))
 }

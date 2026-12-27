@@ -1515,6 +1515,32 @@ fn allowed_actions_match_what_each_operation_does_in_every_state() {
 }
 
 #[test]
+fn held_requests_phone_projections_offer_no_actions() {
+    let f = setup("phone-held-actions");
+    seed(&f, "phone-held-flow", None, OWNER);
+    let params = json!({"flow_id":"phone-held-flow"});
+    assert_eq!(
+        op(&f, "flow.details", params.clone())["allowed_actions"],
+        json!(["pause", "uninstall"])
+    );
+
+    basal_core::restore_at_rest::prepare(
+        f.module.rt.store(),
+        basal_core::restore_at_rest::Inputs {
+            run_id: "phone-restore",
+            this_computer: true,
+            restored_at_ms: T0 + 1,
+            read_at_ms: T0 + 1,
+        },
+    )
+    .unwrap();
+    let overview = op(&f, "flow.overview", json!({}));
+    assert_eq!(overview["flows"][0]["flow_id"], "phone-held-flow");
+    assert_eq!(overview["flows"][0]["allowed_actions"], json!([]));
+    assert_eq!(op(&f, "flow.details", params)["allowed_actions"], json!([]));
+}
+
+#[test]
 fn a_move_in_progress_keeps_the_actions_it_refuses_for_now() {
     let f = setup("phone-allowed-frozen");
     seed(&f, "flow-frozen", None, OWNER);

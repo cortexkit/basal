@@ -128,6 +128,13 @@ impl OpError {
         }
     }
 
+    pub(crate) fn restore_pending() -> Self {
+        Self::new(
+            "restore_pending",
+            "Basal is holding automations after a restore; retry after release",
+        )
+    }
+
     fn with_detail(mut self, detail: Option<Value>) -> Self {
         self.detail = detail;
         self
@@ -168,6 +175,13 @@ impl std::fmt::Display for OpError {
 }
 
 pub type OpResult = Result<Value, OpError>;
+
+fn unknown_management(method: &str) -> OpError {
+    OpError::new(
+        "unknown_method",
+        format!("basal serves no op {method:?}; see its management manifest"),
+    )
+}
 
 fn decode_persona<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Persona>, D::Error> {
     let persona = Persona::deserialize(de)?;
@@ -717,6 +731,32 @@ impl InstallFiler {
 }
 
 impl Module {
+    pub(crate) fn guard_management(&self, method: &str) -> Result<(), OpError> {
+        use basal_core::RestoreHold;
+        match self.rt.store().restore_hold() {
+            RestoreHold::Absent => return Ok(()),
+            RestoreHold::Held(_)
+                if matches!(
+                    method,
+                    "flow.overview"
+                        | "flow.details"
+                        | crate::overview_watch::METHOD
+                        | "flow.health"
+                        | "restore.here"
+                ) =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+        // Keep the ordinary refusal for methods with no declared operation.
+        if crate::manifest::OPERATIONS.iter().any(|op| op.0 == method) {
+            Err(OpError::restore_pending())
+        } else {
+            Err(unknown_management(method))
+        }
+    }
+
     pub(crate) fn paused_words(&self, flow_id: &str) -> Result<String, OpError> {
         self.rt
             .paused_words(flow_id)
@@ -733,10 +773,14 @@ impl Module {
 
     /// Runs one op for `caller`.
     pub fn handle(&self, caller: &Caller, method: &str, params: Value) -> OpResult {
+        if method != "diagnostics.findings" {
+            self.guard_management(method)?;
+        }
         let result = match method {
             "attribution.read" => self.op_attribution_read(caller, params),
             "diagnostics.findings" => {
                 if matches!(caller, Caller::Operator | Caller::Core) {
+                    self.guard_management(method)?;
                     self.diagnostics_findings(params)
                 } else {
                     Err(OpError::not_permitted(method, caller))
@@ -785,10 +829,7 @@ impl Module {
             "flow.disable" => self.op_disable(caller, params),
             "flow.enable" => self.op_enable(caller, params),
             "flow.persona.switch" => self.op_persona_switch(caller, params),
-            other => Err(OpError::new(
-                "unknown_method",
-                format!("basal serves no op {other:?}; see its management manifest"),
-            )),
+            other => Err(unknown_management(other)),
         };
         trace_refusal(caller, method, &result);
         result
@@ -1672,6 +1713,9 @@ impl Module {
         hash: &[u8; 32],
         new: bool,
     ) -> OpResult {
+        if self.automations_held() {
+            return Err(OpError::restore_pending());
+        }
         self.file_package_card_inner(id, version, hash, new, false)
     }
 

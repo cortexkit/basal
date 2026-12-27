@@ -381,6 +381,8 @@ pub(crate) enum Publication {
 pub(crate) struct Publisher {
     slots: Arc<tokio::sync::Semaphore>,
     last_warning: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    submissions: Mutex<(usize, usize)>,
 }
 
 impl Default for Publisher {
@@ -390,11 +392,18 @@ impl Default for Publisher {
             // up unlimited blocking tasks behind the tool handlers.
             slots: Arc::new(tokio::sync::Semaphore::new(32)),
             last_warning: Mutex::default(),
+            #[cfg(test)]
+            submissions: Mutex::default(),
         }
     }
 }
 
 impl Publisher {
+    #[cfg(test)]
+    pub(crate) fn submissions(&self) -> (usize, usize) {
+        *self.submissions.lock().unwrap()
+    }
+
     /// Call only after the tool reply is ready. This never waits for a slot,
     /// store read, daemon read or display reply.
     pub(crate) fn publish(
@@ -403,6 +412,14 @@ impl Publisher {
         call: Call,
         publication: Publication,
     ) {
+        #[cfg(test)]
+        {
+            let mut counts = self.submissions.lock().unwrap();
+            match &publication {
+                Publication::Record(_) => counts.0 += 1,
+                Publication::Deferred(..) => counts.1 += 1,
+            }
+        }
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             return;
         };
