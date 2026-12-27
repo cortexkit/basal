@@ -865,7 +865,7 @@ pub(super) fn attach(
     let (new_title, update_title) = if manifest["template"].is_object() {
         ("New template", "Template update")
     } else {
-        ("New flow", "Flow update")
+        ("New automation", "Automation update")
     };
     (card.title, card.prompt) = if update {
         (

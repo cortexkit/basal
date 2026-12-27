@@ -564,12 +564,12 @@ pub(super) fn missing_event(event: &Event, backup: Option<&Schedule>) -> String 
     };
     match backup {
         Some(backup) => format!(
-            "{who} doesn't send its {} event yet, so for now this flow runs only {}.",
+            "{who} doesn't send its {} event yet, so for now this automation runs only {}.",
             event.name,
             schedule(backup, false)
         ),
         None => format!(
-            "{who} doesn't send its {} event yet, so this flow won't run until it does.",
+            "{who} doesn't send its {} event yet, so this automation won't run until it does.",
             event.name
         ),
     }

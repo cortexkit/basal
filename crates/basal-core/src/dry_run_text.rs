@@ -46,9 +46,9 @@ const QUOTED_MAX_BYTES: usize = 80;
 const ELLIPSIS: &str = "…";
 
 /// Added to the summary when every run stopped at a captured read.
-pub const EACH_RUN_STOPPED: &str = "Each run stopped at its first read, because a flow that isn't approved yet doesn't read live data.";
+pub const EACH_RUN_STOPPED: &str = "Each run stopped at its first read, because an automation that isn't approved yet doesn't read live data.";
 /// Added to the summary when only some runs stopped at a captured read.
-pub const SOME_RUNS_STOPPED: &str = "Some runs stopped at their first read, because a flow that isn't approved yet doesn't read live data.";
+pub const SOME_RUNS_STOPPED: &str = "Some runs stopped at their first read, because an automation that isn't approved yet doesn't read live data.";
 
 /// The plain-language dry run, as sent to core in `dry_run_text`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +69,7 @@ pub fn render(manifest: &Manifest, summary: &Value) -> DryRunText {
     if let Some(error) = summary.get("error").and_then(Value::as_str) {
         return DryRunText {
             summary: bounded(
-                "The dry run could not be completed, so this card can't show what the flow would do.",
+                "The dry run could not be completed, so this card can't show what the automation would do.",
                 SUMMARY_MAX_BYTES,
             ),
             would: Vec::new(),
@@ -126,8 +126,11 @@ fn trigger_sentence(manifest: &Manifest, window: &Value, runs: &[Value]) -> Stri
             None => "Runs once, at a set time; the dry run ran it ahead of time.".into(),
         },
         Some("events") => events_sentence(manifest),
-        Some("synthetic") => "The dry run ran the flow once, on a test trigger.".into(),
-        _ => format!("The dry run ran the flow {}.", times(runs.len() as u64)),
+        Some("synthetic") => "The dry run ran the automation once, on a test trigger.".into(),
+        _ => format!(
+            "The dry run ran the automation {}.",
+            times(runs.len() as u64)
+        ),
     }
 }
 
@@ -558,7 +561,7 @@ fn describe(manifest: &Manifest, call: &Value) -> Option<String> {
                 method => format!("Make an HTTPS {method} request to {host}"),
             }
         }
-        "instance.end" => "End this flow instance, so it doesn't run again".into(),
+        "instance.end" => "End this automation instance, so it doesn't run again".into(),
         "sh" => "Run a shell command".into(),
         "unsupported_tool" => "Call a tool".into(),
         _ => return None,

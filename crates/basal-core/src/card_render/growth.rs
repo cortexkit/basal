@@ -49,7 +49,7 @@ fn operation(item: &str, catalog: &[Value]) -> String {
 
 fn recipient(item: &str) -> &str {
     match item {
-        "$self" => "the Fonso running this flow",
+        "$self" => "the Fonso running this automation",
         "$audience" => "the Fonsos in its audience",
         _ => item,
     }
@@ -125,7 +125,7 @@ fn plain(kind: &str, item: &str, catalog: &[Value]) -> Option<String> {
             }
         ),
         ("template_changed", "params") => "The template settings changed.".into(),
-        ("template_changed", "template") => "The flow template changed.".into(),
+        ("template_changed", "template") => "The automation template changed.".into(),
         _ => return None,
     })
 }
@@ -168,7 +168,7 @@ mod tests {
             (
                 "claims_added",
                 r#"{"agent":"$self","source_kind":"mail"}"#,
-                "Requests a claim for mail for the Fonso running this flow. Agent Coordination does not act on this claim.",
+                "Requests a claim for mail for the Fonso running this automation. Agent Coordination does not act on this claim.",
             ),
             (
                 "event_trigger_added",

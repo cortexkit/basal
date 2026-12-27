@@ -632,9 +632,9 @@ fn check_rendered(case: &mut Case, card: &Value, flow: &Flow, sent_request: &Val
         .as_i64()
         .map(|version| version.to_string());
     case.check(
-        "card fact 'Flow' matches the manifest as plain text",
-        fact(card, "Flow") == manifest["id"].as_str(),
-        json!({ "rendered": fact(card, "Flow"), "expected": manifest["id"] }),
+        "card fact 'Automation' matches the manifest as plain text",
+        fact(card, "Automation") == manifest["id"].as_str(),
+        json!({ "rendered": fact(card, "Automation"), "expected": manifest["id"] }),
     );
     case.check(
         "card fact 'Version' matches the manifest as plain text",

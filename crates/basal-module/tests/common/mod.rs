@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod attribution;
+pub mod automation_words;
 pub mod pinned_cards;
 
 use std::path::PathBuf;
@@ -413,21 +414,30 @@ impl Spawn for GatedSpawner {
 }
 
 /// Checks a dry run's plain-language text against its committed fixture in
-/// `test-vectors/dry-run-text/`, which core and the phone client read as
-/// examples of real output. On a mismatch the message holds the whole new
-/// file, so an intended change is copied into the fixture by hand.
+/// `test-vectors/dry-run-text-v1.1/`, which core and the phone client read as
+/// examples of real output. With `BASAL_WRITE_VECTORS=1` it writes the file
+/// instead.
 pub fn assert_dry_run_text_fixture(name: &str, text: &Value) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/dry-run-text")
+        .join("../../test-vectors/dry-run-text-v1.1")
         .join(name);
-    let expected = std::fs::read_to_string(&path).unwrap_or_default();
     // Through the struct, so the file keeps the fields in their documented
     // order and holds nothing else.
     let text: basal_core::dry_run_text::DryRunText = serde_json::from_value(text.clone()).unwrap();
     let actual = serde_json::to_string_pretty(&text).unwrap() + "\n";
+    if std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(
         expected == actual,
         "{} differs from this run's dry_run_text; the new contents are:\n{actual}",
         path.display()
     );
+    use sha2::{Digest, Sha256};
+    let checksum = format!("{:x}  {name}", Sha256::digest(&expected));
+    let sums = std::fs::read_to_string(path.with_file_name("SHA256SUMS")).unwrap();
+    assert!(sums.lines().any(|line| line == checksum), "{name}");
 }

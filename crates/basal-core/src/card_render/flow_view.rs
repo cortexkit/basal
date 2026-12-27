@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(
             view["warnings"],
             json!([
-                "Reader Service doesn't send its not_declared event yet, so this flow won't run until it does."
+                "Reader Service doesn't send its not_declared event yet, so this automation won't run until it does."
             ])
         );
         let text = view.to_string();

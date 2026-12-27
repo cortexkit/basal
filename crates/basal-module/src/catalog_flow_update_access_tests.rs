@@ -1,20 +1,10 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const DIRECTORY: &str = "catalog-flow-update-access-v1.2";
-const PREVIOUS_DIRECTORY: &str = "catalog-flow-update-access-v1.1";
-// Only these two replies change with the card wording; the other samples keep
-// their bytes in v1.1.
-const UPDATED_SAMPLES: &[&str] = &["clearing.json", "spend-events-templates.json"];
-
-fn sample_directory(name: &str) -> &'static str {
-    if UPDATED_SAMPLES.contains(&name) {
-        DIRECTORY
-    } else {
-        PREVIOUS_DIRECTORY
-    }
-}
-const GROWTH_TEXT_DIRECTORY: &str = "catalog-flow-growth-text-v1";
+const DIRECTORY: &str = "catalog-flow-update-access-v1.3";
+/// The refused notice update has no review text, so its sample stays here.
+const REFUSAL_DIRECTORY: &str = "catalog-flow-update-access-v1.1";
+const GROWTH_TEXT_DIRECTORY: &str = "catalog-flow-growth-text-v1.1";
 const SCRIPT: &str = "return null;";
 const ROOTS_SAMPLE: &str = "roots.json";
 #[cfg(not(windows))]
@@ -59,7 +49,7 @@ fn record_update(name: &str, fixture: &Fixture, packages: &[Value]) {
             2
         );
     }
-    flow_vector_for(sample_directory(name), name, &reply);
+    flow_vector_for(DIRECTORY, name, &reply);
 }
 
 fn record_pair(name: &str, package: &str, fixture: &Fixture, before: Value, after: Value) {
@@ -576,7 +566,7 @@ fn notice_refusal() {
         "sinks.notice: notices require an ordinary flow install with per-instance approval"
     );
     assert_eq!(reply, check_notice("attention"));
-    flow_vector_for(PREVIOUS_DIRECTORY, "notice-refused.json", &reply);
+    flow_vector_for(REFUSAL_DIRECTORY, "notice-refused.json", &reply);
 }
 
 #[cfg(not(windows))]
@@ -643,12 +633,12 @@ fn assert_coverage() {
         // Windows resolves ~ through the OS profile, not HOME, so it checks
         // the committed roots sample without creating folders in that profile.
         let directory = if cfg!(windows) && *name == ROOTS_SAMPLE {
-            vector_checksum(sample_directory(name), name);
-            root.join(sample_directory(name))
+            vector_checksum(DIRECTORY, name);
+            root.join(DIRECTORY)
         } else if let Some(recording) = &recording {
             recording.clone()
         } else {
-            root.join(sample_directory(name))
+            root.join(DIRECTORY)
         };
         let reply: Value =
             serde_json::from_slice(&std::fs::read(directory.join(name)).unwrap()).unwrap();
