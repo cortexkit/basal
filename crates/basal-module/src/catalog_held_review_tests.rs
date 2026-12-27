@@ -20,10 +20,12 @@ type BlobBarrier = (
     tokio::sync::oneshot::Sender<()>,
     std::sync::mpsc::Receiver<()>,
 );
+type ObserveRequest = Box<dyn FnMut(&str) + Send>;
 
 struct ReviewTransport {
     entorhinal: Arc<Entorhinal>,
     next_blob: Mutex<Option<BlobBarrier>>,
+    observe_request: Mutex<Option<ObserveRequest>>,
 }
 
 impl Transport for ReviewTransport {
@@ -42,7 +44,18 @@ impl Transport for ReviewTransport {
                 release.recv_timeout(TIMEOUT).unwrap();
             }
         }
-        self.entorhinal.management(module, method, params)
+        let reply = self.entorhinal.management(module, method, params);
+        if let Some(observe) = self.observe_request.lock().unwrap().as_mut() {
+            observe(method);
+        }
+        reply
+    }
+
+    fn open_catalog_status_watch(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Option<Box<dyn wire::StatusSubscription>>, WireError> {
+        self.entorhinal.open_catalog_status_watch(token)
     }
 
     fn tool(&self, module: &str, op: &str, args: Value, key: &str) -> Result<Value, WireError> {
@@ -69,6 +82,7 @@ impl Consent for UnattachedConsent {
 struct Held {
     module: Arc<Module>,
     transport: Arc<ReviewTransport>,
+    catalog: Arc<CheckedCatalog>,
     _dir: TestDir,
 }
 
@@ -101,21 +115,36 @@ impl Held {
         let transport = Arc::new(ReviewTransport {
             entorhinal,
             next_blob: Mutex::default(),
+            observe_request: Mutex::default(),
         });
-        let module = Fixture::open_configured(
-            &db,
+        let module = Self::serving_module(catalog.clone(), transport.clone());
+        Self {
+            module,
+            transport,
+            catalog,
+            _dir: dir,
+        }
+    }
+
+    fn serving_module(
+        catalog: Arc<CheckedCatalog>,
+        transport: Arc<ReviewTransport>,
+    ) -> Arc<Module> {
+        Arc::new(Fixture::open_configured(
+            &transport.entorhinal.db,
             catalog,
             transport.clone(),
             Arc::new(UnattachedConsent(CoreConsent::new(transport.clone()))),
             Arc::new(MockHost::new()),
             false,
             (Fixture::config(), Arc::new(NoHooks)),
-        );
-        Self {
-            module: Arc::new(module),
-            transport,
-            _dir: dir,
-        }
+        ))
+    }
+
+    fn restart(self) -> Self {
+        drop(self.module);
+        let module = Self::serving_module(self.catalog.clone(), self.transport.clone());
+        Self { module, ..self }
     }
 
     async fn harness(&self) -> ModuleHarness {

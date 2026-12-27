@@ -4,6 +4,9 @@ use basal_core::catalog_consumer::held::release::{
     Absence, PackageIdentity, Qualification, ReleaseDifferences, SelectionState,
 };
 
+#[path = "catalog_held_ack_tests.rs"]
+mod ack_cases;
+
 const RUN: &str = "catalog-held-review";
 const G: &str = "generation:install:g";
 const H: &str = "generation:install:h";

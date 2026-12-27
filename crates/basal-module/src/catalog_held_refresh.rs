@@ -3,7 +3,8 @@
 
 use super::*;
 use basal_core::catalog_consumer::held::{
-    EvidenceWrite, GenerationEvidence, HeldCommit, HeldProgress, HeldWriteRefusal, flow_incarnation,
+    EvidenceWrite, GenerationEvidence, HeldAckAction, HeldCommit, HeldProgress, HeldWriteRefusal,
+    flow_incarnation,
 };
 use std::collections::BTreeMap;
 
@@ -29,7 +30,7 @@ impl Refresh {
     ) -> Result<(), Retry> {
         let store = rt.store();
         loop {
-            wake.begin_refresh();
+            let status_revision = wake.begin_refresh();
             let retrying = self.unsaved.is_some();
             let Read {
                 mut position,
@@ -103,10 +104,88 @@ impl Refresh {
                     return Ok(());
                 }
             }
-            // Ack decisions belong after evidence and any commit, using this
-            // same read and the position returned by that commit.
-            return Ok(());
+            // Only a fresh read reaches this point, with the position returned
+            // by its commit if it installed a new selection.
+            match acknowledge(
+                rt,
+                transport,
+                findings,
+                status_revision,
+                &position,
+                &evidence,
+            )? {
+                Some(HeldWriteRefusal::Superseded) => continue,
+                Some(HeldWriteRefusal::Unavailable) | None => return Ok(()),
+            }
         }
+    }
+}
+
+fn acknowledge(
+    rt: &Runtime,
+    transport: &dyn Transport,
+    findings: &Mutex<Findings>,
+    status_revision: u64,
+    position: &HeldProgress,
+    evidence: &GenerationEvidence<'_>,
+) -> Result<Option<HeldWriteRefusal>, Retry> {
+    let progress = position.progress();
+    clear_settled_block(findings, progress.acked);
+    let Some(id) = progress
+        .committed_id
+        .as_deref()
+        .filter(|_| progress.committed > progress.acked)
+    else {
+        return Ok(None);
+    };
+    let blocked = lock(findings)
+        .activation_blocked
+        .as_ref()
+        .is_some_and(|(finding, revision)| {
+            *revision == status_revision
+                && finding.generation == progress.committed
+                && matches!(&finding.kind, FindingKind::ActivationBlocked { generation_id } if generation_id == id)
+        });
+    let store = rt.store();
+    // Recheck the durable binding, progress and package identities outside
+    // the writer. Nothing in the cached restore hold authorizes a send.
+    match store
+        .held_catalog_ack_action(position, evidence)
+        .map_err(|error| Retry::new(Some(id), error))?
+    {
+        HeldAckAction::Refused(refusal) => return Ok(Some(refusal)),
+        HeldAckAction::None => return Ok(None),
+        HeldAckAction::Settle => {}
+        HeldAckAction::Send if blocked => return Ok(None),
+        HeldAckAction::Send => match wire::ack_install(transport, id) {
+            Ok(()) => {}
+            Err(error) if error.refusal_code() == Some("activation_blocked") => {
+                lock(findings).activation_blocked = Some((
+                    Finding {
+                        generation: progress.committed,
+                        at_ms: rt.config().clock.now_ms(),
+                        kind: FindingKind::ActivationBlocked {
+                            generation_id: id.to_owned(),
+                        },
+                    },
+                    status_revision,
+                ));
+                return Ok(None);
+            }
+            // A refusal or a lost reply leaves the debt intact. The worker's
+            // backoff leads to a fresh read, never a resend from this reply.
+            Err(error) => return Err(Retry::new(Some(id), error)),
+        },
+    }
+    match store
+        .settle_held_catalog_ack(position)
+        .map_err(|error| Retry::new(Some(id), error))?
+    {
+        Ok(_) => {
+            clear_settled_block(findings, progress.committed);
+            Ok(None)
+        }
+        Err(refusal) => Ok(Some(refusal)),
     }
 }
 
