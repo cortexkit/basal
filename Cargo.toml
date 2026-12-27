@@ -41,7 +41,7 @@ jiff-tzdb = "0.1.8"
 cortexkit-test-support = "=0.1.19"
 # The fleet's storage mechanics: open with the single-writer lease, WAL and a
 # busy timeout, and versioned migrations. Pinned exactly, as astrocyte does.
-cortexkit-store = { version = "=0.5.13", features = ["sqlite"] }
+cortexkit-store = { version = "=0.5.14", features = ["sqlite"] }
 cortexkit-store-types = "0.2.4"
 cortexkit-role-tool-provider = "=0.15.42"
 cortexkit-role-tool-display = "=0.1.19"
