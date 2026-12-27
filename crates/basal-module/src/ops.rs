@@ -1073,7 +1073,7 @@ impl Module {
             None => InstanceLifetimeRequest::Omitted {
                 without_end_capability: basal_host::core_host::core_provides(
                     self.flow_transport.as_ref(),
-                    "flow-instances-without-end/v1",
+                    basal_host::core_host::FLOW_INSTANCES_WITHOUT_END_V1,
                 )
                 .ok(),
             },

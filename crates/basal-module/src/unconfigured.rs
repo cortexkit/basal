@@ -59,6 +59,9 @@ impl basal_host::transport::Transport for UnconfiguredTransport {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod ongoing;
+
 /// A test registry that has no waiting rows. Other peers stay offline.
 #[cfg(any(test, feature = "test-support"))]
 pub struct NoWaitingTransport;

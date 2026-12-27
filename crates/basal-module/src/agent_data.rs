@@ -1177,6 +1177,26 @@ impl AgentData {
         if let Some(collision) = collision {
             return Err(collided(&collision));
         }
+        // Even a paused copy can appear in the live list. One null end makes
+        // the whole list unreadable to older versions of Agent Coordination.
+        // Import is the last step where the source can still keep the Fonso.
+        let needs_reader = staged.of_kind("instance").any(|row| {
+            row["expires_at"]
+                .as_i64()
+                .is_some_and(|end| basal_core::templates::instance_deadline(end).is_none())
+        });
+        let capability = basal_host::core_host::FLOW_INSTANCES_WITHOUT_END_V1;
+        if needs_reader
+            && !matches!(
+                basal_host::core_host::core_provides(self.transport.as_ref(), capability),
+                Ok(true)
+            )
+        {
+            return Err(typed(
+                Detail::IncompatibleVersion(IncompatibleVersionDetail::new(FORMAT_V2, capability)),
+                "This Fonso has an automation without an end date. Update Agent Coordination on this computer and try again.",
+            ));
+        }
         write_private(&dir.join("incoming"), &bytes)
             .map_err(|e| unavailable(format!("staging the cut: {e}")))?;
         let dropped = staged.dropped(lost_copies.len());

@@ -424,14 +424,11 @@ fn check_moved_lifetime_table(direct: bool) {
     }
 }
 
-#[test]
-fn ongoing_template_moves_on_the_wire_and_runs_after_local_approval() {
+fn ongoing_source(door: &Arc<FakeDoor>, tag: &str) -> (Computer, String) {
     use basal_core::packages::InstanceMaker;
     use basal_core::templates::InstanceLifetimeRequest;
 
-    let door = FakeDoor::new();
-    let source = Computer::new("ongoing-wire-source", &door);
-    let receiver = Computer::new("ongoing-wire-receiver", &door);
+    let source = Computer::new(tag, door);
     approve_lifetime(&source, 1, "until_stopped");
     let (reply, _) = source
         .module
@@ -447,7 +444,65 @@ fn ongoing_template_moves_on_the_wire_and_runs_after_local_approval() {
             InstanceMaker::Agent { agent_id: AGENT },
         )
         .unwrap();
-    let id = reply["flow_id"].as_str().unwrap();
+    (source, reply["flow_id"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn ongoing_import_requires_a_reader_before_staging_anything() {
+    use crate::unconfigured::ongoing::Coordination;
+    let door = FakeDoor::new();
+    let (source, _) = ongoing_source(&door, "ongoing-import-source");
+    let peer = Arc::new(Coordination(std::sync::Mutex::new(Some(false))));
+    let receiver = Computer::with_transport("ongoing-import-receiver", &door, peer.clone());
+    let prepared = source.sample("source", "agent_data.prepare", CUT).unwrap();
+    source.sample("source", "agent_data.export", CUT).unwrap();
+    seal(&door, CUT, &prepared);
+    for support in [Some(false), None] {
+        *peer.0.lock().unwrap() = support;
+        let error = allowed_refusal(
+            receiver.sample("receiver", "agent_data.import", CUT),
+            Op::Import,
+            RefusalCode::IncompatibleVersion,
+        );
+        assert!(error.message.contains("Agent Coordination"));
+        assert_eq!(
+            json!(error)["detail"],
+            json!({
+                "found":"basal-flows/2", "required":"flow-instances-without-end/v1"
+            })
+        );
+        assert!(
+            receiver
+                .sql("SELECT cut_id FROM agent_move_cuts")
+                .is_empty()
+        );
+        assert!(
+            !receiver
+                .module
+                .agent_data
+                .staging(CUT)
+                .join("incoming")
+                .exists()
+        );
+    }
+    *peer.0.lock().unwrap() = Some(true);
+    receiver
+        .sample("receiver", "agent_data.import", CUT)
+        .unwrap();
+    assert_eq!(receiver.sql("SELECT cut_id FROM agent_move_cuts"), [CUT]);
+}
+
+#[test]
+fn ongoing_template_moves_on_the_wire_and_runs_after_local_approval() {
+    use crate::unconfigured::ongoing::Coordination;
+    let door = FakeDoor::new();
+    let (source, id) = ongoing_source(&door, "ongoing-wire-source");
+    let id = id.as_str();
+    let receiver = Computer::with_transport(
+        "ongoing-wire-receiver",
+        &door,
+        Arc::new(Coordination(std::sync::Mutex::new(Some(true)))),
+    );
 
     let prepared = move_agent(&door, &source, &receiver, CUT);
     assert_eq!(prepared["items"][0]["format"], "basal-flows/2");
