@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::install::{
     self, ApprovalProvenance, InstallError, InstallRequest, Installed, Validation,
 };
-use crate::run_admission::RunInputs;
+use crate::run_admission::{RunAdmission, RunInputs};
 use crate::{
     Admission, Config, CoreError, Hooks, Manifest, Result, Runtime, Store, channel::WorkerSource,
 };
@@ -59,12 +59,11 @@ impl PreparedPreview<'_> {
                 "runtime stopped for recovery".into(),
             ));
         }
-        let admission =
-            rt.staged_admission()
-                .admit_preview(self, trigger_id, trigger, &rt.admit_context()?)?;
-        rt.register_admission(&admission)?;
-        rt.shared.signal.bump();
-        Ok(admission)
+        rt.publish_admission(RunAdmission::admit_preview(self, trigger_id, trigger)?)
+    }
+
+    pub(crate) fn scratch(&self) -> &ScratchRuntime {
+        self.scratch
     }
 
     pub(crate) fn matches_approval(&self, approval: &install::Approved) -> bool {
