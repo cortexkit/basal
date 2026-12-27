@@ -1123,7 +1123,11 @@ pub(crate) fn ready_health(
     }
     // The person-facing reason follows the same precedence as `detail`.
     let reason = if spawn_error.is_some() {
-        Some(Unhealthy::WorkerSpawnFailed)
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let x64_on_arm = crate::windows::x64_on_arm();
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let x64_on_arm = false;
+        Some(Unhealthy::WorkerSpawnFailed { x64_on_arm })
     } else if permissions_refused > 0 {
         Some(Unhealthy::PermissionsRefused(permissions_refused))
     } else if event_error.is_some() {

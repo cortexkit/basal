@@ -69,7 +69,7 @@ tracing-subscriber.workspace = true
 # Windows workers are started and owned by the launcher.
 [target.'cfg(windows)'.dependencies]
 basal-launch.workspace = true
-windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_System_SystemInformation"] }
 
 [build-dependencies]
 cortexkit-windows-program-info = "0.1"

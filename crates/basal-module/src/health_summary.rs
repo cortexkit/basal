@@ -22,7 +22,7 @@ pub(crate) enum Unhealthy {
     /// runs on restart.
     StoreFailed,
     /// The worker pool could not start a worker process.
-    WorkerSpawnFailed,
+    WorkerSpawnFailed { x64_on_arm: bool },
     /// The daemon refused to register the permissions of this many automations.
     PermissionsRefused(usize),
     /// The bus event reader stopped on its own error and is retrying.
@@ -38,7 +38,10 @@ pub(crate) fn health_summary(reason: Option<Unhealthy>) -> Option<String> {
         Unhealthy::StartFailed => "Could not open its store; restarting".to_owned(),
         Unhealthy::Stopping => "Shutting down".to_owned(),
         Unhealthy::StoreFailed => "Store error; restarting to recover".to_owned(),
-        Unhealthy::WorkerSpawnFailed => {
+        Unhealthy::WorkerSpawnFailed { x64_on_arm: true } => {
+            "Automations can't run because the x64 version of CortexKit is installed on an Arm computer. Install the Arm64 version of CortexKit.".to_owned()
+        }
+        Unhealthy::WorkerSpawnFailed { x64_on_arm: false } => {
             "Cannot start automation workers, so automations may not run".to_owned()
         }
         Unhealthy::PermissionsRefused(1) => {
@@ -149,9 +152,12 @@ mod tests {
     #[test]
     fn ready_summaries_stay_readable_by_older_services() {
         assert_eq!(
-            summary(Unhealthy::WorkerSpawnFailed),
+            summary(Unhealthy::WorkerSpawnFailed { x64_on_arm: false }),
             "Cannot start automation workers, so automations may not run"
         );
+        let emulated = summary(Unhealthy::WorkerSpawnFailed { x64_on_arm: true });
+        assert!(emulated.contains("x64 version"));
+        assert!(emulated.contains("Install the Arm64 version"));
         assert_eq!(
             summary(Unhealthy::EventReaderFailed),
             "Event reader stopped and is retrying; event-triggered automations may be delayed"
@@ -189,7 +195,8 @@ mod tests {
             Unhealthy::StartFailed,
             Unhealthy::Stopping,
             Unhealthy::StoreFailed,
-            Unhealthy::WorkerSpawnFailed,
+            Unhealthy::WorkerSpawnFailed { x64_on_arm: false },
+            Unhealthy::WorkerSpawnFailed { x64_on_arm: true },
             Unhealthy::PermissionsRefused(1),
             Unhealthy::PermissionsRefused(usize::MAX),
             Unhealthy::EventReaderFailed,

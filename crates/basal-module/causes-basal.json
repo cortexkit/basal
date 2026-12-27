@@ -255,6 +255,12 @@
       "values": []
     },
     {
+      "code": "worker_needs_native_program",
+      "group": "not_supported",
+      "about": "Automations can't run because the x64 version of CortexKit is installed on an Arm computer. Install the Arm64 version of CortexKit.",
+      "values": []
+    },
+    {
       "code": "worker_start_failed",
       "group": "defect",
       "about": "Automations could not start the program that runs your automations.",
