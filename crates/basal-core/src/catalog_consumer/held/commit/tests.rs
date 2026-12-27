@@ -11,6 +11,8 @@ use crate::restore_at_rest::{Inputs, prepare};
 use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{RestoreHold, Store};
 
+mod review;
+
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "copy",
     this_computer: false,
@@ -44,7 +46,7 @@ fn root(name: &str, version: u32) -> Root {
     }
 }
 
-fn fixture() -> TestRuntime {
+fn catalog_runtime() -> TestRuntime {
     let f = TestRuntime::new();
     f.catalog.add_agent(AGENT);
     f.catalog.set_op(
@@ -56,6 +58,11 @@ fn fixture() -> TestRuntime {
             shell_capable: false,
         },
     );
+    f
+}
+
+fn fixture() -> TestRuntime {
+    let f = catalog_runtime();
     let roots = ["a", "b"].map(|name| f.rt.prepare_catalog_root(root(name, 1)).unwrap());
     assert!(matches!(
         f.rt.commit_catalog_generation(0, "copied", &roots, &[])

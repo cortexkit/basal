@@ -5,13 +5,15 @@ use basal_host::catalog::OpKind;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 
 use crate::classify_cost::{self, ToolPolicies, ToolPolicy};
 use crate::grant_growth::{self, GrantVersion, Growth};
 use crate::manifest::{IntakeKind, ManifestError};
 use crate::packages::RegistrationIntake;
 use crate::persona::{BoundViolation, OpKinds, OpObservation};
-use crate::{CoreError, InstallError, Manifest, Runtime, install, packages};
+use crate::restore_at_rest::catalog::Marker;
+use crate::{CoreError, InstallError, Manifest, RestoreHold, Runtime, install, packages};
 
 pub mod held;
 
@@ -388,6 +390,17 @@ fn check_identity(conn: &Connection, root: &Root, hash: &[u8; 32]) -> Result<Opt
     }
 }
 
+fn held_review_unavailable() -> CoreError {
+    CoreError::Unavailable("restore Catalog evidence is unavailable".into())
+}
+
+fn pending_withdrawal(marker: &Marker, package: &str) -> bool {
+    marker
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.pending_withdrawals.contains(package))
+}
+
 impl Runtime {
     pub fn catalog_progress(&self) -> crate::Result<Progress> {
         self.store().read(progress)
@@ -406,7 +419,22 @@ impl Runtime {
     /// computer, matched by its Basal id `package` or its catalog name
     /// `item_id`.
     pub fn catalog_package_installed(&self, package: &str, item_id: &str) -> Result<bool, Error> {
-        Ok(self.store().read(|conn| {
+        Ok(self.read_catalog_review(|conn, held| {
+            if let Some(marker) = held {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT package FROM catalog_installs
+                     WHERE installed=1 AND (package=?1 OR item_id=?2) AND generation>?3",
+                )?;
+                let mut matches =
+                    stmt.query(params![package, item_id, marker.preparation_sequence])?;
+                while let Some(row) = matches.next()? {
+                    let name: String = row.get(0)?;
+                    if !pending_withdrawal(marker, &name) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
             Ok(conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM catalog_installs
                  WHERE installed=1 AND (package=?1 OR item_id=?2))",
@@ -414,6 +442,27 @@ impl Runtime {
                 |row| row.get(0),
             )?)
         })?)
+    }
+
+    fn read_catalog_review<T>(
+        &self,
+        read: impl FnOnce(&Connection, Option<&Marker>) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        let store = self.store();
+        match store.restore_hold() {
+            RestoreHold::Absent => store.read(|conn| read(conn, None)),
+            RestoreHold::Invalid(_) => Err(held_review_unavailable()),
+            RestoreHold::Held(summary) => store.read(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                let state = store
+                    .read_held_catalog_state(&tx)?
+                    .filter(|state| state.position.run_id() == summary.run_id)
+                    .ok_or_else(held_review_unavailable)?;
+                let result = read(&tx, Some(&state.marker))?;
+                tx.commit()?;
+                Ok(result)
+            }),
+        }
     }
 
     fn catalog_intake(&self, root: &Root) -> Result<RegistrationIntake, Error> {
@@ -457,7 +506,7 @@ impl Runtime {
         require_present: bool,
     ) -> Result<PreparedRoot, Error> {
         let intake = self.catalog_intake(&root)?;
-        let stored = self.store().read(|conn| {
+        let reuse = self.read_catalog_review(|conn, held| {
             if require_present {
                 // Historical rows do not prove this catalog version is installed now.
                 let matches: bool = conn.query_row(
@@ -479,9 +528,15 @@ impl Runtime {
                     )));
                 }
             }
-            Ok(check_identity(conn, &root, &intake.hash))
+            Ok(check_identity(conn, &root, &intake.hash).map(|stored| {
+                // A present entry is for display, not a review of a new grant.
+                stored.is_some_and(|generation| {
+                    require_present
+                        || held.is_none_or(|marker| generation > marker.preparation_sequence)
+                })
+            }))
         })??;
-        self.finish_catalog_preparation(root, intake, stored.is_some())
+        self.finish_catalog_preparation(root, intake, reuse)
     }
 
     fn finish_catalog_preparation(
@@ -554,14 +609,22 @@ impl Runtime {
     }
 
     pub fn review_catalog_root(&self, prepared: &PreparedRoot) -> Result<Review, Error> {
-        Ok(self.store().read(|conn| {
+        let epoch = &self.store().held_catalog_evidence_epoch;
+        let before = epoch.load(Ordering::Acquire);
+        Ok(self.read_catalog_review(|conn, held| {
             let package = &prepared.root.package;
+            let copied_through = held.map(|marker| marker.preparation_sequence);
+            let new_review = || Review { code_hash: prepared.hash, previous: None, update: None, asks_nothing_new: false };
+            if held.is_some_and(|marker| pending_withdrawal(marker, package)) {
+                return Ok(new_review());
+            }
             let active = conn.query_row(
-                "SELECT version,manifest,script,op_kinds FROM catalog_installs WHERE package=?1 AND installed=1",
-                [package], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+                "SELECT version,manifest,script,op_kinds FROM catalog_installs
+                 WHERE package=?1 AND installed=1 AND (?2 IS NULL OR generation>?2)",
+                params![package, copied_through], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
             ).optional()?;
             let Some((version, previous, script, kinds)) = active else {
-                return Ok(Review { code_hash: prepared.hash, previous: None, update: None, asks_nothing_new: false });
+                return Ok(new_review());
             };
             let (update, asks_nothing_new) = if version == prepared.root.version { (None, false) } else {
                 let prev = Manifest::parse_stored(&previous).map_err(|e| CoreError::Corrupt(e.to_string()))?;
@@ -569,9 +632,13 @@ impl Runtime {
                 let stored;
                 let next_observed = if let Some(observed) = &prepared.observed { observed } else {
                     let kinds: String = conn.query_row(
-                        "SELECT op_kinds FROM catalog_installs WHERE package=?1 AND version=?2",
-                        params![package, prepared.root.version], |row| row.get(0),
-                    )?;
+                        "SELECT op_kinds FROM catalog_installs WHERE package=?1 AND version=?2
+                         AND (?3 IS NULL OR generation>?3)",
+                        params![package, prepared.root.version, copied_through], |row| row.get(0),
+                    ).map_err(|error| match error {
+                        rusqlite::Error::QueryReturnedNoRows if held.is_some() => held_review_unavailable(),
+                        other => other.into(),
+                    })?;
                     stored = Observations::load(conn, package, prepared.root.version, &kinds)?;
                     &stored
                 };
@@ -586,6 +653,18 @@ impl Runtime {
                     && prev.trigger == prepared.manifest.trigger
                     && prev.secrets.is_none()
                     && prepared.manifest.secrets.is_none();
+                let asks_nothing_new = if let Some(marker) = held.filter(|_| asks_nothing_new) {
+                    match (&marker.selection, &marker.confirmation) {
+                        (Some(selection), Some(confirmation)) => confirmation
+                            .packages.get(package).is_some_and(|identity| identity.version == version)
+                            && held::selected_rows_match(conn, selection)?
+                            // An entire evidence save can race this SQLite snapshot.
+                            && before & 1 == 0 && epoch.load(Ordering::Acquire) == before,
+                        _ => false,
+                    }
+                } else {
+                    asks_nothing_new
+                };
                 (Some(Update {
                     wider: !growth.is_empty(),
                     clears_values: prev.state_epoch != prepared.manifest.state_epoch,
