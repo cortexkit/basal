@@ -2,14 +2,12 @@
 //! catalog, description, output and calls are deleted, and a permanent
 //! tombstone keeps its id so the id is never admitted or executed again.
 //!
-//! The sweep runs from the runtime's deadline pass (see
-//! `Runtime::retention_due`), on the engine's own thread, never on an async
-//! executor. A few overdue runs share a transaction, so that a computer waking
-//! up with a day's programs to delete doesn't make one durable commit for each.
-//! Between these groups the engine starts the flow runs that are due
-//! ([`sweep_between`]). A full run batch leaves the next one due at once.
-//! Uncollected late results are also swept in bounded batches, without
-//! scheduling a separate wake.
+//! Ordinary startup runs the sweep from the engine's deadline pass (see
+//! `Runtime::retention_due`). While a restore is held, [`HeldWorker`] runs it
+//! on its own thread and watches program and late-result deadlines without
+//! starting the engine. A few overdue runs share a transaction. The engine can
+//! start due flows between groups ([`sweep_between`]); the held worker never
+//! does. A full batch leaves the next one due at once.
 //!
 //! Runs share their tool lists, so a list outlives each of its runs until no
 //! stored run names it. Every sweep checks for such lists once, which also
@@ -21,9 +19,18 @@
 
 use rusqlite::{Connection, Transaction, named_params, params};
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::change_bell::ChangeBell;
 use crate::error::Result;
 use crate::run_store_sql as sql;
 use crate::store::Store;
+use crate::{Clock, clock::Watcher};
 
 /// How long an ended run stays readable: 24 hours on the runtime's clock.
 pub const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
@@ -78,6 +85,117 @@ pub fn next_sweep_at(conn: &Connection) -> Result<Option<i64>> {
         |r| r.get(0),
     )?;
     Ok(ended.map(|at| at.saturating_add(RETENTION_MS).saturating_add(1)))
+}
+
+fn next_held_sweep_at(conn: &Connection) -> Result<Option<i64>> {
+    // Both probes use the (expired, settled_at) index. An empty program
+    // table doesn't mean the late feed has nothing left to age out.
+    let mut late = conn
+        .prepare_cached("SELECT MIN(settled_at) FROM codemode_late_results WHERE expired = ?1")?;
+    let mut next = next_sweep_at(conn)?;
+    for expired in [0, 1] {
+        let settled: Option<i64> = late.query_row([expired], |row| row.get(0))?;
+        if let Some(at) = settled.and_then(|at| at.checked_add(LATE_RESULT_RETENTION_MS)) {
+            next = Some(next.map_or(at, |prior| prior.min(at)));
+        }
+    }
+    Ok(next)
+}
+
+/// A retained permit for work committed after the held worker reads its timer.
+#[derive(Clone, Default)]
+pub struct Signal(Arc<ChangeBell>);
+
+impl Signal {
+    pub fn notify(&self) {
+        self.0.ring();
+    }
+}
+
+/// The held module's program sweep, independent of flow maintenance and the bus.
+pub struct HeldWorker {
+    changed: Signal,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    #[cfg(any(test, feature = "test-support"))]
+    passes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HeldWorker {
+    pub(super) fn start(
+        store: Arc<Store>,
+        clock: Clock,
+        changed: Signal,
+        on_failure: impl Fn(&str) + Clone + Send + Sync + 'static,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let work = changed.clone();
+        let clock_change = changed.clone();
+        let clock_watch: Watcher = Arc::new(move || clock_change.notify());
+        clock.watch(&clock_watch);
+        #[cfg(any(test, feature = "test-support"))]
+        let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(any(test, feature = "test-support"))]
+        let pass_count = passes.clone();
+        let failure = on_failure.clone();
+        let thread = basal_host::guarded::spawn("program-retention", on_failure, move || {
+            let _clock_watch = clock_watch;
+            let stopped = || stopping.load(Ordering::Acquire);
+            let run = || -> Result<()> {
+                while !stopped() {
+                    // Retain a wake for commits during the read or before sleep.
+                    work.0.take();
+                    let next = store.read(next_held_sweep_at)?;
+                    let now = clock.now_ms();
+                    if next.is_some_and(|at| at <= now) {
+                        sweep(&store, now)?;
+                        #[cfg(any(test, feature = "test-support"))]
+                        pass_count.fetch_add(1, Ordering::Release);
+                    } else {
+                        work.0.sleep(
+                            || {
+                                next.map(|at| {
+                                    Duration::from_millis(
+                                        at.saturating_sub(clock.now_ms()).max(0) as u64
+                                    )
+                                })
+                            },
+                            stopped,
+                        );
+                    }
+                }
+                Ok(())
+            };
+            if let Err(error) = run() {
+                failure(&format!("program retention: {error}"));
+            }
+        })
+        .expect("starting the program retention thread");
+        Self {
+            changed,
+            stop,
+            thread: Some(thread),
+            #[cfg(any(test, feature = "test-support"))]
+            passes,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn parked_for_test(&self) -> (Option<Duration>, usize) {
+        let sleep = self.changed.0.wait_asleep_for_test();
+        (sleep.limit, self.passes.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for HeldWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.changed.0.nudge();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// Prunes up to one batch of runs that ended more than [`RETENTION_MS`]

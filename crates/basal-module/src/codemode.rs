@@ -179,6 +179,7 @@ impl Codemode {
         let live_sessions = sessions.clone();
         let admission_changes = Arc::new(admission_wait::Changes::default());
         let terminal_changes = admission_changes.clone();
+        let retention = supervisor.held_retention_signal();
         supervisor.on_terminal(Arc::new(move |id| {
             live_sessions.lock().unwrap().finished(id);
             terminal_changes.signal();
@@ -194,8 +195,14 @@ impl Codemode {
                 let reply = Settled::new(id, result);
                 let mut late = serial.lock().unwrap();
                 for record in late.records_of(id) {
-                    publish_result(&store, id, &reply, Some(&record))
-                        .map_err(|e| CoreError::Invalid(e.message))?;
+                    publish_result_with_retention(
+                        &store,
+                        id,
+                        &reply,
+                        Some(&record),
+                        retention.as_ref(),
+                    )
+                    .map_err(|e| CoreError::Invalid(e.message))?;
                     late.mark_published(record, clock.now_ms());
                 }
             }
@@ -645,6 +652,7 @@ impl Codemode {
     /// Publishes every held call whose program has ended. Replies are laid out
     /// before the lock is taken: every caller's wait and late read needs it.
     fn publish(&self) -> Result<(), ErrorBody> {
+        let retention = self.supervisor.held_retention_signal();
         let owed: BTreeSet<String> = {
             let late = self.late_lock.lock().unwrap();
             late.held.values().cloned().collect()
@@ -655,7 +663,13 @@ impl Codemode {
             };
             let mut late = self.late_lock.lock().unwrap();
             for record in late.records_of(&id) {
-                publish_result(&self.store, &id, &reply, Some(&record))?;
+                publish_result_with_retention(
+                    &self.store,
+                    &id,
+                    &reply,
+                    Some(&record),
+                    retention.as_ref(),
+                )?;
                 late.mark_published(record, self.clock.now_ms());
             }
         }
@@ -672,6 +686,7 @@ impl Codemode {
     }
 
     fn publish_recovered(&self) -> Result<(), ErrorBody> {
+        let retention = self.supervisor.held_retention_signal();
         // A published=0 row left by a stopped process may have answered held,
         // so recovery must publish every terminal one. Rows marked inline by
         // this build are published=1 and do not appear here.
@@ -690,7 +705,7 @@ impl Codemode {
         for id in ids {
             if let Some(reply) = self.settled(&id)? {
                 let _records = self.late_lock.lock().unwrap();
-                publish_result(&self.store, &id, &reply, None)?;
+                publish_result_with_retention(&self.store, &id, &reply, None, retention.as_ref())?;
             }
         }
         maintain_late(&self.store, &self.clock)
@@ -1464,11 +1479,22 @@ impl Settled {
     }
 }
 
+#[cfg(test)]
 fn publish_result(
+    store: &Store,
+    id: &str,
+    reply: &Settled,
+    record: Option<&CallRecord>,
+) -> Result<(), ErrorBody> {
+    publish_result_with_retention(store, id, reply, record, None)
+}
+
+fn publish_result_with_retention(
     store: &Store,
     id: &str,
     Settled { reply, outcome }: &Settled,
     record: Option<&CallRecord>,
+    retention: Option<&basal_core::codemode::retention::Signal>,
 ) -> Result<(), ErrorBody> {
     let first_seq = first_late_seq(late_restore_floor(store)?);
     let records = store.read(|conn| {
@@ -1509,7 +1535,7 @@ fn publish_result(
             settled_at.max(0) as u64,
         )
         .with_result(reply.clone());
-        store.write(|tx| {
+        let inserted = store.write(|tx| {
             let inserted = tx.execute("INSERT OR IGNORE INTO codemode_late_results(custodian,entry,event_id,settled_at) VALUES (?1,?2,?3,?4)",
                 rusqlite::params![custodian,serde_json::to_string(&entry).unwrap(),event_id,settled_at])?;
             if inserted != 0 {
@@ -1517,8 +1543,13 @@ fn publish_result(
                 trim_late(tx, &custodian, Some(&scope.owner), Some((&scope.scope_ref, scope.scope_epoch)), first_seq)?;
             }
             tx.execute("UPDATE codemode_tool_calls SET published=1 WHERE carrier=?1 AND call_key=?2",rusqlite::params![carrier,key])?;
-            Ok(())
+            Ok(inserted != 0)
         }).map_err(storage)?;
+        if inserted && let Some(retention) = retention {
+            // A late reply can be published after the worker last read its
+            // deadlines, even after pruning removed the run it came from.
+            retention.notify();
+        }
     }
     Ok(())
 }
@@ -1648,6 +1679,123 @@ mod restore_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_event_late_publish_reschedules_retention_even_if_the_run_was_pruned() {
+        use basal_core::codemode::{
+            retention::RETENTION_MS,
+            store::{NewRun, Status, Terminal},
+        };
+        use basal_core::{Durability, NoHooks, restore_at_rest};
+
+        struct NoWorkers;
+        impl WorkerSource for NoWorkers {
+            fn worker(&self) -> Result<Box<dyn WorkerChannel>, ChannelError> {
+                panic!("a stored result needs no worker")
+            }
+        }
+
+        let dir = basal_testkit::harness::scratch("held-late-publish-retention");
+        let path = dir.join("store.db");
+        let store = Arc::new(Store::open(&path, Durability::throwaway()).unwrap());
+        let log = dir.join("run-log");
+        basal_core::run_cutover::Migration::new(store.clone(), &log, Arc::new(NoHooks))
+            .run()
+            .unwrap();
+        std::fs::remove_dir_all(log).unwrap();
+        let now = 2 * RETENTION_MS;
+        restore_at_rest::prepare(
+            &store,
+            restore_at_rest::Inputs {
+                run_id: "retention-restore",
+                this_computer: false,
+                restored_at_ms: now,
+                read_at_ms: now,
+            },
+        )
+        .unwrap();
+        drop(store);
+        let store = Arc::new(Store::open_serving(&path, Durability::throwaway()).unwrap());
+        let clock = Clock::manual(now);
+        let supervisor = Supervisor::new(
+            store.clone(),
+            Arc::new(crate::unconfigured::UnconfiguredTransport),
+            Arc::new(NoWorkers),
+            clock.clone(),
+            basal_proto::PreludeHash::of("test"),
+            Default::default(),
+        )
+        .unwrap();
+        let worker = supervisor
+            .start_held_retention(|error| panic!("{error}"))
+            .unwrap();
+        assert_eq!(worker.parked_for_test(), (None, 0));
+
+        let scope = cortexkit_role_tool_provider::scope::ScopeIdentity {
+            owner: "reserved:prefrontal".into(),
+            scope_ref: "session".into(),
+            scope_epoch: 7,
+        };
+        store.write(|tx| {
+            store::insert_run(tx, &NewRun {
+                run_id: "new-run", agent_id: "agent", program: "return 1;", catalog: "[]",
+                catalog_digest: &"a".repeat(64), description: None, limits: "{}", scope: "{}",
+                admitted_at: 1, deadline_ms: 100,
+            }, Some(&Terminal {
+                status: Status::Completed, value: Some("1".into()), value_head: None,
+                error: None, output: String::new(), warnings: "[]".into(),
+            }))?;
+            tx.execute("INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian,published)
+                        VALUES('reserved:broca','key','new-run',?1,'reserved:broca',0)",
+                        [serde_json::to_string(&scope).unwrap()])?;
+            // Simulate pruning between publication's ended_at read and its
+            // commit, without racing a second thread against that short gap.
+            tx.execute_batch("CREATE TRIGGER prune_during_publication BEFORE INSERT ON codemode_late_results BEGIN
+                    INSERT INTO codemode_tombstones(run_id,pruned_at) VALUES('new-run',172800000);
+                    DELETE FROM codemode_runs WHERE run_id='new-run';
+                END;")?;
+            Ok(())
+        }).unwrap();
+        publish_result_with_retention(
+            &store,
+            "new-run",
+            &Settled {
+                reply: json!({"value":1}),
+                outcome: "ok".into(),
+            },
+            None,
+            supervisor.held_retention_signal().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            worker.parked_for_test(),
+            (
+                Some(Duration::from_millis((5 * RETENTION_MS + 1) as u64)),
+                0
+            )
+        );
+        clock.set(7 * RETENTION_MS + 1);
+        assert_eq!(worker.parked_for_test(), (None, 1));
+        store
+            .read(|conn| {
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM codemode_runs", [], |row| row
+                        .get::<_, i64>(0))?,
+                    0
+                );
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM codemode_late_results", [], |row| row
+                        .get::<_, i64>(
+                        0
+                    ))?,
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop((worker, supervisor, store));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn stored_failed_return_head_renders_with_calls_but_never_as_value() {

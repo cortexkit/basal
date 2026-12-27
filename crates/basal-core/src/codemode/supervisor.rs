@@ -192,6 +192,7 @@ struct Shared {
     holds: Mutex<BTreeMap<String, BTreeMap<u64, Hold>>>,
     terminal_changed: (Mutex<u64>, Condvar),
     terminal_hook: Mutex<Option<Arc<TerminalHook>>>,
+    retention: Option<super::retention::Signal>,
     #[cfg(test)]
     before_terminal_sleep: Mutex<Option<ProgramWaitHook>>,
     /// Set once a driver holds a finished program's value.
@@ -342,6 +343,23 @@ impl Supervisor {
     pub fn late_result_ready(&self, provider: &str) -> bool {
         self.0.custody.late_result_ready(provider)
     }
+
+    pub fn held_retention_signal(&self) -> Option<super::retention::Signal> {
+        self.0.retention.clone()
+    }
+
+    pub fn start_held_retention(
+        &self,
+        on_failure: impl Fn(&str) + Clone + Send + Sync + 'static,
+    ) -> Option<super::retention::HeldWorker> {
+        let signal = self.held_retention_signal()?;
+        Some(super::retention::HeldWorker::start(
+            self.0.store.clone(),
+            self.0.clock.clone(),
+            signal,
+            on_failure,
+        ))
+    }
     /// Recover durable runs before exposing any operation. A recovery failure
     /// prevents startup rather than leaving old runs eligible for dispatch.
     pub fn new(
@@ -353,6 +371,8 @@ impl Supervisor {
         _denylist: ShellDenylist,
     ) -> Result<Self> {
         store::check_restore_binding(&store)?;
+        let retention = matches!(store.restore_hold(), crate::RestoreHold::Held(_))
+            .then(super::retention::Signal::default);
         let custody = Arc::new(held::Custody::new(store.clone()));
         let supervisor = Self(Arc::new(Shared {
             store,
@@ -369,6 +389,7 @@ impl Supervisor {
             holds: Mutex::new(BTreeMap::new()),
             terminal_changed: (Mutex::new(0), Condvar::new()),
             terminal_hook: Mutex::new(None),
+            retention,
             #[cfg(test)]
             before_terminal_sleep: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -3401,6 +3422,9 @@ fn store_end(
 
 /// Tells everyone who waits for a run that its end is stored.
 fn announce_end(shared: &Shared, id: &str) -> Result<()> {
+    if let Some(retention) = &shared.retention {
+        retention.notify();
+    }
     // Clone the hook out of its lock before calling it, so no other run waits
     // for this one's hook.
     let hook = shared.terminal_hook.lock().unwrap().clone();
