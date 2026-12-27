@@ -1,4 +1,4 @@
-//! Stored installation facts for a flow's current version and versions retained by work.
+//! Stored installation facts for serving, work retention and historical previews.
 
 use std::collections::HashSet;
 
@@ -261,6 +261,7 @@ pub(crate) use movement::{
     MoveProof, MovementApproval, UNKNOWN_HASH, catalog_serves_move, movement_approval,
     stored_package_hash, withdrawn_code,
 };
+pub(crate) mod preview;
 mod retirement;
 pub(crate) use retirement::live_versions;
 

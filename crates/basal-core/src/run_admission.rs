@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::admission::{self, Admission, AdmitContext};
 use crate::display::BOUND_PARAMS;
+use crate::dry_run_runtime::PreparedPreview;
 use crate::events::{self, HeaderMatch, Notice};
 use crate::run_store_sql::{self as sql, EpochLsn, LiveRun, RunIdentity};
 use crate::schedule::tick::FireOutcome;
@@ -32,6 +33,51 @@ pub struct RunAdmission {
     store: Arc<Store>,
     log: Arc<dyn AdmissionLog>,
     hooks: Arc<dyn Hooks>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RunInputs {
+    self_input: Value,
+    params_input: Value,
+    grant_guards: Value,
+    template_incarnation: Option<i64>,
+    end_instance: bool,
+}
+
+impl RunInputs {
+    pub(crate) fn preview(self_input: Value, params_input: Value, grant_guards: Value) -> Self {
+        Self {
+            self_input,
+            params_input,
+            grant_guards,
+            ..Self::default()
+        }
+    }
+
+    fn stored(tx: &Transaction<'_>, flow: &str, manifest: &str, kind: &str) -> Result<Self> {
+        // Catalog and package copies store their parameters outside
+        // template_instances. Only template instances may bind a parameter
+        // to an allowed file or repository root, so only they need path guards.
+        let (self_input, params_input, grant_guards, template_incarnation, end_instance) =
+            tx.prepare_cached(&format!(
+                "SELECT CASE WHEN f.package IS NOT NULL THEN json_object('agent_id',f.owner) END,
+                 CASE WHEN t.flow_id IS NOT NULL OR json_type(?2,'$.params') IS NOT NULL THEN {BOUND_PARAMS} END,
+                 CASE WHEN t.flow_id IS NOT NULL THEN t.grant_guards
+                      WHEN json_type(?2,'$.params') IS NOT NULL AND {BOUND_PARAMS} IS NOT NULL THEN '[]' END,
+                 t.incarnation,
+                 CASE WHEN t.flow_id IS NOT NULL AND ?3!='created' AND json_type(?2,'$.trigger.schedule.at')='text' THEN 1 ELSE 0 END
+                 FROM flows f LEFT JOIN template_instances t ON t.flow_id=f.flow_id WHERE f.flow_id=?1",
+            ))?.query_row(params![flow, manifest, kind], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+        Ok(Self {
+            self_input: optional_json(self_input)?,
+            params_input: optional_json(params_input)?,
+            grant_guards: optional_json(grant_guards)?,
+            template_incarnation,
+            end_instance,
+        })
+    }
 }
 
 fn planned_flow_state_busy(conn: &Connection, flow: &str, now: i64) -> Result<bool> {
@@ -188,7 +234,9 @@ impl RunAdmission {
         ctx: &AdmitContext,
         approved: Option<&install::Approved>,
     ) -> Result<Admission> {
-        self.current_attempt(tx, flow, trigger_id, trigger, kind, ctx, None, approved)
+        self.current_attempt(
+            tx, flow, trigger_id, trigger, kind, ctx, None, approved, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -202,6 +250,7 @@ impl RunAdmission {
         ctx: &AdmitContext,
         retry: Option<u32>,
         approved: Option<&install::Approved>,
+        preview_inputs: Option<&RunInputs>,
     ) -> Result<Admission> {
         if retry.is_none() {
             let tomb: Option<String> = tx
@@ -269,21 +318,10 @@ impl RunAdmission {
             code_hash: grant.code_hash,
             snapshot_id: snapshot,
         };
-        // Catalog and package copies keep their ensured values outside
-        // template_instances. Ensuring refuses parameters that bind a grant
-        // root, so a copy's guard list is always empty.
-        let (self_input, params_input, grant_guards, incarnation, end_instance):
-            (Option<String>, Option<String>, Option<String>, Option<i64>, bool) = tx.prepare_cached(&format!(
-            "SELECT CASE WHEN f.package IS NOT NULL THEN json_object('agent_id',f.owner) END,
-             CASE WHEN t.flow_id IS NOT NULL OR json_type(?2,'$.params') IS NOT NULL THEN {BOUND_PARAMS} END,
-             CASE WHEN t.flow_id IS NOT NULL THEN t.grant_guards
-                  WHEN json_type(?2,'$.params') IS NOT NULL AND {BOUND_PARAMS} IS NOT NULL THEN '[]' END,
-             t.incarnation,
-                 CASE WHEN t.flow_id IS NOT NULL AND ?3!='created' AND json_type(?2,'$.trigger.schedule.at')='text' THEN 1 ELSE 0 END
-                  FROM flows f LEFT JOIN template_instances t ON t.flow_id=f.flow_id WHERE f.flow_id=?1",
-              ))?.query_row(
-                 params![flow, approved.manifest, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        let inputs = match preview_inputs {
+            Some(inputs) => inputs.clone(),
+            None => RunInputs::stored(tx, flow, &approved.manifest, kind)?,
+        };
         sql::insert_live(
             tx,
             &LiveRun {
@@ -298,11 +336,11 @@ impl RunAdmission {
                 admit_seq: seq,
                 admit_lsn: self.watermark(tx)?,
                 deadline_ms: grant.deadline_ms,
-                self_input: optional_json(self_input)?,
-                params_input: optional_json(params_input)?,
-                grant_guards: optional_json(grant_guards)?,
-                template_incarnation: incarnation,
-                end_instance,
+                self_input: inputs.self_input,
+                params_input: inputs.params_input,
+                grant_guards: inputs.grant_guards,
+                template_incarnation: inputs.template_incarnation,
+                end_instance: inputs.end_instance,
             },
             &identity,
         )?;
@@ -347,6 +385,36 @@ impl RunAdmission {
         })
     }
 
+    pub(crate) fn admit_preview(
+        &self,
+        preview: &PreparedPreview<'_>,
+        trigger_id: &str,
+        trigger: JsonText,
+        ctx: &AdmitContext,
+    ) -> Result<Admission> {
+        self.batch(|tx| {
+            let flow = preview.flow_id();
+            let approved = install::approved(tx, flow)?;
+            let approved = approved
+                .as_ref()
+                .filter(|approved| preview.matches_approval(approved))
+                .ok_or_else(|| CoreError::Invalid("prepared preview approval changed".into()))?;
+            fire(tx, || {
+                self.current_attempt(
+                    tx,
+                    flow,
+                    trigger_id,
+                    trigger,
+                    "manual",
+                    ctx,
+                    None,
+                    Some(approved),
+                    Some(preview.inputs()),
+                )
+            })
+        })
+    }
+
     /// Explicitly retry finished work under the current approval and normal gate.
     /// It runs in its own transaction after close, with a new ID and attempt.
     pub fn retrigger(&self, run_id: &str, ctx: &AdmitContext) -> Result<Admission> {
@@ -357,7 +425,7 @@ impl RunAdmission {
                 return Ok(Admission::Duplicate { run_id: run.run_id });
             }
             let attempt: u32 = tx.query_row("SELECT COALESCE(MAX(attempt),0)+1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2", params![run.flow_id, run.trigger_id], |r| r.get(0))?;
-            self.current_attempt(tx, &run.flow_id, &run.trigger_id, JsonText::new(run.trigger.to_string()).map_err(|e| CoreError::Invalid(e.to_string()))?, &run.trigger_kind, ctx, Some(attempt), None)
+            self.current_attempt(tx, &run.flow_id, &run.trigger_id, JsonText::new(run.trigger.to_string()).map_err(|e| CoreError::Invalid(e.to_string()))?, &run.trigger_kind, ctx, Some(attempt), None, None)
         })
     }
 

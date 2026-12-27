@@ -5,8 +5,8 @@
 //! A dry run never touches the flow's real state. It installs the version
 //! into a scratch store of its own, created for the dry run and deleted
 //! after it, so the runs, the journal and `kv` it writes are the scratch
-//! store's. A flow that only events start has nothing to replay, so it is only
-//! checked, without a scratch store. The host is a capture host:
+//! store's. An events-only flow without a synthetic trigger has nothing to
+//! replay, so it is checked without a scratch store. The host is a capture host:
 //! - in capture mode (the default, and the only mode before approval) no
 //!   host call is executed. Each one is answered with a journaled rejection
 //!   with code `captured`, so the script sees an error rather than an
@@ -40,7 +40,8 @@ use basal_core::codemode::catalog::{SchemaError, compile_input_schema};
 use basal_core::manifest::{DigestAction, Manifest};
 use basal_core::schedule::{self, fire_trigger_id};
 use basal_core::{
-    ActivationEnd, Admission, CallRow, Config, InstallRequest, NoHooks, RunState, Runtime,
+    ActivationEnd, Admission, CallRow, Config, InstallRequest, NoHooks, PreviewBinding,
+    PreviewPrepareError, RunState, Runtime,
 };
 use basal_host::{
     CallClass, CallRequest, Catalog, CompletionSink, Dispatched, Host, HostOutcome, OpKind,
@@ -586,10 +587,9 @@ impl DryRunner {
             // A template replay has no real instance to end. Send its authorized
             // end calls to the capture host, leaving local KV replay unchanged.
             capture_instance_end: request.template.is_some_and(|t| !t.params.is_null()),
-            // No install gate: core has approved nothing for a dry run, and
-            // its capture host never reaches core. Only module ops the
-            // catalog marks as queries go out, in live mode; every sink
-            // write, facts read and model call is captured (`runs_live`).
+            // The local scratch approval has no real card or grant. Only
+            // module ops the catalog marks as queries go out in live mode.
+            // Notifications, fact-store access and model calls are captured.
             install_gate: basal_core::InstallGate::Off,
             ..self.base.clone()
         };
@@ -603,53 +603,21 @@ impl DryRunner {
         )
         .map_err(failed)?;
         let rt = &*scratch;
-        if let Some(projects) = request.template.and_then(|t| t.projects.clone()) {
-            rt.pin_project_folders(projects);
-        }
-        let recorded = if request.template.is_some() {
-            // Approve only scratch code: the replay loop supplies each trigger
-            // directly, so it needs neither an instance nor a stored schedule.
-            rt.store().write(|tx| {
-                let installed = basal_core::install::record(
-                    tx,
-                    manifest,
-                    request.install,
-                    validation,
-                    request.now_ms,
-                )
-                .map_err(|e| basal_core::CoreError::Invalid(e.to_string()))?;
-                tx.execute(
-                    "UPDATE flows SET approved_version=?2,owner=?3 WHERE flow_id=?1",
-                    rusqlite::params![
-                        installed.flow_id,
-                        installed.version,
-                        request.install.author
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE installs SET state='approved',approval_ref='dry-run',approved_at=?3,approval_kind='card' WHERE flow_id=?1 AND version=?2",
-                    rusqlite::params![installed.flow_id, installed.version, request.now_ms],
-                )?;
-                Ok(installed)
-            })
-        } else {
-            rt.store().write(|tx| {
-                basal_core::install::record(
-                    tx,
-                    manifest,
-                    request.install,
-                    validation,
-                    request.now_ms,
-                )
-                .map_err(|e| basal_core::CoreError::Invalid(e.to_string()))
-            })
-        };
-        let installed = recorded.map_err(|e| install_error(e.into()))?;
-        if request.template.is_none() {
-            scratch
-                .approve_for_preview(&installed.flow_id, installed.version, &installed.code_hash)
-                .map_err(|e| failed(format!("approve in the scratch store: {e}")))?;
-        }
+        let binding = request.template.map(|t| PreviewBinding {
+            agent_id: &t.agent_id,
+            params: &t.params,
+            guards: &t.guards,
+            projects: t.projects.clone(),
+        });
+        let preview = scratch
+            .prepare_preview(request.install, manifest, validation, binding)
+            .map_err(|e| match e {
+                PreviewPrepareError::Install(e) => install_error(e),
+                PreviewPrepareError::Approve(e) => {
+                    failed(format!("approve in the scratch store: {e}"))
+                }
+                PreviewPrepareError::Setup(e) => failed(e),
+            })?;
 
         let mut runs = Vec::new();
         for (trigger_id, payload) in fires {
@@ -662,10 +630,7 @@ impl DryRunner {
                 .map_or(request.now_ms, |t| t.as_millisecond());
             clock.set(at);
             let text = JsonText::new(payload.to_string()).map_err(failed)?;
-            let run_id = match rt
-                .admit_trigger(&installed.flow_id, trigger_id, text)
-                .map_err(failed)?
-            {
+            let run_id = match preview.admit_trigger(trigger_id, text).map_err(failed)? {
                 Admission::Admitted { run_id } => run_id,
                 other => {
                     runs.push(json!({
@@ -676,20 +641,6 @@ impl DryRunner {
                     continue;
                 }
             };
-            if let Some(template) = request.template {
-                // Bind only the disposable run's inputs. Activation substitutes
-                // the original template's grants and applies the recorded path
-                // limits, including protection against later symlink changes.
-                rt.store().write(|tx| {
-                    tx.execute(
-                        "UPDATE live_runs SET self_input=?2,params_input=?3,grant_guards=?4 WHERE run_id=?1",
-                        rusqlite::params![run_id,
-                            json!({"agent_id":template.agent_id}).to_string(),
-                            template.params.to_string(), serde_json::to_string(&template.guards).map_err(|e|basal_core::CoreError::Corrupt(e.to_string()))?],
-                    )?;
-                    Ok(())
-                }).map_err(failed)?;
-            }
             let events = Arc::new(Mutex::new(Vec::new()));
             let mut ending = None;
             for _ in 0..self.config.attempts_per_fire {
@@ -697,7 +648,7 @@ impl DryRunner {
                     .pool
                     .acquire(Binding::DryRun(format!(
                         "{}:{trigger_id}",
-                        installed.flow_id
+                        preview.flow_id()
                     )))
                     .map_err(failed)?;
                 let end = {

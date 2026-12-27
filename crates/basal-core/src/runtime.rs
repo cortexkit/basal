@@ -691,6 +691,24 @@ impl Runtime {
         &self.shared.store
     }
 
+    /// Selects the stored package bytes and any copy binding for a dry run.
+    /// This does not authorize the caller or check whether the version may serve.
+    pub fn select_package_preview(
+        &self,
+        flow_id: &str,
+        version: Option<u32>,
+        params_present: bool,
+    ) -> Result<crate::PreviewSelection> {
+        self.store().read(|conn| {
+            // Store::read borrows a connection, but does not start a transaction.
+            let tx = conn.unchecked_transaction()?;
+            let selection =
+                crate::standing::preview::select(&tx, flow_id, version, params_present)?;
+            tx.commit()?;
+            Ok(selection)
+        })
+    }
+
     pub fn start_catalog_use(
         &self,
         transport: Arc<dyn basal_host::transport::Transport>,

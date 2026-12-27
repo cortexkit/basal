@@ -2115,7 +2115,11 @@ fn template_dry_run_at_fires_once_immediately_with_canonical_timestamp() {
     let mut m = manifest();
     m["params"] = json!({"at":{"type":"timestamp","max_ahead":"1d"}});
     m["trigger"] = json!({"schedule":{"at":"$params.at"}});
-    register(&f, &m, "return {params, trigger, now: Date.now()};");
+    let source = serde_json::to_string_pretty(&m).unwrap();
+    f.module
+        .rt
+        .register_approved_package_fixture("return {params, trigger, now: Date.now()};", &source)
+        .unwrap();
     let reply = dry(
         &f,
         &agent(OWNER),
@@ -2256,6 +2260,13 @@ fn instance_dry_run_uses_bound_values_owner_grants_and_approved_version() {
         "return {self, params, read: await fs.read(params.path).catch(e => e.data.code)};",
     );
     let instance = create(&f, OWNER, json!({"note":"bound","path":target}), 1, "1h").unwrap();
+    let real = admitted(&f, id(&instance), "real-for-preview");
+    f.module.engine.run_until_idle(50).unwrap();
+    let real = f.module.rt.run(&real).unwrap();
+    let result: Value = serde_json::from_str(real.result.as_deref().unwrap()).unwrap();
+    assert_eq!(result["self"], json!({"agent_id":OWNER}));
+    assert_eq!(result["params"], instance["params"]);
+    assert_eq!(result["read"]["text"], "bound");
     m["version"] = json!(2);
     m["changes"] =
         json!("Changes the test behavior to exercise an upgrade while retaining its state.");
@@ -2265,7 +2276,7 @@ fn instance_dry_run_uses_bound_values_owner_grants_and_approved_version() {
         assert_eq!(reply["version"], 1);
         assert_eq!(
             reply["summary"]["runs"][0]["result"],
-            json!({"self":{"agent_id":OWNER},"params":instance["params"],"read":"captured"}),
+            json!({"self":result["self"],"params":result["params"],"read":"captured"}),
             "{reply:#}"
         );
     }
@@ -2295,6 +2306,226 @@ fn instance_dry_run_uses_bound_values_owner_grants_and_approved_version() {
             .unwrap()
             .approved_version,
         Some(1)
+    );
+}
+
+#[test]
+fn package_dry_run_prefers_catalog_bytes_only_for_catalog_copies_and_bare_names() {
+    let f = setup("dry-run-package-sources", true);
+    let registered = "return {source:'registered', params};";
+    register(&f, &manifest(), registered);
+    let mut catalog = manifest();
+    catalog["params"]["note"]["default"] = json!("catalog-default");
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            // The older Catalog version is no longer installed or serving.
+            // Leave a removed copy bound to it for historical preview.
+            for version in [1, 2] {
+                catalog["version"] = json!(version);
+                let script = format!("return {{source:'catalog-{version}', params}};");
+                if version == 2 {
+                    catalog["changes"] = json!("Returns catalog-2 instead of catalog-1.");
+                }
+                let manifest = catalog.to_string();
+                tx.execute(
+                    "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,
+                        script,manifest,state_epoch,op_kinds,generation,installed,revoked_at)
+                     VALUES ('watch',?1,'item','incarnation',?2,?3,?4,1,'{}',2,?5,?6)",
+                    rusqlite::params![
+                        version,
+                        basal_core::ids::code_hash(&script, &manifest).as_slice(),
+                        script,
+                        manifest,
+                        version == 2,
+                        (version == 1).then_some(common::T0),
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO flows(flow_id,package,owner,approved_version,removed,created_at,params)
+                 VALUES ('catalog-copy','watch',?1,1,1,?3,'{\"note\":\"flow-fallback\"}'),
+                        ('ensured-copy','watch',?2,1,0,?3,'{\"note\":\"ensured\"}')",
+                rusqlite::params![OWNER, OTHER, common::T0],
+            )?;
+            tx.execute(
+                "INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,version,params)
+                 VALUES ('catalog-copy','watch',?1,'off',1,1,'{\"note\":\"copy\"}')",
+                [OWNER],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let owner = agent(OWNER);
+    let check = |caller: &Caller, request, version, source, note| {
+        let reply = dry(&f, caller, request).unwrap();
+        assert_eq!(reply["version"], version);
+        let run = &reply["summary"]["runs"][0];
+        assert_eq!(run["state"], "succeeded", "{reply:#}");
+        assert_eq!(
+            run["result"],
+            json!({"source":source,"params":{"note":note}})
+        );
+    };
+    check(
+        &owner,
+        json!({"flow_id":"watch","params":{},"trigger":{}}),
+        2,
+        "catalog-2",
+        "catalog-default",
+    );
+    check(
+        &owner,
+        json!({"flow_id":"watch","version":1,"params":{},"trigger":{}}),
+        1,
+        "catalog-1",
+        "catalog-default",
+    );
+    for version in [None, Some(1)] {
+        let mut request = json!({"flow_id":"catalog-copy","trigger":{}});
+        if let Some(version) = version {
+            request["version"] = json!(version);
+        }
+        check(&owner, request, 1, "catalog-1", "copy");
+    }
+    check(
+        &agent(OTHER),
+        json!({"flow_id":"ensured-copy","trigger":{}}),
+        1,
+        "registered",
+        "ensured",
+    );
+
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version)
+                 VALUES ('catalog-copy','{\"note\":\"instance\"}','[]',?1,1)",
+                [common::T0 - 1],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    check(
+        &owner,
+        json!({"flow_id":"catalog-copy","trigger":{}}),
+        1,
+        "catalog-1",
+        "instance",
+    );
+    check(
+        &owner,
+        json!({"flow_id":"catalog-copy","version":2,"trigger":{}}),
+        2,
+        "catalog-2",
+        "instance",
+    );
+}
+
+#[test]
+fn package_dry_run_without_source_uses_the_ordinary_flow_path() {
+    let f = setup("dry-run-package-miss", true);
+    let owner = agent(OWNER);
+    let mut m = events_manifest("own-copy");
+    m["sinks"][0]["agent"] = json!(OWNER);
+    let flow = common::install_approved(&f, &owner, "return {version:1, self, params};", &m);
+    m["version"] = json!(2);
+    m["changes"] = json!("Reports version 2 instead of version 1.");
+    common::install_approved(&f, &owner, "return {version:2, self, params};", &m);
+    let check = |caller: &Caller, request, version| {
+        let reply = dry(&f, caller, request).unwrap();
+        assert_eq!(reply["version"], version);
+        assert_eq!(
+            reply["summary"]["runs"][0]["result"],
+            json!({"version":version,"self":null,"params":null}),
+            "{reply:#}"
+        );
+    };
+    check(&owner, json!({"flow_id":flow,"version":1,"trigger":{}}), 1);
+
+    // A row with no owner must not bind to the package, even when it exists.
+    register(&f, &manifest(), "return 'package';");
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET owner=NULL,package='watch' WHERE flow_id=?1",
+                [&flow],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    check(&owner, json!({"flow_id":flow,"trigger":{}}), 2);
+
+    // Neither package source has this name. Test the fallback for both missing
+    // settings and a stored JSON null, and with and without an authored install.
+    for settings in [None, Some("null")] {
+        f.module
+            .rt
+            .store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE flows SET owner=?1,package='missing',params=?2 WHERE flow_id=?3",
+                    rusqlite::params![OWNER, settings, flow],
+                )?;
+                tx.execute(
+                    "INSERT INTO flows(flow_id,package,owner,approved_version,created_at,params)
+                     VALUES ('no-install','missing',?1,2,?2,?3)
+                     ON CONFLICT(flow_id) DO UPDATE SET params=excluded.params",
+                    rusqlite::params![OWNER, common::T0, settings],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        check(&owner, json!({"flow_id":flow,"trigger":{}}), 2);
+        check(
+            &Caller::Operator,
+            json!({"flow_id":flow,"mode":"live","trigger":{}}),
+            2,
+        );
+        if settings.is_none() {
+            check(&owner, json!({"flow_id":flow,"version":1,"trigger":{}}), 1);
+        } else {
+            let mismatch = dry(&f, &owner, json!({"flow_id":flow,"version":1})).unwrap_err();
+            assert_eq!(mismatch.code, "not_found");
+            assert_eq!(
+                mismatch.message,
+                "the copy has no bound settings for that version"
+            );
+        }
+        let expected = if settings.is_some() {
+            "params_not_allowed"
+        } else {
+            "params_require_package"
+        };
+        for id in [flow.as_str(), "no-install"] {
+            let refused =
+                dry(&f, &owner, json!({"flow_id":id,"version":1,"params":null})).unwrap_err();
+            assert_eq!(refused.code, expected);
+        }
+        for (caller, mode, expected) in [
+            (&owner, "capture", "not_found"),
+            (&Caller::Operator, "live", "not_found"),
+            (&owner, "live", "not_permitted"),
+        ] {
+            let error = dry(&f, caller, json!({"flow_id":"no-install","mode":mode})).unwrap_err();
+            assert_eq!(error.code, expected);
+        }
+    }
+    assert_eq!(
+        dry(
+            &f,
+            &owner,
+            json!({"flow_id":"unknown","mode":"live","params":null})
+        )
+        .unwrap_err()
+        .code,
+        "params_require_package"
     );
 }
 
