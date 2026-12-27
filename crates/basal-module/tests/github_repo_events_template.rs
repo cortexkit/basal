@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TEMPLATE: &str = "github-repo-events";
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const MANIFEST: &str = include_str!("../../../templates/github-repo-events/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/github-repo-events/flow.js");
 const GLOBAL_MANIFEST: &str = include_str!("../../../flows/github-events/manifest.json");
@@ -208,24 +208,17 @@ impl Test {
             .unwrap();
             "github-events".into()
         } else {
-            let manifest = if duration.is_none() {
-                let mut value: Value = serde_json::from_str(MANIFEST).unwrap();
-                value["template"]["max_lifetime"] = json!("until_stopped");
-                value.to_string()
-            } else {
-                MANIFEST.to_string()
-            };
             let registered = f
                 .module
                 .handle(
                     &Caller::Operator,
                     "package.register",
-                    json!({"manifest":manifest,"script":SCRIPT}),
+                    json!({"manifest":MANIFEST,"script":SCRIPT}),
                 )
                 .unwrap();
             assert_eq!(registered["package"], TEMPLATE);
             let stored = f.module.rt.get_package(TEMPLATE, VERSION).unwrap();
-            assert_eq!(stored["manifest"], manifest);
+            assert_eq!(stored["manifest"], MANIFEST);
             assert_eq!(stored["script"], SCRIPT);
             assert_eq!(registered["outcome"], "card_raised");
             assert!(consent.decide(
@@ -369,6 +362,10 @@ fn registers_and_instantiates_with_only_read_grants() {
     let t = Test::new(REPO, false);
     assert!(t.flow_id.starts_with("github-repo-events_"));
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    assert_eq!(
+        manifest["template"],
+        json!({"max_per_agent":100,"max_lifetime":"until_stopped"})
+    );
     assert_eq!(
         manifest["ops"],
         json!([{"module":"plexus","op":"events_get"}, {"module":"plexus","op":"github_read"}])

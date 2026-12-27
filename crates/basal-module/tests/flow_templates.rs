@@ -347,7 +347,7 @@ impl Test {
             "remind-at" => 8,
             "watch-file" => 7,
             "watch-git" => 8,
-            "github-ci-watch" => 5,
+            "github-ci-watch" => 6,
             _ => 2,
         };
         self.f
@@ -747,7 +747,7 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         let expected_version = match name {
             "watch-github" => 5,
             "remind-at" => 8,
-            "github-ci-watch" => 5,
+            "github-ci-watch" => 6,
             "watch-git" => 8,
             _ => 7,
         };
@@ -791,6 +791,9 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         }
         assert_eq!(m["params"]["note"], note);
         let mut expected_template = json!({"max_per_agent":100,"max_lifetime":"365d"});
+        if name == "github-ci-watch" {
+            expected_template["max_lifetime"] = json!("until_stopped");
+        }
         if name == "remind-at" {
             expected_template["fire_is_due"] = json!(true);
         }

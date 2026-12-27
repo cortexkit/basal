@@ -1,4 +1,8 @@
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use basal_core::{
     Config, Durability, NoHooks, Runtime, Store, card_render,
@@ -135,19 +139,43 @@ fn catalog_packages_match_basal_intake() {
     .unwrap();
 
     let packages = [
-        ("remind-at", "6.0.2", true),
-        ("watch-file", "5.1.0", true),
-        ("watch-git", "5.2.0", true),
-        ("watch-github", "7.0.2", true),
-        ("review-findings", "2.0.3", true),
-        ("github-repo-events", "5.2.1", true),
-        ("github-ci-watch", "3.0.2", true),
-        ("board-tidy", "9.0.4", false),
-        ("daily-check-in", "2.0.2", true),
-        ("mail-address", "1.0.0", false),
+        ("remind-at", 8, "6.0.2", true, None),
+        ("watch-file", 7, "5.1.0", true, None),
+        ("watch-git", 8, "5.2.0", true, None),
+        ("watch-github", 9, "7.0.2", true, None),
+        (
+            "review-findings",
+            6,
+            "2.1.0",
+            true,
+            Some("03417a0b9b7db579360d4ecbc1910de0e5e90fdb4a6a0b0233fa66b0e2e19e36"),
+        ),
+        (
+            "github-repo-events",
+            9,
+            "5.3.0",
+            true,
+            Some("322d71d53f345ac5cfad52448d8431eb4a77e7f4fd487415b3fc8fc871667ace"),
+        ),
+        (
+            "github-ci-watch",
+            6,
+            "3.1.0",
+            true,
+            Some("0b5c4dd279c03bd6ee5163c6b16b76b5c5731ae8603210d71cc87f14b23c757a"),
+        ),
+        ("board-tidy", 13, "9.0.4", false, None),
+        (
+            "daily-check-in",
+            5,
+            "2.1.0",
+            true,
+            Some("2dff781a901488d237062cbd87f8c20cfaa9c8a06b3ed89d46b938d818e1895f"),
+        ),
+        ("mail-address", 1, "1.0.0", false, None),
     ];
     assert_eq!(fs::read_dir(&out).unwrap().count(), packages.len());
-    for (flow_name, catalog_version, is_template) in packages {
+    for (flow_name, version, catalog_version, is_template, ongoing_hash) in packages {
         let dir = format!("flow-{flow_name}");
         let package = out.join(&dir);
         let source = root.join("templates").join(flow_name);
@@ -170,10 +198,9 @@ fn catalog_packages_match_basal_intake() {
 
         let name = format!("@cortexkit/{dir}");
         let id = map_name(&name).unwrap();
-        let version = u32::try_from(original["version"].as_u64().unwrap()).unwrap();
+        assert_eq!(flow["version"], version, "{flow_name}");
         assert_eq!(ck["version"], catalog_version, "{flow_name}");
         let semver = if flow_name == "board-tidy" {
-            assert_eq!(version, 13);
             "9.0.2".to_owned()
         } else {
             catalog_version.to_owned()
@@ -202,6 +229,11 @@ fn catalog_packages_match_basal_intake() {
         );
         if is_template {
             assert!(flow["params"].is_object(), "{flow_name} lost its params");
+            assert_eq!(
+                flow["template"]["max_lifetime"] == "until_stopped",
+                ongoing_hash.is_some(),
+                "{flow_name}"
+            );
         } else {
             assert!(flow.get("params").is_none(), "{flow_name} has params");
             assert!(flow.get("template").is_none(), "{flow_name} is a template");
@@ -230,12 +262,15 @@ fn catalog_packages_match_basal_intake() {
             json!(["cap/mail.address@1"])
         } else if matches!(flow_name, "watch-file" | "watch-git") {
             json!(["cap/basal.projects@1"])
+        } else if ongoing_hash.is_some() {
+            json!(["cap/basal.ongoing@1"])
         } else {
             json!([])
         };
         assert_eq!(
             ck["requires"],
-            json!({"capabilities": capabilities, "packages": {}})
+            json!({"capabilities": capabilities, "packages": {}}),
+            "{flow_name}"
         );
         assert_eq!(
             ck["body"],
@@ -264,11 +299,8 @@ fn catalog_packages_match_basal_intake() {
             .unwrap_or_else(|err| panic!("{id} v{version} failed catalog intake: {err:?}"));
         let review = rt.review_catalog_root(&prepared).unwrap();
         assert_eq!(review.code_hash, expected_hash);
-        if flow_name == "daily-check-in" {
-            assert_eq!(
-                hex(&review.code_hash),
-                "0c07b8f5e789f1eb0ea2e7c807e0c26fa6f89c05eccf8d816800ba2e966d45dc"
-            );
+        if let Some(hash) = ongoing_hash {
+            assert_eq!(hex(&review.code_hash), hash, "{flow_name}");
         }
         if !is_template {
             assert!(review.previous.is_none());
@@ -319,12 +351,7 @@ fn catalog_packages_match_basal_intake() {
     }
 }
 
-/// A raised flow version whose Catalog version nobody chose. A number made up from
-/// it would be outside the ranges of the personas, and nobody would notice.
-#[test]
-fn a_flow_version_without_a_catalog_version_makes_no_package() {
-    let scratch = Scratch(timestamp_scratch("catalog-packages", "unnamed"));
-    let (checkout, out) = (scratch.0.join("checkout"), scratch.0.join("out"));
+fn copy_package_inputs(checkout: &Path) {
     let page = "script/README.catalog-packages.md";
     fs::create_dir_all(checkout.join("script")).unwrap();
     fs::copy(root().join(page), checkout.join(page)).unwrap();
@@ -339,6 +366,16 @@ fn a_flow_version_without_a_catalog_version_makes_no_package() {
             fs::copy(flow.path().join(file), copy.join(file)).unwrap();
         }
     }
+}
+
+/// Refuse to guess a Catalog version: a guess could fall outside the package
+/// version ranges declared by personas that install the flow.
+#[test]
+fn a_flow_version_without_a_catalog_version_makes_no_package() {
+    let scratch = Scratch(timestamp_scratch("catalog-packages", "unnamed"));
+    let (checkout, out) = (scratch.0.join("checkout"), scratch.0.join("out"));
+    copy_package_inputs(&checkout);
+    let page = "script/README.catalog-packages.md";
     let reminder = checkout.join("templates/remind-at/manifest.json");
     let mut manifest: Value = serde_json::from_slice(&fs::read(&reminder).unwrap()).unwrap();
     let next = manifest["version"].as_u64().unwrap() + 1;
@@ -365,6 +402,28 @@ fn a_flow_version_without_a_catalog_version_makes_no_package() {
     let ck = fs::read(out.join("flow-remind-at/ck.json")).unwrap();
     let ck: Value = serde_json::from_slice(&ck).unwrap();
     assert_eq!(ck["version"], "6.0.77");
+}
+
+#[test]
+fn ongoing_manifest_adds_to_the_existing_package_capabilities() {
+    let scratch = Scratch(timestamp_scratch(
+        "catalog-packages",
+        "combined-capabilities",
+    ));
+    let (checkout, out) = (scratch.0.join("checkout"), scratch.0.join("out"));
+    copy_package_inputs(&checkout);
+    let file = checkout.join("templates/watch-file/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    manifest["template"]["max_lifetime"] = json!("until_stopped");
+    fs::write(file, manifest.to_string()).unwrap();
+
+    generate_from_worktree(&checkout, "0123", &out, None).unwrap();
+    let ck: Value =
+        serde_json::from_slice(&fs::read(out.join("flow-watch-file/ck.json")).unwrap()).unwrap();
+    assert_eq!(
+        ck["requires"]["capabilities"],
+        json!(["cap/basal.projects@1", "cap/basal.ongoing@1"])
+    );
 }
 
 #[test]

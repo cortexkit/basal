@@ -490,13 +490,9 @@ fn on_create_github_activity_runs_once_with_a_null_or_dated_expiry() {
     use crate::templates::InstanceLifetimeRequest;
 
     let f = Fixture::new("ongoing-github-activity");
-    let mut manifest: Value = serde_json::from_str(include_str!(
-        "../../../templates/github-repo-events/manifest.json"
-    ))
-    .unwrap();
-    manifest["template"]["max_lifetime"] = json!("until_stopped");
+    let manifest = include_str!("../../../templates/github-repo-events/manifest.json");
     let script = include_str!("../../../templates/github-repo-events/flow.js");
-    crate::test_support::seed_stored_version(&f.rt, script, &manifest.to_string(), true).unwrap();
+    crate::test_support::seed_stored_version(&f.rt, script, manifest, true).unwrap();
     let start = |lifetime| {
         f.rt.instantiate_selected_with_lifetime(
             "github-repo-events",
