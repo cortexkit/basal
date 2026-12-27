@@ -234,6 +234,11 @@ or the bounds and defaults described on the approval card.
 
 `trigger.schedule.at` takes one timestamp and fires once, at that time (or once after downtime). A template may use it only through a `timestamp` parameter. Its schedule permits only default or explicit `missed: "once"`: `tz`, `each_cap`, `missed: "skip"` and `missed: "each"` are refused at registration with `template_placeholder_invalid`, naming the field. After the run for that fire ends, whatever its outcome, the instance ends: no more fires, as if its owner had ended it. If the run failed, its owner gets a [notice](ops.md#health-and-owner-notices) at once. A timestamp already in the past is refused with `param_out_of_bounds` on every `flow.instantiate`, including a same-value repeat or reopen. Watching again after that time needs a new future timestamp, and therefore a new id. Sub-millisecond timestamps are refused rather than rounded.
 
+For a new or reopened instance, the scheduled time must be strictly before
+the end of its lifetime. If even the longest permitted lifetime ends at or
+before the scheduled time, `flow.instantiate` returns `invalid_params`.
+Choose an earlier time.
+
 ### Daily time and days
 
 This template lets each instance choose when to run, up to once a day:
@@ -534,7 +539,11 @@ An instance can end, expire or advance its schedule without any reply passing th
 | `flow_instance_extended` | a repeat `flow.instantiate` moves its version or extends its expiry, basal raises the end of an instance that an earlier build let end too early for its one-time schedule (at a start, after a move, or when its agent is back from the archive), or it goes on after a clock that ran ahead had ended it |
 | `flow_instance_ended` | it is ended, or its one-shot fire has run |
 | `flow_instance_expired` | its `expires_at` passes, or it waited for more than 7 days after a move and the time of its only run is more than 7 days past; `expires_at` is then that moment |
-| `flow_instance_rescheduled` | a schedule advance changes `next_fire_at_ms` for an instance whose approved manifest grants the `wait` sink; a consumed one-shot uses its ended event instead |
+| `flow_instance_rescheduled` | the schedule advances or Resume restores a reminder's due time, for an instance whose approved manifest grants the `wait` sink; a consumed one-shot uses its ended event instead |
+
+Resume announces the date even if the last event showed that same date.
+A reader may have fetched `flow.instance.live` during the pause and seen no
+date. Repeating Resume on an enabled reminder produces no second event.
 
 Each is published on `ck.<account>.event.basal.<event>.v1`, version 1, as a notice with an empty payload. The `Nats-Msg-Id` is `<flow_id>:<seq>`; `Ck-Content-Digest` is bare lowercase SHA-256 hex over the body's canonical JSON bytes. Notice headers `flow_id`, `agent` (the instance's `agent_id`) and `seq` let core discard stale notices without fetching a body. Lifecycle event bodies stay off the NATS bus because parameters can contain an agent's private note text.
 

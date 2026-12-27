@@ -1930,9 +1930,23 @@ before its request is read. `describe` declares ref kind `agent` and one store,
 <agent_id>}` covers all of the agent's flows. It also declares `archive: true`
 (basal accepts a release to an archive file) and `formats: {writes: {agent:
 "basal-flows/2"}, reads: ["basal-flows/1", "basal-flows/2"]}`. `prepare`
-names `basal-flows/2` on every item. The second format permits an instance
-without an end date. Update the receiving computer before a move, even if
-every copy has an end date.
+names `basal-flows/2` on every item. Update Automations on the receiving
+computer before a move, even if every copy has an end date.
+
+The second format permits `expires_at: null` on an instance without an end
+date. If a move or archive contains one, `agent_data.import` checks that
+Agent Coordination on the receiving computer provides
+`flow-instances-without-end/v1`. If support is missing or cannot be verified,
+the import returns `incompatible_version` before staging the installation.
+
+An instance that still needs its `on_create` run carries `creation_missing`
+in `basal-flows/2`. This positive integer is the original lifetime number
+of the setup run. It cannot exceed the instance's `incarnation`. Otherwise
+the field is absent. The receiving computer keeps the original trigger ID
+even if it must raise the local lifetime number. Restoring the same archive
+again cannot then repeat a setup run that this computer already admitted.
+A paused watch does not start setup until it is resumed. Missing history
+alone is never a reason to run setup again.
 
 - **Source.** `busy` reports `run_active` for a live run or a planned run that
   hasn't started yet, `reconcile_open`
