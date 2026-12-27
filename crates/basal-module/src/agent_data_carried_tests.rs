@@ -271,7 +271,10 @@ fn carried_late_uses_the_normal_clash_checks() {
     receiver.exec("UPDATE flows SET owner='other-agent' WHERE flow_id='f-carried'");
     let error = receiver.call(Op::Import.method(), params).unwrap_err();
     assert_eq!(error.code, RefusalCode::LocalAdvanced);
-    assert!(error.message.contains("flow f-carried"));
+    assert_eq!(
+        error.message,
+        "The destination already has an automation with the same ID (f-carried). It belongs to other-agent."
+    );
     assert_eq!(
         receiver.sql("SELECT owner||':'||state FROM flows"),
         ["other-agent:enabled"]
