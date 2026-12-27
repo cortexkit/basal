@@ -14,7 +14,8 @@ use cortexkit_store::{MarkedChain, Migration};
 /// The namespace basal's chain is recorded under in the shared version table.
 pub const NAMESPACE: &str = "basal_core";
 
-/// The full migration chain. Readers must know every step the store has applied.
+/// Treat every step through 78 as required. Later steps may
+/// allow older readers only if they can still read and write the new data.
 pub const CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, &[]);
 
 /// Highest migration version this build knows.
