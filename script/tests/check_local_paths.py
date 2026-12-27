@@ -63,6 +63,10 @@ class LocalPathChecks(unittest.TestCase):
         elsewhere = self.check_source(runner_home)
         self.assertEqual(elsewhere.returncode, 1, elsewhere.stdout + elsewhere.stderr)
 
+
+class CheckoutLocalPathChecks(unittest.TestCase):
+    """Check the real Git index in CI, not a metadata-free snapshot."""
+
     def test_repository_passes(self):
         result = subprocess.run(
             [sys.executable, str(SCRIPT)], text=True, capture_output=True, check=False

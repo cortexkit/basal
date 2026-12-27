@@ -1,17 +1,18 @@
 """Selection and snapshot contracts for the local/remote gate boundary."""
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from script import gate_support as gate
-# script/gate.sh names this suite explicitly; import the shared EXIT-trap
-# checks so its fast lane runs them as well as unittest discovery.
+# Include the shared EXIT-trap checks in the gate suite run by Linux CI.
 from script.tests.exit_traps import ScriptExitTrapTests
 
 
@@ -148,16 +149,6 @@ class GateTests(unittest.TestCase):
                 call.assert_called_once()
             self.assertFalse((Path("snapshot/.gate-inputs/nats/nats-server-v1.2.3-windows-amd64.zip")).exists())
 
-    def test_print_plan_is_read_only_and_lists_every_forced_lane(self):
-        script = Path(gate.__file__).with_name("gate.sh")
-        result = subprocess.run(["bash", str(script), "--print-plan", "--workspace", "--all-platforms", "--allow-unavailable", "--base", "HEAD"], text=True, capture_output=True, check=True)
-        self.assertIn("script/gate.sh --prepare-tools", result.stdout)
-        for lane in ("linux", "windows", "macos", "scripts"):
-            self.assertIn(f"bash script/gate.sh --lane {lane}", result.stdout)
-        self.assertIn("runon: linux,8c", result.stdout)
-        self.assertIn("script/gate.sh --clean-tools", result.stdout)
-        self.assertNotIn("Gate logs:", result.stdout)
-
     def test_linux_gate_portable_hook_pass_does_not_repeat_proto(self):
         text = Path(gate.__file__).with_name("gate.sh").read_text()
         functions = "\n".join(
@@ -289,20 +280,29 @@ exit 101
             script = f'set -euo pipefail\nscratch={scratch}\n{self._exit_block()}{body}\n'
             # /bin/bash on macOS is 3.2, where an unbound variable under an
             # EXIT trap used to end the script with status 0.
-            return subprocess.run(["/bin/bash", "-c", script], text=True, capture_output=True), scratch
+            result = subprocess.run(["/bin/bash", "-c", script], text=True, capture_output=True)
+            return result, scratch.exists()
+
+    def _assert_unbound_variable_fails_gate(self):
+        result, scratch_exists = self._run('echo "${undefined_gate_variable}"\ngate_finished=1\nexit 0')
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(scratch_exists)
+        return result
 
     def test_an_unbound_variable_fails_the_gate_instead_of_passing(self):
-        result, scratch = self._run('echo "${undefined_gate_variable}"\ngate_finished=1\nexit 0')
-        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self._assert_unbound_variable_fails_gate()
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires the real macOS /bin/bash 3.2 EXIT trap")
+    def test_bash_3_2_uses_the_gate_verdict_for_an_unbound_variable(self):
+        result = self._assert_unbound_variable_fails_gate()
         self.assertIn("stopped before reaching a verdict", result.stderr)
-        self.assertFalse(scratch.exists())
 
     def test_explicit_failures_keep_their_status_and_a_verdict_passes(self):
         failed, _ = self._run("exit 7")
         self.assertEqual(failed.returncode, 7)
-        passed, scratch = self._run("gate_finished=1\nexit 0")
+        passed, scratch_exists = self._run("gate_finished=1\nexit 0")
         self.assertEqual(passed.returncode, 0, passed.stderr)
-        self.assertFalse(scratch.exists())
+        self.assertFalse(scratch_exists)
 
     def test_every_lane_skipped_expands_empty_arrays_safely(self):
         result, _ = self._run(
@@ -311,6 +311,128 @@ exit 101
             'gate_finished=1\nexit 0'
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class GateDispatchTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name).resolve()
+        self.repo = root / "checkout"
+        self.calls = root / "calls.jsonl"
+        bin_path = root / "bin"
+        bin_path.mkdir()
+        self.env = {
+            **os.environ,
+            "HOME": str(root / "home"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "PATH": f"{bin_path}:{os.environ['PATH']}",
+            "GATE_FIXTURE_CALLS": str(self.calls),
+        }
+        subprocess.run(["git", "init", "-q", "--template=", str(self.repo)], env=self.env, check=True)
+        (self.repo / "script").mkdir()
+        for name in ("gate.sh", "gate_support.py"):
+            shutil.copy2(Path(gate.__file__).with_name(name), self.repo / "script" / name)
+        (self.repo / "script/stage.sh").write_text(":\n")
+        (self.repo / "Cargo.toml").write_text('[workspace]\nmembers = ["crate"]\n')
+        (self.repo / "crate").mkdir()
+        (self.repo / "crate/Cargo.toml").write_text('[package]\nname = "fixture-crate"\n')
+        (self.repo / ".gitignore").write_text("target/\n.cortexkit/\n")
+        for args in (
+            ["config", "user.name", "Fixture"],
+            ["config", "user.email", "94532+ualtinok@users.noreply.github.com"],
+            ["add", "."], ["commit", "-qm", "fixture"],
+        ):
+            subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=True)
+
+        # Exercise the real lane orchestration without submitting build jobs,
+        # downloading NATS, or recursively starting the fixture suites.
+        stub = bin_path / "tool"
+        stub.write_text(f"#!{sys.executable}\n" + '''
+import json, os, sys
+from pathlib import Path
+
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+if tool.startswith("python"):
+    if not (args[:2] in (["script/gate_support.py", "tools"], ["-m", "unittest"])
+            or args[0].startswith("script/check-")):
+        os.execv(sys.executable, [sys.executable, *args])
+with open(os.environ["GATE_FIXTURE_CALLS"], "a") as log:
+    log.write(json.dumps([tool, *args]) + "\\n")
+if tool == "shellcheck":
+    print("version: 0.11.0")
+elif tool == "uname":
+    print("Linux")
+elif tool == "ck" and "--lane" in args:
+    lane = args[args.index("--lane") + 1]
+    print(f"BASAL_GATE_LANE_STARTED {lane}")
+    if lane == os.environ.get("GATE_FIXTURE_FAILED_LANE"):
+        print("fixture suite failed")
+        sys.exit(23)
+''')
+        stub.chmod(0o755)
+        for name in ("ck", "gitleaks", "python3.14", "rustfmt", "shellcheck", "uname"):
+            (bin_path / name).symlink_to(stub.name)
+
+    def run_gate(self, *args, failed_lane=""):
+        return subprocess.run(
+            ["bash", "script/gate.sh", "--base", "HEAD", *args], cwd=self.repo,
+            env={**self.env, "GATE_FIXTURE_FAILED_LANE": failed_lane}, text=True,
+            capture_output=True, timeout=30,
+        )
+
+    def recorded_calls(self):
+        return [json.loads(line) for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
+
+    def test_print_plan_is_read_only_and_lists_every_forced_lane(self):
+        result = self.run_gate("--print-plan", "--workspace", "--all-platforms", "--allow-unavailable")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("script/gate.sh --prepare-tools", result.stdout)
+        for lane in ("linux", "windows", "macos", "scripts"):
+            self.assertIn(f"bash script/gate.sh --lane {lane}", result.stdout)
+        self.assertIn("runon: linux,8c", result.stdout)
+        self.assertIn("script/gate.sh --clean-tools", result.stdout)
+        self.assertNotIn("Gate logs:", result.stdout)
+        self.assertEqual(self.recorded_calls(), [])
+
+    def test_dispatches_scripts_on_linux_without_cargo_packages_or_nats_inputs(self):
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.recorded_calls()
+        scripts = [call for call in calls if call[0] == "ck" and call[-1] == "scripts"]
+        self.assertEqual(len(scripts), 1, calls)
+        call = scripts[0]
+        self.assertEqual(call[call.index("--platform") + 1], "linux")
+        self.assertEqual(call[call.index("--vcpus") + 1], "2")
+        self.assertEqual(Path(call[call.index("--cwd") + 1]).name, "scripts")
+        self.assertEqual(call[call.index("--") + 1:], ["bash", "script/gate.sh", "--lane", "scripts"])
+        self.assertFalse(any(c[1:3] == ["script/gate_support.py", "tools"] and c[-1] == "scripts" for c in calls))
+        self.assertFalse(any(c[1:3] == ["-m", "unittest"] for c in calls))
+        self.assertIn("PASS scripts (", result.stdout)
+
+    def test_skip_scripts_does_not_dispatch_or_run_locally(self):
+        result = self.run_gate("--skip-lane", "scripts", "--skip-lane", "linux", "--skip-lane", "windows")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SKIP scripts: skipped by --skip-lane", result.stdout)
+        self.assertNotIn("PASS scripts (", result.stdout)
+        calls = self.recorded_calls()
+        self.assertFalse(any(c[0] == "ck" and "--lane" in c for c in calls))
+        self.assertFalse(any(c[1:3] == ["-m", "unittest"] for c in calls))
+
+    def test_print_plan_skips_scripts_when_deferred_to_ci(self):
+        result = self.run_gate("--print-plan", "--skip-lane", "scripts")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("# SKIP scripts: skipped by --skip-lane", result.stdout)
+        self.assertNotIn("bash script/gate.sh --lane scripts", result.stdout)
+        self.assertIn("bash script/gate.sh --lane linux", result.stdout)
+
+    def test_failed_scripts_lane_fails_gate_even_when_allowing_unavailable_runners(self):
+        result = self.run_gate("--allow-unavailable", failed_lane="scripts")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("FAIL scripts (exit 23,", result.stderr)
+        self.assertIn("fixture suite failed", result.stderr)
 
 
 if __name__ == "__main__":

@@ -139,8 +139,11 @@ remote_lane() {
         run shellcheck -x script/*.sh
         run /bin/sh -n script/stage.sh
         run python3 script/check-ckdev-names.py
-        run python3 script/check-local-paths.py
-        run python3 -m unittest script.tests.check_ckdev_names script.tests.check_local_paths script.tests.gate script.tests.flows_rig script.tests.stage_card script.tests.sign_worker script.tests.codemode_manifest -v
+        run python3 -m unittest -v \
+            script.tests.check_ckdev_names script.tests.check_local_paths.LocalPathChecks \
+            script.tests.check_tracked_ignored script.tests.check_file_size \
+            script.tests.gate script.tests.flows_rig script.tests.stage_card \
+            script.tests.sign_worker script.tests.codemode_manifest
         return
     fi
     check_toolchain
@@ -274,9 +277,18 @@ if [[ $print_plan == yes ]]; then
     echo 'script/gate.sh --prepare-tools'
     echo '# runon: linux,2c (metadata-only preflight, before build lanes)'
     echo 'cargo metadata --locked --format-version 1 > /dev/null'
-    for lane in linux windows macos; do
+    for lane in linux windows macos scripts; do
         if [[ $lane == macos && $macos == no && $all_platforms == no ]]; then
             echo '# SKIP macos: no macOS-specific paths changed (use --all-platforms to force)'
+            continue
+        fi
+        if [[ $skip_lanes == *" $lane "* ]]; then
+            echo "# SKIP $lane: skipped by --skip-lane; main's CI covers it"
+            continue
+        fi
+        if [[ $lane == scripts ]]; then
+            echo '# runon: linux,2c (Cargo-free script suites; parallel with platform lanes)'
+            echo 'bash script/gate.sh --lane scripts'
             continue
         fi
         target=$lane
@@ -284,8 +296,6 @@ if [[ $print_plan == yes ]]; then
         echo "# runon: $target (entry point runs the same commands as the head gate)"
         echo "bash script/gate.sh --lane $lane $selected"
     done
-    echo '# runon: linux,2c (Cargo-free script suites; parallel with platform lanes)'
-    echo 'bash script/gate.sh --lane scripts'
     echo '# Local cleanup; do not commit transient binary inputs:'
     echo 'script/gate.sh --clean-tools'
     echo '# SKIP native linux-arm64/trace and second Windows image: no MOTOR selector'
@@ -338,7 +348,14 @@ fast() {
     run shellcheck -x script/*.sh
     run /bin/sh -n script/stage.sh
     run "$python" script/check-ckdev-names.py
-    run "$python" -m unittest script.tests.check_ckdev_names script.tests.check_local_paths script.tests.check_tracked_ignored script.tests.check_file_size script.tests.gate -v
+    if [[ $(uname -s) == Darwin ]]; then
+        # Linux cannot exercise Apple's Bash 3.2, codesign or the Seatbelt report verifier.
+        run "$python" -m unittest -v \
+            script.tests.gate.GateTests.test_bash_3_2_uses_the_gate_verdict_for_an_unbound_variable \
+            script.tests.exit_traps.ScriptExitTrapTests.test_unbound_variables_fail_closed_under_bin_sh \
+            script.tests.stage_card.StagePackageChecks.test_signing_anew_drops_the_apps_info_plist_from_the_signature \
+            script.tests.sign_worker
+    fi
     run "$python" script/check-tracked-ignored.py
     run "$python" script/check-file-size.py
     run "$python" script/gate_support.py author "$base"
@@ -390,6 +407,7 @@ if [[ $macos == yes || $all_platforms == yes ]]; then
 else
     echo 'SKIP macos: no macOS-specific paths changed (use --all-platforms to force)' | tee "$logs/macos.log"
 fi
+lanes+=(scripts)
 echo 'SKIP linux-arm64 and native syscall trace: MOTOR has no architecture/image selector' | tee "$logs/linux-arm64.log"
 echo 'NOTE Windows uses the configured MOTOR image, not both GitHub hosted images' | tee "$logs/windows-images.log"
 # The operator can leave a lane to main's CI when its runner can't run it,
@@ -413,20 +431,27 @@ for lane in ${lanes[@]+"${lanes[@]}"}; do
     fi
 done
 for lane in ${lanes[@]+"${lanes[@]}"}; do
+    [[ $lane != scripts ]] || continue
     "$python" script/gate_support.py tools "$scratch/$lane" "$lane"
 done
 for lane in ${lanes[@]+"${lanes[@]}"}; do
     cpus=2
     [[ $lane != linux ]] || cpus=$linux_cpus
+    platform=$lane
+    packages=()
     # Separate checkouts avoid MOTOR's per-workspace single-job lock.
     # Package names come from Cargo manifests and are passed as argv, not shell code.
-    read -r -a packages <<< "$selected"
+    if [[ $lane == scripts ]]; then
+        platform=linux
+    else
+        read -r -a packages <<< "$selected"
+    fi
     (
         lane_started=$SECONDS
         set +e
         # A job refused after the default 30-minute queue wait loses its place,
         # so a rerun starts at the back of the queue again.
-        ck motor run --cwd "$scratch/$lane" --platform "$lane" --vcpus "$cpus" --timeout 7200 --queue-wait 14400 --secret-file "$scratch/$lane.secret" -- bash script/gate.sh --lane "$lane" ${packages[@]+"${packages[@]}"} &
+        ck motor run --cwd "$scratch/$lane" --platform "$platform" --vcpus "$cpus" --timeout 7200 --queue-wait 14400 --secret-file "$scratch/$lane.secret" -- bash script/gate.sh --lane "$lane" ${packages[@]+"${packages[@]}"} &
         motor_pid=$!
         trap 'kill "$motor_pid" 2>/dev/null || true; wait "$motor_pid" || true; exit 130' INT TERM
         wait "$motor_pid"
@@ -436,54 +461,42 @@ for lane in ${lanes[@]+"${lanes[@]}"}; do
     ) >"$logs/$lane.log" 2>&1 &
     pids+=("$!")
 done
-# Offline fixture suites can take over a minute; do not delay remote builds for them.
-lanes+=(scripts)
-(
-    lane_started=$SECONDS
-    set +e
-    "$python" -m unittest script.tests.flows_rig script.tests.stage_card script.tests.sign_worker script.tests.codemode_manifest -v &
-    suite_pid=$!
-    trap 'kill "$suite_pid" 2>/dev/null || true; wait "$suite_pid" || true; exit 130' INT TERM
-    wait "$suite_pid"
-    result=$?
-    echo "$((SECONDS - lane_started))" >"$logs/scripts.seconds"
-    exit "$result"
-) >"$logs/scripts.log" 2>&1 &
-pids+=("$!")
 # Invoked by the signal trap below rather than a direct command.
 # shellcheck disable=SC2329
 cancel_lanes() {
     trap - INT TERM
-    kill "${pids[@]}" 2>/dev/null || true
-    for pid in "${pids[@]}"; do wait "$pid" || true; done
+    kill ${pids[@]+"${pids[@]}"} 2>/dev/null || true
+    for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || true; done
     exit 130
 }
 trap 'cancel_lanes' INT TERM
-for ((index=0; index<${#lanes[@]}; index++)); do
+index=0
+for lane in ${lanes[@]+"${lanes[@]}"}; do
     if wait "${pids[$index]}"; then
-        read -r duration <"$logs/${lanes[$index]}.seconds"
-        echo "PASS ${lanes[$index]} (${duration}s lane duration)"
+        read -r duration <"$logs/$lane.seconds"
+        echo "PASS $lane (${duration}s lane duration)"
         outcomes+=(pass)
-        grep '^SKIP ' "$logs/${lanes[$index]}.log" || true
+        grep '^SKIP ' "$logs/$lane.log" || true
     else
         result=$?
         duration=unknown
-        if [[ -f $logs/${lanes[$index]}.seconds ]]; then read -r duration <"$logs/${lanes[$index]}.seconds"; fi
-        reason=$("$python" script/gate_support.py unavailable "$result" "$logs/${lanes[$index]}.log")
+        if [[ -f $logs/$lane.seconds ]]; then read -r duration <"$logs/$lane.seconds"; fi
+        reason=$("$python" script/gate_support.py unavailable "$result" "$logs/$lane.log")
         if [[ -n $reason ]]; then
-            echo "UNAVAILABLE ${lanes[$index]}: $reason (${duration}s lane duration)" | tee -a "$logs/${lanes[$index]}.log" >&2
+            echo "UNAVAILABLE $lane: $reason (${duration}s lane duration)" | tee -a "$logs/$lane.log" >&2
             outcomes+=(unavailable)
         else
-            echo "FAIL ${lanes[$index]} (exit $result, ${duration}s lane duration); log: $logs/${lanes[$index]}.log" >&2
+            echo "FAIL $lane (exit $result, ${duration}s lane duration); log: $logs/$lane.log" >&2
             # Include complete failure context, including transport refusals and compiler diagnostics.
-            cat "$logs/${lanes[$index]}.log" >&2
+            cat "$logs/$lane.log" >&2
             outcomes+=(fail)
         fi
     fi
+    index=$((index + 1))
 done
 echo "Gate finished in $((SECONDS - started))s; logs: $logs"
 if [[ $allow_unavailable == yes ]]; then
     echo 'NOTE --allow-unavailable: only runner-unavailable lanes may be deferred to CI on main'
 fi
 gate_finished=1
-exit "$("$python" script/gate_support.py result "$allow_unavailable" "${outcomes[@]}")"
+exit "$("$python" script/gate_support.py result "$allow_unavailable" ${outcomes[@]+"${outcomes[@]}"})"
