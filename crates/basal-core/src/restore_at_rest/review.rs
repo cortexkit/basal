@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use super::{Reminder, ReminderOutcome, Summary};
 use crate::{CoreError, Result};
 
+#[cfg(test)]
+pub(crate) mod candidates;
+
 const MAX_PAGE_ROWS: usize = 100;
 const MAX_PAGE_BYTES: usize = 64 * 1024;
 
