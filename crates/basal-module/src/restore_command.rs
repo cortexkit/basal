@@ -1,6 +1,7 @@
 //! Verifies inputs for a stopped restore without changing the original data.
 
 mod error;
+pub mod handoff;
 pub mod run;
 
 pub use error::{RestoreError, RestoreErrorKind};

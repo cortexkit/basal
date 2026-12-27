@@ -8,6 +8,9 @@ use cortexkit_restore::answer::{Answer, codes};
 pub enum RestoreErrorKind {
     RunUnknown,
     NoDestination,
+    FolderUnreadable,
+    OtherModule,
+    UpdateRequired,
 }
 
 /// A restore-command error safe to display or serialize as a refusal.
@@ -27,6 +30,9 @@ impl RestoreError {
         match self.0 {
             RestoreErrorKind::RunUnknown => codes::RUN_UNKNOWN,
             RestoreErrorKind::NoDestination => codes::NO_DESTINATION,
+            RestoreErrorKind::FolderUnreadable => codes::FOLDER_UNREADABLE,
+            RestoreErrorKind::OtherModule => codes::OTHER_MODULE,
+            RestoreErrorKind::UpdateRequired => codes::UPDATE_REQUIRED,
         }
     }
 
@@ -37,6 +43,12 @@ impl RestoreError {
             }
             RestoreErrorKind::NoDestination => {
                 "The restore service did not say where to put the copy. The original data is unchanged."
+            }
+            RestoreErrorKind::FolderUnreadable | RestoreErrorKind::OtherModule => {
+                "The copy could not be used. The original data is unchanged."
+            }
+            RestoreErrorKind::UpdateRequired => {
+                "This copy needs a newer version of the program. The original data is unchanged."
             }
         }
     }
