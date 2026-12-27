@@ -4,12 +4,7 @@ pub(super) async fn ongoing(rig: &Rig, agent: &Agent, tag: &str) -> Case {
     ongoing_for(rig, Some(agent), &agent.id, tag).await
 }
 
-pub(super) async fn ongoing_for(
-    rig: &Rig,
-    agent: Option<&Agent>,
-    owner: &str,
-    tag: &str,
-) -> Case {
+pub(super) async fn ongoing_for(rig: &Rig, agent: Option<&Agent>, owner: &str, tag: &str) -> Case {
     let mut case = Case::new("packages: Agent Coordination tracks an ongoing watch until it ends");
     let id = format!("rig-ongoing-{tag}");
     let package = Flow {
@@ -45,7 +40,9 @@ pub(super) async fn ongoing_for(
         rig.flow(agent, "instantiate", params).await
     } else {
         params["agent_id"] = json!(owner);
-        rig.client.basal_as_operator("flow.instantiate", params).await
+        rig.client
+            .basal_as_operator("flow.instantiate", params)
+            .await
     };
     if !case.check(
         "omitting the duration gives a new copy with a null end",
@@ -76,7 +73,9 @@ pub(super) async fn ongoing_for(
     let end = if let Some(agent) = agent {
         rig.flow(agent, "end", params).await
     } else {
-        rig.client.basal_as_operator("flow.instance.end", params).await
+        rig.client
+            .basal_as_operator("flow.instance.end", params)
+            .await
     };
     case.check(
         "the caller ends the watch",

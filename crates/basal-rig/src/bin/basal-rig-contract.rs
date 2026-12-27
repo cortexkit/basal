@@ -100,7 +100,11 @@ fn parse_args() -> Result<Args, String> {
     }
     let ongoing_agent = values
         .remove("--ongoing-agent")
-        .map(|id| id.into_os_string().into_string().map_err(|_| "invalid agent"))
+        .map(|id| {
+            id.into_os_string()
+                .into_string()
+                .map_err(|_| "invalid agent")
+        })
         .transpose()?;
     if ongoing_agent.is_some() && (packages || ongoing_agent.as_deref() == Some("")) {
         return Err("--ongoing-agent requires an agent and runs alone".into());
