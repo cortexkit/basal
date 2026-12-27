@@ -116,7 +116,7 @@ Use `flow` with an `action` and the fields for that action only:
 - `disable`: `flow_id`, optional `reason`.
 - `enable`: `flow_id`. Resumes your flow only if you disabled it yourself, not if the operator or runtime disabled it.
 - `list`: optional `flow_ids`. Lists only your flows, with state, approved version and last run.
-- `instantiate`: `template`, `params`, `expires_in`, optional `version` (defaults to the newest approved, not newest registered).
+- `instantiate`: `template`, `params`, optional `version` (defaults to the newest approved, not newest registered). Give `expires_in` for a dated template; omit it to start an `until_stopped` copy without an end or to edit an existing persona-managed copy.
 - `end`: `flow_id` of your template instance.
 
 Each action invokes the corresponding management operation below as the agent identified by the daemon's stamp. The operation retains its existing authority checks, including flow ownership. Do not pass `agent_id`, `author`, inline code, or a live dry-run mode. Success is `tool-result/v1`: a model-facing text summary and the complete operation JSON in `structuredContent`. Refusals retain the management operation's or upstream provider's typed code, message and detail.
@@ -135,13 +135,13 @@ An opaque top-level `call_key` deduplicates flow calls durably per carrier, boun
 
 ## flow.instantiate
 
-Creates or extends a bounded [template instance](templates.md) of an approved version, without raising an approval card. Agents act for themselves using their daemon-stamped identity. The attested operator and core must name the target `agent_id`. An explicit version may be held; its runs wait until the hold clears.
+Creates or updates a [template instance](templates.md) of an approved version, without raising an approval card. Agents act for themselves using their daemon-stamped identity. The attested operator and core must name the target `agent_id`. An explicit version may be held; its runs wait until the hold clears.
 
 `flow.instantiate` parameters:
 ```json
-{"template":"string","version?":"integer","params":"object","expires_in":"string","agent_id?":"string"}
+{"template":"string","version?":"integer","params":"object","expires_in?":"string","agent_id?":"string"}
 ```
-Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. An instance whose schedule fires once ends no earlier than [7 days after that time](templates.md#flowinstantiate). A shorter `expires_in` isn't refused: `expires_at` in the reply is the real end. `paused: true` is added while the instance is switched off, for example because a person paused it or uninstalled it before: it has its new end, but it runs only once it is switched on again. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
+Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds or `null` when there is no end) and `new`. Same-value calls reuse the id. A live finite copy keeps its end unless a successful repeat extends it. An instance whose schedule fires once ends no earlier than [7 days after that time](templates.md#flowinstantiate) if the signed limit allows it. `paused: true` is added while the instance is switched off. See the [lifetime outcomes](templates.md#flowinstantiate) for bounds, refusals and the Agent Coordination capability required to start a copy without end.
 
 If the template allows one copy per agent and Agent Coordination already keeps one for the calling agent, the call [sets that copy's values](templates.md#values-of-an-ensured-copy) instead of creating an instance. The reply then has `expires_at: null`. The `flow` tool's `list` text shows such a copy's values and says how to change them.
 

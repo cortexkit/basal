@@ -59,6 +59,7 @@ use basal_core::packages::{
     PackageRegistrar,
 };
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
+use basal_core::templates::InstanceLifetimeRequest;
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
 use basal_host::core_consent::{
@@ -957,6 +958,14 @@ impl Module {
         fn empty_object() -> Value {
             json!({})
         }
+        fn given_duration<'de, D: serde::Deserializer<'de>>(
+            decoder: D,
+        ) -> Result<Option<String>, D::Error> {
+            // Only a missing key uses the default. A present null is not a duration.
+            String::deserialize(decoder)
+                .map(Some)
+                .map_err(|error| serde::de::Error::custom(format!("expires_in: {error}")))
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -964,7 +973,8 @@ impl Module {
             version: Option<u32>,
             #[serde(default = "empty_object")]
             params: Value,
-            expires_in: String,
+            #[serde(default, deserialize_with = "given_duration")]
+            expires_in: Option<String>,
             #[serde(default)]
             agent_id: Option<String>,
         }
@@ -989,13 +999,23 @@ impl Module {
         };
         self.refuse_waiting(agent)?;
         self.refuse_moving(agent)?;
+        let lifetime = match p.expires_in.as_deref() {
+            Some(duration) => InstanceLifetimeRequest::Dated(duration),
+            None => InstanceLifetimeRequest::Omitted {
+                without_end_capability: basal_host::core_host::core_provides(
+                    self.flow_transport.as_ref(),
+                    "flow-instances-without-end/v1",
+                )
+                .ok(),
+            },
+        };
         self.rt
-            .instantiate_selected(
+            .instantiate_selected_with_lifetime(
                 &p.template,
                 p.version,
                 agent,
                 &p.params,
-                &p.expires_in,
+                lifetime,
                 maker,
             )
             .map_err(|e| self.template_error(e))
@@ -4317,7 +4337,7 @@ mod instance_read_projection_tests {
     }
 
     #[test]
-    fn ongoing_copy_can_be_previewed_but_the_handler_still_requires_a_duration() {
+    fn ongoing_copy_can_be_previewed_without_exposing_the_storage_bound() {
         let (module, dir) = fixture("instance-preview-projection");
         let reply = module
             .handle(
@@ -4329,18 +4349,6 @@ mod instance_read_projection_tests {
         assert_eq!(reply["flow_id"], "ongoing");
         assert_no_bound(&reply);
 
-        let error = module
-            .handle(
-                &Caller::Operator,
-                "flow.instantiate",
-                json!({"template":"ongoing-watch","agent_id":"SYNAPSE","params":{"note":"test"}}),
-            )
-            .unwrap_err();
-        assert_eq!(error.code, "invalid_params");
-        assert!(
-            error.message.contains("missing field `expires_in`"),
-            "{error}"
-        );
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }

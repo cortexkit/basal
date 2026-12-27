@@ -5,7 +5,7 @@ use super::FlowListText;
 const HASH: &str = "c9731d419ce0771c0123456789abcdef0123456789abcdef0123456789abcdef0123";
 
 fn summary(action: &str, result: &Value) -> String {
-    super::summary(action, result, &FlowListText::default())
+    super::summary(action, result, &FlowListText::default(), false)
 }
 
 fn captured_run(id: usize, module: &str, op: &str) -> Value {
@@ -303,19 +303,26 @@ fn a_copy_that_its_persona_brings_shows_its_values_and_how_to_change_them() {
     };
     let result = json!({"flows":[{"flow_id":"check-in-1","state":"enabled","approved_version":4,"last_run":null}]});
     assert_eq!(
-        super::summary("list", &result, &text),
-        "check-in-1: enabled; approved version 4; template check-in with params {\"at\":\"0 9 * * 1-5\"}; last run none. To change its params, such as its time, instantiate template check-in with the new ones; a param you leave out gets its default, and expires_in is still required but has no effect on it"
+        super::summary("list", &result, &text, false),
+        "check-in-1: enabled; approved version 4; template check-in with params {\"at\":\"0 9 * * 1-5\"}; last run none. To change its params, such as its time, instantiate template check-in with the new ones and omit expires_in; a param you leave out gets its default"
     );
 
     let mut set = json!({"flow_id":"check-in-1","template":"check-in","version":4,"new":false,
         "params":{"at":"30 7 * * 6","zone":"UTC"},"expires_at":null,"next_fire_at_ms":0});
     let line = "Your copy check-in-1 of check-in v4 now has params {\"at\":\"30 7 * * 6\",\"zone\":\"UTC\"}; it came with your persona or an ability and has no end";
     assert_eq!(
-        summary("instantiate", &set),
+        super::summary("instantiate", &set, &FlowListText::default(), true),
         format!("{line}; next run 1970-01-01T00:00:00Z.")
     );
     set["next_fire_at_ms"] = Value::Null;
-    assert_eq!(summary("instantiate", &set), format!("{line}."));
+    assert_eq!(
+        super::summary("instantiate", &set, &FlowListText::default(), true),
+        format!("{line}.")
+    );
+    assert_eq!(
+        summary("instantiate", &set),
+        "Instance check-in-1 kept from check-in v4; runs until stopped."
+    );
 }
 
 #[test]
@@ -361,7 +368,7 @@ fn list_says_why_a_flow_that_came_with_a_move_waits() {
     let list = |reason: &str| {
         let result = json!({"flows":[{"flow_id":"watch","state":"unapproved","approved_version":null,"last_run":null,
             "disabled":{"by":"owner","reason":reason,"at":1}}]});
-        super::summary("list", &result, &text)
+        super::summary("list", &result, &text, false)
     };
     let line = list("too loud");
     assert!(!line.contains("moved"), "the person's own stop: {line}");

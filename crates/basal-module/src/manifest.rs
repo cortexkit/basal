@@ -310,6 +310,8 @@ pub fn manifest() -> ModuleManifest {
                 // The same for templates whose path or repo setting lists
                 // `$projects`: they require `cap/basal.projects@1`.
                 "cap-basal-projects/v1".into(),
+                // Templates that allow copies without an end require `cap/basal.ongoing@1`.
+                "cap-basal-ongoing/v1".into(),
                 // Codemode asks the plugins that check a session's tool calls
                 // for the calls of its programs, too. Core offers a checked
                 // tool in programs only to a build that declares this.
@@ -391,7 +393,7 @@ fn lifecycle_body_schema(name: &str) -> serde_json::Value {
         "template":{"type":"string"},
         "version":{"type":"integer"},
         "agent_id":{"type":"string"},
-        "expires_at":{"type":"integer"},
+        "expires_at":{"type":["integer","null"]},
         "seq":{"type":"integer"},
         "next_fire_at_ms":{"type":["integer","null"]},
         "fire_is_due":{"type":"boolean"}
@@ -399,6 +401,7 @@ fn lifecycle_body_schema(name: &str) -> serde_json::Value {
     let mut schema = json!({"type":"object","properties":properties});
     if name == "flow_instance_expired" {
         required.push("params");
+        schema["properties"]["expires_at"] = json!({"type":"integer"});
         schema["properties"]["params"] = json!({"type":"object"});
     }
     schema["required"] = json!(required);

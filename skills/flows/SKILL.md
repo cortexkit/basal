@@ -26,7 +26,7 @@ instantiating an approved template needs no approval card.
 | `list` | `flow_ids?` | Lists your flows and their state, approved and pending versions, and last run. |
 | `disable` | `flow_id`, `reason?` | Stops a flow. |
 | `enable` | `flow_id` | Resumes a flow you disabled, subject to any other disables. |
-| `instantiate` | `template`, `version?`, `params`, `expires_in` (e.g. `"7d"`) | Creates your instance of an approved template. Omit `version` to use the newest approved version. No card. |
+| `instantiate` | `template`, `version?`, `params`, `expires_in?` (e.g. `"7d"`) | Creates your instance of an approved template. Omit `version` to use the newest approved version. Give `expires_in` for a dated template; omit it for a new `until_stopped` copy without an end or to edit a persona-managed copy. No card. |
 | `end` | `flow_id` | Ends your template instance. |
 
 Use `flow(action="events")` to list every module's declared events. Check the
@@ -193,10 +193,13 @@ spends runs and lags; an event run starts when it happens.
 
 A template is a flow package with bounded parameters. The operator approves
 each template version once; any agent can then `instantiate` it with its own
-values, with no card. Each instance runs as its creator, has an expiry
-(`expires_in`, up to the template's lifetime cap), and has an id tied to the
-template, agent and validated values. Instantiating again with the same values
-returns the same id; it can extend the expiry or select a newer approved version.
+values, with no card. Each instance runs as its creator and has an id tied to
+the template, agent and validated values. Use `expires_in` up to the lifetime cap
+for a dated template. If the approved template says **Until stopped**, omit
+`expires_in` to start without an end (requires up-to-date Agent Coordination),
+or give a duration to start with a deadline. An omitted duration never removes
+a live copy's deadline. End a copy without a deadline before restarting it with
+one. Instantiating again with the same values returns the same id.
 A template that allows one copy per agent works differently if your persona or an
 ability already brought that copy, like the daily check-in: instantiating it with
 other values, such as another time, changes your copy.

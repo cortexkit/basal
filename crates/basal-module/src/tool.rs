@@ -425,7 +425,7 @@ mod pin_tests {
     fn a_changed_description_or_schema_needs_a_higher_version() {
         const RECORDED: [(&str, &str, &str); 2] = [
             ("codemode", "1.1.0", "213dbec4546ed925"),
-            ("flow", "1.0.0", "39ba5aa5e5680adf"),
+            ("flow", "1.1.0", "8214efbf48b9411d"),
         ];
         let current: Vec<_> = catalog_tools()
             .into_iter()
