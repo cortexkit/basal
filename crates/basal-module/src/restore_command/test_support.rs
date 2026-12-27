@@ -261,7 +261,15 @@ pub(super) fn snapshot(root: &Path) -> Tree {
             TreeEntry::Directory
         } else {
             assert!(metadata.is_file());
-            TreeEntry::File(Sha256::digest(fs::read(path).unwrap()).into())
+            // Windows denies even a read at EOF through a second handle while
+            // the restore lock is held. An empty file's length already tells us
+            // its exact contents. Still compare its path, type and digest.
+            let digest = if metadata.len() == 0 {
+                Sha256::digest([])
+            } else {
+                Sha256::digest(fs::read(path).unwrap_or_else(|e| panic!("read {path:?}: {e}")))
+            };
+            TreeEntry::File(digest.into())
         };
         tree.insert(path.strip_prefix(root).unwrap().to_owned(), entry);
     }

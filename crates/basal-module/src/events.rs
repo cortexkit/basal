@@ -2012,6 +2012,7 @@ pub(crate) mod tests {
     impl ReconnectServer {
         /// Starts a plain server: a free port on first start, the same port
         /// afterwards.
+        #[cfg(unix)]
         async fn start(dir: std::path::PathBuf, port: Option<String>) -> Self {
             Self::with_jetstream(dir, port, false).await
         }
@@ -2081,6 +2082,7 @@ pub(crate) mod tests {
         ports["nats"][0].as_str().map(str::to_owned)
     }
 
+    #[cfg(unix)]
     static RECONNECT_DIR_NEXT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 

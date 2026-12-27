@@ -126,6 +126,27 @@ fn here_before_plan_rejects_runs_and_other_kinds_before_resolving_store() {
 }
 
 #[test]
+fn snapshot_checks_the_empty_lock_and_detects_changed_contents() {
+    use crate::restore_command::test_support::TreeEntry;
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("basal");
+    let lock = Path::new(".basal.restore.lock");
+    let guard = RestoreLock::acquire(&data).unwrap();
+    let locked = snapshot(root.path());
+    assert_eq!(locked[lock], TreeEntry::File(Sha256::digest([]).into()));
+    drop(guard);
+    assert_eq!(snapshot(root.path()), locked);
+    fs::write(root.path().join(lock), b"changed").unwrap();
+    let changed = snapshot(root.path());
+    assert_ne!(changed, locked);
+    assert_eq!(
+        changed[lock],
+        TreeEntry::File(Sha256::digest(b"changed").into())
+    );
+}
+
+#[test]
 fn here_before_plan_uses_only_the_sibling_data_lock_even_without_data() {
     let root = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir_in(root.path()).unwrap();
