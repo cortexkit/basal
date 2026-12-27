@@ -121,6 +121,33 @@ fn with_last_line(problem: String, line: &str) -> String {
     format!("{problem} (its last message: {line})")
 }
 
+/// A pipe can close just before the OS reports the exit. Look briefly within
+/// the original launch budget, before cleanup can replace the actual status
+/// with the parent's kill code.
+fn startup_failure(problem: String, child: &mut Child, deadline: Instant) -> String {
+    let until = deadline.min(Instant::now() + Duration::from_millis(100));
+    loop {
+        match try_wait(child) {
+            Ok(Some(status)) => return format!("{problem} ({})", startup_status(status)),
+            Err(error) => return format!("{problem} (cannot read exit status: {error})"),
+            Ok(None) => {}
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return problem;
+        }
+        thread::sleep(left.min(Duration::from_millis(5)));
+    }
+}
+
+fn startup_status(status: ExitStatus) -> String {
+    #[cfg(windows)]
+    if let Some(code) = status.code() {
+        return format!("exit status: 0x{:08X}", code as u32);
+    }
+    status.to_string()
+}
+
 type Incoming = Result<WorkerMessage, ChannelError>;
 
 trait FrameSender: Send {
@@ -332,6 +359,10 @@ impl WorkerProcess {
         let welcome = match greet() {
             Ok(welcome) => welcome,
             Err(problem) => {
+                let problem = match guard.0.as_mut() {
+                    Some(child) => startup_failure(problem, child, deadline),
+                    None => problem,
+                };
                 // Ends the worker, and its stderr with it.
                 drop(guard);
                 let line = last_line.recv_timeout(LAST_LINE_WAIT).unwrap_or_default();
@@ -648,6 +679,16 @@ impl Drop for WorkerProcess {
 #[cfg(test)]
 mod buffer_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_startup_status_preserves_the_full_exit_code() {
+        use std::os::windows::process::ExitStatusExt;
+        assert_eq!(
+            startup_status(ExitStatus::from_raw(0xC000_0142)),
+            "exit status: 0xC0000142"
+        );
+    }
 
     #[test]
     fn incoming_frames_have_bounded_capacity() {
