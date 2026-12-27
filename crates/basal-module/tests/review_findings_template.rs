@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/review-findings/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/review-findings/flow.js");
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const OWNER: &str = "agent_47120287c700722b";
 const REPO: &str = "example/project";
 const COMMENT: &str = "github_pr_review_comment_created";
@@ -280,7 +280,7 @@ fn manifest_has_one_bounded_parameter_and_self_only_event_grants() {
     );
     assert_eq!(
         m["template"],
-        json!({"max_per_agent":100,"max_lifetime":"365d"})
+        json!({"max_per_agent":100,"max_lifetime":"until_stopped"})
     );
     assert_eq!(m["sinks"], json!([{"agent":"$self","digest_max":"wake"}]));
     assert_eq!(

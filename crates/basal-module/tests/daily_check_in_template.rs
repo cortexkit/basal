@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/daily-check-in/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/daily-check-in/flow.js");
+const VERSION: u32 = 5;
 const SAMPLE: &str =
     include_str!("../../../test-vectors/board-reports-check-in-v1/reports-check-in.json");
 const SAMPLE_SHA256: &str = "6ffd6ac7960f45f08d10326af2b754f4287caabcf278e62269e8cee543d76f17";
@@ -220,11 +221,11 @@ impl Test {
             )
             .unwrap();
         assert_eq!(package["package"], "daily-check-in");
-        assert_eq!(package["version"], 4);
+        assert_eq!(package["version"], VERSION);
         assert_eq!(package["new"], true);
         f.module
             .rt
-            .approve_package_fixture("daily-check-in", 4)
+            .approve_package_fixture("daily-check-in", VERSION)
             .unwrap();
         let instance =
             basal_core::schedule::spec::with_system_zone_for_test(Some("Europe/Berlin"), || {
@@ -232,7 +233,7 @@ impl Test {
                     .handle(
                         &common::agent(OWNER),
                         "flow.instantiate",
-                        json!({"template":"daily-check-in","version":4,"expires_in":"365d"}),
+                        json!({"template":"daily-check-in","version":VERSION,"expires_in":"365d"}),
                     )
                     .unwrap()
             });
@@ -291,7 +292,7 @@ fn a_check_in_from_a_persona_shows_when_it_comes() {
             .handle(
                 &Caller::Core,
                 "flow.instance.ensure",
-                json!({"package":"daily-check-in","version":4,"agent_id":OTHER,"generation":1}),
+                json!({"package":"daily-check-in","version":VERSION,"agent_id":OTHER,"generation":1}),
             )
             .unwrap()
     });
@@ -342,7 +343,7 @@ fn a_fonso_moves_the_check_in_that_its_persona_brings() {
         handle(
             &Caller::Core,
             "flow.instance.ensure",
-            json!({"package":"daily-check-in","version":4,"agent_id":OTHER,"generation":generation}),
+            json!({"package":"daily-check-in","version":VERSION,"agent_id":OTHER,"generation":generation}),
         )
     };
     let copy = ensure(1);
