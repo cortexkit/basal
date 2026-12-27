@@ -1430,14 +1430,24 @@ pub(crate) fn creation_source_incarnation(
         rusqlite::params![flow, creation_source_key(flow)],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if let Some((bound, source)) = binding.as_deref().and_then(|value| value.split_once(':'))
-        && bound.parse::<i64>().ok() == Some(incarnation)
-        && let Ok(source) = source.parse::<i64>()
-        && (1..=incarnation).contains(&source)
-    {
-        return Ok(source);
+    let Some(binding) = binding else {
+        return Ok(incarnation);
+    };
+    // The source number identifies the setup run as `created:<source>`.
+    // Ignore a binding for another lifetime, but never guess a damaged one:
+    // using the local number instead could run setup twice.
+    let damaged = || crate::CoreError::Corrupt("invalid creation trigger binding".into());
+    let (bound, source) = binding.split_once(':').ok_or_else(damaged)?;
+    let bound = bound.parse::<i64>().map_err(|_| damaged())?;
+    let source = source.parse::<i64>().map_err(|_| damaged())?;
+    if !(1..=bound).contains(&source) {
+        return Err(damaged());
     }
-    Ok(incarnation)
+    Ok(if bound == incarnation {
+        source
+    } else {
+        incarnation
+    })
 }
 
 /// The live instances that are switched on although their creation run is noted

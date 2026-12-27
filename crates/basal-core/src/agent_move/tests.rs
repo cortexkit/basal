@@ -604,6 +604,17 @@ fn a_moved_creation_marker_names_the_receivers_incarnation_after_its_floor() {
     )
     .unwrap();
     check_export(3);
+    for bad in ["3", "3:0", "3:4", "3:not-a-number", "bad:1"] {
+        conn.execute(
+            "UPDATE meta SET value=?1 WHERE key=?2",
+            params![bad, crate::templates::creation_source_key(flow)],
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::templates::creation_source_incarnation(&conn, flow),
+            Err(crate::CoreError::Corrupt(_))
+        ));
+    }
 }
 
 #[test]
