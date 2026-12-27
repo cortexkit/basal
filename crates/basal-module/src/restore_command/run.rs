@@ -5,12 +5,14 @@ use std::fmt;
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use cortexkit_restore::call::{Call, CallKind};
 use cortexkit_restore::manifest::How;
 use cortexkit_restore::run::{Phase, RestoreRunReply};
 use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use serde_json::Value;
+use subc_client_rs::consumer::{ConsumerOptions, SubcConsumer};
 
 use super::{RestoreError, RestoreErrorKind};
 
@@ -18,8 +20,10 @@ const MODULE: &str = "basal";
 const STORE_FILE: &str = "store.db";
 
 /// A checked snapshot of the service step. It does not authorize replacing any data.
+#[derive(PartialEq, Eq)]
 pub struct CheckedStep {
     run_id: String,
+    plan_sha256: String,
     phase: Phase,
     data_folder: PathBuf,
     handoff_folder: Option<PathBuf>,
@@ -69,14 +73,53 @@ impl fmt::Debug for CheckedStep {
     }
 }
 
+/// Read from the same user's local service even when Automations is stopped.
+/// A lost connection, an older service and a missing run all refuse the step.
+pub async fn current_step(call: &Call) -> Result<CheckedStep, RestoreError> {
+    let run = requested_run(call)?;
+    let timeout = Duration::from_secs(5);
+    let reply = tokio::time::timeout(timeout, async {
+        let client = SubcConsumer::connect_default_local(ConsumerOptions::default())
+            .await
+            .map_err(|_| run_unknown())?;
+        client
+            .restore_run(run, timeout)
+            .await
+            .map_err(|_| run_unknown())
+    })
+    .await
+    .map_err(|_| run_unknown())??;
+    check_step(call, reply)
+}
+
+impl CheckedStep {
+    /// Recheck after locking the destination and before using a staged pair.
+    /// Even the same run and folders must not carry a different backup plan.
+    pub async fn recheck(&self, call: &Call) -> Result<(), RestoreError> {
+        self.require_same(&current_step(call).await?)
+    }
+
+    fn require_same(&self, fresh: &Self) -> Result<(), RestoreError> {
+        if self != fresh {
+            return Err(run_unknown());
+        }
+        Ok(())
+    }
+}
+
+fn requested_run(call: &Call) -> Result<&str, RestoreError> {
+    let run_id = call.run.as_deref().ok_or_else(run_unknown)?;
+    // Call's fields are public; use the shared parser even for hand-built calls.
+    Call::parse(["--here", "--run", run_id]).map_err(|_| run_unknown())?;
+    Ok(run_id)
+}
+
 /// Checks a fresh reply from the trusted service. The adapter obtains the reply
 /// for the call's run; the reply has no issue time that can be checked here.
 /// Ancestor resolution must stay stable until staging returns. These checks are
 /// a filesystem snapshot, not a lock or a substitute for rechecking before placement.
 pub fn check_step(call: &Call, response: Value) -> Result<CheckedStep, RestoreError> {
-    let run_id = call.run.as_deref().ok_or_else(run_unknown)?;
-    // Call's fields are public; use the shared parser even for hand-built calls.
-    Call::parse(["--here", "--run", run_id]).map_err(|_| run_unknown())?;
+    let run_id = requested_run(call)?;
     let phase = match call.kind {
         CallKind::Here => Phase::Here,
         CallKind::Check { .. } => Phase::Check,
@@ -134,6 +177,7 @@ pub fn check_step(call: &Call, response: Value) -> Result<CheckedStep, RestoreEr
 
     Ok(CheckedStep {
         run_id: reply.run.clone(),
+        plan_sha256: reply.plan_sha256.clone().ok_or_else(run_unknown)?,
         phase: step.phase,
         data_folder,
         handoff_folder: step.folder.clone(),

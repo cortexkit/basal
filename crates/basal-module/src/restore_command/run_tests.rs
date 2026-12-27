@@ -11,6 +11,30 @@ use crate::restore_command::test_support::{RUN_ID, RunFixture, run_call, sign_pl
 const PHASES: [Phase; 4] = [Phase::Here, Phase::Check, Phase::Place, Phase::Undo];
 
 #[test]
+fn recheck_binds_the_original_plan_destination_confirmation_and_copy() {
+    let fixture = RunFixture::new(Phase::Place);
+    let checked = |reply| check_step(&fixture.call, reply).unwrap();
+    let first = checked(fixture.reply.clone());
+    first.require_same(&checked(fixture.reply.clone())).unwrap();
+
+    let mut plan = fixture.reply.clone();
+    plan["plan"]["backup"]["manifest_id"] = json!("another-backup");
+    sign_plan(&mut plan);
+    let mut destination = fixture.reply.clone();
+    destination["step"]["storage"] = storage_at(fixture.root.path().join("other/store.db"));
+    let mut confirmation = fixture.reply.clone();
+    confirmation["confirmed_at_ms"] = json!(43);
+    let mut copy = fixture.reply.clone();
+    copy["step"]["document_sha256"] = json!("a".repeat(64));
+
+    // Each answer authorizes a step on its own, but not the one already staged.
+    for changed in [plan, destination, confirmation, copy] {
+        let error = first.require_same(&checked(changed)).unwrap_err();
+        assert_eq!(error.kind(), RestoreErrorKind::RunUnknown);
+    }
+}
+
+#[test]
 fn checked_step_requires_each_actions_fields() {
     for phase in PHASES {
         let fixture = RunFixture::new(phase);
