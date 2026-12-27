@@ -257,3 +257,391 @@ fn redacts_candidate_debug_and_bound_summary_decode_error() {
         CoreError::Corrupt(format!("{MARKER_KEY}: invalid record")),
     );
 }
+
+const SCRIPT: &str = "return 1;";
+const MANIFEST: &str = "{}";
+
+fn approve_own(tx: &Transaction<'_>, flow: &str) -> Result<()> {
+    let hash = crate::ids::code_hash(SCRIPT, MANIFEST);
+    tx.execute(
+        "INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,
+                              approval_ref,install_id)
+         VALUES (?1,2,?2,?3,?4,'author-a','approved',1,'approved',?1)",
+        params![flow, hash.as_slice(), MANIFEST, SCRIPT],
+    )?;
+    Ok(())
+}
+
+fn approve_package(tx: &Transaction<'_>) -> Result<()> {
+    let hash = crate::ids::code_hash(SCRIPT, MANIFEST);
+    tx.execute(
+        "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+         VALUES ('flow',2,?1,?2,?3,1)",
+        params![SCRIPT, MANIFEST, hash.as_slice()],
+    )?;
+    tx.execute_batch(
+        "INSERT INTO package_approvals(package,version,code_hash,state,install_id)
+         SELECT package,version,code_hash,'approved','package-pin' FROM package_versions
+         WHERE package='flow' AND version=2;
+         INSERT INTO instance_install_ids VALUES ('flow',2,'instance-pin');",
+    )?;
+    Ok(())
+}
+
+fn standing_fixture(kind: &str, approve: impl FnOnce(&Transaction<'_>) -> Result<()>) -> Fixture {
+    let fixture = Fixture::new("candidate-standing");
+    fixture
+        .store()
+        .write(|tx| {
+            add_flow(tx, "flow", kind, None, false);
+            approve(tx)
+        })
+        .unwrap();
+    prepare(fixture.store(), INPUTS).unwrap();
+    fixture
+}
+
+fn eligibility_cases(store: &Store, cases: &[(&str, bool)]) {
+    for (sql, eligible) in cases {
+        store
+            .write(|tx| {
+                tx.execute_batch("SAVEPOINT eligibility_case")?;
+                tx.execute_batch(sql)?;
+                let snapshot = read(tx)?.unwrap();
+                assert_eq!(snapshot.rows.len(), 1);
+                assert_eq!(snapshot.rows[0].locally_eligible, *eligible, "{sql}");
+                tx.execute_batch("ROLLBACK TO eligibility_case; RELEASE eligibility_case")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn own_approval_requires_pinned_identity_and_unchanged_payload() {
+    let fixture = standing_fixture("own", |tx| approve_own(tx, "flow"));
+    let store = fixture.store();
+    eligibility_cases(
+        store,
+        &[
+            ("", true),
+            ("UPDATE flows SET approved_version=NULL", false),
+            ("DELETE FROM installs", false),
+            ("UPDATE installs SET install_id=NULL", false),
+            ("UPDATE installs SET revoked_at=1", false),
+            (
+                "INSERT INTO revoked_install_ids(install_id) VALUES ('flow')",
+                false,
+            ),
+            ("UPDATE installs SET script='return 2;'", false),
+            ("UPDATE installs SET manifest='{} '", false),
+            ("UPDATE installs SET install_id='replacement'", true),
+            ("UPDATE installs SET version=3", false),
+            (
+                "UPDATE installs SET version=3; UPDATE flows SET approved_version=3",
+                true,
+            ),
+        ],
+    );
+
+    // Both serving reads select the flow's approved version. Exercise the
+    // mismatch guards separately with facts from a valid stored approval.
+    let mut snapshot = read_snapshot(store).unwrap().unwrap();
+    let facts = &mut snapshot.rows[0].standing;
+    facts.approval.as_mut().unwrap().version = 3;
+    assert!(!facts.allows(Some(2), false));
+    facts.approval.as_mut().unwrap().version = 2;
+    facts.approval.as_mut().unwrap().hash = [0; 32];
+    facts.approval.as_mut().unwrap().payload_hash = [0; 32];
+    assert!(!facts.allows(Some(2), false));
+}
+
+#[test]
+fn registered_package_requires_both_install_ids_and_the_pinned_registration() {
+    let fixture = standing_fixture("packaged", approve_package);
+    eligibility_cases(
+        fixture.store(),
+        &[
+            ("", true),
+            ("DELETE FROM package_approvals", false),
+            ("UPDATE package_approvals SET state='pending'", false),
+            ("UPDATE package_approvals SET state='revoked'", false),
+            ("UPDATE package_approvals SET catalog_held=1", false),
+            ("UPDATE package_approvals SET install_id=NULL", false),
+            ("INSERT INTO revoked_install_ids(install_id) VALUES ('package-pin')", false),
+            ("INSERT INTO revoked_install_ids(install_id) VALUES ('instance-pin')", false),
+            ("UPDATE instance_install_ids SET version=3", false),
+            ("UPDATE package_approvals SET code_hash=zeroblob(32)", false),
+            // Bypass the immutable registry only inside the rolled-back test case.
+            (
+                "DROP TRIGGER package_versions_no_update;
+                 UPDATE package_versions SET code_hash=zeroblob(32)",
+                false,
+            ),
+            (
+                "DROP TRIGGER package_versions_no_update;
+                 UPDATE package_versions SET script='return 3;'",
+                false,
+            ),
+            (
+                "DROP TRIGGER package_versions_no_update;
+                 UPDATE package_versions SET manifest='{} '",
+                false,
+            ),
+            ("UPDATE flows SET owner=NULL", true),
+            (
+                "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+                 VALUES ('flow',3,'return 3;','{}',zeroblob(32),2)",
+                true,
+            ),
+        ],
+    );
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO instance_revocations(flow_id,version,reason,revoked_at)
+                 VALUES ('flow',2,'test',1)",
+            )?;
+            let snapshot = read(tx)?.unwrap();
+            let row = &snapshot.rows[0];
+            assert!(row.standing.current.is_some());
+            assert!(row.standing.approval.is_none());
+            assert!(!row.locally_eligible);
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn install_catalog(tx: &Transaction<'_>, manifest: &str) -> Result<()> {
+    let hash = crate::ids::code_hash(SCRIPT, manifest);
+    tx.execute(
+        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,
+                                      state_epoch,op_kinds,generation,installed)
+         VALUES ('flow',2,'item-flow','inc',?1,?2,?3,1,'[]',0,1)",
+        params![hash.as_slice(), SCRIPT, manifest],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn refuses_agreeing_hashes_when_current_and_payload_have_different_sources() {
+    let fixture = standing_fixture("catalog", |tx| {
+        approve_package(tx)?;
+        install_catalog(tx, MANIFEST)?;
+        tx.execute_batch(
+            "UPDATE catalog_copies SET serving_install_id='copy-pin',approved_via='catalog_install'",
+        )?;
+        Ok(())
+    });
+    let snapshot = read_snapshot(fixture.store()).unwrap().unwrap();
+    let row = &snapshot.rows[0];
+    let current = row.standing.current.as_ref().unwrap();
+    let approval = row.standing.approval.as_ref().unwrap();
+    assert_eq!(current.source, crate::standing::Source::CatalogCopy);
+    assert_eq!(approval.source, crate::standing::Source::Package);
+    assert_eq!(current.hash, approval.hash);
+    assert!(!row.locally_eligible);
+}
+
+#[test]
+fn template_version_must_match_and_can_be_replaced_consistently() {
+    let fixture = standing_fixture("template", approve_package);
+    eligibility_cases(
+        fixture.store(),
+        &[
+            ("", true),
+            ("UPDATE template_instances SET current_version=NULL", false),
+            ("UPDATE template_instances SET current_version=1", false),
+            (
+                "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+                 SELECT package,3,script,manifest,code_hash,registered_at FROM package_versions;
+                 INSERT INTO package_approvals(package,version,code_hash,state,install_id)
+                 SELECT package,version,code_hash,'approved','new-package-pin'
+                 FROM package_versions WHERE version=3;
+                 INSERT INTO instance_install_ids VALUES ('flow',3,'new-instance-pin');
+                 UPDATE flows SET approved_version=3;
+                 UPDATE template_instances SET current_version=3;",
+                true,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn resolves_owner_only_from_the_flow_or_a_single_version_author() {
+    let fixture = standing_fixture("own", |tx| approve_own(tx, "flow"));
+    let store = fixture.store();
+    let owner = |sql| {
+        store
+            .write(|tx| {
+                tx.execute_batch("SAVEPOINT owner_case")?;
+                tx.execute_batch(sql)?;
+                let mut snapshot = read(tx)?.unwrap();
+                let row = snapshot.rows.pop().unwrap();
+                tx.execute_batch("ROLLBACK TO owner_case; RELEASE owner_case")?;
+                Ok(row)
+            })
+            .unwrap()
+    };
+    let explicit = owner("");
+    assert!(matches!(explicit.standing.owner, standing::Owner::Agent(id) if id == "agent-a"));
+    let inferred = owner("UPDATE flows SET owner=NULL");
+    assert!(inferred.locally_eligible);
+    assert!(matches!(inferred.standing.owner, standing::Owner::Agent(id) if id == "author-a"));
+    let conflicting = owner(
+        "UPDATE flows SET owner=NULL;
+         INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+         VALUES ('flow',1,zeroblob(32),'{}','return 2;','author-b','validated',0)",
+    );
+    assert!(!conflicting.locally_eligible);
+    assert!(matches!(
+        conflicting.standing.owner,
+        standing::Owner::Indeterminate
+    ));
+    let empty = owner("UPDATE flows SET owner=''");
+    assert!(!empty.locally_eligible);
+    assert!(matches!(
+        empty.standing.owner,
+        standing::Owner::Indeterminate
+    ));
+
+    let ownerless = standing_fixture("packaged", |tx| {
+        approve_package(tx)?;
+        tx.execute_batch("UPDATE flows SET owner=NULL")?;
+        Ok(())
+    });
+    let snapshot = read_snapshot(ownerless.store()).unwrap().unwrap();
+    assert!(matches!(
+        snapshot.rows[0].standing.owner,
+        standing::Owner::Ownerless
+    ));
+    assert!(snapshot.rows[0].locally_eligible);
+}
+
+#[test]
+fn move_retirement_and_unresolved_grant_loss_each_refuse() {
+    let fixture = standing_fixture("own", |tx| approve_own(tx, "flow"));
+    eligibility_cases(
+        fixture.store(),
+        &[
+            ("", true),
+            (
+                "INSERT INTO agent_move_holds VALUES ('agent-a','frozen','cut',NULL,1)",
+                false,
+            ),
+            (
+                "INSERT INTO agent_move_holds VALUES ('agent-a','moved','cut','machine',1)",
+                false,
+            ),
+            (
+                "UPDATE flows SET owner=NULL;
+                 INSERT INTO agent_move_holds VALUES ('author-a','archived','cut','archive',1)",
+                false,
+            ),
+            (
+                "INSERT INTO agent_move_holds VALUES ('author-a','moved','cut','machine',1)",
+                true,
+            ),
+            (
+                "INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
+                 VALUES ('flow','agent-a','cut',2,zeroblob(32),'{}',1)",
+                false,
+            ),
+            ("UPDATE flows SET agent_retirement='{}'", false),
+            (
+                "INSERT INTO retired_agent_confirmations(agent_id,status,confirmed_at_ms)
+                 VALUES ('agent-a','retired',1)",
+                false,
+            ),
+            (
+                "INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,
+                                               run_id,version,state,next_poll_at,lost_at)
+                 VALUES ('flow','p','a','a',0,'run',2,'restored',1,1),
+                        ('flow','p','b','b',0,'run',2,'cleared',1,1)",
+                true,
+            ),
+            (
+                "INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,
+                                               run_id,version,state,next_poll_at,lost_at)
+                 VALUES ('flow','p','a','a',0,'run',2,'restored',1,1),
+                        ('flow','p','b','b',0,'run',2,'stopped',1,1)",
+                false,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn only_the_applicable_persona_switch_refuses() {
+    let fixture = standing_fixture("persona", approve_package);
+    eligibility_cases(
+        fixture.store(),
+        &[
+            ("", true),
+            (
+                "INSERT INTO persona_off VALUES ('flow','persona-b','operator',1)",
+                true,
+            ),
+            (
+                "INSERT INTO persona_off VALUES ('flow','persona-a','operator',1)",
+                false,
+            ),
+        ],
+    );
+    let ordinary = standing_fixture("own", |tx| approve_own(tx, "flow"));
+    eligibility_cases(
+        ordinary.store(),
+        &[(
+            "UPDATE flows SET persona_id='persona-a';
+             INSERT INTO persona_off VALUES ('flow','persona-a','operator',1)",
+            true,
+        )],
+    );
+}
+
+#[test]
+fn undecodable_approval_aborts_the_whole_read_even_for_a_refused_flow() {
+    let fixture = Fixture::new("candidate-standing-error");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            for flow in ["a-readable", "z-invalid"] {
+                add_flow(tx, flow, "own", None, false);
+                approve_own(tx, flow)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    prepare(store, INPUTS).unwrap();
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "UPDATE installs SET install_id=NULL WHERE flow_id='z-invalid';
+                 PRAGMA ignore_check_constraints=ON;
+                 UPDATE installs SET code_hash=CAST('private-hash-sentinel' AS BLOB)
+                 WHERE flow_id='z-invalid';
+                 PRAGMA ignore_check_constraints=OFF;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        read_snapshot(store).unwrap_err(),
+        CoreError::Corrupt("invalid restore candidate current approval".into()),
+    );
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "UPDATE installs SET code_hash=zeroblob(32),
+                                     script=CAST('private-script-sentinel' AS BLOB)
+                 WHERE flow_id='z-invalid'",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        read_snapshot(store).unwrap_err(),
+        CoreError::Store("invalid restore candidate approved payload".into()),
+    );
+}

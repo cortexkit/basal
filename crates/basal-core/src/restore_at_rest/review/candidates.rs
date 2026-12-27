@@ -11,6 +11,7 @@ use super::super::{
     serving::validate_serving,
 };
 
+mod standing;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,7 @@ pub(crate) struct Candidate {
     pub(crate) kind: Kind,
     pub(crate) package: Option<String>,
     pub(crate) approved_version: Option<u32>,
+    pub(crate) standing: standing::Facts,
     pub(crate) locally_eligible: bool,
 }
 
@@ -70,12 +72,12 @@ pub(crate) fn read(tx: &Transaction<'_>) -> Result<Option<Candidates>> {
         let row = query
             .next()?
             .ok_or_else(|| CoreError::Corrupt("missing restore candidate flow".into()))?;
-        rows.push(candidate(flow_id, row)?);
+        rows.push(candidate(tx, flow_id, row)?);
     }
     Ok(Some(Candidates { binding, rows }))
 }
 
-fn candidate(flow_id: &str, row: &Row<'_>) -> Result<Candidate> {
+fn candidate(tx: &Transaction<'_>, flow_id: &str, row: &Row<'_>) -> Result<Candidate> {
     const INVALID_VERSION: &str = "invalid restore candidate approved version";
     let package: Option<String> = decode_field(row, 0, "invalid restore candidate package")?;
     let approved_version = decode_field(row, 1, INVALID_VERSION)?;
@@ -94,13 +96,15 @@ fn candidate(flow_id: &str, row: &Row<'_>) -> Result<Candidate> {
         _ => Kind::Ordinary,
     };
 
+    let standing = standing::read(tx, flow_id, package.as_deref(), approved_version)?;
+    let locally_eligible = standing.allows(approved_version, registered_package);
     Ok(Candidate {
         flow_id: flow_id.into(),
         kind,
         package,
         approved_version,
-        // Knowing the kind and approved version does not prove that the flow can resume.
-        locally_eligible: false,
+        standing,
+        locally_eligible,
     })
 }
 
