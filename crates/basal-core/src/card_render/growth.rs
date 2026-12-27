@@ -85,7 +85,7 @@ fn plain(kind: &str, item: &str, catalog: &[Value]) -> Option<String> {
         ("digest_louder", "silent") => "Can store a summary silently.".into(),
         ("notice_sink_added", "notice") => "Can send notices to the owner.".into(),
         ("notice_louder", "attention") => "Can mark notices as needing attention.".into(),
-        ("break_through", _) => format!("Can wake {} during Do not disturb.", recipient(item)),
+        ("break_through", _) => format!("Can wake {} during quiet hours.", recipient(item)),
         ("room_mentions_added", _) => format!("Can mention additional Fonsos in {item}."),
         ("facts_added", "facts") => "Can read facts about Fonsos.".into(),
         ("facts_target_added", _) => format!("Can read facts about {}.", recipient(item)),
@@ -145,6 +145,11 @@ mod tests {
             ]}]
         })];
         for (kind, item, expected) in [
+            (
+                "break_through",
+                "$self",
+                "Can wake the Fonso running this automation during quiet hours.",
+            ),
             (
                 "op_added",
                 "plexus.github_read",

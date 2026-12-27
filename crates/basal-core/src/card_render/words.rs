@@ -513,12 +513,16 @@ pub(super) fn sink(sink: &Sink, names: &AgentNames) -> String {
         Some("silent") => ", quietly",
         _ => "",
     };
-    let through = if sink.break_through {
-        ", even during do-not-disturb"
+    let through = quiet_hours(sink);
+    format!("{target}{how}{through}")
+}
+
+fn quiet_hours(sink: &Sink) -> &'static str {
+    if sink.break_through {
+        ", even during quiet hours"
     } else {
         ""
-    };
-    format!("{target}{how}{through}")
+    }
 }
 
 /// Compact install reviews name the recipient as a Fonso and lead with
@@ -531,11 +535,7 @@ pub(super) fn notification(sink: &Sink) -> String {
         Some(agent) => agent.to_owned(),
     };
     if sink.delivery.as_deref() == Some("wake") {
-        let through = if sink.break_through {
-            ", even during do-not-disturb"
-        } else {
-            ""
-        };
+        let through = quiet_hours(sink);
         format!("Wakes {recipient}{through}")
     } else {
         let recipient = if recipient.starts_with("this Fonso") || recipient.starts_with("a Fonso") {

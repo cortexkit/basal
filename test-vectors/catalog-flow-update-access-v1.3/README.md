@@ -7,11 +7,14 @@ Complete replies of the real `catalog_consumer.check` handler with
 | Where | Before | Now |
 | --- | --- | --- |
 | Title of an update | `Flow update` | `Automation update` |
+| Wake permission | `even during do-not-disturb` | `even during quiet hours` |
 | Warning about a missing event | `…, so for now this flow runs only every minute.` | `…, so for now this automation runs only every minute.` |
 
 The title is in `card_section`. The warning is there and in the typed view's
 `warnings`. Member names, `flow` as a `kind`, ids, code hashes and scripts are unchanged.
-The growth kinds and items are unchanged too.
+Only the wording changes. The `kind` and `item` fields that identify each added
+permission stay the same. A wake can interrupt a Fonso's quiet hours, but it
+cannot override Do not disturb.
 
 `clearing.json` and `spend-events-templates.json` supersede the files in
 [v1.2](../catalog-flow-update-access-v1.2/README.md). `facts-claims.json`,
