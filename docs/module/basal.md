@@ -95,7 +95,7 @@ These settings decide which automations need no card from you. In the Alfonso ap
 
 ### `/flow_install/workspace`
 
-**Workspace automations.** Whether a Fonso that leads a project asks you before it installs an automation for the project's whole workspace. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `ask`. If Automations can't confirm that the Fonso leads a project there, it asks in any case.
+**Workspace automations.** Whether a Fonso that leads a project asks you before it installs an automation for the project's whole workspace. Values: `allow` (Don't ask) or `ask` (Ask me first). Default: `allow`, as in Balanced. If Automations can't confirm that the Fonso leads a project there, it still asks.
 
 ### `/flow_install/persona`
 
@@ -215,7 +215,7 @@ All automations, reminders and their history are gone then. Tell your Fonsos to 
 **Settings in the file.** These are the defaults:
 
 ```json
-{ "flow_install": { "self": "allow", "workspace": "ask", "persona": "allow", "net_hosts": [] } }
+{ "flow_install": { "self": "allow", "workspace": "allow", "persona": "allow", "net_hosts": [] } }
 ```
 
 **How scripts are kept apart.** Each script runs in a separate process without files, network or child processes: under seccomp and Landlock on Linux, a Seatbelt profile on macOS, and an AppContainer with an untrusted token on Windows. [The sandbox](https://github.com/cortexkit/basal/blob/main/docs/sandbox.md) describes each system, with its known limits.

@@ -21,6 +21,9 @@ pub enum InstallMode {
     Ask,
 }
 
+/// Used by both the settings page and the install decision, after overrides.
+pub const WORKSPACE_DEFAULT: InstallMode = InstallMode::Allow;
+
 /// One layer of settings. An empty host list is an override, not absence.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -134,7 +137,7 @@ fn settings_schema() -> Value {
                     },
                     "x-ck-apply":"live", "x-ck-layers":["user"]},
                 "workspace":{"title":"Workspace automations",
-                    "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":"ask",
+                    "type":"string", "oneOf":[{"const":"allow","title":"Don't ask"},{"const":"ask","title":"Ask me first"}], "default":WORKSPACE_DEFAULT,
                     "description":"Whether a Fonso asks you before it starts an automation that reports to the Fonsos of its workspace.",
                     "x-ck-bound":"raise_only", "x-ck-ordering":["allow","ask"],
                     "x-ck-safety":{
@@ -400,13 +403,26 @@ mod tests {
     }
 
     #[test]
+    fn unset_safety_settings_match_balanced() {
+        let schema = settings_schema();
+        let fields = schema["properties"]["flow_install"]["properties"]
+            .as_object()
+            .unwrap();
+        for (field, spec) in fields {
+            if let Some(balanced) = spec["x-ck-safety"].get("balanced") {
+                assert_eq!(spec["default"], balanced["value"], "{field}");
+            }
+        }
+    }
+
+    #[test]
     fn install_settings_schema_declares_safety_marks() {
         let schema = settings_schema();
         let fields = &schema["properties"]["flow_install"]["properties"];
         let levels = ["open", "balanced", "careful", "locked"];
         for (field, default, values) in [
             ("self", "allow", ["allow", "allow", "allow", "ask"]),
-            ("workspace", "ask", ["allow", "allow", "ask", "ask"]),
+            ("workspace", "allow", ["allow", "allow", "ask", "ask"]),
             ("persona", "allow", ["allow", "allow", "allow", "ask"]),
         ] {
             assert_eq!(fields[field]["default"], default, "{field}");
@@ -442,7 +458,7 @@ mod tests {
         );
         let baseline = ConfigView::new(
             1,
-            json!({"flow_install":{"self":"allow","workspace":"ask","persona":"allow","net_hosts":[]}}),
+            json!({"flow_install":{"self":"allow","workspace":"allow","persona":"allow","net_hosts":[]}}),
             SETTINGS
                 .into_iter()
                 .map(|path| (path.into(), Layer::Default))

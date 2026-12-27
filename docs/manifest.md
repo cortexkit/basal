@@ -280,9 +280,9 @@ match a workspace returned by Entorhinal's management query `enumerate` with
 
 An agent-authored agent audience must resolve to that author, or installation
 and dry run return `foreign_agent_target`. Any author may request a workspace or
-global audience through core's install approval flow. Self installs are allowed
-by default, workspace installs ask by default (configurable), and global installs
-always require a card answer: basal refuses global policy approvals, including
+global audience. By default, eligible self installs and workspace installs by
+a verified project lead can proceed without a card. Global installs always
+require a card answer: basal refuses global policy approvals, including
 during startup recovery. Installing in an agent's name still applies that agent's
 static target authorship rules. An agent-authored flow may claim sources or read named facts
 targets only for its own stable agent id; operator-authored flows may name other agents.

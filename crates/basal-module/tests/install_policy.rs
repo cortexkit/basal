@@ -489,8 +489,34 @@ fn local_policy_workspace_requires_live_placed_head_before_writer() {
     let install = |caller, manifest| local_policy_install(&f, caller, &manifest);
     let settings = f.module.install_settings_for_test();
     settings.apply(InstallSettings::default());
+    let default = install(&head, workspace("workspace-default", "served-workspace"));
+    assert_eq!(default["outcome"], "approved");
+    assert_eq!(default["approval"]["rule"], "workspace");
+    settings.apply(InstallSettings {
+        workspace: Some(InstallMode::Ask),
+        ..Default::default()
+    });
     assert_eq!(
-        install(&head, workspace("workspace-default", "served-workspace"))["outcome"],
+        install(&head, workspace("workspace-ask", "served-workspace"))["outcome"],
+        "card_raised"
+    );
+    settings.apply(InstallSettings::default());
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES(?1,?2)",
+                [
+                    basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY,
+                    r#"{"workspace":"ask"}"#,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        install(&head, workspace("workspace-imported", "served-workspace"))["outcome"],
         "card_raised"
     );
     settings.apply(InstallSettings {
@@ -530,8 +556,8 @@ fn local_policy_workspace_requires_live_placed_head_before_writer() {
         )["outcome"],
         "card_raised"
     );
-    assert_eq!(wire.1.load(std::sync::atomic::Ordering::Relaxed), 6);
-    assert_eq!(consent.cards().len(), 5);
+    assert_eq!(wire.1.load(std::sync::atomic::Ordering::Relaxed), 7);
+    assert_eq!(consent.cards().len(), 6);
 
     *wire.0.lock().unwrap() = Some(live);
     f.module
@@ -548,7 +574,8 @@ fn local_policy_workspace_requires_live_placed_head_before_writer() {
 
     let not_confirmed = "Automations couldn't confirm that this Fonso belongs to the workspace.";
     for (id, reasons) in [
-        ("workspace-default", vec![]),
+        ("workspace-ask", vec![]),
+        ("workspace-imported", vec![]),
         ("workspace-delegated", vec!["It can act for other Fonsos."]),
         ("workspace-mismatch", vec![not_confirmed]),
         ("workspace-assistant", vec![not_confirmed]),
