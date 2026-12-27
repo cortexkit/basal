@@ -64,11 +64,11 @@ pub(super) fn directory_present(path: &Path) -> io::Result<bool> {
 }
 
 pub(super) fn check_private_directory(path: &Path) -> io::Result<()> {
-    let metadata = directory_metadata(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
 
+        let metadata = directory_metadata(path)?;
         // SAFETY: geteuid has no arguments or memory access.
         let owner = unsafe { libc::geteuid() };
         if metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
@@ -77,7 +77,7 @@ pub(super) fn check_private_directory(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        drop(metadata);
+        directory_metadata(path)?;
         subc_os::windows_acl::verify_private_dir(&leaf_path(path)?)?;
     }
     Ok(())
