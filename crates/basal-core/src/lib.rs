@@ -97,6 +97,7 @@ pub mod project_folders;
 pub mod rate;
 pub mod reconcile;
 mod refusal_receipt;
+pub mod replacement_decision;
 pub mod restore_at_rest;
 pub mod restore_inventory;
 pub mod retention;
