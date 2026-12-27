@@ -18,11 +18,11 @@ fn copied_store(name: &str) -> (Fixture, Runtime) {
             add_outboxes(tx)?;
             tx.execute_batch(
                 r#"INSERT INTO outbox(seq,at,kind,flow_id,body,failed_at,failure_code) VALUES
-                    (15,1,'test.unrelated','flow-a','{}',NULL,NULL),
+                    (15,1,'test.unrelated','flow-a','{}',1,'test_failed'),
                     (16,1,'secret.revoke_flow_grants','flow-a','{}',1,'test_failed'),
-                    (17,1,'flow.owner_cards','','{}',1,'test_failed'),
-                    (18,1,'flow.owner_notice','flow-a','{}',1,'test_failed'),
-                    (19,1,'run.removed','flow-a','{}',1,'test_failed');
+                    (17,1,'flow.owner_cards','','{"agent_id":"home","notice_id":"failed-card"}',1,'test_failed'),
+                    (18,1,'flow.owner_notice','flow-failed-notice','{"notice_id":"failed-notice"}',1,'test_failed'),
+                    (19,1,'run.removed','flow-a','{"run_id":"failed-removal","install_generation":2}',1,'test_failed');
                  INSERT INTO outbox(seq,at,kind,flow_id,body,delivered_at,bus_published_at) VALUES
                     (20,1,'flow_copy_changed.v1','flow-c','{}',NULL,1),
                     (21,1,'flow.owner_cards','','{}',1,1),
@@ -31,6 +31,8 @@ fn copied_store(name: &str) -> (Fixture, Runtime) {
                     (24,1,'run.removed','flow-a','{}',1,NULL),
                     (25,1,'secret.flow_install_status','flow-a','{}',NULL,1),
                     (26,1,'flow.owner_notice','flow-a','opaque body',1,NULL);
+                 UPDATE outbox SET failed_at=1,failure_code='test_failed' WHERE seq IN (12,13,20);
+                 UPDATE outbox SET retry_at=1 WHERE seq=13;
                  UPDATE outbox SET bus_retry_at=3600000,bus_attempts=2 WHERE seq=9;
                  INSERT INTO attribution_facts(fact_id,body,recorded_at) VALUES
                     ('fact-copy','{"fact_id":"fact-copy","workload":"flow","task":"flow-a",
@@ -111,6 +113,18 @@ fn retires_only_copied_delivery_rows_and_claim_check_bodies() {
     let (_fixture, rt) = copied_store("retire-queues");
     let store = rt.store();
     store.write(add_later_work).unwrap();
+    let failed_rows = || {
+        store
+            .read(|conn| {
+                Ok(conn
+                    .prepare("SELECT seq FROM outbox WHERE failed_at IS NOT NULL ORDER BY seq")?
+                    .query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+    assert_eq!(failed_rows(), [12, 13, 15, 16, 17, 18, 19, 20]);
+    assert_eq!(rt.secret_install_wait_next_wake().unwrap(), Some(1));
 
     let claim_checks = [
         ("flow_instance_rescheduled", "tpl-a:7", true),
@@ -128,7 +142,7 @@ fn retires_only_copied_delivery_rows_and_claim_check_bodies() {
     for (table, rows) in &mut expected {
         match table.as_str() {
             "outbox" => rows.retain(|row| {
-                matches!(row[0], SqlValue::Integer(10 | 15..=25 | 28 | 29))
+                matches!(row[0], SqlValue::Integer(10 | 15 | 16 | 20..=25 | 28 | 29))
             }),
             "template_event_outbox" => rows.retain(|row| {
                 matches!(
@@ -151,6 +165,14 @@ fn retires_only_copied_delivery_rows_and_claim_check_bodies() {
             Ok(())
         })
         .unwrap();
+    // The failed rows that remain are the unrelated kind, the vault
+    // revocation, and the copy that was already published.
+    assert_eq!(
+        failed_rows(),
+        [15, 16, 20],
+        "failed delivery rows still visible"
+    );
+    assert_eq!(rt.secret_install_wait_next_wake().unwrap(), None);
     for (name, key, retired) in claim_checks {
         assert_eq!(read(name, key).is_none(), retired, "{key}");
     }

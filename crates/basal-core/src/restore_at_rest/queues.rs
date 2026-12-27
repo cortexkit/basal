@@ -7,12 +7,14 @@ use crate::{CoreError, Result, bus_outbox::BUS_KINDS, owner_cards, store::sqlite
 pub(super) fn retire(tx: &Transaction<'_>, binding: &binding::Binding) -> Result<()> {
     let floors = &binding.summary.old_rows_through;
     let outbox_floor = sqlite_integer(floors.outbox).map_err(queue_error)?;
+    // The senders for these kinds don't check failed_at. Grant revocations
+    // do check it, but are not selected here.
     // Frozen and backed-off owner cards are still unsent. Eligibility to send
     // now is irrelevant when the message belongs to the copy.
     tx.execute(
         &format!(
             "DELETE FROM outbox
-             WHERE seq <= ?1 AND failed_at IS NULL AND bus_published_at IS NULL AND (
+             WHERE seq <= ?1 AND bus_published_at IS NULL AND (
                  kind IN {BUS_KINDS} OR (
                      delivered_at IS NULL AND kind IN (?2, 'run.removed',
                          'refusal_committed', 'secret.flow_install_status')
