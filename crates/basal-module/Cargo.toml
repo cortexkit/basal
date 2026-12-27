@@ -37,6 +37,7 @@ futures-util.workspace = true
 cortexkit-bus-naming.workspace = true
 cortexkit-bus-trait.workspace = true
 cortexkit-bus-nats.workspace = true
+cortexkit-causes = "=0.1.1"
 cortexkit-doctor = "=0.6.0"
 cortexkit-log.workspace = true
 cortexkit-restore = "=0.1.3"

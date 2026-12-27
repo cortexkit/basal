@@ -378,6 +378,7 @@ dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
  "cortexkit-bus-trait",
+ "cortexkit-causes",
  "cortexkit-doctor",
  "cortexkit-doctor-conformance",
  "cortexkit-log",
