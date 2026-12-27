@@ -167,6 +167,25 @@ pub(crate) fn unreachable_port(scope: &Value) -> Option<String> {
     ))
 }
 
+fn path_matches(scope: &Value, secret: &Value) -> bool {
+    let Some(path) = secret["target"]["path"].as_str() else {
+        return false;
+    };
+    // A named key carries its saved rule. The vault spells “all paths” as
+    // an empty prefix; every valid request path starts with '/'. Credentials
+    // and providers instead carry the requested path verbatim.
+    match scope["path_prefix"].as_str() {
+        Some("") => {
+            path == "/"
+                && secret["name"].is_string()
+                && secret.get("credential").is_none()
+                && secret.get("provider").is_none()
+        }
+        Some(prefix) => prefix == path,
+        None => false,
+    }
+}
+
 /// The row's destination must be the one the manifest declares: an API key's
 /// host and path prefix with a location Automations can place the key in, or
 /// a site login's origin.
@@ -179,9 +198,7 @@ pub(crate) fn check_destination(destination: &Value, secret: &Value) -> Result<(
     let matches = if let Some(host) = target["host"].as_str() {
         destination["kind"] == "agent_api_key"
             && scope["host"] == host
-            && target["path"]
-                .as_str()
-                .is_some_and(|path| scope["path_prefix"] == path)
+            && path_matches(scope, secret)
             && scope["location"].as_str().is_some_and(|location| {
                 crate::builtins::net::parse_secret_location(location).is_ok()
             })

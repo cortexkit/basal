@@ -338,6 +338,36 @@ fn each_mismatch_refuses_the_grant() {
     }
 }
 
+#[test]
+fn only_a_named_whole_site_key_accepts_the_vaults_empty_prefix() {
+    let mut secret = json!({"name":"test-key", "methods":["GET"],
+        "target":{"scheme":"https","host":"example.com","path":"/"}});
+    let mut destination = json!({"kind":"agent_api_key","use":{
+        "host":"example.com","location":"authorization_bearer","path_prefix":""}});
+    let check = crate::flow_grant::check_destination;
+    assert_eq!(check(&destination, &secret), Ok(()));
+    for selector in ["provider", "credential"] {
+        let mut other = secret.clone();
+        other[selector] = json!("other");
+        assert!(check(&destination, &other).is_err());
+    }
+    secret["target"]["path"] = json!("/v1");
+    assert!(check(&destination, &secret).is_err());
+    destination["use"]["path_prefix"] = json!("/");
+    assert!(check(&destination, &secret).is_err());
+    secret["target"]["path"] = json!("/");
+    assert_eq!(check(&destination, &secret), Ok(()));
+    for malformed in [Value::Null, json!(false), json!(" "), json!("/v1")] {
+        destination["use"]["path_prefix"] = malformed;
+        assert!(check(&destination, &secret).is_err());
+    }
+    destination["use"]
+        .as_object_mut()
+        .unwrap()
+        .remove("path_prefix");
+    assert!(check(&destination, &secret).is_err());
+}
+
 /// Without its port the row would look like the manifest's target, and the
 /// person would be asked for a key that no request can carry.
 #[test]
