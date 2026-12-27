@@ -129,6 +129,41 @@ pub(crate) fn record_catalog(
     Ok(())
 }
 
+pub(crate) fn repair_catalog(
+    tx: &Transaction<'_>,
+    package: &str,
+    version: u32,
+    policies: &ToolPolicies,
+) -> crate::Result<()> {
+    let mut statement = tx.prepare(
+        "SELECT module,op,policy FROM catalog_tool_policies
+         WHERE package=?1 AND version=?2 ORDER BY module,op",
+    )?;
+    let mut stored = statement.query(params![package, version])?;
+    // Compare the copied values as text, without interpreting them as policies.
+    let mut matches = true;
+    for ((module, op), policy) in policies {
+        matches = stored.next()?.is_some_and(|row| {
+            row.get_ref(0).ok().and_then(|v| v.as_str().ok()) == Some(module)
+                && row.get_ref(1).ok().and_then(|v| v.as_str().ok()) == Some(op)
+                && row.get_ref(2).ok().and_then(|v| v.as_str().ok()) == Some(policy.as_str())
+        });
+        if !matches {
+            break;
+        }
+    }
+    if matches && stored.next()?.is_none() {
+        return Ok(());
+    }
+    drop(stored);
+    // Replace the whole set, including copied policies the package no longer declares.
+    tx.execute(
+        "DELETE FROM catalog_tool_policies WHERE package=?1 AND version=?2",
+        params![package, version],
+    )?;
+    record_catalog(tx, package, version, policies)
+}
+
 pub(crate) fn load_catalog(
     conn: &Connection,
     package: &str,

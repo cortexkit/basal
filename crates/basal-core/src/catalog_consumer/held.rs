@@ -9,15 +9,17 @@ use rusqlite::{Connection, Transaction, params};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Progress, RevokedPin, progress};
+use super::{Progress, RevokedPin, progress, settle_catalog_ack};
 use crate::restore_at_rest::binding::load_binding;
 use crate::restore_at_rest::catalog::{
     Confirmation, DeniedPin, Marker, PackageIdentity, Selection,
 };
 use crate::{CoreError, Result, Store};
 
+mod commit;
 #[cfg(test)]
 mod tests;
+pub use commit::HeldCommit;
 
 /// Durable position captured before asking Catalog for a generation.
 #[derive(Debug)]
@@ -50,6 +52,14 @@ pub enum EvidenceWrite {
     Refused(HeldWriteRefusal),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldAckAction {
+    None,
+    Send,
+    Settle,
+    Refused(HeldWriteRefusal),
+}
+
 pub(crate) struct HeldState {
     pub(crate) position: HeldProgress,
     pub(crate) marker: Marker,
@@ -78,7 +88,14 @@ pub(super) fn guard_held_catalog_write(
     tx: &Transaction<'_>,
     expected: &HeldProgress,
 ) -> Result<std::result::Result<HeldState, HeldWriteRefusal>> {
-    let Some(state) = load_state(tx)? else {
+    guard_held_catalog_position(tx, expected)
+}
+
+fn guard_held_catalog_position(
+    conn: &Connection,
+    expected: &HeldProgress,
+) -> Result<std::result::Result<HeldState, HeldWriteRefusal>> {
+    let Some(state) = load_state(conn)? else {
         return Ok(Err(HeldWriteRefusal::Unavailable));
     };
     if state.position.run_id != expected.run_id
@@ -163,6 +180,76 @@ impl Store {
                 }
             },
         )
+    }
+
+    /// Just before sending an acknowledgement, recheck the read's durable
+    /// position and every selected row in one snapshot, without a writer.
+    pub fn held_catalog_ack_action(
+        &self,
+        expected: &HeldProgress,
+        read: &GenerationEvidence<'_>,
+    ) -> Result<HeldAckAction> {
+        self.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let action = match guard_held_catalog_position(&tx, expected)? {
+                Err(refusal) => HeldAckAction::Refused(refusal),
+                Ok(state) => pending_ack_action(&tx, &state, read)?,
+            };
+            tx.commit()?;
+            Ok(action)
+        })
+    }
+
+    /// Mark a pending acknowledgement settled after a send or a read showing
+    /// it already active. A release or later commitment makes this a no-op.
+    pub fn settle_held_catalog_ack(
+        &self,
+        expected: &HeldProgress,
+    ) -> Result<std::result::Result<bool, HeldWriteRefusal>> {
+        self.write(|tx| {
+            let state = match guard_held_catalog_write(tx, expected)? {
+                Ok(state) => state,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let Some(selection) = state.marker.selection else {
+                return Ok(Ok(false));
+            };
+            Ok(Ok(settle_catalog_ack(
+                tx,
+                selection.sequence,
+                &selection.id,
+            )?))
+        })
+    }
+}
+
+fn pending_ack_action(
+    conn: &Connection,
+    state: &HeldState,
+    read: &GenerationEvidence<'_>,
+) -> Result<HeldAckAction> {
+    let Some(selection) = &state.marker.selection else {
+        return Ok(HeldAckAction::None);
+    };
+    if state.position.progress.acked >= selection.sequence || !read.has_readable_journal_position()
+    {
+        return Ok(HeldAckAction::None);
+    }
+    let action = if read
+        .active
+        .as_ref()
+        .is_some_and(|active| active.in_force() && active.target.id == Some(&selection.id))
+    {
+        HeldAckAction::Settle
+    } else if read.ready_matches_selection(selection) {
+        HeldAckAction::Send
+    } else {
+        HeldAckAction::None
+    };
+    if action != HeldAckAction::None && selected_rows_match(conn, selection)? {
+        Ok(action)
+    } else {
+        Ok(HeldAckAction::None)
     }
 }
 
@@ -263,13 +350,19 @@ impl<'a> GenerationEvidence<'a> {
         let (Some([target]), Some(locked)) = (self.ready.as_deref(), &self.locked) else {
             return false;
         };
-        target.id == Some(&selection.id)
-            && target.flows().is_some_and(|flows| {
-                flows_match_selection(&flows, selection)
-                    && flows.iter().all(|(name, flow)| {
-                        flow.matches_incarnation(locked, &selection.packages[name])
-                    })
-            })
+        target.matches_selection(locked, selection)
+    }
+
+    fn active_only_matches_selection(&self, selection: &Selection) -> bool {
+        self.has_readable_journal_position()
+            && matches!(self.ready.as_deref(), Some([]))
+            && self
+                .active
+                .as_ref()
+                .zip(self.locked.as_ref())
+                .is_some_and(|(active, locked)| {
+                    active.in_force() && active.target.matches_selection(locked, selection)
+                })
     }
 }
 
@@ -317,6 +410,16 @@ struct Flow<'a> {
 }
 
 impl Target<'_> {
+    fn matches_selection(&self, locked: &Locks<'_>, selection: &Selection) -> bool {
+        self.id == Some(&selection.id)
+            && self.flows().is_some_and(|flows| {
+                flows_match_selection(&flows, selection)
+                    && flows.iter().all(|(name, flow)| {
+                        flow.matches_incarnation(locked, &selection.packages[name])
+                    })
+            })
+    }
+
     fn flows(&self) -> Option<BTreeMap<String, Flow<'_>>> {
         self.id?;
         let mut flows = BTreeMap::new();
