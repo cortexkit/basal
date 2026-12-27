@@ -39,6 +39,8 @@ mod binding_tests;
 #[cfg(test)]
 pub(crate) mod programs_tests;
 #[cfg(test)]
+mod queues;
+#[cfg(test)]
 mod review_tests;
 #[cfg(test)]
 mod serving_tests;

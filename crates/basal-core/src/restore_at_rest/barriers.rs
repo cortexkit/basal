@@ -271,6 +271,19 @@ fn runtime(store: Arc<Store>, with_log: bool) -> Runtime {
     .unwrap()
 }
 
+pub(super) fn held_runtime(f: &Fixture) -> Runtime {
+    let serving =
+        Arc::new(Store::open_serving(f.root().join("core.db"), Durability::throwaway()).unwrap());
+    Runtime::new_held(
+        serving,
+        Arc::new(NoIo::default()),
+        Arc::new(MockCatalog::standard()),
+        Arc::new(NoHooks),
+        config(),
+    )
+    .unwrap()
+}
+
 fn assert_recovery_refused(store: &Arc<Store>) {
     let assert_held = |result: crate::Result<()>| {
         assert!(
@@ -293,7 +306,7 @@ fn assert_recovery_refused(store: &Arc<Store>) {
     assert_eq!(store.write_transactions_for_test(), writes);
 }
 
-fn add_cards(tx: &Transaction<'_>) -> crate::Result<()> {
+pub(super) fn add_cards(tx: &Transaction<'_>) -> crate::Result<()> {
     tx.execute_batch(
         "INSERT INTO flows(flow_id,created_at,owner) VALUES ('flow-card',0,'agent-a');
          INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at) VALUES
@@ -323,7 +336,7 @@ fn add_cards(tx: &Transaction<'_>) -> crate::Result<()> {
     Ok(())
 }
 
-fn add_outboxes(tx: &Transaction<'_>) -> crate::Result<()> {
+pub(super) fn add_outboxes(tx: &Transaction<'_>) -> crate::Result<()> {
     tx.execute_batch(
         "INSERT INTO flows(flow_id,created_at,owner,package) VALUES ('tpl-a',0,'agent-a','templates'),('tpl-b',0,'agent-b','templates');
          INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version,seq)
@@ -452,16 +465,7 @@ fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
     assert_recovery_refused(&store);
     drop(store);
 
-    let serving =
-        Arc::new(Store::open_serving(f.root().join("core.db"), Durability::throwaway()).unwrap());
-    let held = Runtime::new_held(
-        serving,
-        Arc::new(NoIo::default()),
-        Arc::new(MockCatalog::standard()),
-        Arc::new(NoHooks),
-        config(),
-    )
-    .unwrap();
+    let held = held_runtime(&f);
     assert!(!held.uses_run_log());
     assert!(matches!(held.scheduler(), Err(CoreError::Unavailable(_))));
     assert!(held.pending_bus_events(30).unwrap().is_empty());
