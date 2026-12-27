@@ -503,10 +503,17 @@ fn filed_install_requests_say_for_whom_a_flow_works_and_name_its_recipients() {
     assert!(notifies(&moved).contains(&AGENT_NAME));
     assert!(notifies(&moved).contains(&OTHER_MENTION));
     vectors.push(("moved.json", moved));
+    for (name, request) in &vectors {
+        assert_matches_superseded("basal-flow-install-cards-v1.15", name, request);
+    }
+    vectors.push(("removed.json", removed_card()));
 
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/basal-flow-install-cards-v1.15");
+        .join("../../test-vectors/basal-flow-install-cards-v1.16");
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
+    if write {
+        std::fs::create_dir_all(&dir).unwrap();
+    }
     let mut sums = String::new();
     for (name, request) in vectors {
         let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap());
@@ -585,8 +592,9 @@ fn an_install_card_shows_ids_when_the_agent_registry_is_not_fully_read() {
     assert!(notifies(&request).contains(&"ag_b, by a mention in the room rm_sample"));
 }
 
-#[test]
-fn filed_install_request_of_a_removed_flow_says_so() {
+/// The card for version 2 of a flow that the operator removed after approving
+/// version 1.
+fn removed_card() -> Value {
     let wire = Arc::new(Wire::default());
     let f = fixture(&wire, Some(AGENT_NAME));
     let agent = common::agent(AGENT_ID);
@@ -615,7 +623,12 @@ fn filed_install_request_of_a_removed_flow_says_so() {
     flow["changes"] = json!("Checks twice as often so the queue stays short.");
     flow["trigger"]["schedule"]["interval"] = json!("30m");
     install(&f, &agent, &flow, SCRIPT);
-    let request = wire.take_request();
+    wire.take_request()
+}
+
+#[test]
+fn filed_install_request_of_a_removed_flow_says_so() {
+    let request = removed_card();
     let facts = request["params"]["facts"].as_array().unwrap();
     let labels: Vec<_> = facts
         .iter()
@@ -623,20 +636,19 @@ fn filed_install_request_of_a_removed_flow_says_so() {
         .collect();
     assert_eq!(
         labels,
-        ["Code hash", "Flow", "Version", "Removed before", "Author"]
+        [
+            "Code hash",
+            "Automation",
+            "Version",
+            "Removed before",
+            "Author"
+        ]
     );
     assert_eq!(
         facts[3]["value"],
         "You removed this automation. Approving it lets it run again."
     );
-    // Not one of the pinned sets with `token_usage`: these are today's bytes.
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/basal-flow-install-cards-v1.11");
-    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
-    let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
-    write_or_check(&dir.join("removed.json"), &bytes, write);
-    let sums = format!("{:x}  removed.json\n", Sha256::digest(&bytes));
-    write_or_check(&dir.join("SHA256SUMS"), sums.as_bytes(), write);
+    assert_matches_superseded("basal-flow-install-cards-v1.11", "removed.json", &request);
 }
 
 /// Basal files this card by itself, so nobody's route gives it a scope.
@@ -662,7 +674,7 @@ fn filed_install_request_of_a_moved_flow_names_its_agent_without_a_scope() {
         labels,
         [
             "Code hash",
-            "Flow",
+            "Automation",
             "Version",
             "Came with a move",
             "Sends digests to",
@@ -674,14 +686,78 @@ fn filed_install_request_of_a_moved_flow_names_its_agent_without_a_scope() {
         "This automation ran on another computer. Approving it lets it run here too."
     );
     assert_eq!(author_fact(&request), AGENT_NAME);
+    assert_matches_superseded(
+        "basal-flow-install-cards-v1.13",
+        "moved.json",
+        &before_agent_names(request),
+    );
+}
+
+/// Compares a request with a sample from before cards said "automation". The file
+/// must still have the bytes that its `SHA256SUMS` names.
+fn assert_matches_superseded(directory: &str, name: &str, request: &Value) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/basal-flow-install-cards-v1.13");
-    let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
-    let request = before_agent_names(request);
-    let bytes = format!("{}\n", serde_json::to_string_pretty(&request).unwrap()).into_bytes();
-    write_or_check(&dir.join("moved.json"), &bytes, write);
-    let sums = format!("{:x}  moved.json\n", Sha256::digest(&bytes));
-    write_or_check(&dir.join("SHA256SUMS"), sums.as_bytes(), write);
+        .join("../../test-vectors")
+        .join(directory);
+    let pinned = std::fs::read(dir.join(name)).unwrap();
+    let checksum = format!("{:x}  {name}", Sha256::digest(&pinned));
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    assert!(
+        sums.lines().any(|line| line == checksum),
+        "{directory}/{name}"
+    );
+    let mut pinned: Value = serde_json::from_slice(&pinned).unwrap();
+    common::automation_words::say_automation(&mut pinned["params"]);
+    assert_eq!(&pinned, request, "{directory}/{name}");
+}
+
+#[test]
+fn superseded_samples_differ_from_todays_cards_only_in_the_changed_words() {
+    let read = |directory: &str, name: &str| -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors")
+            .join(directory)
+            .join(name);
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let reworded = |mut card: Value| {
+        common::automation_words::say_automation(&mut card["params"]);
+        card
+    };
+    let old = read("basal-flow-install-cards-v1.15", "works-for-agent.json");
+    let today = read("basal-flow-install-cards-v1.16", "works-for-agent.json");
+    assert_ne!(old, today);
+    assert_eq!(reworded(old.clone()), today);
+    let label = "/params/facts/2/label";
+    assert_eq!(old.pointer(label).unwrap(), "Flow");
+    for (member, other) in [
+        (label, "Flows"),
+        (label, "Flow id"),
+        (label, "Package"),
+        ("/params/facts/2/value", "Flow"),
+        ("/params/facts/3/label", "Flow"),
+        ("/params/title", "New flow today"),
+        ("/params/title", "Flow update"),
+        ("/params/prompt", "New flow"),
+        ("/params/target/label", "Flow"),
+        ("/params/flow_install/script", "New flow"),
+    ] {
+        let mut changed = old.clone();
+        *changed.pointer_mut(member).unwrap() = json!(other);
+        assert_ne!(reworded(changed), today, "{member}: {other}");
+    }
+
+    let mut decision = read("flow-decision-phone-v1.5", "decision-reenable-request.json");
+    let today = read(
+        "flow-decision-phone-v1.7-pretag",
+        "decision-reenable-request.json",
+    );
+    let mut extra = decision.clone();
+    common::automation_words::say_automation(&mut decision);
+    assert_eq!(decision, today);
+    extra["options"][0]["label"] = json!("Re-enable the flow now");
+    common::automation_words::say_automation(&mut extra);
+    assert_ne!(extra, today);
 }
 
 /// The card that Basal files here for `flow`, which the sample agent wrote on
@@ -943,9 +1019,10 @@ fn compare_vectors_with_additional<const N: usize>(
 }
 
 /// Compares with samples pinned under their Git tags, which are never
-/// rewritten. `token_usage` is removed from the pinned sample before comparing
-/// (`without_token_usage` also checks today's request omits it), and
-/// `SHA256SUMS` is checked against the pinned files' unchanged bytes.
+/// rewritten. Before comparing, the pinned sample gets the words that cards show
+/// now and loses `token_usage` (`without_token_usage` also checks today's request
+/// omits it), and `SHA256SUMS` is checked against the pinned files' unchanged
+/// bytes.
 fn compare_vectors_inner<const N: usize>(
     directory: &str,
     vectors: [(&str, Value); N],
@@ -962,7 +1039,8 @@ fn compare_vectors_inner<const N: usize>(
             .unwrap_or_else(|error| panic!("read pinned {}: {error}", path.display()));
         writeln!(&mut checksums, "{:x}  {name}", Sha256::digest(&pinned)).unwrap();
         if !historical.contains(&name) {
-            let pinned_json = serde_json::from_slice(&pinned).unwrap();
+            let mut pinned_json: Value = serde_json::from_slice(&pinned).unwrap();
+            common::automation_words::say_automation(&mut pinned_json["params"]);
             let (pinned_json, current) = common::pinned_cards::without_token_usage(
                 pinned_json,
                 request,

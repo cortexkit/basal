@@ -2244,7 +2244,7 @@ impl InstallFiler {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|warning| json!({"code": warning["kind"], "detail": warning["text"]}))
+                .map(card::warning_on_card)
                 .collect::<Vec<_>>()
         );
         let dry_run_text = basal_core::dry_run_text::render(manifest, &fields["dry_run_summary"]);

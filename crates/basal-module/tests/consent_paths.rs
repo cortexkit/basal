@@ -836,6 +836,59 @@ fn lost_request_reply_cannot_move_a_card_after_restart() {
     assert_eq!(rig.record("lost").elicitation_id.as_deref(), Some("el_1"));
 }
 
+/// Approvals replaces an open card that is filed again with other words under the
+/// same key. So a re-enable card stored before its option said "automation" keeps
+/// its label when its first reply was lost.
+#[test]
+fn a_reenable_card_is_filed_again_with_the_words_it_was_made_with() {
+    let filed_twice = |stored_before: bool| {
+        let mut rig = Rig::new();
+        rig.wire.listed(true);
+        rig.reenable("lost");
+        if stored_before {
+            rig.m()
+                .rt
+                .store()
+                .write(|tx| {
+                    let changed = tx.execute(
+                        "UPDATE decision_cards SET card=json_remove(card,'$.reenable_words')
+                         WHERE flow_id='lost' AND json_extract(card,'$.reenable_words')=2",
+                        [],
+                    )?;
+                    assert_eq!(changed, 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        rig.wire.0.lock().unwrap().fail_request = true;
+        rig.pass();
+        let record = rig.record("lost");
+        assert!(record.elicitation_id.is_none());
+        assert_eq!(
+            record.consent_path,
+            Some(DecisionPath::Consent(PROVIDER.into()))
+        );
+        rig.restart();
+        rig.consent.poll_once().unwrap();
+        rig.pass();
+        assert_eq!(rig.record("lost").card, record.card);
+        assert_eq!(rig.record("lost").elicitation_id.as_deref(), Some("el_1"));
+        assert_eq!(rig.wire.0.lock().unwrap().planes[PROVIDER].cards.len(), 1);
+        let requests = rig.wire.calls("consent.request");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1.to_string(), requests[1].1.to_string());
+        requests[1].1.clone()
+    };
+    let mut before = filed_twice(true);
+    let now = filed_twice(false);
+    assert_eq!(
+        before["options"][0],
+        json!({"id":"reenable","label":"Re-enable the flow","effect":"choose"})
+    );
+    before["options"][0]["label"] = json!("Re-enable the automation");
+    assert_eq!(before.to_string(), now.to_string());
+}
+
 #[test]
 fn paged_cursor_is_durable_and_empty_withdrawal_pages_are_acked() {
     let mut rig = Rig::new();
@@ -1408,8 +1461,9 @@ fn first_install_never_sent_cleans_vault_but_timeout_keeps_exact_attempt() {
 }
 
 /// Approvals treats a request with other content as a new card that replaces
-/// the open one, so a request stored before Basal sent `author.agent_id` must
-/// go out again without it, even when the agent retries from another scope.
+/// the open one, so a request stored before Basal sent `author.agent_id` and
+/// before cards said "automation" must go out again as it is, even when the agent
+/// retries from another scope.
 #[test]
 fn card_stored_without_the_agent_id_is_sent_again_unchanged_after_restart() {
     let mut rig = Rig::with_install(true);
@@ -1436,8 +1490,14 @@ fn card_stored_without_the_agent_id_is_sent_again_unchanged_after_restart() {
         json!({"scope":"scope-first","agent_id":"SYNAPSE"})
     );
 
-    // What the previous version stored: the same request without the member.
+    // What the previous version stored: the same request without the member and
+    // with the words of that time.
     stored["flow_install"]["author"] = json!({"scope":"scope-first"});
+    assert_eq!(stored["title"], "New automation");
+    stored["title"] = json!("New flow");
+    let label = &mut stored["facts"][1]["label"];
+    assert_eq!(label, "Automation");
+    *label = json!("Flow");
     rig.m()
         .rt
         .store()

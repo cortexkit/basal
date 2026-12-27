@@ -14,6 +14,28 @@ pub fn code_hash_hex(hash: &[u8; 32]) -> String {
     hex(hash)
 }
 
+/// A stored warning as the approval card shows it. The card says "automation"
+/// where the stored text, which the install reply gives to the Fonso, says "flow".
+/// The words follow from the kind, so a new card for a version that was installed
+/// earlier has them too.
+pub(crate) fn warning_on_card(stored: &Value) -> Value {
+    let detail = match stored["kind"].as_str() {
+        Some("private_text_with_outbound_op") => {
+            json!("the automation reads private text and holds an op that can send data out")
+        }
+        Some("loop_override") => json!(
+            "the operator overrode the loop install rule; loop protection for this automation is rate limiting only"
+        ),
+        Some("private_text_with_net_fetch") => json!(
+            "the automation reads private text and can fetch from this host, which can carry that text out"
+        ),
+        _ => stored["text"].clone(),
+    };
+    json!({"code": stored["kind"], "detail": detail})
+}
+
+/// A warning as the install stores it and as the install and dry-run replies give
+/// it to the Fonso.
 pub(crate) fn warning(w: &Warning) -> Value {
     match w {
         Warning::ProtectedRoot {
@@ -186,6 +208,53 @@ pub fn fields(input: &CardInput<'_>) -> Value {
 #[cfg(test)]
 mod warning_tests {
     use super::*;
+
+    #[test]
+    fn card_warnings_say_automation_and_the_fonsos_text_stays() {
+        let op = || ("mail".to_owned(), "send".to_owned());
+        let cases = [
+            (
+                Warning::PrivateTextWithOutboundOp {
+                    module: op().0,
+                    op: op().1,
+                },
+                "private_text_with_outbound_op",
+                "the flow reads private text and holds an op that can send data out",
+                "the automation reads private text and holds an op that can send data out",
+            ),
+            (
+                Warning::LoopOverride {
+                    module: op().0,
+                    op: op().1,
+                },
+                "loop_override",
+                "the operator overrode the loop install rule; loop protection for this flow is rate limiting only",
+                "the operator overrode the loop install rule; loop protection for this automation is rate limiting only",
+            ),
+            (
+                Warning::PrivateTextWithNetFetch {
+                    host: "example.com".into(),
+                },
+                "private_text_with_net_fetch",
+                "the flow reads private text and can fetch from this host, which can carry that text out",
+                "the automation reads private text and can fetch from this host, which can carry that text out",
+            ),
+        ];
+        for (stored, kind, for_fonso, on_card) in cases {
+            let stored = warning(&stored);
+            assert_eq!(stored["text"], for_fonso);
+            assert_eq!(
+                warning_on_card(&stored),
+                json!({"code": kind, "detail": on_card})
+            );
+        }
+        // Any other kind keeps its stored text.
+        let other = json!({"kind":"protected_root","text":"On macOS, it asks."});
+        assert_eq!(
+            warning_on_card(&other),
+            json!({"code":"protected_root","detail":"On macOS, it asks."})
+        );
+    }
 
     #[test]
     fn protected_root_warning_keeps_its_manifest_source_and_one_line_per_os() {

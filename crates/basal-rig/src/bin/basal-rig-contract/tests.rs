@@ -161,9 +161,9 @@ fn install_card_matching_uses_the_exact_intent_not_the_latest_pending_card() {
 }
 
 #[test]
-fn install_card_checks_match_v18_rendered_request_and_phone_projection() {
+fn install_card_checks_match_v116_rendered_request_and_phone_projection() {
     let vector: Value = serde_json::from_str(include_str!(
-        "../../../../../test-vectors/basal-flow-install-cards-v1.8/net.json"
+        "../../../../../test-vectors/basal-flow-install-cards-v1.16/works-for-agent.json"
     ))
     .unwrap();
     let request = &vector["params"];
@@ -211,13 +211,13 @@ fn install_card_checks_match_v18_rendered_request_and_phone_projection() {
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .find(|fact| fact["label"] == "Flow")
+        .find(|fact| fact["label"] == "Automation")
         .unwrap()["value"] = json!("different-flow");
     let mut wrong_flow_case = Case::new("wrong flow fact");
     check_rendered(&mut wrong_flow_case, &wrong_flow, &flow, request);
     assert!(failed_check(
         &wrong_flow_case,
-        "card fact 'Flow' matches the manifest as plain text"
+        "card fact 'Automation' matches the manifest as plain text"
     ));
 
     let mut changed_source = card.clone();
