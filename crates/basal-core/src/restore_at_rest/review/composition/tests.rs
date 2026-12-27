@@ -228,7 +228,7 @@ fn waiting_to_advance_discards_local_authority_from_the_read_snapshot() {
         "UPDATE installs SET install_id='new-pin', revoked_at=1 WHERE flow_id='ordinary'",
     );
     clock.set(END - 1);
-    let after = advance_store(store, observed).unwrap().unwrap();
+    let after = observed.advance_store(store).unwrap().unwrap();
     assert_eq!(after.candidates.binding.summary, summary);
     assert_eq!(after.effective_cutoff(), END);
     assert_eq!(after.next_due_ms(), None);

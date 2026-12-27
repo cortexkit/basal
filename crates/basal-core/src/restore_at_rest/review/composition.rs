@@ -31,9 +31,30 @@ impl<'a> CatalogEpoch<'a> {
     }
 }
 
-/// A reminder became due or a held instance reached its end, but the cutoff
-/// has not been saved. Use [`read_store`] to advance and read the review input.
+/// A reminder became due or a held instance reached its end, but the read
+/// snapshot did not yet record the crossing.
 pub struct Advancement(read::Crossing);
+
+impl Advancement {
+    /// End the read transaction and leave the [`Store::read`] closure before
+    /// calling this on the same store. The writer uses the observed crossing
+    /// even if the clock has moved back, and returns a fresh snapshot only
+    /// after commit.
+    pub fn advance_store(self, store: &Store) -> Result<Option<Snapshot>> {
+        store.write(|tx| {
+            let epoch = CatalogEpoch::capture(store);
+            match advance::advance(tx, Some(&self.0))? {
+                advance::Outcome::NotHeld => Ok(None),
+                advance::Outcome::Ready {
+                    binding,
+                    effective_cutoff,
+                    next_due_ms,
+                    ..
+                } => compose(tx, epoch, binding, effective_cutoff, next_due_ms).map(Some),
+            }
+        })
+    }
+}
 
 impl fmt::Debug for Advancement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -141,6 +162,8 @@ impl Snapshot {
 
 /// Read from an existing transaction on the store used to capture `epoch`.
 /// An unrecorded crossing returns no summary, candidate set or held count.
+/// Use [`Advancement::advance_store`] after leaving the read transaction to
+/// preserve the crossing observed in this snapshot.
 pub fn read_snapshot(tx: &Transaction<'_>, epoch: CatalogEpoch<'_>) -> Result<SnapshotRead> {
     match read::read(epoch.store, tx)? {
         read::Snapshot::NotHeld => Ok(SnapshotRead::NotHeld),
@@ -168,23 +191,8 @@ pub fn read_store(store: &Store) -> Result<Option<Snapshot>> {
     match result {
         SnapshotRead::NotHeld => Ok(None),
         SnapshotRead::Ready(snapshot) => Ok(Some(snapshot)),
-        SnapshotRead::AdvancementNeeded(observed) => advance_store(store, observed),
+        SnapshotRead::AdvancementNeeded(observed) => observed.advance_store(store),
     }
-}
-
-fn advance_store(store: &Store, observed: Advancement) -> Result<Option<Snapshot>> {
-    store.write(|tx| {
-        let epoch = CatalogEpoch::capture(store);
-        match advance::advance(tx, Some(&observed.0))? {
-            advance::Outcome::NotHeld => Ok(None),
-            advance::Outcome::Ready {
-                binding,
-                effective_cutoff,
-                next_due_ms,
-                ..
-            } => compose(tx, epoch, binding, effective_cutoff, next_due_ms).map(Some),
-        }
-    })
 }
 
 pub(super) fn compose(
