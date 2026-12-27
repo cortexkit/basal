@@ -57,12 +57,6 @@
       "values": []
     },
     {
-      "code": "flow_action_not_permitted",
-      "group": "permission",
-      "about": "This request does not have permission to change the automation.",
-      "values": []
-    },
-    {
       "code": "flow_change_unknown",
       "group": "other",
       "about": "Automations could not confirm whether the change took effect.",
@@ -156,12 +150,6 @@
       "code": "move_version_mismatch",
       "group": "update",
       "about": "The same package version contains different instructions on this computer.",
-      "values": []
-    },
-    {
-      "code": "operator_required",
-      "group": "permission",
-      "about": "Only the person who manages this computer can do that.",
       "values": []
     },
     {
