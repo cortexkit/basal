@@ -40,7 +40,7 @@ fn on_wire(package: &Value) -> Value {
     entry
 }
 
-fn generation(id: &str, active: bool, packages: &[Value]) -> Value {
+pub(super) fn generation(id: &str, active: bool, packages: &[Value]) -> Value {
     let target = json!({
         "generation_id": id,
         "consumers": ["basal", "another-module"],

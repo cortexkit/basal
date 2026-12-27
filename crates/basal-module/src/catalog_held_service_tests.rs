@@ -4,9 +4,42 @@ use cortexkit_bus_naming::AccountNames;
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use subc_client_rs::ModuleHandler;
 
+#[path = "catalog_assembled_held_tests.rs"]
+mod assembled;
+
 const READ: &str = "catalog.install_generation";
 const BLOB: &str = "catalog.read_blob";
 const ACK: &str = "catalog.ack_activation";
+
+fn service_config(path: PathBuf, runtime: Config) -> ModuleConfig {
+    let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
+    pool.warm_spares = 0;
+    ModuleConfig {
+        dry_run: DryRunConfig::new(path.with_extension("dry")),
+        store_path: path,
+        durability: Durability::throwaway(),
+        runtime,
+        pool,
+        engine: EngineConfig::default(),
+    }
+}
+
+async fn hello(handler: &BasalHandler, db: &Path, machine_id: Option<&str>) {
+    let storage = StorageDescriptor {
+        module_id: "basal".into(),
+        storage_namespace: "core".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: db.to_str().unwrap().into(),
+        },
+    };
+    let ack = serde_json::from_value(json!({
+        "negotiated_ver": subc_protocol::PROTOCOL_VERSION,
+        "subc_ops": [], "subc_capabilities": [], "storage": storage, "machine_id": machine_id
+    }))
+    .unwrap();
+    handler.on_hello_ack(&ack).await;
+}
 
 #[tokio::test]
 async fn held_service_installs_and_uses_both_watches_without_starting_automation() {
@@ -36,18 +69,7 @@ async fn held_service_installs_and_uses_both_watches_without_starting_automation
     }));
 
     let handler = BasalHandler::new(
-        Box::new(|path| {
-            let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
-            pool.warm_spares = 0;
-            ModuleConfig {
-                dry_run: DryRunConfig::new(path.with_extension("dry")),
-                store_path: path,
-                durability: Durability::throwaway(),
-                runtime: Fixture::config(),
-                pool,
-                engine: EngineConfig::default(),
-            }
-        }),
+        Box::new(|path| service_config(path, Fixture::config())),
         Box::new({
             let transport = transport.clone();
             move || Hosts {
@@ -61,20 +83,7 @@ async fn held_service_installs_and_uses_both_watches_without_starting_automation
     )
     .with_ready_hosts(Box::new(|| panic!("a held module must not call ready")))
     .with_event_reader(event_transport);
-    let storage = StorageDescriptor {
-        module_id: "basal".into(),
-        storage_namespace: "core".into(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: transport.entorhinal.db.to_str().unwrap().into(),
-        },
-    };
-    let ack = serde_json::from_value(json!({
-        "negotiated_ver": subc_protocol::PROTOCOL_VERSION,
-        "subc_ops": [], "subc_capabilities": [], "storage": storage, "machine_id": "local"
-    }))
-    .unwrap();
-    handler.on_hello_ack(&ack).await;
+    hello(&handler, &transport.entorhinal.db, Some("local")).await;
 
     async fn expect_call(calls: &mut tokio::sync::mpsc::UnboundedReceiver<String>, expected: &str) {
         let next = tokio::time::timeout(TIMEOUT, calls.recv())

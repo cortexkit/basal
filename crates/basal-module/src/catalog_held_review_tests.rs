@@ -27,8 +27,11 @@ type ObserveRequest = Box<dyn FnMut(&str) + Send>;
 struct ReviewTransport {
     entorhinal: Arc<Entorhinal>,
     next_blob: Mutex<Option<BlobBarrier>>,
+    generation_gate: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReadPermit>>>,
     observe_request: Mutex<Option<ObserveRequest>>,
 }
+
+type ReadPermit = std::sync::mpsc::Sender<()>;
 
 impl Transport for ReviewTransport {
     fn catalog(&self) -> Result<Value, WireError> {
@@ -39,6 +42,14 @@ impl Transport for ReviewTransport {
     }
 
     fn management(&self, module: &str, method: &str, params: Value) -> Result<Value, WireError> {
+        if method == "catalog.install_generation" {
+            let gate = lock(&self.generation_gate).clone();
+            if let Some(gate) = gate {
+                let (permit, waiting) = std::sync::mpsc::channel();
+                gate.send(permit).unwrap();
+                waiting.recv_timeout(TIMEOUT).unwrap();
+            }
+        }
         if method == "catalog.read_blob" {
             let barrier = self.next_blob.lock().unwrap().take();
             if let Some((entered, release)) = barrier {
@@ -101,6 +112,18 @@ impl Held {
     }
 
     fn stage(fixture: Fixture) -> (Arc<CheckedCatalog>, Arc<ReviewTransport>, TestDir) {
+        let (catalog, transport, dir) = Self::stop_fixture(fixture);
+        // A staged backup contains the store but not the serving run log.
+        std::fs::remove_dir_all(dir.0.join("run-log")).unwrap();
+        prepare_restore(
+            &transport.entorhinal.db,
+            "catalog-held-review",
+            FIXTURE_START_MS,
+        );
+        (catalog, transport, dir)
+    }
+
+    fn stop_fixture(fixture: Fixture) -> (Arc<CheckedCatalog>, Arc<ReviewTransport>, TestDir) {
         let Fixture {
             module,
             catalog,
@@ -109,25 +132,10 @@ impl Held {
             ..
         } = fixture;
         drop(module);
-        // A staged backup contains the store but not the serving run log.
-        std::fs::remove_dir_all(dir.0.join("run-log")).unwrap();
-        let db = entorhinal.db.clone();
-        let staged = basal_core::Store::open(&db, Durability::throwaway()).unwrap();
-        restore_at_rest::prepare(
-            &staged,
-            restore_at_rest::Inputs {
-                run_id: "catalog-held-review",
-                this_computer: false,
-                restored_at_ms: FIXTURE_START_MS - 2,
-                read_at_ms: FIXTURE_START_MS - 1,
-            },
-        )
-        .unwrap();
-        drop(staged);
-
         let transport = Arc::new(ReviewTransport {
             entorhinal,
             next_blob: Mutex::default(),
+            generation_gate: Mutex::default(),
             observe_request: Mutex::default(),
         });
         (catalog, transport, dir)
@@ -203,6 +211,20 @@ impl Held {
             HeldCommit::Applied { .. }
         ));
     }
+}
+
+fn prepare_restore(db: &Path, run_id: &str, now: i64) {
+    let staged = basal_core::Store::open(db, Durability::throwaway()).unwrap();
+    restore_at_rest::prepare(
+        &staged,
+        restore_at_rest::Inputs {
+            run_id,
+            this_computer: false,
+            restored_at_ms: now - 2,
+            read_at_ms: now - 1,
+        },
+    )
+    .unwrap();
 }
 
 fn fetch(package: &Value, transport: &dyn Transport) -> Root {
