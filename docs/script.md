@@ -350,7 +350,7 @@ grant refusals, and expired instances are terminal rejections visible to the
 script. Capture and live dry runs only record that the flow would resolve its
 waits; neither sends a resolution. Resolving a wait does not unblock the board
 item: its owner must update the item. Core owns the consent card's `Waits` fact
-(“Can mark your board waits on this flow as met or failed”) and the terminal wait
+(“Can mark your board waits on this automation as met or failed”) and the terminal wait
 markers, including `ended_without_resolving` when a flow ends without resolving.
 
 ## Posting to a room

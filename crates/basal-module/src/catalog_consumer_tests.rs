@@ -1893,7 +1893,7 @@ fn catalog_consumer_check_refuses_unsupported_secret_declarations() {
             json!({"ok":false,"refusals":[{
                 "package":NAME,
                 "field":"secrets",
-                "reason":"catalog_secrets_unsupported: Flows that declare secrets cannot be installed through the catalog yet. Install this flow as your own flow instead."
+                "reason":"catalog_secrets_unsupported: The Catalog cannot install this automation with these key settings."
             }]})
         );
         assert_eq!(

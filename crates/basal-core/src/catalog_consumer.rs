@@ -446,8 +446,8 @@ impl Runtime {
         {
             return Err(Error::content(
                 "secrets",
-                "catalog_secrets_unsupported: Flows that declare secrets cannot be installed \
-                 through the catalog yet. Install this flow as your own flow instead.",
+                "catalog_secrets_unsupported: The Catalog cannot install this automation \
+                 with these key settings.",
             ));
         }
         let stored = self.store().read(|conn| {
