@@ -485,6 +485,60 @@ fn event_pull_counts_sequentially_and_acks_only_committed_receipts() {
 }
 
 #[test]
+fn on_create_github_activity_runs_once_with_a_null_or_dated_expiry() {
+    use crate::packages::InstanceMaker;
+    use crate::templates::InstanceLifetimeRequest;
+
+    let f = Fixture::new("ongoing-github-activity");
+    let mut manifest: Value = serde_json::from_str(include_str!(
+        "../../../templates/github-repo-events/manifest.json"
+    ))
+    .unwrap();
+    manifest["template"]["max_lifetime"] = json!("until_stopped");
+    let script = include_str!("../../../templates/github-repo-events/flow.js");
+    crate::test_support::seed_stored_version(&f.rt, script, &manifest.to_string(), true).unwrap();
+    let start = |lifetime| {
+        f.rt.instantiate_selected_with_lifetime(
+            "github-repo-events",
+            None,
+            "BASAL",
+            &json!({"repo":"example/project"}),
+            lifetime,
+            InstanceMaker::Agent { agent_id: "BASAL" },
+        )
+    };
+    let omitted = |without_end_capability| InstanceLifetimeRequest::Omitted {
+        without_end_capability,
+    };
+    assert!(start(omitted(Some(false))).is_err());
+    assert!(f.ids().is_empty());
+    let (ongoing, _) = start(omitted(Some(true))).unwrap();
+    assert_eq!(ongoing.get("expires_at"), Some(&Value::Null));
+    let first = f.ids();
+    assert_eq!(first.len(), 1);
+    let run = f.store.read(|c| sql::live(c, &first[0])).unwrap().unwrap();
+    assert_eq!(run.trigger, json!({"kind":"created","expires_at_ms":null}));
+    start(omitted(Some(true))).unwrap();
+    assert_eq!(f.ids(), first);
+
+    f.rt.end_instance(ongoing["flow_id"].as_str().unwrap())
+        .unwrap();
+    let (dated, _) = start(InstanceLifetimeRequest::Dated("1h")).unwrap();
+    assert!(dated["expires_at"].is_i64());
+    assert_eq!(
+        start(omitted(Some(true))).unwrap().0["expires_at"],
+        dated["expires_at"]
+    );
+    let next = f.ids();
+    assert_eq!(next.len(), 1);
+    let run = f.store.read(|c| sql::live(c, &next[0])).unwrap().unwrap();
+    assert_eq!(
+        run.trigger,
+        json!({"kind":"created","expires_at_ms":dated["expires_at"]})
+    );
+}
+
+#[test]
 fn on_create_is_atomic_across_crashes_and_runs_once_per_creation() {
     for boundary in [Boundary::AdmissionWritten, Boundary::AdmissionCommitted] {
         let dir = crate::test_support::timestamp_scratch("run-admission", "on-create-crash");

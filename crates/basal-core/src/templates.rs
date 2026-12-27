@@ -185,20 +185,19 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
         if limits.max_live.is_some_and(|n| !(1..=10_000).contains(&n)) {
             return Err(bound("template.max_live", "must be 1 to 10000"));
         }
-        // These templates use a deadline for catch-up, a due-time promise, or
-        // setup that receives the expiry in its creation trigger.
+        // One-shot schedules and `fire_is_due` need an actual deadline.
+        // A startup check can run without one if its template opts in.
         if limits.lifetime()? == TemplateLifetime::UntilStopped
             && (manifest
                 .trigger
                 .schedule
                 .as_ref()
                 .is_some_and(|s| s.at.is_some())
-                || limits.fire_is_due
-                || manifest.trigger.on_create == Some(true))
+                || limits.fire_is_due)
         {
             return Err(bound(
                 "template.max_lifetime",
-                "until_stopped cannot be used with a one-shot schedule, fire_is_due, or on_create",
+                "until_stopped cannot be used with a one-shot schedule or fire_is_due",
             ));
         }
         if decls.len() > 16 {
