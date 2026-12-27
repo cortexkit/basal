@@ -78,6 +78,40 @@ pub struct Summary {
     pub restored_programs_digest: String,
 }
 
+impl Summary {
+    /// What the person should review. These counts overlap: a paused
+    /// automation can also have a reminder in the backup. A missing start
+    /// says nothing about delivery on the source computer after the backup.
+    pub fn todo(&self) -> Vec<cortexkit_causes::Cause> {
+        use cortexkit_causes::{Cause, Value};
+
+        let mut due = 0;
+        let mut unfinished = 0;
+        for reminder in &self.reminders {
+            match reminder.outcome {
+                ReminderOutcome::NotStarted => due += 1,
+                ReminderOutcome::StartedUnknown => unfinished += 1,
+                ReminderOutcome::Upcoming => {}
+            }
+        }
+        [
+            (
+                "restore_automations_paused",
+                "settings",
+                self.held_flow_ids.len(),
+            ),
+            ("restore_reminders_due", "other", due),
+            ("restore_reminders_unfinished", "other", unfinished),
+        ]
+        .into_iter()
+        .filter(|&(_, _, count)| count != 0)
+        .map(|(code, group, count)| {
+            Cause::new(code, group).with_value("count", Value::Integer(count as u64))
+        })
+        .collect()
+    }
+}
+
 /// Counts for this pass. Existing pauses and removals are counted separately
 /// from transitions. Reminder counts include entries carried forward.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +388,14 @@ mod tests {
         let summary = prepare(f.store(), INPUTS).unwrap();
         assert_eq!(f.store().write_transactions_for_test(), writes + 1);
         assert_eq!(
+            serde_json::to_value(summary.todo()).unwrap(),
+            json!([
+                {"code":"restore_automations_paused","group":"settings","values":{"count":8}},
+                {"code":"restore_reminders_due","group":"other","values":{"count":2}},
+                {"code":"restore_reminders_unfinished","group":"other","values":{"count":1}}
+            ])
+        );
+        assert_eq!(
             summary.counts,
             Counts {
                 flows_held: 8,
@@ -510,6 +552,14 @@ mod tests {
         .unwrap();
         assert_eq!(second.held_flow_ids, ["carry", "reclassify", "resume"]);
         assert_eq!(
+            serde_json::to_value(second.todo()).unwrap(),
+            json!([
+                {"code":"restore_automations_paused","group":"settings","values":{"count":3}},
+                {"code":"restore_reminders_due","group":"other","values":{"count":2}},
+                {"code":"restore_reminders_unfinished","group":"other","values":{"count":2}}
+            ])
+        );
+        assert_eq!(
             second.reminders,
             [
                 reminder("carry", 12_000, ReminderOutcome::NotStarted),
@@ -622,6 +672,7 @@ mod tests {
             let summary = prepare(f.store(), input).unwrap();
             assert_eq!(f.store().write_transactions_for_test(), start + 1);
             assert_eq!(summary.counts, Counts::default());
+            assert!(summary.todo().is_empty());
             assert_eq!(summary.old_rows_through, OldRowsThrough::default());
             assert!(summary.held_flow_ids.is_empty());
             assert!(summary.reminders.is_empty());

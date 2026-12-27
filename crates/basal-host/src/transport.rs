@@ -390,9 +390,12 @@ const MODULE_OFF_PROBE_DEADLINE: Duration = Duration::from_secs(2);
 /// `expected_back: false`. A module stopped for an update carries the same
 /// state with `expected_back: true`, and a module that lacks the requested
 /// role says `expected_back: false` without a state; neither is turned off.
+/// During a restore the service also says not to wait. That is not an
+/// operator opt-out and must not remove packages from an install plan.
 fn module_off_refusal(body: &subc_protocol::ErrorBody) -> bool {
     let detail = body.detail.as_ref();
     body.code == subc_protocol::error_codes::TARGET_UNAVAILABLE
+        && detail.and_then(|d| d.get("reason")).and_then(Value::as_str) != Some("restoring")
         && detail.and_then(|d| d.get("state")).and_then(Value::as_str) == Some("disabled")
         && detail
             .and_then(|d| d.get("expected_back"))
@@ -580,12 +583,13 @@ fn bind_error(open: WireError, codemode: bool) -> WireError {
 
 /// Whether a flow's call to `module` should wait after this `route.open`
 /// refusal, because the module is stopped for now. The daemon says so with
-/// `expected_back: true`. Prefrontal counts as coming back whenever it is
-/// stopped, also when the daemon doesn't expect it: a placement script turns a
-/// module off to replace it, and a message given up meanwhile is lost for good.
+/// `expected_back: true`. Outside a restore, wait even if the daemon doesn't
+/// expect Prefrontal back: a placement script turns a module off to replace
+/// it, and a message given up meanwhile is lost for good.
 fn stopped_for_now(body: &subc_protocol::ErrorBody, module: &str) -> bool {
     let detail = |name| body.detail.as_ref().and_then(|detail| detail.get(name));
     body.code == subc_protocol::error_codes::TARGET_UNAVAILABLE
+        && detail("reason").and_then(Value::as_str) != Some("restoring")
         && detail("state").is_some()
         && (detail("expected_back").and_then(Value::as_bool) == Some(true)
             || module == crate::core_identity::CORE_MODULE)
@@ -2523,6 +2527,11 @@ pub(crate) mod tests {
                 json!({"state":"disabled","expected_back":true,"reason":"updating","until_ms":1_800_000_600_000_u64})
             )
         ));
+        // A restore stops callers from waiting, not from keeping their packages.
+        assert!(!refusal(
+            "target_unavailable",
+            Some(json!({"reason":"restoring","state":"disabled","expected_back":false}))
+        ));
         // A daemon that could not read its recovery verdict omits it.
         assert!(!refusal(
             "target_unavailable",
@@ -4043,8 +4052,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A flow's call waits for a module that is stopped for now, and always for
-    /// Prefrontal. A module that a person turned off gets no such wait.
+    /// A flow waits for Prefrontal during an update, but not during a restore.
     #[test]
     fn a_flow_call_waits_for_a_module_that_is_stopped_for_now() {
         use crate::flow_refusal::RefusalReason::ModuleReloading;
@@ -4063,6 +4071,16 @@ pub(crate) mod tests {
                 "prefrontal",
                 json!({"state":"disabled","expected_back":false}),
                 true,
+            ),
+            (
+                "prefrontal",
+                json!({"reason":"restoring","state":"disabled","expected_back":false}),
+                false,
+            ),
+            (
+                "prefrontal",
+                json!({"reason":"restoring","expected_back":false}),
+                false,
             ),
             (
                 "prefrontal",
