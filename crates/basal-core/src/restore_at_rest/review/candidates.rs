@@ -4,13 +4,15 @@ use std::fmt;
 
 use rusqlite::{Row, Transaction, types::FromSql};
 
-use crate::{CoreError, Result};
+use crate::catalog_consumer::held::release::set::{CatalogEvidenceEpoch, CatalogPackageEvidence};
+use crate::{CoreError, Result, Store};
 
 use super::super::{
     binding::{self, Binding, Evidence},
     serving::validate_serving,
 };
 
+mod catalog;
 mod standing;
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,7 @@ pub(crate) struct Candidate {
     pub(crate) approved_version: Option<u32>,
     pub(crate) standing: standing::Facts,
     pub(crate) time: time::Facts,
+    pub(crate) catalog: Option<CatalogPackageEvidence>,
     pub(crate) locally_eligible: bool,
 }
 
@@ -53,7 +56,13 @@ impl fmt::Debug for Candidates {
 
 /// Read the held set in the caller's transaction. No held binding is distinct
 /// from a valid held binding with zero rows.
-pub(crate) fn read(tx: &Transaction<'_>) -> Result<Option<Candidates>> {
+/// Capture the Catalog epoch before establishing a read snapshot, or on entry
+/// to a transaction that already holds SQLite's writer.
+pub(crate) fn read(
+    store: &Store,
+    tx: &Transaction<'_>,
+    epoch: CatalogEvidenceEpoch,
+) -> Result<Option<Candidates>> {
     let Evidence::Held(binding) = binding::load_binding(tx)? else {
         return Ok(None);
     };
@@ -77,6 +86,7 @@ pub(crate) fn read(tx: &Transaction<'_>) -> Result<Option<Candidates>> {
             .ok_or_else(|| CoreError::Corrupt("missing restore candidate flow".into()))?;
         rows.push(candidate(tx, flow_id, row, &times)?);
     }
+    catalog::apply(store, tx, &binding, epoch, &mut rows)?;
     Ok(Some(Candidates { binding, rows }))
 }
 
@@ -114,6 +124,7 @@ fn candidate(
         approved_version,
         standing,
         time,
+        catalog: None,
         locally_eligible,
     })
 }

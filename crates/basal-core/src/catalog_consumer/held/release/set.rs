@@ -12,7 +12,7 @@ use crate::{CoreError, Result, Store};
 #[derive(Clone, Copy)]
 pub(crate) struct CatalogEvidenceEpoch(u64);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CatalogPackageEvidence {
     pub(crate) baseline: Option<PackageIdentity>,
     pub(crate) pinned: Option<PackageIdentity>,

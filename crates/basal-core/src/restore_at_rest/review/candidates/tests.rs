@@ -23,13 +23,18 @@ const INPUTS: Inputs<'static> = Inputs {
 
 fn read_snapshot(store: &Store) -> Result<Option<Candidates>> {
     store.read(|conn| {
+        let epoch = store.capture_held_catalog_epoch();
         let tx = conn.unchecked_transaction()?;
         let before = tx.total_changes();
-        let result = read(&tx);
+        let result = read(store, &tx, epoch);
         assert_eq!(tx.total_changes(), before, "candidate read changed rows");
         tx.commit()?;
         result
     })
+}
+
+fn read_writer(store: &Store, tx: &Transaction<'_>) -> Result<Option<Candidates>> {
+    read(store, tx, store.capture_held_catalog_epoch())
 }
 
 #[test]
@@ -155,7 +160,10 @@ fn rejects_damage_to_any_listed_flow() {
         store
             .write(|tx| {
                 tx.execute_batch(sql)?;
-                assert!(matches!(read(tx), Err(CoreError::Corrupt(_))), "{sql}");
+                assert!(
+                    matches!(read_writer(store, tx), Err(CoreError::Corrupt(_))),
+                    "{sql}"
+                );
                 Ok(())
             })
             .unwrap();
@@ -316,7 +324,7 @@ fn eligibility_cases(store: &Store, cases: &[(&str, bool)]) {
             .write(|tx| {
                 tx.execute_batch("SAVEPOINT eligibility_case")?;
                 tx.execute_batch(sql)?;
-                let snapshot = read(tx)?.unwrap();
+                let snapshot = read_writer(store, tx)?.unwrap();
                 assert_eq!(snapshot.rows.len(), 1);
                 assert_eq!(snapshot.rows[0].locally_eligible, *eligible, "{sql}");
                 tx.execute_batch("ROLLBACK TO eligibility_case; RELEASE eligibility_case")?;
@@ -412,7 +420,7 @@ fn registered_package_requires_both_install_ids_and_the_pinned_registration() {
                 "INSERT INTO instance_revocations(flow_id,version,reason,revoked_at)
                  VALUES ('flow',2,'test',1)",
             )?;
-            let snapshot = read(tx)?.unwrap();
+            let snapshot = read_writer(store, tx)?.unwrap();
             let row = &snapshot.rows[0];
             assert!(row.standing.current.is_some());
             assert!(row.standing.approval.is_none());
@@ -486,7 +494,7 @@ fn resolves_owner_only_from_the_flow_or_a_single_version_author() {
             .write(|tx| {
                 tx.execute_batch("SAVEPOINT owner_case")?;
                 tx.execute_batch(sql)?;
-                let mut snapshot = read(tx)?.unwrap();
+                let mut snapshot = read_writer(store, tx)?.unwrap();
                 let row = snapshot.rows.pop().unwrap();
                 tx.execute_batch("ROLLBACK TO owner_case; RELEASE owner_case")?;
                 Ok(row)
@@ -888,7 +896,7 @@ fn corrupt_schedule_facts_abort_the_snapshot_even_when_the_automation_is_refused
             ] {
                 tx.execute_batch("SAVEPOINT invalid_timing")?;
                 tx.execute_batch(sql)?;
-                assert_eq!(read(tx).unwrap_err(), CoreError::Corrupt(error.into()));
+                assert_eq!(read_writer(store, tx).unwrap_err(), CoreError::Corrupt(error.into()));
                 tx.execute_batch("ROLLBACK TO invalid_timing; RELEASE invalid_timing")?;
             }
             Ok(())

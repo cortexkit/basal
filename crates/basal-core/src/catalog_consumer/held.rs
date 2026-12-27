@@ -492,7 +492,7 @@ fn flows_match_selection(flows: &BTreeMap<String, Flow<'_>>, selection: &Selecti
 
 #[cfg(test)]
 thread_local! {
-    static SELECTED_ROWS_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SELECTED_ROWS_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn selected_rows_match(conn: &Connection, selection: &Selection) -> Result<bool> {
