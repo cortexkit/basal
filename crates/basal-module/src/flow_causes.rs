@@ -200,5 +200,7 @@ pub(crate) fn run(row: &mut Value, state: RunState) {
         RunState::NeedsReconcile => Fact::NeedsReconcile,
         RunState::Pending | RunState::Running | RunState::Suspended | RunState::Succeeded => return,
     };
-    on_row(row, fact.cause().with_started(Started::UNKNOWN));
+    // A past run is not an unanswered change request. The app uses `started`
+    // to decide whether to offer a retry or warn about a lost reply.
+    self::row(row, fact);
 }

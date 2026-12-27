@@ -42,8 +42,7 @@
       "causes": [
         {
           "code": "run_cancelled",
-          "group": "other",
-          "started": "unknown"
+          "group": "other"
         }
       ],
       "outcome": "cancelled"
@@ -88,8 +87,7 @@
         "causes": [
           {
             "code": "run_cancelled",
-            "group": "other",
-            "started": "unknown"
+            "group": "other"
           }
         ],
         "ended_at_ms": 1777593600002,
@@ -140,8 +138,7 @@
       "causes": [
         {
           "code": "run_failed",
-          "group": "other",
-          "started": "unknown"
+          "group": "other"
         }
       ],
       "outcome": "failed"
@@ -186,8 +183,7 @@
         "causes": [
           {
             "code": "run_failed",
-            "group": "other",
-            "started": "unknown"
+            "group": "other"
           }
         ],
         "ended_at_ms": 1777593600001,
@@ -238,8 +234,7 @@
       "causes": [
         {
           "code": "run_engine_mismatch",
-          "group": "update",
-          "started": "unknown"
+          "group": "update"
         }
       ],
       "outcome": "engine_mismatch"
@@ -284,8 +279,7 @@
         "causes": [
           {
             "code": "run_engine_mismatch",
-            "group": "update",
-            "started": "unknown"
+            "group": "update"
           }
         ],
         "ended_at_ms": 1777593600003,
@@ -378,8 +372,7 @@
         "causes": [
           {
             "code": "flow_needs_reconcile",
-            "group": "other",
-            "started": "unknown"
+            "group": "other"
           }
         ],
         "ended_at_ms": null,
@@ -468,8 +461,7 @@
           "causes": [
             {
               "code": "run_cancelled",
-              "group": "other",
-              "started": "unknown"
+              "group": "other"
             }
           ],
           "outcome": "cancelled"
@@ -571,8 +563,7 @@
           "causes": [
             {
               "code": "run_failed",
-              "group": "other",
-              "started": "unknown"
+              "group": "other"
             }
           ],
           "outcome": "failed"
@@ -844,8 +835,7 @@
           "causes": [
             {
               "code": "run_engine_mismatch",
-              "group": "update",
-              "started": "unknown"
+              "group": "update"
             }
           ],
           "outcome": "engine_mismatch"

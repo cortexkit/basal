@@ -106,8 +106,7 @@
       "causes": [
         {
           "code": "run_failed",
-          "group": "other",
-          "started": "unknown"
+          "group": "other"
         }
       ],
       "outcome": "failed"
@@ -152,8 +151,7 @@
         "causes": [
           {
             "code": "run_failed",
-            "group": "other",
-            "started": "unknown"
+            "group": "other"
           }
         ],
         "ended_at_ms": 1777593600002,
@@ -221,8 +219,7 @@
           "causes": [
             {
               "code": "run_failed",
-              "group": "other",
-              "started": "unknown"
+              "group": "other"
             }
           ],
           "outcome": "failed"
@@ -319,8 +316,7 @@
           "causes": [
             {
               "code": "run_failed",
-              "group": "other",
-              "started": "unknown"
+              "group": "other"
             }
           ],
           "outcome": "failed"
@@ -514,8 +510,7 @@
           "causes": [
             {
               "code": "run_failed",
-              "group": "other",
-              "started": "unknown"
+              "group": "other"
             }
           ],
           "outcome": "failed"

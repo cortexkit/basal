@@ -207,7 +207,7 @@ async fn overview_watch_vectors_carry_run_causes_in_snapshots_and_changes() {
     assert_eq!(&changed["flows"][0], row);
     assert_eq!(
         row["last_run"]["causes"],
-        json!([{"code":"run_failed","group":"other","started":"unknown"}])
+        json!([{"code":"run_failed","group":"other"}])
     );
     cancel(&mut harness, route, corr).await;
     cancel(&mut harness, route, full).await;

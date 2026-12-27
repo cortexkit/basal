@@ -288,7 +288,7 @@ fn flow_causes_phone_extra_vectors() {
         let detail = &answers[&format!("details-{id}")];
         let cause = &detail["runs"][0]["causes"][0];
         assert_eq!(cause["code"], code);
-        assert_eq!(cause["started"], "unknown");
+        assert!(cause.get("started").is_none(), "{id}: {cause}");
         if id != "reconcile" {
             assert_eq!(detail["last_run"]["causes"][0], *cause);
         } else {

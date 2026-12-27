@@ -608,7 +608,7 @@ fn phone_details_fields_precedence_history_and_limits() {
     assert_eq!(
         detail["last_run"],
         json!({"at_ms":T0+90,"outcome":"failed",
-            "causes":[{"code":"run_failed","group":"other","started":"unknown"}]})
+            "causes":[{"code":"run_failed","group":"other"}]})
     );
     assert_eq!(
         detail["installs"][0],
@@ -665,7 +665,7 @@ fn phone_details_fields_precedence_history_and_limits() {
     assert!(disabled.get("causes").is_none());
     assert_eq!(
         disabled["runs"][0]["causes"],
-        json!([{"code":"flow_needs_reconcile","group":"other","started":"unknown"}])
+        json!([{"code":"flow_needs_reconcile","group":"other"}])
     );
     op(&f, "flow.uninstall", json!({"flow_id":"flow-details"}));
     assert!(ids(&op(&f, "flow.overview", json!({}))).is_empty());
