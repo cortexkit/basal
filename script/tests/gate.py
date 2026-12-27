@@ -412,6 +412,14 @@ elif tool == "ck" and "--lane" in args:
         self.assertFalse(any(c[1:3] == ["-m", "unittest"] for c in calls))
         self.assertIn("PASS scripts (", result.stdout)
 
+    def test_shellcheck_precedes_dispatch_even_when_scripts_are_deferred(self):
+        result = self.run_gate("--skip-lane", "scripts")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.recorded_calls()
+        checked = calls.index(["shellcheck", "-x", "script/gate.sh", "script/stage.sh"])
+        dispatched = next(i for i, call in enumerate(calls) if call[0] == "ck")
+        self.assertLess(checked, dispatched)
+
     def test_skip_scripts_does_not_dispatch_or_run_locally(self):
         result = self.run_gate("--skip-lane", "scripts", "--skip-lane", "linux", "--skip-lane", "windows")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

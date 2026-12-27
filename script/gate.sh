@@ -126,6 +126,14 @@ unix_tests() {
     fi
 }
 
+check_shell_scripts() {
+    # Check shell scripts before sending tests to the Linux runner, which
+    # has no ShellCheck. Manual runs need this check during preparation too.
+    run shellcheck --version
+    shellcheck --version | grep -q 'version: 0.11.0' || { echo 'shellcheck 0.11.0 required for CI parity' >&2; return 1; }
+    run shellcheck -x script/*.sh
+}
+
 remote_lane() {
     local platform=$1
     shift
@@ -136,7 +144,6 @@ remote_lane() {
         *) echo "Lane $platform refuses to build on $(uname -s)" >&2; return 1 ;;
     esac
     if [[ $platform == scripts ]]; then
-        run shellcheck -x script/*.sh
         run /bin/sh -n script/stage.sh
         run python3 script/check-ckdev-names.py
         run python3 -m unittest -v \
@@ -266,6 +273,7 @@ if [[ $clean_tools == yes ]]; then
     exit
 fi
 if [[ $prepare_tools == yes ]]; then
+    check_shell_scripts
     "$python" script/gate_support.py tools "$root"
     echo 'Offline inputs prepared in .gate-inputs/nats; run --clean-tools before committing.'
     exit
@@ -343,9 +351,7 @@ echo "Snapshot HEAD: $(git rev-parse HEAD); base: $base; mode: $mode"
 fast() {
     run "$python" --version
     run "$python" script/gate_support.py fmt
-    run shellcheck --version
-    shellcheck --version | grep -q 'version: 0.11.0' || { echo 'shellcheck 0.11.0 required for CI parity' >&2; return 1; }
-    run shellcheck -x script/*.sh
+    check_shell_scripts
     run /bin/sh -n script/stage.sh
     run "$python" script/check-ckdev-names.py
     if [[ $(uname -s) == Darwin ]]; then
