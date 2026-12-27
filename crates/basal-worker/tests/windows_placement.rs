@@ -15,13 +15,23 @@ fn compare_released_worker() {
     })
     .unwrap();
     let mut successes = Vec::new();
-    for mode in ["inherited", "package", "inherited-again"] {
+    let modes = ["private", "image-read", "image-rx", "package", "private-again"];
+    for mode in modes {
         let dir = root.join(mode);
-        std::fs::create_dir(&dir).unwrap();
+        assert!(dir.is_dir());
         let image = dir.join("ckdev-basal-worker.exe");
         std::fs::copy(root.join("ck-basal-worker.exe"), &image).unwrap();
         if mode == "package" {
             grant_test_binary_directory(&image, &package).unwrap();
+        } else if mode.starts_with("image-") {
+            let rights = if mode == "image-read" { "R" } else { "RX" };
+            assert!(Command::new("icacls")
+                .arg(&image)
+                .arg("/grant")
+                .arg(format!("*{}:({rights})", package.as_str()))
+                .status()
+                .unwrap()
+                .success());
         }
         for path in [&dir, &image] {
             assert!(Command::new("icacls").arg(path).status().unwrap().success());
@@ -43,5 +53,6 @@ fn compare_released_worker() {
             successes.push(mode);
         }
     }
-    assert_eq!(successes, ["inherited", "package", "inherited-again"]);
+    println!("Successful placements: {successes:?}");
+    assert_eq!(successes, modes);
 }

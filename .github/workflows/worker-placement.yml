@@ -32,7 +32,19 @@ jobs:
           if ((Get-FileHash $zip).Hash -ne '${{ matrix.digest }}') { throw 'Wrong worker archive' }
           Expand-Archive $zip -DestinationPath $root
           $env:TRIAL_ROOT = $root
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          foreach ($mode in 'private','image-read','image-rx','package','private-again') {
+            $path = Join-Path $root $mode
+            New-Item -ItemType Directory -Path $path | Out-Null
+            $acl = [Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+            Set-Acl -LiteralPath $path -AclObject $acl
+            $got = Get-Acl -LiteralPath $path
+            if (!$got.AreAccessRulesProtected -or $got.Access.Count -ne 1) { throw 'Unexpected folder permissions' }
+          }
           rustup toolchain install stable --profile minimal
           rustc +stable -vV
+          if ($env:RUNNER_ARCH -eq 'ARM64' -and !(rustc +stable -vV | Select-String 'host: aarch64-')) { throw 'Wrong build target' }
           cargo +stable test --locked -p basal-worker --test windows_placement -- --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
