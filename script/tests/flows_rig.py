@@ -64,6 +64,23 @@ cmd_start
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("refusing: port 8791 is already taken by pid 25910", result.stderr)
 
+    def test_service_identity_must_match_the_launched_pid(self):
+        with tempfile.TemporaryDirectory() as home:
+            for label in ("daemon", "service"):
+                for pid in (123, 1234):
+                    with self.subTest(label=label, pid=pid):
+                        result = self.run_shell('''
+guard_port_ours() { :; }
+conn_pid() { echo 123; }
+rig_ck() { echo "$LABEL 0.78.0 · pid $ANSWER · up 1s"; }
+check_daemon_identity 123
+''', home, {"LABEL": label, "ANSWER": str(pid)})
+                        if pid == 123:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                        else:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("not the rig daemon 123", result.stderr)
+
     def test_start_rejects_production_daemon_even_under_the_ckdev_name(self):
         with tempfile.TemporaryDirectory() as home:
             result = self.run_shell('''

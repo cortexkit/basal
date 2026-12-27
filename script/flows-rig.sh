@@ -376,7 +376,7 @@ os.execvp(sys.argv[1], sys.argv[1:])' \
 }
 
 # `ck` against the rig. SUBC_CONNECTION_FILE is exclusive in ck's discovery
-# (it never falls back to another daemon), and any `daemon: <path>` line ck
+# (it never falls back to another daemon), and any service path that ck
 # prints must name the rig's connection file. ck prints that line only after
 # a module mutation; for read verbs, check_daemon_identity compares pids.
 rig_ck() {
@@ -385,7 +385,7 @@ rig_ck() {
     die "ck $* failed"
   }
   printf '%s\n' "$out"
-  named=$(printf '%s\n' "$out" | sed -n 's/^daemon: \(\/.*\)$/\1/p')
+  named=$(printf '%s\n' "$out" | sed -En 's/^(service|daemon): (\/.*)$/\2/p')
   if [ -n "$named" ] && [ "$named" != "$CONN" ]; then
     die "ck $* answered from $named, not the rig's $CONN"
   fi
@@ -1453,7 +1453,7 @@ check_daemon_identity() {
   [ "$(conn_pid)" = "$expected" ] || die "$CONN names pid $(conn_pid), not the rig daemon $expected"
   out=$(rig_ck daemon)
   printf '%s\n' "$out"
-  answered=$(printf '%s\n' "$out" | sed -n 's/^daemon .* · pid \([0-9][0-9]*\) · .*/\1/p')
+  answered=$(printf '%s\n' "$out" | sed -En 's/^(service|daemon) .* · pid ([0-9]+) · .*/\2/p')
   [ "$answered" = "$expected" ] || die "ck reached daemon pid '$answered', not the rig daemon $expected"
 }
 
