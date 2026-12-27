@@ -1364,9 +1364,21 @@ fn stopped_words(conn: &rusqlite::Connection, flow: &str) -> crate::Result<(Stri
     let by = record.and_then(|flow| flow.disabled_by.as_deref());
     let reason = record.and_then(|flow| flow.disabled_reason.as_deref());
     let (because, advice) = match by {
+        Some(by)
+            if install::is_operator(by)
+                && reason == Some(operator_stop::REASON)
+                && crate::decisions::resume::awaiting_resume(conn, flow)? =>
+        {
+            (
+                "the person removed an automation for this target",
+                "Don't create another copy. Wait for the person to press Resume",
+            )
+        }
+        // Resuming the original watch does not lift a different copy's pause.
+        // That copy can outlive its question.
         Some(by) if install::is_operator(by) && reason == Some(operator_stop::REASON) => (
-            "the person removed an automation for this target",
-            "Don't create another copy. Wait for the person to press Resume",
+            "this copy still needs the person's approval",
+            "Don't create another copy. Only the person can press Resume for this copy in Flows",
         ),
         Some(by) if install::is_operator(by) => (
             "the person switched it off or removed it",

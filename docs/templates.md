@@ -350,7 +350,7 @@ Reply:
 Refusals do not change the copy. A repeat never drops a finite end. Pausing an ongoing copy does not free its slot; ending or removing it does.
 
 After a person uninstalls a watch, a new or reopened instance for the same
-owning agent, resolved template, and target also comes back with `paused: true`,
+owning agent, template family, and target also comes back with `paused: true`,
 even if its settings produce a different flow ID. It has no scheduled fires or
 creation run until the person presses **Resume** on that instance. A card shows
 the requesting Fonso and all the new settings. It applies only to this copy,
@@ -358,9 +358,12 @@ version and end date. Declining or not answering leaves the copy paused. A
 repeat request doesn't ask again after a decline. If the end date or version
 changes while the card is open, it replaces the old question. Resuming
 one copy doesn't resume another. The uninstall puts matching requests on hold
-until the original instance itself is resumed. A request to extend a still-live
-copy is unchanged. An ordinary pause, expiry, or end does not put other copies
-on hold.
+until the original instance itself is resumed. A copy already paused stays
+paused even if it ends and is requested again. If its card has closed and
+the original removal no longer applies, the person can still press **Resume**
+on that copy in **Flows**. Extending an existing live copy neither pauses
+it nor lifts a pause. An ordinary pause, expiry, or end does not put other
+copies on hold.
 
 Basal compares the validated settings for the target, not the spelling of the
 request. `watch-file` compares the resolved path; `watch-git` compares the
@@ -372,7 +375,8 @@ to ASCII case or branch. Two repository filters overlap if a repository could
 match both; `*` matches any sequence, including `/`. Pausing an overlapping
 request does not put additional repositories on hold. `remind-at` compares
 both the normalized instant and the exact note. Other templates continue to
-compare all settings. These rules apply to both built-in and catalog forms.
+compare all settings. The built-in and Catalog forms of each listed template
+are one family. Replacing the built-in template does not forget a removal.
 If the saved settings of a removed watch cannot identify its target and no
 other removal matches, `removed_target_unreadable` stops the request.
 
@@ -413,7 +417,9 @@ When an old name is resolved, `template` is the replacement package id and
 
 ### `flow.instance.end`
 
-Request `{"flow_id": "string"}`, from the owning agent or the operator. Reply `{"flow_id": "string", "ended": true}`; a repeat returns `ended: false`. Ending is permanent for that id: no more runs and no schedule. The instance is kept for history. Creating the same valid values again later reopens the same id with an expiry that never shortens its previous expiry. Anyone else is refused with `not_permitted`. An existing ordinary flow or persona instance returns `package_not_template`; persona instances belong to the persona reconciler. An unknown id returns `not_found` to the operator, consistently with `flow.disable`; nonowners are refused before looking up template metadata.
+Request `{"flow_id": "string"}`, from the owning agent or the operator. Reply `{"flow_id": "string", "ended": true}`; a repeat returns `ended: false`. Ending stops the schedule and further runs. The instance is kept for history. Creating the same valid values again reopens the same id. Its new end follows the rules for ended copies in the `flow.instantiate` table above.
+
+Anyone else is refused with `not_permitted`. An existing ordinary flow or persona instance returns `package_not_template`; persona instances belong to the persona reconciler. An unknown id returns `not_found` to the operator, consistently with `flow.disable`; nonowners are refused before looking up template metadata.
 
 ### Script self-ending: `instance.end()`
 

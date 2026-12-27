@@ -675,6 +675,25 @@ fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
     .unwrap();
     assert_eq!(answer(&manual), Answered::AlreadyAnswered(CardState::Stale));
     assert_eq!(f.ids().len(), 2);
+    // Resuming the original does not undo a decline for the other settings.
+    // Even after that copy ends, its owner must not wait for a nonexistent card.
+    assert_eq!(f.rt.end_instance(&declined.flow_id).unwrap()["ended"], true);
+    assert_eq!(start("decline")["paused"], true);
+    assert!(f.rt.decisions_due().unwrap().is_empty());
+    assert!(
+        f.rt.paused_words(&declined.flow_id)
+            .unwrap()
+            .contains("Resume for this copy in Flows")
+    );
+    assert_eq!(f.ids().len(), 2);
+    assert!(
+        f.rt.enable_flow_as(
+            &declined.flow_id,
+            &crate::install::Actor::Operator("operator".into())
+        )
+        .unwrap()
+    );
+    assert_eq!(f.ids().len(), 3);
     f.rt.config().clock.set(3_601_001);
     assert_eq!(answer(&late), Answered::Now(CardState::Stale));
     assert!(!f.rt.flow(&late.flow_id).unwrap().unwrap().enabled);
