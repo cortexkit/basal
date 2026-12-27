@@ -204,16 +204,17 @@ impl RunAdmission {
         flow: &str,
         ctx: &AdmitContext,
     ) -> Result<Admission> {
-        let (incarnation, expires_at_ms): (i64, i64) = tx.query_row(
-            "SELECT incarnation,expires_at FROM template_instances WHERE flow_id=?1",
+        let expires_at_ms: i64 = tx.query_row(
+            "SELECT expires_at FROM template_instances WHERE flow_id=?1",
             [flow],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?;
+        let source = crate::templates::creation_source_incarnation(tx, flow)?;
         let trigger = serde_json::json!({"kind":"created","expires_at_ms":expires_at_ms});
         self.current(
             tx,
             flow,
-            &creation_trigger(incarnation),
+            &creation_trigger(source),
             JsonText::new(trigger.to_string()).expect("creation trigger serializes"),
             "created",
             ctx,

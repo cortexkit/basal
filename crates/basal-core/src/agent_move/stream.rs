@@ -313,6 +313,21 @@ pub(crate) fn values(
         .collect()
 }
 
+pub(crate) fn instance_values(
+    record: &Map<String, Value>,
+) -> std::result::Result<Vec<SqlValue>, String> {
+    let row = values(record, INSTANCE, &["kind", "creation_missing"], "instance")?;
+    if let Some(marker) = record.get("creation_missing")
+        && !marker
+            .as_i64()
+            .zip(record["incarnation"].as_i64())
+            .is_some_and(|(source, incarnation)| (1..=incarnation).contains(&source))
+    {
+        return Err("instance.creation_missing must be a positive integer no greater than instance.incarnation".into());
+    }
+    Ok(row)
+}
+
 fn valid_copy_params(text: &str) -> bool {
     serde_json::from_str::<Value>(text).is_ok_and(|value| {
         value.as_object().is_some_and(|object| {
@@ -541,7 +556,7 @@ pub fn decode(bytes: &[u8]) -> std::result::Result<Staged, DecodeError> {
         ));
     }
     let header = header(bytes)?;
-    let allows_null_end = header["format"] == FORMAT_V2;
+    let is_v2 = header["format"] == FORMAT_V2;
     let damaged = |m: String| DecodeError::Damaged(m);
     let strict = header.as_object().is_some_and(|h| {
         h.len() == 4
@@ -572,7 +587,7 @@ pub fn decode(bytes: &[u8]) -> std::result::Result<Staged, DecodeError> {
         let Value::Object(mut record) = value else {
             return Err(damaged("a record is not an object".into()));
         };
-        check(&mut record, allows_null_end).map_err(damaged)?;
+        check(&mut record, is_v2).map_err(damaged)?;
         records.push(record);
     }
     let staged = Staged {
@@ -704,10 +719,7 @@ fn code_hash_matches(record: &Map<String, Value>, what: &str) -> std::result::Re
 
 /// Checks a record's shape and code hashes, and decodes the wire deadline
 /// into the storage form expected by activation.
-fn check(
-    record: &mut Map<String, Value>,
-    allows_null_end: bool,
-) -> std::result::Result<(), String> {
+fn check(record: &mut Map<String, Value>, is_v2: bool) -> std::result::Result<(), String> {
     let kind = record
         .get("kind")
         .and_then(Value::as_str)
@@ -768,9 +780,12 @@ fn check(
             }
         }
         "instance" => {
-            values(record, INSTANCE, &["kind"], kind)?;
+            if !is_v2 && record.contains_key("creation_missing") {
+                return Err("instance.creation_missing cannot be present in v1".into());
+            }
+            instance_values(record)?;
             match record.get_mut("expires_at") {
-                Some(end @ Value::Null) if allows_null_end => *end = json!(NO_INSTANCE_END),
+                Some(end @ Value::Null) if is_v2 => *end = json!(NO_INSTANCE_END),
                 Some(Value::Null) => return Err("instance.expires_at cannot be null in v1".into()),
                 Some(end) if end.as_i64() == Some(NO_INSTANCE_END) => {
                     return Err("instance.expires_at uses the storage-only no-end bound".into());

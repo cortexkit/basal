@@ -1098,6 +1098,10 @@ fn write_flow_frames(
         &[&id],
     )? {
         instance.insert("kind".into(), json!("instance"));
+        if crate::templates::creation_missing(conn, id)? {
+            let source = crate::templates::creation_source_incarnation(conn, id)?;
+            instance.insert("creation_missing".into(), json!(source));
+        }
         if let Err(message) = writer.frame(&Value::Object(instance)) {
             return Ok(Err(message));
         }
@@ -1352,10 +1356,13 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
         [flow_id],
     )?;
     tx.execute("DELETE FROM template_instances WHERE flow_id=?1", [flow_id])?;
-    // The incoming copy can bring the same lifetime with its creation run done.
+    // The incoming instance supplies its own evidence that its creation run is missing.
     tx.execute(
-        "DELETE FROM meta WHERE key=?1",
-        [crate::templates::missing_creation_key(flow_id)],
+        "DELETE FROM meta WHERE key IN (?1,?2)",
+        params![
+            crate::templates::missing_creation_key(flow_id),
+            crate::templates::creation_source_key(flow_id),
+        ],
     )?;
     tx.execute(
         "DELETE FROM instance_revocations WHERE flow_id=?1",
@@ -1819,7 +1826,12 @@ fn write_staged(
             {
                 continue;
             }
-            let mut row = match values(record, columns, &["kind"], kind) {
+            let row = if kind == "instance" {
+                stream::instance_values(record)
+            } else {
+                values(record, columns, &["kind"], kind)
+            };
+            let mut row = match row {
                 Ok(row) => row,
                 Err(m) => return rejected(m),
             };
@@ -1849,6 +1861,36 @@ fn write_staged(
             };
             if let Err(error) = insert(tx, "INSERT", table, columns, row, &current_version) {
                 return Ok(Err(ActivateRefusal::Rejected(error.to_string())));
+            }
+            if kind == "instance"
+                && let Some(source) = record.get("creation_missing").and_then(Value::as_i64)
+            {
+                let id = record["flow_id"].as_str().expect("an inserted instance id");
+                let incarnation: i64 = tx.query_row(
+                    "SELECT incarnation FROM template_instances WHERE flow_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO meta(key,value) VALUES (?1,?2)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![
+                        crate::templates::missing_creation_key(id),
+                        incarnation.to_string()
+                    ],
+                )?;
+                if source != incarnation {
+                    // A repeated restore must check admission of the original
+                    // creation trigger, not one derived from the local incarnation.
+                    tx.execute(
+                        "INSERT INTO meta(key,value) VALUES (?1,?2)
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        params![
+                            crate::templates::creation_source_key(id),
+                            format!("{incarnation}:{source}")
+                        ],
+                    )?;
+                }
             }
         }
     }
