@@ -1,0 +1,62 @@
+name: Windows installed worker
+on:
+  push:
+    branches: [check/windows-installed-worker]
+permissions: {}
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Observe the public worker from installation through the first restart interval
+        shell: powershell
+        env:
+          CK_RELEASE_INDEX_URL: https://cortexkit.io/releases/v1/index.json
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest 'https://cortexkit.io/install.ps1' -UseBasicParsing -OutFile $installer
+          if ((Get-FileHash $installer).Hash -ne '29f183b114f9fd397ead72b69b55990d94962ccc8531feb5dceb19982090f009') { throw 'Installer changed' }
+          $root = Join-Path $env:LOCALAPPDATA 'cortexkit'
+          $ck = Join-Path $root 'cmd\ck.exe'
+          $started = Get-Date
+          Register-WmiEvent -Query "SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName='ck-basal-worker.exe'" -SourceIdentifier workerExit | Out-Null
+          try {
+            $ErrorActionPreference = 'Continue'
+            powershell -NoProfile -File $installer *> "$env:RUNNER_TEMP\installation.txt"
+            Write-Host "Installer exit: $LASTEXITCODE"
+            if (!(Test-Path $ck)) { throw 'Installer did not place ck' }
+            & $ck setup --yes *> "$env:RUNNER_TEMP\setup.txt"
+            Write-Host "Setup exit: $LASTEXITCODE"
+          } finally {
+            $ErrorActionPreference = 'Stop'
+            Start-Sleep -Seconds 75
+            foreach ($exe in 'ck-basal.exe','ck-basal-worker.exe') {
+              $file = Join-Path $root "bin\$exe"
+              if (Test-Path $file) {
+                Write-Host $exe (Get-FileHash $file).Hash
+                icacls $file
+              }
+            }
+            foreach ($event in Get-Event -SourceIdentifier workerExit -ErrorAction SilentlyContinue) {
+              $stop = $event.SourceEventArgs.NewEvent
+              Write-Host ('Worker {0} exited with 0x{1:X8}' -f $stop.ProcessID, $stop.ExitStatus)
+            }
+            Unregister-Event -SourceIdentifier workerExit
+            Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000;StartTime=$started} -ErrorAction SilentlyContinue | ForEach-Object {
+              $props = $_.Properties
+              if ($props[0].Value -eq 'ck-basal-worker.exe') {
+                Write-Host 'Fault module, code, offset:' $props[3].Value $props[6].Value $props[7].Value
+              }
+            }
+            $workers = @(Get-Process -Name 'ck-basal-worker' -ErrorAction SilentlyContinue)
+            Write-Host "Running workers: $($workers.Count)"
+            Get-ChildItem -Path $root -Filter '*basal*.log' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+              Select-String -Path $_.FullName -Pattern 'window station mode=|spawning a worker failed:|basal is serving' | ForEach-Object { Write-Host $_.Line }
+            }
+            if ($workers.Count -eq 0) { throw 'No warm worker' }
+          }
