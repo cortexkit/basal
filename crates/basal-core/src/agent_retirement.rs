@@ -44,7 +44,7 @@ impl Refusal {
     }
 }
 
-fn is_agent(agent: &str) -> bool {
+pub(crate) fn is_agent(agent: &str) -> bool {
     !agent.is_empty() && agent != crate::decisions::OPERATOR_ACTOR && !agent.starts_with("local:")
 }
 

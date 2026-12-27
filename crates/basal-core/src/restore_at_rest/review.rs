@@ -15,6 +15,7 @@ mod composition;
 mod digest;
 pub(crate) mod findings;
 mod reason;
+mod residence;
 
 use reason::Reason;
 
@@ -24,6 +25,7 @@ pub use composition::{
     read_snapshot, read_store, recompute,
 };
 pub use findings::{Finding, Join, Permission, Rejection, Replacement};
+pub use residence::Checks;
 
 const MAX_PAGE_ROWS: usize = 100;
 const MAX_PAGE_BYTES: usize = 64 * 1024;

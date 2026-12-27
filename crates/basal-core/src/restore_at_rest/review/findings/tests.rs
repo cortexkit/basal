@@ -33,6 +33,72 @@ fn prepared(this_computer: bool) -> Fixture {
     fixture
 }
 
+#[test]
+fn fresh_home_is_required_even_on_the_original_computer() {
+    use crate::restore_at_rest::review::{Checks, Recompute, read_store, recompute};
+    use basal_host::transport::{Transport, WireError};
+    use serde_json::{Value, json};
+    use std::result::Result;
+    use std::time::{Duration, Instant};
+
+    struct Registry(u64, bool);
+    impl Transport for Registry {
+        fn catalog(&self) -> Result<Value, WireError> {
+            panic!("catalog")
+        }
+        fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
+            panic!("unbounded")
+        }
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            panic!("tool")
+        }
+        fn management_with_timeout(
+            &self,
+            module: &str,
+            op: &str,
+            params: Value,
+            _: Duration,
+        ) -> Result<Value, WireError> {
+            assert_eq!((module, op), ("entorhinal", "agent.where_many"));
+            assert_eq!(params, json!({"agentIds":["agent-a"]}));
+            Ok(
+                json!({"agents":[{"agent_id":"agent-a","known":true,"stale":self.1,"status":"held_here","epoch":self.0}]}),
+            )
+        }
+    }
+    let fixture = prepared(true);
+    let store = fixture.store();
+    store.set_clock(Clock::manual(75_000));
+    let snapshot = read_store(store).unwrap().unwrap();
+    let gather = |epoch, stale| {
+        snapshot.gather(
+            &Registry(epoch, stale),
+            Instant::now() + Duration::from_secs(30),
+            |_| Checks {
+                facts_digest: [1; 32],
+                permission: Permission::Cleared,
+                replacement: Replacement::NotRequired,
+            },
+        )
+    };
+    let Join::Review(first) = snapshot.join(&gather(1, false)).unwrap() else {
+        panic!("fresh")
+    };
+    assert_eq!(first.row("eligible").unwrap()["would_resume"], true);
+    let Join::Review(stale) = snapshot.join(&gather(1, true)).unwrap() else {
+        panic!("stale")
+    };
+    assert!(stale.would_resume().is_empty());
+    for changed in [gather(1, true), gather(2, false)] {
+        assert!(matches!(
+            store
+                .write(|tx| recompute(store, tx, first.review_id(), &changed))
+                .unwrap(),
+            Recompute::Stale
+        ));
+    }
+}
+
 fn candidates(store: &Store) -> Candidates {
     read_snapshot(store).unwrap().unwrap()
 }

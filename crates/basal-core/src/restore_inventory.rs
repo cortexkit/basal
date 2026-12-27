@@ -12,8 +12,6 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
 
-use crate::decisions;
-
 /// What a restore of this computer's automation store would put at risk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreLossInventory {
@@ -178,7 +176,7 @@ pub fn read_restore_loss_inventory(
             }
         }
 
-        let is_fonso = owner != decisions::OPERATOR_ACTOR && !owner.starts_with("local:");
+        let is_fonso = crate::agent_retirement::is_agent(&owner);
         if is_fonso
             && retired
                 .query_row([&owner], |_| Ok(()))

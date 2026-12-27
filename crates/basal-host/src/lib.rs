@@ -43,6 +43,7 @@ pub mod install_settings;
 pub mod mock;
 pub mod project_folders;
 pub mod replacement;
+pub mod residence;
 pub mod routing;
 pub mod run_scope;
 pub mod scope_describe;

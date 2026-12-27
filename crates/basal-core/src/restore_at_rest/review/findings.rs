@@ -31,11 +31,11 @@ pub enum Replacement {
 
 #[derive(Clone)]
 pub struct Finding {
-    pub flow_id: String,
-    pub candidate_digest: [u8; 32],
-    pub facts_digest: [u8; 32],
-    pub permission: Permission,
-    pub replacement: Replacement,
+    pub(super) flow_id: String,
+    pub(super) candidate_digest: [u8; 32],
+    pub(super) facts_digest: [u8; 32],
+    pub(super) permission: Permission,
+    pub(super) replacement: Replacement,
 }
 
 impl fmt::Debug for Finding {
