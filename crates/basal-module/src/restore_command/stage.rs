@@ -98,7 +98,10 @@ fn stage_inner(
     }
     let source_root = step.handoff_folder().ok_or_else(unknown)?;
     let undo = step.undo_folder().ok_or_else(unknown)?;
-    check_empty_scratch(scratch, restored_at_ms)?;
+    if restored_at_ms < 0 {
+        return Err(stage_failed());
+    }
+    check_empty_scratch(scratch)?;
     check_directory(source_root).map_err(|_| unreadable())?;
     check_disjoint(scratch, [source_root, step.data_folder(), undo])?;
 
@@ -167,8 +170,8 @@ fn check_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-fn check_empty_scratch(scratch: &Path, restored_at_ms: i64) -> Result<(), RestoreError> {
-    if restored_at_ms < 0 || !is_absolute_clean(scratch) || scratch.to_str().is_none() {
+pub(super) fn check_empty_scratch(scratch: &Path) -> Result<(), RestoreError> {
+    if !is_absolute_clean(scratch) || scratch.to_str().is_none() {
         return Err(stage_failed());
     }
     check_directory(scratch).map_err(|_| stage_failed())?;
@@ -182,7 +185,10 @@ fn check_empty_scratch(scratch: &Path, restored_at_ms: i64) -> Result<(), Restor
     Ok(())
 }
 
-fn check_disjoint(scratch: &Path, protected: [&Path; 3]) -> Result<(), RestoreError> {
+pub(super) fn check_disjoint<'a>(
+    scratch: &Path,
+    protected: impl IntoIterator<Item = &'a Path>,
+) -> Result<(), RestoreError> {
     let key = |folder: &Path| folder_key(folder, true).map_err(|_| stage_failed());
     let scratch_key = key(scratch)?;
     for folder in protected {
@@ -219,7 +225,7 @@ fn open_source(root: &Path, entry: &VerifiedEntry) -> Result<File, RestoreError>
     open_regular(&item.path(), false).map_err(|_| unreadable())
 }
 
-fn open_regular(path: &Path, write: bool) -> io::Result<File> {
+pub(super) fn open_regular(path: &Path, write: bool) -> io::Result<File> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || is_link_or_reparse(&meta) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -245,7 +251,7 @@ fn open_regular(path: &Path, write: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn copy_entry(source: File, path: &Path, needs_bytes: u64) -> Result<(), RestoreError> {
+pub(super) fn copy_entry(source: File, path: &Path, needs_bytes: u64) -> Result<(), RestoreError> {
     let target = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -290,7 +296,7 @@ fn hash_file(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
     let path_text = path
         .to_str()
         .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))?;

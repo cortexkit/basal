@@ -7,8 +7,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use cortexkit_restore::answer::HereNow;
 use cortexkit_restore::call::{Call, CallKind};
 use cortexkit_restore::manifest::How;
+use cortexkit_restore::plan::Plan;
 use cortexkit_restore::run::{Phase, RestoreRunReply};
 use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use serde_json::Value;
@@ -21,7 +23,6 @@ const MODULE: &str = "basal";
 const STORE_FILE: &str = "store.db";
 
 /// A checked snapshot of the service step. It does not authorize replacing any data.
-#[derive(PartialEq, Eq)]
 pub struct CheckedStep {
     run_id: String,
     plan_sha256: String,
@@ -32,6 +33,7 @@ pub struct CheckedStep {
     document_sha256: Option<String>,
     confirmed_at_ms: Option<u64>,
     this_computer: bool,
+    plan: Plan,
 }
 
 impl CheckedStep {
@@ -66,7 +68,30 @@ impl CheckedStep {
     pub fn this_computer(&self) -> bool {
         self.this_computer
     }
+
+    pub(super) fn check_loss(&self, inventory: &[HereNow]) -> Result<(), RestoreError> {
+        self.plan
+            .may_delete(MODULE, inventory)
+            .map_err(RestoreError::plan_changed)
+    }
 }
+
+impl PartialEq for CheckedStep {
+    fn eq(&self, other: &Self) -> bool {
+        // The digest already binds the full plan, including unknown fields.
+        self.run_id == other.run_id
+            && self.plan_sha256 == other.plan_sha256
+            && self.phase == other.phase
+            && self.data_folder == other.data_folder
+            && self.handoff_folder == other.handoff_folder
+            && self.undo_folder == other.undo_folder
+            && self.document_sha256 == other.document_sha256
+            && self.confirmed_at_ms == other.confirmed_at_ms
+            && self.this_computer == other.this_computer
+    }
+}
+
+impl Eq for CheckedStep {}
 
 impl fmt::Debug for CheckedStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -105,7 +130,7 @@ impl LockedStep {
         Self::acquire_with(call, current_step).await
     }
 
-    async fn acquire_with(
+    pub(super) async fn acquire_with(
         call: &Call,
         read: impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
     ) -> Result<Self, RestoreError> {
@@ -221,6 +246,7 @@ pub fn check_step(call: &Call, response: Value) -> Result<CheckedStep, RestoreEr
         document_sha256: step.document_sha256.clone(),
         confirmed_at_ms: reply.confirmed_at_ms,
         this_computer: plan.this_computer,
+        plan: plan.clone(),
     })
 }
 

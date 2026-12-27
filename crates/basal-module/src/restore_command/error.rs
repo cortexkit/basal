@@ -2,6 +2,7 @@ use std::fmt;
 
 use cortexkit_causes::{Cause, Causes};
 use cortexkit_restore::answer::{Answer, codes};
+use cortexkit_restore::plan::NotInPlan;
 
 const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
 
@@ -18,19 +19,24 @@ pub enum RestoreErrorKind {
     UpdateRequired,
     NoRoom,
     StageFailed,
+    HereUnreadable,
+    PlanChanged,
 }
 
 /// A restore-command error safe to display or serialize as a refusal.
-#[derive(Debug)]
-pub struct RestoreError(RestoreErrorKind, Option<u64>);
+pub struct RestoreError(RestoreErrorKind, Option<u64>, Option<Box<NotInPlan>>);
 
 impl RestoreError {
     pub(super) const fn new(kind: RestoreErrorKind) -> Self {
-        Self(kind, None)
+        Self(kind, None, None)
     }
 
     pub(super) const fn no_room(needs_bytes: Option<u64>) -> Self {
-        Self(RestoreErrorKind::NoRoom, needs_bytes)
+        Self(RestoreErrorKind::NoRoom, needs_bytes, None)
+    }
+
+    pub(super) fn plan_changed(denied: NotInPlan) -> Self {
+        Self(RestoreErrorKind::PlanChanged, None, Some(Box::new(denied)))
     }
 
     pub const fn kind(&self) -> RestoreErrorKind {
@@ -52,6 +58,8 @@ impl RestoreError {
             RestoreErrorKind::UpdateRequired => codes::UPDATE_REQUIRED,
             RestoreErrorKind::NoRoom => codes::NO_ROOM,
             RestoreErrorKind::StageFailed => RESTORE_STAGE_FAILED,
+            RestoreErrorKind::HereUnreadable => codes::HERE_UNREADABLE,
+            RestoreErrorKind::PlanChanged => codes::PLAN_CHANGED,
         }
     }
 
@@ -81,10 +89,19 @@ impl RestoreError {
             RestoreErrorKind::StageFailed => {
                 "Could not prepare the copy. The original data is unchanged."
             }
+            RestoreErrorKind::HereUnreadable => {
+                "Could not read the local automation records. The original data is unchanged."
+            }
+            RestoreErrorKind::PlanChanged => {
+                "What would be deleted on this computer changed since the plan was confirmed."
+            }
         }
     }
 
     pub fn refusal(&self) -> Answer {
+        if let Some(denied) = &self.2 {
+            return denied.refusal();
+        }
         match self.0 {
             RestoreErrorKind::NoRoom => Answer::no_room(self.sentence(), self.needs_bytes(), None),
             RestoreErrorKind::StageFailed => {
@@ -94,6 +111,15 @@ impl RestoreError {
             }
             _ => Answer::refused(self.code(), self.sentence()),
         }
+    }
+}
+
+impl fmt::Debug for RestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RestoreError")
+            .field(&self.0)
+            .field(&self.1)
+            .finish()
     }
 }
 

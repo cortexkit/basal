@@ -2,6 +2,7 @@
 
 mod error;
 pub mod handoff;
+mod inventory;
 pub mod run;
 pub mod stage;
 
