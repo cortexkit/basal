@@ -115,17 +115,17 @@ fn review_shapes_preserve_pinned_occurrences_and_omit_unknown_fields() {
             "next_offset": null,
         }),
     );
-    for (id, would_resume) in [
-        ("ordinary", true),
-        ("reminder", false),
-        ("ineligible", false),
+    for (id, cause) in [
+        ("ordinary", None),
+        ("reminder", Some("restore_reminder_missed")),
+        ("ineligible", Some("restore_not_verified")),
     ] {
-        assert_eq!(
-            review.row(id),
-            Some(
-                json!({"run": RUN, "review_id": review.review_id(), "would_resume": would_resume})
-            ),
-        );
+        let mut expected =
+            json!({"run": RUN, "review_id": review.review_id(), "would_resume": cause.is_none()});
+        if let Some(code) = cause {
+            expected["causes"] = json!([{"code": code, "group": "other"}]);
+        }
+        assert_eq!(review.row(id), Some(expected));
     }
     assert_eq!(review.row("not-held"), None);
     assert_eq!(review.row("unknown"), None);

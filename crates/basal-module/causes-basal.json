@@ -212,6 +212,36 @@
       "values": []
     },
     {
+      "code": "restore_folder_needed",
+      "group": "settings",
+      "about": "Choose the project folder again on this computer.",
+      "values": []
+    },
+    {
+      "code": "restore_not_verified",
+      "group": "other",
+      "about": "Automations could not verify this automation on this computer.",
+      "values": []
+    },
+    {
+      "code": "restore_package_unconfirmed",
+      "group": "wait",
+      "about": "Automations could not confirm the same package on this computer.",
+      "values": []
+    },
+    {
+      "code": "restore_permission_needed",
+      "group": "permission",
+      "about": "This automation needs permission on this computer.",
+      "values": []
+    },
+    {
+      "code": "restore_reminder_missed",
+      "group": "other",
+      "about": "The reminder is on the missed list and will not run again.",
+      "values": []
+    },
+    {
       "code": "restore_reminders_due",
       "group": "other",
       "about": "These reminders were due by restore time. The backup has no start for them. The original computer might have sent them later.",
@@ -243,6 +273,12 @@
       "code": "restore_swap_failed",
       "group": "disk",
       "about": "Could not finish moving the restore data. Run undo; you can repeat undo if needed.",
+      "values": []
+    },
+    {
+      "code": "restore_time_ended",
+      "group": "other",
+      "about": "The end date of this automation has passed.",
       "values": []
     },
     {

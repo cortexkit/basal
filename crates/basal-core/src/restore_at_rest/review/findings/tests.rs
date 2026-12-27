@@ -179,6 +179,45 @@ fn independent_changes_invalidate_an_old_review_even_when_a_row_stays_ineligible
 }
 
 #[test]
+fn joined_evidence_digest_keeps_existing_tags_and_appends_folder_needed() {
+    let domain = b"basal-restore-joined-evidence-v1\0";
+    for (permission, permission_tag) in [
+        (Permission::Cleared, 1),
+        (Permission::Refused, 2),
+        (Permission::Unavailable, 3),
+    ] {
+        for (replacement, replacement_tag) in [
+            (Replacement::Cleared, 1),
+            (Replacement::Refused, 2),
+            (Replacement::Unavailable, 3),
+            (Replacement::NotRequired, 4),
+            (Replacement::FolderNeeded, 5),
+        ] {
+            let finding = Finding {
+                flow_id: "not part of the digest".into(),
+                candidate_digest: [42; 32],
+                facts_digest: [9; 32],
+                permission,
+                replacement,
+            };
+            let mut input = (domain.len() as u64).to_le_bytes().to_vec();
+            input.extend(domain);
+            for bytes in [
+                &[42; 32][..],
+                &[9; 32],
+                &[permission_tag],
+                &[replacement_tag],
+            ] {
+                input.push(1);
+                input.extend((bytes.len() as u64).to_le_bytes());
+                input.extend(bytes);
+            }
+            assert_eq!(finding.identity_digest(), *blake3::hash(&input).as_bytes());
+        }
+    }
+}
+
+#[test]
 fn findings_cannot_cross_restores_with_the_same_held_rows() {
     let fixture = prepared(false);
     let store = fixture.store();

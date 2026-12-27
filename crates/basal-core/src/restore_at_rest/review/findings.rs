@@ -2,7 +2,11 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use super::{Evidence, Review, candidates::Candidates, digest::Framed};
+use super::{
+    Evidence, Reason, Review,
+    candidates::{Candidate, Candidates, Kind},
+    digest::Framed,
+};
 use crate::Result;
 
 #[cfg(test)]
@@ -21,6 +25,8 @@ pub enum Replacement {
     Refused = 2,
     Unavailable = 3,
     NotRequired = 4,
+    /// The replacement check explicitly requires choosing the folder again.
+    FolderNeeded = 5,
 }
 
 #[derive(Clone)]
@@ -142,7 +148,7 @@ impl Validated<'_> {
             .candidates
             .rows
             .iter()
-            .zip(self.ordered)
+            .zip(&self.ordered)
             .map(|(row, finding)| {
                 (
                     row.flow_id.clone(),
@@ -159,6 +165,41 @@ impl Validated<'_> {
             })
             .collect();
         let cutoff = binding.watermark.effective_cutoff(&binding.summary);
-        Review::new(&binding.summary, cutoff, &evidence)
+        let mut review = Review::new(&binding.summary, cutoff, &evidence)?;
+        // Only refine the default cause. The review already decided eligibility
+        // and marked missed reminders, which take precedence over other facts.
+        for (row, finding) in self.candidates.rows.iter().zip(self.ordered) {
+            if let Some(reason @ Reason::NotVerified) = review.reasons.get_mut(&row.flow_id) {
+                *reason = refusal_reason(row, finding);
+            }
+        }
+        Ok(review)
+    }
+}
+
+fn refusal_reason(row: &Candidate, finding: &Finding) -> Reason {
+    if row.time.expired {
+        Reason::TimeEnded
+    } else if row.standing.owner_retired || row.standing.flow_retired {
+        Reason::AgentRetired
+    } else if row.standing.persona_off {
+        Reason::PersonaOff
+    } else if matches!(row.kind, Kind::CatalogCopy | Kind::CatalogTemplate)
+        && row
+            .catalog
+            .as_ref()
+            .is_none_or(|catalog| !catalog.qualified)
+    {
+        Reason::PackageUnconfirmed
+    } else if row.standing.unresolved_grant_loss {
+        Reason::PermissionLost
+    } else if !row.locally_eligible {
+        Reason::NotVerified
+    } else if finding.permission == Permission::Refused {
+        Reason::PermissionNeeded
+    } else if finding.replacement == Replacement::FolderNeeded {
+        Reason::FolderNeeded
+    } else {
+        Reason::NotVerified
     }
 }

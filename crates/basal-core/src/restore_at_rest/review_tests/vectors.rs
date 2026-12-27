@@ -101,16 +101,43 @@ fn samples() -> Value {
 #[test]
 fn restore_review_vectors_match_projections_and_sha256sums() {
     let actual = samples();
-    let text = serde_json::to_string_pretty(&actual).unwrap() + "\n";
+    let mut legacy = actual.clone();
+    for row in legacy["mixed"]["rows"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        row.as_object_mut().unwrap().remove("causes");
+    }
+    for moment in ["before", "after"] {
+        legacy["deadline"][moment]["row"]
+            .as_object_mut()
+            .unwrap()
+            .remove("causes");
+    }
+    check_set("restore-review-v1-pretag", &legacy, false);
+
+    let mut with_causes = actual;
+    with_causes["cause_rows"] = Value::Object(super::super::review::cause_tests::samples());
+    check_set(
+        "restore-review-v1-pretag2",
+        &with_causes,
+        std::env::var_os("BASAL_WRITE_VECTORS").is_some(),
+    );
+}
+
+fn check_set(name: &str, actual: &Value, write: bool) {
+    let text = serde_json::to_string_pretty(actual).unwrap() + "\n";
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/restore-review-v1-pretag");
+        .join("../../test-vectors")
+        .join(name);
     let readme = std::fs::read(dir.join("README.md")).unwrap();
     let sums = format!(
         "{:x}  README.md\n{:x}  cases.json\n",
         Sha256::digest(&readme),
         Sha256::digest(text.as_bytes())
     );
-    if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
+    if write {
         std::fs::write(dir.join("cases.json"), &text).unwrap();
         std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
     }
