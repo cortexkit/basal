@@ -337,6 +337,15 @@ impl<'a> GenerationEvidence<'a> {
         }
     }
 
+    /// Keep pin revocations after a local evidence-write failure, without the
+    /// journal position, ready targets or locks needed for generation decisions.
+    pub fn denials_only(self) -> Self {
+        Self {
+            active: self.active,
+            ..Self::default()
+        }
+    }
+
     /// The Catalog journal position is required for generation decisions. It
     /// is not the generation ID or the local commit sequence. Revocations that
     /// match pins in the active closure can still be recorded without it.

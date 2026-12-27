@@ -207,6 +207,14 @@ fn revoked(package: &Value) -> Value {
     read
 }
 
+fn block_evidence_write(held: &Held) {
+    sql(
+        held,
+        "CREATE TRIGGER reject_evidence BEFORE UPDATE OF value ON meta
+                WHEN NEW.key='restore.catalog' BEGIN SELECT RAISE(ABORT, 'evidence blocked'); END",
+    );
+}
+
 #[test]
 fn unsaved_evidence_is_retried_without_reading_over_a_denial() {
     let fixture = Fixture::new();
@@ -223,11 +231,7 @@ fn unsaved_evidence_is_retried_without_reading_over_a_denial() {
         Qualification::Qualified(_)
     ));
 
-    sql(
-        &held,
-        "CREATE TRIGGER reject_evidence BEFORE UPDATE OF value ON meta
-                WHEN NEW.key='restore.catalog' BEGIN SELECT RAISE(ABORT, 'evidence blocked'); END",
-    );
+    block_evidence_write(&held);
     publish(&held, revoked(&package));
     let before = count(&held, "catalog.install_generation");
     let retry = step(&mut refresh, &held, &wake).unwrap_err();
@@ -251,12 +255,59 @@ fn unsaved_evidence_is_retried_without_reading_over_a_denial() {
     assert_eq!(count(&held, "catalog.install_generation"), before + 1);
     sql(&held, "DROP TRIGGER reject_evidence");
     step(&mut refresh, &held, &wake).unwrap();
-    assert_eq!(count(&held, "catalog.install_generation"), before + 1);
-    assert_eq!(qualify(&held, &identity), Qualification::Revoked);
-    step(&mut refresh, &held, &wake).unwrap();
     assert_eq!(count(&held, "catalog.install_generation"), before + 2);
     assert_eq!(qualify(&held, &identity), Qualification::Revoked);
     assert_no_ack(&held);
+}
+
+#[test]
+fn status_push_during_evidence_backoff_does_not_install_the_stale_target() {
+    let fixture = Fixture::new();
+    let package = query_version(&fixture, 1);
+    let stale = query_version(&fixture, 2);
+    let fresh = fixture.version(SECOND, "1.0.0", manifest(1), SCRIPT);
+    let held = Held::open(fixture);
+    publish(&held, generation(G, true, std::slice::from_ref(&package)));
+    step(&mut Refresh::default(), &held, &Wake::default()).unwrap();
+    let identity = first_identity(&held);
+    assert!(matches!(
+        qualify(&held, &identity),
+        Qualification::Qualified(_)
+    ));
+
+    let mut stale_read = revoked(&package);
+    stale_read["ready"] = generation(H, false, &[stale])["ready"].clone();
+    publish(&held, stale_read);
+    block_evidence_write(&held);
+    let before = lock(&held.transport.entorhinal.requests).len();
+    let worker = worker(&held);
+    wait_for(|| qualify(&held, &identity) == Qualification::NoConfirmedGeneration);
+
+    let fresh_id = "generation:install:fresh";
+    publish(
+        &held,
+        generation(fresh_id, true, std::slice::from_ref(&fresh)),
+    );
+    let wake = worker.wake();
+    wake.push(true);
+    // Leave the writer failing until the backoff has consumed the hint. The
+    // worker must process the newer reply without another hint after recovery.
+    wait_for(|| !lock(&wake.pending).wake);
+    let changes = differences(&held);
+    assert!(!changes.entries[0].latest.as_ref().unwrap().denied);
+    sql(&held, "DROP TRIGGER reject_evidence");
+    wait_for(|| progress(&held).committed_id.as_deref() != Some(G));
+    drop(worker);
+
+    assert_eq!(progress(&held).committed_id.as_deref(), Some(fresh_id));
+    assert_eq!(qualify(&held, &identity), Qualification::Revoked);
+    let requests = lock(&held.transport.entorhinal.requests);
+    let requests = &requests[before..];
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(requests[0]["method"], "catalog.install_generation");
+    assert_eq!(requests[1]["method"], "catalog.install_generation");
+    assert_eq!(requests[2]["method"], "catalog.read_blob");
+    assert_eq!(requests[2]["params"]["sha256"], fresh["archive_sha256"]);
 }
 
 #[test]

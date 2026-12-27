@@ -27,9 +27,10 @@ impl Refresh {
         findings: &Mutex<Findings>,
         wake: &Wake,
     ) -> Result<(), Retry> {
-        wake.begin_refresh();
         let store = rt.store();
         loop {
+            wake.begin_refresh();
+            let retrying = self.unsaved.is_some();
             let Read {
                 mut position,
                 reply,
@@ -50,7 +51,17 @@ impl Refresh {
                 |_| GenerationEvidence::default(),
                 GenerationEvidence::decode,
             );
+            let evidence = if retrying {
+                evidence.denials_only()
+            } else {
+                evidence
+            };
             match store.record_held_catalog_evidence(&position, &evidence, wake.omissions_held()) {
+                Ok(EvidenceWrite::Saved { .. }) if retrying => {
+                    // A wake can be consumed during backoff. Get current
+                    // evidence before preparing or acknowledging any target.
+                    continue;
+                }
                 Ok(EvidenceWrite::Saved { omissions_held }) => {
                     wake.hold_held_omissions(omissions_held)
                 }
