@@ -2,13 +2,13 @@ use serde_json::{Value, json};
 
 use super::super::{
     Inputs, MARKER_KEY, MARKER_VERSION, Reminder,
-    interrupted::tests::Fixture,
+    interrupted::tests::{Fixture, dump_entire_store},
     prepare,
     programs_tests::simulate_release,
     review::{Evidence, Review},
     stopped::tests::{add_flow, manifest, one_shot, run, schedule},
 };
-use super::{read::Snapshot, *};
+use super::{advance::Outcome, read::Snapshot, *};
 use crate::{Durability, RestoreHold, Store, clock::Clock};
 
 const INPUTS: Inputs<'static> = Inputs {
@@ -769,4 +769,425 @@ fn missing_or_malformed_records_are_corrupt_without_leaking_stored_text() {
         })
         .unwrap();
     assert_held_refused(&mut fixture, "expected JSON text");
+}
+
+fn assert_advance_ready(
+    outcome: Outcome,
+    cutoff: i64,
+    next_due: Option<i64>,
+    saved: bool,
+) -> Box<binding::Binding> {
+    let Outcome::Ready {
+        binding,
+        effective_cutoff,
+        next_due_ms,
+        recorded,
+    } = outcome
+    else {
+        panic!("expected a held snapshot, got {outcome:?}");
+    };
+    assert_eq!(effective_cutoff, cutoff);
+    assert_eq!(next_due_ms, next_due);
+    assert_eq!(recorded, saved);
+    assert_eq!(
+        binding.watermark.cutoff,
+        (cutoff > binding.summary.restored_at_ms).then_some(cutoff)
+    );
+    binding
+}
+
+fn store_without_watermark(store: &Store) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    let mut snapshot = dump_entire_store(store);
+    let (_, meta) = snapshot
+        .iter_mut()
+        .find(|(table, _)| table == "meta")
+        .unwrap();
+    meta.retain(|row| !matches!(&row[0], rusqlite::types::Value::Text(key) if key == KEY));
+    snapshot
+}
+
+#[test]
+fn advancement_crosses_tied_reminders_and_an_end_once_across_restart() {
+    let mut fixture = Fixture::new("watermark-advance-ties");
+    let store = fixture.store();
+    let clock = Clock::manual(199);
+    store.set_clock(clock.clone());
+    store
+        .write(|tx| {
+            add_flow(tx, "watch", "template", None, false);
+            tx.execute("UPDATE template_instances SET expires_at=200", [])?;
+            for (flow, due) in [("first", 200), ("second", 200), ("later", 300)] {
+                add_flow(tx, flow, "own", None, false);
+                schedule(tx, flow, &one_shot(due), Some(due), false);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let prepared = prepare(store, INPUTS).unwrap();
+    let writes = store.write_transactions_for_test();
+    let evidence = prepared
+        .held_flow_ids
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                Evidence {
+                    identity_digest: [0; 32],
+                    eligible: id != "watch",
+                },
+            )
+        })
+        .collect();
+    let initial = assert_advance_ready(advance::read_store(store).unwrap(), 100, Some(200), false);
+    let project = |binding: &binding::Binding| {
+        Review::new(
+            &binding.summary,
+            binding.watermark.effective_cutoff(&binding.summary),
+            &evidence,
+        )
+        .unwrap()
+    };
+    let before = project(&initial);
+    assert_eq!(before.status()["restore"]["missed"], 0);
+    assert_eq!(before.would_resume().len(), 3);
+    assert_eq!(store.write_transactions_for_test(), writes);
+
+    let tables = store_without_watermark(store);
+    clock.set(200);
+    let crossed = assert_advance_ready(advance::read_store(store).unwrap(), 200, Some(300), true);
+    assert_eq!(crossed.summary, prepared);
+    assert_eq!(crossed.watermark.end_facts(), [fact("watch", 3, Some(200))]);
+    let after = project(&crossed);
+    assert_eq!(after.status()["restore"]["missed"], 2);
+    assert_eq!(
+        after
+            .would_resume()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["later"]
+    );
+    for now in [200, 201, 140] {
+        clock.set(now);
+        let binding =
+            assert_advance_ready(advance::read_store(store).unwrap(), 200, Some(300), false);
+        assert_eq!(project(&binding).status(), after.status());
+    }
+    assert_eq!(store.write_transactions_for_test(), writes + 1);
+    assert_eq!(store_without_watermark(store), tables);
+
+    fixture.reopen(110);
+    let binding = assert_advance_ready(
+        advance::read_store(fixture.store()).unwrap(),
+        200,
+        Some(300),
+        false,
+    );
+    assert_eq!(project(&binding).status(), after.status());
+}
+
+#[test]
+fn advancement_records_a_finite_end_without_adding_a_missed_reminder() {
+    const END: i64 = 75_000;
+    let mut fixture = Fixture::new("watermark-advance-end");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            add_flow(tx, "watch", "template", None, false);
+            Ok(())
+        })
+        .unwrap();
+    let summary = prepare(store, INPUTS).unwrap();
+    assert!(summary.reminders.is_empty());
+    let clock = Clock::manual(END - 1);
+    store.set_clock(clock.clone());
+    let writes = store.write_transactions_for_test();
+    assert_advance_ready(advance::read_store(store).unwrap(), 100, Some(END), false);
+    assert_eq!(store.write_transactions_for_test(), writes);
+
+    clock.set(END);
+    let bound = assert_advance_ready(advance::read_store(store).unwrap(), END, None, true);
+    assert_eq!(
+        review(&bound.summary, &bound.watermark).status()["restore"]["missed"],
+        0
+    );
+    clock.set(END + 1);
+    assert_advance_ready(advance::read_store(store).unwrap(), END, None, false);
+    assert_eq!(store.write_transactions_for_test(), writes + 1);
+
+    fixture.reopen(END - 1);
+    let bound = assert_advance_ready(
+        advance::read_store(fixture.store()).unwrap(),
+        END,
+        None,
+        false,
+    );
+    assert_eq!(bound.watermark.end_facts(), [fact("watch", 3, Some(END))]);
+}
+
+#[test]
+fn advancement_keeps_the_highest_observed_writer_or_committed_boundary() {
+    let fixture = Fixture::new("watermark-advance-max");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            for (flow, due) in [
+                ("first", 150),
+                ("second", 200),
+                ("third", 300),
+                ("fourth", 400),
+            ] {
+                add_flow(tx, flow, "own", None, false);
+                schedule(tx, flow, &one_shot(due), Some(due), false);
+            }
+            Ok(())
+        })
+        .unwrap();
+    prepare(store, INPUTS).unwrap();
+    let clock = Clock::manual(155);
+    store.set_clock(clock.clone());
+    let first = expect_crossing(store);
+    clock.set(145);
+    let advanced = store
+        .write(|tx| advance::advance(tx, Some(&first)))
+        .unwrap();
+    assert_advance_ready(advanced, 150, Some(200), true);
+
+    clock.set(200);
+    let second = expect_crossing(store);
+    clock.set(320);
+    let advanced = store
+        .write(|tx| {
+            clock.set_unnoticed(410);
+            advance::advance(tx, Some(&second))
+        })
+        .unwrap();
+    assert_advance_ready(advanced, 300, Some(400), true);
+
+    clock.set(120);
+    let unchanged = store
+        .write(|tx| {
+            let changes = tx.total_changes();
+            let outcome = advance::advance(tx, Some(&second))?;
+            assert_eq!(tx.total_changes(), changes);
+            Ok(outcome)
+        })
+        .unwrap();
+    assert_advance_ready(unchanged, 300, Some(400), false);
+}
+
+#[test]
+fn advancement_restarts_from_the_new_binding_after_prepare() {
+    let fixture = Fixture::new("watermark-advance-reprepare");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            for (flow, due) in [("first", 200), ("later", 300)] {
+                add_flow(tx, flow, "own", None, false);
+                schedule(tx, flow, &one_shot(due), Some(due), false);
+            }
+            Ok(())
+        })
+        .unwrap();
+    prepare(store, INPUTS).unwrap();
+    let clock = Clock::manual(200);
+    store.set_clock(clock.clone());
+    let observed = expect_crossing(store);
+    clock.set(100);
+    let second = prepare(
+        store,
+        Inputs {
+            run_id: "watermark-reprepared",
+            restored_at_ms: 50,
+            ..INPUTS
+        },
+    )
+    .unwrap();
+    let bound = store
+        .write(|tx| advance::advance(tx, Some(&observed)))
+        .unwrap();
+    assert_eq!(
+        assert_advance_ready(bound, 50, Some(200), false).summary,
+        second
+    );
+
+    clock.set(310);
+    let bound = store
+        .write(|tx| advance::advance(tx, Some(&observed)))
+        .unwrap();
+    assert_eq!(assert_advance_ready(bound, 300, None, true).summary, second);
+}
+
+#[test]
+fn advancement_discards_observations_with_a_different_summary_digest_or_bound_ends() {
+    let fixture = Fixture::new("watermark-advance-binding");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            add_flow(tx, "watch", "template", None, false);
+            Ok(())
+        })
+        .unwrap();
+    let mut summary = prepare(store, INPUTS).unwrap();
+    let clock = Clock::manual(75_000);
+    store.set_clock(clock.clone());
+    let observed = expect_crossing(store);
+    let ends = observed.end_facts.clone();
+    // Keep the run and its boundaries while changing the exact summary text.
+    summary.read_at_ms += 1;
+    store
+        .write(|tx| binding::save_prepared(tx, &summary, ends, None))
+        .unwrap();
+    clock.set(120);
+    let outcome = store
+        .write(|tx| advance::advance(tx, Some(&observed)))
+        .unwrap();
+    assert_eq!(
+        assert_advance_ready(outcome, 100, Some(75_000), false).summary,
+        summary
+    );
+
+    clock.set(75_000);
+    let observed = expect_crossing(store);
+    let replaced = vec![fact("watch", 4, Some(75_000))];
+    persist(
+        store,
+        &Watermark::new(&summary, &observed.summary_digest, replaced.clone(), None).unwrap(),
+    );
+    clock.set(120);
+    let outcome = store
+        .write(|tx| advance::advance(tx, Some(&observed)))
+        .unwrap();
+    assert_eq!(
+        assert_advance_ready(outcome, 100, Some(75_000), false)
+            .watermark
+            .end_facts(),
+        replaced
+    );
+}
+
+#[test]
+fn advancement_requires_a_store_writer_and_refuses_leftover_watermarks() {
+    let mut held = Fixture::new("watermark-advance-held");
+    let pristine = Fixture::new("watermark-advance-pristine");
+    let store = held.store();
+    store.set_clock(Clock::manual(75_000));
+    store
+        .write(|tx| {
+            add_flow(tx, "watch", "template", None, false);
+            Ok(())
+        })
+        .unwrap();
+    let summary = prepare(store, INPUTS).unwrap();
+    let observed = expect_crossing(store);
+    let refused = store
+        .read(|conn| advance::advance(&conn.unchecked_transaction()?, Some(&observed)))
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        CoreError::Store("restore review advancement requires a store write transaction".into())
+    );
+    persist(
+        pristine.store(),
+        &load(store, &summary, &observed.summary_digest).unwrap(),
+    );
+
+    drop(held.take_reopened());
+    let released =
+        Store::open_serving(held.root().join("core.db"), Durability::throwaway()).unwrap();
+    simulate_release(&released);
+    assert!(matches!(released.restore_hold(), RestoreHold::Held(_)));
+    for store in [pristine.store(), &released] {
+        store.set_clock(Clock::manual(75_000));
+        let writes = store.write_transactions_for_test();
+        assert!(matches!(
+            advance::read_store(store).unwrap(),
+            Outcome::NotHeld
+        ));
+        assert_eq!(store.write_transactions_for_test(), writes);
+        let result = store
+            .write(|tx| advance::advance(tx, Some(&observed)))
+            .unwrap();
+        assert!(matches!(result, Outcome::NotHeld));
+        assert_eq!(
+            load(store, &summary, &observed.summary_digest)
+                .unwrap()
+                .cutoff,
+            None
+        );
+    }
+}
+
+#[test]
+fn advancement_publishes_no_snapshot_when_saving_or_committing_fails() {
+    let fixture = Fixture::new("watermark-advance-write-failure");
+    let store = fixture.store();
+    store.set_clock(Clock::manual(75_000));
+    store
+        .write(|tx| {
+            add_flow(tx, "watch", "template", None, false);
+            Ok(())
+        })
+        .unwrap();
+    let summary = prepare(store, INPUTS).unwrap();
+    let digest = saved_digest(store);
+
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER reject_watermark BEFORE UPDATE ON meta
+                 WHEN NEW.key = 'restore.review_watermark'
+                 BEGIN SELECT RAISE(ABORT, 'watermark save rejected'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let error = advance::read_store(store).unwrap_err();
+    assert!(
+        error.to_string().contains("watermark save rejected"),
+        "{error}"
+    );
+    assert_eq!(load(store, &summary, &digest).unwrap().cutoff, None);
+
+    store
+        .write(|tx| {
+            let foreign_keys: bool = tx.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+            assert!(foreign_keys);
+            // The trigger accepts the update but leaves a constraint violation
+            // that SQLite reports only on commit.
+            tx.execute_batch(
+                "DROP TRIGGER reject_watermark;
+                 CREATE TABLE reject_commit (
+                     missing_key TEXT REFERENCES meta(key) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER reject_watermark AFTER UPDATE ON meta
+                 WHEN NEW.key = 'restore.review_watermark'
+                 BEGIN INSERT INTO reject_commit VALUES ('absent-test-key'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let before = dump_entire_store(store);
+    let error = advance::read_store(store).unwrap_err();
+    assert!(
+        error.to_string().contains("FOREIGN KEY constraint failed"),
+        "{error}"
+    );
+    assert_eq!(dump_entire_store(store), before);
+    assert_eq!(load(store, &summary, &digest).unwrap().cutoff, None);
+
+    let rollback = CoreError::Store("caller declined to commit".into());
+    store
+        .write(|tx| {
+            tx.execute_batch("DROP TRIGGER reject_watermark; DROP TABLE reject_commit;")?;
+            Ok(())
+        })
+        .unwrap();
+    let result = store.write::<()>(|tx| {
+        assert_advance_ready(advance::advance(tx, None)?, 75_000, None, true);
+        Err(rollback.clone())
+    });
+    assert_eq!(result, Err(rollback));
+    assert_eq!(load(store, &summary, &digest).unwrap().cutoff, None);
+    assert_advance_ready(advance::read_store(store).unwrap(), 75_000, None, true);
 }
