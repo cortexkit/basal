@@ -203,10 +203,19 @@ class GateTests(unittest.TestCase):
             (root / ".gate-inputs/nats").mkdir(parents=True)
             (root / ".gate-inputs/nats/manifest.sh").write_text('platform=windows-amd64; extension=zip; sha=fixture; archive=fixture.zip\n')
             (root / "bin").mkdir()
-            for tool, response in (("uname", "MINGW64_NT"), ("rustc", "rustc 1.99.0 (fixture)"), ("nats-server", "nats-server: fixture"), ("sha256sum", "fixture: OK"), ("unzip", "")):
+            for tool, response in (("uname", "MINGW64_NT"), ("rustc", "rustc 1.99.0 (fixture)"), ("nats-server", "nats-server: fixture"), ("unzip", "")):
                 path = root / "bin" / tool
                 path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{response}'\n")
                 path.chmod(0o755)
+            # Read the checksum line before exiting. Otherwise the writer can
+            # get SIGPIPE and stop the gate before it reaches Cargo.
+            checksum = root / "bin/sha256sum"
+            checksum.write_text('''#!/bin/sh
+IFS= read -r line || exit 1
+[ "$line" = "fixture  $PWD/.gate-inputs/nats/fixture.zip" ] || exit 1
+echo 'fixture: OK'
+''')
+            checksum.chmod(0o755)
             cargo = root / "bin/cargo"
             cargo.write_text('''#!/bin/sh
 if [ "$1" = --version ]; then echo "cargo 1.99.0 (fixture)"; exit 0; fi
@@ -215,7 +224,7 @@ exit 101
 ''')
             cargo.chmod(0o755)
             result = subprocess.run(["bash", str(script), "--lane", "windows", "basal-proto"], text=True, capture_output=True, env={**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}"})
-            self.assertEqual(result.returncode, 101)
+            self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
             self.assertIn("offline mode", result.stderr)
             self.assertNotIn("SKIP windows:", result.stdout)
 
