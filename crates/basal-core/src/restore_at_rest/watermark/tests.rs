@@ -8,7 +8,7 @@ use super::super::{
     review::{Evidence, Review},
     stopped::tests::{add_flow, manifest, one_shot, run, schedule},
 };
-use super::*;
+use super::{read::Snapshot, *};
 use crate::{Durability, RestoreHold, Store, clock::Clock};
 
 const INPUTS: Inputs<'static> = Inputs {
@@ -83,6 +83,42 @@ fn saved_digest(store: &Store) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
+fn read_snapshot(store: &Store) -> Result<Snapshot> {
+    let writes = store.write_transactions_for_test();
+    let snapshot = store.read(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let changes = tx.total_changes();
+        let snapshot = read::read(store, &tx);
+        assert_eq!(tx.total_changes(), changes);
+        snapshot
+    });
+    assert_eq!(store.write_transactions_for_test(), writes);
+    snapshot
+}
+
+fn assert_ready(store: &Store, summary: &Summary, cutoff: i64, next_due: Option<i64>) {
+    let snapshot = read_snapshot(store).unwrap();
+    let Snapshot::Ready {
+        binding,
+        effective_cutoff,
+        next_due_ms,
+    } = snapshot
+    else {
+        panic!("expected a ready snapshot, got {snapshot:?}");
+    };
+    assert_eq!(&binding.summary, summary);
+    assert_eq!(effective_cutoff, cutoff);
+    assert_eq!(next_due_ms, next_due);
+}
+
+fn expect_crossing(store: &Store) -> read::Crossing {
+    let snapshot = read_snapshot(store).unwrap();
+    let Snapshot::AdvancementNeeded(crossing) = snapshot else {
+        panic!("expected a crossing, got {snapshot:?}");
+    };
+    crossing
+}
+
 fn assert_corrupt(result: Result<Watermark>, reason: &str) {
     match result {
         Err(CoreError::Corrupt(message)) => assert_eq!(message, format!("{KEY}: {reason}")),
@@ -97,6 +133,7 @@ fn assert_held_refused(fixture: &mut Fixture, reason: &str) {
         store.read(binding::load_binding).map(|_| ()),
         Err(error.clone())
     );
+    assert_eq!(read_snapshot(store).map(|_| ()), Err(error.clone()));
     let writes = store.write_transactions_for_test();
     assert_eq!(prepare(store, INPUTS), Err(error.clone()));
     assert_eq!(
@@ -147,6 +184,7 @@ fn captures_only_held_instances_and_keeps_their_original_ends() {
         store.read(binding::load_binding).unwrap(),
         binding::Evidence::Pristine
     ));
+    assert!(matches!(read_snapshot(store).unwrap(), Snapshot::NotHeld));
     store
         .write(|tx| {
             add_flow(tx, "finite", "template", None, false);
@@ -402,6 +440,10 @@ fn earlier_restore_after_release_uses_fresh_watermark_and_keeps_program_floor() 
         load(&serving, &first, old.summary_digest()).unwrap().cutoff,
         Some(75_000)
     );
+    assert!(matches!(
+        read_snapshot(&serving).unwrap(),
+        Snapshot::NotHeld
+    ));
     serving.write(|tx| {
         tx.execute("DELETE FROM codemode_late_acks", [])?;
         tx.execute("UPDATE flows SET state='enabled',disabled_by=NULL,disabled_reason=NULL,disabled_at=NULL WHERE flow_id='watch'", [])?;
@@ -422,6 +464,107 @@ fn earlier_restore_after_release_uses_fresh_watermark_and_keeps_program_floor() 
     assert_eq!(fresh.end_facts(), [fact("watch", 4, Some(95_000))]);
     assert_eq!(fresh.cutoff, None);
     assert_eq!(fresh.next_boundary(&second), Some(95_000));
+}
+
+#[test]
+fn snapshot_observes_a_finite_end_at_equality_with_the_configured_clock() {
+    const END: i64 = 75_000;
+    let fixture = Fixture::new("watermark-read-end");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            add_flow(tx, "watch", "template", None, false);
+            Ok(())
+        })
+        .unwrap();
+    let summary = prepare(store, INPUTS).unwrap();
+    assert!(summary.reminders.is_empty());
+    let digest = saved_digest(store);
+    let clock = Clock::manual(END - 1);
+    store.set_clock(clock.clone());
+    assert!(crate::store::system_now_ms() > END);
+    assert_ready(store, &summary, INPUTS.restored_at_ms, Some(END));
+
+    let expected = read::Crossing {
+        boundary_ms: END,
+        run_id: summary.run_id.clone(),
+        summary_digest: digest.clone(),
+        end_facts: vec![fact("watch", 3, Some(END))],
+    };
+    for now in [END, END + 1] {
+        clock.set(now);
+        assert_eq!(expect_crossing(store), expected);
+    }
+    assert_eq!(load(store, &summary, &digest).unwrap().cutoff, None);
+}
+
+#[test]
+fn snapshot_has_no_next_due_for_an_ongoing_watch_or_an_end_covered_by_restore() {
+    let fixture = Fixture::new("watermark-read-no-due");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            for (flow, end) in [("past", 90), ("ongoing", i64::MAX)] {
+                add_flow(tx, flow, "template", None, false);
+                tx.execute(
+                    "UPDATE template_instances SET expires_at=?1 WHERE flow_id=?2",
+                    rusqlite::params![end, flow],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let summary = prepare(store, INPUTS).unwrap();
+    assert!(summary.reminders.is_empty());
+    store.set_clock(Clock::manual(i64::MAX));
+    assert_ready(store, &summary, INPUTS.restored_at_ms, None);
+}
+
+#[test]
+fn snapshot_uses_reminder_and_bound_end_boundaries_and_retains_the_cutoff_after_rollback() {
+    let fixture = Fixture::new("watermark-read-union");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            for (flow, end) in [("early", 150), ("tied", 200)] {
+                add_flow(tx, flow, "template", None, false);
+                tx.execute(
+                    "UPDATE template_instances SET expires_at=?1 WHERE flow_id=?2",
+                    rusqlite::params![end, flow],
+                )?;
+            }
+            for (flow, due) in [("reminder-tied", 200), ("reminder-late", 300)] {
+                add_flow(tx, flow, "own", None, false);
+                schedule(tx, flow, &one_shot(due), Some(due), false);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let summary = prepare(store, INPUTS).unwrap();
+    let digest = saved_digest(store);
+    assert_eq!(summary.counts.reminders_upcoming, 2);
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE template_instances SET expires_at=125 WHERE flow_id='early'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let clock = Clock::manual(149);
+    store.set_clock(clock.clone());
+    assert_ready(store, &summary, INPUTS.restored_at_ms, Some(150));
+    for (now, latest) in [(150, 150), (299, 200), (310, 300)] {
+        clock.set(now);
+        assert_eq!(expect_crossing(store).boundary_ms, latest);
+    }
+
+    let prior = load(store, &summary, &digest).unwrap();
+    let committed = Watermark::new(&summary, &digest, prior.end_facts, Some(200)).unwrap();
+    persist(store, &committed);
+    clock.set(120);
+    assert_ready(store, &summary, 200, Some(300));
 }
 
 #[test]

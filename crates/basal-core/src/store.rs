@@ -483,6 +483,13 @@ impl Store {
         *self.clock.lock().unwrap_or_else(|p| p.into_inner()) = clock;
     }
 
+    pub(crate) fn configured_now_ms(&self) -> i64 {
+        self.clock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .now_ms()
+    }
+
     /// The durability pragmas as SQLite reports them.
     pub fn pragmas(&self) -> Result<Pragmas> {
         self.read(|c| {
@@ -561,12 +568,7 @@ impl Store {
         let out = self.inner.with_conn_fenced(|tx| {
             #[cfg(any(test, feature = "test-support"))]
             self.write_transactions.fetch_add(1, Ordering::Relaxed);
-            let now = self
-                .clock
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .now_ms();
-            let _time = crate::clock::WriteTime::enter(now);
+            let _time = crate::clock::WriteTime::enter(self.configured_now_ms());
             let _starts = self.schedule_starts.during_write();
             #[cfg(feature = "test-support")]
             {

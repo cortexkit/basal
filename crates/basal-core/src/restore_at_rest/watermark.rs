@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use super::{ReminderOutcome, Summary, binding};
 use crate::{CoreError, Result, templates};
 
+// The snapshot reader is not wired into serving yet.
+#[cfg(test)]
+pub(super) mod read;
 #[cfg(test)]
 mod tests;
 
