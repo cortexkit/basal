@@ -1121,7 +1121,11 @@ fn dispatch_wire_vault_reply(
     dispatched.expect("the wire fixture dispatched the fetch")
 }
 
-fn assert_final_vault_refusal(reply: Result<Dispatched, TransportError>, code: &str) {
+fn assert_final_vault_refusal(
+    reply: Result<Dispatched, TransportError>,
+    code: &str,
+    message: &str,
+) {
     let Dispatched::Completed(outcome) = reply.unwrap() else {
         panic!("expected a final vault refusal");
     };
@@ -1129,16 +1133,7 @@ fn assert_final_vault_refusal(reply: Result<Dispatched, TransportError>, code: &
     let result: Value = serde_json::from_str(outcome.value.as_str()).unwrap();
     assert_eq!(result["code"], code);
     assert_eq!(result.as_object().unwrap().len(), 2);
-    let message = result["message"].as_str().unwrap();
-    // The vault's own words stay out. A key that isn't there gets advice.
-    if code == "not_found" {
-        assert!(
-            message.contains("Install the automation again"),
-            "{message}"
-        );
-    } else {
-        assert_eq!(message, "secret use was refused");
-    }
+    assert_eq!(result["message"], message);
 }
 
 #[test]
@@ -1149,6 +1144,7 @@ fn secret_use_wire_in_body_approval_required_is_final() {
             br#"{"result":{"error":{"code":"approval_required","class":"permanent","detail":{"note":"private vault detail"}}}}"#,
         ),
         "approval_required",
+        "secret use was refused",
     );
 }
 
@@ -1176,6 +1172,7 @@ fn secret_use_wire_protocol_error_stays_final() {
             br#"{"code":"invalid_params","message":"invalid target"}"#,
         ),
         "invalid_params",
+        "secret use was refused",
     );
 }
 
@@ -1210,6 +1207,7 @@ fn secret_use_wire_missing_grant_stays_final_while_revocations_are_pending() {
             recorded_while_closed("missing-flow-grant"),
         ),
         "not_found",
+        "Could not use the saved key. Check the target, method and permission. For an automation you wrote, only a new version can request approval again.",
     );
 }
 
@@ -1252,6 +1250,7 @@ fn secret_use_wire_unknown_transient_refusal_stays_final() {
             br#"{"result":{"error":{"code":"future_vault_conflict","class":"transient"}}}"#,
         ),
         "future_vault_conflict",
+        "secret use was refused",
     );
 }
 

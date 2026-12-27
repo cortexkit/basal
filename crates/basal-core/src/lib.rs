@@ -53,7 +53,9 @@ pub mod decisions;
 pub mod display;
 mod dry_run_runtime;
 mod preparation;
-pub use dry_run_runtime::{ScratchRuntime, remove_abandoned_scratch};
+pub use dry_run_runtime::{
+    PreparedPreview, PreviewBinding, PreviewPrepareError, ScratchRuntime, remove_abandoned_scratch,
+};
 pub mod bus_outbox;
 pub mod catalog_consumer;
 mod catalog_copy_cards;
@@ -124,6 +126,7 @@ mod staged_runtime;
 #[cfg(any(test, feature = "test-support"))]
 pub use staged_runtime::fixtures::CallInspection;
 pub mod sqlite;
+mod standing;
 pub mod state_epoch;
 pub mod store;
 mod stored_secret;
@@ -153,6 +156,7 @@ pub use run_readers::{RunSummary, UnfinishedRun};
 pub use runtime::RunLimits;
 pub use runtime::{ActivationEnd, Config, Runtime};
 pub use schedule::{ScheduleSpec, Scheduler, SchedulerConfig};
+pub use standing::preview::{PackagePreview, PreviewCopy, PreviewSelection};
 pub use store::{Durability, Pragmas, RestoreHold, Store, Synchronous};
 
 #[cfg(test)]

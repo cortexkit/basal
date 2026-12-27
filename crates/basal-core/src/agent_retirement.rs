@@ -345,24 +345,7 @@ fn revoke_agent(
 /// The agent's versions that can still run, and whether each is the approved
 /// one of its flow.
 fn live_versions(conn: &Connection, agent: &str) -> Result<Vec<(String, u32, bool)>> {
-    Ok(conn.prepare(
-        "WITH busy(flow_id,version) AS (
-            SELECT flow_id,flow_version FROM live_runs
-            UNION SELECT h.flow_id,h.flow_version FROM run_history h JOIN obligations o USING(run_id) WHERE o.state<>'settled'
-         )
-         SELECT i.flow_id,i.version,COALESCE(f.approved_version=i.version,0)
-         FROM installs i JOIN flows f USING(flow_id)
-         WHERE i.author=?1 AND i.revoked_at IS NULL AND (i.state IN ('validated','approved') OR
-             (i.state='superseded' AND (i.flow_id,i.version) IN (SELECT flow_id,version FROM busy)))
-         UNION ALL
-         SELECT i.flow_id,i.version,COALESCE(f.approved_version=i.version,0)
-         FROM instance_install_ids i JOIN flows f USING(flow_id)
-         WHERE f.package IS NOT NULL AND f.owner=?1 AND (f.approved_version=i.version OR
-             ((i.flow_id,i.version) IN (SELECT flow_id,version FROM busy) AND NOT EXISTS (
-                 SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)))
-         ORDER BY 1,2",
-    )?.query_map([agent], |r| Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,bool>(2)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+    crate::standing::live_versions(conn, agent)
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-//! The one-line health summary shown to a person.
+//! The health reason and its two representations: a cause for translation and
+//! a one-line English summary for older readers.
 //!
 //! The daemon relays a module's health `summary` to people as is, so it must
 //! read as plain words, not as the operator `detail` code beside it. The
@@ -7,6 +8,8 @@
 //! command. A healthy module sends none.
 
 use std::time::Duration;
+
+use cortexkit_causes::{Cause, Group, MAX_SAFE_INTEGER, Value};
 
 /// Why basal is not healthy, as far as a person needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,13 +25,52 @@ pub(crate) enum Unhealthy {
     /// runs on restart.
     StoreFailed,
     /// The worker pool could not start a worker process.
-    WorkerSpawnFailed,
+    WorkerSpawnFailed { x64_on_arm: bool },
     /// The daemon refused to register the permissions of this many automations.
     PermissionsRefused(usize),
     /// The bus event reader stopped on its own error and is retrying.
     EventReaderFailed,
     /// The message bus has been unreachable for this long.
     BusUnreachable(Duration),
+}
+
+impl Unhealthy {
+    pub(crate) fn cause(self) -> Cause {
+        match self {
+            Self::Starting => Cause::new("starting", Group::WAIT),
+            Self::StartFailed => Cause::new("start_failed", Group::DEFECT),
+            Self::Stopping => Cause::new("stopping", Group::WAIT),
+            Self::StoreFailed => Cause::new("restarting_after_error", Group::DEFECT),
+            Self::WorkerSpawnFailed { x64_on_arm: true } => {
+                Cause::new("worker_needs_native_program", "not_supported")
+            }
+            Self::WorkerSpawnFailed { x64_on_arm: false } => {
+                Cause::new("worker_start_failed", Group::DEFECT)
+            }
+            Self::PermissionsRefused(count) => {
+                let mut cause = Cause::new("permissions_refused", Group::PERMISSION);
+                if let Some(count) = cause_integer(count as u128) {
+                    cause = cause.with_value("count", Value::count(count));
+                }
+                cause
+            }
+            Self::EventReaderFailed => Cause::new("event_reader_retrying", Group::WAIT),
+            Self::BusUnreachable(duration) => {
+                let mut cause = Cause::new("bus_unreachable", Group::CONNECTION);
+                if let Some(ms) = cause_integer(duration.as_millis()) {
+                    cause = cause.with_value("duration", Value::duration(ms));
+                }
+                cause
+            }
+        }
+    }
+}
+
+fn cause_integer(value: u128) -> Option<u64> {
+    // Omit an optional value rather than report an integer the reader cannot represent exactly.
+    u64::try_from(value)
+        .ok()
+        .filter(|&value| value <= MAX_SAFE_INTEGER)
 }
 
 /// The sentence for `reason`, or none when basal is healthy.
@@ -38,7 +80,10 @@ pub(crate) fn health_summary(reason: Option<Unhealthy>) -> Option<String> {
         Unhealthy::StartFailed => "Could not open its store; restarting".to_owned(),
         Unhealthy::Stopping => "Shutting down".to_owned(),
         Unhealthy::StoreFailed => "Store error; restarting to recover".to_owned(),
-        Unhealthy::WorkerSpawnFailed => {
+        Unhealthy::WorkerSpawnFailed { x64_on_arm: true } => {
+            "Automations can't run because the x64 version of CortexKit is installed on an Arm computer. Install the Arm64 version of CortexKit.".to_owned()
+        }
+        Unhealthy::WorkerSpawnFailed { x64_on_arm: false } => {
             "Cannot start automation workers, so automations may not run".to_owned()
         }
         Unhealthy::PermissionsRefused(1) => {
@@ -77,7 +122,99 @@ fn spoken(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS;
+    use cortexkit_causes::{CauseList, Causes};
+    use serde_json::json;
+    use subc_protocol::session::{HEALTH_CAUSES_MAX_BYTES, HEALTH_SUMMARY_MAX_CHARS};
+
+    fn check_cause(list: &CauseList, reason: Unhealthy, code: &str, values: serde_json::Value) {
+        let causes = Causes::from(reason.cause());
+        causes.check().unwrap();
+        let cause = causes.first();
+        list.allows(cause)
+            .unwrap_or_else(|e| panic!("{reason:?}: {e}"));
+        let bytes = serde_json::to_vec(&causes).unwrap();
+        assert!(bytes.len() <= HEALTH_CAUSES_MAX_BYTES, "{reason:?}");
+        let mut entry = json!({"code": code, "group": cause.group.as_str()});
+        if !values.is_null() {
+            entry["values"] = values;
+        }
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!([entry]),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn health_causes_match_the_published_list_and_fit_the_wire_budget() {
+        let list = CauseList::parse(include_bytes!("../causes-basal.json")).unwrap();
+        assert_eq!(list.owner, "basal");
+        for (reason, code, values) in [
+            (Unhealthy::Starting, "starting", json!(null)),
+            (Unhealthy::StartFailed, "start_failed", json!(null)),
+            (Unhealthy::Stopping, "stopping", json!(null)),
+            (
+                Unhealthy::StoreFailed,
+                "restarting_after_error",
+                json!(null),
+            ),
+            (
+                Unhealthy::WorkerSpawnFailed { x64_on_arm: false },
+                "worker_start_failed",
+                json!(null),
+            ),
+            (
+                Unhealthy::WorkerSpawnFailed { x64_on_arm: true },
+                "worker_needs_native_program",
+                json!(null),
+            ),
+            (
+                Unhealthy::PermissionsRefused(2),
+                "permissions_refused",
+                json!({"count": 2}),
+            ),
+            (
+                Unhealthy::EventReaderFailed,
+                "event_reader_retrying",
+                json!(null),
+            ),
+            (
+                Unhealthy::BusUnreachable(Duration::from_millis(61_234)),
+                "bus_unreachable",
+                json!({"duration": 61_234}),
+            ),
+        ] {
+            check_cause(&list, reason, code, values);
+        }
+    }
+
+    #[test]
+    fn health_causes_omit_unrepresentable_numbers_without_losing_the_reason() {
+        let list = CauseList::parse(include_bytes!("../causes-basal.json")).unwrap();
+        let max = MAX_SAFE_INTEGER;
+        for (duration, values) in [
+            (Duration::from_millis(max), json!({"duration": max})),
+            (Duration::from_millis(max + 1), json!(null)),
+            (Duration::MAX, json!(null)),
+        ] {
+            check_cause(
+                &list,
+                Unhealthy::BusUnreachable(duration),
+                "bus_unreachable",
+                values,
+            );
+        }
+        for (count, values) in [(max, json!({"count": max})), (max + 1, json!(null))] {
+            if let Ok(count) = usize::try_from(count) {
+                check_cause(
+                    &list,
+                    Unhealthy::PermissionsRefused(count),
+                    "permissions_refused",
+                    values,
+                );
+            }
+        }
+    }
 
     fn summary(reason: Unhealthy) -> String {
         health_summary(Some(reason)).expect("an unhealthy reason has a summary")
@@ -147,6 +284,29 @@ mod tests {
     }
 
     #[test]
+    fn ready_summaries_stay_readable_by_older_services() {
+        assert_eq!(
+            summary(Unhealthy::WorkerSpawnFailed { x64_on_arm: false }),
+            "Cannot start automation workers, so automations may not run"
+        );
+        let emulated = summary(Unhealthy::WorkerSpawnFailed { x64_on_arm: true });
+        assert!(emulated.contains("x64 version"));
+        assert!(emulated.contains("Install the Arm64 version"));
+        assert_eq!(
+            summary(Unhealthy::EventReaderFailed),
+            "Event reader stopped and is retrying; event-triggered automations may be delayed"
+        );
+        assert_eq!(
+            summary(Unhealthy::PermissionsRefused(1)),
+            "This computer's service refuses the permissions of 1 automation, so it cannot act"
+        );
+        assert_eq!(
+            summary(Unhealthy::PermissionsRefused(2)),
+            "This computer's service refuses the permissions of 2 automations, so they cannot act"
+        );
+    }
+
+    #[test]
     fn bus_unreachable_says_for_how_long() {
         let bus = |secs| summary(Unhealthy::BusUnreachable(Duration::from_secs(secs)));
         assert_eq!(bus(0), "Message bus unreachable for 1 minute");
@@ -169,7 +329,8 @@ mod tests {
             Unhealthy::StartFailed,
             Unhealthy::Stopping,
             Unhealthy::StoreFailed,
-            Unhealthy::WorkerSpawnFailed,
+            Unhealthy::WorkerSpawnFailed { x64_on_arm: false },
+            Unhealthy::WorkerSpawnFailed { x64_on_arm: true },
             Unhealthy::PermissionsRefused(1),
             Unhealthy::PermissionsRefused(usize::MAX),
             Unhealthy::EventReaderFailed,

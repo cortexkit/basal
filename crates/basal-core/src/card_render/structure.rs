@@ -1,5 +1,5 @@
 use super::words;
-use super::{Capabilities, Comparison, ComparisonRow, Fact, Presentation, Preview};
+use super::{AgentNames, Capabilities, Comparison, ComparisonRow, Fact, Presentation, Preview};
 use crate::manifest::MAX_CHANGES_BYTES;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,6 +56,9 @@ pub(super) struct Secret {
 pub(super) struct Sink {
     pub kind: Option<String>,
     pub agent: Option<String>,
+    /// A change of audience can change the recipient even when both versions
+    /// say `$audience`. Compare the id, never the displayed name.
+    pub audience_recipient: Option<String>,
     pub room: Option<String>,
     pub delivery: Option<String>,
     pub break_through: bool,
@@ -273,6 +276,15 @@ fn represented_by_read_grant(manifest: &Value, op: &Op) -> bool {
 
 impl FlowCardFacts {
     pub(super) fn extract(manifest: &Value, script: Option<&str>, catalog: &[Value]) -> Self {
+        Self::from_manifest(manifest, script, catalog, false)
+    }
+
+    fn from_manifest(
+        manifest: &Value,
+        script: Option<&str>,
+        catalog: &[Value],
+        ordinary_flow: bool,
+    ) -> Self {
         let mut facts = Self {
             script_hash: script.map(|script| blake3::hash(script.as_bytes()).to_hex().to_string()),
             file_reads: string_set(manifest.pointer("/fs/read")),
@@ -405,9 +417,19 @@ impl FlowCardFacts {
                             }),
                     );
             }
+            let audience = &manifest["audience"];
+            // Only an ordinary install card names the recipient. Catalog
+            // reviews compare the declared audience and delivery separately.
+            let audience_recipient =
+                if ordinary_flow && sink["agent"] == "$audience" && audience["kind"] == "agent" {
+                    string(audience, "id").filter(|id| !id.starts_with('$'))
+                } else {
+                    None
+                };
             facts.sinks.insert(Sink {
                 kind: string(sink, "kind"),
                 agent: string(sink, "agent"),
+                audience_recipient,
                 room: string(sink, "room_id"),
                 delivery: string(sink, "digest_max"),
                 break_through: sink["break_through"].as_bool() == Some(true),
@@ -492,7 +514,7 @@ enum Member {
 }
 
 impl Member {
-    fn words(&self, facts: &FlowCardFacts, catalog: &[Value]) -> Vec<String> {
+    fn words(&self, facts: &FlowCardFacts, catalog: &[Value], names: &AgentNames) -> Vec<String> {
         vec![match self {
             Self::Op(op) | Self::UnclassifiedOp(op) => {
                 return words::operation_lines(facts, catalog, [op]);
@@ -502,8 +524,8 @@ impl Member {
             Self::Fetch(fetch) => words::fetch(fetch),
             Self::WebChange(fetch) => words::web_change(fetch),
             Self::Secret(secret) => words::secret(secret),
-            Self::Sink(sink) => words::sink(sink),
-            Self::Mention(mention) => words::mention(mention),
+            Self::Sink(sink) => words::sink(sink, names),
+            Self::Mention(mention) => words::mention(mention, names),
         }]
     }
 }
@@ -673,9 +695,10 @@ fn compare(
     prior: &FlowCardFacts,
     current: &FlowCardFacts,
     catalog: &[Value],
+    names: &AgentNames,
 ) -> Vec<ComparisonRow> {
-    let before_words = |member: &Member| member.words(prior, catalog);
-    let after_words = |member: &Member| member.words(current, catalog);
+    let before_words = |member: &Member| member.words(prior, catalog, names);
+    let after_words = |member: &Member| member.words(current, catalog, names);
     let before_scalar = |scalar: &Scalar| scalar.words(prior, catalog);
     let after_scalar = |scalar: &Scalar| scalar.words(current, catalog);
     let prior = prior.content();
@@ -747,16 +770,23 @@ fn compare(
     rows
 }
 
+/// Adds what the flow may do, or what an update changes in that. Both come from
+/// the manifests' own ids; `names` only words the finished rows.
 pub(super) fn attach(
     card: &mut Presentation,
     manifest: &Value,
     script: &str,
     update: bool,
-    prior: Option<&Value>,
-    prior_script: Option<&str>,
+    prior: Option<(&Value, &str)>,
     catalog: &[Value],
+    names: Option<&AgentNames>,
 ) {
-    let facts = FlowCardFacts::extract(manifest, Some(script), catalog);
+    let extract = |raw: &Value, source: &str| {
+        FlowCardFacts::from_manifest(raw, Some(source), catalog, names.is_some())
+    };
+    let ids_only = AgentNames::default();
+    let names = names.unwrap_or(&ids_only);
+    let facts = extract(manifest, script);
     let mut warnings: Vec<_> = facts
         .missing_events
         .iter()
@@ -781,12 +811,8 @@ pub(super) fn attach(
                 && note.chars().all(|c| !c.is_control() || c == '\n')
         })
         .map(str::to_owned);
-    if let Some(prior) = prior {
-        let rows = compare(
-            &FlowCardFacts::extract(prior, prior_script, catalog),
-            &facts,
-            catalog,
-        );
+    if let Some((prior, prior_script)) = prior {
+        let rows = compare(&extract(prior, prior_script), &facts, catalog, names);
         if !rows.is_empty() {
             card.comparison = Some(Comparison {
                 against: bounded(
@@ -807,7 +833,7 @@ pub(super) fn attach(
                     Content::Scalar(value) => value.words(&facts, catalog),
                     Content::Set(items) => items
                         .iter()
-                        .flat_map(|member| member.words(&facts, catalog))
+                        .flat_map(|member| member.words(&facts, catalog, names))
                         .collect(),
                     Content::Script(_) => return None,
                 };

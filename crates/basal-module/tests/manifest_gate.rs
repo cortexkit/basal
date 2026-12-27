@@ -32,7 +32,11 @@ fn declares_the_template_features_catalog_flows_can_require() {
         .provides;
     // The watch packages require `cap/basal.projects@1`, so without this
     // declaration every computer would skip them.
-    for capability in ["cap-basal-cron/v1", "cap-basal-projects/v1"] {
+    for capability in [
+        "cap-basal-cron/v1",
+        "cap-basal-projects/v1",
+        "cap-basal-ongoing/v1",
+    ] {
         assert!(
             provides.iter().any(|cap| cap == capability),
             "{capability}: {provides:?}"

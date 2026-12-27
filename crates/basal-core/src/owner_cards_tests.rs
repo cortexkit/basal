@@ -179,7 +179,17 @@ fn one_message_says_why_each_automation_still_waits_after_a_move() {
     tell(&f);
     let bodies = sent(&f);
     assert_eq!(bodies.len(), 1);
-    crate::owner_cards::samples::check("waiting-after-move.json", &bodies[0]);
+    let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/flow-owner-cards-v1.1-pretag/waiting-after-move.json");
+    if let Some(dir) = std::env::var_os("BASAL_RECORD_OWNER_TITLE_VECTORS") {
+        std::fs::write(
+            std::path::Path::new(&dir).join(sample.file_name().unwrap()),
+            &bodies[0],
+        )
+        .unwrap();
+    } else {
+        assert_eq!(std::fs::read_to_string(sample).unwrap(), bodies[0]);
+    }
 
     // Whatever changes now, nothing more is said about this arrival.
     looked(&f, &watch, SETTINGS_DONT_FIT);

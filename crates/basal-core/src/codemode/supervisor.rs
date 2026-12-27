@@ -3172,7 +3172,7 @@ impl Driver {
                 }
                 rejection["detail"] = detail;
             }
-            let value = JsonText::new(rejection.to_string())
+            let value = basal_host::tool_reply::refusal_text(&mut rejection)
                 .or_else(|_| JsonText::new(small_rejection(rejection).to_string()))
                 .map_err(|error| CoreError::Invalid(error.to_string()))?;
             (Settlement::Rejected, value)

@@ -25,6 +25,10 @@ pub mod caller;
 pub mod card;
 mod catalog_card_worker;
 mod catalog_consumer;
+#[cfg(test)]
+#[path = "../tests/flow_causes/samples.rs"]
+#[allow(dead_code)] // Some fixture helpers are used only by integration tests.
+mod cause_samples;
 pub mod codemode;
 mod diagnostics_findings;
 mod display;
@@ -32,6 +36,7 @@ pub mod dryrun;
 pub mod engine;
 pub mod events;
 pub mod fatal;
+mod flow_causes;
 #[cfg(any(test, feature = "test-support"))]
 pub mod harness;
 mod health_summary;

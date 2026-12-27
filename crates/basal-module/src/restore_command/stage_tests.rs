@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use basal_core::{NoHooks, RestoreHold};
@@ -83,8 +84,8 @@ fn ledger(conn: &Connection) -> i64 {
     .unwrap()
 }
 
-fn to_v77(conn: &mut Connection) {
-    assert_eq!(ledger(conn), 78);
+fn roll_back_fixture(conn: &mut Connection, version: i64) {
+    assert_eq!(ledger(conn), 79);
     let tx = conn.transaction().unwrap();
     assert_eq!(
         tx.query_row("SELECT count(*) FROM restored_programs", [], |r| r
@@ -95,13 +96,24 @@ fn to_v77(conn: &mut Connection) {
     tx.execute("DROP TABLE restored_programs", []).unwrap();
     assert_eq!(
         tx.execute(
-            "DELETE FROM cortexkit_schema_version WHERE namespace=?1 AND version=78",
-            [schema::NAMESPACE],
+            "DELETE FROM cortexkit_schema_version WHERE namespace=?1 AND version>?2",
+            rusqlite::params![schema::NAMESPACE, version],
         )
         .unwrap(),
-        1
+        (79 - version) as usize
     );
-    assert_eq!(ledger(&tx), 77);
+    if version == 77 {
+        tx.execute_batch("DROP TABLE cortexkit_schema_needed")
+            .unwrap();
+    } else {
+        assert_eq!(version, 78);
+        tx.execute(
+            "UPDATE cortexkit_schema_needed SET version=?1 WHERE namespace=?2",
+            rusqlite::params![version, schema::NAMESPACE],
+        )
+        .unwrap();
+    }
+    assert_eq!(ledger(&tx), version);
     tx.commit().unwrap();
 }
 
@@ -128,9 +140,11 @@ fn names(folder: &Path) -> Vec<OsString> {
 }
 
 #[test]
-fn stages_renamed_pair_migrates_v77_and_preserves_bound_inputs() {
-    for this_computer in [false, true] {
-        let fixture = fixture_with_db(true, this_computer, None, to_v77);
+fn stages_renamed_pair_migrates_v77_and_v78_and_preserves_bound_inputs() {
+    for (version, this_computer) in [(77, false), (77, true), (78, false), (78, true)] {
+        let fixture = fixture_with_db(true, this_computer, None, |conn| {
+            roll_back_fixture(conn, version)
+        });
         let source_db = fixture.store_folder.join(STORE_SOURCE);
         let source_lease = fixture.lease_folder.join(LEASE_SOURCE);
         let input_db = fs::read(&source_db).unwrap();
@@ -525,9 +539,10 @@ fn preflight_refuses_non_sqlite_empty_and_invalid_ledgers() {
 
 #[test]
 fn preflight_checks_owner_before_comparing_the_full_ledger_version() {
+    let current = i64::from(schema::program_version());
     for (version, format, owner, expected) in [
         (
-            78,
+            current,
             None,
             Some(("other-module", "core")),
             RestoreErrorKind::FolderUnreadable,
@@ -550,8 +565,8 @@ fn preflight_checks_owner_before_comparing_the_full_ledger_version() {
                 .unwrap();
             }
             conn.execute(
-                "UPDATE cortexkit_schema_version SET version=?1 WHERE namespace=?2 AND version=78",
-                rusqlite::params![version, schema::NAMESPACE],
+                "UPDATE cortexkit_schema_version SET version=?1 WHERE namespace=?2 AND version=?3",
+                rusqlite::params![version, schema::NAMESPACE, current],
             )
             .unwrap();
         });
@@ -586,9 +601,11 @@ fn open_and_prepare_failures_are_generic_even_with_storage_full_text() {
                 )
                 .unwrap();
             } else {
-                // Leave the v78 table in place so its migration really fails.
+                // Leave the v79 table in place so its migration really fails.
+                conn.execute_batch("UPDATE cortexkit_schema_needed SET version=78")
+                    .unwrap();
                 conn.execute(
-                    "DELETE FROM cortexkit_schema_version WHERE namespace=?1 AND version=78",
+                    "DELETE FROM cortexkit_schema_version WHERE namespace=?1 AND version=79",
                     [schema::NAMESPACE],
                 )
                 .unwrap();

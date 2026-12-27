@@ -8,6 +8,8 @@ basal never places its own binaries. In this fleet the operator places every mod
 
 The [Release workflow](../.github/workflows/release.yml) uses [`script/release-build.sh`](../script/release-build.sh) to build `ck-basal` and `ck-basal-worker` from the same clean commit, without test hooks. It verifies both programs' reported revision and publishes a ZIP and SHA-256 checksum per program and platform. `ck setup` uses the release manifest to install the two programs side by side.
 
+Each release also includes one copy of `module-basal.md` and the Automations cause list, `causes-basal.json`, with a `.sha256` file for each. These are separate downloads, not files inside the program ZIPs or install targets in the release manifest. `ck-basal --causes` prints the exact bytes of `causes-basal.json` from that build, without a running daemon.
+
 The five targets are built and verified on native runners: `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64` and `windows-arm64`. There is no Intel Mac release.
 
 The Linux release binaries support glibc 2.28 or newer, and need a kernel with Landlock (5.13 or newer, see [docs/sandbox.md](sandbox.md#linux)). The release builds target that version and check the glibc requirements of both binaries before packaging.
@@ -24,7 +26,7 @@ A version is built once. To release one:
 1. **Build:** start the workflow by hand on a commit of `main`. It makes the final packages and publishes nothing. They are the run's `release-assets` artifact.
 2. **Test** exactly those files. Start only one such run for a commit: with two, nobody could tell which files were tested, and the release stops.
 3. **Rehearse (optional):** start the workflow on the same commit with `rehearse_publishing`. It does what a tag does and stops before it publishes.
-4. **Publish:** push the tag `v<version>` on the same commit. It builds nothing. It takes the packages of that run, checks every ZIP, the module page and the manifest against the commit, and publishes them.
+4. **Publish:** push the tag `v<version>` on the same commit. It builds nothing. It takes the packages of that run, verifies the ZIPs and checksums, and checks the module page, cause list and manifest against the commit before publishing.
 
 A tag publishes only when the push CI run for its commit passed the production worker suites on Linux (both architectures) and macOS, and all six native Windows jobs (two suites on each of `windows-latest`, `windows-2022` and `windows-11-arm`). `BASAL_REQUIRES_CORE` names the oldest public core version that the release works with.
 
@@ -142,6 +144,17 @@ rm -rf "$STAGING"
 The staged `ck-basal` has no kill switch, so the contract suite cannot run its crash case on those bytes. The evidence for a commit is both runs at that commit.
 
 ## Rollback
+
+For public releases, `stores.store.db` in `release-manifest.json` is the minimum
+database step a reader must understand, not the latest step applied. The
+`release_store` test checks `script/release/store-needed.txt` against the
+startup chain's `needed()` value. A step is required unless explicitly marked
+harmless. Before marking one harmless, test both directions: the older program
+can still use the migrated data, and the newer program can read what the older
+one wrote without running the migration again. Step 78 is required: programs
+before it cannot read a watch without an end date. An undo across that boundary
+restores a snapshot, so changes since the update can be lost and waiting work
+can happen again.
 
 - **First placement:** disable basal in the daemon's config (`"enabled": false` in its `subc.jsonc` entry, or remove the entry) and remove `ck-basal` and `ck-basal-worker` from `~/.local/share/cortexkit/bin`. basal's store, `<data_home>/cortexkit/basal/store.db`, holds only what basal wrote since; keep it for diagnosis or delete it with the binaries.
 - **Later placements:** with `--place`, place-module.sh keeps the previous binary as `~/.local/share/cortexkit/staging/<binary>.rollback-<timestamp>` with its sidecar (the newest three per binary are kept), and the operator places it back with `--older`. `--older` only waives the currency arm: the rollback still passes every other arm, so its marker and control are chosen against the binary being rolled back. Roll back both binaries together: the module and the worker speak a protocol to each other and are built and tested as a pair.

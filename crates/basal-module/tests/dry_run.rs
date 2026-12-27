@@ -31,7 +31,7 @@ fn an_events_only_flow_is_previewed_without_a_scratch_store() {
     let scratch = f.dir.join("dry-run");
     std::fs::remove_dir_all(&scratch).unwrap();
     std::fs::write(&scratch, "not a directory").unwrap();
-    let preview = |manifest: &Value| {
+    let preview = |manifest: &Value, window| {
         f.module
             .dry
             .run(&DryRunRequest {
@@ -40,14 +40,14 @@ fn an_events_only_flow_is_previewed_without_a_scratch_store() {
                 author: "SYNAPSE".into(),
                 loop_override: false,
                 mode: Mode::Capture,
-                trigger: DryTrigger::Schedule { window: None },
+                trigger: DryTrigger::Schedule { window },
                 now_ms: common::T0,
             })
             .map_err(|error| error.to_string())
     };
     let hourly = |id: &str| schedule_manifest(id, json!({"interval":"1h"}));
 
-    let summary = preview(&events_manifest("flow-events")).expect("preview");
+    let summary = preview(&events_manifest("flow-events"), None).expect("preview");
     assert_eq!(summary["mode"], "capture");
     assert_eq!(summary["window"]["kind"], "events");
     assert_eq!(summary["partial"], false);
@@ -60,12 +60,18 @@ fn an_events_only_flow_is_previewed_without_a_scratch_store() {
         &events_manifest("flow-events"),
     );
     assert_eq!(summary["warnings"], installed["warnings"]);
-    let blocked = preview(&hourly("flow-hourly")).unwrap_err();
+    // A scheduled flow still needs scratch approval even when the window
+    // ends before its first due time.
+    let blocked = preview(
+        &hourly("flow-hourly"),
+        Some(std::time::Duration::from_secs(1)),
+    )
+    .unwrap_err();
     assert!(blocked.contains("dry run failed"), "{blocked}");
 
     let unknown_op = |mut manifest: Value| {
         manifest["ops"] = json!([{"module":"mock","op":"no_such_op"}]);
-        preview(&manifest).unwrap_err()
+        preview(&manifest, None).unwrap_err()
     };
     let refused = unknown_op(events_manifest("flow-unknown"));
     assert!(refused.contains("no_such_op"), "{refused}");
@@ -710,6 +716,134 @@ fn each_dry_run_has_its_own_scratch_store_and_the_real_kv_and_runs_are_untouched
         leftovers.is_empty(),
         "scratch stores are removed: {leftovers:?}"
     );
+}
+
+#[test]
+fn dry_run_scheduled_and_synthetic_fires_see_local_approval_without_approval_work() {
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+
+    use basal_host::{
+        CallClass, CallRequest, CompletionSink, Dispatched, Host, HostOutcome, TransportError,
+    };
+    use basal_module::dryrun::{DryRunConfig, DryRunRequest, DryRunner, DryTrigger, Mode};
+    use basal_proto::{CallKind, JsonText};
+
+    struct InspectScratch(PathBuf);
+    impl Host for InspectScratch {
+        fn classify(&self, _: &CallKind) -> CallClass {
+            CallClass::Query
+        }
+        fn attach(&self, _: Arc<dyn CompletionSink>) {}
+        fn now_ms(&self) -> f64 {
+            common::T0 as f64
+        }
+        fn random(&self) -> f64 {
+            0.0
+        }
+        fn dispatch(&self, request: &CallRequest) -> Result<Dispatched, TransportError> {
+            if !matches!(&request.kind, CallKind::Op { module, op } if module == "mock" && op == "echo")
+            {
+                return Err(TransportError::unsent("unexpected live call"));
+            }
+            let parent = std::fs::read_dir(&self.0)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let scratch = std::fs::read_dir(parent)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let conn = rusqlite::Connection::open_with_flags(
+                scratch.join("scratch.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let observed = conn.query_row(
+                "SELECT state, approval_ref, (SELECT count(*) FROM schedules),
+                 (SELECT count(*) FROM install_cards), (SELECT count(*) FROM outbox) FROM installs",
+                [], |r| Ok(json!({"state":r.get::<_, String>(0)?, "ref":r.get::<_, String>(1)?,
+                                  "schedules":r.get::<_, u32>(2)?, "cards":r.get::<_, u32>(3)?, "outbox":r.get::<_, u32>(4)?})),
+            ).unwrap();
+            Ok(Dispatched::Completed(HostOutcome::fulfilled(
+                JsonText::new(observed.to_string()).unwrap(),
+            )))
+        }
+    }
+
+    let f = fixture("dry-live-scratch", Options::with_worker());
+    let root = f.dir.join("observe-scratch");
+    let runner = DryRunner::new(
+        f.module.rt.clone(),
+        Arc::new(f.catalog.clone()),
+        Arc::new(InspectScratch(root.clone())),
+        f.module.pool.clone(),
+        DryRunConfig::new(root.clone()),
+        f.module.rt.config().clone(),
+        Arc::default(),
+    );
+    let mut request = DryRunRequest {
+        script: "const n = ((await kv.get('count')) ?? 0) + 1; await kv.set('count', n);
+                 const approval = await ops.call('mock', 'echo', {});
+                 const mutation = await ops.call('mock', 'send', {}).catch(e => e.data.code);
+                 return {n, approval, mutation};"
+            .into(),
+        manifest: schedule_manifest("flow-preview-effects", json!({"interval":"1h"})).to_string(),
+        author: "SYNAPSE".into(),
+        loop_override: false,
+        mode: Mode::Live,
+        trigger: DryTrigger::Schedule {
+            window: Some(Duration::from_secs(2 * 3600)),
+        },
+        now_ms: common::T0,
+    };
+    let expected = |n| json!({"n":n,"approval":{"state":"approved","ref":"dry-run","schedules":0,"cards":0,"outbox":0},"mutation":"captured"});
+    let before = real_runs(&f);
+    let summary = runner.run(&request).unwrap();
+    let runs = summary["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["result"], expected(1), "{summary:#}");
+    assert_eq!(runs[1]["result"], expected(2), "{summary:#}");
+
+    request.trigger = DryTrigger::Synthetic(json!({"kind":"synthetic"}));
+    let summary = runner.run(&request).unwrap();
+    assert_eq!(summary["runs"][0]["result"], expected(1), "{summary:#}");
+
+    request.trigger = DryTrigger::Schedule {
+        window: Some(Duration::from_secs(1)),
+    };
+    assert_eq!(runner.run(&request).unwrap()["runs"], json!([]));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    assert_eq!(real_runs(&f), before);
+}
+
+#[test]
+fn dry_run_cleans_up_scratch_after_worker_acquisition_fails() {
+    use basal_module::dryrun::{DryRunError, DryRunRequest, DryTrigger, Mode};
+
+    let f = fixture("dry-worker-error", Options::default());
+    f.module.pool.stop();
+    let error = f
+        .module
+        .dry
+        .run(&DryRunRequest {
+            script: "return 1;".into(),
+            manifest: schedule_manifest("flow-preview", json!({"interval":"1h"})).to_string(),
+            author: "SYNAPSE".into(),
+            loop_override: false,
+            mode: Mode::Capture,
+            trigger: DryTrigger::Synthetic(json!({})),
+            now_ms: common::T0,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, DryRunError::Failed(ref detail) if detail == "the pool is stopped"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(f.dir.join("dry-run")).unwrap().count(), 0);
 }
 
 #[test]

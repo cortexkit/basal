@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use rusqlite::params;
+use serde_json::{Value, json};
 
+use super::{InstanceEnds, InstanceLifetimeRequest, InstanceNotes, NO_INSTANCE_END, TemplateError};
+use crate::packages::InstanceMaker;
 use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{Clock, InstallGate};
 
@@ -421,11 +424,12 @@ fn a_persons_stop_holds_the_creation_run_back_until_they_resume() {
             assert_eq!(paused["paused"], true);
             assert_eq!(creations(&f), ["created:1"], "removed={removed}");
         }
-        assert!(
-            f.rt.paused_words(flow)
-                .unwrap()
-                .contains("Ask them to press Resume under Flows; until then it never runs")
-        );
+        let advice = if removed {
+            "Don't create another copy. Wait for the person to press Resume; until then it never runs"
+        } else {
+            "Ask them to press Resume under Flows; until then it never runs"
+        };
+        assert!(f.rt.paused_words(flow).unwrap().contains(advice));
 
         // Resume starts it, and nothing that comes after does so again.
         for _ in 0..2 {
@@ -454,6 +458,271 @@ fn owed(f: &TestRuntime) -> Vec<String> {
         f,
         "SELECT value FROM meta WHERE key LIKE 'creation_missing:%'",
     )
+}
+
+fn answer_watch_resume(
+    f: &TestRuntime,
+    flow: &str,
+    choice: Option<&str>,
+) -> crate::decisions::Answered {
+    let path = basal_host::DecisionPath::Consent("cingulate".into());
+    let card = f.rt.decisions_due().unwrap().remove(0);
+    assert_eq!(card.flow_id, flow);
+    f.rt.select_decision_path(card.seq, &path, true).unwrap();
+    f.rt.decision_raised(card.seq, card.revision, "resume-card")
+        .unwrap();
+    let answer = basal_host::DecisionAnswer {
+        grant_context: Some(card.context().unwrap()),
+        elicitation_id: "resume-card".into(),
+        choice: choice.map(str::to_owned),
+        presence_verified: true,
+        dedup_key: Some(card.dedup_key),
+        flow_id: card.flow_id,
+        version: card.version,
+        decision: card.kind,
+        run_id: None,
+        call_key: None,
+    };
+    f.rt.answer_decision_on(&path, &answer).unwrap()
+}
+
+#[test]
+fn a_moved_paused_watch_runs_its_missing_setup_once_on_resume() {
+    use crate::agent_move;
+    use crate::decisions::{Answered, CardState, KEEP};
+
+    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HOLD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let operator = crate::Actor::Operator("operator".into());
+    for (choice, state) in [
+        (Some(KEEP), CardState::Declined),
+        (None, CardState::Expired),
+    ] {
+        let source = runtime();
+        store_template(&source);
+        let first = create(&source);
+        let flow = first["flow_id"].as_str().unwrap();
+        source.rt.uninstall_flow(flow).unwrap();
+        source.rt.config().clock.set(NOW + 1);
+        assert_eq!(create(&source)["paused"], true);
+        assert_eq!(
+            answer_watch_resume(&source, flow, choice),
+            Answered::Now(state)
+        );
+        assert_eq!(creations(&source), ["created:1"]);
+        assert_eq!(owed(&source), ["2"]);
+
+        let bytes = source
+            .rt
+            .store()
+            .write(|tx| {
+                agent_move::freeze(tx, "BASAL", CUT, NOW + 1)?.unwrap();
+                let bytes = agent_move::encode(tx, "BASAL", CUT)?.unwrap();
+                if choice.is_some() {
+                    agent_move::release(tx, "BASAL", CUT, "destination", NOW + 1)?;
+                } else {
+                    agent_move::archive(tx, "BASAL", CUT, "archive", NOW + 1)?;
+                }
+                Ok(bytes)
+            })
+            .unwrap();
+        let staged = agent_move::stream::decode(&bytes).unwrap();
+        let destination = runtime();
+        store_template(&destination);
+        destination.rt.config().clock.set(NOW + 1);
+        destination
+            .rt
+            .store()
+            .write(|tx| {
+                agent_move::activate(tx, "BASAL", CUT, &staged, NOW + 1)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            destination.rt.check_moved_flows(None).unwrap().approved,
+            [flow]
+        );
+        assert!(!destination.rt.flow(flow).unwrap().unwrap().enabled);
+        destination
+            .rt
+            .store()
+            .write(|tx| {
+                agent_move::freeze(tx, "BASAL", HOLD, NOW + 1)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(destination.rt.enable_flow_as(flow, &operator).is_err());
+        assert!(creations(&destination).is_empty());
+
+        destination
+            .rt
+            .store()
+            .write(|tx| agent_move::lift(tx, "BASAL", HOLD, NOW + 1))
+            .unwrap();
+        destination.rt.agent_move_changed();
+        assert!(
+            creations(&destination).is_empty(),
+            "lifting the hold is not Resume"
+        );
+        assert!(destination.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_eq!(
+            creations(&destination),
+            ["created:2"],
+            "Resume owes the moved lifetime's setup"
+        );
+        destination.rt.enable_flow_as(flow, &operator).unwrap();
+        assert_eq!(creations(&destination), ["created:2"]);
+        assert!(owed(&destination).is_empty());
+    }
+}
+
+#[test]
+fn restoring_a_paused_watch_uses_its_original_creation_trigger() {
+    use crate::agent_move;
+    use crate::decisions::{Answered, CardState};
+
+    const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const AWAY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let operator = crate::Actor::Operator("operator".into());
+
+    let source = runtime();
+    store_template(&source);
+    let first = create(&source);
+    let flow = first["flow_id"].as_str().unwrap();
+    source.rt.uninstall_flow(flow).unwrap();
+    source.rt.config().clock.set(NOW + 1);
+    assert_eq!(create(&source)["paused"], true);
+    assert_eq!(
+        answer_watch_resume(&source, flow, None),
+        Answered::Now(CardState::Expired)
+    );
+    assert_eq!(owed(&source), ["2"]);
+    let bytes = source
+        .rt
+        .store()
+        .write(|tx| {
+            agent_move::freeze(tx, "BASAL", CUT, NOW + 1)?.unwrap();
+            let bytes = agent_move::encode(tx, "BASAL", CUT)?.unwrap();
+            agent_move::archive(tx, "BASAL", CUT, "archive", NOW + 1)?;
+            Ok(bytes)
+        })
+        .unwrap();
+    let older = agent_move::stream::decode(&bytes).unwrap();
+
+    for floor in [3, 2] {
+        let receiver = runtime();
+        store_template(&receiver);
+        receiver.rt.config().clock.set(NOW + 2);
+        let apply_cut = || {
+            receiver
+                .rt
+                .store()
+                .write(|tx| {
+                    agent_move::activate(tx, "BASAL", CUT, &older, NOW + 2)?.unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                receiver.rt.check_moved_flows(None).unwrap().approved,
+                [flow]
+            );
+            assert!(!receiver.rt.flow(flow).unwrap().unwrap().enabled);
+        };
+        let move_away = || {
+            receiver.rt.end_instance(flow).unwrap();
+            receiver
+                .rt
+                .store()
+                .write(|tx| {
+                    agent_move::freeze(tx, "BASAL", AWAY, NOW + 2)?.unwrap();
+                    agent_move::release(tx, "BASAL", AWAY, "away", NOW + 2)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let resume = || assert!(receiver.rt.enable_flow_as(flow, &operator).unwrap());
+        let running = || {
+            texts(
+                &receiver,
+                "SELECT trigger_id||':'||template_incarnation FROM live_runs",
+            )
+        };
+        let tombstoned = |incarnation| {
+            let key = crate::admission::trigger_key(flow, &format!("created:{incarnation}"));
+            receiver
+                .rt
+                .store()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?1)",
+                        [&key],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+
+        apply_cut();
+        if floor == 3 {
+            receiver.rt.end_instance(flow).unwrap();
+            assert_eq!(create(&receiver)["paused"], true);
+        }
+        resume();
+        assert_eq!(running(), [format!("created:{floor}:{floor}")]);
+        move_away();
+        apply_cut();
+        assert!(tombstoned(floor));
+        assert!(running().is_empty());
+        if floor == 3 {
+            assert!(!tombstoned(2));
+            let (_, notes) = receiver
+                .rt
+                .instantiate_selected(
+                    "on-create",
+                    Some(1),
+                    "BASAL",
+                    &json!({}),
+                    "1h",
+                    InstanceMaker::Agent { agent_id: "BASAL" },
+                )
+                .unwrap();
+            assert!(
+                !notes.setup_kept,
+                "the floor's trigger is not the owed setup"
+            );
+            resume();
+            assert_eq!(
+                running(),
+                ["created:2:3"],
+                "the older setup has its own trigger despite the floor"
+            );
+            assert_eq!(
+                texts(
+                    &receiver,
+                    "SELECT value FROM meta WHERE key LIKE 'creation_source:%'"
+                ),
+                ["3:2"]
+            );
+            move_away();
+            apply_cut();
+            assert!(tombstoned(2));
+        }
+
+        resume();
+        assert!(running().is_empty(), "the original setup already ran here");
+        assert!(owed(&receiver).is_empty());
+        receiver.rt.end_instance(flow).unwrap();
+        assert!(create(&receiver).get("paused").is_none());
+        let next = floor + 1;
+        assert_eq!(running(), [format!("created:{next}:{next}")]);
+        assert!(
+            texts(
+                &receiver,
+                "SELECT key FROM meta WHERE key LIKE 'creation_source:%'"
+            )
+            .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -1000,7 +1269,1024 @@ fn a_one_time_run_that_never_started_is_told_when_the_lifetime_is_over() {
 }
 
 const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * 24 * HOUR;
+
+fn repeating_template(version: u32, max_lifetime: &str) -> String {
+    serde_json::json!({
+        "id":"repeating","version":version,"purpose":"Test ongoing copies.",
+        "explanation":"Runs once an hour for the assigned Fonso.",
+        "changes":"Changes the limit on how long copies can run.",
+        "trigger":{"schedule":{"interval":"1h"}},
+        "params":{},"template":{"max_per_agent":10,"max_lifetime":max_lifetime},
+    })
+    .to_string()
+}
+
+fn store_ongoing_template(f: &TestRuntime) {
+    f.rt.register_approved_package_fixture("return true;", &repeating_template(1, "until_stopped"))
+        .unwrap();
+}
+
+fn register_repeating(f: &TestRuntime, version: u32, limit: &str) {
+    f.rt.register_approved_package_fixture("return true;", &repeating_template(version, limit))
+        .unwrap();
+}
+
+fn request_lifetime(
+    f: &TestRuntime,
+    version: Option<u32>,
+    duration: Option<&str>,
+    capability: Option<bool>,
+) -> Result<(Value, InstanceNotes), TemplateError> {
+    f.rt.instantiate_selected_with_lifetime(
+        "repeating",
+        version,
+        "BASAL",
+        &json!({}),
+        duration.map_or(
+            InstanceLifetimeRequest::Omitted {
+                without_end_capability: capability,
+            },
+            InstanceLifetimeRequest::Dated,
+        ),
+        InstanceMaker::Agent { agent_id: "BASAL" },
+    )
+}
+
+/// Compare every column of the rows a refused instantiation might change.
+fn instance_rows(f: &TestRuntime) -> Vec<Vec<rusqlite::types::Value>> {
+    f.rt.store()
+        .read(|c| {
+            let mut rows = Vec::new();
+            for query in [
+                "SELECT * FROM flows ORDER BY flow_id",
+                "SELECT * FROM template_instances ORDER BY flow_id",
+                "SELECT * FROM schedules ORDER BY flow_id",
+                "SELECT * FROM template_event_outbox ORDER BY flow_id,seq",
+            ] {
+                rows.extend(
+                    c.prepare(query)?
+                        .query_map([], |row| {
+                            (0..row.as_ref().column_count())
+                                .map(|i| row.get(i))
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
+            }
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+#[derive(Debug, PartialEq)]
+struct LifetimeRow {
+    end: i64,
+    version: u32,
+    incarnation: i64,
+    seq: i64,
+    expiry_notified: bool,
+}
+
+fn lifetime_row(f: &TestRuntime) -> LifetimeRow {
+    f.rt.store().read(|c| Ok(c.query_row(
+        "SELECT expires_at,current_version,incarnation,seq,expiry_notified FROM template_instances",
+        [],
+        |r| Ok(LifetimeRow { end: r.get(0)?, version: r.get(1)?, incarnation: r.get(2)?, seq: r.get(3)?, expiry_notified: r.get(4)? }),
+    )?)).unwrap()
+}
+
+const CREATED: &str = "flow_instance_created";
+const EXTENDED: &str = "flow_instance_extended";
+const EXPIRED: &str = "flow_instance_expired";
+const ENDED: &str = "flow_instance_ended";
+
+fn lifecycle(f: &TestRuntime) -> Vec<(String, Value)> {
+    texts(
+        f,
+        "SELECT json_array(event_name, json(body)) FROM template_event_outbox ORDER BY seq",
+    )
+    .into_iter()
+    .map(|line| serde_json::from_str(&line).unwrap())
+    .collect()
+}
+
+fn expiry_timer(f: &TestRuntime) -> Option<i64> {
+    f.rt.store()
+        .read(|c| InstanceEnds::next_expiry(f.rt.store(), c))
+        .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum LifetimeRefusal {
+    InvalidDuration,
+    TooLong,
+    EndFirst,
+    EndFirstForDated,
+    UpdateAgentCoordination,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Before {
+    Missing,
+    Ended(Option<&'static str>),
+    Expired,
+    Live(Option<&'static str>),
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Applied(Option<i64>, &'static [&'static str]),
+    Refused(LifetimeRefusal),
+}
+
+/// Prior state, selected limit, whether the version is unchanged, and the request.
+struct LifetimeCase(Before, &'static str, bool, Option<&'static str>, Outcome);
+
+fn check_lifetime_cases(cases: &[LifetimeCase]) {
+    for &LifetimeCase(before, limit, same_version, duration, outcome) in cases {
+        for explicit in [false, true] {
+            let context = format!(
+                "{before:?}, {limit}, same_version={same_version}, {duration:?}, explicit={explicit}"
+            );
+            let f = runtime();
+            let version = if same_version { 1 } else { 2 };
+            if same_version {
+                register_repeating(&f, 1, limit);
+            } else if !matches!(before, Before::Missing) {
+                let old_limit =
+                    if matches!(before, Before::Live(Some(_))) && limit == "until_stopped" {
+                        "30d"
+                    } else {
+                        "until_stopped"
+                    };
+                register_repeating(&f, 1, old_limit);
+            }
+            let flow = super::instance_id("repeating", "BASAL", &json!({}));
+            if !matches!(before, Before::Missing) {
+                let old_duration = match before {
+                    Before::Missing => unreachable!(),
+                    Before::Expired => Some("1h"),
+                    Before::Ended(duration) | Before::Live(duration) => duration,
+                };
+                let (reply, _) = request_lifetime(&f, Some(1), old_duration, Some(true)).unwrap();
+                assert_eq!(reply["flow_id"], flow);
+                match before {
+                    Before::Ended(_) => {
+                        assert_eq!(f.rt.end_instance(&flow).unwrap()["ended"], true)
+                    }
+                    Before::Expired => f.rt.config().clock.set(NOW + HOUR),
+                    _ => {}
+                }
+            }
+            if !same_version {
+                register_repeating(&f, version, limit);
+            }
+            if explicit {
+                // There is a newer approved choice, but the request names its version.
+                register_repeating(&f, version + 1, "30d");
+            }
+            let old_events = lifecycle(&f);
+            let old_seq = old_events
+                .last()
+                .map_or(0, |(_, body)| body["seq"].as_i64().unwrap());
+            let old_rows = instance_rows(&f);
+            let result = request_lifetime(&f, explicit.then_some(version), duration, Some(true));
+            let (deadline, names) = match outcome {
+                Outcome::Applied(deadline, names) => (deadline, names),
+                Outcome::Refused(expected) => {
+                    expected.check(
+                        result
+                            .err()
+                            .unwrap_or_else(|| panic!("expected a refusal: {context}")),
+                    );
+                    assert_eq!(instance_rows(&f), old_rows, "{context}");
+                    continue;
+                }
+            };
+            let (reply, notes) = result.unwrap_or_else(|error| panic!("{context}: {error:?}"));
+            assert_eq!(reply["flow_id"], flow, "{context}");
+            assert_eq!(reply["version"], version, "{context}");
+            assert_eq!(reply["new"], matches!(before, Before::Missing), "{context}");
+            assert_eq!(reply.get("expires_at"), Some(&json!(deadline)), "{context}");
+            assert!(!notes.persona_managed, "{context}");
+            assert_eq!(expiry_timer(&f), deadline, "{context}");
+
+            let events = lifecycle(&f);
+            assert_eq!(
+                &events[..old_events.len()],
+                old_events.as_slice(),
+                "{context}"
+            );
+            let added = &events[old_events.len()..];
+            assert_eq!(
+                added
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                names,
+                "{context}"
+            );
+            let mut seq = old_seq;
+            for (name, body) in added {
+                seq = (seq + 1).max(f.rt.config().clock.now_ms());
+                assert_eq!(body["seq"], seq, "{context}");
+                assert_eq!(body["flow_id"], flow, "{context}");
+                let (event_deadline, event_version) = if name == EXPIRED {
+                    (Some(NOW + HOUR), 1)
+                } else {
+                    (deadline, version)
+                };
+                assert_eq!(
+                    body.get("expires_at"),
+                    Some(&json!(event_deadline)),
+                    "{context}"
+                );
+                assert_eq!(body["version"], event_version, "{context}");
+            }
+            assert_eq!(
+                lifetime_row(&f),
+                LifetimeRow {
+                    end: deadline.unwrap_or(NO_INSTANCE_END),
+                    version,
+                    seq,
+                    expiry_notified: false,
+                    incarnation: if matches!(before, Before::Ended(_) | Before::Expired) {
+                        2
+                    } else {
+                        1
+                    },
+                },
+                "{context}"
+            );
+        }
+    }
+}
+
+#[test]
+fn instantiate_lifetime_for_a_copy_that_is_not_live() {
+    use Before::{Ended, Expired, Missing};
+    use LifetimeRefusal::InvalidDuration;
+    use Outcome::{Applied, Refused};
+    check_lifetime_cases(&[
+        LifetimeCase(
+            Missing,
+            "until_stopped",
+            false,
+            None,
+            Applied(None, &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(Some("365d")),
+            "until_stopped",
+            false,
+            None,
+            Applied(None, &[CREATED]),
+        ),
+        LifetimeCase(
+            Expired,
+            "until_stopped",
+            false,
+            None,
+            Applied(None, &[EXPIRED, EXTENDED]),
+        ),
+        LifetimeCase(
+            Missing,
+            "until_stopped",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(Some("365d")),
+            "until_stopped",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(None),
+            "until_stopped",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Expired,
+            "until_stopped",
+            true,
+            Some("1d"),
+            Applied(Some(NOW + HOUR + DAY), &[EXPIRED, EXTENDED]),
+        ),
+        LifetimeCase(Missing, "30d", false, None, Refused(InvalidDuration)),
+        LifetimeCase(Ended(None), "30d", false, None, Refused(InvalidDuration)),
+        LifetimeCase(Expired, "30d", false, None, Refused(InvalidDuration)),
+        LifetimeCase(
+            Missing,
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(None),
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(Some("365d")),
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Ended(Some("10d")),
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + 10 * DAY), &[CREATED]),
+        ),
+        LifetimeCase(
+            Expired,
+            "30d",
+            false,
+            Some("1d"),
+            Applied(Some(NOW + HOUR + DAY), &[EXPIRED, EXTENDED]),
+        ),
+    ]);
+}
+
+#[test]
+fn instantiate_lifetime_for_a_live_copy() {
+    use Before::Live;
+    use LifetimeRefusal::{EndFirst, EndFirstForDated, InvalidDuration, TooLong};
+    use Outcome::{Applied, Refused};
+    let finite = Live(Some("2d"));
+    let ongoing = Live(None);
+    let kept = Some(NOW + 2 * DAY);
+    let later = Some(NOW + 3 * DAY);
+    check_lifetime_cases(&[
+        LifetimeCase(finite, "until_stopped", true, None, Applied(kept, &[])),
+        LifetimeCase(
+            finite,
+            "until_stopped",
+            false,
+            None,
+            Applied(kept, &[EXTENDED]),
+        ),
+        LifetimeCase(
+            finite,
+            "until_stopped",
+            true,
+            Some("1d"),
+            Applied(kept, &[]),
+        ),
+        LifetimeCase(
+            finite,
+            "until_stopped",
+            true,
+            Some("3d"),
+            Applied(later, &[EXTENDED]),
+        ),
+        LifetimeCase(
+            finite,
+            "until_stopped",
+            false,
+            Some("3d"),
+            Applied(later, &[EXTENDED]),
+        ),
+        LifetimeCase(finite, "30d", true, None, Refused(InvalidDuration)),
+        LifetimeCase(finite, "30d", false, None, Refused(InvalidDuration)),
+        LifetimeCase(finite, "30d", true, Some("1d"), Applied(kept, &[])),
+        LifetimeCase(finite, "30d", true, Some("3d"), Applied(later, &[EXTENDED])),
+        LifetimeCase(finite, "30d", false, Some("1d"), Applied(kept, &[EXTENDED])),
+        LifetimeCase(finite, "1d", false, Some("1d"), Refused(TooLong)),
+        LifetimeCase(finite, "30d", true, Some("31d"), Refused(TooLong)),
+        LifetimeCase(ongoing, "until_stopped", true, None, Applied(None, &[])),
+        LifetimeCase(
+            ongoing,
+            "until_stopped",
+            false,
+            None,
+            Applied(None, &[EXTENDED]),
+        ),
+        LifetimeCase(
+            ongoing,
+            "until_stopped",
+            true,
+            Some("1d"),
+            Refused(EndFirst),
+        ),
+        LifetimeCase(ongoing, "30d", false, None, Refused(EndFirstForDated)),
+        LifetimeCase(ongoing, "30d", false, Some("1d"), Refused(EndFirstForDated)),
+    ]);
+}
+
+impl LifetimeRefusal {
+    fn check(self, error: TemplateError) {
+        let TemplateError::Refused(refusal) = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        let (code, detail, message) = match self {
+            Self::InvalidDuration => ("invalid_params", json!({"field":"expires_in"}), None),
+            Self::TooLong => ("lifetime_too_long", Value::Null, None),
+            Self::EndFirst => (
+                "invalid_params",
+                json!({"field":"expires_in"}),
+                Some("End the copy first"),
+            ),
+            Self::EndFirstForDated => {
+                ("lifetime_too_long", Value::Null, Some("End the copy first"))
+            }
+            Self::UpdateAgentCoordination => (
+                "version_not_approved",
+                Value::Null,
+                Some("Update Agent Coordination"),
+            ),
+        };
+        assert_eq!(refusal.code, code);
+        assert_eq!(refusal.detail, detail);
+        if let Some(message) = message {
+            assert!(
+                refusal
+                    .message
+                    .as_deref()
+                    .is_some_and(|text| text.contains(message)),
+                "{refusal:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn instantiate_lifetime_requires_a_confirmed_reader_only_for_a_new_ongoing_copy() {
+    for capability in [None, Some(false)] {
+        for explicit in [None, Some(1)] {
+            let f = runtime();
+            store_ongoing_template(&f);
+            let ask = |duration| request_lifetime(&f, explicit, duration, capability);
+            LifetimeRefusal::UpdateAgentCoordination.check(ask(None).err().unwrap());
+            assert!(instance_rows(&f).is_empty());
+            assert_eq!(expiry_timer(&f), None);
+
+            let (dated, _) = ask(Some("1d")).unwrap();
+            assert_eq!(dated["expires_at"], NOW + DAY);
+            assert_eq!(ask(None).unwrap().0["expires_at"], NOW + DAY);
+            let flow = dated["flow_id"].as_str().unwrap();
+            f.rt.end_instance(flow).unwrap();
+            let ended = instance_rows(&f);
+            LifetimeRefusal::UpdateAgentCoordination.check(ask(None).err().unwrap());
+            assert_eq!(instance_rows(&f), ended);
+
+            let (ongoing, _) = request_lifetime(&f, explicit, None, Some(true)).unwrap();
+            assert_eq!(ongoing.get("expires_at"), Some(&Value::Null));
+            let live = instance_rows(&f);
+            assert_eq!(ask(None).unwrap().0.get("expires_at"), Some(&Value::Null));
+            assert_eq!(instance_rows(&f), live);
+
+            register_repeating(&f, 2, "30d");
+            f.rt.end_instance(flow).unwrap();
+            let (dated, _) =
+                request_lifetime(&f, explicit.map(|_| 2), Some("1d"), capability).unwrap();
+            assert_eq!(dated["expires_at"], NOW + DAY);
+            assert_eq!(dated["version"], 2);
+        }
+    }
+}
+
+#[test]
+fn instantiate_lifetime_refusal_rolls_back_a_wrong_clock_expiry_repair() {
+    for version in [None, Some(2)] {
+        let f = runtime();
+        register_repeating(&f, 1, "1d");
+        let (reply, _) = request_lifetime(&f, Some(1), Some("10h"), None).unwrap();
+        let end = NOW + 10 * HOUR;
+        f.rt.config().clock.set(end);
+        tick(&f);
+        assert!(lifetime_row(&f).expiry_notified);
+        assert_eq!(texts(&f, "SELECT state FROM schedules"), ["disabled"]);
+        register_repeating(&f, 2, "1h");
+        f.rt.config().clock.set(NOW + 120_000);
+
+        let before = instance_rows(&f);
+        LifetimeRefusal::TooLong.check(
+            request_lifetime(&f, version, Some("1h"), None)
+                .err()
+                .unwrap(),
+        );
+        assert_eq!(
+            instance_rows(&f),
+            before,
+            "a refusal committed the clock repair"
+        );
+        assert!(lifetime_row(&f).expiry_notified);
+        assert_eq!(
+            announced(&f),
+            [format!("{} {end}", reply["flow_id"].as_str().unwrap())]
+        );
+
+        tick(&f);
+        let repaired = lifetime_row(&f);
+        assert_eq!(repaired.end, end);
+        assert_eq!(repaired.version, 1);
+        assert_eq!(repaired.incarnation, 1);
+        assert!(!repaired.expiry_notified);
+        assert_eq!(texts(&f, "SELECT state FROM schedules"), ["active"]);
+        let events = lifecycle(&f);
+        assert_eq!(
+            events
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [CREATED, EXPIRED, EXTENDED]
+        );
+        assert_eq!(events[2].1["expires_at"], end);
+        assert_eq!(events[2].1["seq"], repaired.seq);
+        tick(&f);
+        assert_eq!(lifecycle(&f), events);
+    }
+}
+
+#[test]
+fn a_removed_ongoing_copy_needs_one_resume_decision_without_a_deadline() {
+    let f = runtime();
+    store_ongoing_template(&f);
+    let (first, _) = request_lifetime(&f, None, None, Some(true)).unwrap();
+    let flow = first["flow_id"].as_str().unwrap();
+    assert!(f.rt.uninstall_flow(flow).unwrap());
+    for _ in 0..2 {
+        let (paused, _) = request_lifetime(&f, None, None, Some(true)).unwrap();
+        assert_eq!(paused["flow_id"], flow);
+        assert_eq!(paused["paused"], true);
+        assert_eq!(paused.get("expires_at"), Some(&Value::Null));
+    }
+    let cards = texts(&f, "SELECT card FROM decision_cards WHERE state='open'");
+    assert_eq!(cards.len(), 1);
+    let context: Value = serde_json::from_str(&cards[0]).unwrap();
+    assert_eq!(context.get("expires_at"), Some(&Value::Null));
+    assert_eq!(context["template"], "repeating");
+    assert_eq!(context["params"], json!({}));
+    assert_eq!(texts(&f, "SELECT state FROM schedules"), ["disabled"]);
+}
+
+#[test]
+fn instantiate_lifetime_after_ending_an_ongoing_copy_expires_once() {
+    let f = runtime();
+    store_ongoing_template(&f);
+    let (ongoing, _) = request_lifetime(&f, None, None, Some(true)).unwrap();
+    let flow = ongoing["flow_id"].as_str().unwrap();
+    let before = instance_rows(&f);
+    LifetimeRefusal::EndFirst.check(request_lifetime(&f, None, Some("1d"), None).err().unwrap());
+    assert_eq!(instance_rows(&f), before);
+    assert_eq!(f.rt.end_instance(flow).unwrap()["ended"], true);
+    let (dated, _) = request_lifetime(&f, None, Some("1d"), None).unwrap();
+    assert_eq!(dated["flow_id"], flow);
+    assert_eq!(dated["new"], false);
+    let end = NOW + DAY;
+    assert_eq!(dated["expires_at"], end);
+    let row = lifetime_row(&f);
+    assert_eq!(row.incarnation, 2);
+    assert_eq!(row.end, end);
+    assert_eq!(expiry_timer(&f), Some(end));
+    let events = lifecycle(&f);
+    assert_eq!(events[1].0, ENDED);
+    assert_eq!(events[1].1.get("expires_at"), Some(&Value::Null));
+    assert_eq!(events[2].0, CREATED);
+    assert_eq!(events[2].1["expires_at"], end);
+
+    f.rt.config().clock.set(end);
+    tick(&f);
+    tick(&f);
+    assert_eq!(announced(&f), [format!("{flow} {end}")]);
+    assert_eq!(expiry_timer(&f), None);
+}
+
+#[test]
+fn instantiate_lifetime_events_and_live_snapshot_use_present_null() {
+    for by_operator in [false, true] {
+        let f = runtime();
+        let mut manifest: Value =
+            serde_json::from_str(&repeating_template(1, "until_stopped")).unwrap();
+        manifest["sinks"] = json!([{"kind":"wait"}]);
+        f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+            .unwrap();
+        let (reply, _) = request_lifetime(&f, None, None, Some(true)).unwrap();
+        let flow = reply["flow_id"].as_str().unwrap();
+        let creation_body =
+            "SELECT body FROM template_event_outbox WHERE event_name='flow_instance_created'";
+        let first = texts(&f, creation_body);
+        let live = f.rt.live_instances().unwrap();
+        assert_eq!(live["instances"][0].get("expires_at"), Some(&Value::Null));
+
+        f.rt.config().clock.advance(HOUR);
+        tick(&f);
+        if by_operator {
+            assert!(f.rt.uninstall_flow(flow).unwrap());
+        } else {
+            assert_eq!(f.rt.end_instance(flow).unwrap()["ended"], true);
+        }
+        let events = lifecycle(&f);
+        assert_eq!(
+            events
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [CREATED, "flow_instance_rescheduled", ENDED]
+        );
+        assert_eq!(texts(&f, creation_body), first);
+        for (name, body) in events {
+            assert_eq!(body.get("expires_at"), Some(&Value::Null), "{name}");
+        }
+    }
+}
+
+fn seed_no_end(f: &TestRuntime, flow: &str) {
+    f.rt.store()
+        .write(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE template_instances SET expires_at=?2 WHERE flow_id=?1",
+                    params![flow, NO_INSTANCE_END],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn ongoing_copy_has_a_fire_but_no_expiry_and_runs_after_a_year() {
+    use serde_json::json;
+
+    let f = runtime();
+    store_ongoing_template(&f);
+    let repeating =
+        f.rt.instantiate("repeating", 1, "BASAL", &json!({}), "1d")
+            .unwrap();
+    let flow = repeating["flow_id"].as_str().unwrap();
+    seed_no_end(&f, flow);
+    let expiry = || {
+        f.rt.store()
+            .read(|c| InstanceEnds::next_expiry(f.rt.store(), c))
+            .unwrap()
+    };
+    let next_fire = || {
+        f.rt.store()
+            .read(|c| {
+                crate::template_events::next_fire_at_ms(c, flow, f.rt.config().clock.now_ms())
+            })
+            .unwrap()
+    };
+    let runs = || f.rt.scheduler().unwrap().tick().unwrap().new_runs().len();
+    assert_eq!(expiry(), None);
+    assert_eq!(next_fire(), Some(NOW + HOUR));
+
+    store_version(&f, 1, json!({"trigger":{"schedule":{"interval":"1h"}}}));
+    let finite =
+        f.rt.instantiate("on-create", 1, "BASAL", &json!({}), "30m")
+            .unwrap();
+    let finite = finite["flow_id"].as_str().unwrap();
+    assert_eq!(expiry(), Some(NOW + HOUR / 2));
+    f.rt.config().clock.advance(HOUR / 2);
+    assert_eq!(runs(), 0);
+    assert_eq!(announced(&f), [format!("{finite} {}", NOW + HOUR / 2)]);
+    assert_eq!(expiry(), None);
+    assert_eq!(
+        texts(&f, "SELECT flow_id FROM schedules WHERE state='active'"),
+        [flow]
+    );
+
+    let after_year = NOW + 366 * 24 * HOUR;
+    f.rt.config().clock.set(after_year);
+    assert!(runs() > 0);
+    assert_eq!(next_fire(), Some(after_year + HOUR));
+    assert_eq!(expiry(), None);
+    assert_eq!(announced(&f), [format!("{finite} {}", NOW + HOUR / 2)]);
+
+    let operator = crate::Actor::Operator("operator".into());
+    assert!(
+        f.rt.disable_flow(flow, &operator, "paused by operator")
+            .unwrap()
+    );
+    f.rt.config().clock.advance(HOUR);
+    assert_eq!(runs(), 0);
+    assert_eq!(next_fire(), None);
+    assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+    assert_eq!(next_fire(), Some(after_year + 2 * HOUR));
+    assert!(f.rt.uninstall_flow(flow).unwrap());
+    f.rt.config().clock.advance(HOUR);
+    assert_eq!(runs(), 0);
+    assert_eq!(next_fire(), None);
+}
+
+#[test]
+fn ongoing_copy_uses_its_missed_policy_after_downtime() {
+    use serde_json::json;
+
+    for (policy, expected) in [("skip", 0), ("once", 1), ("each", 2)] {
+        let f = runtime();
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&repeating_template(1, "until_stopped")).unwrap();
+        manifest["trigger"]["schedule"]["missed"] = json!(policy);
+        if policy == "each" {
+            manifest["trigger"]["schedule"]["each_cap"] = json!(2);
+        }
+        f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+            .unwrap();
+        let reply =
+            f.rt.instantiate("repeating", 1, "BASAL", &json!({}), "1h")
+                .unwrap();
+        seed_no_end(&f, reply["flow_id"].as_str().unwrap());
+        f.rt.config().clock.advance(3 * HOUR + HOUR / 2);
+        let report = f.rt.scheduler().unwrap().tick().unwrap();
+        assert_eq!(report.new_runs().len(), expected, "{policy}");
+        assert!(announced(&f).is_empty());
+        assert_eq!(
+            texts(&f, "SELECT CAST(next_due_ms AS TEXT) FROM schedules"),
+            [(NOW + 4 * HOUR).to_string()]
+        );
+    }
+}
+
+#[test]
+fn ongoing_copy_is_ignored_even_by_expiry_clock_repair() {
+    let f = runtime();
+    instance(&f, "ongoing", "agent_a", NO_INSTANCE_END);
+    let ends = || {
+        f.rt.store()
+            .read(|c| InstanceEnds::known(f.rt.store(), c))
+            .unwrap()
+    };
+    assert_eq!((ends().unannounced, ends().scheduled), (None, None));
+
+    // An expiry flag on an ongoing row is not evidence that the clock ran ahead.
+    sql(
+        &f,
+        "UPDATE template_instances SET expiry_notified=1 WHERE flow_id='ongoing'",
+    );
+    assert_eq!(ends().announced, None);
+    f.rt.store()
+        .write(|tx| super::undo_early_end(tx, "ongoing", NOW))
+        .unwrap();
+    assert_eq!(
+        texts(
+            &f,
+            "SELECT CAST(expiry_notified AS TEXT) FROM template_instances"
+        ),
+        ["1"]
+    );
+}
+
+#[test]
+fn ongoing_copy_keeps_its_quota_until_ended_or_removed() {
+    use crate::templates::TemplateError;
+    use serde_json::json;
+
+    for (scope, second_owner) in [("agent", "BASAL"), ("template", "agent_second")] {
+        let f = runtime();
+        f.catalog.add_named_agent("agent_second", "Second");
+        let register = |version| {
+            let mut manifest: serde_json::Value =
+                serde_json::from_str(&repeating_template(version, "until_stopped")).unwrap();
+            manifest["params"]["label"] = json!({"type":"string","max_bytes":16});
+            manifest["template"]["max_per_agent"] = json!(1);
+            manifest["template"]["max_live"] = json!(1);
+            f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+                .unwrap();
+        };
+        register(1);
+        let create = |version, agent, label| {
+            f.rt.instantiate("repeating", version, agent, &json!({"label":label}), "1d")
+        };
+        let refused = |error, expected_scope| {
+            let TemplateError::Refused(refusal) = error else {
+                panic!("expected a quota refusal, got {error:?}");
+            };
+            assert_eq!(refusal.code, "instance_limit_reached");
+            assert_eq!(refusal.detail, json!({"limit":1,"scope":expected_scope}));
+        };
+        let first = create(1, "BASAL", "first").unwrap();
+        let first = first["flow_id"].as_str().unwrap();
+        seed_no_end(&f, first);
+        f.rt.config().clock.advance(366 * 24 * HOUR);
+
+        let operator = crate::Actor::Operator("operator".into());
+        assert!(
+            f.rt.disable_flow(first, &operator, "paused by operator")
+                .unwrap()
+        );
+        refused(create(1, second_owner, "second").unwrap_err(), scope);
+        assert!(f.rt.enable_flow_as(first, &operator).unwrap());
+        assert!(
+            f.rt.store()
+                .write(|tx| crate::install::revoke(tx, first, 1, "revoked", NOW))
+                .unwrap()
+        );
+        refused(create(1, second_owner, "second").unwrap_err(), scope);
+
+        // Seed the states of an imported copy before and after the move hold is lifted.
+        sql(&f, &format!(
+            "UPDATE flows SET state='disabled',disabled_by='move',disabled_reason='moved_pending_approval'
+                 WHERE flow_id='{first}';
+             INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
+                 VALUES('{first}','BASAL','incoming',1,zeroblob(32),'{{}}',{NOW});"
+        ));
+        refused(create(1, second_owner, "second").unwrap_err(), scope);
+        sql(&f, &format!(
+            "DELETE FROM agent_move_pending WHERE flow_id='{first}';
+             DELETE FROM instance_revocations WHERE flow_id='{first}';
+             UPDATE flows SET approved_version=1,state='enabled',disabled_by=NULL,disabled_reason=NULL
+                 WHERE flow_id='{first}';"
+        ));
+        refused(create(1, second_owner, "second").unwrap_err(), scope);
+        register(2);
+        sql(
+            &f,
+            &format!(
+                "UPDATE flows SET approved_version=2 WHERE flow_id='{first}';
+                 UPDATE template_instances SET current_version=2 WHERE flow_id='{first}';"
+            ),
+        );
+        refused(create(2, second_owner, "second").unwrap_err(), scope);
+
+        if scope == "agent" {
+            assert_eq!(f.rt.end_instance(first).unwrap()["ended"], true);
+        } else {
+            assert!(f.rt.uninstall_flow(first).unwrap());
+        }
+        let second = create(2, second_owner, "second").unwrap();
+        let second = second["flow_id"].as_str().unwrap();
+        assert_ne!(second, first);
+        refused(create(2, "BASAL", "first").unwrap_err(), scope);
+    }
+}
+
+#[test]
+fn persona_copy_is_marked_in_notes_without_an_instance_row() {
+    use crate::packages::InstanceMaker;
+    use serde_json::json;
+
+    let f = runtime();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&repeating_template(1, "1d")).unwrap();
+    manifest["template"]["max_per_agent"] = json!(1);
+    manifest["params"]["label"] = json!({"type":"string","max_bytes":16,"default":"initial"});
+    f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+        .unwrap();
+    let copy = f.rt.ensure_instance("repeating", 1, "BASAL", 1).unwrap();
+    let flow = copy["flow_id"].as_str().unwrap();
+    let (reply, notes) =
+        f.rt.instantiate_selected(
+            "repeating",
+            Some(1),
+            "BASAL",
+            &json!({"label":"updated"}),
+            "1h",
+            InstanceMaker::Agent { agent_id: "BASAL" },
+        )
+        .unwrap();
+    assert_eq!(reply["flow_id"], flow);
+    assert_eq!(reply["params"]["label"], "updated");
+    assert_eq!(reply.get("expires_at"), Some(&serde_json::Value::Null));
+    assert!(reply.get("persona_managed").is_none());
+    assert!(notes.persona_managed);
+
+    for (label, capability) in [("missing", Some(false)), ("unknown", None)] {
+        let (reply, notes) =
+            f.rt.instantiate_selected_with_lifetime(
+                "repeating",
+                None,
+                "BASAL",
+                &json!({"label":label}),
+                InstanceLifetimeRequest::Omitted {
+                    without_end_capability: capability,
+                },
+                InstanceMaker::Agent { agent_id: "BASAL" },
+            )
+            .unwrap();
+        assert_eq!(reply["flow_id"], flow);
+        assert_eq!(reply["params"]["label"], label);
+        assert_eq!(reply.get("expires_at"), Some(&Value::Null));
+        assert!(notes.persona_managed);
+    }
+
+    let facts =
+        f.rt.store()
+            .read(|c| crate::flow_actions::FlowFacts::load(c, flow))
+            .unwrap()
+            .unwrap();
+    assert!(!facts.is_instance());
+    assert!(facts.managed_by_core());
+}
+
+#[test]
+fn ongoing_template_accepts_an_explicit_finite_end() {
+    let f = runtime();
+    store_ongoing_template(&f);
+    let reply =
+        f.rt.instantiate("repeating", 1, "BASAL", &serde_json::json!({}), "365d")
+            .unwrap();
+    let expiry = NOW + 365 * 24 * HOUR;
+    assert_eq!(reply["expires_at"], expiry);
+    let end = format!("{} {expiry}", reply["flow_id"].as_str().unwrap());
+    assert_eq!(ends(&f), [end.as_str()]);
+    assert_eq!(told(&f, "flow_instance_created"), [end.as_str()]);
+}
+
+#[test]
+fn ongoing_template_refuses_an_explicit_end_outside_jiff_range() {
+    let f = runtime();
+    store_ongoing_template(&f);
+    let error =
+        f.rt.instantiate(
+            "repeating",
+            1,
+            "BASAL",
+            &serde_json::json!({}),
+            "999999999d",
+        )
+        .unwrap_err();
+    let crate::templates::TemplateError::Refused(refusal) = error else {
+        panic!("expected an expires_in refusal, got {error:?}");
+    };
+    assert_eq!(refusal.code, "invalid_params");
+    assert_eq!(refusal.detail, serde_json::json!({"field":"expires_in"}));
+    assert!(ends(&f).is_empty());
+    assert!(texts(&f, "SELECT flow_id FROM flows").is_empty());
+    assert!(texts(&f, "SELECT flow_id FROM template_event_outbox").is_empty());
+}
+
+#[test]
+fn ongoing_template_update_needs_approval_and_does_not_change_the_running_copy() {
+    use crate::grant_growth::{GrantVersion, Growth, compare};
+    use crate::templates::TemplateError;
+    use serde_json::json;
+
+    let f = runtime();
+    let dated = repeating_template(1, "30d");
+    let opt_in = repeating_template(2, "until_stopped");
+    let (old, new) = (
+        crate::Manifest::parse(&dated).unwrap(),
+        crate::Manifest::parse(&opt_in).unwrap(),
+    );
+    let policies = Default::default();
+    let grants = |manifest| GrantVersion {
+        manifest,
+        kinds: None,
+        policies: &policies,
+    };
+    assert_eq!(
+        compare(grants(&old), grants(&new)),
+        [Growth {
+            kind: "template_changed".into(),
+            item: "template".into(),
+        }]
+    );
+
+    f.rt.register_approved_package_fixture("return true;", &dated)
+        .unwrap();
+    let reply =
+        f.rt.instantiate("repeating", 1, "BASAL", &json!({}), "1h")
+            .unwrap();
+    let approval = || {
+        texts(
+            &f,
+            "SELECT json_array(install_id, state, hex(code_hash)) FROM package_approvals WHERE package='repeating' AND version=1",
+        )
+    };
+    let old_approval = approval();
+    let copy = || {
+        texts(
+            &f,
+            "SELECT json_array(approved_version,current_version,expires_at) FROM flows JOIN template_instances USING(flow_id)",
+        )
+    };
+    let old_copy = [json!([1, 1, NOW + HOUR]).to_string()];
+    assert_eq!(copy(), old_copy);
+
+    f.rt.register_package("return true;", &opt_in).unwrap();
+    let error =
+        f.rt.instantiate("repeating", 2, "BASAL", &json!({}), "1h")
+            .unwrap_err();
+    assert!(
+        matches!(&error, TemplateError::Refused(refusal) if refusal.code == "version_pending"),
+        "{error:?}"
+    );
+    assert_eq!(approval(), old_approval);
+    assert_eq!(copy(), old_copy);
+
+    f.rt.approve_package_fixture("repeating", 2).unwrap();
+    assert_eq!(approval(), old_approval);
+    assert_eq!(copy(), old_copy);
+    let end = format!("{} {}", reply["flow_id"].as_str().unwrap(), NOW + HOUR);
+    assert_eq!(told(&f, "flow_instance_created"), [end.as_str()]);
+    assert!(told(&f, "flow_instance_extended").is_empty());
+}
 
 /// Stores a version of the template that runs once, at the time it is given.
 fn store_reminder(f: &TestRuntime, version: u32, max_lifetime: &str) {
@@ -1023,6 +2309,192 @@ fn remind(
     let values = serde_json::json!({"at":at});
     f.rt.instantiate("on-create", version, agent, &values, expires_in)
         .unwrap()
+}
+
+#[test]
+fn reminder_lifetime_must_end_after_the_scheduled_time() {
+    let f = runtime();
+    store_reminder(&f, 1, "365d");
+    let expiry = NOW + 365 * DAY;
+    let request = |at| {
+        let at = jiff::Timestamp::from_millisecond(at).unwrap().to_string();
+        f.rt.instantiate("on-create", 1, "BASAL", &json!({"at":at}), "1h")
+    };
+    let check_refusal = || {
+        let error = request(expiry).expect_err("a reminder cannot run at its exclusive expiry");
+        let TemplateError::Refused(refusal) = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert_eq!(refusal.code, "invalid_params");
+        assert!(refusal.message.unwrap().contains("earlier"));
+    };
+
+    check_refusal();
+    assert!(lifecycle(&f).is_empty());
+
+    // At the same scheduled instant, a start one millisecond later still
+    // gives the reminder time to run. Removing it doesn't make it possible
+    // to start it again at the clock reading that would leave it no time.
+    f.rt.config().clock.set(NOW + 1);
+    let first = request(expiry).unwrap();
+    assert_eq!(first["next_fire_at_ms"], expiry);
+    assert_eq!(first["expires_at"], expiry + 1);
+    let flow = first["flow_id"].as_str().unwrap();
+    assert!(f.rt.uninstall_flow(flow).unwrap());
+    let before = lifecycle(&f);
+    f.rt.config().clock.set(NOW);
+    check_refusal();
+    assert_eq!(
+        texts(&f, "SELECT flow_id FROM flows WHERE removed=1"),
+        [flow]
+    );
+    assert_eq!(lifecycle(&f), before);
+}
+
+fn wait_reminder(f: &TestRuntime, at: i64) -> Value {
+    f.rt.instantiate(
+        "remind-at",
+        1,
+        "BASAL",
+        &json!({"at":jiff::Timestamp::from_millisecond(at).unwrap().to_string()}),
+        "1h",
+    )
+    .unwrap()
+}
+
+fn store_wait_reminder(f: &TestRuntime) {
+    let manifest = json!({
+        "id":"remind-at","version":1,"purpose":"Send a reminder.",
+        "explanation":"Exercises the next date announced by a resumed reminder.",
+        "trigger":{"schedule":{"at":"$params.at","missed":"once"}},
+        "params":{"at":{"type":"timestamp","max_ahead":"7d"}},
+        "template":{"max_per_agent":4,"max_lifetime":"7d","fire_is_due":true},
+        "sinks":[{"kind":"wait"}]
+    });
+    f.rt.register_approved_package_fixture("return true;", &manifest.to_string())
+        .unwrap();
+}
+
+#[test]
+fn reminder_resume_announces_its_date_after_a_manual_pause() {
+    let operator = crate::Actor::Operator("operator".into());
+    for now in [NOW, NOW + 2 * HOUR] {
+        let f = runtime();
+        store_wait_reminder(&f);
+        let at = NOW + HOUR;
+        let first = wait_reminder(&f, at);
+        let flow = first["flow_id"].as_str().unwrap();
+        let before = lifecycle(&f);
+        assert_eq!(before[0].0, CREATED);
+        assert_eq!(before[0].1["next_fire_at_ms"], at);
+        assert!(f.rt.disable_flow(flow, &operator, "manual stop").unwrap());
+        f.rt.config().clock.set(now);
+        let next_fire =
+            || f.rt.live_instances().unwrap()["instances"][0]["next_fire_at_ms"].clone();
+        assert_eq!(next_fire(), Value::Null);
+        assert_eq!(lifecycle(&f), before);
+
+        assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_eq!(next_fire(), at);
+        assert_resume_event(&f, &before, flow, at);
+        assert!(!f.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_resume_event(&f, &before, flow, at);
+    }
+}
+
+#[test]
+fn reminder_resume_request_announces_the_date_missing_from_the_created_event() {
+    use crate::decisions::{Answered, CardState, REENABLE};
+    use basal_host::{DecisionAnswer, DecisionPath};
+
+    let f = runtime();
+    store_wait_reminder(&f);
+    let at = NOW + HOUR;
+    let first = wait_reminder(&f, at);
+    let flow = first["flow_id"].as_str().unwrap();
+    assert!(f.rt.uninstall_flow(flow).unwrap());
+    let recreated = wait_reminder(&f, at);
+    assert_eq!(recreated["flow_id"], flow);
+    assert_eq!(recreated["paused"], true);
+    let before = lifecycle(&f);
+    assert_eq!(before[2].0, CREATED);
+    assert_eq!(before[2].1["flow_id"], flow);
+    assert_eq!(before[2].1.get("next_fire_at_ms"), Some(&Value::Null));
+
+    let path = DecisionPath::Consent("cingulate".into());
+    let cards = f.rt.decisions_due().unwrap();
+    let [card] = cards.as_slice() else {
+        panic!("expected one Resume request");
+    };
+    assert_eq!(card.flow_id, flow);
+    f.rt.select_decision_path(card.seq, &path, true).unwrap();
+    let elicitation_id = "resume-reminder";
+    f.rt.decision_raised(card.seq, card.revision, elicitation_id)
+        .unwrap();
+    let answer = DecisionAnswer {
+        grant_context: Some(card.context().unwrap()),
+        elicitation_id: elicitation_id.into(),
+        choice: Some(REENABLE.into()),
+        presence_verified: true,
+        dedup_key: Some(card.dedup_key.clone()),
+        flow_id: flow.into(),
+        version: card.version,
+        decision: card.kind,
+        run_id: None,
+        call_key: None,
+    };
+    let answer = || f.rt.answer_decision_on(&path, &answer).unwrap();
+    assert_eq!(answer(), Answered::Now(CardState::Applied));
+    assert_resume_event(&f, &before, flow, at);
+    assert_eq!(answer(), Answered::AlreadyAnswered(CardState::Applied));
+    assert_resume_event(&f, &before, flow, at);
+}
+
+#[test]
+fn reminder_resume_does_not_reschedule_a_consumed_or_expired_trigger() {
+    let operator = crate::Actor::Operator("operator".into());
+    for consumed in [true, false] {
+        let f = runtime();
+        store_wait_reminder(&f);
+        let at = NOW + HOUR;
+        let first = wait_reminder(&f, at);
+        let flow = first["flow_id"].as_str().unwrap();
+        if consumed {
+            f.rt.config().clock.set(at);
+            let report = f.rt.scheduler().unwrap().tick().unwrap();
+            assert_eq!(report.admitted.len(), 1);
+        }
+        assert!(f.rt.disable_flow(flow, &operator, "manual stop").unwrap());
+        let before = lifecycle(&f);
+        // A clock correction can put a consumed date in the future again.
+        // It must not be announced by Resume even then.
+        let now = if consumed {
+            NOW
+        } else {
+            first["expires_at"].as_i64().unwrap()
+        };
+        f.rt.config().clock.set(now);
+        assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+        assert_eq!(lifecycle(&f), before);
+        assert_eq!(
+            f.rt.store()
+                .read(|c| crate::template_events::next_fire_at_ms(c, flow, now))
+                .unwrap(),
+            None
+        );
+    }
+}
+
+fn assert_resume_event(f: &TestRuntime, before: &[(String, Value)], flow: &str, at: i64) {
+    let events = lifecycle(f);
+    let [(name, body)] = &events[before.len()..] else {
+        panic!("expected exactly one reschedule for {flow}");
+    };
+    assert_eq!(&events[..before.len()], before);
+    assert_eq!(name, "flow_instance_rescheduled");
+    assert_eq!(body["flow_id"], flow);
+    assert_eq!(body["next_fire_at_ms"], at);
+    assert!(body["seq"].as_i64().unwrap() > before.last().unwrap().1["seq"].as_i64().unwrap());
 }
 
 /// The instances with their ends, by their ids.

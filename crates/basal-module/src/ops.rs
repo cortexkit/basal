@@ -52,7 +52,7 @@ use std::{
     time::Duration,
 };
 
-use basal_core::card_render;
+use basal_core::card_render::{self, AgentNames};
 use basal_core::cards::{Filing, FilingAttempt};
 use basal_core::display::BOUND_PARAMS;
 use basal_core::install_policy::PersonaIntake;
@@ -62,7 +62,8 @@ use basal_core::packages::{
     PackageRegistrar,
 };
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
-use basal_core::{Actor, CoreError, InstallError, InstallRequest, Resolution};
+use basal_core::templates::InstanceLifetimeRequest;
+use basal_core::{Actor, CoreError, InstallError, InstallRequest, PreviewSelection, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
 use basal_host::core_consent::{
     FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE, SECRET_CARD_UNSUPPORTED,
@@ -81,6 +82,7 @@ use crate::caller::{CORE_MODULE, Caller, OPERATOR_MODULE, PACKAGE_OWNER_MODULES}
 use crate::card::{self, CardInput, code_hash_hex};
 use crate::dryrun::{DryRunError, DryRunRequest, DryRunner, DryTrigger, Mode};
 use crate::fatal::{Fatal, install_is_storage, is_storage};
+use crate::flow_causes::{self, Fact, Stage};
 use crate::module::Module;
 
 #[path = "copy_display.rs"]
@@ -348,6 +350,15 @@ pub(crate) const REMOVED_BEFORE_NOTE: &str = "The operator removed this automati
 /// removed its flow doesn't run, although the reply calls it approved.
 pub(crate) const STAYS_REMOVED_NOTE: &str = "The operator removed this automation, and this version stays removed. Install a new version to ask them for it again.";
 
+/// The registered names that an install card shows.
+#[derive(Clone, Copy)]
+enum CardNames<'a> {
+    /// The agents that an automation's manifest lists by id.
+    Flow(&'a AgentNames),
+    /// The one agent that a catalog copy runs as.
+    Copy(&'a str),
+}
+
 struct CardVersions {
     manifest: String,
     script: String,
@@ -425,6 +436,13 @@ impl CardVersions {
     }
 }
 
+/// The agent that a stored install card names as the flow's author, if any.
+fn writing_agent(card: &basal_core::cards::CardRecord) -> Option<&str> {
+    let fields: Value = serde_json::from_str(&card.card).ok()?;
+    let wire = &fields["wire_author"];
+    (wire["scope"].is_string() || wire["agent_id"].is_string()).then_some(card.author.as_str())
+}
+
 fn invalid_params(e: impl std::fmt::Display) -> OpError {
     OpError::new("invalid_params", e.to_string())
 }
@@ -447,8 +465,16 @@ impl InstallFiler {
     /// beside the copy that now runs elsewhere, or change the archived copy
     /// a restore on this computer reopens.
     fn refuse_moving(&self, agent: &str) -> Result<(), OpError> {
+        self.refuse_moving_for(agent, None)
+    }
+
+    fn refuse_moving_for(&self, agent: &str, caller: Option<&Caller>) -> Result<(), OpError> {
         use basal_core::agent_move::{self, Hold};
 
+        let reported = |error, fact| match caller {
+            Some(caller) => flow_causes::error(caller, error, fact, Stage::BeforeChange),
+            None => error,
+        };
         let (hold, holder_box) = self
             .rt
             .store()
@@ -462,10 +488,10 @@ impl InstallFiler {
                 };
                 Ok((hold, holder_box))
             })
-            .map_err(|e| self.core_error(e))?;
+            .map_err(|e| reported(self.core_error(e), Fact::ReadFailed))?;
         match hold {
             None => Ok(()),
-            Some(Hold::Frozen { .. }) => Err(agent_moving(agent)),
+            Some(Hold::Frozen { .. }) => Err(reported(agent_moving(agent), Fact::AgentMoving)),
             Some(Hold::Moved { .. }) => {
                 let mut detail = json!({"agent_id": agent});
                 let destination = if let Some(holder_box) = holder_box {
@@ -475,19 +501,19 @@ impl InstallFiler {
                 } else {
                     String::new()
                 };
-                Err(OpError::new(
+                Err(reported(OpError::new(
                     "agent_moved",
                     format!("agent {agent} has moved to another computer{destination}; its flows run there now"),
                 )
-                .with_detail(Some(detail)))
+                .with_detail(Some(detail)), Fact::AgentMoved))
             }
-            Some(Hold::Archived { archive, .. }) => Err(OpError::new(
+            Some(Hold::Archived { archive, .. }) => Err(reported(OpError::new(
                 "agent_archived",
                 format!(
                     "agent {agent} is archived ({archive}); bring the Fonso back to change its flows"
                 ),
             )
-            .with_detail(Some(json!({"agent_id": agent, "archive_id": archive})))),
+            .with_detail(Some(json!({"agent_id": agent, "archive_id": archive}))), Fact::AgentArchived)),
         }
     }
 
@@ -772,6 +798,34 @@ impl Module {
         self.install_filer.install_error(e)
     }
 
+    fn flow_change_error(&self, caller: &Caller, error: InstallError) -> OpError {
+        if let InstallError::Store(CoreError::AgentHeld(agent)) = error {
+            // The transaction saw a hold that began after the preflight.
+            // Reuse the legacy read that distinguishes a move from an archive.
+            return self
+                .install_filer
+                .refuse_moving_for(&agent, Some(caller))
+                .err()
+                .unwrap_or_else(|| {
+                    flow_causes::error(
+                        caller,
+                        agent_moving(&agent),
+                        Fact::AgentMoving,
+                        Stage::BeforeChange,
+                    )
+                });
+        }
+        let (fact, stage) = match &error {
+            InstallError::NoSuchFlow(_) => (Fact::NotFound, Stage::BeforeChange),
+            InstallError::FlowRemoved(_) => (Fact::Removed, Stage::BeforeChange),
+            InstallError::PersonaOff(_) => (Fact::PersonaOff, Stage::BeforeChange),
+            InstallError::ManagedByCore(_) => (Fact::ManagedCopy, Stage::BeforeChange),
+            InstallError::AgentRetired { .. } => (Fact::AgentRetired, Stage::BeforeChange),
+            _ => (Fact::ChangeUnknown, Stage::ChangeMayHaveHappened),
+        };
+        flow_causes::error(caller, self.install_error(error), fact, stage)
+    }
+
     /// Runs one op for `caller`.
     pub fn handle(&self, caller: &Caller, method: &str, params: Value) -> OpResult {
         if method != "diagnostics.findings" {
@@ -882,13 +936,29 @@ impl Module {
     /// the same rule that picks the flows a move carries: its owner, or
     /// before any approval the single author of its versions.
     pub(crate) fn refuse_moving_flow(&self, flow_id: &str) -> Result<(), OpError> {
+        self.refuse_moving_flow_for(flow_id, None)
+    }
+
+    fn refuse_moving_flow_for(
+        &self,
+        flow_id: &str,
+        caller: Option<&Caller>,
+    ) -> Result<(), OpError> {
         let agent = self
             .rt
             .store()
             .read(|c| basal_core::agent_move::flow_agent(c, flow_id))
-            .map_err(|e| self.core_error(e))?;
+            .map_err(|e| {
+                let error = self.core_error(e);
+                match caller {
+                    Some(caller) => {
+                        flow_causes::error(caller, error, Fact::ReadFailed, Stage::BeforeChange)
+                    }
+                    None => error,
+                }
+            })?;
         match agent {
-            Some(agent) => self.refuse_moving(&agent),
+            Some(agent) => self.install_filer.refuse_moving_for(&agent, caller),
             None => Ok(()),
         }
     }
@@ -1041,6 +1111,14 @@ impl Module {
         fn empty_object() -> Value {
             json!({})
         }
+        fn given_duration<'de, D: serde::Deserializer<'de>>(
+            decoder: D,
+        ) -> Result<Option<String>, D::Error> {
+            // Only a missing key uses the default. A present null is not a duration.
+            String::deserialize(decoder)
+                .map(Some)
+                .map_err(|error| serde::de::Error::custom(format!("expires_in: {error}")))
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -1048,7 +1126,8 @@ impl Module {
             version: Option<u32>,
             #[serde(default = "empty_object")]
             params: Value,
-            expires_in: String,
+            #[serde(default, deserialize_with = "given_duration")]
+            expires_in: Option<String>,
             #[serde(default)]
             agent_id: Option<String>,
         }
@@ -1073,13 +1152,23 @@ impl Module {
         };
         self.refuse_waiting(agent)?;
         self.refuse_moving(agent)?;
+        let lifetime = match p.expires_in.as_deref() {
+            Some(duration) => InstanceLifetimeRequest::Dated(duration),
+            None => InstanceLifetimeRequest::Omitted {
+                without_end_capability: basal_host::core_host::core_provides(
+                    self.flow_transport.as_ref(),
+                    basal_host::core_host::FLOW_INSTANCES_WITHOUT_END_V1,
+                )
+                .ok(),
+            },
+        };
         self.rt
-            .instantiate_selected(
+            .instantiate_selected_with_lifetime(
                 &p.template,
                 p.version,
                 agent,
                 &p.params,
-                &p.expires_in,
+                lifetime,
                 maker,
             )
             .map_err(|e| self.template_error(e))
@@ -1667,9 +1756,26 @@ impl Module {
         policy_facts: Vec<Value>,
     ) -> OpResult {
         let filer = &self.install_filer;
+        // A version that needs no new card needs no names either.
+        let names = if matches!(
+            self.rt
+                .install_filing(InstallKind::Flow, &installed.flow_id, installed.version)
+                .map_err(|e| self.install_error(e))?,
+            Filing::New | Filing::Send(FilingAttempt { request: None, .. })
+        ) {
+            filer.recipient_names(&installed.flow_id, installed.version, author.agent_id())?
+        } else {
+            AgentNames::default()
+        };
         let _filing = basal_proto::util::lock(&filer.serial);
-        let filing =
-            filer.prepare_flow_filing(author, manifest, request, &installed, policy_facts)?;
+        let filing = filer.prepare_flow_filing(
+            author,
+            manifest,
+            request,
+            &installed,
+            policy_facts,
+            &names,
+        )?;
         let reply = filer.finish_filing(
             InstallKind::Flow,
             &installed.flow_id,
@@ -1822,6 +1928,7 @@ impl InstallFiler {
         request: &InstallRequest,
         installed: &basal_core::Installed,
         policy_facts: Vec<Value>,
+        names: &AgentNames,
     ) -> Result<Filing, OpError> {
         let id = &installed.flow_id;
         let version = installed.version;
@@ -1874,7 +1981,7 @@ impl InstallFiler {
                 && attempt.request.is_none()
                 && !renewal
             {
-                let prepared = self.prepare_flow_card(author, manifest, attempt, &catalog);
+                let prepared = self.prepare_flow_card(author, manifest, attempt, &catalog, names);
                 let (params, statements) = match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -1893,7 +2000,7 @@ impl InstallFiler {
         }
         if renewal && let Filing::Send(attempt) = &filing {
             filing = Filing::Send(
-                self.prepare_flow_renewal(attempt)
+                self.prepare_flow_renewal(attempt, names)
                     .map_err(|failure| failure.error)?,
             );
         }
@@ -1904,7 +2011,11 @@ impl InstallFiler {
     /// that the install stored. If the vault or Approvals can't be asked now, the
     /// reservation stays and the filing worker tries again. After the vault was
     /// asked, only its permanent answer about the key ends the renewal.
-    fn prepare_flow_renewal(&self, attempt: &FilingAttempt) -> Result<FilingAttempt, SendFailure> {
+    fn prepare_flow_renewal(
+        &self,
+        attempt: &FilingAttempt,
+        names: &AgentNames,
+    ) -> Result<FilingAttempt, SendFailure> {
         let card = &attempt.card;
         let fields: Value = serde_json::from_str(&card.card)
             .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
@@ -1969,7 +2080,7 @@ impl InstallFiler {
             &manifest,
             &claimed,
             &statements,
-            None,
+            CardNames::Flow(names),
         ) {
             Ok(params) => params,
             Err(error) => {
@@ -2005,6 +2116,54 @@ impl InstallFiler {
             .unwrap_or_else(|| agent.to_owned()))
     }
 
+    /// Names for the agents other than the `author` that a card for this version
+    /// shows by id, including those of the approved version it is compared with.
+    /// Call this before taking the `serial` lock, because it can wait for the
+    /// agent registry. All names come from one read of the registry. If that read
+    /// fails, there are no names and the card shows ids.
+    pub(crate) fn recipient_names(
+        &self,
+        flow_id: &str,
+        version: u32,
+        author: Option<&str>,
+    ) -> Result<AgentNames, OpError> {
+        let manifests = self
+            .rt
+            .store()
+            .read(|conn| {
+                let mut statement = conn.prepare_cached(
+                    "SELECT manifest FROM installs WHERE flow_id=?1 AND (version=?2 OR version=(
+                        SELECT MAX(version) FROM installs WHERE flow_id=?1 AND version<?2
+                        AND state='approved' AND revoked_at IS NULL))",
+                )?;
+                let rows = statement
+                    .query_map(rusqlite::params![flow_id, version], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .map_err(|e| self.core_error(e))?;
+        let mut ids = BTreeSet::new();
+        for manifest in &manifests {
+            card_render::collect_agent_ids(manifest, &mut ids);
+        }
+        if let Some(author) = author {
+            ids.remove(author);
+        }
+        if ids.is_empty() {
+            return Ok(AgentNames::default());
+        }
+        Ok(match self.catalog.agent_directory() {
+            Some(directory) => AgentNames::new(directory.into_names().unwrap_or_default()),
+            // A catalog without a directory answers from memory.
+            None => AgentNames::new(ids.into_iter().filter_map(|id| {
+                let profile = self.catalog.agent_profile(&id).ok().flatten()?;
+                Some((id, profile.name))
+            })),
+        })
+    }
+
     fn abandon_flow_preparation(&self, attempt: &FilingAttempt) -> Result<(), OpError> {
         self.rt
             .abandon_prepared_secret_install(
@@ -2024,6 +2183,7 @@ impl InstallFiler {
         manifest: &Manifest,
         attempt: &FilingAttempt,
         catalog: &[Value],
+        names: &AgentNames,
     ) -> Result<(Value, Vec<PreparedStatement>), OpError> {
         let card = &attempt.card;
         let stored = self.card_versions(attempt.kind, &card.flow_id, card.version)?;
@@ -2036,7 +2196,7 @@ impl InstallFiler {
             manifest,
             attempt,
             &statements,
-            None,
+            CardNames::Flow(names),
         )?;
         Ok((request, statements))
     }
@@ -2082,7 +2242,7 @@ impl InstallFiler {
         manifest: &Manifest,
         attempt: &FilingAttempt,
         statements: &[PreparedStatement],
-        agent_name: Option<&str>,
+        names: CardNames<'_>,
     ) -> OpResult {
         use base64::Engine as _;
         let members = statements
@@ -2175,8 +2335,13 @@ impl InstallFiler {
                 .collect::<Vec<_>>()
         );
         let dry_run_text = basal_core::dry_run_text::render(manifest, &fields["dry_run_summary"]);
+        let no_names = AgentNames::default();
         let details = card_render::FlowDetails {
             author,
+            agent_names: match names {
+                CardNames::Flow(names) => names,
+                CardNames::Copy(_) => &no_names,
+            },
             removed_before: attempt.kind == InstallKind::Flow
                 && self.removed_by_operator(&attempt.card.flow_id)?,
             came_along: attempt.kind == InstallKind::Flow
@@ -2201,9 +2366,11 @@ impl InstallFiler {
             dry_run_text: Some(&dry_run_text),
             secrets: &secrets,
         };
-        let mut params = match agent_name {
-            Some(name) => card_render::catalog_copy(input, &details, &attempt.card.flow_id, name),
-            None => card_render::flow(input, &details),
+        let mut params = match names {
+            CardNames::Copy(name) => {
+                card_render::catalog_copy(input, &details, &attempt.card.flow_id, name)
+            }
+            CardNames::Flow(_) => card_render::flow(input, &details),
         }
         .map_err(|e| OpError::new(e.code, e.message))?;
         // The vault's batch approval is already the person's check for a card
@@ -2286,6 +2453,14 @@ impl InstallFiler {
         if kind == InstallKind::CatalogCopy {
             return self.file_catalog_copy(id, version, card_id);
         }
+        // Only a renewal is rendered here, and the names it shows are read before
+        // the lock is taken.
+        let names = match self.rt.install_filing(kind, id, version) {
+            Ok(Filing::Send(attempt)) if kind == InstallKind::Flow && attempt.request.is_none() => {
+                self.recipient_names(id, version, writing_agent(&attempt.card))?
+            }
+            _ => AgentNames::default(),
+        };
         let _serial = basal_proto::util::lock(&self.serial);
         match self.rt.install_filing(kind, id, version) {
             // Only the stored request goes out again. An install does the rest.
@@ -2295,7 +2470,7 @@ impl InstallFiler {
             }
             // An automation's card without a request is a reserved renewal.
             Ok(Filing::Send(attempt)) if kind == InstallKind::Flow => {
-                let attempt = self.prepare_flow_renewal(&attempt)?;
+                let attempt = self.prepare_flow_renewal(&attempt, &names)?;
                 self.send_filing(Filing::Send(attempt))?;
                 Ok(())
             }
@@ -2406,7 +2581,7 @@ impl InstallFiler {
                     &manifest,
                     attempt,
                     &statements,
-                    Some(&name),
+                    CardNames::Copy(&name),
                 );
                 let mut params = match params {
                     Ok(params) => params,
@@ -2751,59 +2926,43 @@ impl Module {
             Some("live") => Mode::Live,
             Some(other) => return Err(invalid_params(format!("unknown mode {other:?}"))),
         };
-        let instance = self
+        let package = match self
             .rt
-            .store()
-            .read(|conn| {
-                Ok(conn.query_row(
-                "SELECT f.package,f.owner,f.approved_version,COALESCE(t.params,c.params,f.params),
-                        COALESCE(t.grant_guards,'[]'),t.flow_id IS NULL,c.flow_id IS NOT NULL
-                 FROM flows f LEFT JOIN template_instances t USING(flow_id)
-                 LEFT JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package
-                   AND c.agent_id=f.owner AND c.version=f.approved_version
-                 WHERE f.flow_id=?1 AND f.approved_version IS NOT NULL
-                   AND f.package IS NOT NULL AND f.owner IS NOT NULL",
-                [&p.flow_id],
-                |r| Ok(PackageCopy {
-                    package: r.get(0)?, owner: r.get(1)?, version: r.get(2)?, values: r.get(3)?,
-                    guards: r.get(4)?, untimed: r.get(5)?, catalog: r.get(6)?,
-                }),
-            ).optional()?)
-            })
-            .map_err(|e| self.core_error(e))?;
-        let settings = instance.as_ref().is_some_and(|i| i.values.is_some());
-        if settings && params_present {
-            return Err(OpError::new(
-                "params_not_allowed",
-                "an instance's parameters are fixed",
-            ));
-        }
-        if let Some(copy) = &instance
-            && settings
-            && copy.untimed
-            && p.version.is_some_and(|version| version != copy.version)
+            .select_package_preview(&p.flow_id, p.version, params_present)
+            .map_err(|e| self.core_error(e))?
         {
-            return Err(OpError::new(
-                "not_found",
-                "the copy has no bound settings for that version",
-            ));
-        }
-        let package_version = self
-            .rt
-            .store()
-            .read(|conn| dry_run_version(conn, &p.flow_id, p.version, instance.as_ref()))
-            .map_err(|e| self.core_error(e))?;
+            PreviewSelection::Package(package) => Some(package),
+            PreviewSelection::NoPackageCandidate => None,
+            PreviewSelection::FixedParams => {
+                return Err(OpError::new(
+                    "params_not_allowed",
+                    "an instance's parameters are fixed",
+                ));
+            }
+            PreviewSelection::SettingsVersionMismatch => {
+                return Err(OpError::new(
+                    "not_found",
+                    "the copy has no bound settings for that version",
+                ));
+            }
+        };
         // A copy without settings still runs as its owner, so it takes the same
         // path as a template instance.
-        let template_manifest = package_version
-            .as_ref()
-            .map(|(_, _, text)| {
-                basal_core::Manifest::parse_stored(text)
+        let package = package
+            .map(|package| {
+                Manifest::parse_stored(&package.manifest)
+                    .map(|manifest| (package, manifest))
                     .map_err(|e| OpError::new("internal", e.to_string()))
             })
             .transpose()?
-            .filter(|m| m.params.is_some() || (instance.is_some() && !params_present));
-        let template = if let Some(manifest) = template_manifest {
+            .filter(|(package, manifest)| {
+                manifest.params.is_some() || (package.copy.is_some() && !params_present)
+            });
+        let (version, template, standalone_template) = if let Some((package, manifest)) = package {
+            let settings = package
+                .copy
+                .as_ref()
+                .is_some_and(|copy| copy.values.is_some());
             if manifest.params.is_some() && !settings && !params_present {
                 return Err(OpError::new(
                     "template_values_required",
@@ -2828,7 +2987,7 @@ impl Module {
                         )
                     })
             };
-            let (agent_id, values, guards, projects) = match &instance {
+            let (agent_id, values, guards, projects) = match &package.copy {
                 Some(copy) => {
                     if !matches!(caller, Caller::Operator)
                         && !matches!(caller,Caller::Agent {agent_id,..} if *agent_id==copy.owner)
@@ -2874,17 +3033,21 @@ impl Module {
                     (agent_id.clone(), values, guards, projects)
                 }
             };
-            Some(crate::dryrun::TemplateDryRun {
-                manifest: package_version
-                    .as_ref()
-                    .expect("selected template")
-                    .2
-                    .clone(),
+            let template = crate::dryrun::TemplateDryRun {
+                manifest: package.manifest.clone(),
                 params: values,
                 guards,
                 projects,
-                agent_id,
-            })
+                agent_id: agent_id.clone(),
+            };
+            let version = InstalledVersion {
+                version: package.version,
+                script: package.script,
+                manifest: package.manifest,
+                author: agent_id,
+                loop_override: false,
+            };
+            (version, Some(template), package.copy.is_none())
         } else {
             if params_present {
                 return Err(OpError::new(
@@ -2893,38 +3056,24 @@ impl Module {
                 )
                 .with_detail(Some(json!({"field":"params"}))));
             }
-            None
-        };
-        // Template callers were checked above. For ordinary flows, capture is
-        // for the operator and owner; live is operator-only because it runs ops
-        // with basal's authority.
-        match (caller, mode) {
-            _ if template.is_some() => {}
-            (Caller::Operator, _) => {}
-            (
-                Caller::Agent {
-                    agent_id: agent, ..
-                },
-                Mode::Capture,
-            ) if self.owns(agent, &p.flow_id)? => {}
-            _ => {
-                return Err(OpError::not_permitted(
-                    &format!("flow.dry_run in {} mode", mode.as_str()),
-                    caller,
-                ));
+            // In the ordinary path capture is for the operator and owner;
+            // live is operator-only because it runs ops with basal's authority.
+            match (caller, mode) {
+                (Caller::Operator, _) => {}
+                (
+                    Caller::Agent {
+                        agent_id: agent, ..
+                    },
+                    Mode::Capture,
+                ) if self.owns(agent, &p.flow_id)? => {}
+                _ => {
+                    return Err(OpError::not_permitted(
+                        &format!("flow.dry_run in {} mode", mode.as_str()),
+                        caller,
+                    ));
+                }
             }
-        }
-        let version = if let Some(template) = &template {
-            let (version, script, manifest) = package_version.expect("selected template");
-            InstalledVersion {
-                version,
-                script,
-                manifest,
-                author: template.agent_id.clone(),
-                loop_override: false,
-            }
-        } else {
-            self.pick_version(&p.flow_id, p.version)?
+            (self.pick_version(&p.flow_id, p.version)?, None, false)
         };
         let trigger = match p.trigger {
             Some(payload) => DryTrigger::Synthetic(payload),
@@ -2967,12 +3116,7 @@ impl Module {
             .rt
             .store()
             .read(|c| {
-                basal_core::state_epoch::would_reset(
-                    c,
-                    &p.flow_id,
-                    epoch,
-                    template.is_some() && instance.is_none(),
-                )
+                basal_core::state_epoch::would_reset(c, &p.flow_id, epoch, standalone_template)
             })
             .map_err(|e| self.core_error(e))?;
         Ok(json!({
@@ -3312,7 +3456,7 @@ impl Module {
                         row["template"] = json!(package);
                         row["version"] = row["approved_version"].clone();
                         row["params"] = serde_json::from_str(&params).map_err(|e|CoreError::Corrupt(e.to_string()))?;
-                        row["expires_at"] = json!(expires_at);
+                        row["expires_at"] = json!(expires_at.and_then(basal_core::templates::instance_deadline));
                     }
                 }
                 row["grant_losses"] = json!(losses.remove(&flow_id).unwrap_or_default());
@@ -3605,21 +3749,29 @@ impl Module {
             on: bool,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
+        let unexpected =
+            |e| flow_causes::error(caller, e, Fact::ChangeUnknown, Stage::ChangeMayHaveHappened);
         let (changed, instances) = self
             .rt
             .switch_persona(&p.package, &p.persona_id, p.on, &caller.label())
-            .map_err(|e| self.core_error(e))?
+            .map_err(|e| unexpected(self.core_error(e)))?
             .ok_or_else(|| {
-                OpError::new(
-                    "persona_unknown",
-                    format!(
-                        "package {} has no record for persona {}",
-                        p.package, p.persona_id
+                flow_causes::error(
+                    caller,
+                    OpError::new(
+                        "persona_unknown",
+                        format!(
+                            "package {} has no record for persona {}",
+                            p.package, p.persona_id
+                        ),
                     ),
+                    Fact::PersonaUnknown,
+                    Stage::BeforeChange,
                 )
             })?;
         let cards = if p.on {
-            self.sweep_persona_cards(&p.package, &p.persona_id)?
+            self.sweep_persona_cards(&p.package, &p.persona_id)
+                .map_err(unexpected)?
         } else {
             Vec::new()
         };
@@ -3654,12 +3806,12 @@ impl Module {
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
         let actor = self.switch_actor(caller, "flow.disable", &p.flow_id)?;
-        self.refuse_moving_flow(&p.flow_id)?;
+        self.refuse_moving_flow_for(&p.flow_id, Some(caller))?;
         let reason = p.reason.unwrap_or_else(|| "disabled by request".into());
         let changed = self
             .rt
             .disable_flow(&p.flow_id, &actor, &reason)
-            .map_err(|e| self.install_error(e))?;
+            .map_err(|e| self.flow_change_error(caller, e))?;
         Ok(json!({ "flow_id": p.flow_id, "state": "disabled", "changed": changed }))
     }
 
@@ -3671,11 +3823,11 @@ impl Module {
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
         let actor = self.switch_actor(caller, "flow.enable", &p.flow_id)?;
-        self.refuse_moving_flow(&p.flow_id)?;
+        self.refuse_moving_flow_for(&p.flow_id, Some(caller))?;
         let changed = self
             .rt
             .enable_flow_as(&p.flow_id, &actor)
-            .map_err(|e| self.install_error(e))?;
+            .map_err(|e| self.flow_change_error(caller, e))?;
         Ok(json!({ "flow_id": p.flow_id, "state": "enabled", "changed": changed }))
     }
 }
@@ -3831,55 +3983,6 @@ fn agent_moving(agent: &str) -> OpError {
     .with_detail(Some(json!({"agent_id": agent, "retryable": true})))
 }
 
-/// An instance or copy of a package, as a dry run needs it.
-struct PackageCopy {
-    package: String,
-    owner: String,
-    version: u32,
-    /// Its settings, if the package takes any.
-    values: Option<String>,
-    guards: String,
-    /// Made by a persona or from the catalog, not started with an expiry.
-    untimed: bool,
-    /// Its approval is kept with the catalog's copies.
-    catalog: bool,
-}
-
-/// The version, script and manifest a dry run of a package or of its copy
-/// uses. A package can have registered versions, catalog versions or both, so
-/// look where the flow itself would: a catalog copy runs the catalog's version,
-/// and any other instance prefers the registered one. A template named by
-/// itself is the one the catalog has installed, if any.
-fn dry_run_version(
-    conn: &rusqlite::Connection,
-    name: &str,
-    version: Option<u32>,
-    copy: Option<&PackageCopy>,
-) -> basal_core::Result<Option<(u32, String, String)>> {
-    const REGISTERED: &str = "SELECT version,script,manifest FROM package_versions
-         WHERE package=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1";
-    const CATALOG: &str = "SELECT version,script,manifest FROM catalog_installs
-         WHERE package=?1 AND (version=?2 OR (?2 IS NULL AND installed=1))";
-    let package = copy.map_or(name, |copy| &copy.package);
-    let version = version.or_else(|| copy.map(|copy| copy.version));
-    let sources = if copy.is_some_and(|copy| !copy.catalog) {
-        [REGISTERED, CATALOG]
-    } else {
-        [CATALOG, REGISTERED]
-    };
-    for source in sources {
-        let found = conn
-            .query_row(source, rusqlite::params![package, version], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .optional()?;
-        if found.is_some() {
-            return Ok(found);
-        }
-    }
-    Ok(None)
-}
-
 /// A SQL condition on the flow `f`: `flow.list` lists it. It takes the JSON array
 /// of the chosen flow ids as `?1`, which is `NULL` if none are `chosen`, and as
 /// `?2` the agent the flow must belong to, or `NULL` for anyone's.
@@ -3994,6 +4097,10 @@ mod catalog_status_tests {
     use subc_protocol::scope::ScopeKind;
 
     pub(super) fn fixture(name: &str) -> (Module, std::path::PathBuf) {
+        fixture_with_config(name, Config::default())
+    }
+
+    pub(super) fn fixture_with_config(name: &str, runtime: Config) -> (Module, std::path::PathBuf) {
         let dir = basal_testkit::harness::scratch(name);
         let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
         pool.warm_spares = 0;
@@ -4002,7 +4109,7 @@ mod catalog_status_tests {
             ModuleConfig {
                 store_path: dir.join("store.db"),
                 durability: Durability::throwaway(),
-                runtime: Config::default(),
+                runtime,
                 pool,
                 engine: Default::default(),
                 dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry-run")),
@@ -4392,6 +4499,122 @@ mod catalog_status_tests {
             check_vector(name, &bytes);
         }
         check_vector("SHA256SUMS", &checksums);
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod instance_read_projection_tests {
+    use super::*;
+    use basal_core::{Clock, Config};
+    use rusqlite::params;
+
+    const NOW: i64 = 1_777_593_600_000;
+    const DATED_END: i64 = NOW + 3_600_000;
+    const BOUND: i64 = i64::MAX;
+
+    fn fixture(name: &str) -> (Module, std::path::PathBuf) {
+        let (module, dir) = super::catalog_status_tests::fixture_with_config(
+            name,
+            Config {
+                clock: Clock::manual(NOW),
+                ..Config::default()
+            },
+        );
+        for (flow_id, package, lifetime, end) in [
+            ("ongoing", "ongoing-watch", "until_stopped", BOUND),
+            ("dated", "dated-watch", "1d", DATED_END),
+        ] {
+            let manifest = json!({
+                "id":package,"version":1,"purpose":"Test deadline projections",
+                "explanation":"Show the end of a template copy only when it has a deadline.",
+                "trigger":{"events":[{"module":"plexus","name":"pull_request_review","version":1}]},
+                "params":{"note":{"type":"string","max_bytes":100}},
+                "template":{"max_per_agent":2,"max_lifetime":lifetime},
+            });
+            module
+                .rt
+                .register_package("return params.note;", &manifest.to_string())
+                .unwrap();
+            module
+                .rt
+                .store()
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO flows(flow_id,created_at,owner,package,approved_version)
+                         VALUES(?1,?2,'SYNAPSE',?3,1)",
+                        params![flow_id, NOW, package],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version)
+                         VALUES(?1,'{\"note\":\"test\"}','[]',?2,1)",
+                        params![flow_id, end],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        (module, dir)
+    }
+
+    fn row<'a>(rows: &'a Value, flow_id: &str) -> &'a Value {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["flow_id"] == flow_id)
+            .unwrap()
+    }
+
+    fn assert_no_bound(reply: &Value) {
+        assert!(!reply.to_string().contains(&BOUND.to_string()), "{reply}");
+    }
+
+    #[test]
+    fn list_and_live_snapshot_use_null_for_ongoing_copies() {
+        let (module, dir) = fixture("instance-read-projections");
+        for (caller, method, field) in [
+            (Caller::Operator, "flow.list", "flows"),
+            (Caller::Core, "flow.instance.live", "instances"),
+        ] {
+            let reply = module.handle(&caller, method, json!({})).unwrap();
+            let ongoing = row(&reply[field], "ongoing");
+            assert_eq!(ongoing.get("expires_at"), Some(&Value::Null), "{method}");
+            assert_eq!(row(&reply[field], "dated")["expires_at"], DATED_END);
+            assert_no_bound(&reply);
+        }
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn app_rows_omit_the_ongoing_deadline() {
+        let (module, dir) = fixture("instance-app-projection");
+        let reply = module
+            .handle(&Caller::Operator, "flow.overview", json!({}))
+            .unwrap();
+        let ongoing = row(&reply["flows"], "ongoing");
+        assert_eq!(ongoing["template"], "ongoing-watch");
+        assert_eq!(ongoing.get("expires_at_ms"), None);
+        assert_eq!(row(&reply["flows"], "dated")["expires_at_ms"], DATED_END);
+        assert_no_bound(&reply);
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ongoing_copy_can_be_previewed_without_exposing_the_storage_bound() {
+        let (module, dir) = fixture("instance-preview-projection");
+        let reply = module
+            .handle(
+                &Caller::Operator,
+                "flow.dry_run",
+                json!({"flow_id":"ongoing"}),
+            )
+            .unwrap();
+        assert_eq!(reply["flow_id"], "ongoing");
+        assert_no_bound(&reply);
+
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -21,7 +21,7 @@ use crate::{caller::Caller, module::Module, ops::FlowListText, tool::Context};
 mod text;
 
 /// Any change of this text needs a higher [`VERSION`].
-pub const DESCRIPTION: &str = "Manage your own flows; installs need operator approval before running. Before you write one, read knowhow(id=\"tool-basal-flow-manage-v1\").\ninstall: read script_path and manifest_path from your files and submit the exact bytes for approval, with a capture dry run.\ndry_run: preview flow_id with optional version and window (for example 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you disabled it yourself.\nlist: show your flows, optionally filtered by flow_ids, and the templates you can instantiate with their params.\ninstantiate: start a ready-made flow from a template. params needs every param that has no default; expires_in (such as 2d) must reach past the time it waits for. Reminder: template \"cortexkit--flow-remind-at\", params {\"at\":\"2026-11-26T16:30:00Z\",\"note\":\"…\"}. For other templates, see list. version defaults to the newest approved.\nend: end your template instance by flow_id.\nevents: discover declared events, optionally filtered by module.";
+pub const DESCRIPTION: &str = "Manage your own flows; installs need operator approval before running. Before you write one, read knowhow(id=\"tool-basal-flow-manage-v1\").\ninstall: read script_path and manifest_path from your files and submit the exact bytes for approval, with a capture dry run.\ndry_run: preview flow_id with optional version and window (for example 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you disabled it yourself.\nlist: show your flows, optionally filtered by flow_ids, and the templates you can instantiate with their params.\ninstantiate: start a ready-made flow from a template. params needs every param that has no default. Give expires_in (such as 2d) for a dated template. Omit it for an Until stopped template if you want no end, or when changing the params of an existing persona-managed copy. Reminder: template \"cortexkit--flow-remind-at\", params {\"at\":\"2026-11-26T16:30:00Z\",\"note\":\"…\"}, expires_in \"2d\". For other templates, see list. version defaults to the newest approved.\nend: end your template instance by flow_id.\nevents: discover declared events, optionally filtered by module.";
 
 const FILE_READ_EXCERPT_BYTES: usize = 200;
 
@@ -89,7 +89,7 @@ pub fn schema() -> Value {
 
 /// The version of this definition. Raise it with every change of
 /// [`DESCRIPTION`] or [`schema`]; [`crate::tool::VERSION`] says which number.
-pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
+pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 1, 0);
 
 pub fn catalog_tool() -> CatalogTool {
     let schema = schema();
@@ -517,7 +517,7 @@ impl Module {
             body.detail = error.detail;
             body
         })?;
-        let mut summary = text::summary(action, &result, &list_text);
+        let mut summary = text::summary(action, &result, &list_text, instance.persona_managed);
         if instance.extended_for_catch_up {
             summary.push_str(" The lifetime is longer than requested so the run can catch up if the computer is off at the scheduled time.");
         }
@@ -556,6 +556,8 @@ mod tests {
         BindIdentity,
         scope::{ScopeAttributes, ScopeStamp},
     };
+
+    mod ongoing;
 
     // The description is where a Fonso learns a reminder's params before its
     // first call, so it must name exactly those the published template takes.

@@ -3,7 +3,7 @@
 
 use super::*;
 use basal_core::agent_move::waiting::Reason;
-use basal_core::display::{BOUND_PARAMS, Name, Part};
+use basal_core::display::{BOUND_PARAMS, Name, instance_title};
 use basal_core::flow_actions::FlowFacts;
 use basal_core::manifest::{Audience, Trigger};
 use basal_host::catalog::AgentProfile;
@@ -14,6 +14,10 @@ use serde::Serialize;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::time::Instant;
+
+fn read_failure(caller: &Caller, error: OpError) -> OpError {
+    flow_causes::error(caller, error, Fact::ReadFailed, Stage::Read)
+}
 
 /// A flow read slower than this logs one WARN line naming its slow stage.
 /// The desktop waits 10 s before it reports a stall; basal reports at 2 s
@@ -225,7 +229,7 @@ impl Module {
                 }
                 Ok(rows)
             })
-            .map_err(|e| self.core_error(e))?;
+            .map_err(|e| read_failure(caller, self.core_error(e)))?;
         let mut entries_ms = entries_start.elapsed().as_millis() as u64;
         // The same scan supplies copy-owner names and resolves digest-sink
         // agent names for flows without an explicit audience.
@@ -247,14 +251,20 @@ impl Module {
             for entry in entries {
                 let reach = Reach::of(entry.manifest.as_ref());
                 let owner = entry.value["owner"].as_str();
-                if self.overview_matches(&p, &workspaces, owner, &reach, &mut directory)? {
+                if self
+                    .overview_matches(&p, &workspaces, owner, &reach, &mut directory)
+                    .map_err(|e| read_failure(caller, e))?
+                {
                     kept.push(entry);
                 }
             }
             entries = kept;
             for flow in removed_flows {
                 let owner = flow.owner.as_deref();
-                if !self.overview_matches(&p, &workspaces, owner, &flow.reach, &mut directory)? {
+                if !self
+                    .overview_matches(&p, &workspaces, owner, &flow.reach, &mut directory)
+                    .map_err(|e| read_failure(caller, e))?
+                {
                     continue;
                 }
                 removed_count += 1;
@@ -275,7 +285,7 @@ impl Module {
                         let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
                         self::entries(c, Rows::Flows(&shown), &reconcile, now, held)
                     })
-                    .map_err(|e| self.core_error(e))?;
+                    .map_err(|e| read_failure(caller, self.core_error(e)))?;
                 // A flow installed again since the first read is no longer removed.
                 entries.extend(removed.into_iter().filter(|entry| entry.removed));
                 entries_ms += removed_start.elapsed().as_millis() as u64;
@@ -303,7 +313,7 @@ impl Module {
         self.rt
             .store()
             .read(|c| last_runs(c, &mut flows))
-            .map_err(|e| self.core_error(e))?;
+            .map_err(|e| read_failure(caller, self.core_error(e)))?;
         let last_runs_ms = last_runs_start.elapsed().as_millis() as u64;
         let total_ms = total_start.elapsed().as_millis() as u64;
         let rows = flows.len();
@@ -410,7 +420,7 @@ impl Module {
         let log_runs = self
             .rt
             .recent_runs_for_flow(&p.flow_id, limit)
-            .map_err(|e| self.core_error(e))?;
+            .map_err(|e| read_failure(caller, self.core_error(e)))?;
         let last_runs_ms = last_runs_start.elapsed().as_millis() as u64;
         let entries_start = Instant::now();
         let result = self
@@ -451,11 +461,16 @@ impl Module {
                 entry.value["runs"] = json!(runs(limit, &log_runs)?);
                 Ok(Some(entry))
             })
-            .map_err(|e| self.core_error(e))?;
+            .map_err(|e| read_failure(caller, self.core_error(e)))?;
         let entries_ms = entries_start.elapsed().as_millis() as u64;
         let agents_ms: u64 = 0;
         let Some(mut entry) = result else {
-            return Err(OpError::new("not_found", format!("no flow {}", p.flow_id)));
+            return Err(flow_causes::error(
+                caller,
+                OpError::new("not_found", format!("no flow {}", p.flow_id)),
+                Fact::NotFound,
+                Stage::Read,
+            ));
         };
         let mut workspace_names = BTreeMap::new();
         let mut workspaces_ms: u64 = 0;
@@ -499,7 +514,7 @@ impl Module {
             Ok(c.query_row(
                 &format!("SELECT COALESCE(i.manifest,p.manifest,ct.manifest),
                          CASE WHEN ?2 IS NULL THEN {PENDING_DISPLAY_MANIFEST} END,
-                         f.approved_version IS NOT NULL
+                         f.approved_version IS NOT NULL,f.package,{BOUND_PARAMS}
                      FROM flows f
                      LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=COALESCE(?2,{DEFAULT_DISPLAY_VERSION})
                       LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
@@ -509,26 +524,35 @@ impl Module {
                           AND (?2 IS NULL OR ct.version=?2) AND json_type(ct.manifest,'$.params')='object'
                      WHERE f.flow_id=?1"),
                 rusqlite::params![p.flow_id, p.flow_version],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?)),
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?,
+                        r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?)),
             ).optional()?)
         }).map_err(|e| self.core_error(e))?;
-        let Some((manifest, pending, approved)) = row else {
+        let Some((manifest, pending, approved, package, bound)) = row else {
             return Err(OpError::new(
                 "flow_unknown",
                 format!("no flow {}", p.flow_id),
             ));
         };
+        // A stored copy can keep its bindings even when its manifest isn't
+        // available here. An explicit version still has to exist.
+        let instance_title = (manifest.is_some() || p.flow_version.is_none())
+            .then(|| instance_title(package.as_deref()?, &parse_json(bound.as_deref()?).ok()?))
+            .flatten();
         let Some(manifest) = manifest else {
             return match p.flow_version {
                 Some(version) => Err(OpError::new(
                     "flow_unknown",
                     format!("no version {version} of flow {}", p.flow_id),
                 )),
-                None => Ok(json!({"title":p.flow_id})),
+                None => Ok(json!({"title":instance_title.unwrap_or(p.flow_id)})),
             };
         };
         let manifest = Manifest::parse_stored(&manifest)
             .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
+        if let Some(title) = instance_title {
+            return Ok(json!({"title":title}));
+        }
         let title = display_title(
             &p.flow_id,
             &manifest,
@@ -547,11 +571,11 @@ impl Module {
             flow_id: String,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
-        self.refuse_moving_flow(&p.flow_id)?;
+        self.refuse_moving_flow_for(&p.flow_id, Some(caller))?;
         let changed = self
             .rt
             .uninstall_flow_as(&p.flow_id, &actor)
-            .map_err(|e| self.install_error(e))?;
+            .map_err(|e| self.flow_change_error(caller, e))?;
         Ok(json!({"flow_id":p.flow_id,"removed":true,"changed":changed}))
     }
 
@@ -590,23 +614,22 @@ impl Module {
             if let Some(icon) = display_icon(manifest) {
                 entry.value["icon"] = json!(icon);
             }
-            if let Some(name) = copy_display::copy_name(
-                manifest,
-                &entry.bound_params,
-                entry.value["owner"].as_str(),
-                agent_names,
-                agent_profile,
-            ) {
+            if entry.value.get("name").is_none()
+                && let Some(name) = copy_display::copy_name(
+                    manifest,
+                    &entry.bound_params,
+                    entry.value["owner"].as_str(),
+                    agent_names,
+                    agent_profile,
+                )
+            {
                 entry.value["name"] = json!(name);
             }
         }
         if entry.value.get("name").is_none()
             && let Some(title) = entry.family_title.take()
         {
-            entry.value["name"] = json!(Name {
-                parts: vec![Part::Text(title.clone())],
-                text: title,
-            });
+            entry.value["name"] = json!(Name::plain(title));
         }
     }
 }
@@ -792,7 +815,14 @@ pub(super) fn startable_templates(
         }
         let settings = basal_core::templates::parameter_list(&manifest)
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        lines.push(format!("{name}: {settings}"));
+        let limit = basal_core::templates::policy(&manifest)
+            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        let lifetime = if limit.max_lifetime == "until_stopped" {
+            "Until stopped: omit expires_in for no end, or give a duration".into()
+        } else {
+            format!("give expires_in up to {}", limit.max_lifetime)
+        };
+        lines.push(format!("{name}: {settings}; {lifetime}"));
     }
     Ok(lines)
 }
@@ -1022,7 +1052,9 @@ fn entries(
                      WHEN latest.state='declined' THEN latest.rejected_reason END,
                   fu.flow_id IS NOT NULL, local_card.install_id, latest.card_id, latest.install_id, a.install_id,
                   p.version IS NOT NULL,{action_facts},{BOUND_PARAMS} AS bound_params,
-                  {gone} AS gone
+                   {gone} AS gone,
+                   COALESCE(local_card.state='pending' AND local_card.disposition IS NULL
+                     AND local_card.sending=0 AND local_card.send_result='filed',0) AS card_waiting
           FROM flow_rows f
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
@@ -1075,16 +1107,20 @@ fn entries(
         let waits = moved.filter(|reason| !reason.waits_for_approval());
         let state = if removed { "removed" } else if approved.is_none() { "pending_approval" } else if state == "disabled" { "disabled" } else if reconcile { "needs_reconcile" } else { "enabled" };
         let package: Option<String> = r.get(10)?;
+        let move_stop = disabled_by.as_deref() == Some(basal_core::agent_move::MOVE_ACTOR);
         let mut value = json!({
             "flow_id":flow_id,"owner":owner,"version":r.get::<_,Option<u32>>(9)?,"state":state,
             "disabled":disabled_by.map(|by| {
                 let mut disabled = json!({
                     "by":disabled_kind(&by),
-                    "reason":super::disabled_reason(&by, disabled_reason, waits.map(Reason::sentence_to_person)),
+                    "reason":super::disabled_reason(&by, disabled_reason.clone(), waits.map(Reason::sentence_to_person)),
                 });
                 // For an app that says it in its own words.
                 if let (Some(moved), true) = (moved, by == basal_core::agent_move::MOVE_ACTOR) {
                     disabled["code"] = json!(moved.code);
+                }
+                if !removed {
+                    flow_causes::disabled(&mut disabled, &by, disabled_reason.as_deref(), moved);
                 }
                 disabled
             }),
@@ -1115,22 +1151,31 @@ fn entries(
             state.as_deref() == Some("pending") && disposition.as_deref() == Some(basal_core::cards::WAITING_ON_KEYS)
         };
         if !removed {
+            let mut first_key_waiting = false;
             if waiting(r.get(33)?, r.get(34)?) {
                 let card_id: String = r.get(32)?;
                 if approved.is_some() {
                     value["update_pending"] = json!({"version":r.get::<_,u32>(31)?,"card_id":card_id,"waiting_on":"keys"});
                 } else {
                     value["waiting_on"] = json!("keys");
+                    first_key_waiting = true;
                 }
                 waiting_attempt = r.get::<_, Option<String>>(39)?.map(|install| (card_id, install, approved.is_some()));
             } else if approved.is_none() && waiting(r.get(35)?, r.get(36)?) {
                 value["waiting_on"] = json!("keys");
+                first_key_waiting = true;
                 let card_id: String = r.get(40)?;
                 waiting_attempt = r.get::<_, Option<String>>(41)?.map(|install| (card_id, install, false));
             }
             let reason: Option<String> = r.get(37)?;
-            if let Some(reason) = reason.as_deref().and_then(basal_core::cards::key_decline_reason) {
+            let key_decline = reason.as_deref().and_then(basal_core::cards::key_decline_reason);
+            if let Some(reason) = key_decline {
                 value["install_decline_reason"] = json!(reason);
+            }
+            if approved.is_none() && (!move_stop || moved.is_some()) {
+                flow_causes::first_approval(&mut value, moved, key_decline.is_some(), first_key_waiting, r.get("card_waiting")?);
+            } else if state == "needs_reconcile" {
+                flow_causes::row(&mut value, Fact::NeedsReconcile);
             }
         }
         let persona_title: Option<String> = r.get(22)?;
@@ -1233,7 +1278,11 @@ fn entries(
             }
             if params.is_some() {
                 value["template"] = json!(package);
-                value["expires_at_ms"] = json!(expires_at);
+                if let Some(deadline) =
+                    expires_at.and_then(basal_core::templates::instance_deadline)
+                {
+                    value["expires_at_ms"] = json!(deadline);
+                }
                 if registered
                     && m.title.is_none()
                     && let Some(package) = &package
@@ -1277,6 +1326,12 @@ fn entries(
             value["title"] = json!(flow_id);
             value["purpose"] = Value::Null;
             value["trigger"] = Value::Null;
+        }
+        if let (Some(package), Some(bound)) = (&package, &bound)
+            && let Some(title) = instance_title(package, bound)
+        {
+            value["title"] = json!(title);
+            value["name"] = json!(Name::plain(title));
         }
         entries.push(Entry {
             value,
@@ -1327,7 +1382,14 @@ fn last_runs(c: &rusqlite::Connection, flows: &mut [Value]) -> basal_core::Resul
         let id = flow["flow_id"].as_str().expect("flow id");
         flow["last_run"] = statement
             .query_row([id], |r| {
-                Ok(json!({"at_ms":r.get::<_,i64>(0)?,"outcome":r.get::<_,String>(1)?}))
+                let outcome: String = r.get(1)?;
+                let mut row = json!({"at_ms":r.get::<_,i64>(0)?,"outcome":outcome});
+                // Keep showing an unrecognized stored outcome as before, but
+                // don't attach a cause unless it is a known run state.
+                if let Ok(state) = basal_core::RunState::parse(&outcome) {
+                    flow_causes::run(&mut row, state);
+                }
+                Ok(row)
             })
             .optional()?
             .unwrap_or(Value::Null);
@@ -1414,7 +1476,9 @@ fn runs(limit: u32, log_runs: &[basal_core::RunSummary]) -> basal_core::Result<V
     log_runs.iter().rev().take(limit as usize).map(|run| {
         let trigger=parse_json(run.trigger.as_str())?;
         let label=if trigger["kind"]=="schedule" {"schedule".to_owned()} else if let Some(subject)=trigger["event_notice"]["subject"].as_str(){basal_core::events::parse_subject_identity(subject)?.1.to_owned()}else{"manual".to_owned()};
-        Ok(json!({"run_id":run.run_id,"trigger":label,"admitted_at_ms":run.admitted_at,"ended_at_ms":run.ended_at,"outcome":run.state.as_str(),"error_kind":run.error_kind,"error":run.error_detail.as_ref().map(|d|one_line(d,200))}))
+        let mut row = json!({"run_id":run.run_id,"trigger":label,"admitted_at_ms":run.admitted_at,"ended_at_ms":run.ended_at,"outcome":run.state.as_str(),"error_kind":run.error_kind,"error":run.error_detail.as_ref().map(|d|one_line(d,200))});
+        flow_causes::run(&mut row, run.state);
+        Ok(row)
     }).collect()
 }
 

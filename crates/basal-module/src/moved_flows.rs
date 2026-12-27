@@ -282,6 +282,7 @@ impl InstallFiler {
             // A card now could ask about what the settings allow.
             return not_ready("approval_settings_unavailable");
         }
+        let names = self.recipient_names(&moved.flow_id, moved.version, Some(&moved.agent))?;
         // One submission at a time, so that an install of the same flow by its
         // agent and this one can't both file a card.
         let _filing = lock(&self.serial);
@@ -327,7 +328,8 @@ impl InstallFiler {
             agent_id: &moved.agent,
             name: &name,
         };
-        let filing = self.prepare_flow_filing(author, &manifest, &request, &installed, facts)?;
+        let filing =
+            self.prepare_flow_filing(author, &manifest, &request, &installed, facts, &names)?;
         self.finish_filing(
             InstallKind::Flow,
             &installed.flow_id,
@@ -346,8 +348,13 @@ impl InstallFiler {
             ..
         } = error
         {
-            let name = self.catalog.module_display_name(&module).unwrap_or(module);
-            return Ok(Some(Reason::without_module(name)));
+            let name = self
+                .catalog
+                .module_display_name(&module)
+                .unwrap_or_else(|| module.clone());
+            let mut reason = Reason::without_module(name);
+            reason.module_id = Some(module);
+            return Ok(Some(reason));
         }
         let unread = matches!(
             error,

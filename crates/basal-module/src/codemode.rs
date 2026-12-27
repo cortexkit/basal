@@ -13,6 +13,7 @@ use basal_core::codemode::supervisor::{Hold, Supervisor};
 use basal_core::codemode::{READ_ON, RESULT_NOT_KEPT, store};
 use basal_core::{Clock, CoreError, RestoreHold, Store};
 use basal_host::Host;
+use basal_host::tool_reply::omit_app_causes;
 use cortexkit_role_tool_provider::call::ToolCallRequest;
 use cortexkit_role_tool_provider::result::MAX_MODEL_VISIBLE_BYTES;
 use cortexkit_role_tool_provider::{call, late_results, ops::TOOL_STOP_SESSION, withdraw};
@@ -939,18 +940,26 @@ fn not_kept(result: &Value) -> String {
 /// Leaves out warnings about tools the program never called, and adds what
 /// the run's own fields say.
 fn settle_warnings(result: &mut Value) {
+    let mut warnings = result
+        .get_mut("warnings")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
     let calls = result["calls"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut warnings = result["warnings"].as_array().cloned().unwrap_or_default();
     // Omitted providers have no known tool names, so their warnings must reach
     // the reply even when no affected tool could be called.
     let called = |tool: &Value| calls.iter().any(|call| call.get("tool") == Some(tool));
-    warnings.retain(|warning| match warning["code"].as_str() {
-        Some("tools_unavailable") if warning["reason"] == "provider_unavailable" => true,
-        Some("tools_unavailable") => warning["tools"]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(called)),
-        Some("tool_entry_invalid") => called(&warning["tool"]),
-        _ => true,
+    warnings.retain_mut(|warning| {
+        let detail_removed = omit_app_causes(warning);
+        match warning["code"].as_str() {
+            Some("core_refusal_detail") => !detail_removed,
+            Some("tools_unavailable") if warning["reason"] == "provider_unavailable" => true,
+            Some("tools_unavailable") => warning["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(called)),
+            Some("tool_entry_invalid") => called(&warning["tool"]),
+            _ => true,
+        }
     });
     if result["keyless"] == true {
         warnings.push(json!({"code":"keyless","message":"This call had no key and can't be recovered if its reply is lost."}));
@@ -1178,6 +1187,10 @@ fn error_text(text: &mut BoundedText, error: &Value) {
 }
 
 fn render(id: &str, mut result: Value) -> Value {
+    omit_app_causes(&mut result);
+    if let Some(error) = result.get_mut("error") {
+        omit_app_causes(error);
+    }
     let cut = cut_return(&result);
     settle_warnings(&mut result);
     // Decided before the text is laid out, so the note about it has room.
@@ -1795,6 +1808,22 @@ mod tests {
             .unwrap();
         drop((worker, supervisor, store));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn translation_data_is_not_a_reserved_name_in_program_values() {
+        let value = json!({"detail":{"causes":["user data"]}});
+        let warning = json!({"code":"tools_unavailable","reason":"provider_unavailable",
+            "message":"unavailable","detail":{"causes":["app only"],"nested":value}});
+        let result = render(
+            "r",
+            json!({"status":"completed","calls":[],"value":value,
+            "duration_ms":1,"person_wait_ms":0,"warnings":[warning]}),
+        );
+        let fields = &result["structuredContent"];
+        assert_eq!(fields["value"], value);
+        assert_eq!(fields["warnings"][0]["detail"], json!({"nested":value}));
+        assert!(!result.to_string().contains("app only"));
     }
 
     #[test]

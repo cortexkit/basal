@@ -17,13 +17,14 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subc_client_rs::{
-    BindDecision, ConnectionEnd, HandlerOutcome, HealthReport, HealthStatus, ModuleHandler,
-    RequestCtx, RouteBindRequest, RouteHandle,
+    BindDecision, ConnectionEnd, HandlerOutcome, HealthAnswer, HealthReport, HealthStatus,
+    ModuleHandler, RequestCtx, RouteBindRequest, RouteHandle,
 };
 use subc_protocol::scope::ScopeStamp;
 use subc_protocol::{ModuleHelloAckBody, Principal};
 
 use crate::caller::{self, Caller};
+use crate::health_summary::{Unhealthy, health_summary};
 use crate::module::{Hosts, Module, ModuleConfig};
 use crate::pool::{ProcessSpawner, Spawn};
 
@@ -1132,35 +1133,36 @@ impl ModuleHandler for BasalHandler {
     }
 
     async fn health(&self) -> HealthReport {
+        self.health_snapshot().into_report()
+    }
+
+    async fn health_answer(&self) -> HealthAnswer {
+        self.health_snapshot().into_answer()
+    }
+}
+
+impl BasalHandler {
+    fn health_snapshot(&self) -> HealthSnapshot {
         // Read from memory only: the daemon's health path must answer even
         // while an op holds the store.
-        use crate::health_summary::{Unhealthy, health_summary};
         match &*lock(&self.phase) {
-            Phase::Starting => HealthReport {
-                status: HealthStatus::Degraded,
-                detail: Some("opening the store".into()),
-                metrics: None,
-                summary: health_summary(Some(Unhealthy::Starting)),
-            },
-            Phase::Failed(e) => HealthReport {
-                status: HealthStatus::Failing,
-                detail: Some(e.clone()),
-                metrics: None,
-                summary: health_summary(Some(Unhealthy::StartFailed)),
-            },
-            Phase::Stopped => HealthReport {
-                status: HealthStatus::Failing,
-                detail: Some("basal is stopping".into()),
-                metrics: None,
-                summary: health_summary(Some(Unhealthy::Stopping)),
-            },
+            Phase::Starting => HealthSnapshot::not_ready(
+                HealthStatus::Degraded,
+                "opening the store".into(),
+                Unhealthy::Starting,
+            ),
+            Phase::Failed(e) => {
+                HealthSnapshot::not_ready(HealthStatus::Failing, e.clone(), Unhealthy::StartFailed)
+            }
+            Phase::Stopped => HealthSnapshot::not_ready(
+                HealthStatus::Failing,
+                "basal is stopping".into(),
+                Unhealthy::Stopping,
+            ),
             Phase::Ready(module) => match module.fatal.get() {
-                Some(why) => HealthReport {
-                    status: HealthStatus::Failing,
-                    detail: Some(why),
-                    metrics: None,
-                    summary: health_summary(Some(Unhealthy::StoreFailed)),
-                },
+                Some(why) => {
+                    HealthSnapshot::not_ready(HealthStatus::Failing, why, Unhealthy::StoreFailed)
+                }
                 None => {
                     let pool = module.pool.stats();
                     let events = lock(&module.event_reader)
@@ -1189,14 +1191,45 @@ impl ModuleHandler for BasalHandler {
     }
 }
 
+pub(crate) struct HealthSnapshot {
+    status: HealthStatus,
+    detail: Option<String>,
+    metrics: Option<Value>,
+    reason: Option<Unhealthy>,
+}
+
+impl HealthSnapshot {
+    fn not_ready(status: HealthStatus, detail: String, reason: Unhealthy) -> Self {
+        Self {
+            status,
+            detail: Some(detail),
+            metrics: None,
+            reason: Some(reason),
+        }
+    }
+
+    pub(crate) fn into_report(self) -> HealthReport {
+        HealthReport {
+            status: self.status,
+            detail: self.detail,
+            metrics: self.metrics,
+            summary: health_summary(self.reason),
+        }
+    }
+
+    pub(crate) fn into_answer(self) -> HealthAnswer {
+        let causes = self.reason.map(|reason| reason.cause().into());
+        HealthAnswer::new(self.into_report()).with_causes(causes)
+    }
+}
+
 pub(crate) fn ready_health(
     mut metrics: Value,
     spawn_error: Option<String>,
     permissions_refused: usize,
     events: Option<crate::events::Health>,
     now: Instant,
-) -> HealthReport {
-    use crate::health_summary::{Unhealthy, health_summary};
+) -> HealthSnapshot {
     let event_error = events
         .as_ref()
         .filter(|h| h.service.reader_error)
@@ -1207,33 +1240,41 @@ pub(crate) fn ready_health(
     if let Some(since_ms) = bus_outage {
         metrics["bus_disconnected_since_ms"] = json!(since_ms);
     }
-    // The person-facing reason follows the same precedence as `detail`.
-    let reason = if spawn_error.is_some() {
-        Some(Unhealthy::WorkerSpawnFailed)
+    // Choose the operator detail and the person-facing reason together.
+    let problem = if let Some(error) = spawn_error {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let x64_on_arm = crate::windows::x64_on_arm();
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let x64_on_arm = false;
+        Some((Unhealthy::WorkerSpawnFailed { x64_on_arm }, error))
     } else if permissions_refused > 0 {
-        Some(Unhealthy::PermissionsRefused(permissions_refused))
-    } else if event_error.is_some() {
-        Some(Unhealthy::EventReaderFailed)
+        Some((
+            Unhealthy::PermissionsRefused(permissions_refused),
+            "scope_attribute_not_permitted".into(),
+        ))
+    } else if let Some(error) = event_error {
+        Some((Unhealthy::EventReaderFailed, error))
     } else {
         events
             .as_ref()
             .and_then(|h| h.service.bus_unreachable_for(now))
-            .map(Unhealthy::BusUnreachable)
+            .map(|duration| {
+                (
+                    Unhealthy::BusUnreachable(duration),
+                    "bus_unreachable".into(),
+                )
+            })
     };
     metrics["events"] = serde_json::to_value(events).unwrap_or(Value::Null);
-    let detail = spawn_error
-        .or_else(|| (permissions_refused > 0).then(|| "scope_attribute_not_permitted".into()))
-        .or(event_error)
-        .or_else(|| bus_outage.map(|_| "bus_unreachable".into()));
-    HealthReport {
-        status: if detail.is_some() {
-            HealthStatus::Degraded
-        } else {
-            HealthStatus::Ok
-        },
+    let (status, reason, detail) = match problem {
+        Some((reason, detail)) => (HealthStatus::Degraded, Some(reason), Some(detail)),
+        None => (HealthStatus::Ok, None, None),
+    };
+    HealthSnapshot {
+        status,
         detail,
         metrics: Some(metrics),
-        summary: health_summary(reason),
+        reason,
     }
 }
 
@@ -1734,6 +1775,62 @@ mod reader_health_tests {
     use super::*;
     use basal_host::transport::{Transport, WireError};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use subc_protocol::session::{HEALTH_CAUSES_MAX_BYTES, ModuleControlResponse};
+
+    async fn assert_health_answer(handler: &BasalHandler, expected: HealthReport, cause: Value) {
+        let answer = handler.health_answer().await;
+        assert_eq!(answer.report(), &expected);
+        assert_eq!(handler.health().await, expected);
+
+        let wire = serde_json::to_vec(&answer).unwrap();
+        let legacy: ModuleControlResponse = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(legacy.health_report(), Some(expected));
+
+        let wire: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(wire["causes"], json!([cause]));
+        assert!(serde_json::to_vec(&wire["causes"]).unwrap().len() <= HEALTH_CAUSES_MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_health_causes_preserve_the_legacy_answer() {
+        let handler = BasalHandler::new(Box::new(|_| unreachable!()), Box::new(|| unreachable!()));
+        for (phase, status, detail, summary, cause) in [
+            (
+                Phase::Starting,
+                HealthStatus::Degraded,
+                "opening the store".into(),
+                "Starting up: opening its store",
+                json!({"code": "starting", "group": "wait"}),
+            ),
+            (
+                Phase::Failed("could not load the store".repeat(200)),
+                HealthStatus::Failing,
+                "could not load the store".repeat(200),
+                "Could not open its store; restarting",
+                json!({"code": "start_failed", "group": "defect"}),
+            ),
+            (
+                Phase::Stopped,
+                HealthStatus::Failing,
+                "basal is stopping".into(),
+                "Shutting down",
+                json!({"code": "stopping", "group": "wait"}),
+            ),
+        ] {
+            *lock(&handler.phase) = phase;
+            assert_health_answer(
+                &handler,
+                HealthReport {
+                    status,
+                    detail: Some(detail),
+                    metrics: None,
+                    summary: Some(summary.into()),
+                },
+                cause,
+            )
+            .await;
+        }
+    }
 
     struct PanickingCredentials(AtomicUsize);
 
@@ -1781,19 +1878,28 @@ mod reader_health_tests {
         let handler = BasalHandler::new(Box::new(|_| unreachable!()), Box::new(|| unreachable!()));
         *lock(&handler.phase) = Phase::Ready(module.clone());
         assert_eq!(handler.health().await.status, HealthStatus::Ok);
+        let healthy = handler.health_answer().await;
+        assert_eq!(healthy.report().status, HealthStatus::Ok);
+        assert!(
+            serde_json::to_value(healthy)
+                .unwrap()
+                .get("causes")
+                .is_none()
+        );
         *lock(&module.event_reader) = Some(crate::events::Reader::start(
             module.rt.clone(),
             transport.clone(),
         ));
         let until = std::time::Instant::now() + Duration::from_secs(5);
-        let report = loop {
-            let report = handler.health().await;
-            if report
+        let answer = loop {
+            let answer = handler.health_answer().await;
+            if answer
+                .report()
                 .detail
                 .as_ref()
                 .is_some_and(|e| e.contains("injected reader credential panic"))
             {
-                break report;
+                break answer;
             }
             assert!(
                 std::time::Instant::now() < until,
@@ -1801,6 +1907,14 @@ mod reader_health_tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
+        assert_eq!(
+            json!(answer.causes()),
+            json!([{"code": "event_reader_retrying", "group": "wait"}])
+        );
+        let legacy: ModuleControlResponse =
+            serde_json::from_value(serde_json::to_value(&answer).unwrap()).unwrap();
+        let (report, _) = answer.into_parts();
+        assert_eq!(legacy.health_report().as_ref(), Some(&report));
         assert_eq!(report.status, HealthStatus::Degraded);
         assert!(report.detail.unwrap().starts_with("reader stopped:"));
         let events = &report.metrics.unwrap()["events"];
@@ -1813,6 +1927,18 @@ mod reader_health_tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        module.fatal.raise("latched store failure");
+        assert_health_answer(
+            &handler,
+            HealthReport {
+                status: HealthStatus::Failing,
+                detail: Some("latched store failure".into()),
+                metrics: None,
+                summary: Some("Store error; restarting to recover".into()),
+            },
+            json!({"code": "restarting_after_error", "group": "defect"}),
+        )
+        .await;
         *lock(&handler.phase) = Phase::Starting;
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();

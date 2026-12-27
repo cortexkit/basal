@@ -3,6 +3,7 @@
 //! in plain words; `structure.rs` decides which facts appear, this file only
 //! says them.
 
+use super::AgentNames;
 use super::structure::{
     Event, Fetch, FlowCardFacts, Key, Mention, Op, ROW_TEXT_MAX_BYTES, Runs, Schedule, Secret,
     SecretSelector, Sink, catalog_event, catalog_module, clean, dynamic_operation,
@@ -50,8 +51,7 @@ pub(super) fn against(version: Option<i64>) -> String {
     }
 }
 
-/// `15m` → `every 15 minutes`, `1h` → `every hour`. An interval in any other
-/// form is shown as written.
+/// Show whole minutes instead of making the reader count seconds. Never round.
 fn interval(raw: &str) -> String {
     let split = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
     let (count, unit) = raw.split_at(split);
@@ -63,6 +63,10 @@ fn interval(raw: &str) -> String {
         _ => return format!("every {raw}"),
     };
     match count.parse::<u64>() {
+        Ok(60) if unit == "second" => "every minute".into(),
+        Ok(n) if unit == "second" && n > 60 && n.is_multiple_of(60) => {
+            format!("every {} minutes", n / 60)
+        }
         Ok(1) => format!("every {unit}"),
         Ok(count) => format!("every {count} {unit}s"),
         Err(_) => format!("every {raw}"),
@@ -477,14 +481,15 @@ pub(super) fn notices(severity: Option<&str>) -> String {
     format!("notices up to {}", severity.unwrap_or("attention"))
 }
 
-pub(super) fn mention(mention: &Mention) -> String {
+pub(super) fn mention(mention: &Mention, names: &AgentNames) -> String {
     format!(
         "{}, by a mention in the room {}",
-        mention.agent, mention.room
+        names.label(&mention.agent),
+        mention.room
     )
 }
 
-pub(super) fn sink(sink: &Sink) -> String {
+pub(super) fn sink(sink: &Sink, names: &AgentNames) -> String {
     match sink.kind.as_deref() {
         Some("notice") => return format!("You, with {}", notices(sink.severity.as_deref())),
         Some("wait") => return RESOLVES_WAITS.into(),
@@ -492,8 +497,13 @@ pub(super) fn sink(sink: &Sink) -> String {
     }
     let target = match (&sink.agent, &sink.room) {
         (Some(agent), _) if agent == SELF_AGENT => "This Fonso".to_owned(),
-        (Some(agent), _) if agent == AUDIENCE_AGENT => "A Fonso in its audience".to_owned(),
-        (Some(agent), _) => agent.clone(),
+        (Some(agent), _) if agent == AUDIENCE_AGENT => {
+            sink.audience_recipient.as_deref().map_or_else(
+                || "A Fonso in its audience".to_owned(),
+                |id| names.label(id),
+            )
+        }
+        (Some(agent), _) => names.label(agent),
         (None, Some(room)) => format!("The room {room}"),
         (None, None) => "Its owner".to_owned(),
     };
@@ -573,6 +583,7 @@ mod sink_words_tests {
         Sink {
             kind: Some("digest".into()),
             agent: Some(agent.into()),
+            audience_recipient: None,
             room: None,
             delivery: Some("wake".into()),
             break_through: false,
@@ -581,12 +592,20 @@ mod sink_words_tests {
     }
 
     #[test]
+    fn seconds_are_only_converted_to_exact_minutes() {
+        assert_eq!(interval("60s"), "every minute");
+        assert_eq!(interval("600s"), "every 10 minutes");
+        assert_eq!(interval("601s"), "every 601 seconds");
+    }
+
+    #[test]
     fn manifest_placeholders_are_said_in_words() {
-        assert_eq!(super::sink(&sink("$self")), "This Fonso, waking it");
+        let names = AgentNames::default();
+        assert_eq!(super::sink(&sink("$self"), &names), "This Fonso, waking it");
         assert_eq!(
-            super::sink(&sink("$audience")),
+            super::sink(&sink("$audience"), &names),
             "A Fonso in its audience, waking it"
         );
-        assert_eq!(super::sink(&sink("ag_1")), "ag_1, waking it");
+        assert_eq!(super::sink(&sink("ag_1"), &names), "ag_1, waking it");
     }
 }

@@ -7,13 +7,17 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use basal_core::schema::{NAMESPACE, program_version};
+use basal_core::schema::{CHAIN, NAMESPACE};
+use basal_module::manifest::MODULE_ID;
 use basal_module::pool::PoolConfig;
+use cortexkit_causes::{Cause, Group};
 use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, PreflightError};
+use cortexkit_doctor::store::NotRead;
 use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use cortexkit_store::StoreError;
+use rusqlite::{Connection, OpenFlags};
 
 const STORE_IN_USE: &str = "Automations' store is in use, so this check skipped it.";
 const STORE_NEWER: &str = "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release.";
@@ -53,6 +57,7 @@ fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
                     path: worker.to_string_lossy().into_owned(),
                 },
             )],
+            vec![Cause::new("worker_missing", Group::NOT_FOUND)],
         )?);
     }
     Ok(findings)
@@ -63,6 +68,7 @@ fn finding(
     severity: Severity,
     summary: &str,
     evidence: impl IntoIterator<Item = (&'static str, EvidenceValue)>,
+    causes: Vec<Cause>,
 ) -> Result<Finding, CheckError> {
     let evidence = evidence
         .into_iter()
@@ -76,7 +82,18 @@ fn finding(
         evidence,
         Fix::none(false),
     )
+    .and_then(|finding| finding.with_causes(causes))
     .map_err(|_| CheckError)
+}
+
+fn store_in_use() -> Result<Finding, CheckError> {
+    finding(
+        "store.in_use",
+        Severity::Info,
+        STORE_IN_USE,
+        [],
+        NotRead::InUse.finding().causes().to_vec(),
+    )
 }
 
 fn present(result: io::Result<Metadata>) -> Result<Option<Metadata>, CheckError> {
@@ -97,10 +114,7 @@ fn store_path() -> Result<Option<PathBuf>, CheckError> {
     }
     // Keep the daemon's layout, but join native components: a Windows
     // verbatim home (\\?\...) does not accept forward-slash separators.
-    let path = home
-        .join("cortexkit")
-        .join(basal_module::manifest::MODULE_ID)
-        .join("store.db");
+    let path = home.join("cortexkit").join(MODULE_ID).join("store.db");
     let path = match fs::canonicalize(path) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -116,7 +130,7 @@ fn store_path() -> Result<Option<PathBuf>, CheckError> {
 fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(), CheckError> {
     let header = header_version(path);
     if in_use(path)? {
-        findings.push(finding("store.in_use", Severity::Info, STORE_IN_USE, [])?);
+        findings.push(store_in_use()?);
         return Ok(());
     }
     // SQLite reserves user_version for clients, but Basal's startup reads the
@@ -124,28 +138,30 @@ fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(
     let _user_version = header.map_err(|_| CheckError)?;
 
     let conn = open_immutable(path).map_err(|_| CheckError)?;
-    let recorded = match recorded_version(&conn) {
-        Ok(recorded) => recorded,
-        Err(rusqlite::Error::SqliteFailure(error, _))
-            if matches!(
-                error.code,
-                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
-            ) =>
-        {
-            None
-        }
+    let outcome = match CHAIN.check(&conn, NAMESPACE) {
+        Ok(outcome) => Some(outcome),
+        // A damaged file is assessed by the full integrity check instead.
+        Err(StoreError::Damaged(_)) => None,
         Err(_) => return Err(CheckError),
     };
-    let program = program_version();
-    if let Some(recorded) = recorded.filter(|v| *v > program) {
+    if let Some(outcome) = outcome
+        && let Some(cause) = outcome.cause(MODULE_ID)
+    {
         findings.push(finding(
             "store.newer_than_program",
             Severity::Error,
             STORE_NEWER,
             [
-                ("store_version", EvidenceValue::Count(recorded.into())),
-                ("program_version", EvidenceValue::Count(program.into())),
+                (
+                    "store_version",
+                    EvidenceValue::Count(outcome.migrated.recorded.into()),
+                ),
+                (
+                    "program_version",
+                    EvidenceValue::Count(outcome.migrated.chain_max.into()),
+                ),
             ],
+            vec![cause],
         )?);
     }
     if mode == Mode::Full {
@@ -156,12 +172,13 @@ fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(
                 Severity::Error,
                 STORE_CORRUPT,
                 [("problems", EvidenceValue::Count(problems))],
+                vec![StoreError::Damaged(String::new()).cause(MODULE_ID)],
             )?);
             return Ok(());
         }
     }
-    // A newer build may write its log differently.
-    if recorded.is_some_and(|v| v <= program) {
+    // A store without a recorded Basal migration has no Basal log to check.
+    if outcome.is_some_and(|outcome| outcome.migrated.recorded != 0 && outcome.can_serve()) {
         check_run_log(path, &conn, findings)?;
     }
     Ok(())
@@ -193,7 +210,7 @@ fn check_run_log(
     // Automations opens its store before its log, and may have started since the
     // first look. A log that is being written can look damaged.
     if in_use(store)? {
-        findings.push(finding("store.in_use", Severity::Info, STORE_IN_USE, [])?);
+        findings.push(store_in_use()?);
         return Ok(());
     }
     let path = |path: &Path| EvidenceValue::Path {
@@ -205,6 +222,7 @@ fn check_run_log(
         Severity::Error,
         RUN_LOG_DAMAGED,
         [("folder", path(&root)), ("file", path(&damage.path))],
+        vec![Cause::new("run_log_damaged", Group::DISK)],
     )?);
     Ok(())
 }
@@ -241,23 +259,6 @@ fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
     )?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(conn)
-}
-
-fn recorded_version(conn: &Connection) -> rusqlite::Result<Option<u32>> {
-    let has_ledger = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema \
-          WHERE type = 'table' AND name = 'cortexkit_schema_version')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !has_ledger {
-        return Ok(None);
-    }
-    conn.query_row(
-        "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace = ?1",
-        [NAMESPACE],
-        |row| row.get(0),
-    )
 }
 
 fn integrity_problems(conn: &Connection) -> u64 {

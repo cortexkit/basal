@@ -1,6 +1,6 @@
 [package]
 name = "basal-worker"
-version = "0.1.1"
+version = "0.1.3"
 description = "ck-basal-worker: the confined QuickJS engine that runs basal flows."
 edition.workspace = true
 license.workspace = true

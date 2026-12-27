@@ -23,7 +23,8 @@ pub struct FlowFacts {
     retirement: Option<String>,
     disabled_by: Option<String>,
     is_copy: bool,
-    /// When a template instance ends; `None` for any other flow.
+    is_instance: bool,
+    /// The deadline of a dated template instance.
     expires_at: Option<i64>,
     persona_off: bool,
     /// The flow's agent is archived or lives on another computer.
@@ -69,6 +70,9 @@ pub fn columns() -> String {
 impl FlowFacts {
     /// Reads [`columns`], the first of which is the row's column `first`.
     pub fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        // The stored end is never NULL. Only a missing instance has no row;
+        // an ongoing instance has a stored end but no deadline.
+        let stored_end = row.get::<_, Option<i64>>(first + 7)?;
         Ok(Self {
             enabled: row.get(first)?,
             approved: row.get(first + 1)?,
@@ -77,7 +81,8 @@ impl FlowFacts {
             retirement: row.get(first + 4)?,
             disabled_by: row.get(first + 5)?,
             is_copy: row.get(first + 6)?,
-            expires_at: row.get(first + 7)?,
+            is_instance: stored_end.is_some(),
+            expires_at: stored_end.and_then(crate::templates::instance_deadline),
             persona_off: row.get(first + 8)?,
             away: row.get(first + 9)?,
         })
@@ -94,7 +99,7 @@ impl FlowFacts {
     }
 
     pub(crate) fn is_instance(&self) -> bool {
-        self.expires_at.is_some()
+        self.is_instance
     }
 
     /// Prefrontal keeps this copy in place, so only it can remove the copy.

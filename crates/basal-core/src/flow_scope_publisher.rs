@@ -257,6 +257,11 @@ impl Runtime {
 }
 
 impl ScopePublisher {
+    #[cfg(test)]
+    pub(crate) fn next_expiry_for_test(&self) -> Option<i64> {
+        self.next_expiry
+    }
+
     /// Makes one full pass. Returns whether to use the long retry interval
     /// before the next one.
     pub fn reconcile(&mut self, rt: &Runtime, transport: &dyn Transport) -> bool {
@@ -737,10 +742,10 @@ fn next_expiry(conn: &Connection, now: i64) -> Result<Option<i64>> {
     Ok(conn.query_row(
         "SELECT MIN(at) FROM (
             SELECT MIN(t.expires_at) AS at FROM template_instances t JOIN flows f USING(flow_id)
-                WHERE f.removed=0 AND t.expires_at>?1
+                WHERE f.removed=0 AND t.expires_at>?1 AND t.expires_at<>?2
             UNION ALL SELECT MIN(expires_at_ms) FROM flow_scope_sessions
                 WHERE ended_at_ms IS NULL AND expires_at_ms>?1)",
-        [now],
+        [now, crate::templates::NO_INSTANCE_END],
         |row| row.get(0),
     )?)
 }

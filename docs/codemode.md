@@ -294,6 +294,11 @@ Wakes from one provider never raise another provider's cap.
 
 ## Errors and refusals
 
+Programs and automation scripts see the provider's error without
+`detail.causes`, which apps use to translate messages. If `causes` was the
+only field, the script sees no `detail`. Use the error code to decide what to
+do. This rule does not change successful replies or a program's own output.
+
 Protocol errors remain protocol Error frames: unserved call modes
 (`call_mode_unsupported`), malformed requests, schema/semantics pin failures and
 admission refusals preserve their existing codes, messages and optional detail.

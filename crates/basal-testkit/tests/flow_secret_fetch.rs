@@ -171,14 +171,14 @@ impl Fixture {
     }
 }
 
-const KEY_GONE: &str = "the key was deleted or replaced, and this version isn't approved for a new one. Install the automation again as a new version and have it approved";
+const KEY_REPLACED: &str = "The saved key was replaced. For an automation you wrote, only a new version can request approval again.";
 
 fn refused(code: &str) -> Value {
     json!({"result":{"error":{"code":code,"class":"permanent"}}})
 }
 
 #[test]
-fn a_deleted_or_replaced_key_is_told_after_the_first_failed_run_and_once_until_it_works_again() {
+fn saved_key_refusals_are_told_after_the_first_failed_run_and_once_until_it_works_again() {
     let mut f = Fixture::with_script(
         [
             refused("credential_replaced"),
@@ -192,7 +192,7 @@ fn a_deleted_or_replaced_key_is_told_after_the_first_failed_run_and_once_until_i
     let run = f.rt.run(&f.run).unwrap();
     assert_eq!(run.state, RunState::Failed, "{run:?}");
     let detail = run.error_detail.unwrap();
-    assert!(detail.contains(KEY_GONE), "{detail}");
+    assert!(detail.contains(KEY_REPLACED), "{detail}");
     let notices = f.owner_notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(notices[0]["kind"], "failing");
@@ -221,14 +221,14 @@ fn a_deleted_or_replaced_key_is_told_after_the_first_failed_run_and_once_until_i
 }
 
 #[test]
-fn a_script_that_catches_a_replaced_key_learns_what_to_do_and_only_the_log_tells_of_it() {
+fn a_script_that_catches_a_replaced_saved_key_learns_what_to_do_and_only_the_log_tells_of_it() {
     let logs = basal_host::test_support::logs::CapturedLogs::all_threads();
     let f = Fixture::new([refused("credential_replaced")]);
     f.activate();
     assert_eq!(
         f.result(),
         json!({
-            "code":"credential_replaced","dataCode":"credential_replaced","message":KEY_GONE
+            "code":"credential_replaced","dataCode":"credential_replaced","message":KEY_REPLACED
         })
     );
     assert_eq!(f.owner_notices(), Vec::<Value>::new());
@@ -237,7 +237,10 @@ fn a_script_that_catches_a_replaced_key_learns_what_to_do_and_only_the_log_tells
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, fields)| fields.contains("a run succeeded although a key"))
+        .filter(|(_, fields)| {
+            fields.contains("a run succeeded although the automation could not use the saved key")
+                && fields.contains("code=credential_replaced;")
+        })
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -250,6 +253,41 @@ fn a_script_that_catches_a_replaced_key_learns_what_to_do_and_only_the_log_tells
     ] {
         assert!(fields.contains(&part), "{fields}");
     }
+}
+
+#[test]
+fn not_found_does_not_imply_the_saved_key_was_deleted_or_replaced() {
+    let logs = basal_host::test_support::logs::CapturedLogs::all_threads();
+    let f = Fixture::new([refused("not_found")]);
+    f.activate();
+    assert_eq!(
+        f.result(),
+        json!({
+            "code":"not_found","dataCode":"not_found",
+            "message":"Could not use the saved key. Check the target, method and permission. For an automation you wrote, only a new version can request approval again."
+        })
+    );
+    assert!(f.owner_notices().is_empty());
+    let run_tag = format!("run_id={};", f.run);
+    let captured = logs.0.lock().unwrap();
+    let warnings: Vec<_> = captured
+        .iter()
+        .filter(|(level, fields)| {
+            *level == tracing::Level::WARN
+                && fields.contains(&run_tag)
+                && fields.contains("code=not_found;")
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let (_, fields) = warnings[0];
+    assert!(
+        fields.contains("a run succeeded although the automation could not use the saved key for a request; check the request and its permission"),
+        "{fields}"
+    );
+    assert!(
+        !fields.contains("deleted") && !fields.contains("replaced"),
+        "{fields}"
+    );
 }
 
 #[test]

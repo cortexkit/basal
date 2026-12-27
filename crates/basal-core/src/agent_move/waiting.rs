@@ -59,6 +59,9 @@ pub struct Reason {
     /// The name of the missing module, as the apps show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<String>,
+    /// Stable module ID, separate from the display label sent in public reasons.
+    #[serde(skip)]
+    pub module_id: Option<String>,
 }
 
 impl Reason {
@@ -67,6 +70,7 @@ impl Reason {
             code: code.to_owned(),
             detail,
             module: None,
+            module_id: None,
         }
     }
 
@@ -216,6 +220,8 @@ struct LastCheck {
     detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    module_id: Option<String>,
     /// The flow's agent was told what waits since this arrival, or isn't told any
     /// more (see [`crate::Runtime::tell_of_arrival`]). Every flow that still waits then
     /// carries this, so it is known until the last of them goes on.
@@ -240,6 +246,23 @@ impl LastCheck {
         )?;
         Ok(())
     }
+}
+
+/// Records the reason without forgetting whether the agent was already told.
+pub(super) fn save_reason(conn: &Connection, flow_id: &str, reason: &Reason) -> Result<()> {
+    let text: Option<String> = conn.query_row(
+        "SELECT last_check FROM agent_move_pending WHERE flow_id=?1",
+        [flow_id],
+        |r| r.get(0),
+    )?;
+    LastCheck {
+        code: Some(reason.code.clone()),
+        detail: reason.detail.clone(),
+        module: reason.module.clone(),
+        module_id: reason.module_id.clone(),
+        told: LastCheck::read(text.as_deref()).told,
+    }
+    .write(conn, flow_id)
 }
 
 /// What Basal can do for a waiting flow.
@@ -365,6 +388,7 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
             code,
             detail: last.detail,
             module: last.module,
+            module_id: last.module_id,
         });
         let (fresh, checking, held): (bool, bool, bool) = (r.get(8)?, r.get(9)?, r.get(10)?);
         // A card says how things stand, also while the engine checks the flow.
@@ -558,6 +582,10 @@ pub(crate) fn unasked(
         .optional()?)
 }
 
+pub(super) fn lifetime_reason(refusal: Refusal) -> Reason {
+    Reason::new(SETTINGS_DONT_FIT, refusal.message)
+}
+
 /// What a refused `flow.instantiate` says about an instance of `package`.
 fn refused(package: &str, refusal: Refusal) -> Option<Reason> {
     let missing = || Reason::new(PACKAGE_MISSING, Some(package.to_owned()));
@@ -573,6 +601,7 @@ fn refused(package: &str, refusal: Refusal) -> Option<Reason> {
         | "version_revoked"
         | "secrets_require_flow_install"
         | "notice_grant_invalid" => missing(),
+        "lifetime_too_long" => lifetime_reason(refusal),
         "param_unknown"
         | "param_missing"
         | "param_out_of_bounds"
@@ -634,18 +663,7 @@ impl crate::Runtime {
     pub fn end_look(&self, moved: &Waiting, reason: &Reason) -> Result<()> {
         self.store().write(|tx| {
             if moved.still(tx)? {
-                let text: Option<String> = tx.query_row(
-                    "SELECT last_check FROM agent_move_pending WHERE flow_id=?1",
-                    [&moved.flow_id],
-                    |r| r.get(0),
-                )?;
-                LastCheck {
-                    code: Some(reason.code.clone()),
-                    detail: reason.detail.clone(),
-                    module: reason.module.clone(),
-                    told: LastCheck::read(text.as_deref()).told,
-                }
-                .write(tx, &moved.flow_id)?;
+                save_reason(tx, &moved.flow_id, reason)?;
             }
             Ok(())
         })

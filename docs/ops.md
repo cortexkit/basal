@@ -226,7 +226,7 @@ Use `flow` with an `action` and the fields for that action only:
 - `disable`: `flow_id`, optional `reason`.
 - `enable`: `flow_id`. Resumes your flow only if you disabled it yourself, not if the operator or runtime disabled it.
 - `list`: optional `flow_ids`. Lists only your flows, with state, approved version and last run.
-- `instantiate`: `template`, `params`, `expires_in`, optional `version` (defaults to the newest approved, not newest registered).
+- `instantiate`: `template`, `params`, optional `version` (defaults to the newest approved, not newest registered). Give `expires_in` for a dated template; omit it to start an `until_stopped` copy without an end or to edit a copy that came with your persona.
 - `end`: `flow_id` of your template instance.
 
 Each action invokes the corresponding management operation below as the agent identified by the daemon's stamp. The operation retains its existing authority checks, including flow ownership. Do not pass `agent_id`, `author`, inline code, or a live dry-run mode. Success is `tool-result/v1`: a model-facing text summary and the complete operation JSON in `structuredContent`. Refusals retain the management operation's or upstream provider's typed code, message and detail.
@@ -245,13 +245,13 @@ An opaque top-level `call_key` deduplicates flow calls durably per carrier, boun
 
 ## flow.instantiate
 
-Creates or extends a bounded [template instance](templates.md) of an approved version, without raising an approval card. Agents act for themselves using their daemon-stamped identity. The attested operator and core must name the target `agent_id`. An explicit version may be held; its runs wait until the hold clears.
+Creates or updates a [template instance](templates.md) of an approved version. If an agent asks to bring back a watch the operator removed, the instance stays paused until the operator chooses Resume. Agents act for themselves. The CortexKit service supplies their identity. When the service verifies the caller as the operator or Agent Coordination, the caller must name the target `agent_id`. If the Catalog status of the requested version is stale, its runs wait until Agent Coordination confirms the status again.
 
 `flow.instantiate` parameters:
 ```json
-{"template":"string","version?":"integer","params":"object","expires_in":"string","agent_id?":"string"}
+{"template":"string","version?":"integer","params":"object","expires_in?":"string","agent_id?":"string"}
 ```
-Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds) and `new`. Same-value calls reuse the id, move its version and extend but never shorten expiry. An instance whose schedule fires once ends no earlier than [7 days after that time](templates.md#flowinstantiate). A shorter `expires_in` isn't refused: `expires_at` in the reply is the real end. `paused: true` is added while the instance is switched off, for example because a person paused it or uninstalled it before: it has its new end, but it runs only once it is switched on again. [Templates](templates.md#refusals) specifies bounds, limits and refusal details.
+Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds or `null` when there is no end) and `new`. Same-value calls reuse the id. A live finite copy keeps its end unless a successful repeat extends it. An instance whose schedule fires once ends no earlier than [7 days after that time](templates.md#flowinstantiate) if the template’s approved maximum lifetime allows it. `paused: true` is added while the instance is switched off. See the [lifetime outcomes](templates.md#flowinstantiate) for bounds, refusals and the Agent Coordination capability required to start a copy without end.
 
 If the template allows one copy per agent and Agent Coordination already keeps one for the calling agent, the call [sets that copy's values](templates.md#values-of-an-ensured-copy) instead of creating an instance. The reply then has `expires_at: null`. The `flow` tool's `list` text shows such a copy's values and says how to change them.
 
@@ -817,6 +817,13 @@ If the flow's named persona pair is off, enabling is refused with
 disable cause. A flow without a named persona is held only when its version
 has bindings and all of them are off.
 
+If an unfired one-shot `remind-at` reminder fell due while paused and the
+instance has not ended, Resume makes it due immediately. It keeps its original
+due time and can start at most one run for that time, even across restarts.
+Future reminders keep their date. Repeating schedules and event triggers do
+not catch up on work missed while paused. Other re-enables, such as a restore
+or routine approval, do not catch up an overdue reminder.
+
 Reply:
 ```json
 {"flow_id":"string","state":"enabled","changed":"boolean"}
@@ -1267,13 +1274,14 @@ count when the alert is enqueued:
 - 3 in all other cases.
 
 A failed run in which the vault refused a declared key with `not_found` or
-`credential_replaced` is told at once, whatever the count: the key was deleted or
-replaced, so every further run fails until a new version is approved. The
-notice's `error_kind` is then the vault's code, not the `script` that the run
-itself ended with. It opens the same episode as any other failure, so the owner
-hears of it once until a run succeeds. A run that succeeds because its script
-caught the refusal gives no notice. Basal logs a warning with the flow, its
-version and the code instead.
+`credential_replaced` is told at once, whatever the count. `not_found` means the
+automation could not use the saved key for that request; check the request and its
+permission. It does not show that the key was deleted or replaced.
+`credential_replaced` means the saved key was replaced. The notice's `error_kind`
+is the vault's code, not the `script` that the run itself ended with. The notice
+opens the same episode as any other failure, so the owner hears of it once until
+a run succeeds. A run that succeeds because its script caught the refusal gives
+no notice. Basal logs a warning with the flow, its version and the code instead.
 
 If the run failed because the script passed on the refusal of one of its calls to
 a module, the notice's `error_kind` is `script:<module>.<code>`, for example
@@ -1904,6 +1912,27 @@ next run may do the same step again. For a run that comes only once it says only
 that the run ends: a run at one set time, and one of a template instance that
 starts on events alone, because it may wait for a single event such as a merge.
 
+A `reenable` card can also ask whether an agent may start an automation like one that
+the person removed. The new copy is held back until then. Its body then has `disabled_reason: "removed_by_person"` with
+`disabled_at_ms`, `agent_id`, `template`, `incarnation`, `params`, `expires_at`
+(`null` if it runs until someone stops it) and `code_hash`, and no limit or window
+fields. Its options are `reenable` ("Resume") and `keep` ("Keep it off", the
+default). `disabled_at_ms` is when the new copy was held back, not when the person
+removed the earlier one, so the card shows no such time. The question names the
+requesting agent (Fonso) and the kind of automation, never the note
+or another setting, because an agent wrote those. The facts show every setting in
+full, then the end, and the note last, with the titles from the manifests of Basal's
+own templates. A setting of another template has only its type and name as its label.
+A card may have 24 facts of 24,576 bytes each instead of 4 of 200, which is enough for
+the longest text setting with every byte escaped. These are Basal's own limits. It
+refuses to send a card with a value that doesn't fit or can't be shown, rather than
+cutting it. Hidden and
+directional characters appear as `\u{…}`. An answer counts only if it repeats the
+card's version and whole context and identifies this card by its id or key.
+Approval resumes only the copy shown. An answer after a change, end, or
+manual Resume cannot start anything. The
+sample requests are in `test-vectors/flow-decision-phone-v1.6-pretag/`.
+
 The decision body remains core's validated v2 body;
 cingulate checks the envelope but stores that body opaquely. Flow decisions
 cannot use `consent.report_execution` under the requester contract, so basal
@@ -2003,7 +2032,7 @@ and its `kv` state isn't kept; the same reply counts each one as
 `"catalog_copy": n`. If the package is uninstalled only between `import` and
 `activate`, basal logs a warning that names the flow. Operator flows with no owner agent never move.
 
-Basal serves the contract (`cortexkit-role-agent-data` 0.4.2, all ten ops) on
+Basal serves the contract (`cortexkit-role-agent-data` 0.5.1) on
 the internal service `agent-data`, declared in the manifest with
 `agent-data/v1` in `capabilities.provides`. Only `reserved:entorhinal` on an
 unscoped route is served; every other caller is refused `caller_forbidden`
@@ -2011,8 +2040,24 @@ before its request is read. `describe` declares ref kind `agent` and one store,
 `basal-flows`, with `sync_class: "agent"`; one ref `{ref_kind: "agent", ref:
 <agent_id>}` covers all of the agent's flows. It also declares `archive: true`
 (basal accepts a release to an archive file) and `formats: {writes: {agent:
-"basal-flows/1"}, reads: ["basal-flows/1"]}`, the same format `prepare`
-names on each item.
+"basal-flows/2"}, reads: ["basal-flows/1", "basal-flows/2"]}`. `prepare`
+names `basal-flows/2` on every item. Update Automations on the receiving
+computer before a move, even if every copy has an end date.
+
+The second format permits `expires_at: null` on an instance without an end
+date. If a move or archive contains one, `agent_data.import` checks that
+Agent Coordination on the receiving computer provides
+`flow-instances-without-end/v1`. If support is missing or cannot be verified,
+the import returns `incompatible_version` before staging the installation.
+
+An instance that still needs its `on_create` run carries `creation_missing`
+in `basal-flows/2`. This positive integer is the original lifetime number
+of the setup run. It cannot exceed the instance's `incarnation`. Otherwise
+the field is absent. The receiving computer keeps the original trigger ID
+even if it must raise the local lifetime number. Restoring the same archive
+again cannot then repeat a setup run that this computer already admitted.
+A paused watch does not start setup until it is resumed. Missing history
+alone is never a reason to run setup again.
 
 - **Source.** `busy` reports `run_active` for a live run or a planned run that
   hasn't started yet, `reconcile_open`
@@ -2030,7 +2075,7 @@ names on each item.
   `prepare` rechecks that and freezes the agent in one store transaction: its flows admit nothing, due schedule times pass
   unplanned (the schedule's `missed` policy settles them if the move is
   aborted), and matching events wait in the flow's backlog. The flows are
-  encoded as a `basal-flows/1` stream (capped at 64 MiB; a larger agent is
+  encoded as a `basal-flows/2` stream (capped at 64 MiB; a larger agent is
   refused `not_exportable`, and so is one whose stream basal can't read back:
   both lift the freeze) and admitted through Engram's session door (the
   `session-door` internal service of the `engram` module, the only path an

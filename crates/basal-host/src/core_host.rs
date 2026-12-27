@@ -17,6 +17,7 @@ pub const FLOW_DIGEST_REPLACE_KEY_V1: &str = "flow-digest-replace-key/v1";
 pub const FLOW_DIGEST_WITHDRAW_V1: &str = "flow-digest-withdraw/v1";
 pub const FLOW_DIGEST_TITLE_V1: &str = "flow-digest-title/v1";
 pub const FLOW_WAIT_RESOLVE_V1: &str = "flow-wait-resolve/v1";
+pub const FLOW_INSTANCES_WITHOUT_END_V1: &str = "flow-instances-without-end/v1";
 pub const FLOW_ROOM_POST_V1: &str = "flow-room-post/v1";
 pub const FLOW_NOTICE_V1: &str = "flow-notice/v1";
 
@@ -121,9 +122,11 @@ pub(crate) fn outcome(result: Result<Value, WireError>) -> Result<Dispatched, Tr
             code,
             message,
             detail,
-        }) => JsonText::new(json!({"code":code,"message":message,"detail":detail}).to_string())
-            .map(|v| Dispatched::Completed(HostOutcome::rejected(v)))
-            .map_err(unreadable),
+        }) => crate::tool_reply::refusal_text(&mut json!({
+            "code":code,"message":message,"detail":detail
+        }))
+        .map(|v| Dispatched::Completed(HostOutcome::rejected(v)))
+        .map_err(unreadable),
         Ok(value) => JsonText::new(value.to_string())
             .map(|v| Dispatched::Completed(HostOutcome::fulfilled(v)))
             .map_err(unreadable),

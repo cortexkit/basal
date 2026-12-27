@@ -12,6 +12,44 @@ use serde_json::{Value, json};
 #[path = "flow_grant_v11_tests.rs"]
 mod v11;
 
+#[test]
+fn recorded_vault_path_rules() {
+    for file in [
+        include_str!("../../../test-vectors/vault-flow-grant-paths-v1/vault-060.json"),
+        include_str!("../../../test-vectors/vault-flow-grant-paths-v1/vault-070.json"),
+    ] {
+        let cases: Vec<Value> = serde_json::from_str(file).unwrap();
+        assert_eq!(cases.len(), 5);
+        let names = ["all", "exact", "child", "narrow", "sibling"];
+        for (case, expected) in cases.iter().zip(names) {
+            assert_eq!(case["case"], expected);
+            let vault = Vault::fleet();
+            let consent = vault.consent();
+            let flow = json!({"flow_id":"release watcher", "version":3,
+                "code_hash":"0a".repeat(32),"install_id":"install-one"});
+            let secret = json!({"name":"mango-key","target":case["target"],"methods":["GET"]});
+            vault.answer(Ok(case["reply"].clone()));
+            let result = consent.prepare_install_statement(&flow, &secret, None);
+            match expected {
+                "all" | "exact" => {
+                    let CarriedApproval::Grant { grant } = result.unwrap().carried else {
+                        panic!("expected a grant for {expected}");
+                    };
+                    assert_eq!(
+                        grant.payload_b64url,
+                        case["reply"]["grant"]["payload_b64url"]
+                    );
+                    assert_eq!(grant.record_b64url, case["reply"]["grant"]["record_b64url"]);
+                }
+                "child" | "narrow" => assert_eq!(refusal(result).0, "secret_statement_mismatch"),
+                "sibling" => assert_eq!(refusal(result).0, "not_found"),
+                _ => unreachable!(),
+            }
+            assert_eq!(vault_requests(&vault)[0]["target"], case["target"]);
+        }
+    }
+}
+
 fn vault_requests(vault: &Vault) -> Vec<Value> {
     vault
         .calls()
@@ -336,6 +374,36 @@ fn each_mismatch_refuses_the_grant() {
         assert_eq!(code, "secret_statement_mismatch", "{label}");
         assert!(message.contains(reason), "{label}: {message}");
     }
+}
+
+#[test]
+fn only_a_named_whole_site_key_accepts_the_vaults_empty_prefix() {
+    let mut secret = json!({"name":"test-key", "methods":["GET"],
+        "target":{"scheme":"https","host":"example.com","path":"/"}});
+    let mut destination = json!({"kind":"agent_api_key","use":{
+        "host":"example.com","location":"authorization_bearer","path_prefix":""}});
+    let check = crate::flow_grant::check_destination;
+    assert_eq!(check(&destination, &secret), Ok(()));
+    for selector in ["provider", "credential"] {
+        let mut other = secret.clone();
+        other[selector] = json!("other");
+        assert!(check(&destination, &other).is_err());
+    }
+    secret["target"]["path"] = json!("/v1");
+    assert!(check(&destination, &secret).is_err());
+    destination["use"]["path_prefix"] = json!("/");
+    assert!(check(&destination, &secret).is_err());
+    secret["target"]["path"] = json!("/");
+    assert_eq!(check(&destination, &secret), Ok(()));
+    for malformed in [Value::Null, json!(false), json!(" "), json!("/v1")] {
+        destination["use"]["path_prefix"] = malformed;
+        assert!(check(&destination, &secret).is_err());
+    }
+    destination["use"]
+        .as_object_mut()
+        .unwrap()
+        .remove("path_prefix");
+    assert!(check(&destination, &secret).is_err());
 }
 
 /// Without its port the row would look like the manifest's target, and the

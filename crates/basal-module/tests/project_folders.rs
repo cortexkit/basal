@@ -6,6 +6,7 @@ use std::path::Path;
 
 use basal_core::RunState;
 use basal_host::transport::WireError;
+use basal_module::caller::Caller;
 use basal_proto::JsonText;
 use common::{Fixture, Options, agent, canonical, events_manifest, fixture};
 use serde_json::{Value, json};
@@ -205,19 +206,41 @@ fn a_project_folder_replaced_by_a_symlink_is_refused_even_with_a_recent_list() {
     std::fs::write(elsewhere.join("report.txt"), "private").unwrap();
     f.catalog.set_project_folders(&[&site]);
     let instance = create(&f, &site.join("report.txt")).unwrap();
+    let preview = || {
+        let reads = f.catalog.project_folder_reads();
+        let reply = f
+            .module
+            .handle(
+                &agent(OWNER),
+                "flow.dry_run",
+                json!({
+                    "flow_id":instance["flow_id"], "trigger":{},
+                }),
+            )
+            .unwrap();
+        assert_eq!(f.catalog.project_folder_reads(), reads + 1);
+        reply["summary"]["runs"][0]["result"].clone()
+    };
+    assert_eq!(preview()["code"], "captured");
     std::fs::remove_dir(&site).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &site).unwrap();
     // Before the minute is over the old list is used; after it, the registered
     // path is read again and now leads to the other folder.
     for key in ["recent list", "new list"] {
         let run = admit(&f, &instance, key);
+        let actual = result(&f, &run);
         assert_eq!(
-            result(&f, &run),
+            actual,
             json!({
                 "code":"denied",
                 "message":"the folder of the setting `path` no longer belongs to a project on this computer",
             }),
             "{key}"
+        );
+        assert_eq!(
+            preview(),
+            actual,
+            "a preview must recheck the same bound path"
         );
         f.clock.advance(MINUTE);
     }
@@ -255,12 +278,43 @@ fn an_unreadable_project_list_refuses_creation_and_dry_run_as_retryable() {
     assert_eq!(instance["new"], true);
     // A dry run reads the list once, for the values and for all its runs.
     let of_copy = json!({"flow_id":instance["flow_id"],"trigger":{}});
-    for params in [of_template, of_copy.clone()] {
+    for params in [of_template.clone(), of_copy.clone()] {
         let reads = f.catalog.project_folder_reads();
         let reply = dry(params).unwrap();
         assert_eq!(f.catalog.project_folder_reads(), reads + 1);
         assert_eq!(reply["summary"]["runs"][0]["result"]["code"], "captured");
     }
+    let reads = f.catalog.project_folder_reads();
+    let stranger = agent("agent_d1e7002e2c9b9f43");
+    for (caller, request, code) in [
+        (&stranger, of_copy.clone(), "not_permitted"),
+        (&stranger, of_template.clone(), "agent_unknown"),
+    ] {
+        let error = f
+            .module
+            .handle(caller, "flow.dry_run", request)
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(f.catalog.project_folder_reads(), reads);
+    }
+    f.catalog
+        .fail_agent_registry(Some(WireError::NeverSent("offline".into())));
+    assert_eq!(
+        dry(of_template).unwrap_err().code,
+        "agent_registry_unavailable"
+    );
+    assert_eq!(f.catalog.project_folder_reads(), reads);
+    // A selected copy trusts its stored owner, not the agent registry.
+    for caller in [agent(OWNER), Caller::Operator] {
+        let reads = f.catalog.project_folder_reads();
+        let reply = f
+            .module
+            .handle(&caller, "flow.dry_run", of_copy.clone())
+            .unwrap();
+        assert_eq!(reply["summary"]["runs"][0]["result"]["code"], "captured");
+        assert_eq!(f.catalog.project_folder_reads(), reads + 1);
+    }
+    f.catalog.fail_agent_registry(None);
     f.catalog.set_project_folders(&[]);
     let reply = dry(of_copy.clone()).unwrap();
     assert_eq!(reply["summary"]["runs"][0]["result"]["code"], "denied");

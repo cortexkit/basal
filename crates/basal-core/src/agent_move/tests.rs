@@ -563,6 +563,61 @@ fn an_older_cut_never_lowers_an_instances_lifetime_or_event_number() {
 }
 
 #[test]
+fn a_moved_creation_marker_names_the_receivers_incarnation_after_its_floor() {
+    let mut conn = migrated();
+    populate(&conn);
+    let flow = "remind-at_0011223344556677";
+    let key = crate::templates::missing_creation_key(flow);
+    conn.execute("INSERT INTO meta(key,value) VALUES(?1,'1')", [&key])
+        .unwrap();
+    let staged = staged_from(&conn, BACK);
+    conn.execute("UPDATE template_instances SET incarnation=3,seq=7", [])
+        .unwrap();
+
+    let t = tx(&mut conn);
+    freeze(&t, AGENT, CUT, 1).unwrap().unwrap();
+    release(&t, AGENT, CUT, "holder-b", 100).unwrap();
+    activate(&t, AGENT, BACK, &staged, 300).unwrap().unwrap();
+    t.commit().unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT incarnation||':'||seq FROM template_instances"
+        ),
+        ["3:7"]
+    );
+    let marker: String = conn
+        .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| r.get(0))
+        .unwrap();
+    assert_eq!(marker, "3");
+
+    let check_export = |source| {
+        let again = staged_from(&conn, CUT);
+        let instance = again.of_kind("instance").next().unwrap();
+        assert_eq!(instance["incarnation"], 3);
+        assert_eq!(instance["creation_missing"], source);
+    };
+    check_export(1);
+    conn.execute(
+        "UPDATE meta SET value='2:1' WHERE key=?1",
+        [crate::templates::creation_source_key(flow)],
+    )
+    .unwrap();
+    check_export(3);
+    for bad in ["3", "3:0", "3:4", "3:not-a-number", "bad:1"] {
+        conn.execute(
+            "UPDATE meta SET value=?1 WHERE key=?2",
+            params![bad, crate::templates::creation_source_key(flow)],
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::templates::creation_source_incarnation(&conn, flow),
+            Err(crate::CoreError::Corrupt(_))
+        ));
+    }
+}
+
+#[test]
 fn a_flow_owned_by_someone_else_here_is_a_collision() {
     let source = migrated();
     populate(&source);

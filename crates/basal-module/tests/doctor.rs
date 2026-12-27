@@ -1,13 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
-use basal_core::schema::{MIGRATIONS, NAMESPACE};
+use basal_core::schema::{NAMESPACE, program_version};
 use basal_core::{Config, CoreError, Durability, NoHooks, Runtime, Store};
 use basal_host::MockCatalog;
 use basal_host::mock::MockHost;
 use basal_testkit::dev_binary;
-use cortexkit_doctor::runner::{self, Options};
+use cortexkit_causes::{Cause, Value};
+use cortexkit_doctor::runner::{self, Crash, Options, RunError};
 use cortexkit_doctor::{
     CheckOutput, EvidenceValue, Finding, FindingId, FixClass, FixResult, Mode, PathCategory,
     Severity,
@@ -66,6 +68,24 @@ fn finding<'a>(output: &'a CheckOutput, id: &str, severity: Severity) -> &'a Fin
     let found = output.findings().iter().find(|f| f.id().as_str() == id);
     let found = found.unwrap_or_else(|| panic!("missing finding {id}"));
     assert_eq!(found.severity(), severity);
+    // Older versions of `ck doctor` display the summary as written.
+    let expected = match id {
+        "store.in_use" => "Automations' store is in use, so this check skipped it.",
+        "store.newer_than_program" => {
+            "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release."
+        }
+        "worker.missing" => {
+            "Automations' worker program is missing. Run `ck setup basal` to put back its current release."
+        }
+        "store.corrupt" => {
+            "Automations' database is damaged. Run `ck module stop basal`, move its data folder somewhere else, then run `ck module start basal`. It starts empty, and your Fonsos set up their automations again."
+        }
+        "run_log.damaged" => {
+            "Automations can't start: its record of unfinished runs is damaged. Run `ck module stop basal`, move the folder `run-log` out of its data folder, then run `ck module start basal`."
+        }
+        _ => panic!("unexpected finding {id}"),
+    };
+    assert_eq!(found.summary(), expected);
     assert!(
         (1..=200).contains(&found.summary().chars().count()),
         "{id} summary"
@@ -75,11 +95,22 @@ fn finding<'a>(output: &'a CheckOutput, id: &str, severity: Severity) -> &'a Fin
     found
 }
 
+fn assert_cause(found: &Finding, expected: Cause) {
+    assert_eq!(found.causes(), &[expected], "{}", found.id().as_str());
+}
+
+fn database_cause(code: &str, group: &str) -> Cause {
+    Cause::new(code, group)
+        .with_module("cortexkit-store")
+        .with_value("module", Value::thing("basal"))
+}
+
 #[test]
 fn doctor_worker_missing() {
     let f = Fixture::new();
     let output = f.check(Mode::Quick);
     let missing = finding(&output, "worker.missing", Severity::Error);
+    assert_cause(missing, Cause::new("worker_missing", "not_found"));
     let file = f.program.file_stem().unwrap().to_string_lossy();
     let expected = f
         .program
@@ -101,9 +132,27 @@ fn doctor_worker_missing() {
 }
 
 #[test]
+fn doctor_legacy_check_omits_causes() {
+    let f = Fixture::new();
+    let output = Command::new(&f.program)
+        .args(["doctor", "check", "--json"])
+        .env("XDG_DATA_HOME", f.data())
+        .env_remove("CORTEXKIT_DOCTOR_READS")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let wire: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(wire["findings"][0].get("causes").is_none());
+    let legacy = CheckOutput::decode(&output.stdout).unwrap();
+    let missing = finding(&legacy, "worker.missing", Severity::Error);
+    assert!(missing.causes().is_empty());
+    assert_eq!(legacy.findings().len(), 1);
+}
+
+#[test]
 fn doctor_store_newer_than_program() {
     let f = Fixture::new();
-    let current = MIGRATIONS.last().unwrap().version;
+    let current = program_version();
     let conn = seed_store(&f.data());
     conn.execute_batch("CREATE TABLE cortexkit_schema_version (namespace TEXT, version INTEGER);")
         .unwrap();
@@ -135,24 +184,64 @@ fn doctor_store_newer_than_program() {
     )
     .unwrap();
     drop(conn);
+    let path = store(&f.data());
+    // Missing table, missing namespace row, and a required version this build doesn't know.
+    for sql in [
+        "",
+        "CREATE TABLE cortexkit_schema_needed (namespace TEXT PRIMARY KEY, version INTEGER NOT NULL);",
+        "INSERT INTO cortexkit_schema_needed SELECT namespace, MAX(version)
+         FROM cortexkit_schema_version WHERE namespace = 'basal_core';",
+    ] {
+        if !sql.is_empty() {
+            Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        }
+        let before = fs::read(&path).unwrap();
+        for mode in [Mode::Quick, Mode::Full] {
+            let output = f.check(mode);
+            let newer = finding(&output, "store.newer_than_program", Severity::Error);
+            assert_cause(newer, database_cause("database_newer", "update"));
+            let evidence: Vec<_> = newer
+                .evidence()
+                .iter()
+                .map(|e| (e.name(), e.value().clone()))
+                .collect();
+            assert_eq!(
+                evidence,
+                [
+                    (
+                        "store_version",
+                        EvidenceValue::Count(u64::from(current + 1))
+                    ),
+                    ("program_version", EvidenceValue::Count(u64::from(current))),
+                ]
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn doctor_unreadable_needed_on_newer_store_fails_check() {
+    let f = Fixture::new();
+    let conn = seed_store(&f.data());
+    conn.execute_batch(
+        "CREATE TABLE cortexkit_schema_version (namespace TEXT, version INTEGER);
+         CREATE TABLE cortexkit_schema_needed (namespace TEXT PRIMARY KEY, version INTEGER NOT NULL);
+         INSERT INTO cortexkit_schema_needed VALUES ('basal_core', 'unknown');",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cortexkit_schema_version VALUES (?1, ?2)",
+        (NAMESPACE, program_version() + 1),
+    )
+    .unwrap();
+    drop(conn);
+    let path = store(&f.data());
+    let before = fs::read(&path).unwrap();
     for mode in [Mode::Quick, Mode::Full] {
-        let output = f.check(mode);
-        let newer = finding(&output, "store.newer_than_program", Severity::Error);
-        let evidence: Vec<_> = newer
-            .evidence()
-            .iter()
-            .map(|e| (e.name(), e.value().clone()))
-            .collect();
-        assert_eq!(
-            evidence,
-            [
-                (
-                    "store_version",
-                    EvidenceValue::Count(u64::from(current + 1))
-                ),
-                ("program_version", EvidenceValue::Count(u64::from(current))),
-            ]
-        );
+        let err = runner::check(&f.program, mode, &f.options()).unwrap_err();
+        assert_eq!(err, RunError::Crashed(Crash::ExitCode(1)));
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 }
 
@@ -169,21 +258,43 @@ fn doctor_store_corrupt_is_full_only() {
     )
     .unwrap();
     drop(conn);
-    assert!(
-        f.check(Mode::Quick)
-            .findings()
-            .iter()
-            .all(|f| !f.id().as_str().starts_with("store."))
-    );
-    let output = f.check(Mode::Full);
-    let corrupt = finding(&output, "store.corrupt", Severity::Error);
-    assert_eq!(corrupt.evidence().len(), 1);
-    assert_eq!(corrupt.evidence()[0].value(), &EvidenceValue::Count(2));
+    for ahead in [false, true] {
+        if ahead {
+            let conn = Connection::open(store(&f.data())).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cortexkit_schema_version (namespace TEXT, version INTEGER);
+                 CREATE TABLE cortexkit_schema_needed (namespace TEXT PRIMARY KEY, version INTEGER NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cortexkit_schema_version VALUES (?1, ?2)",
+                (NAMESPACE, program_version() + 1),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cortexkit_schema_needed VALUES (?1, ?2)",
+                (NAMESPACE, program_version()),
+            )
+            .unwrap();
+        }
+        assert!(
+            f.check(Mode::Quick)
+                .findings()
+                .iter()
+                .all(|f| !f.id().as_str().starts_with("store."))
+        );
+        let output = f.check(Mode::Full);
+        let corrupt = finding(&output, "store.corrupt", Severity::Error);
+        assert_cause(corrupt, database_cause("database_damaged", "disk"));
+        assert_eq!(corrupt.evidence().len(), 1);
+        assert_eq!(corrupt.evidence()[0].value(), &EvidenceValue::Count(2));
+    }
 
     // A malformed database can fail the pragma itself instead of returning rows.
     fs::write(store(&f.data()), [b'x'; 1024]).unwrap();
     let output = f.check(Mode::Full);
     let corrupt = finding(&output, "store.corrupt", Severity::Error);
+    assert_cause(corrupt, database_cause("database_damaged", "disk"));
     assert_eq!(corrupt.evidence().len(), 1);
     assert_eq!(corrupt.evidence()[0].value(), &EvidenceValue::Count(1));
 }
@@ -220,7 +331,11 @@ fn doctor_store_in_use_for_either_sidecar_without_changing_files() {
         let before = files();
         for mode in [Mode::Quick, Mode::Full] {
             let output = f.check(mode);
-            finding(&output, "store.in_use", Severity::Info);
+            let in_use = finding(&output, "store.in_use", Severity::Info);
+            assert_cause(
+                in_use,
+                Cause::new("not_checked_in_use", "wait").with_module("cortexkit-doctor"),
+            );
             let store_findings = output
                 .findings()
                 .iter()
@@ -290,6 +405,7 @@ fn doctor_run_log_damaged() {
     for mode in [Mode::Quick, Mode::Full] {
         let output = f.check(mode);
         let found = finding(&output, "run_log.damaged", Severity::Error);
+        assert_cause(found, Cause::new("run_log_damaged", "disk"));
         let evidence: Vec<_> = found
             .evidence()
             .iter()
@@ -312,6 +428,40 @@ fn doctor_run_log_damaged() {
         );
         assert_eq!(segments(), before);
     }
+
+    let conn = Connection::open(&path).unwrap();
+    let current = program_version();
+    conn.execute(
+        "INSERT INTO cortexkit_schema_version (namespace, version, applied_at_unix) VALUES (?1, ?2, 0)",
+        (NAMESPACE, current + 1),
+    )
+    .unwrap();
+    drop(conn);
+    let store_before = fs::read(&path).unwrap();
+    for mode in [Mode::Quick, Mode::Full] {
+        let found = damage(mode);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id().as_str(), "run_log.damaged");
+        assert_eq!(fs::read(&path).unwrap(), store_before);
+        assert_eq!(segments(), before);
+    }
+
+    let set_needed = |version| {
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = ?2",
+                (version, NAMESPACE),
+            )
+            .unwrap();
+    };
+    set_needed(current + 1);
+    for mode in [Mode::Quick, Mode::Full] {
+        let found = damage(mode);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id().as_str(), "store.newer_than_program");
+    }
+    set_needed(current);
 
     let sidecar = path.with_file_name("store.db-wal");
     fs::write(&sidecar, b"in use").unwrap();

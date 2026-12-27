@@ -9,12 +9,16 @@
 //! prefix a worker replays never contains an outcome whose release order was
 //! not committed: that is the replay barrier, enforced by a CHECK.
 
-use cortexkit_store::Migration;
+use cortexkit_store::{MarkedChain, Migration};
 
 /// The namespace basal's chain is recorded under in the shared version table.
 pub const NAMESPACE: &str = "basal_core";
 
-/// Highest migration version this build can open.
+/// Treat every step through 79 as required. Later steps may
+/// allow older readers only if they can still read and write the new data.
+pub const CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, &[]);
+
+/// Highest migration version this build knows.
 pub fn program_version() -> u32 {
     MIGRATIONS
         .iter()
@@ -553,6 +557,15 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
     },
     Migration {
         version: 78,
+        // Mark support for template instances that run until stopped without
+        // rewriting any rows. Older readers cannot understand instances with
+        // no end date, so this step must remain required.
+        statements: "SELECT 1;",
+    },
+    Migration {
+        version: 79,
+        // Earlier readers do not check whether a restored database is awaiting
+        // review. They could deliver a copied program's result to a new chat.
         statements: "CREATE TABLE restored_programs (run_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;",
     },
 ];

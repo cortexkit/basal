@@ -406,14 +406,19 @@ fn an_unreadable_card_waits_like_a_refused_one() {
         .rt
         .store()
         .write(|tx| {
-            tx.execute(
-                "INSERT INTO flows(flow_id,created_at,state,disabled_by) VALUES('paused',0,'disabled',?1)",
-                [basal_core::install::RUNTIME_ACTOR],
-            )?;
-            tx.execute(
-                "INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at)
-                 VALUES('unreadable','reenable','paused',1,1,'{}','open',0)",
-                [],
+            // Whether the call of an ended run is still in doubt is known without
+            // reading the card, so the card is due and only fails when it is built.
+            tx.execute_batch(
+                r#"INSERT INTO run_snapshots(snapshot_id,flow_id,flow_version,code_hash,script,manifest)
+                     VALUES(1,'flow',1,zeroblob(32),'return 1','{}');
+                   INSERT INTO run_history(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,trigger,
+                     admitted_at,admit_seq,ended_at,state,result_size,call_counts,writes_sent,tokens_charged,
+                     cost_microusd,broken,activation_count,script_started,phase,deadline_exempt,history_lost,commit_seq)
+                     VALUES('run','flow',1,1,'t','schedule','{}',0,1,0,'failed',0,'{}',0,0,0,0,1,1,'done',0,0,1);
+                   INSERT INTO obligations(run_id,position,state,audit_at,detail)
+                     VALUES('run',0,'unknown',0,'{"intent":{"attempts":1}}');
+                   INSERT INTO decision_cards(dedup_key,kind,flow_id,version,run_id,position,call_key,instance,card,state,created_at)
+                     VALUES('unreadable','reconcile','flow',1,'run',0,'call',1,'{}','open',0);"#,
             )?;
             Ok(())
         })

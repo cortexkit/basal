@@ -5,9 +5,8 @@
 //! trigger, its spec, whether it is active, the instant intervals count
 //! from, the next due time and the last due time that fired. The row keeps
 //! no code: a fire runs the flow's approved version at the moment it is
-//! admitted. Every function here takes the caller's transaction, and the
-//! install path calls them in the transactions that approve, disable and
-//! enable the flow.
+//! admitted. The install path updates schedules in the transactions that
+//! approve, disable and enable the flow.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -290,6 +289,50 @@ pub(crate) fn rebind_instance(
     approve_inner(tx, flow, now, config, false, true)
 }
 
+struct ApprovalSchedule<'a> {
+    flow_id: &'a str,
+    compiled: CompiledSchedule,
+    version: i64,
+    spec: String,
+    anchor: Timestamp,
+}
+
+impl<'a> ApprovalSchedule<'a> {
+    fn new(flow: &'a ScheduledFlow, now: Timestamp) -> Result<Self> {
+        let compiled = validate(&flow.spec)
+            .map_err(|e| CoreError::Invalid(format!("{}: {e}", flow.flow_id)))?;
+        let version = version_sql(flow.version)?;
+        let spec = serde_json::to_string(&flow.spec)
+            .map_err(|e| CoreError::Invalid(format!("schedule spec: {e}")))?;
+        Ok(Self {
+            flow_id: &flow.flow_id,
+            compiled,
+            version,
+            spec,
+            anchor: anchor_at(now)?,
+        })
+    }
+
+    fn next_due_after(&self, after: Timestamp) -> Result<Option<i64>> {
+        if let super::When::At { at } = &self.compiled.when
+            && *at == after
+        {
+            return Ok(Some(to_ms(*at)));
+        }
+        Ok(self
+            .compiled
+            .next_due_after(self.anchor, after)
+            .map_err(|e| due_error(self.flow_id, e))?
+            .map(to_ms))
+    }
+}
+
+/// A preview must be schedulable, but only real approvals store the schedule.
+pub(crate) fn check_new_approval(flow: &ScheduledFlow, now: Timestamp) -> Result<()> {
+    ApprovalSchedule::new(flow, now)?.next_due_after(now)?;
+    Ok(())
+}
+
 fn approve_inner(
     tx: &Transaction,
     flow: &ScheduledFlow,
@@ -298,34 +341,18 @@ fn approve_inner(
     monotonic: bool,
     new_values: bool,
 ) -> Result<Approval> {
-    let compiled =
-        validate(&flow.spec).map_err(|e| CoreError::Invalid(format!("{}: {e}", flow.flow_id)))?;
-    let version = version_sql(flow.version)?;
-    let spec = serde_json::to_string(&flow.spec)
-        .map_err(|e| CoreError::Invalid(format!("schedule spec: {e}")))?;
-    let anchor = anchor_at(now)?;
-    let next_due_after = |after: Timestamp| -> Result<Option<i64>> {
-        if let super::When::At { at } = &compiled.when
-            && *at == after
-        {
-            return Ok(Some(to_ms(*at)));
-        }
-        Ok(compiled
-            .next_due_after(anchor, after)
-            .map_err(|e| due_error(&flow.flow_id, e))?
-            .map(to_ms))
-    };
+    let schedule = ApprovalSchedule::new(flow, now)?;
 
     let Some(old) = load(tx, &flow.flow_id)? else {
-        let next_due = next_due_after(now)?;
+        let next_due = schedule.next_due_after(now)?;
         tx.execute(
             "INSERT INTO schedules (flow_id, version, spec, state, anchor_ms, next_due_ms, \
              last_fired_ms, updated_at) VALUES (?1, ?2, ?3, 'active', ?4, ?5, NULL, ?6)",
             params![
                 flow.flow_id,
-                version,
-                spec,
-                to_ms(anchor),
+                schedule.version,
+                schedule.spec,
+                to_ms(schedule.anchor),
                 next_due,
                 to_ms(now)
             ],
@@ -363,15 +390,15 @@ fn approve_inner(
     // between the old version's last fire and now were never its to fire,
     // so the swap itself creates no missed time.
     let counted_from = now;
-    let next_due = next_due_after(counted_from)?;
+    let next_due = schedule.next_due_after(counted_from)?;
     tx.execute(
         "UPDATE schedules SET version = ?2, spec = ?3, anchor_ms = ?4, next_due_ms = ?5, \
          updated_at = ?6 WHERE flow_id = ?1",
         params![
             flow.flow_id,
-            version,
-            spec,
-            to_ms(anchor),
+            schedule.version,
+            schedule.spec,
+            to_ms(schedule.anchor),
             next_due,
             to_ms(now)
         ],
@@ -381,10 +408,9 @@ fn approve_inner(
     })
 }
 
-/// Stops a flow's schedule. Due times passing while it is disabled never
-/// fire, and fires planned but not yet admitted are deleted without individual
-/// `schedule_dropped` records: the flow's disable explains the discarded work.
-/// Disabling fences new work. Returns whether the flow had a schedule.
+/// Stops a flow's schedule and deletes planned but unadmitted fires without
+/// individual `schedule_dropped` records: the disable explains the discarded
+/// work. Disabled schedules do not tick. Returns whether the flow had a schedule.
 pub fn disable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
     disable_at_ms(tx, flow_id, to_ms(now))
 }
@@ -399,10 +425,10 @@ pub(crate) fn disable_at_ms(tx: &Transaction, flow_id: &str, now_ms: i64) -> Res
     Ok(changed > 0)
 }
 
-/// Starts a disabled schedule again. Its next due time is the first after
-/// `now`: the time it spent disabled is not missed time, so nothing catches
-/// up. An interval keeps its original anchor. Returns whether the flow had
-/// a schedule.
+/// Starts a disabled schedule again at its first due time after `now`, without
+/// catching up. An interval keeps its original anchor. Only an authorized
+/// manual Resume can also use [`resume_reminder`]. Returns whether the flow
+/// had a schedule.
 pub fn enable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
     let Some(row) = load(tx, flow_id)? else {
         return Ok(false);
@@ -426,6 +452,59 @@ pub fn enable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
     )?;
     note_start();
     Ok(true)
+}
+
+/// Restores an unfired reminder's original due time after an authorized manual
+/// Resume changed the flow to enabled. An elapsed due time is ready for the
+/// next tick; planning and admission still use the ordinary scheduler path.
+pub(crate) fn resume_reminder(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<()> {
+    let Some(row) = load(tx, flow_id)? else {
+        return Ok(());
+    };
+    if row.state != ScheduleState::Active || row.spec.at.is_none() {
+        return Ok(());
+    }
+    let live_reminder: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM flows f JOIN template_instances t USING(flow_id)
+         WHERE f.flow_id=?1 AND f.package IN ('remind-at','cortexkit--flow-remind-at')
+           AND f.state='enabled' AND f.removed=0 AND t.expires_at>?2 AND t.expiry_notified=0)",
+        params![flow_id, to_ms(now)],
+        |r| r.get(0),
+    )?;
+    if !live_reminder
+        || !crate::serving_install::current(tx, flow_id)?
+            .is_some_and(|install| !install.revoked && u64::from(install.version) == row.version)
+    {
+        return Ok(());
+    }
+    let super::When::At { at } = row.compiled()?.when else {
+        return Ok(());
+    };
+    // Planning alone sets last_fired_ms, even if a subsequent pause deleted the
+    // queued fire. Only an admission (including a failed run) or its tombstone
+    // means this due time was consumed.
+    let trigger = tick::fire_trigger_id(at);
+    let consumed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2)
+             OR EXISTS(SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?3)",
+        params![
+            flow_id,
+            trigger,
+            crate::admission::trigger_key(flow_id, &trigger)
+        ],
+        |r| r.get(0),
+    )?;
+    let next_due = (!consumed).then_some(at);
+    if next_due != row.next_due {
+        tx.execute(
+            "UPDATE schedules SET next_due_ms=?2, updated_at=?3 WHERE flow_id=?1",
+            params![flow_id, next_due.map(to_ms), to_ms(now)],
+        )?;
+    }
+    if !consumed {
+        crate::template_events::enqueue_after_resume(tx, flow_id, to_ms(now))?;
+    }
+    Ok(())
 }
 
 /// Chooses an active schedule's next due time again, as the first after `now`,

@@ -1,4 +1,9 @@
+#[path = "flow_causes/samples.rs"]
+#[allow(dead_code)] // Shared by integration tests and in-crate handler tests.
+mod cause_samples;
 mod common;
+#[path = "flow_causes/phone.rs"]
+mod flow_causes;
 
 use basal_host::{CardDecision, transport::WireError};
 use basal_module::caller::Caller;
@@ -602,7 +607,8 @@ fn phone_details_fields_precedence_history_and_limits() {
     assert_eq!(detail["manifest"], manifest("flow-details", None));
     assert_eq!(
         detail["last_run"],
-        json!({"at_ms":T0+90,"outcome":"failed"})
+        json!({"at_ms":T0+90,"outcome":"failed",
+            "causes":[{"code":"run_failed","group":"other"}]})
     );
     assert_eq!(
         detail["installs"][0],
@@ -655,6 +661,11 @@ fn phone_details_fields_precedence_history_and_limits() {
     assert_eq!(
         disabled["disabled"],
         json!({"by":"operator","reason":"phone pause"})
+    );
+    assert!(disabled.get("causes").is_none());
+    assert_eq!(
+        disabled["runs"][0]["causes"],
+        json!([{"code":"flow_needs_reconcile","group":"other"}])
     );
     op(&f, "flow.uninstall", json!({"flow_id":"flow-details"}));
     assert!(ids(&op(&f, "flow.overview", json!({}))).is_empty());
@@ -720,6 +731,20 @@ fn phone_pending_titles_and_all_install_decisions_are_truthful() {
     assert_eq!(pending["version"], 6);
     assert_eq!(pending["owner"], Value::Null);
     assert_eq!(pending["manifest"]["version"], 6);
+    assert!(pending.get("causes").is_none());
+    f.module.rt.store().write(|tx| {
+        tx.execute("UPDATE install_cards SET sending=0,send_result='filed' WHERE card_id='synthetic-6'", [])?;
+        Ok(())
+    }).unwrap();
+    let filed = op(&f, "flow.details", json!({"flow_id":"flow-history"}));
+    assert_eq!(
+        filed["causes"],
+        json!([{"code":"waiting_for_card","group":"wait"}])
+    );
+    let mut legacy = filed.clone();
+    cause_samples::legacy_details(&mut legacy);
+    assert_eq!(legacy, pending);
+    cause_samples::pin("phone-card.json", &filed);
     f.module.rt.store().write(|tx| {
         tx.execute("UPDATE installs SET manifest=json_remove(manifest,'$.title') WHERE flow_id='flow-history'",[])?;
         Ok(())
@@ -1909,7 +1934,11 @@ fn persona_vectors() -> BTreeMap<String, Value> {
         for view in [row, &detail] {
             assert_eq!(view["state"], "disabled");
             assert_eq!(view["persona"], expected);
-            assert_eq!(view["disabled"], json!({"by":by,"reason":reason}));
+            let mut disabled = json!({"by":by,"reason":reason});
+            if by == "persona" {
+                disabled["causes"] = json!([{"code":"persona_off","group":"settings"}]);
+            }
+            assert_eq!(view["disabled"], disabled);
         }
         values.insert(sample.into(), detail);
     }
@@ -2009,6 +2038,115 @@ fn module_managed_views() -> (Value, Value) {
 }
 
 const COPY_AT: &str = "2026-05-01T00:30:00Z";
+
+#[test]
+fn phone_resume_admits_an_overdue_reminder_on_the_next_tick() {
+    let f = setup("phone-resume-overdue-reminder");
+    let mut m = managed_copy_manifest("remind-at", "Send a reminder");
+    m["trigger"] = json!({"schedule":{"at":"$params.at","missed":"once"}});
+    m["params"] = json!({"at":{"type":"timestamp","max_ahead":"1d"}});
+    m["template"] = json!({"max_per_agent":4,"max_lifetime":"1h","fire_is_due":true});
+    register_copy_package(&f, &Caller::Core, &m, None);
+    let copy = own_copy(&f, &m, json!({"at":COPY_AT}));
+    let flow_id = copy["flow_id"].as_str().unwrap();
+    let params = json!({"flow_id":flow_id});
+    let app = |method: &str| {
+        f.module
+            .handle(&Caller::OperatorApp, method, params.clone())
+            .unwrap()
+    };
+    let scheduler = f.module.rt.scheduler().unwrap();
+    let next_fire = || {
+        f.module
+            .handle(&Caller::Core, "flow.instance.live", json!({}))
+            .unwrap()["instances"][0]["next_fire_at_ms"]
+            .clone()
+    };
+    assert_eq!(app("flow.disable")["changed"], true);
+    let due: jiff::Timestamp = COPY_AT.parse().unwrap();
+    let resumed_at = due.as_millisecond() + 10 * 60_000;
+    f.clock.set(resumed_at);
+    assert!(scheduler.tick().unwrap().planned.is_empty());
+    let before = app("flow.details");
+    assert_eq!(before["state"], "disabled");
+    assert_eq!(before["allowed_actions"], json!(["resume", "uninstall"]));
+    assert_eq!(before["runs"], json!([]));
+    assert_eq!(next_fire(), Value::Null);
+
+    let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let listener = woken.clone();
+    use std::sync::atomic::Ordering;
+    f.module.rt.on_work(std::sync::Arc::new(move || {
+        listener.store(true, Ordering::SeqCst);
+    }));
+    let resume = app("flow.enable");
+    assert_eq!(
+        resume,
+        json!({"flow_id":flow_id,"state":"enabled","changed":true})
+    );
+    assert!(woken.load(Ordering::SeqCst));
+    assert_eq!(next_fire(), due.as_millisecond());
+    let report = scheduler.tick().unwrap();
+    assert_eq!(
+        report.new_runs().len(),
+        1,
+        "Resume must make the reminder due"
+    );
+    assert_eq!(report.admitted[0].trigger_id, format!("schedule:{COPY_AT}"));
+    assert!(scheduler.tick().unwrap().admitted.is_empty());
+    assert_eq!(next_fire(), Value::Null);
+    let after = app("flow.details");
+    assert_eq!(after["state"], "enabled");
+    assert_eq!(after["allowed_actions"], json!(["pause", "uninstall"]));
+    assert_eq!(after["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(after["runs"][0]["trigger"], "schedule");
+    assert_eq!(after["runs"][0]["admitted_at_ms"], resumed_at);
+
+    let exchange = |method, result| json!({"request":{"method":method,"params":params},"response":{"result":result}});
+    let scenario = json!({
+        "before":exchange("flow.details", before),
+        "resume":exchange("flow.enable", resume),
+        "after":exchange("flow.details", after),
+    });
+    check_overdue_resume_vector(&scenario);
+}
+
+fn check_overdue_resume_vector(scenario: &Value) {
+    const FILE: &str = "overdue-reminder.json";
+    if let Some(record) = std::env::var_os("BASAL_RECORD_OVERDUE_RESUME_VECTOR") {
+        let dir = std::path::PathBuf::from(record);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(FILE),
+            serde_json::to_string_pretty(scenario).unwrap() + "\n",
+        )
+        .unwrap();
+        return;
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/flows-resume-overdue-v1-pretag")
+        .join(FILE);
+    let recorded: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(scenario["resume"], recorded["resume"]);
+    for step in ["before", "after"] {
+        assert_eq!(
+            scenario[step]["request"], recorded[step]["request"],
+            "{step}"
+        );
+        let actual = &scenario[step]["response"]["result"];
+        let sample = &recorded[step]["response"]["result"];
+        for field in ["flow_id", "state", "allowed_actions", "when"] {
+            assert_eq!(actual[field], sample[field], "{step}.{field}");
+        }
+    }
+    assert_eq!(recorded["before"]["response"]["result"]["runs"], json!([]));
+    let actual = &scenario["after"]["response"]["result"]["runs"];
+    let sample = &recorded["after"]["response"]["result"]["runs"];
+    assert_eq!(sample.as_array().unwrap().len(), 1);
+    for field in ["trigger", "admitted_at_ms"] {
+        assert_eq!(actual[0][field], sample[0][field], "{field}");
+    }
+}
 
 fn remind_at_views() -> (Value, Value) {
     let f = setup("phone-managed-remind-at");
@@ -2971,7 +3109,8 @@ fn vectors() -> BTreeMap<String, Value> {
 
 #[test]
 fn phone_vectors_match_real_dispatch_and_sha256sums() {
-    let values = vectors();
+    let mut values = vectors();
+    cause_samples::pin_phone_changes("phone.json", &mut values);
     let files: BTreeMap<_, _> = values
         .into_iter()
         .map(|(name, value)| (name, serde_json::to_string_pretty(&value).unwrap() + "\n"))
@@ -3115,13 +3254,15 @@ fn expired_view() -> Value {
 fn phone_moved_and_expired_vectors_match_real_dispatch() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/flows-phone-v1-moved");
-    let mut files = [
+    let mut values = BTreeMap::from([
         ("overview-expired.json", expired_view()),
         ("overview-moved.json", moved_view()),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name, serde_json::to_string_pretty(&value).unwrap() + "\n"))
-    .collect::<Vec<_>>();
+    ]);
+    cause_samples::pin_phone_changes("phone-moved.json", &mut values);
+    let mut files = values
+        .into_iter()
+        .map(|(name, value)| (name, serde_json::to_string_pretty(&value).unwrap() + "\n"))
+        .collect::<Vec<_>>();
     let sums = files
         .iter()
         .map(|(name, text)| format!("{:x}  {name}\n", Sha256::digest(text)))

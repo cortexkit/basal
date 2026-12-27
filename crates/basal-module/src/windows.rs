@@ -17,6 +17,20 @@ use basal_proto::{CODEMODE_JOB_COMMIT_BYTES, FLOW_JOB_COMMIT_BYTES};
 
 use crate::process::SpawnError;
 
+/// An emulated shell can report AMD64 in the environment. Ask Windows about
+/// the machine itself. The emulator needs dynamic code, which workers forbid.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn x64_on_arm() -> bool {
+    use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+
+    let mut process = 0;
+    let mut native = 0;
+    // SAFETY: the pseudo-handle is ours and both output pointers are writable.
+    let ok = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) };
+    ok != 0 && native == IMAGE_FILE_MACHINE_ARM64
+}
+
 /// A Windows worker must report every startup check, not just its token kind.
 pub(crate) fn accepts_report(
     lpac: bool,
@@ -89,6 +103,37 @@ pub(crate) fn terminate_self() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x64_worker_failure_names_the_native_installation_on_arm() {
+        let answer = crate::serve::ready_health(
+            serde_json::json!({}),
+            Some("worker spawn failed".into()),
+            0,
+            None,
+            std::time::Instant::now(),
+        )
+        .into_answer();
+        let summary = answer.report().summary.as_deref().unwrap();
+        let emulated = x64_on_arm();
+        assert_eq!(summary.contains("Install the Arm64 version"), emulated);
+        let causes = answer.causes().unwrap();
+        assert_eq!(causes.len(), 1);
+        assert_eq!(
+            causes.first().code,
+            if emulated {
+                "worker_needs_native_program"
+            } else {
+                "worker_start_failed"
+            }
+        );
+        match std::env::var("RUNNER_ARCH").as_deref() {
+            Ok("ARM64") => assert!(x64_on_arm(), "{summary}"),
+            Ok("X64") => assert!(!x64_on_arm(), "{summary}"),
+            _ => {}
+        }
+    }
 
     #[test]
     fn fault_statuses_count_and_the_refusal_and_kill_codes_do_not() {

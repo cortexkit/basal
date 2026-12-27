@@ -1,0 +1,210 @@
+{
+  "after": {
+    "request": {
+      "method": "flow.details",
+      "params": {
+        "flow_id": "remind-at_06b2bde9b081749c"
+      }
+    },
+    "response": {
+      "result": {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
+        "audience": {
+          "id": "agent_phone_owner",
+          "kind": "agent"
+        },
+        "disabled": null,
+        "expires_at_ms": 1777597200000,
+        "flow_id": "remind-at_06b2bde9b081749c",
+        "installs": [],
+        "last_run": null,
+        "made_by": {
+          "agent_id": "agent_phone_owner",
+          "kind": "agent"
+        },
+        "manifest": {
+          "audience": {
+            "id": "$self",
+            "kind": "agent"
+          },
+          "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+          "id": "remind-at",
+          "ops": [
+            {
+              "module": "mock",
+              "op": "echo"
+            },
+            {
+              "module": "mock",
+              "op": "send"
+            }
+          ],
+          "params": {
+            "at": {
+              "max_ahead": "1d",
+              "type": "timestamp"
+            }
+          },
+          "purpose": "A test flow.",
+          "sinks": [
+            {
+              "agent": "$audience",
+              "digest_max": "piggyback"
+            }
+          ],
+          "template": {
+            "fire_is_due": true,
+            "max_lifetime": "1h",
+            "max_per_agent": 4
+          },
+          "title": "Send a reminder",
+          "trigger": {
+            "schedule": {
+              "at": "$params.at",
+              "missed": "once"
+            }
+          },
+          "version": 1
+        },
+        "owner": "agent_phone_owner",
+        "params": {
+          "at": "2026-05-01T00:30:00Z"
+        },
+        "purpose": "A test flow.",
+        "runs": [
+          {
+            "admitted_at_ms": 1777596000000,
+            "ended_at_ms": null,
+            "error": null,
+            "error_kind": null,
+            "outcome": "pending",
+            "run_id": "run-d091439ebeca52c7-2-45228cab30026025",
+            "trigger": "schedule"
+          }
+        ],
+        "state": "enabled",
+        "template": "remind-at",
+        "title": "Send a reminder",
+        "trigger": "at 2026-05-01 00:30:00 UTC",
+        "version": 1,
+        "when": {
+          "repeats": false,
+          "schedule": {
+            "at": "2026-05-01T00:30:00Z"
+          }
+        }
+      }
+    }
+  },
+  "before": {
+    "request": {
+      "method": "flow.details",
+      "params": {
+        "flow_id": "remind-at_06b2bde9b081749c"
+      }
+    },
+    "response": {
+      "result": {
+        "allowed_actions": [
+          "resume",
+          "uninstall"
+        ],
+        "audience": {
+          "id": "agent_phone_owner",
+          "kind": "agent"
+        },
+        "disabled": {
+          "by": "operator",
+          "reason": "disabled by request"
+        },
+        "expires_at_ms": 1777597200000,
+        "flow_id": "remind-at_06b2bde9b081749c",
+        "installs": [],
+        "last_run": null,
+        "made_by": {
+          "agent_id": "agent_phone_owner",
+          "kind": "agent"
+        },
+        "manifest": {
+          "audience": {
+            "id": "$self",
+            "kind": "agent"
+          },
+          "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+          "id": "remind-at",
+          "ops": [
+            {
+              "module": "mock",
+              "op": "echo"
+            },
+            {
+              "module": "mock",
+              "op": "send"
+            }
+          ],
+          "params": {
+            "at": {
+              "max_ahead": "1d",
+              "type": "timestamp"
+            }
+          },
+          "purpose": "A test flow.",
+          "sinks": [
+            {
+              "agent": "$audience",
+              "digest_max": "piggyback"
+            }
+          ],
+          "template": {
+            "fire_is_due": true,
+            "max_lifetime": "1h",
+            "max_per_agent": 4
+          },
+          "title": "Send a reminder",
+          "trigger": {
+            "schedule": {
+              "at": "$params.at",
+              "missed": "once"
+            }
+          },
+          "version": 1
+        },
+        "owner": "agent_phone_owner",
+        "params": {
+          "at": "2026-05-01T00:30:00Z"
+        },
+        "purpose": "A test flow.",
+        "runs": [],
+        "state": "disabled",
+        "template": "remind-at",
+        "title": "Send a reminder",
+        "trigger": "at 2026-05-01 00:30:00 UTC",
+        "version": 1,
+        "when": {
+          "repeats": false,
+          "schedule": {
+            "at": "2026-05-01T00:30:00Z"
+          }
+        }
+      }
+    }
+  },
+  "resume": {
+    "request": {
+      "method": "flow.enable",
+      "params": {
+        "flow_id": "remind-at_06b2bde9b081749c"
+      }
+    },
+    "response": {
+      "result": {
+        "changed": true,
+        "flow_id": "remind-at_06b2bde9b081749c",
+        "state": "enabled"
+      }
+    }
+  }
+}

@@ -3,7 +3,7 @@
 //! This view shares its extracted grants with the structured card.
 
 use super::structure::{Event, Fetch, FlowCardFacts};
-use super::{fact_text, words};
+use super::{AgentNames, fact_text, words};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -111,10 +111,10 @@ fn read_lines(
             lines.insert(words::fetch(&fetch));
         }
     }
-    if let Some(boards) = fact_text::board_reads(manifest) {
+    if let Some(boards) = fact_text::board_reads(manifest, &AgentNames::default()) {
         lines.insert(boards);
     }
-    if let Some(facts) = fact_text::facts_access(manifest.get("facts")) {
+    if let Some(facts) = fact_text::facts_access(manifest.get("facts"), &AgentNames::default()) {
         lines.insert(facts);
     }
     or_nothing(lines.into_iter().collect(), legacy_nothing)
@@ -131,10 +131,10 @@ fn change_lines(
     lines.extend(facts.file_writes.iter().map(|root| words::file(root)));
     lines.extend(facts.git_writes.iter().map(|root| words::git(root)));
     lines.extend(facts.web_changes.iter().map(words::web_change));
-    if let Some(boards) = fact_text::board(manifest.get("board")) {
+    if let Some(boards) = fact_text::board(manifest.get("board"), &AgentNames::default()) {
         lines.insert(format!("Board writes: {boards}"));
     }
-    if let Some(agents) = fact_text::agents(manifest.get("status")) {
+    if let Some(agents) = fact_text::agents(manifest.get("status"), &AgentNames::default()) {
         lines.insert(format!("Status for {agents}"));
     }
     let sinks = manifest["sinks"].as_array().into_iter().flatten();
@@ -213,7 +213,7 @@ fn extras(facts: &FlowCardFacts, manifest: &Value, catalog: &[Value]) -> Vec<Ext
             words::operation_lines(facts, catalog, &facts.undeclared).join("; "),
         ));
     }
-    if let Some(claims) = fact_text::claims(manifest.get("claims")) {
+    if let Some(claims) = fact_text::claims(manifest.get("claims"), &AgentNames::default()) {
         extra.push(extra_row("Can claim", claims));
     }
     if let Some(providers) = manifest["private_content_providers"].as_array() {
@@ -342,7 +342,7 @@ mod tests {
         use super::super::{Presentation, structure};
 
         let mut card = Presentation::default();
-        structure::attach(&mut card, manifest, "", false, None, None, catalog);
+        structure::attach(&mut card, manifest, "", false, None, catalog, None);
         card.capabilities
             .unwrap()
             .rows

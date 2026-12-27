@@ -1,4 +1,5 @@
 use super::*;
+use crate::cause_samples;
 
 const VECTORS: &str = "flows-phone-v1-key-wait-pretag";
 const CONNECT_VECTORS: &str = "flows-phone-v1-connect-needed-pretag";
@@ -415,6 +416,8 @@ fn catalog_fleet_key_wait_phone_vectors() {
             assert_eq!(count(&f.module, "flows"), i64::from(update));
             if update {
                 assert_eq!(row["update_pending"]["waiting_on"], "keys");
+                assert!(row.get("causes").is_none());
+                assert!(row["update_pending"].get("causes").is_none());
                 let details = view(&f, "flow.details", json!({"flow_id":flow}));
                 assert_eq!(
                     details["response"]["result"]["update_pending"]["waiting_on"],
@@ -425,6 +428,7 @@ fn catalog_fleet_key_wait_phone_vectors() {
                 }
             } else {
                 assert_eq!(row["waiting_on"], "keys");
+                assert_eq!(row["causes"][0]["code"], "waiting_for_key");
                 assert_no_projected_actions(&f, flow);
             }
             if outcome == "ended" {
@@ -450,6 +454,7 @@ fn catalog_fleet_key_wait_phone_vectors() {
             assert!(row.get("update_pending").is_none());
             if !update {
                 assert!(!row["managed_by"].is_null());
+                assert_eq!(row["causes"][0]["code"], "key_not_granted");
             }
             assert_eq!(row["projected"].as_bool(), (!update).then_some(true));
             if update {
@@ -484,6 +489,7 @@ fn catalog_fleet_key_wait_phone_vectors() {
         legacy.into(),
         std::fs::read_to_string(dir.join(legacy)).unwrap(),
     );
+    cause_samples::legacy_catalog_exchanges(&mut vectors.0, "catalog-keys.json");
     vectors.check_in(VECTORS, "BASAL_RECORD_KEY_WAIT_PHONE_VECTORS");
 }
 
@@ -723,5 +729,6 @@ fn catalog_fleet_connect_needed_phone_vectors() {
             *exchange = exchange.replace(&actual, &sample);
         }
     }
+    cause_samples::legacy_catalog_exchanges(&mut vectors.0, "catalog-connect.json");
     vectors.check_in(CONNECT_VECTORS, "BASAL_RECORD_CONNECT_NEEDED_PHONE_VECTORS");
 }

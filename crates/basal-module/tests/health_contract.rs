@@ -295,5 +295,7 @@ fn health_and_list_show_grant_loss_and_retirement_evidence() {
         .handle(&Caller::Operator, "flow.enable", json!({"flow_id":flow}))
         .unwrap_err();
     assert_eq!(refused.code, "agent_retired");
-    assert_eq!(refused.detail, Some(retirement));
+    let mut expected = retirement;
+    expected["causes"] = json!([{"code":"agent_retired","group":"not_found","started":"no"}]);
+    assert_eq!(refused.detail, Some(expected));
 }

@@ -4568,6 +4568,27 @@ fn onward_content_results_map_structured_text_and_errors_and_reject_malformed_he
 }
 
 #[test]
+fn translation_data_does_not_crowd_out_a_refusals_retry_hint() {
+    let f = Fixture::new();
+    f.standard();
+    f.issue(0, "read", json!({}));
+    f.attempt()
+        .reply
+        .send(Err(WireError::RefusedDetails {
+            code: "rate_limited".into(),
+            message: "wait".into(),
+            detail: json!({"retry_after_ms":250,"causes":["x".repeat(MAX_VALUE_BYTES)]}),
+        }))
+        .unwrap();
+    let delivered = f.delivery();
+    assert_eq!(delivered.settlement, Settlement::Rejected);
+    let error: Value = serde_json::from_str(delivered.value.as_str()).unwrap();
+    assert_eq!(error["detail"], json!({"retry_after_ms":250}));
+    f.finish("null");
+    assert_eq!(f.terminal()["status"], "completed");
+}
+
+#[test]
 fn a_refusal_larger_than_one_mib_only_rejects_its_call() {
     let large = "x".repeat(MAX_VALUE_BYTES);
     for (tool_result, message) in [

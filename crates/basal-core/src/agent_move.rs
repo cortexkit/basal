@@ -8,7 +8,7 @@
 //!
 //! - **Source.** `prepare` freezes the agent ([`freeze`]): its flows admit
 //!   nothing, schedule fires wait and events wait in the backlog. The flows
-//!   are encoded ([`encode`]) into a `basal-flows/1` stream (see [`stream`]),
+//!   are encoded ([`encode`]) into a `basal-flows/2` stream (see [`stream`]),
 //!   which the module ships through Engram's door. `abort` lifts the freeze
 //!   ([`lift`]); `release` turns it into a tombstone ([`release`]), or, when
 //!   the agent goes to an archive file, into an archive hold that keeps the
@@ -43,6 +43,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::standing::{self, UNKNOWN_HASH};
 use crate::{CoreError, Result, catalog_use, packages::catalog_copies, schedule::SchedulerConfig};
 pub use stream::{DecodeError, FORMAT, STREAM_CAP, Staged};
 
@@ -61,11 +62,6 @@ const REPLACED_REASON: &str = "replaced_by_move";
 /// keeps that when it stops the flow itself, because the agent can start the
 /// same template here again, and the person's stop then still holds.
 const STOPPED_BY_PERSON: &str = "(state='disabled' AND COALESCE(disabled_by,'') LIKE 'operator:%')";
-
-/// What `agent_move_pending.code_hash` holds for a template instance whose
-/// sender named no code hash. Earlier builds sent none for a template from the
-/// catalog, because they looked only among registered packages.
-const UNKNOWN_HASH: [u8; 32] = [0; 32];
 
 /// A SQL condition: the agent of the flow `flow` is held, by a row of
 /// `agent_move_holds` that `which` accepts. `flow` is SQL for a flow id, and
@@ -770,7 +766,7 @@ pub fn lift_with_schedule(
     Ok(())
 }
 
-/// Encodes the agent's live flows as a `basal-flows/1` stream for
+/// Encodes the agent's live flows as a `basal-flows/2` stream for
 /// `cut_id`. `Err(Ok(message))` means the agent's flows can't be carried
 /// (too large); `Err(Err(error))` is a store failure.
 pub fn encode(
@@ -968,38 +964,17 @@ pub fn encode(
 /// Readers have always accepted a snapshot that no run names, while a new
 /// member on the instance's record would make an older one refuse the stream.
 fn withdrawn_version(conn: &Connection, flow_id: &str) -> Result<Option<Map<String, Value>>> {
-    let instance: Option<(Option<String>, i64)> = conn
-        .query_row(
-            "SELECT f.package,t.current_version FROM template_instances t JOIN flows f USING(flow_id)
-             WHERE t.flow_id=?1 AND f.approved_version IS NULL AND t.current_version IS NOT NULL",
-            [flow_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((package, version)) = instance else {
-        return Ok(None);
-    };
-    let code: Option<(String, String)> = conn
-        .query_row(
-            "SELECT script,manifest FROM package_versions WHERE package=?1 AND version=?2
-             UNION ALL SELECT script,manifest FROM catalog_installs WHERE package=?1 AND version=?2
-             UNION ALL SELECT script,manifest FROM run_snapshots WHERE flow_id=?3 AND flow_version=?2
-             LIMIT 1",
-            params![package, version, flow_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    Ok(code.map(|(script, manifest)| {
+    Ok(standing::withdrawn_code(conn, flow_id)?.map(|code| {
         // The approval may be gone because the stored hash didn't match this
         // script and manifest. Readers check that it does, so take it from them.
-        let hash = stream::hex(&crate::ids::code_hash(&script, &manifest));
+        let hash = stream::hex(&crate::ids::code_hash(&code.script, &code.manifest));
         Map::from_iter([
             ("kind".to_owned(), json!("snapshot")),
             ("flow_id".to_owned(), json!(flow_id)),
-            ("flow_version".to_owned(), json!(version)),
+            ("flow_version".to_owned(), json!(code.version)),
             ("code_hash".to_owned(), json!(hash)),
-            ("script".to_owned(), json!(script)),
-            ("manifest".to_owned(), json!(manifest)),
+            ("script".to_owned(), json!(code.script)),
+            ("manifest".to_owned(), json!(code.manifest)),
         ])
     }))
 }
@@ -1045,15 +1020,7 @@ fn write_flow_frames(
         "FROM schedules WHERE flow_id=?1",
         &[&id],
     )?;
-    let package_hash: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT p.code_hash FROM flows f JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version WHERE f.flow_id=?1
-                 UNION ALL
-                 SELECT i.code_hash FROM flows f JOIN catalog_installs i ON i.package=f.package AND i.version=f.approved_version WHERE f.flow_id=?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
+    let package_hash = standing::stored_package_hash(conn, id)?;
     flow.insert("kind".into(), json!("flow"));
     if flow.get("params").is_some_and(Value::is_null) {
         flow.remove("params");
@@ -1131,6 +1098,10 @@ fn write_flow_frames(
         &[&id],
     )? {
         instance.insert("kind".into(), json!("instance"));
+        if crate::templates::creation_missing(conn, id)? {
+            let source = crate::templates::creation_source_incarnation(conn, id)?;
+            instance.insert("creation_missing".into(), json!(source));
+        }
         if let Err(message) = writer.frame(&Value::Object(instance)) {
             return Ok(Err(message));
         }
@@ -1385,10 +1356,13 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
         [flow_id],
     )?;
     tx.execute("DELETE FROM template_instances WHERE flow_id=?1", [flow_id])?;
-    // The incoming copy can bring the same lifetime with its creation run done.
+    // The incoming instance supplies its own evidence that its creation run is missing.
     tx.execute(
-        "DELETE FROM meta WHERE key=?1",
-        [crate::templates::missing_creation_key(flow_id)],
+        "DELETE FROM meta WHERE key IN (?1,?2)",
+        params![
+            crate::templates::missing_creation_key(flow_id),
+            crate::templates::creation_source_key(flow_id),
+        ],
     )?;
     tx.execute(
         "DELETE FROM instance_revocations WHERE flow_id=?1",
@@ -1852,7 +1826,12 @@ fn write_staged(
             {
                 continue;
             }
-            let mut row = match values(record, columns, &["kind"], kind) {
+            let row = if kind == "instance" {
+                stream::instance_values(record)
+            } else {
+                values(record, columns, &["kind"], kind)
+            };
+            let mut row = match row {
                 Ok(row) => row,
                 Err(m) => return rejected(m),
             };
@@ -1882,6 +1861,36 @@ fn write_staged(
             };
             if let Err(error) = insert(tx, "INSERT", table, columns, row, &current_version) {
                 return Ok(Err(ActivateRefusal::Rejected(error.to_string())));
+            }
+            if kind == "instance"
+                && let Some(source) = record.get("creation_missing").and_then(Value::as_i64)
+            {
+                let id = record["flow_id"].as_str().expect("an inserted instance id");
+                let incarnation: i64 = tx.query_row(
+                    "SELECT incarnation FROM template_instances WHERE flow_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO meta(key,value) VALUES (?1,?2)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![
+                        crate::templates::missing_creation_key(id),
+                        incarnation.to_string()
+                    ],
+                )?;
+                if source != incarnation {
+                    // A repeated restore must check admission of the original
+                    // creation trigger, not one derived from the local incarnation.
+                    tx.execute(
+                        "INSERT INTO meta(key,value) VALUES (?1,?2)
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        params![
+                            crate::templates::creation_source_key(id),
+                            format!("{incarnation}:{source}")
+                        ],
+                    )?;
+                }
             }
         }
     }
@@ -2050,58 +2059,63 @@ pub(crate) fn catalog_version_serves(
     version: u32,
     code_hash: &[u8; 32],
 ) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM flows f JOIN template_instances t USING(flow_id)
-           JOIN catalog_installs i ON i.package=f.package AND i.version=f.approved_version
-           WHERE f.flow_id=?1 AND f.approved_version=?2 AND (?4 OR i.code_hash=?3)
-             AND i.revoked_at IS NULL AND json_type(i.manifest,'$.params')='object'
-             AND EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1)
-             AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=i.version))",
-        params![
-            flow_id,
-            version,
-            code_hash.as_slice(),
-            *code_hash == UNKNOWN_HASH
-        ],
-        |r| r.get(0),
-    )?)
+    standing::catalog_serves_move(conn, flow_id, version, code_hash)
 }
 
-/// Whether `flow_id` is an instance of a template whose `version` has a file,
-/// folder or repository among its settings. That place can be missing here, or
-/// belong to no project yet, although the code is approved. An instance that ran
-/// then would find nothing and end for good.
-fn has_place_setting(
+enum TemplateMoveBlock {
+    NeedsCheck,
+    Lifetime(waiting::Reason),
+}
+
+/// Reads the lifetime from the locally approved manifest, even if the source
+/// didn't send a hash. Place settings still need the worker's checks: the place
+/// could be missing or belong to no project yet.
+fn template_move_block(
     conn: &Connection,
-    flow_id: &str,
+    pending: &Pending,
     package: &str,
     version: u32,
     from_catalog: bool,
-) -> Result<bool> {
-    use crate::templates::{Parameter, declarations};
+    now: i64,
+) -> Result<Option<TemplateMoveBlock>> {
+    use crate::templates::{Parameter, check_moved_lifetime, declarations, policy};
     let table = if from_catalog {
         "catalog_installs"
     } else {
         "package_versions"
     };
-    let manifest: Option<String> = conn
+    let instance: Option<(i64, Option<String>)> = conn
         .query_row(
             &format!(
-                "SELECT p.manifest FROM {table} p JOIN template_instances t ON t.flow_id=?1
-                 WHERE p.package=?2 AND p.version=?3"
+                "SELECT t.expires_at,p.manifest FROM template_instances t
+                 LEFT JOIN {table} p ON p.package=?2 AND p.version=?3 WHERE t.flow_id=?1"
             ),
-            params![flow_id, package, version],
-            |r| r.get(0),
+            params![pending.flow_id, package, version],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(manifest
-        .and_then(|text| crate::manifest::Manifest::parse_stored(&text).ok())
-        .and_then(|manifest| declarations(&manifest).ok())
-        .is_some_and(|settings| {
-            settings
-                .values()
-                .any(|setting| matches!(setting, Parameter::Path { .. } | Parameter::Repo { .. }))
-        }))
+    let Some((end, manifest)) = instance else {
+        return Ok(None); // A persona-managed copy doesn't have a template lifetime.
+    };
+    let Some(manifest) =
+        manifest.and_then(|text| crate::manifest::Manifest::parse_stored(&text).ok())
+    else {
+        return Ok(Some(TemplateMoveBlock::NeedsCheck));
+    };
+    let Ok(limit) = policy(&manifest).and_then(|policy| policy.lifetime()) else {
+        return Ok(Some(TemplateMoveBlock::NeedsCheck));
+    };
+    if let Err(refusal) = check_moved_lifetime(end, limit, now, version == pending.version) {
+        return Ok(Some(TemplateMoveBlock::Lifetime(waiting::lifetime_reason(
+            refusal,
+        ))));
+    }
+    let requires_check = declarations(&manifest).map_or(true, |settings| {
+        settings
+            .values()
+            .any(|setting| matches!(setting, Parameter::Path { .. } | Parameter::Repo { .. }))
+    });
+    Ok(requires_check.then_some(TemplateMoveBlock::NeedsCheck))
 }
 
 /// Makes pending moved flows due for a check now: all of them (`None`), one
@@ -2431,43 +2445,19 @@ impl crate::Runtime {
                 )? {
                     continue;
                 }
-                // An instance arrives with `approved_version` equal to the
-                // version it waits for, so another version there was set by an
-                // ensure or instantiate here. Those calls now end the wait
-                // themselves, but earlier builds left such rows waiting for a
-                // version the instance no longer runs.
-                // A template from the catalog is approved by its installation.
-                let from_catalog = p.package.is_some()
-                    && catalog_version_serves(tx, &p.flow_id, p.version, &p.code_hash)?;
-                let (version, approved) = match &p.package {
-                    Some(_) if from_catalog => (p.version, true),
-                    Some(package) => tx.query_row(
-                        "SELECT f.approved_version,EXISTS(SELECT 1 FROM package_approvals a JOIN package_versions v USING(package,version)
-                           WHERE a.package=?1 AND a.version=f.approved_version AND a.state='approved'
-                             AND (a.version<>?2 OR a.code_hash=?3) AND v.code_hash=a.code_hash
-                             AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=a.version))
-                         FROM flows f WHERE f.flow_id=?4",
-                        params![package, p.version, p.code_hash.as_slice(), p.flow_id],
-                        |row| Ok((row.get::<_, Option<u32>>(0)?.unwrap_or(p.version), row.get::<_, bool>(1)?)),
-                    )?,
-                    None => tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM installs i JOIN flows f USING(flow_id)
-                           WHERE i.flow_id=?1 AND i.version=?2 AND i.code_hash=?3 AND i.state='approved'
-                             AND i.revoked_at IS NULL AND f.approved_version=i.version)",
-                        params![p.flow_id, p.version, p.code_hash.as_slice()],
-                        |row| Ok((p.version, row.get(0)?)),
-                    )?,
+                let standing::MovementApproval { version, proof, from_catalog } =
+                    standing::movement_approval(
+                        tx, &p.flow_id, p.package.as_deref(), p.version, &p.code_hash,
+                    )?;
+                // Even if the source omitted the hash, the local template can
+                // tell us whether this copy needs an end date.
+                let blocked = match &p.package {
+                    Some(package) if proof != standing::MoveProof::Missing => {
+                        template_move_block(tx, &p, package, version, from_catalog, now)?
+                    }
+                    _ => None,
                 };
-                // The values that name a place need another module's answer, so
-                // the worker checks them and lets the instance go on.
-                let approved = approved
-                    && !match &p.package {
-                        Some(package) => {
-                            has_place_setting(tx, &p.flow_id, package, version, from_catalog)?
-                        }
-                        None => false,
-                    };
-                if approved {
+                if proof == standing::MoveProof::Approved && blocked.is_none() {
                     if p.package.is_some() {
                         crate::packages::materialize_version(tx, &p.flow_id, version, now)?;
                     }
@@ -2482,7 +2472,11 @@ impl crate::Runtime {
                     }
                     report.approved.push(p.flow_id);
                 } else {
-                    end_if_too_late(tx, &p.flow_id, p.since_ms, now)?;
+                    if let Some(TemplateMoveBlock::Lifetime(reason)) = blocked {
+                        waiting::save_reason(tx, &p.flow_id, &reason)?;
+                    } else {
+                        end_if_too_late(tx, &p.flow_id, p.since_ms, now)?;
+                    }
                     // Without `checked_at`, the flow is due for a look by the
                     // worker that asks for approvals. What the last look
                     // found stays the answer until then.

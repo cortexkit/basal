@@ -169,7 +169,7 @@ fn snapshot(
     };
     Ok(
         json!({"flow_id":flow_id,"template":package,"version":version,"agent_id":agent,
-        "expires_at":expires_at,"seq":seq,"next_fire_at_ms":next_fire,"fire_is_due":fire_is_due}),
+        "expires_at":crate::templates::instance_deadline(expires_at),"seq":seq,"next_fire_at_ms":next_fire,"fire_is_due":fire_is_due}),
     )
 }
 
@@ -235,6 +235,22 @@ pub(crate) fn enqueue_with_manifest(
 }
 
 pub(crate) fn enqueue_rescheduled(tx: &Transaction<'_>, flow_id: &str, now: i64) -> Result<()> {
+    enqueue_schedule_change(tx, flow_id, now, true)
+}
+
+/// Announces the reminder's date after a disabled-to-enabled transition. A
+/// reader could have seen a paused snapshot with no date even if the last
+/// event had the same date. An already-enabled retry never calls this.
+pub(crate) fn enqueue_after_resume(tx: &Transaction<'_>, flow_id: &str, now: i64) -> Result<()> {
+    enqueue_schedule_change(tx, flow_id, now, false)
+}
+
+fn enqueue_schedule_change(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    now: i64,
+    deduplicate: bool,
+) -> Result<()> {
     // A consumed one-shot is reported by its ended event. Disabled, revoked
     // and expired instances also have no next fire to announce.
     let Some(next_fire) = next_fire_at_ms(tx, flow_id, now)? else {
@@ -248,20 +264,22 @@ pub(crate) fn enqueue_rescheduled(tx: &Transaction<'_>, flow_id: &str, now: i64)
     if !manifest.wait_sink() {
         return Ok(());
     }
-    // Pending bodies count too: a retry publishes the same immutable snapshot,
-    // not another change. Older acknowledged bodies may already be pruned.
-    let previous: Option<String> = tx
-        .query_row(
-            "SELECT body FROM template_event_outbox WHERE flow_id=?1 ORDER BY seq DESC LIMIT 1",
-            [flow_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(previous) = previous {
-        let previous: Value = serde_json::from_str(&previous)
-            .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
-        if previous["next_fire_at_ms"].as_i64() == Some(next_fire) {
-            return Ok(());
+    if deduplicate {
+        // Pending bodies count too: a retry publishes the same immutable snapshot,
+        // not another change. Older acknowledged bodies may already be pruned.
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT body FROM template_event_outbox WHERE flow_id=?1 ORDER BY seq DESC LIMIT 1",
+                [flow_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(previous) = previous {
+            let previous: Value = serde_json::from_str(&previous)
+                .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+            if previous["next_fire_at_ms"].as_i64() == Some(next_fire) {
+                return Ok(());
+            }
         }
     }
     // Reuse the approved manifest already parsed for the wait grant check.

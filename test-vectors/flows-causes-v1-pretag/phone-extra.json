@@ -1,0 +1,1264 @@
+{
+  "archived": {
+    "error": {
+      "code": "agent_archived",
+      "detail": {
+        "agent_id": "agent_phone_owner",
+        "archive_id": "synthetic-archive",
+        "causes": [
+          {
+            "code": "agent_archived",
+            "group": "wait",
+            "started": "no"
+          }
+        ]
+      },
+      "message": "agent agent_phone_owner is archived (synthetic-archive); bring the Fonso back to change its flows"
+    }
+  },
+  "details-cancelled": {
+    "allowed_actions": [
+      "pause",
+      "uninstall"
+    ],
+    "audience": null,
+    "disabled": null,
+    "flow_id": "cancelled",
+    "installs": [
+      {
+        "approval": {
+          "kind": "card"
+        },
+        "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "decided_at_ms": 1777593600001,
+        "requested_at_ms": 1777593600000,
+        "requested_by": "agent_phone_owner",
+        "state": "approved",
+        "version": 1
+      }
+    ],
+    "last_run": {
+      "at_ms": 1777593600002,
+      "causes": [
+        {
+          "code": "run_cancelled",
+          "group": "other"
+        }
+      ],
+      "outcome": "cancelled"
+    },
+    "manifest": {
+      "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+      "id": "cancelled",
+      "ops": [
+        {
+          "module": "mock",
+          "op": "echo"
+        },
+        {
+          "module": "mock",
+          "op": "send"
+        }
+      ],
+      "purpose": "A test flow.",
+      "sinks": [
+        {
+          "agent": "Target",
+          "digest_max": "piggyback"
+        }
+      ],
+      "title": "Synthetic flow",
+      "trigger": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review",
+            "version": 1
+          }
+        ]
+      },
+      "version": 1
+    },
+    "owner": "agent_phone_owner",
+    "purpose": "A test flow.",
+    "runs": [
+      {
+        "admitted_at_ms": 1777593600001,
+        "causes": [
+          {
+            "code": "run_cancelled",
+            "group": "other"
+          }
+        ],
+        "ended_at_ms": 1777593600002,
+        "error": null,
+        "error_kind": null,
+        "outcome": "cancelled",
+        "run_id": "run-cancelled",
+        "trigger": "schedule"
+      }
+    ],
+    "state": "enabled",
+    "title": "Synthetic flow",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  },
+  "details-failed": {
+    "allowed_actions": [
+      "pause",
+      "uninstall"
+    ],
+    "audience": null,
+    "disabled": null,
+    "flow_id": "failed",
+    "installs": [
+      {
+        "approval": {
+          "kind": "card"
+        },
+        "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "decided_at_ms": 1777593600001,
+        "requested_at_ms": 1777593600000,
+        "requested_by": "agent_phone_owner",
+        "state": "approved",
+        "version": 1
+      }
+    ],
+    "last_run": {
+      "at_ms": 1777593600001,
+      "causes": [
+        {
+          "code": "run_failed",
+          "group": "other"
+        }
+      ],
+      "outcome": "failed"
+    },
+    "manifest": {
+      "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+      "id": "failed",
+      "ops": [
+        {
+          "module": "mock",
+          "op": "echo"
+        },
+        {
+          "module": "mock",
+          "op": "send"
+        }
+      ],
+      "purpose": "A test flow.",
+      "sinks": [
+        {
+          "agent": "Target",
+          "digest_max": "piggyback"
+        }
+      ],
+      "title": "Synthetic flow",
+      "trigger": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review",
+            "version": 1
+          }
+        ]
+      },
+      "version": 1
+    },
+    "owner": "agent_phone_owner",
+    "purpose": "A test flow.",
+    "runs": [
+      {
+        "admitted_at_ms": 1777593600001,
+        "causes": [
+          {
+            "code": "run_failed",
+            "group": "other"
+          }
+        ],
+        "ended_at_ms": 1777593600001,
+        "error": null,
+        "error_kind": null,
+        "outcome": "failed",
+        "run_id": "run-failed",
+        "trigger": "schedule"
+      }
+    ],
+    "state": "enabled",
+    "title": "Synthetic flow",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  },
+  "details-mismatch": {
+    "allowed_actions": [
+      "pause",
+      "uninstall"
+    ],
+    "audience": null,
+    "disabled": null,
+    "flow_id": "mismatch",
+    "installs": [
+      {
+        "approval": {
+          "kind": "card"
+        },
+        "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "decided_at_ms": 1777593600001,
+        "requested_at_ms": 1777593600000,
+        "requested_by": "agent_phone_owner",
+        "state": "approved",
+        "version": 1
+      }
+    ],
+    "last_run": {
+      "at_ms": 1777593600003,
+      "causes": [
+        {
+          "code": "run_engine_mismatch",
+          "group": "update"
+        }
+      ],
+      "outcome": "engine_mismatch"
+    },
+    "manifest": {
+      "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+      "id": "mismatch",
+      "ops": [
+        {
+          "module": "mock",
+          "op": "echo"
+        },
+        {
+          "module": "mock",
+          "op": "send"
+        }
+      ],
+      "purpose": "A test flow.",
+      "sinks": [
+        {
+          "agent": "Target",
+          "digest_max": "piggyback"
+        }
+      ],
+      "title": "Synthetic flow",
+      "trigger": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review",
+            "version": 1
+          }
+        ]
+      },
+      "version": 1
+    },
+    "owner": "agent_phone_owner",
+    "purpose": "A test flow.",
+    "runs": [
+      {
+        "admitted_at_ms": 1777593600001,
+        "causes": [
+          {
+            "code": "run_engine_mismatch",
+            "group": "update"
+          }
+        ],
+        "ended_at_ms": 1777593600003,
+        "error": null,
+        "error_kind": null,
+        "outcome": "engine_mismatch",
+        "run_id": "run-mismatch",
+        "trigger": "schedule"
+      }
+    ],
+    "state": "enabled",
+    "title": "Synthetic flow",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  },
+  "details-reconcile": {
+    "allowed_actions": [
+      "pause",
+      "uninstall"
+    ],
+    "audience": null,
+    "causes": [
+      {
+        "code": "flow_needs_reconcile",
+        "group": "other"
+      }
+    ],
+    "disabled": null,
+    "flow_id": "reconcile",
+    "installs": [
+      {
+        "approval": {
+          "kind": "card"
+        },
+        "code_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "decided_at_ms": 1777593600001,
+        "requested_at_ms": 1777593600000,
+        "requested_by": "agent_phone_owner",
+        "state": "approved",
+        "version": 1
+      }
+    ],
+    "last_run": null,
+    "manifest": {
+      "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+      "id": "reconcile",
+      "ops": [
+        {
+          "module": "mock",
+          "op": "echo"
+        },
+        {
+          "module": "mock",
+          "op": "send"
+        }
+      ],
+      "purpose": "A test flow.",
+      "sinks": [
+        {
+          "agent": "Target",
+          "digest_max": "piggyback"
+        }
+      ],
+      "title": "Synthetic flow",
+      "trigger": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review",
+            "version": 1
+          }
+        ]
+      },
+      "version": 1
+    },
+    "owner": "agent_phone_owner",
+    "purpose": "A test flow.",
+    "runs": [
+      {
+        "admitted_at_ms": 1777593600001,
+        "causes": [
+          {
+            "code": "flow_needs_reconcile",
+            "group": "other"
+          }
+        ],
+        "ended_at_ms": null,
+        "error": "{\"positions\":[{\"code\":\"basal_restarted\",\"handle\":null,\"position\":0,\"reason\":\"basal_restarted\"}]}",
+        "error_kind": "unknown_outcome",
+        "outcome": "needs_reconcile",
+        "run_id": "run-reconcile",
+        "trigger": "schedule"
+      }
+    ],
+    "state": "needs_reconcile",
+    "title": "Synthetic flow",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  },
+  "moved": {
+    "error": {
+      "code": "agent_moved",
+      "detail": {
+        "agent_id": "agent_phone_owner",
+        "causes": [
+          {
+            "code": "agent_moved",
+            "group": "other",
+            "started": "no"
+          }
+        ]
+      },
+      "message": "agent agent_phone_owner has moved to another computer; its flows run there now"
+    }
+  },
+  "moving": {
+    "error": {
+      "code": "agent_moving",
+      "detail": {
+        "agent_id": "agent_phone_owner",
+        "causes": [
+          {
+            "code": "agent_moving",
+            "group": "wait",
+            "started": "no"
+          }
+        ],
+        "retryable": true
+      },
+      "message": "agent agent_phone_owner is moving to another computer; retry after the move finishes"
+    }
+  },
+  "non-object-detail": {
+    "error": {
+      "code": "store_failure",
+      "detail": {
+        "causes": [
+          {
+            "code": "flow_change_unknown",
+            "group": "other",
+            "started": "unknown"
+          }
+        ]
+      },
+      "message": "store: no such table: installs"
+    }
+  },
+  "overview-states": {
+    "as_of_ms": 1777593600000,
+    "flows": [
+      {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": null,
+        "flow_id": "cancelled",
+        "last_run": {
+          "at_ms": 1777593600002,
+          "causes": [
+            {
+              "code": "run_cancelled",
+              "group": "other"
+            }
+          ],
+          "outcome": "cancelled"
+        },
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "approval_expired",
+              "group": "wait"
+            }
+          ],
+          "code": "card_ended",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because its approval card ended without an answer. If you still want it, ask its Fonso to install it again; then you get a new card."
+        },
+        "flow_id": "card-ended",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "resume",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "auto",
+          "causes": [
+            {
+              "code": "rate_paused",
+              "group": "limit"
+            }
+          ],
+          "reason": "dispatch_limit_saturated"
+        },
+        "flow_id": "dispatch-rate",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": null,
+        "flow_id": "failed",
+        "last_run": {
+          "at_ms": 1777593600001,
+          "causes": [
+            {
+              "code": "run_failed",
+              "group": "other"
+            }
+          ],
+          "outcome": "failed"
+        },
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "move_reason_unknown",
+              "group": "other"
+            }
+          ],
+          "code": "future_reason",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because Automations hasn't looked at it yet. Look again in a moment."
+        },
+        "flow_id": "future-move",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "resume",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "core",
+          "causes": [
+            {
+              "code": "permission_lost",
+              "group": "permission"
+            }
+          ],
+          "reason": "grant_lost"
+        },
+        "flow_id": "grant",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "move_install_failed",
+              "group": "settings"
+            }
+          ],
+          "code": "cant_run_here",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because it can't be installed on this computer: synthetic private detail. Once that is put right, Automations tries again by itself within an hour; or ask its Fonso to install a new version of it."
+        },
+        "flow_id": "install-failed",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "move_check_pending",
+              "group": "wait"
+            }
+          ],
+          "code": "not_ready",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because the module Synthetic module isn't running on this computer. If it isn't installed here, it has to be; then this automation starts by itself."
+        },
+        "flow_id": "invalid-module",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "key_not_granted",
+              "group": "permission"
+            }
+          ],
+          "code": "key_missing",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because a key that it needs was not granted. Add the key, and then ask its Fonso to install a new version of it."
+        },
+        "flow_id": "key-missing",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "resume",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "core",
+          "causes": [
+            {
+              "code": "permission_lost",
+              "group": "permission"
+            }
+          ],
+          "reason": "grant_lost"
+        },
+        "flow_id": "legacy-grant",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "move_check_pending",
+              "group": "wait"
+            }
+          ],
+          "code": "not_ready",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because the module Synthetic module isn't running on this computer. If it isn't installed here, it has to be; then this automation starts by itself."
+        },
+        "flow_id": "legacy-move",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": null,
+        "flow_id": "mismatch",
+        "last_run": {
+          "at_ms": 1777593600003,
+          "causes": [
+            {
+              "code": "run_engine_mismatch",
+              "group": "update"
+            }
+          ],
+          "outcome": "engine_mismatch"
+        },
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "module_not_running",
+              "group": "wait",
+              "values": {
+                "module": {
+                  "id": "synthetic-module"
+                }
+              }
+            }
+          ],
+          "code": "not_ready",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because the module Synthetic module isn't running on this computer. If it isn't installed here, it has to be; then this automation starts by itself."
+        },
+        "flow_id": "module-move",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "move_not_checked",
+              "group": "wait"
+            }
+          ],
+          "code": "not_checked",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because Automations hasn't looked at it yet. Look again in a moment."
+        },
+        "flow_id": "not-checked",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "resume",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "core",
+          "reason": "other producer reason"
+        },
+        "flow_id": "other-basal-stop",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "move_package_missing",
+              "group": "not_found"
+            }
+          ],
+          "code": "package_missing",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because no approved version of the package synthetic private detail is installed here. It has to be installed here; then this automation starts by itself."
+        },
+        "flow_id": "package-missing",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "resume",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "auto",
+          "causes": [
+            {
+              "code": "rate_paused",
+              "group": "limit"
+            }
+          ],
+          "reason": "run_limit_saturated"
+        },
+        "flow_id": "rate",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
+        "audience": null,
+        "causes": [
+          {
+            "code": "flow_needs_reconcile",
+            "group": "other"
+          }
+        ],
+        "disabled": null,
+        "flow_id": "reconcile",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "needs_reconcile",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "core",
+          "causes": [
+            {
+              "code": "agent_retired",
+              "group": "not_found"
+            }
+          ],
+          "reason": "agent_retired"
+        },
+        "flow_id": "retired",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "move_settings_invalid",
+              "group": "settings"
+            }
+          ],
+          "code": "settings_dont_fit",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because its settings don't fit on this computer: synthetic private detail. Once that is put right, Automations tries again by itself within an hour; or ask its Fonso to start it again with other settings."
+        },
+        "flow_id": "settings-invalid",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "pause",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": null,
+        "flow_id": "success",
+        "last_run": {
+          "at_ms": 1777593600004,
+          "outcome": "succeeded"
+        },
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "enabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "move",
+          "causes": [
+            {
+              "code": "move_version_mismatch",
+              "group": "update"
+            }
+          ],
+          "code": "other_code",
+          "reason": "It came along when its Fonso moved here and doesn't run yet, because its package has other code under the same version here. The package has to be updated from the Catalog here."
+        },
+        "flow_id": "version-mismatch",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      },
+      {
+        "allowed_actions": [
+          "resume",
+          "uninstall"
+        ],
+        "audience": null,
+        "disabled": {
+          "by": "operator",
+          "reason": "grant_lost"
+        },
+        "flow_id": "voluntary",
+        "last_run": null,
+        "owner": "agent_phone_owner",
+        "purpose": "A test flow.",
+        "state": "disabled",
+        "title": "Synthetic flow",
+        "trigger": "on plexus pull_request_review",
+        "version": 1,
+        "when": {
+          "events": [
+            {
+              "module": "plexus",
+              "name": "pull_request_review"
+            }
+          ],
+          "repeats": true
+        }
+      }
+    ],
+    "removed_count": 0,
+    "removed_next_cursor": null
+  },
+  "persona-after-change": {
+    "error": {
+      "code": "store_failure",
+      "detail": {
+        "causes": [
+          {
+            "code": "flow_change_unknown",
+            "group": "other",
+            "started": "unknown"
+          }
+        ]
+      },
+      "message": "store: no such table: package_approvals"
+    }
+  },
+  "read-failure": {
+    "error": {
+      "code": "store_failure",
+      "detail": {
+        "causes": [
+          {
+            "code": "flow_read_failed",
+            "group": "other"
+          }
+        ]
+      },
+      "message": "store: no such table: installs"
+    }
+  },
+  "unknown-persona": {
+    "error": {
+      "code": "persona_unknown",
+      "detail": {
+        "causes": [
+          {
+            "code": "persona_unknown",
+            "group": "not_found",
+            "started": "no"
+          }
+        ]
+      },
+      "message": "package phone-persona has no record for persona unknown"
+    }
+  }
+}

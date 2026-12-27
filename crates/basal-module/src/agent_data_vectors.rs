@@ -14,7 +14,7 @@ use subc_client_rs::{RouteBindRequest, RouteHandle};
 use subc_protocol::Principal;
 
 use super::carried_tests::{WaitingPeer, params as carried_params};
-use super::{AGENT, BACK, CUT, Computer, FakeDoor, REF_KIND, seal};
+use super::{AGENT, BACK, CUT, Computer, FakeDoor, REF_KIND, seal, with_stream_format};
 use crate::serve::BasalHandler;
 
 const EMPTY_CUT: &str = "dddddddddddddddddddddddddddddddd";
@@ -324,12 +324,10 @@ async fn clean_import_and_receiver_refusals() -> (Vec<Value>, Vec<Value>) {
 }
 
 async fn collect_vectors() -> [(&'static str, Vec<Value>); 7] {
-    let (mut source_flows, receiver_flows) = flow_move().await;
-    as_v1_describe(&mut source_flows);
+    let (source_flows, receiver_flows) = flow_move().await;
     let (source_empty, receiver_empty) = empty_move().await;
     let (receiver_clean, receiver_refusals) = clean_import_and_receiver_refusals().await;
-    let mut source_refusals = source_refusals().await;
-    as_v1_approval_open(&mut source_refusals);
+    let source_refusals = source_refusals().await;
     [
         ("receiver-clean.json", receiver_clean),
         ("receiver-empty.json", receiver_empty),
@@ -339,40 +337,6 @@ async fn collect_vectors() -> [(&'static str, Vec<Value>); 7] {
         ("source-flows.json", source_flows),
         ("source-refusals.json", source_refusals),
     ]
-}
-
-/// v1 is pinned by its consumers and predates archive support, formats and
-/// carried import. All the other members still compare byte for byte.
-fn as_v1_describe(exchanges: &mut [Value]) {
-    let describe = exchanges
-        .iter_mut()
-        .find(|exchange| exchange["name"] == "describe")
-        .expect("v1 records describe");
-    let result = describe["reply"]["result"].as_object_mut().unwrap();
-    assert_eq!(result.remove("features"), Some(json!(["carried_import"])));
-    assert_eq!(result.remove("archive"), Some(json!(true)));
-    assert_eq!(
-        result.remove("formats"),
-        Some(json!({"writes": {"agent": "basal-flows/1"}, "reads": ["basal-flows/1"]}))
-    );
-}
-
-/// The published v1 capture is older than the sentence that tells the person how
-/// to get past an open card.
-fn as_v1_approval_open(exchanges: &mut [Value]) {
-    let error = &mut exchanges
-        .iter_mut()
-        .find(|exchange| exchange["name"] == "prepare-approval-open")
-        .expect("v1 records an open card")["error"];
-    for path in ["/message", "/detail/refs/0/reason"] {
-        let text = error.pointer_mut(path).unwrap();
-        let (what, advice) = text.as_str().unwrap().split_once(". ").unwrap();
-        assert_eq!(
-            advice,
-            "Answer the card under Approvals, or uninstall the automation, then try again"
-        );
-        *text = json!(what);
-    }
 }
 
 /// Compares the captured exchanges with the files in `folder` byte for
@@ -412,7 +376,7 @@ async fn basal_agent_data_vectors_match_service() {
     let vectors = tokio::time::timeout(Duration::from_secs(120), collect_vectors())
         .await
         .expect("agent-data service did not finish capturing vectors");
-    match_folder("basal-agent-data-v1", vectors.into());
+    match_folder("basal-agent-data-v2-pretag", vectors.into());
 }
 
 // ---- archive and restore ------------------------------------------------
@@ -464,16 +428,8 @@ async fn collect_archive_vectors() -> Vec<(&'static str, Vec<Value>)> {
     let mut there = Service::start(&elsewhere).await;
 
     here.ok("describe", Op::Describe, ARCHIVE_CUT).await;
-    // Keep the published archive capture unchanged; the carried capture
-    // below records the extra feature in the live describe reply.
-    assert_eq!(
-        here.exchanges[0]["reply"]["result"]
-            .as_object_mut()
-            .unwrap()
-            .remove("features"),
-        Some(json!(["carried_import"]))
-    );
     let prepared = here.ok("prepare", Op::Prepare, ARCHIVE_CUT).await;
+    assert_eq!(prepared["items"][0]["format"], "basal-flows/2");
     here.ok("export", Op::Export, ARCHIVE_CUT).await;
     seal(&door, ARCHIVE_CUT, &prepared);
     let archive = json!({"refs": agent_refs(), "cutId": ARCHIVE_CUT, "archive": ARCHIVE_ID});
@@ -577,7 +533,7 @@ async fn basal_agent_data_archive_vectors_match_service() {
     let vectors = tokio::time::timeout(Duration::from_secs(120), collect_archive_vectors())
         .await
         .expect("agent-data service did not finish capturing archive vectors");
-    match_folder("basal-agent-data-archive-v1", vectors);
+    match_folder("basal-agent-data-archive-v2-pretag", vectors);
 }
 
 async fn collect_carried_vectors() -> Vec<(&'static str, Vec<Value>)> {
@@ -644,5 +600,87 @@ async fn basal_agent_data_carried_vectors_match_service() {
     let vectors = tokio::time::timeout(Duration::from_secs(120), collect_carried_vectors())
         .await
         .expect("agent-data service did not finish capturing carried vectors");
-    match_folder("basal-agent-data-carried-v1", vectors);
+    match_folder("basal-agent-data-carried-v2-pretag", vectors);
+}
+
+fn legacy_result(exchanges: &str, name: &str) -> Value {
+    let vectors: Vec<Value> = serde_json::from_str(exchanges).unwrap();
+    vectors
+        .into_iter()
+        .find(|exchange| exchange["name"] == name)
+        .unwrap()["reply"]["result"]
+        .clone()
+}
+
+fn seed_legacy_stream(source: &Computer, door: &FakeDoor, cut: &str, item: &Value) {
+    // The legacy test vectors record the stream digest, not the payload. Rebuild
+    // the synthetic flow with the old header and verify it against that digest.
+    let bytes = source
+        .module
+        .rt
+        .store()
+        .read(|c| basal_core::agent_move::encode(c, AGENT, cut))
+        .unwrap()
+        .unwrap();
+    let bytes = with_stream_format(&bytes, "basal-flows/1");
+    assert_eq!(item["digest"], format!("{:x}", Sha256::digest(&bytes)));
+    assert_eq!(item["endOffset"], bytes.len());
+    door.replace(item["sessionRef"].as_str().unwrap(), bytes);
+}
+
+fn replay_legacy_receiver(receiver: &Computer, exchanges: &str) {
+    for exchange in serde_json::from_str::<Vec<Value>>(exchanges).unwrap() {
+        let request = &exchange["request"];
+        let name = &exchange["name"];
+        let reply = receiver
+            .call(
+                request["method"].as_str().unwrap(),
+                request["params"].clone(),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(reply, exchange["reply"]["result"], "{name}");
+    }
+    assert_eq!(
+        receiver.sql("SELECT flow_id||':'||state||':'||disabled_by FROM flows"),
+        ["f-vector:disabled:move"]
+    );
+}
+
+#[test]
+fn tagged_legacy_vectors_still_import_move_archive_and_carried_streams() {
+    let door = FakeDoor::new();
+    let source = Computer::new("legacy-vector-source", &door);
+    source.flow(FLOW);
+    source.exec(
+        "INSERT INTO event_receipts(flow_id,subject,event_key,notice,state,received_at)
+           VALUES ('f-vector','synthetic.event','event-vector','{}','backlog',5)",
+    );
+    let prepared = legacy_result(
+        include_str!("../../../test-vectors/basal-agent-data-v1/source-flows.json"),
+        "prepare-with-flows",
+    );
+    seed_legacy_stream(&source, &door, CUT, &prepared["items"][0]);
+    seal(&door, CUT, &prepared);
+    replay_legacy_receiver(
+        &Computer::new("legacy-vector-move", &door),
+        include_str!("../../../test-vectors/basal-agent-data-v1/receiver-flows.json"),
+    );
+
+    source.exec("DELETE FROM event_receipts");
+    let prepared = legacy_result(
+        include_str!("../../../test-vectors/basal-agent-data-archive-v1/source-archive.json"),
+        "prepare",
+    );
+    seed_legacy_stream(&source, &door, ARCHIVE_CUT, &prepared["items"][0]);
+    seal(&door, RESTORE, &prepared);
+    replay_legacy_receiver(
+        &Computer::new("legacy-vector-archive", &door),
+        include_str!("../../../test-vectors/basal-agent-data-archive-v1/restore-elsewhere.json"),
+    );
+
+    let door = FakeDoor::new(); // No sealed cut supplies this carried stream.
+    let carried = include_str!("../../../test-vectors/basal-agent-data-carried-v1/move.json");
+    let imported = legacy_result(carried, "import");
+    seed_legacy_stream(&source, &door, CUT, &imported["items"][0]);
+    replay_legacy_receiver(&Computer::new("legacy-vector-carried", &door), carried);
 }

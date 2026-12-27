@@ -196,7 +196,10 @@ pub(super) fn is_link_or_reparse(metadata: &Metadata) -> bool {
     metadata.is_symlink()
 }
 
-fn folder_key(path: &Path, require_directory: bool) -> Result<Vec<OsString>, RestoreError> {
+pub(super) fn folder_key(
+    path: &Path,
+    require_directory: bool,
+) -> Result<Vec<OsString>, RestoreError> {
     // Drop trailing separators before inspecting the final component; on Unix a
     // trailing slash would make symlink_metadata follow a directory link.
     let path: PathBuf = path.components().collect();
@@ -237,7 +240,7 @@ fn folder_key(path: &Path, require_directory: bool) -> Result<Vec<OsString>, Res
     Err(run_unknown())
 }
 
-fn overlaps(a: &[OsString], b: &[OsString]) -> bool {
+pub(super) fn overlaps(a: &[OsString], b: &[OsString]) -> bool {
     // Compare the entire shorter component sequence, not a string prefix. Fold
     // ASCII even on a case-sensitive disk so missing names cannot alias later.
     a.iter().zip(b).all(|(a, b)| {

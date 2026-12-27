@@ -14,6 +14,16 @@ On Windows, `basal-launch` and `basal-worker` also have a `deviations` feature t
 
 CI also refuses Cargo path dependencies that resolve outside this repository and test or script launches under production `ck-` file names. `python3 script/check-path-deps.py` checks the former and `python3 script/check-ckdev-names.py` the latter; tests run hard-linked (or copied) `ckdev-` executables so process monitors distinguish them from the placed fleet. `python3 script/check-local-paths.py` refuses tracked text files containing an absolute user-home path.
 
+## Pre-push script checks
+
+`script/gate.sh` sends the portable Python fixtures to the two-core Linux
+`scripts` lane alongside the build lanes. `--skip-lane scripts` defers those
+fixtures to the GitHub CI lint job. The local Git, path, author and secret
+checks still run, as do shellcheck and shell syntax checks. On macOS, the
+gate also tests the real Bash 3.2 EXIT-trap behavior, Apple's codesign and
+the Darwin signing verifier's Seatbelt report handling locally; Linux
+cannot cover those cases.
+
 ## The ckdev-flows rig
 
 On macOS, `script/flows-rig.sh` builds, places and runs ckdev-flows, a private subc daemon with its own port, homes and binaries, so basal can be tested against the real prefrontal, Broca and entorhinal without touching a production daemon. The rig root defaults to `~/Work/Projects/CortexKit-scratch/ckdev-flows`; set `BASAL_RIG_ROOT` to an absolute path to override it. The guard refuses roots under `~/.local/share/cortexkit/` or macOS external volumes (`/Volumes/`). Before a worker rehearses a production stage, the head runs `copy-stage <stage-dir>` to copy the binaries, sidecars, card and revision under `<rig-root>/stages/`; the worker then uses `place --from-stage <rig-root>/stages/<stage-name>`. Its header documents the subcommands and isolation rules. [deploy.md](deploy.md#the-rig-run-before-a-handover) gives the rig run that precedes a handover.

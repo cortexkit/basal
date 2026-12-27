@@ -108,6 +108,57 @@ fn caught_rejection_replays_as_a_rejection() {
 }
 
 #[test]
+fn script_refusal_hides_translation_causes() {
+    let mut parent = common::parent();
+    let script = r#"
+        try {
+            await ops.call('mock', 'long', null);
+            return 'fulfilled';
+        } catch (e) {
+            const echoed = await ops.call('mock', 'echo', {
+                detail: { causes: [e.data.detail.consent] },
+            });
+            return [e.data, echoed];
+        }
+    "#;
+    let first = parent.run("t", script);
+    assert_eq!(
+        common::finished(&first),
+        &ActivationResult::Suspended { awaited: vec![0] }
+    );
+    let refusal = JsonText::new(
+        json!({
+            "code": "not_started",
+            "detail": {"consent": "approved", "causes": ["translation note"]},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    parent.complete("t", 0, Settlement::Rejected, refusal.clone());
+
+    let resumed = parent.run("t", script);
+    assert_eq!(resumed.host_calls.len(), 1);
+    let replayed = parent.run("t", script);
+    assert!(replayed.host_calls.is_empty(), "{:?}", replayed.host_calls);
+    assert_eq!(replayed.value(), resumed.value());
+    assert_eq!(
+        parent.journal("t").entries[0]
+            .outcome
+            .as_ref()
+            .unwrap()
+            .value,
+        refusal
+    );
+    assert_eq!(
+        replayed.value(),
+        json!([
+            {"code": "not_started", "detail": {"consent": "approved"}},
+            {"detail": {"causes": ["approved"]}},
+        ])
+    );
+}
+
+#[test]
 fn all_rejected_any_replays_in_order() {
     let value = replays_identically(
         r#"

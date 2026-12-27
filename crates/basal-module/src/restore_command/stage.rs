@@ -1,6 +1,6 @@
 //! Prepares an isolated copy without placing it or opening the destination.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -13,7 +13,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use super::handoff::{LEASE_FILE, STORE_FILE, VerifiedEntry, VerifiedHandoff};
-use super::run::{is_absolute_clean, is_link_or_reparse};
+use super::run::{folder_key, is_absolute_clean, is_link_or_reparse, overlaps};
 use super::{RestoreError, RestoreErrorKind};
 
 /// A prepared pair of files, bound to the exact handoff used to build it.
@@ -183,37 +183,14 @@ fn check_empty_scratch(scratch: &Path, restored_at_ms: i64) -> Result<(), Restor
 }
 
 fn check_disjoint(scratch: &Path, protected: [&Path; 3]) -> Result<(), RestoreError> {
-    let scratch_key = folder_key(scratch)?;
+    let key = |folder: &Path| folder_key(folder, true).map_err(|_| stage_failed());
+    let scratch_key = key(scratch)?;
     for folder in protected {
-        let key = folder_key(folder)?;
-        if scratch_key.iter().zip(key).all(|(a, b)| {
-            a.as_encoded_bytes()
-                .eq_ignore_ascii_case(b.as_encoded_bytes())
-        }) {
+        if overlaps(&scratch_key, &key(folder)?) {
             return Err(stage_failed());
         }
     }
     Ok(())
-}
-
-fn folder_key(folder: &Path) -> Result<Vec<OsString>, RestoreError> {
-    // Compare canonical components, including the unresolved suffix when data
-    // or undo does not exist. Textual prefixes miss ancestor aliases.
-    for ancestor in folder.ancestors() {
-        match fs::canonicalize(ancestor) {
-            Ok(base) => {
-                let tail = folder.strip_prefix(ancestor).map_err(|_| stage_failed())?;
-                return Ok(base
-                    .components()
-                    .chain(tail.components())
-                    .map(|part| part.as_os_str().to_owned())
-                    .collect());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(stage_failed()),
-        }
-    }
-    Err(stage_failed())
 }
 
 fn open_source(root: &Path, entry: &VerifiedEntry) -> Result<File, RestoreError> {

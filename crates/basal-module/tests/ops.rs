@@ -1007,13 +1007,19 @@ fn retired_flow_enable_has_a_typed_retirement_not_permission_denied() {
         tx.execute("UPDATE flows SET state='disabled',disabled_by='core',disabled_reason='agent_retired',agent_retirement=?2 WHERE flow_id=?1",rusqlite::params![flow,retirement.to_string()])?;
         Ok(())
     }).unwrap();
-    for caller in [&Caller::Operator, &owner] {
+    for caller in [&Caller::Operator, &Caller::OperatorApp, &owner] {
         let error = f
             .module
             .handle(caller, "flow.enable", json!({"flow_id":flow}))
             .unwrap_err();
         assert_eq!(error.code, "agent_retired");
-        assert_eq!(error.detail, Some(retirement.clone()));
+        let mut expected = retirement.clone();
+        if matches!(caller, Caller::Operator | Caller::OperatorApp) {
+            expected["causes"] = json!([{
+                "code":"agent_retired", "group":"not_found", "started":"no"
+            }]);
+        }
+        assert_eq!(error.detail, Some(expected));
     }
 }
 

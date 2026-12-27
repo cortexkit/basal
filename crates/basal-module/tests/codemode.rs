@@ -1536,6 +1536,34 @@ fn refused_open_preserves_core_code_and_detail_and_ends_the_worker() {
 }
 
 #[test]
+fn scope_causes_stay_in_the_record_but_not_in_the_program_report() {
+    for (detail, visible) in [
+        (json!({"causes":[{"code":"app_only"}]}), None),
+        (
+            json!({"causes":[{"code":"app_only"}],"reason":"pending"}),
+            Some(json!({"reason":"pending"})),
+        ),
+        (json!({}), Some(json!({}))),
+    ] {
+        let rig = rig("scope-causes", false);
+        *rig.core.refusal.lock().unwrap() = Some(WireError::RefusedDetails {
+            code: "not_granted".into(),
+            message: "not available".into(),
+            detail: detail.clone(),
+        });
+        let result = call(&rig, "start", "return 1;", Duration::from_secs(10));
+        let fields = &result["structuredContent"];
+        assert_eq!(fields["error"]["code"], "not_granted");
+        assert_eq!(fields["error"].get("detail"), visible.as_ref());
+        assert_eq!(fields.get("detail"), visible.as_ref());
+        let warnings = fields["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), usize::from(visible.is_some()));
+        assert!(!result.to_string().contains("app_only"));
+        assert_eq!(recorded_warnings(&rig, &result)[0]["detail"], detail);
+    }
+}
+
+#[test]
 fn a_program_that_could_not_start_says_so_in_plain_words() {
     use basal_host::flow_refusal::{FlowRefusal, RefusalReason};
     let mut ended = FlowRefusal::new(RefusalReason::ScopeEnded, "", "");

@@ -32,7 +32,9 @@ Say it in the chat with your Fonso. These come ready-made. Name the project or t
 | Review comments on a repository's pull requests | "Look at new review comments as they come in." |
 | Failed checks on GitHub | "Tell me when a check on this repository fails." |
 
-You approve each of these once. After that, every Fonso can use it for itself without asking again. It ends by itself when its job is done or its time is up, after a year at the latest. A new version of one needs your approval again.
+You approve a ready-made automation once. Then each Fonso can use it for itself. If you remove a watch or reminder, [bringing it back](#see-pause-and-remove-automations) can require your approval again.
+
+A watch ends when its job is done or its time is up. A template can also allow a watch to run until you stop it. Both the template and Agent Coordination on the same computer must support this. Updating doesn't remove an existing end date.
 
 The regular news, the review comments and the failed checks need a repository that belongs to one of the Fonso's projects, or to its GitHub bot. For these, CortexKit's GitHub app is enough, and so is a GitHub key under **Sign-ins & keys**. The same goes for one pull request or issue in such a repository. You need a key to wait for a release, or for anything in a repository that isn't one of the Fonso's projects. A repository outside its projects must be public, and the Fonso can wait there for at most 30 days. The regular news checks its repository when it starts, and the Fonso hears at once if nothing will come. All of them work better with a GitHub bot: without one, the Fonso writes on GitHub under your name, and is told of its own comments, too.
 
@@ -50,15 +52,19 @@ The card says what the automation does, when it runs, what it may read and send,
 
 If you decline an update, the automation goes on as before, and you aren't asked about that update again; the next question comes with a newer version. If you want the update after all, and the automation belongs to a persona or an ability, turn that off where you turned it on, and on again: then you get a new card.
 
-No card is needed when an automation only reads from CortexKit and sends its results to the Fonso that made it. One that uses files on your computer, reads a website, changes something through another part of CortexKit, uses a key or spends money on AI models always asks you first. You can change that for the first kind, and for single websites, in the [settings](#settings). An automation for all Fonsos, or one that uses a key, always needs your approval. If your settings would have let an automation start but something in it still needs your approval, such as a website that isn't on your list, the card says so under **Why you're asked**.
+By default, an automation that only reads from CortexKit and reports back to the Fonso that made it can start without a card. You can require approval for these automations or allow specific websites in [Settings](#settings).
+
+An automation that uses files on your computer, changes something through another part of CortexKit, uses a saved key, spends money on AI models or works for all Fonsos always needs approval. If you chose **Don't ask** but a card still appears, look under **Why you're asked**. For example, the automation may need a website that isn't on your list.
 
 ### See, pause and remove automations
 
-In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu button at the top left, then **Flows**. Pick an automation to see what it may do and how its last runs went.
+In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu button at the top left, then **Flows**. A reminder shows the first words of its note. A watch shows the file, repository or GitHub item it watches. Pick an automation to see what it may do and how its last runs went.
 
 - **Pause:** press **Pause**. It stops at once, even in the middle of a run, and stays off until you press **Resume**. Its Fonso can't turn it on again. You can also ask the Fonso that owns it, "Pause the automation that watches my releases." Then the Fonso can turn it on again too.
-- **Resume:** press **Resume**. It runs again from its next time on. It doesn't make up for what it missed while it was paused.
-- **Remove:** press **Uninstall** in its details, and once more to confirm. The automation stops. Its history stays for a while. If a Fonso brings back an automation it wrote, you get a new approval card. A ready-made reminder or watch with the same settings comes back paused. Press **Resume** to start it. A different note or interval makes it a new watch, which can run without a card. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
+- **Resume:** if a reminder fell due while paused and hasn't expired, **Resume** sends it right away. A repeating automation starts again at its next scheduled time. It skips runs it missed while paused.
+- **Remove:** press **Uninstall** in its details, and once more to confirm. The automation stops. Its history stays for a while. An automation that belongs to a Fonso's persona or to an ability has no **Uninstall** there. It goes when you turn that off.
+
+If the same Fonso sets up the same kind of watch again for that file, repository or GitHub item, it stays paused until you approve it. Changing the note, interval or condition doesn't change this rule. For a reminder, both the time and the text must match. Check the settings on the card before you press **Resume**. If the Fonso brings back an automation it wrote itself, you get a new approval card.
 
 ## Features
 
@@ -72,6 +78,8 @@ In the sidebar of the Alfonso app, open **Flows**. On the iPhone, tap the menu b
 **What an automation can reach.** Only what it states, and what its card shows when it needs your approval: certain folders, websites and actions. Automations checks each step. The script itself has no way to your files, the network or other programs, and your operating system enforces that. Websites are read over encrypted connections only, and addresses in your home or office network are refused. If this computer's network settings name a proxy, as in many company networks, websites are read through it. The proxy then looks up the website's address, and Automations can't always check it. It still sends nothing before the website has proved its name.
 
 **Your keys.** An automation never sees a key. When it reads a website with one of your keys, Automations adds the key to that one request and forgets it. If the website sends the key back, Automations takes it out before the automation sees the answer.
+
+**After undoing an update.** If undo restores an older copy of your automations, the vault can still list a key permission for an automation that disappeared. A new installation cannot use that permission, even with the same name and version. Restoring the original installation from a backup could make the permission usable again.
 
 **What stays on your computer.** Your automations, your approvals and short records of the runs. Records of runs are deleted after 90 days, and those of a Fonso's own programs after 24 hours.
 
@@ -105,7 +113,7 @@ Automations has no commands of its own. To check it, run `ck doctor` in a termin
 
 **An automation is waiting for approval.** Press **Approvals** at the top right of the Alfonso app and look for its card. The card of an automation that uses a key expires after a day. If you haven't answered it by then, a new one appears by itself, unless you have uninstalled the automation or the Fonso has changed it since. While its Fonso is archived, the new card appears when you bring the Fonso back. If you find no card, for example because the key has been deleted, tell the Fonso: "Please set up that automation again." If you removed that automation before, there may be no card: it can come back paused under **Flows**. Press **Resume** there to start it.
 
-**A Fonso moved to another computer, and an automation doesn't run there.** A Fonso's automations move with it, with their settings, what they stored and any pause of yours. Give them a few minutes. What happens then depends on the automation:
+**A Fonso moved to another computer, and an automation doesn't run there.** Update Automations on both computers before a move. A Fonso's automations move with it, with their settings, what they stored and any pause of yours. Give them a few minutes. What happens then depends on the automation:
 
 - **One from the Catalog,** such as a reminder or a file watch, goes on by itself, also if this computer has a newer version of it. A run that fell due during the move is made up for. If the Catalog package isn't installed on this computer, install it there.
 - **One that the Fonso wrote** has to be allowed on the new computer too. If your settings allow it, it starts without a word. Otherwise you get a card. If you decline it, you aren't asked again.
@@ -114,11 +122,11 @@ Its Fonso gets a message about the ones that still wait after a few minutes. You
 
 If an automation has waited for more than a week when it can start again, it doesn't make up for the runs it missed. A reminder whose time is more than a week past doesn't come any more, and its Fonso is told that it has expired.
 
-**A Fonso can't be moved or archived because of an automation.** If the message says that a flow waits for an install card's answer, an automation of this Fonso has a card that you haven't answered. Press **Approvals**, answer the card, and try again. Or open the automation under **Flows** and press **Uninstall**.
+**A Fonso can't be moved or archived because of an automation.** If the message says that a flow waits for an install card's answer, an automation of this Fonso has a card that you haven't answered. Press **Approvals**, answer the card, and try again. Or open the automation under **Flows** and press **Uninstall**. If the Fonso has a watch without an end date, update Agent Coordination on the receiving computer before moving the Fonso or restoring its archive.
 
-**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. If a key that it uses was deleted or replaced, the message comes after the first. For an automation that runs about once a day, the message comes after the second. For something that comes only once, such as a reminder or a merged pull request, it comes after the first. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
+**An automation keeps failing.** After three failed runs in a row, its Fonso gets a message, and another one when it works again. If the vault refuses a saved key with `not_found` or `credential_replaced`, the message comes after the first failure. For an automation that runs about once a day, the message comes after the second. For something that comes only once, such as a reminder or a merged pull request, it comes after the first. Open the automation under **Flows** to see what went wrong, or ask the Fonso to look into it.
 
-**An automation fails since you replaced a key.** Your approval was for the old key, and it doesn't always carry over to the new one. Tell the Fonso that you replaced the key, and to install the automation again as a new version. Then you get a card for it. Setting up the same version again changes nothing. The same goes for a key that you deleted and saved again.
+**An automation could not use a saved key.** If the failure says `not_found`, ask the Fonso to check what the automation requested and whether it has permission for that request. The code doesn't say that the key was deleted or replaced. `credential_replaced` means the saved key was replaced. If you want to restore access for an automation that your Fonso wrote, ask it to submit a higher version for approval, not the same version again. If the automation comes from the Catalog, its version is set by the Catalog.
 
 **The computer was off or asleep when a reminder was due.** The reminder comes once the computer runs again, if that is within a week. A reminder that you set almost a year ahead can have less time. After that, it doesn't come any more.
 

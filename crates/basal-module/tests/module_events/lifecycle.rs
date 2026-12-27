@@ -7,16 +7,20 @@ use sha2::{Digest, Sha256};
 
 const OWNER: &str = "agent_47120287c700722b";
 
-fn assert_declared_body_matches(name: &str, body: &str) {
+fn lifecycle_schema(name: &str) -> Value {
     let event = basal_module::manifest::manifest()
         .events
         .unwrap()
         .into_iter()
         .find(|event| event.name == name && event.version == 1)
         .unwrap();
-    let schema = event
+    event
         .body_schema
-        .expect("published event declares a schema");
+        .expect("published event declares a schema")
+}
+
+fn assert_declared_body_matches(name: &str, body: &str) {
+    let schema = lifecycle_schema(name);
     let validator = basal_core::codemode::catalog::compile_input_schema(&schema).unwrap();
     validator
         .validate(&serde_json::from_str(body).unwrap())
@@ -405,6 +409,21 @@ async fn captured_lifecycle_notices_bodies_and_snapshot_match_vectors() {
             .count(),
         2
     );
+    let captures = capture_lifecycle(&f.module, messages).await;
+    let capture = json!({"events":captures,"live":{"request":live_request.to_string(),"reply":live_reply.to_string()}});
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/templates/lifecycle.json");
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&capture).unwrap());
+    if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+}
+
+async fn capture_lifecycle(
+    module: &basal_module::module::Module,
+    messages: Vec<async_nats::jetstream::Message>,
+) -> Vec<Value> {
     let mut captures = Vec::new();
     for message in messages.into_iter().filter(|m| {
         m.subject
@@ -412,24 +431,23 @@ async fn captured_lifecycle_notices_bodies_and_snapshot_match_vectors() {
             .starts_with("ck.account.event.basal.flow_instance_")
     }) {
         assert!(message.payload.is_empty());
-        let notice = basal_module::events::decode(&message, f.module.rt.catalog()).unwrap();
+        let notice = basal_module::events::decode(&message, module.rt.catalog()).unwrap();
         let event_name = message.subject.split('.').nth(4).unwrap();
         let request = json!({"event_key":notice.event_key,"event_name":event_name});
-        let reply = f
-            .module
+        let reply = module
             .handle(&Caller::Core, "events_get", request.clone())
             .unwrap();
         let mut versioned = request.clone();
         versioned["version"] = json!(1);
         assert_eq!(
-            f.module
+            module
                 .handle(&Caller::Core, "events_get", versioned.clone())
                 .unwrap(),
             reply
         );
         versioned["version"] = json!(2);
         assert_eq!(
-            f.module
+            module
                 .handle(&Caller::Core, "events_get", versioned)
                 .unwrap_err()
                 .code,
@@ -452,9 +470,149 @@ async fn captured_lifecycle_notices_bodies_and_snapshot_match_vectors() {
         captures.push(json!({"subject":message.subject.as_str(),"headers":headers,"payload":"","events_get_request":request.to_string(),"events_get_reply":reply.to_string()}));
         message.double_ack().await.unwrap();
     }
+    captures
+}
+
+#[tokio::test]
+async fn ongoing_lifecycle_notices_bodies_and_snapshot_match_vectors() {
+    use basal_core::{packages::InstanceMaker, templates::InstanceLifetimeRequest};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let server = Server::start().await;
+    let f = common::fixture("ongoing-lifecycle-vectors", common::Options::default());
+    f.catalog.add_named_agent(OWNER, "Owner");
+    let mut manifest = json!({
+        "id":"watch","version":1,"purpose":"Test ongoing lifecycle",
+        "explanation":"An ongoing copy records its next fire but never an expiry.",
+        "trigger":{"schedule":{"interval":"1m"}},
+        "sinks":[{"kind":"wait"}],
+        "params":{"note":{"type":"string","max_bytes":100}},
+        "template":{"max_per_agent":4,"max_lifetime":"until_stopped"},
+    });
+    let register = |manifest: &Value| {
+        f.module
+            .rt
+            .register_approved_package_fixture("return 1;", &manifest.to_string())
+            .unwrap();
+    };
+    register(&manifest);
+    let ongoing = |version| {
+        f.module
+            .rt
+            .instantiate_selected_with_lifetime(
+                "watch",
+                Some(version),
+                OWNER,
+                &json!({"note":"ongoing"}),
+                InstanceLifetimeRequest::Omitted {
+                    without_end_capability: Some(true),
+                },
+                InstanceMaker::Agent { agent_id: OWNER },
+            )
+            .unwrap()
+            .0
+    };
+    let created = ongoing(1);
+    let ongoing_id = created["flow_id"].as_str().unwrap();
+    manifest["version"] = json!(2);
+    manifest["changes"] = json!("Update the running version without changing the lifetime.");
+    register(&manifest);
+    assert_eq!(ongoing(2)["flow_id"], ongoing_id);
+    let dated_id = create(&f.module.rt, json!({"note":"dated"}), "1m");
+    f.clock.advance(60_000);
+    f.module.rt.scheduler().unwrap().tick().unwrap();
+    let live_request = json!({});
+    let live_reply = f
+        .module
+        .handle(&Caller::Core, "flow.instance.live", live_request.clone())
+        .unwrap();
+    let instances = live_reply["instances"].as_array().unwrap();
+    assert_eq!(instances.len(), 2);
+    for (id, end) in [
+        (ongoing_id, Value::Null),
+        (dated_id.as_str(), json!(common::T0 + 60_000)),
+    ] {
+        let row = instances.iter().find(|row| row["flow_id"] == id).unwrap();
+        assert_eq!(row.get("expires_at"), Some(&end));
+    }
+    f.module.rt.end_instance(ongoing_id).unwrap();
+
+    let stored: BTreeMap<_, _> = f
+        .module
+        .rt
+        .pending_template_events(20)
+        .unwrap()
+        .into_iter()
+        .map(|event| (event.event_key(), event.body))
+        .collect();
+    assert_eq!(stored.len(), 6);
+    publish_outbox(&f.module.rt, &server.bus, "account")
+        .await
+        .unwrap();
+    let messages = pull(&bind(&server.bus, STREAM).await.unwrap())
+        .await
+        .unwrap();
+    let captures = capture_lifecycle(&f.module, messages).await;
+    assert_eq!(captures.len(), stored.len());
+    let mut ongoing_events = BTreeSet::new();
+    let mut dated_events = BTreeSet::new();
+    for capture in &captures {
+        let request: Value =
+            serde_json::from_str(capture["events_get_request"].as_str().unwrap()).unwrap();
+        let reply: Value =
+            serde_json::from_str(capture["events_get_reply"].as_str().unwrap()).unwrap();
+        let name = request["event_name"].as_str().unwrap();
+        let original = &stored[request["event_key"].as_str().unwrap()];
+        assert_eq!(reply["body"], original.as_str());
+        let mut body: Value = serde_json::from_str(original).unwrap();
+        if body["flow_id"] == ongoing_id {
+            assert_eq!(body.get("expires_at"), Some(&Value::Null), "{name}");
+            assert!(ongoing_events.insert(name.to_owned()), "{name}");
+        } else {
+            assert_eq!(body["flow_id"], dated_id);
+            assert_eq!(body["expires_at"], common::T0 + 60_000);
+            assert!(dated_events.insert(name.to_owned()), "{name}");
+        }
+
+        let validator =
+            basal_core::codemode::catalog::compile_input_schema(&lifecycle_schema(name)).unwrap();
+        body["expires_at"] = json!(common::T0);
+        assert!(
+            validator.is_valid(&body),
+            "{name} must still accept dated copies"
+        );
+        body["expires_at"] = Value::Null;
+        assert_eq!(
+            validator.is_valid(&body),
+            name != "flow_instance_expired",
+            "{name}"
+        );
+        body["expires_at"] = json!("forever");
+        assert!(!validator.is_valid(&body), "{name}");
+        body.as_object_mut().unwrap().remove("expires_at");
+        assert!(!validator.is_valid(&body), "{name} must require expires_at");
+    }
+    assert_eq!(
+        ongoing_events,
+        [
+            "flow_instance_created",
+            "flow_instance_ended",
+            "flow_instance_extended",
+            "flow_instance_rescheduled"
+        ]
+        .map(str::to_owned)
+        .into()
+    );
+    assert_eq!(
+        dated_events,
+        ["flow_instance_created", "flow_instance_expired"]
+            .map(str::to_owned)
+            .into()
+    );
+
     let capture = json!({"events":captures,"live":{"request":live_request.to_string(),"reply":live_reply.to_string()}});
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/templates/lifecycle.json");
+        .join("../../test-vectors/template-instance-ongoing-v1-pretag/lifecycle.json");
     let bytes = format!("{}\n", serde_json::to_string_pretty(&capture).unwrap());
     if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
         std::fs::write(&path, &bytes).unwrap();

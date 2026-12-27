@@ -48,11 +48,16 @@ even if the vault labels them `transient`. For a catalog flow, `needs_connect`
 means the provider must be connected and `approval_required` means the vault
 grant still needs approval.
 Both reject the fetch; Basal does not file an approval card for them.
-`not_found` and `credential_replaced` mean that the key was deleted or replaced.
-An approval is for the key that was there then, so the version can't use a new
-one: the automation must be installed again as a new version and approved, and
-`error.message` says so. Installing the same version again changes nothing. If
-the run fails, its owner gets a [notice](ops.md#health-and-owner-notices) at the
+
+`not_found` means the automation could not use the saved key for this request.
+It can mean a missing permission (including one that was manually revoked), a
+missing key, or a target or method the permission does not cover. Check the
+request and its permission; the code does not establish that the key was deleted
+or replaced. `credential_replaced` is distinct: the saved key was replaced.
+If access is wanted again for a Fonso-written automation, submit a higher version
+for approval rather than resubmitting the same version. For a Catalog-managed
+automation, the version comes from the Catalog, not the Fonso. If the run fails
+with either code, its owner gets a [notice](ops.md#health-and-owner-notices) at the
 first failure.
 Vault store/transport failures defer with bounded backoff; route readiness
 follows the ordinary scope rules. No error text
@@ -560,9 +565,11 @@ replacement behavior belongs to core: within one flow, a write with the same
 key replaces that agent's earlier undelivered item; after delivery, the next
 write starts fresh.
 
-Basal adds the flow's `title` to a digest as `flow_title` when prefrontal's
+Basal adds the flow's title to a digest as `flow_title` when prefrontal's
 catalog advertises `flow-digest-title/v1`, so the reader sees a name instead of
-the flow's id. A flow without a title sends no such field.
+the flow's id. A shipped reminder or watch can use its instance title for a
+digest addressed privately to its owner. Broadcasts use only the manifest's
+title, if present. A flow without a title sends no such field.
 
 A flow may withdraw that pending item without replacing it with a placeholder:
 `await sink.digest.withdraw(agent, { replace_key })`. It uses the same digest

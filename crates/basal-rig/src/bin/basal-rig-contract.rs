@@ -588,7 +588,9 @@ fn capability_row<'a>(card: &'a Value, label: &str) -> Option<&'a Value> {
 /// The live catalog and dry-run details can affect other rows, which are
 /// compared separately against Basal's recorded request.
 fn render_manifest_card(flow: &Flow) -> Result<Value, String> {
-    use basal_core::card_render::{self, Author, CardInput, FlowDetails, History, Version};
+    use basal_core::card_render::{
+        self, AgentNames, Author, CardInput, FlowDetails, History, Version,
+    };
     let catalog = [
         json!({"module_id":"cingulate", "capabilities":{"provides":[card_render::CARD_EXPLANATIONS]}}),
     ];
@@ -609,6 +611,7 @@ fn render_manifest_card(flow: &Flow) -> Result<Value, String> {
             removed_before: false,
             came_along: false,
             session_ref: None,
+            agent_names: &AgentNames::default(),
             audience_name: None,
             workspace_name_error: None,
             room_titles: &[],

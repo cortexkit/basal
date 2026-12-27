@@ -1,6 +1,7 @@
 //! Consent presentation for immutable flow and package versions. Filing owns
 //! the attempt, route and storage; rendering does not read or write either.
 
+mod agent_names;
 mod fact_text;
 mod facts;
 mod flow_view;
@@ -9,6 +10,7 @@ mod structure;
 mod templates;
 mod words;
 
+pub use agent_names::{AgentNames, collect_agent_ids};
 use basal_host::Catalog;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -113,7 +115,7 @@ pub enum Author<'a> {
     },
 }
 
-impl Author<'_> {
+impl<'a> Author<'a> {
     /// The author without the agent's id beside a scope, as the local card
     /// record keeps it.
     pub fn wire(self) -> Value {
@@ -123,6 +125,23 @@ impl Author<'_> {
             Self::Scope { reference, .. } => json!({"scope":reference}),
             Self::Moved { agent_id, .. } => json!({"agent_id":agent_id}),
         }
+    }
+
+    /// The id and name of the agent that wrote the flow, if an agent did.
+    fn agent(self) -> Option<(&'a str, &'a str)> {
+        match self {
+            Self::Operator | Self::Local => None,
+            Self::Scope {
+                agent_id,
+                verified_name: name,
+                ..
+            }
+            | Self::Moved { agent_id, name } => Some((agent_id, name)),
+        }
+    }
+
+    pub fn agent_id(self) -> Option<&'a str> {
+        self.agent().map(|(id, _)| id)
     }
 
     /// The author as `flow_install.author` carries it. An app uses
@@ -154,6 +173,10 @@ pub struct FlowDetails<'a> {
     /// The version came with its agent from another computer, where it ran.
     pub came_along: bool,
     pub session_ref: Option<&'a str>,
+    /// Registered names for the agents that the manifest lists by id. The author
+    /// needs no entry. An agent without one is shown by its id. The card of a
+    /// catalog copy doesn't use them.
+    pub agent_names: &'a AgentNames,
     pub audience_name: Option<&'a str>,
     pub workspace_name_error: Option<&'a str>,
     pub room_titles: &'a [&'a str],
@@ -293,7 +316,7 @@ pub fn catalog_install_section(
     history: History<'_>,
     catalog: &[Value],
 ) -> Result<String, RenderError> {
-    let Prepared { presentation, .. } = prepare(version, &history, catalog, None, true)?;
+    let Prepared { presentation, .. } = prepare(version, &history, catalog, None, None, true)?;
     Ok(render_catalog_install_section(
         presentation,
         Some(version.script),
@@ -315,7 +338,7 @@ pub fn catalog_install_compact_review(
         .map(|(previous, _)| previous.version);
     let Prepared {
         raw, presentation, ..
-    } = prepare(version, &history, catalog, None, true)?;
+    } = prepare(version, &history, catalog, None, None, true)?;
     let update = from_version.map(|from_version| {
         let rows = presentation
             .comparison
@@ -493,6 +516,9 @@ fn prepare(
     history: &History<'_>,
     catalog: &[Value],
     flow: Option<&FlowDetails<'_>>,
+    // Only the card of an ordinary flow names agents. The other cards and
+    // reviews show the ids that their manifest lists.
+    names: Option<&AgentNames>,
     catalog_install: bool,
 ) -> Result<Prepared, RenderError> {
     let catalog_self_audience = catalog_install.then_some("the Fonso it's installed for");
@@ -510,8 +536,18 @@ fn prepare(
         .as_str()
         .filter(|text| !text.is_empty())
         .or_else(|| raw["purpose"].as_str().filter(|text| !text.is_empty()));
+    let ordinary_flow = names.is_some();
+    let ids_only = AgentNames::default();
+    let labels = names.unwrap_or(&ids_only);
     let mut presentation = Presentation {
-        facts: facts::manifest_facts(&raw, &hash, flow, catalog_self_audience)?,
+        facts: facts::manifest_facts(
+            &raw,
+            &hash,
+            flow,
+            ordinary_flow,
+            labels,
+            catalog_self_audience,
+        )?,
         explanation: explanation.map(|text| Preview {
             label: "What it does",
             text: text.into(),
@@ -523,9 +559,12 @@ fn prepare(
         &raw,
         version.script,
         update,
-        prior.as_ref().map(|(_, raw)| raw),
-        history.approved.as_ref().map(|prior| prior.script),
+        prior
+            .as_ref()
+            .zip(history.approved.as_ref())
+            .map(|((_, raw), version)| (raw, version.script)),
         catalog,
+        names,
     );
     if catalog_install
         && let (Some(comparison), Some((prior, _))) = (&mut presentation.comparison, &prior)
@@ -540,11 +579,15 @@ fn prepare(
         .as_ref()
         .is_some_and(|(prior, _)| prior.state_epoch != manifest.state_epoch);
     if let Some(flow) = flow {
-        facts::observed(&mut presentation.facts, flow);
+        facts::observed(&mut presentation.facts, flow, ordinary_flow);
         if reset {
             facts::reset(&mut presentation.facts, raw["template"].is_object());
         }
-        facts::delivery(&mut presentation.facts, flow.deferred_digest_agents);
+        let agents = flow
+            .deferred_digest_agents
+            .iter()
+            .map(|id| labels.label(id));
+        facts::delivery(&mut presentation.facts, agents);
     } else {
         if reset {
             facts::reset(&mut presentation.facts, true);
@@ -572,12 +615,26 @@ fn render(
     copy: Option<(&str, &str)>,
 ) -> Result<Value, RenderError> {
     let version = input.version;
+    let names = flow.filter(|_| copy.is_none()).map(|details| {
+        let manifests = [Some(version), input.history.approved]
+            .into_iter()
+            .flatten()
+            .map(|version| version.manifest_json);
+        details.agent_names.for_card(details.author, manifests)
+    });
     let Prepared {
         manifest,
         raw,
         hash,
         mut presentation,
-    } = prepare(version, &input.history, input.catalog, flow, false)?;
+    } = prepare(
+        version,
+        &input.history,
+        input.catalog,
+        flow,
+        names.as_ref(),
+        false,
+    )?;
     let id = copy.map_or(manifest.id.as_str(), |(id, _)| id);
     if let Some((_, name)) = copy {
         presentation.facts.push(Fact {

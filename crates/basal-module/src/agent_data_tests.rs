@@ -425,7 +425,7 @@ fn import_does_not_treat_a_listed_empty_stream_as_absent() {
             "endOffset": 0, "digest": hex(&Sha256::digest([]))}),
         ],
     );
-    // The door read succeeds and the empty digest matches, but a basal-flows/1
+    // The door read succeeds and the empty digest matches, but a basal-flows/2
     // stream needs a header even if it carries no records.
     let error = allowed_refusal(
         b.sample("receiver", "agent_data.import", CUT),
@@ -652,7 +652,7 @@ fn describe_names_one_agent_ref_and_one_agent_store() {
     assert_eq!(
         a.sample("source", "agent_data.describe", CUT).unwrap(),
         json!({"ref_kinds":["agent"],"stores":[{"name":"basal-flows","sync_class":"agent"}],"external":false,
-            "archive":true,"formats":{"writes":{"agent":"basal-flows/1"},"reads":["basal-flows/1"]},
+            "archive":true,"formats":{"writes":{"agent":"basal-flows/2"},"reads":["basal-flows/1","basal-flows/2"]},
             "features":["carried_import"]})
     );
 }
@@ -772,11 +772,12 @@ fn a_two_flow_agent_moves_with_kv_history_and_its_queued_events_counted() {
     assert_eq!(item["ref_kind"], "agent");
     assert_eq!(item["ref"], AGENT);
     assert_eq!(item["stream"], STREAM);
-    assert_eq!(item["format"], FORMAT);
+    assert_eq!(item["format"], "basal-flows/2");
     assert_eq!(item["frozen"], true);
     assert_eq!(item["sessionRef"], session_ref(AGENT, CUT));
     // The door holds exactly the bytes the item describes.
     let bytes = door.stream(&session_ref(AGENT, CUT));
+    assert_eq!(stream::header(&bytes).unwrap()["format"], "basal-flows/2");
     assert_eq!(item["endOffset"], bytes.len());
     assert_eq!(item["digest"], hex(&Sha256::digest(&bytes)));
     // While frozen, the agent's flows can't change.
@@ -996,6 +997,7 @@ fn a_retried_prepare_returns_the_same_item_and_resumes_a_lost_upload() {
     let first = a.sample("source", "agent_data.prepare", CUT).unwrap();
     let again = a.sample("source", "agent_data.prepare", CUT).unwrap();
     assert_eq!(first, again);
+    assert_eq!(first["items"][0]["format"], "basal-flows/2");
     let bytes = door.stream(&session_ref(AGENT, CUT));
     assert_eq!(
         first["items"][0]["endOffset"],
@@ -1006,6 +1008,111 @@ fn a_retried_prepare_returns_the_same_item_and_resumes_a_lost_upload() {
     let (method, mut params) = sample("source", "agent_data.prepare", CUT);
     params["refs"] = json!([{"ref": "agent_other", "ref_kind": "agent"}]);
     assert_eq!(code(a.call(&method, params)), RefusalCode::IdReused);
+}
+
+fn with_stream_format(bytes: &[u8], format: &str) -> Vec<u8> {
+    let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let mut header = stream::header(bytes).unwrap();
+    header["format"] = json!(format);
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut result = (header.len() as u32).to_be_bytes().to_vec();
+    result.extend(header);
+    result.extend(&bytes[4 + length..]);
+    result
+}
+
+fn stage_legacy_prepare(a: &Computer, door: &FakeDoor) -> Cut {
+    a.flow("f-legacy");
+    // Commit the source checkpoint but stop before the door accepts any bytes.
+    door.fail_next("session.admit");
+    assert_eq!(
+        code(a.sample("source", "agent_data.prepare", CUT)),
+        RefusalCode::Unavailable
+    );
+    let payload = a.module.agent_data.staging(CUT).join("payload");
+    let legacy = with_stream_format(&std::fs::read(&payload).unwrap(), "basal-flows/1");
+    std::fs::write(&payload, &legacy).unwrap();
+    a.module
+        .rt
+        .store()
+        .write(|tx| {
+            let mut cut = agent_move::cut(tx, CUT)?.unwrap();
+            cut.end_offset = Some(legacy.len() as u64);
+            cut.digest = Some(hex(&Sha256::digest(&legacy)));
+            agent_move::save_cut(tx, &cut, 1_000_000)?;
+            Ok(cut)
+        })
+        .unwrap()
+}
+
+#[test]
+fn interrupted_legacy_prepare_needs_abort_before_a_new_cut() {
+    let door = FakeDoor::new();
+    let a = Computer::new("legacy-interrupted", &door);
+    let cut = stage_legacy_prepare(&a, &door);
+    let payload = a.module.agent_data.staging(CUT).join("payload");
+    let bytes = std::fs::read(&payload).unwrap();
+    let calls = door.calls();
+
+    let refused = a.sample("source", "agent_data.prepare", CUT).unwrap_err();
+    assert_eq!(refused.code, RefusalCode::ParticipantFailed);
+    assert_eq!(refused.detail, Some(json!({"reason": "basal-flows/1"})));
+    assert_eq!(door.calls(), calls);
+    assert_eq!(std::fs::read(&payload).unwrap(), bytes);
+    a.module
+        .rt
+        .store()
+        .read(|c| {
+            assert_eq!(agent_move::cut(c, CUT)?.unwrap(), cut);
+            assert!(agent_move::recorded_reply(c, CUT, "prepare")?.is_none());
+            let hold = agent_move::hold(c, AGENT)?;
+            assert!(matches!(hold, Some(agent_move::Hold::Frozen { cut_id }) if cut_id == CUT));
+            Ok(())
+        })
+        .unwrap();
+
+    a.sample("source", "agent_data.abort", CUT).unwrap();
+    assert!(!payload.exists());
+    assert!(a.sql("SELECT kind FROM agent_move_holds").is_empty());
+    let fresh = a.sample("source", "agent_data.prepare", BACK).unwrap();
+    assert_eq!(fresh["items"][0]["format"], "basal-flows/2");
+    let bytes = door.stream(&session_ref(AGENT, BACK));
+    assert_eq!(stream::header(&bytes).unwrap()["format"], "basal-flows/2");
+}
+
+#[test]
+fn legacy_prepared_reply_is_replayed_without_an_upload() {
+    let door = FakeDoor::new();
+    let a = Computer::new("legacy-recorded", &door);
+    let cut = stage_legacy_prepare(&a, &door);
+    let (method, params) = sample("source", "agent_data.prepare", CUT);
+    let payload = a.module.agent_data.staging(CUT).join("payload");
+    door.replace(
+        cut.session_ref.as_deref().unwrap(),
+        std::fs::read(payload).unwrap(),
+    );
+    let reply = to_value(PrepareReply::new(
+        vec![PreparedItem::new(
+            REF_KIND,
+            AGENT,
+            cut.session_ref.unwrap(),
+            STREAM,
+            cut.end_offset.unwrap(),
+            cut.digest.unwrap(),
+            "basal-flows/1",
+            true,
+        )],
+        vec![],
+    ));
+    let normalized = Request::decode(&method, &params).unwrap().params();
+    a.module
+        .rt
+        .store()
+        .write(|tx| agent_move::record_reply(tx, CUT, "prepare", &normalized, &reply))
+        .unwrap();
+    let calls = door.calls();
+    assert_eq!(a.call(&method, params).unwrap(), reply);
+    assert_eq!(door.calls(), calls);
 }
 
 #[test]
@@ -1269,7 +1376,7 @@ fn damaged_or_unreadable_cuts_are_refused_before_anything_is_written() {
     let bytes = door.stream(&session);
     let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
     let mut header: Value = serde_json::from_slice(&bytes[4..4 + length]).unwrap();
-    header["format"] = json!("basal-flows/2");
+    header["format"] = json!("basal-flows/3");
     let header = serde_json::to_vec(&header).unwrap();
     let mut newer = (header.len() as u32).to_be_bytes().to_vec();
     newer.extend(header);
@@ -1283,7 +1390,7 @@ fn damaged_or_unreadable_cuts_are_refused_before_anything_is_written() {
     assert_eq!(refused.code, RefusalCode::IncompatibleVersion);
     assert_eq!(
         refused.detail,
-        Some(json!({"found":"basal-flows/2","required":"basal-flows/1"}))
+        Some(json!({"found":"basal-flows/3","required":"basal-flows/2"}))
     );
     assert!(b.sql("SELECT flow_id FROM flows").is_empty());
     assert_eq!(
@@ -1432,11 +1539,11 @@ fn frozen_and_moved_agents_flows_refuse_every_change() {
     for (method, caller, params) in changes(&a) {
         let refused = a.module.handle(&caller, method, params).unwrap_err();
         assert_eq!(refused.code, "agent_moving", "{method}");
-        assert_eq!(
-            refused.detail,
-            Some(json!({"agent_id": AGENT, "retryable": true})),
-            "{method}"
-        );
+        let mut detail = json!({"agent_id": AGENT, "retryable": true});
+        if method == "flow.uninstall" {
+            detail["causes"] = json!([{"code":"agent_moving","group":"wait","started":"no"}]);
+        }
+        assert_eq!(refused.detail, Some(detail), "{method}");
     }
     // Nothing changed the frozen rows: the cut still describes them.
     assert_eq!(
@@ -1451,7 +1558,11 @@ fn frozen_and_moved_agents_flows_refuse_every_change() {
     for (method, caller, params) in changes(&a) {
         let refused = a.module.handle(&caller, method, params).unwrap_err();
         assert_eq!(refused.code, "agent_moved", "{method}");
-        assert_eq!(refused.detail, Some(json!({"agent_id": AGENT})), "{method}");
+        let mut detail = json!({"agent_id": AGENT});
+        if method == "flow.uninstall" {
+            detail["causes"] = json!([{"code":"agent_moved","group":"other","started":"no"}]);
+        }
+        assert_eq!(refused.detail, Some(detail), "{method}");
         assert_eq!(
             refused.message,
             format!("agent {AGENT} has moved to another computer; its flows run there now"),

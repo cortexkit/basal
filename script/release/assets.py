@@ -23,9 +23,11 @@ VC_RUNTIME_PREFIXES = ("vcruntime", "msvcp", "concrt", "vcomp", "vccorlib")
 # The public module page is published beside the binaries under this name.
 MODULE_PAGE = Path(__file__).resolve().parents[2] / "docs" / "module" / "basal.md"
 MODULE_PAGE_ASSET = "module-basal.md"
+CAUSE_LIST = Path(__file__).resolve().parents[2] / "crates" / "basal-module" / "causes-basal.json"
+CAUSE_LIST_ASSET = "causes-basal.json"
 MANIFEST = "release-manifest.json"
 WORKFLOW = ".github/workflows/release.yml"
-SCHEMA = Path(__file__).resolve().parents[2] / "crates/basal-core/src/run_cutover/schema.rs"
+STORE_NEEDED = Path(__file__).with_name("store-needed.txt")
 CHECKOUT = Path(__file__).resolve().parents[2]
 # Trailing separators keep /home/runnership and similarly prefixed sibling folders
 # out of these roots; the checkout root adds its own separator below.
@@ -398,11 +400,12 @@ def assemble(args):
             shutil.copyfile(path, args.output / path.name)
             shutil.copyfile(sidecar, args.output / sidecar.name)
 
-    # The page comes from the checked-out revision, not from the build jobs, and
-    # gets the same checksum sidecar format as each ZIP.
-    page = args.output / MODULE_PAGE_ASSET
-    shutil.copyfile(MODULE_PAGE, page)
-    (args.output / f"{MODULE_PAGE_ASSET}.sha256").write_bytes(checksum(page))
+    # Standalone assets come from the checked-out revision, not from the build
+    # jobs, and use the same checksum sidecar format as each ZIP.
+    for source, name in ((MODULE_PAGE, MODULE_PAGE_ASSET), (CAUSE_LIST, CAUSE_LIST_ASSET)):
+        asset = args.output / name
+        shutil.copyfile(source, asset)
+        (args.output / f"{name}.sha256").write_bytes(checksum(asset))
     (args.output / MANIFEST).write_text(manifest, encoding="utf-8")
     print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(list(args.output.iterdir()))} files in {args.output}")
 
@@ -417,8 +420,8 @@ def release_manifest(revision):
         "ck-basal": {"reports": revision},
         "ck-basal-worker": {"reports": None},
     }}
-    # `ck upgrade` copies the stores named here before it replaces a program,
-    # so an undo can put back the store that the older build understands.
+    # A rise tells `ck upgrade` to take a copy for undo. Restoring that copy
+    # would lose newer work, so only incompatible steps should raise it.
     manifest["stores"] = {"store.db": store_schema()}
     manifest["requires_core"] = core_floor()
     return json.dumps(manifest, indent=2) + "\n"
@@ -429,12 +432,18 @@ def check_release(args):
     validate_revision(args.revision)
     page = args.directory / MODULE_PAGE_ASSET
     sidecar = args.directory / f"{MODULE_PAGE_ASSET}.sha256"
+    causes = args.directory / CAUSE_LIST_ASSET
+    causes_sidecar = args.directory / f"{CAUSE_LIST_ASSET}.sha256"
     manifest = args.directory / MANIFEST
-    archives = check_archives(args.directory, (page.name, sidecar.name, manifest.name))
+    archives = check_archives(args.directory, (page.name, sidecar.name, causes.name, causes_sidecar.name, manifest.name))
     if page.read_bytes() != MODULE_PAGE.read_bytes():
         raise ValueError(f"{page}: differs from {MODULE_PAGE} at {args.revision}")
     if sidecar.read_bytes() != checksum(page):
         raise ValueError(f"{sidecar}: checksum does not match the page")
+    if causes.read_bytes() != CAUSE_LIST.read_bytes():
+        raise ValueError(f"{causes}: differs from {CAUSE_LIST} at {args.revision}")
+    if causes_sidecar.read_bytes() != checksum(causes):
+        raise ValueError(f"{causes_sidecar}: checksum does not match the cause list")
     if manifest.read_text(encoding="utf-8") != release_manifest(args.revision):
         raise ValueError(f"{manifest}: isn't the manifest of {args.revision}")
     for path in (manifest, *archives):
@@ -478,11 +487,11 @@ def tested_run(args):
 
 
 def store_schema() -> int:
-    """The store version this source creates: its newest migration."""
-    versions = [int(v) for v in re.findall(r"^\s*version:\s*(\d+),", SCHEMA.read_text(encoding="utf-8"), re.MULTILINE)]
-    if not versions:
-        raise ValueError(f"{SCHEMA}: no migration versions found")
-    return max(versions)
+    """The minimum reader, checked against MarkedChain::needed by basal-core."""
+    text = STORE_NEEDED.read_bytes()
+    if not re.fullmatch(rb"[1-9][0-9]{0,9}\n", text) or int(text) > 0xFFFFFFFF:
+        raise ValueError(f"{STORE_NEEDED}: invalid minimum store reader")
+    return int(text)
 
 
 def main():

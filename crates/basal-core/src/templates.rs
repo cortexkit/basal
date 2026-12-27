@@ -6,13 +6,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use basal_host::project_folders::ProjectFolders;
 
-use crate::manifest::{Manifest, ManifestError, duration_ms};
+use crate::manifest::{Manifest, ManifestError, TemplateLifetime, duration_ms};
 use crate::project_folders::{PROJECTS, uses_projects};
 use crate::schedule::{ScheduleSpec, spec as schedule_spec};
+
+pub(crate) mod operator_stop;
 
 // Activation input is parsed by JavaScript, so every accepted integer must
 // remain exact when represented as a script number.
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// SQLite stores an ongoing instance in the same integer column as a deadline.
+/// The bound lies outside the range of real instance deadlines.
+pub(crate) const NO_INSTANCE_END: i64 = i64::MAX;
+
+/// Decodes the stored end of an existing instance. An ongoing instance has no deadline.
+pub fn instance_deadline(stored_end: i64) -> Option<i64> {
+    (stored_end != NO_INSTANCE_END).then_some(stored_end)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
@@ -71,6 +82,17 @@ pub struct Template {
     pub max_lifetime: String,
     #[serde(default)]
     pub fire_is_due: bool,
+}
+
+impl Template {
+    pub(crate) fn lifetime(&self) -> Result<TemplateLifetime, ManifestError> {
+        TemplateLifetime::parse(&self.max_lifetime).ok_or_else(|| {
+            bound(
+                "template.max_lifetime",
+                "must be a positive duration or until_stopped",
+            )
+        })
+    }
 }
 
 fn bound(field: impl Into<String>, reason: impl Into<String>) -> ManifestError {
@@ -163,10 +185,20 @@ pub(crate) fn check(manifest: &Manifest) -> Result<(), ManifestError> {
         if limits.max_live.is_some_and(|n| !(1..=10_000).contains(&n)) {
             return Err(bound("template.max_live", "must be 1 to 10000"));
         }
-        if duration_ms(&limits.max_lifetime).is_none() {
+        // These templates use a deadline for catch-up, a due-time promise, or
+        // setup that receives the expiry in its creation trigger.
+        if limits.lifetime()? == TemplateLifetime::UntilStopped
+            && (manifest
+                .trigger
+                .schedule
+                .as_ref()
+                .is_some_and(|s| s.at.is_some())
+                || limits.fire_is_due
+                || manifest.trigger.on_create == Some(true))
+        {
             return Err(bound(
                 "template.max_lifetime",
-                "must be a positive duration",
+                "until_stopped cannot be used with a one-shot schedule, fire_is_due, or on_create",
             ));
         }
         if decls.len() > 16 {
@@ -1332,6 +1364,22 @@ fn stopped_words(conn: &rusqlite::Connection, flow: &str) -> crate::Result<(Stri
     let by = record.and_then(|flow| flow.disabled_by.as_deref());
     let reason = record.and_then(|flow| flow.disabled_reason.as_deref());
     let (because, advice) = match by {
+        Some(by)
+            if install::is_operator(by)
+                && reason == Some(operator_stop::REASON)
+                && crate::decisions::resume::awaiting_resume(conn, flow)? =>
+        {
+            (
+                "the person removed an automation for this target",
+                "Don't create another copy. Wait for the person to press Resume",
+            )
+        }
+        // Resuming the original watch does not lift a different copy's pause.
+        // That copy can outlive its question.
+        Some(by) if install::is_operator(by) && reason == Some(operator_stop::REASON) => (
+            "this copy still needs the person's approval",
+            "Don't create another copy. Only the person can press Resume for this copy in Flows",
+        ),
         Some(by) if install::is_operator(by) => (
             "the person switched it off or removed it",
             "Ask them to press Resume under Flows",
@@ -1366,6 +1414,42 @@ pub(crate) fn missing_creation_key(flow: &str) -> String {
     format!("creation_missing:{flow}")
 }
 
+pub(crate) fn creation_source_key(flow: &str) -> String {
+    format!("creation_source:{flow}")
+}
+
+/// A moved lifetime can have a higher local number but still owe its original
+/// creation trigger. The binding is valid only for the local lifetime it names.
+pub(crate) fn creation_source_incarnation(
+    conn: &rusqlite::Connection,
+    flow: &str,
+) -> crate::Result<i64> {
+    let (incarnation, binding): (i64, Option<String>) = conn.query_row(
+        "SELECT t.incarnation,m.value FROM template_instances t
+         LEFT JOIN meta m ON m.key=?2 WHERE t.flow_id=?1",
+        rusqlite::params![flow, creation_source_key(flow)],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let Some(binding) = binding else {
+        return Ok(incarnation);
+    };
+    // The source number identifies the setup run as `created:<source>`.
+    // Ignore a binding for another lifetime, but never guess a damaged one:
+    // using the local number instead could run setup twice.
+    let damaged = || crate::CoreError::Corrupt("invalid creation trigger binding".into());
+    let (bound, source) = binding.split_once(':').ok_or_else(damaged)?;
+    let bound = bound.parse::<i64>().map_err(|_| damaged())?;
+    let source = source.parse::<i64>().map_err(|_| damaged())?;
+    if !(1..=bound).contains(&source) {
+        return Err(damaged());
+    }
+    Ok(if bound == incarnation {
+        source
+    } else {
+        incarnation
+    })
+}
+
 /// The live instances that are switched on although their creation run is noted
 /// as missing. That happens if an earlier build, which doesn't know the note, was
 /// put back and switched the instance on, or if the run couldn't be admitted at
@@ -1388,7 +1472,7 @@ fn owing_creation(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<St
 }
 
 /// Whether the instance's current lifetime still lacks its creation run.
-fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
+pub(crate) fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM meta m JOIN template_instances t ON t.flow_id=?2
              WHERE m.key=?1 AND m.value=CAST(t.incarnation AS TEXT))",
@@ -1400,12 +1484,7 @@ fn creation_missing(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bo
 /// Whether the creation run of the instance's current lifetime was admitted on
 /// this computer. The record of a trigger outlives its run.
 fn creation_admitted(conn: &rusqlite::Connection, flow: &str) -> crate::Result<bool> {
-    let incarnation: i64 = conn.query_row(
-        "SELECT incarnation FROM template_instances WHERE flow_id=?1",
-        [flow],
-        |r| r.get(0),
-    )?;
-    let trigger = crate::run_admission::creation_trigger(incarnation);
+    let trigger = crate::run_admission::creation_trigger(creation_source_incarnation(conn, flow)?);
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2)
              OR EXISTS(SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?3)",
@@ -1469,6 +1548,166 @@ fn creation_refused(
 pub struct InstanceNotes {
     pub setup_kept: bool,
     pub extended_for_catch_up: bool,
+    pub persona_managed: bool,
+}
+
+/// A request to start or repeat a regular template instance.
+pub enum InstanceLifetimeRequest<'a> {
+    /// An explicit duration, including for a template that allows no end.
+    Dated(&'a str),
+    /// Only a confirmed capability permits a new lifetime without an end.
+    Omitted {
+        without_end_capability: Option<bool>,
+    },
+}
+
+enum InstanceStart<'a> {
+    Requested(InstanceLifetimeRequest<'a>),
+    Moved(&'a crate::agent_move::waiting::Waiting),
+}
+
+struct ExistingInstance {
+    package: Option<String>,
+    owner: Option<String>,
+    approved_version: Option<u32>,
+    removed: bool,
+    params: Option<String>,
+    end: Option<i64>,
+    expiry_notified: Option<bool>,
+    current_version: Option<u32>,
+    removed_by: Option<String>,
+}
+
+/// A moved copy carries its deadline. Only a finite copy staying at the
+/// version it ran can keep a deadline beyond that version's current limit.
+pub(crate) fn check_moved_lifetime(
+    stored_end: i64,
+    limit: TemplateLifetime,
+    now: i64,
+    same_version: bool,
+) -> Result<(), Refusal> {
+    let TemplateLifetime::Dated(max_ms) = limit else {
+        return Ok(());
+    };
+    let message = match instance_deadline(stored_end) {
+        None => "the instance has no end, but this version requires a finite lifetime",
+        Some(end) if !same_version && end > now.saturating_add(max_ms) => {
+            "the instance's remaining lifetime is longer than this version allows"
+        }
+        Some(_) => return Ok(()),
+    };
+    Err(Refusal {
+        code: "lifetime_too_long",
+        message: Some(message.into()),
+        detail: Value::Null,
+    })
+}
+
+fn requested_end(
+    start: InstanceStart<'_>,
+    limit: TemplateLifetime,
+    now: i64,
+    once_at: Option<jiff::Timestamp>,
+    previous_end: Option<i64>,
+    live: bool,
+    same_version: bool,
+) -> Result<(i64, bool), Refusal> {
+    let catch_up = match (once_at, limit) {
+        (Some(at), TemplateLifetime::Dated(max_ms)) => {
+            Some(earliest_end(at.as_millisecond(), now, max_ms))
+        }
+        _ => None,
+    };
+    let InstanceStart::Requested(request) = start else {
+        // Resuming a move carries the old end, not a new lifetime request.
+        return Ok((
+            previous_end.unwrap_or(now).max(catch_up.unwrap_or(now)),
+            false,
+        ));
+    };
+    let invalid_duration = || Refusal {
+        code: "invalid_params",
+        message: None,
+        detail: json!({"field":"expires_in"}),
+    };
+    let too_long = || Refusal {
+        code: "lifetime_too_long",
+        message: None,
+        detail: Value::Null,
+    };
+    let previous_deadline = previous_end.map(instance_deadline);
+    if live && previous_deadline == Some(None) {
+        let mut refusal = match (limit, &request) {
+            (TemplateLifetime::UntilStopped, InstanceLifetimeRequest::Omitted { .. }) => {
+                return Ok((NO_INSTANCE_END, false));
+            }
+            (TemplateLifetime::UntilStopped, _) => invalid_duration(),
+            (TemplateLifetime::Dated(_), _) => too_long(),
+        };
+        refusal.message = Some("End the copy first, then request a finite lifetime.".into());
+        return Err(refusal);
+    }
+    let text = match request {
+        InstanceLifetimeRequest::Dated(text) => text,
+        InstanceLifetimeRequest::Omitted {
+            without_end_capability,
+        } => {
+            if matches!(limit, TemplateLifetime::Dated(_)) {
+                return Err(invalid_duration());
+            }
+            if live && let Some(Some(end)) = previous_deadline {
+                return Ok((end, false));
+            }
+            if without_end_capability == Some(true) {
+                return Ok((NO_INSTANCE_END, false));
+            }
+            return Err(Refusal {
+                code: "version_not_approved",
+                message: Some("Update Agent Coordination on this computer before starting a copy without an end.".into()),
+                detail: Value::Null,
+            });
+        }
+    };
+    let lifetime = duration_ms(text).ok_or_else(invalid_duration)?;
+    if let TemplateLifetime::Dated(max_ms) = limit
+        && lifetime > max_ms
+    {
+        return Err(too_long());
+    }
+    let end = now
+        .checked_add(lifetime)
+        .filter(|&end| {
+            limit != TemplateLifetime::UntilStopped
+                || jiff::Timestamp::from_millisecond(end).is_ok()
+        })
+        .ok_or_else(invalid_duration)?;
+    // A one-shot gets its catch-up window even if the request was shorter.
+    let requested = catch_up.map_or(end, |minimum| end.max(minimum));
+    let mut previous = previous_deadline.flatten();
+    match limit {
+        TemplateLifetime::UntilStopped if !live => previous = None,
+        TemplateLifetime::Dated(max_ms)
+            if previous.is_some_and(|end| end > now.saturating_add(max_ms)) =>
+        {
+            if !live {
+                previous = None;
+            } else if !same_version {
+                return Err(too_long());
+            }
+        }
+        _ => {}
+    }
+    let expiry = previous.map_or(requested, |end| requested.max(end));
+    if !live && once_at.is_some_and(|at| expiry <= at.as_millisecond()) {
+        return Err(Refusal {
+            code: "invalid_params",
+            message: Some("Choose an earlier time so the copy can run before it expires.".into()),
+            detail: json!({"field":"params"}),
+        });
+    }
+    // If the previous expiry is later still, keeping it is why the copy lives
+    // longer, not extra time for the one-shot.
+    Ok((expiry, requested > end && expiry == requested))
 }
 
 impl crate::Runtime {
@@ -1502,14 +1741,35 @@ impl crate::Runtime {
         expires_in: &str,
         maker: crate::packages::InstanceMaker<'_>,
     ) -> Result<(Value, InstanceNotes), TemplateError> {
+        self.instantiate_selected_with_lifetime(
+            requested_template,
+            version,
+            agent,
+            values,
+            InstanceLifetimeRequest::Dated(expires_in),
+            maker,
+        )
+    }
+
+    /// Like [`Self::instantiate_selected`], accepting an omitted lifetime. The
+    /// caller checks for `flow-instances-without-end/v1` in Agent Coordination
+    /// before entering the store.
+    pub fn instantiate_selected_with_lifetime(
+        &self,
+        requested_template: &str,
+        version: Option<u32>,
+        agent: &str,
+        values: &Value,
+        lifetime: InstanceLifetimeRequest<'_>,
+        maker: crate::packages::InstanceMaker<'_>,
+    ) -> Result<(Value, InstanceNotes), TemplateError> {
         self.instantiate_or_resume(
             requested_template,
             version,
             agent,
             values,
-            Some(expires_in),
+            InstanceStart::Requested(lifetime),
             maker,
-            None,
         )
     }
 
@@ -1527,24 +1787,32 @@ impl crate::Runtime {
     ) -> Result<(), TemplateError> {
         let agent = &waiting.agent;
         let maker = crate::packages::InstanceMaker::Agent { agent_id: agent };
-        self.instantiate_or_resume(template, version, agent, values, None, maker, Some(waiting))
-            .map(drop)
+        self.instantiate_or_resume(
+            template,
+            version,
+            agent,
+            values,
+            InstanceStart::Moved(waiting),
+            maker,
+        )
+        .map(drop)
     }
 
-    /// `expires_in` is `None` only for a `waiting` instance, which has its end.
-    #[allow(clippy::too_many_arguments)]
     fn instantiate_or_resume(
         &self,
         requested_template: &str,
         version: Option<u32>,
         agent: &str,
         values: &Value,
-        expires_in: Option<&str>,
+        start: InstanceStart<'_>,
         maker: crate::packages::InstanceMaker<'_>,
-        waiting: Option<&crate::agent_move::waiting::Waiting>,
     ) -> Result<(Value, InstanceNotes), TemplateError> {
         use crate::{agent_retirement as identity, catalog_consumer, catalog_templates, packages};
         use rusqlite::{OptionalExtension, params};
+        let waiting = match &start {
+            InstanceStart::Moved(waiting) => Some(*waiting),
+            InstanceStart::Requested(_) => None,
+        };
         let made_by = maker.stored();
         let explicit = version.is_some();
         let mapped = basal_host::catalog_consumer::map_name(requested_template);
@@ -1636,6 +1904,9 @@ impl crate::Runtime {
             .check_package_notice_eligibility()
             .map_err(|e| refused("notice_grant_invalid", Value::String(e.to_string())))?;
         let limits = policy(&manifest).map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
+        let lifetime_limit = limits
+            .lifetime()
+            .map_err(|e| crate::CoreError::Corrupt(e.to_string()))?;
         // Only the agent itself may change its ensured copy this way. For
         // anybody else the copy counts towards the limit, as below.
         let own =
@@ -1648,7 +1919,13 @@ impl crate::Runtime {
             if moved_to.is_some() {
                 reply["moved_from"] = json!(requested_template);
             }
-            return Ok((reply, InstanceNotes::default()));
+            return Ok((
+                reply,
+                InstanceNotes {
+                    persona_managed: true,
+                    ..InstanceNotes::default()
+                },
+            ));
         }
         let seen = identity::before_read(self, agent)?;
         // The registry read pages core's agent list over the network, so it
@@ -1675,19 +1952,6 @@ impl crate::Runtime {
                 &projects,
                 schedule_spec::system_zone_name,
             )?;
-            let lifetime = match expires_in {
-                Some(text) => duration_ms(text)
-                    .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?,
-                // The later of two ends counts, so this keeps the instance's own.
-                None => 0,
-            };
-            let max_lifetime = duration_ms(&limits.max_lifetime).unwrap();
-            if lifetime > max_lifetime {
-                return Err(refused("lifetime_too_long", Value::Null));
-            }
-            let expires_at = now
-                .checked_add(lifetime)
-                .ok_or_else(|| refused("invalid_params", json!({"field":"expires_in"})))?;
             let id = instance_id(template, agent, &values);
             if waiting.is_some_and(|waiting| waiting.flow_id != id) {
                 return Err(Refusal {
@@ -1708,18 +1972,11 @@ impl crate::Runtime {
                 .schedule
                 .as_ref()
                 .and_then(|schedule| timestamp(schedule.at.as_deref()?));
-            // A shorter lifetime is raised instead of refused. The reply and the
-            // event name the real end.
-            let expires_at = once_at.map_or(expires_at, |at| {
-                let minimum = earliest_end(at.as_millisecond(), now, max_lifetime);
-                notes.extended_for_catch_up = expires_in.is_some() && expires_at < minimum;
-                expires_at.max(minimum)
-            });
             let stored = canonical_params(&values);
             Ok((
                 values,
                 warnings,
-                expires_at,
+                once_at,
                 id,
                 grant_guards,
                 effective_manifest,
@@ -1764,7 +2021,7 @@ impl crate::Runtime {
                     refusal = Some(error);
                     return Ok(Value::Null);
                 }
-                let (values, warnings, expires_at, id, grant_guards, effective_manifest, stored) =
+                let (values, warnings, once_at, id, grant_guards, effective_manifest, stored) =
                     match prepared {
                         Ok(prepared) => prepared,
                         Err(error) => {
@@ -1774,40 +2031,80 @@ impl crate::Runtime {
                     };
                 let time = jiff::Timestamp::from_millisecond(now)
                     .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
+                // If the clock ran ahead and announced expiry too soon, bring
+                // the copy back before checking whether it is live. A refusal
+                // leaves that repair for the scheduler.
+                tx.execute_batch("SAVEPOINT template_instantiation")?;
+                let mut reject = |error| {
+                    tx.execute_batch(
+                        "ROLLBACK TO template_instantiation; RELEASE template_instantiation",
+                    )?;
+                    refusal = Some(error);
+                    Ok(Value::Null)
+                };
                 undo_early_end(tx, &id, now)?;
-                let existing = tx.query_row("SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at,t.expiry_notified FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1", [&id], |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,Option<bool>>(6)?))).optional()?;
+                let existing = tx.query_row(
+                    "SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at,t.expiry_notified,t.current_version,f.removed_by
+                     FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1",
+                    [&id],
+                    |r| Ok(ExistingInstance {
+                        package: r.get(0)?, owner: r.get(1)?, approved_version: r.get(2)?, removed: r.get(3)?,
+                        params: r.get(4)?, end: r.get(5)?, expiry_notified: r.get(6)?, current_version: r.get(7)?,
+                        removed_by: r.get(8)?,
+                    }),
+                ).optional()?;
                 // A move back replaces an instance that the incoming copy
                 // doesn't carry. Only its flow's row stays, without its values.
                 // The id is made from the template, the agent and the values,
                 // so it still proves that the row is this instance's.
                 let replaced = existing
                     .as_ref()
-                    .is_some_and(|(_, _, _, removed, values, _, _)| *removed && values.is_none());
+                    .is_some_and(|e| e.removed && e.params.is_none());
                 if packages::is_registered(tx, &id)?
-                    || existing.as_ref().is_some_and(|(p, o, _, _, values, _, _)| {
-                        p.as_deref() != Some(template)
-                            || o.as_deref() != Some(agent)
-                            || (!replaced && values.as_deref() != Some(&stored))
+                    || existing.as_ref().is_some_and(|e| {
+                        e.package.as_deref() != Some(template)
+                            || e.owner.as_deref() != Some(agent)
+                            || (!replaced && e.params.as_deref() != Some(&stored))
                     })
                 {
-                    refusal = Some(refused("instance_id_conflict", Value::Null));
-                    return Ok(Value::Null);
+                    return reject(refused("instance_id_conflict", Value::Null));
                 }
                 if crate::install::revocation(tx, &id, version)?.is_some() {
-                    refusal = Some(version_refused("version_revoked"));
-                    return Ok(Value::Null);
+                    return reject(version_refused("version_revoked"));
                 }
                 // An instance whose expiry was announced is over, even if this
                 // call read the time a moment before the expiry.
-                let reopen = existing
-                    .as_ref()
-                    .is_some_and(|e| e.3 || e.5.is_some_and(|at| at <= now) || e.6 == Some(true));
-                if let Some(waiting) = waiting
-                    && (existing.is_none() || reopen || !waiting.still(tx)?)
-                {
-                    refusal = Some(refused("not_waiting", Value::Null));
-                    return Ok(Value::Null);
+                let reopen = existing.as_ref().is_some_and(|e| {
+                    e.removed
+                        || e.end.is_some_and(|at| at <= now)
+                        || e.expiry_notified == Some(true)
+                });
+                if let Some(waiting) = waiting {
+                    let Some(end) = existing.as_ref().and_then(|e| e.end) else {
+                        return reject(refused("not_waiting", Value::Null));
+                    };
+                    if reopen || !waiting.still(tx)? {
+                        return reject(refused("not_waiting", Value::Null));
+                    }
+                    if let Err(error) =
+                        check_moved_lifetime(end, lifetime_limit, now, version == waiting.version)
+                    {
+                        return reject(error.into());
+                    }
                 }
+                let (expiry, extended_for_catch_up) = match requested_end(
+                    start,
+                    lifetime_limit,
+                    now,
+                    once_at,
+                    existing.as_ref().and_then(|e| e.end),
+                    existing.is_some() && !reopen,
+                    existing.as_ref().and_then(|e| e.current_version) == Some(version),
+                ) {
+                    Ok(end) => end,
+                    Err(error) => return reject(error.into()),
+                };
+                notes.extended_for_catch_up = extended_for_catch_up;
                 if existing.is_none() || reopen {
                     let agent_live: u32 = tx.query_row("SELECT count(*) FROM template_instances t JOIN flows f USING(flow_id) WHERE f.package=?1 AND f.owner=?2 AND f.removed=0 AND t.expires_at>?3", params![template,agent,now], |r|r.get(0))?;
                     // The persona owns its copy and can always ensure it. A
@@ -1823,14 +2120,35 @@ impl crate::Runtime {
                             .map(|limit| (limit, "template"))
                     };
                     if let Some((limit, scope)) = limit {
-                        refusal = Some(refused(
+                        return reject(refused(
                             "instance_limit_reached",
                             json!({"limit":limit,"scope":scope}),
                         ));
-                        return Ok(Value::Null);
                     }
                 }
-                let created = existing.is_none() || existing.as_ref().is_some_and(|e| e.3);
+                let created = existing.is_none() || existing.as_ref().is_some_and(|e| e.removed);
+                let starting = created || reopen;
+                let own_removal = existing
+                    .as_ref()
+                    .and_then(|e| e.removed_by.as_deref())
+                    .filter(|by| crate::install::is_operator(by));
+                let target_removal = if !starting {
+                    None
+                } else if let Some(by) = own_removal {
+                    Some(by.to_owned())
+                } else {
+                    match operator_stop::matching_removal(tx, template, agent, &values)? {
+                        operator_stop::Removal::None => None,
+                        operator_stop::Removal::Matched(by) => Some(by),
+                        operator_stop::Removal::Unreadable => {
+                            return reject(Refusal {
+                                code: "removed_target_unreadable",
+                                message: Some("Automations couldn't check what the person removed. Nothing started.".into()),
+                                detail: Value::Null,
+                            }.into());
+                        }
+                    }
+                };
                 // An expired instance starts over too: whatever its setup
                 // arranged elsewhere may have ended with the old lifetime.
                 let has_creation = effective_manifest.trigger.on_create == Some(true);
@@ -1839,17 +2157,13 @@ impl crate::Runtime {
                 // the run, and switching it on starts the run. If the run
                 // couldn't be admitted then, the next call here starts it. Any
                 // other refusal of the run leaves things as they were.
-                let stopped_by_person = existing.is_some()
-                    && crate::install::flow(tx, &id)?
-                        .and_then(|flow| flow.disabled_by)
-                        .is_some_and(|by| crate::install::is_operator(&by));
-                let starting = created || reopen;
+                let stopped_by_person = target_removal.is_some()
+                    || (existing.is_some()
+                        && crate::install::flow(tx, &id)?
+                            .and_then(|flow| flow.disabled_by)
+                            .is_some_and(|by| crate::install::is_operator(&by)));
                 let on_create =
                     has_creation && !stopped_by_person && (starting || creation_missing(tx, &id)?);
-                if on_create {
-                    // A refused run must leave neither a new instance nor a reopened one.
-                    tx.execute_batch("SAVEPOINT template_creation")?;
-                }
                 if reopen {
                     crate::events::refuse_waiting(tx, &id)?;
                     // What the old lifetime had planned must not run in the
@@ -1860,20 +2174,37 @@ impl crate::Runtime {
                     // lifetime would keep every new one waiting.
                     left_over = crate::run_removal::capture(tx, &id, now)?;
                 }
-                let expiry = existing
-                    .as_ref()
-                    .and_then(|e| e.5)
-                    .unwrap_or(expires_at)
-                    .max(expires_at);
-                // If the previous expiry was later still, keeping it is why the
-                // instance lives longer, not the extra time for a missed run.
-                notes.extended_for_catch_up &= expiry == expires_at;
                 // Record a passed deadline before a renewal can replace it, even if
                 // the scheduler has not yet had a chance to observe the expiry.
                 expire_schedules(tx, now)?;
                 let first_catalog_use =
                     from_catalog && !catalog_templates::live_for(tx, template, agent)?;
-                tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by) VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,removed_by=NULL,removed_at=NULL,first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)", params![id,agent,version,now,template,made_by])?;
+                // Keep the removal on the exact template instance the person
+                // removed until they resume it. A new watch for the same target
+                // starts paused, but the person never removed that watch.
+                tx.execute(
+                    "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by)
+                     VALUES (?1,?2,?3,?4,?5,?4,?6)
+                     ON CONFLICT(flow_id) DO UPDATE SET approved_version=excluded.approved_version,removed=0,
+                         removed_by=CASE WHEN ?7 THEN flows.removed_by END,
+                         removed_at=CASE WHEN ?7 THEN flows.removed_at END,
+                         first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)",
+                    params![id, agent, version, now, template, made_by, own_removal.is_some()],
+                )?;
+                if let Some(by) = &target_removal {
+                    // The default operator's removal audit omits the prefix
+                    // that the disable state uses.
+                    let by = if by == "operator" {
+                        "operator:operator"
+                    } else {
+                        by
+                    };
+                    tx.execute(
+                        "UPDATE flows SET state='disabled',disabled_by=?2,disabled_reason=?3,disabled_at=?4
+                         WHERE flow_id=?1",
+                        params![id, by, operator_stop::REASON, now],
+                    )?;
+                }
                 packages::materialize_version(tx, &id, version, now)?;
                 // A lifetime's creation run and an event are known by their
                 // number, here and by readers elsewhere, so none may come
@@ -1885,6 +2216,9 @@ impl crate::Runtime {
                     (1, 0)
                 };
                 tx.execute("INSERT INTO template_instances(flow_id,params,expires_at,grant_guards,current_version,incarnation,seq) VALUES (?1,?2,?3,?5,?6,?7,?8) ON CONFLICT(flow_id) DO UPDATE SET expires_at=excluded.expires_at,grant_guards=excluded.grant_guards,incarnation=template_instances.incarnation+?4,current_version=excluded.current_version", params![id,stored,expiry,i64::from(reopen),grant_guards,version,incarnation,seq])?;
+                if starting {
+                    tx.execute("DELETE FROM meta WHERE key=?1", [creation_source_key(&id)])?;
+                }
                 if replaced {
                     crate::agent_move::lift_replaced(tx, &id)?;
                 }
@@ -1904,13 +2238,13 @@ impl crate::Runtime {
                     Some("flow_instance_created")
                 } else if existing
                     .as_ref()
-                    .is_some_and(|e| e.2 != Some(version) || e.5 != Some(expiry))
+                    .is_some_and(|e| e.approved_version != Some(version) || e.end != Some(expiry))
                 {
                     Some("flow_instance_extended")
                 } else {
                     None
                 };
-                if existing.as_ref().and_then(|e| e.2) != Some(version) {
+                if existing.as_ref().and_then(|e| e.approved_version) != Some(version) {
                     if let Some(spec) = effective_manifest.trigger.schedule.clone() {
                         crate::schedule::table::approve_instance(
                             tx,
@@ -1952,13 +2286,8 @@ impl crate::Runtime {
                     };
                     let admission = self.staged_admission().instance_created(tx, &id, &ctx)?;
                     if let Some(error) = creation_refused(tx, &id, &admission)? {
-                        tx.execute_batch(
-                            "ROLLBACK TO template_creation; RELEASE template_creation",
-                        )?;
-                        refusal = Some(error);
-                        return Ok(Value::Null);
+                        return reject(error);
                     }
-                    tx.execute_batch("RELEASE template_creation")?;
                     tx.execute("DELETE FROM meta WHERE key=?1", [missing_creation_key(&id)])?;
                     creation = Some(admission);
                 } else if has_creation && starting {
@@ -1971,14 +2300,36 @@ impl crate::Runtime {
                 } else if has_creation {
                     notes.setup_kept = creation_admitted(tx, &id)?;
                 }
+                // Only the owner's request can raise the first resume question.
+                // If an operator or module changes a live copy, any open question
+                // must refer to the new version and end date.
+                let can_update_question = !starting
+                    && matches!(
+                        maker,
+                        packages::InstanceMaker::Operator | packages::InstanceMaker::Module { .. }
+                    );
+                if (own || can_update_question)
+                    && waiting.is_none()
+                    && stopped_by_person
+                    && event.is_some()
+                {
+                    crate::decisions::resume::request(
+                        tx,
+                        &id,
+                        now,
+                        own && target_removal.is_some(),
+                    )?;
+                }
                 let next_fire = crate::template_events::next_fire_at_ms(tx, &id, now)?;
-                let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":expiry,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
+                let deadline = instance_deadline(expiry);
+                let mut reply = json!({"flow_id":id,"template":template,"version":version,"agent_id":agent,"params":values,"expires_at":deadline,"new":existing.is_none(),"next_fire_at_ms":next_fire,"fire_is_due":effective_manifest.fire_is_due()});
                 if !warnings.is_empty() {
                     reply["warnings"] = json!(warnings);
                 }
                 if crate::install::is_disabled(tx, &id)? {
                     reply["paused"] = json!(true);
                 }
+                tx.execute_batch("RELEASE template_instantiation")?;
                 Ok(reply)
             },
         )?;
@@ -2324,6 +2675,7 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
     expire_schedules(tx, now)?;
     let changed = tx.execute("UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND removed=0 AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)", rusqlite::params![flow_id, now])?;
     if changed > 0 {
+        crate::decisions::close_stale_reenable(tx, flow_id, now)?;
         crate::run_removal::capture(tx, flow_id, now)?;
         crate::template_events::enqueue_if_readable(tx, flow_id, "flow_instance_ended", now)?;
         if !expired(tx, flow_id, now)? {
@@ -2374,7 +2726,8 @@ fn early_ends(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<(Strin
     let mut stmt = conn.prepare(&format!(
         "SELECT t.flow_id,t.expires_at,f.created_at,{at},COALESCE({},{})
          FROM schedules s CROSS JOIN template_instances t USING(flow_id) JOIN flows f USING(flow_id)
-         WHERE f.removed=0 AND f.agent_retirement IS NULL AND t.expiry_notified=0 AND t.expires_at>?1
+         WHERE f.removed=0 AND f.agent_retirement IS NULL AND t.expiry_notified=0
+           AND t.expires_at>?1 AND t.expires_at<>?2
            AND {at} IS NOT NULL AND {}
            AND (s.next_due_ms IS NOT NULL
                 OR EXISTS(SELECT 1 FROM schedule_fires p WHERE p.flow_id=t.flow_id)
@@ -2384,17 +2737,17 @@ fn early_ends(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<(Strin
         max_lifetime("catalog_installs"),
         crate::agent_move::not_held("t.flow_id")
     ))?;
-    let mut rows = stmt.query([now])?;
+    let mut rows = stmt.query([now, NO_INSTANCE_END])?;
     let mut early = Vec::new();
     while let Some(r) = rows.next()? {
         let (expires_at, created_at): (i64, i64) = (r.get(1)?, r.get(2)?);
         let at = r.get::<_, Option<String>>(3)?;
         let max_lifetime = r.get::<_, Option<String>>(4)?;
-        if let (Some(at), Some(max_lifetime)) = (
+        if let (Some(at), Some(TemplateLifetime::Dated(max_ms))) = (
             at.as_deref().and_then(timestamp),
-            max_lifetime.as_deref().and_then(duration_ms),
+            max_lifetime.as_deref().and_then(TemplateLifetime::parse),
         ) {
-            let end = earliest_end(at.as_millisecond(), created_at, max_lifetime);
+            let end = earliest_end(at.as_millisecond(), created_at, max_ms);
             if end > expires_at {
                 early.push((r.get(0)?, end));
             }
@@ -2451,14 +2804,17 @@ struct KnownEnds {
     announced: Option<i64>,
 }
 
-/// A SQL condition on the instance `t`: its end may be handled here now.
+/// A SQL condition on the instance `t`: it has a deadline that may be handled here.
 ///
 /// An agent that is being moved, lives on another computer or is archived is
 /// held, and its rows stay unchanged. Its instances still can't run
 /// after their end, because admission checks the time itself. An end that
 /// passes meanwhile is handled once the agent is active here again.
 fn may_end() -> String {
-    crate::agent_move::not_held("t.flow_id")
+    format!(
+        "t.expires_at<>{NO_INSTANCE_END} AND {}",
+        crate::agent_move::not_held("t.flow_id")
+    )
 }
 
 /// The instances whose end is still to be announced.
@@ -2602,6 +2958,7 @@ pub(crate) fn expire_schedules(tx: &rusqlite::Transaction<'_>, now: i64) -> crat
     };
     for id in ids {
         crate::template_events::enqueue_if_readable(tx, &id, "flow_instance_expired", now)?;
+        crate::decisions::close_stale_reenable(tx, &id, now)?;
         tx.execute(
             "UPDATE template_instances SET expiry_notified=1 WHERE flow_id=?1",
             [&id],

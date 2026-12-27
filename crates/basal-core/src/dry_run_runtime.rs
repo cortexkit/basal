@@ -1,9 +1,19 @@
 //! Ephemeral inspection for dry runs; ordinary runtimes keep summaries only.
-use crate::{Config, CoreError, Hooks, Result, Runtime, Store, channel::WorkerSource};
+use basal_host::{builtins::TemplateRoot, project_folders::ProjectFolders};
+use basal_proto::JsonText;
+use serde_json::{Value, json};
+
+use crate::install::{
+    self, ApprovalProvenance, InstallError, InstallRequest, Installed, Validation,
+};
+use crate::run_admission::{RunAdmission, RunInputs};
+use crate::{
+    Admission, Config, CoreError, Hooks, Manifest, Result, Runtime, Store, channel::WorkerSource,
+};
 use std::{
     ops::Deref,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Owns both a scratch runtime and the fresh directory it exclusively created.
@@ -11,7 +21,60 @@ use std::{
 pub struct ScratchRuntime {
     runtime: Option<Runtime>,
     directory: PathBuf,
+    prepared: OnceLock<()>,
 }
+
+/// A template or package copy's inputs as resolved by the preview caller.
+pub struct PreviewBinding<'a> {
+    pub agent_id: &'a str,
+    pub params: &'a Value,
+    pub guards: &'a [TemplateRoot],
+    pub projects: Option<Arc<ProjectFolders>>,
+}
+
+#[derive(Debug)]
+pub enum PreviewPrepareError {
+    Install(InstallError),
+    Approve(CoreError),
+    Setup(CoreError),
+}
+
+/// A local approval and its inputs, usable only in the scratch store that prepared it.
+pub struct PreparedPreview<'a> {
+    scratch: &'a ScratchRuntime,
+    installed: Installed,
+    inputs: RunInputs,
+}
+
+impl PreparedPreview<'_> {
+    pub fn flow_id(&self) -> &str {
+        &self.installed.flow_id
+    }
+
+    /// Admits a fire using the prepared flow, not a caller-supplied flow id.
+    pub fn admit_trigger(&self, trigger_id: &str, trigger: JsonText) -> Result<Admission> {
+        let rt = self.scratch;
+        if rt.is_stopping() {
+            return Err(CoreError::Unavailable(
+                "runtime stopped for recovery".into(),
+            ));
+        }
+        rt.publish_admission(RunAdmission::admit_preview(self, trigger_id, trigger)?)
+    }
+
+    pub(crate) fn scratch(&self) -> &ScratchRuntime {
+        self.scratch
+    }
+
+    pub(crate) fn matches_approval(&self, approval: &install::Approved) -> bool {
+        (self.installed.version, self.installed.code_hash) == (approval.version, approval.code_hash)
+    }
+
+    pub(crate) fn inputs(&self) -> &RunInputs {
+        &self.inputs
+    }
+}
+
 impl Deref for ScratchRuntime {
     type Target = Runtime;
     fn deref(&self) -> &Runtime {
@@ -19,17 +82,70 @@ impl Deref for ScratchRuntime {
     }
 }
 impl ScratchRuntime {
-    /// Approves a just-installed version in this scratch store so the preview
-    /// can run it. Only a scratch store offers this; the real store needs card
-    /// proof or a policy rule.
-    pub fn approve_for_preview(
+    /// Records the original bytes and approves them only in this scratch store.
+    /// The replay supplies the fires itself, so no schedule or card is created.
+    pub fn prepare_preview(
         &self,
-        flow_id: &str,
-        version: u32,
-        code_hash: &[u8; 32],
-    ) -> std::result::Result<(), crate::InstallError> {
-        self.approve_as_card(flow_id, version, code_hash, "dry-run")
-            .map(|_| ())
+        request: &InstallRequest,
+        manifest: &Manifest,
+        validation: Validation,
+        binding: Option<PreviewBinding<'_>>,
+    ) -> std::result::Result<PreparedPreview<'_>, PreviewPrepareError> {
+        // The list of project folders is pinned for the whole replay, not
+        // for an individual fire. A scratch runtime prepares only one replay.
+        self.prepared.set(()).map_err(|()| {
+            PreviewPrepareError::Setup(CoreError::Invalid(
+                "scratch preview already prepared".into(),
+            ))
+        })?;
+        let inputs = match &binding {
+            Some(binding) => RunInputs::preview(
+                json!({"agent_id": binding.agent_id}),
+                binding.params.clone(),
+                serde_json::to_value(binding.guards)
+                    .map_err(|e| PreviewPrepareError::Setup(CoreError::Corrupt(e.to_string())))?,
+            ),
+            None => RunInputs::default(),
+        };
+        let now_ms = self.config().clock.now_ms();
+        let mut approving = false;
+        let installed = self
+            .store()
+            .write(|tx| {
+                let installed = install::record(tx, manifest, request, validation, now_ms)
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                approving = true;
+                let (flow_id, version) = (&installed.flow_id, installed.version);
+                install::write_install_approval(
+                    tx,
+                    flow_id,
+                    version,
+                    now_ms,
+                    ("dry-run", ApprovalProvenance::Card),
+                )?;
+                install::write_flow_approval(tx, flow_id, version, &request.author, now_ms)?;
+                // Bound instances may have an `at` that has passed. Their fires
+                // are supplied by the replay, without the approval schedule check.
+                if binding.is_none() {
+                    install::check_preview_schedule(tx, flow_id, version, now_ms)?;
+                }
+                Ok(installed)
+            })
+            .map_err(|e| {
+                if approving && binding.is_none() {
+                    PreviewPrepareError::Approve(e)
+                } else {
+                    PreviewPrepareError::Install(e.into())
+                }
+            })?;
+        if let Some(projects) = binding.and_then(|b| b.projects) {
+            self.pin_project_folders(projects);
+        }
+        Ok(PreparedPreview {
+            scratch: self,
+            installed,
+            inputs,
+        })
     }
 }
 impl Drop for ScratchRuntime {
@@ -43,6 +159,10 @@ impl Drop for ScratchRuntime {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dry_run_runtime_tests.rs"]
+mod tests;
 /// Deletes what a killed process left of its dry runs: the folders directly in
 /// `root` whose name `is_scratch` accepts. Call it at startup, while the lease
 /// on the live store beside `root` proves that no other Basal works there.
@@ -98,6 +218,7 @@ impl Runtime {
         let mut scratch = ScratchRuntime {
             runtime: None,
             directory,
+            prepared: OnceLock::new(),
         };
         #[cfg(unix)]
         {
