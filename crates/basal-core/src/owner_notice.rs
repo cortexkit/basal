@@ -173,17 +173,18 @@ fn next_episode(tx: &Transaction, flow: &str, now: i64) -> Result<i64> {
 
 /// `tells_repeats` says that prefrontal takes the member `repeats`. An older one
 /// refuses a notice with it. `delivered` says that the run got a message through
-/// that wakes a Fonso. `key_gone` is the vault's code if it refused the run a
-/// declared key that was deleted or replaced. `refused_call` names the module and
-/// the code if the run failed with the refusal of one of its calls; it is told in
-/// place of `script`, and only here: the stored run keeps `script`.
+/// that wakes a Fonso. `secret_use_notice_code` is `not_found` or
+/// `credential_replaced` if the vault refused a declared key with either code.
+/// `refused_call` names the module and the code if the run failed with the refusal
+/// of one of its calls; it is told in place of `script`, and only here: the stored
+/// run keeps `script`.
 pub(crate) fn finish_run_staged(
     tx: &Transaction,
     run_id: &str,
     now: i64,
     tells_repeats: bool,
     delivered: bool,
-    key_gone: Option<&str>,
+    secret_use_notice_code: Option<&str>,
     refused_call: Option<&str>,
 ) -> Result<()> {
     finish(
@@ -192,7 +193,7 @@ pub(crate) fn finish_run_staged(
         now,
         tells_repeats,
         delivered,
-        key_gone,
+        secret_use_notice_code,
         refused_call,
     )
 }
@@ -342,7 +343,7 @@ fn finish(
     now: i64,
     tells_repeats: bool,
     delivered: bool,
-    key_gone: Option<&str>,
+    secret_use_notice_code: Option<&str>,
     refused_call: Option<&str>,
 ) -> Result<()> {
     let (flow, state, version, kind): (String, String, u32, Option<String>) = tx.query_row(
@@ -400,10 +401,10 @@ fn finish(
         // success, so later failures skip the history scan. A flow that keeps
         // failing would otherwise rescan its whole streak on every run, inside
         // the write transaction.
-        let told = match key_gone {
-            // No later run can do better until a new version is approved, so
-            // the first one is told. It ended with the script's own error, which
-            // wouldn't name the cause.
+        let told = match secret_use_notice_code {
+            // Tell the owner about the first failure so they can check the
+            // request and its permission. The script's error alone would not
+            // name the vault refusal.
             Some(code) if counted(tx, run_id, &state, kind.as_deref())? => {
                 let mut streak = streak(tx, &flow)?;
                 if let Some(latest) = &mut streak.latest {

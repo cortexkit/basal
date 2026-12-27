@@ -306,19 +306,26 @@ pub(crate) fn decode_use_reply(
     })
 }
 
-/// Whether the vault says with `code` that a declared key isn't there any more:
-/// it was deleted, or another one took its place. Both are final for the version
-/// that asked, because its approval was given for the old key.
-pub fn key_gone(code: &str) -> bool {
+/// Whether `code` is `not_found` or `credential_replaced`. `not_found` means the
+/// vault did not make the saved key available for this request, not that the key
+/// was necessarily deleted. `credential_replaced` names a replaced key.
+pub fn is_key_unavailable_or_replaced(code: &str) -> bool {
     matches!(code, "not_found" | "credential_replaced")
 }
 
+/// Compatibility name for [`is_key_unavailable_or_replaced`].
+pub use is_key_unavailable_or_replaced as key_gone;
+
 /// What a script is told when the vault refuses a key with `code`.
 pub(crate) fn refusal_message(code: &str) -> &'static str {
-    if key_gone(code) {
-        "the key was deleted or replaced, and this version isn't approved for a new one. Install the automation again as a new version and have it approved"
-    } else {
-        "secret use was refused"
+    match code {
+        "not_found" => {
+            "The automation could not use the saved key for this request. Check the request and its permission. If you want to restore access for a Fonso-written automation, submit a higher version for approval rather than resubmitting the same version."
+        }
+        "credential_replaced" => {
+            "The saved key was replaced. If you want to restore access for a Fonso-written automation, submit a higher version for approval rather than resubmitting the same version."
+        }
+        _ => "secret use was refused",
     }
 }
 

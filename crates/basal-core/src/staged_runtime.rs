@@ -291,8 +291,8 @@ struct Effects {
     tells_repeats: bool,
     /// See [`woke_a_fonso`].
     delivered: bool,
-    /// See [`key_gone`].
-    key_gone: Option<String>,
+    /// See [`secret_use_notice_code`].
+    secret_use_notice_code: Option<String>,
     /// See [`refused_call`].
     refused_call: Option<String>,
     refusals: Vec<String>,
@@ -315,7 +315,7 @@ impl TerminalWrite for Effects {
                 self.now,
                 self.tells_repeats,
                 self.delivered,
-                self.key_gone.as_deref(),
+                self.secret_use_notice_code.as_deref(),
                 self.refused_call.as_deref(),
             )?;
         }
@@ -357,9 +357,9 @@ impl TerminalEffects for Services {
                     .host
                     .core_capability_at_hand(crate::owner_cards::OWNER_CARDS_V1)
             });
-        let key_gone = key_gone(state);
+        let secret_use_notice_code = secret_use_notice_code(state);
         if terminal == RunState::Succeeded
-            && let Some(code) = &key_gone
+            && let Some(code) = &secret_use_notice_code
         {
             // The script dealt with the refusal, so its owner gets no notice.
             tracing::warn!(
@@ -368,7 +368,7 @@ impl TerminalEffects for Services {
                 version = live.flow_version,
                 run_id = %live.run_id,
                 %code,
-                "a run succeeded although a key it declares was deleted or replaced; the flow needs a new approved version"
+                "a run succeeded although the automation could not use the saved key for a request; check the request and its permission"
             );
         }
         let mut refusals = Vec::new();
@@ -395,7 +395,7 @@ impl TerminalEffects for Services {
                 }),
             tells_repeats,
             delivered: woke_a_fonso(state),
-            key_gone,
+            secret_use_notice_code,
             refused_call: self
                 .uncaught
                 .get()
@@ -419,9 +419,9 @@ fn woke_a_fonso(state: &State) -> bool {
     })
 }
 
-/// The vault's code if it refused this run a declared key because the key was
-/// deleted or replaced. With several such refusals it is the last one's.
-fn key_gone(state: &State) -> Option<String> {
+/// The last `not_found` or `credential_replaced` from a rejected fetch with a
+/// declared key. These codes warrant a notice on the first failed run.
+fn secret_use_notice_code(state: &State) -> Option<String> {
     let read = |text: &JsonText| serde_json::from_str::<serde_json::Value>(text.as_str()).ok();
     state.calls.values().rev().find_map(|call| {
         if call.identity.kind != CallKind::Primitive(Primitive::NetFetch) {
@@ -433,7 +433,7 @@ fn key_gone(state: &State) -> Option<String> {
             .filter(|arrival| arrival.settlement == Settlement::Rejected)?;
         read(&call.identity.args)?["options"].get("secret")?;
         let code = read(&arrival.value)?["code"].as_str()?.to_owned();
-        basal_host::secrets::key_gone(&code).then_some(code)
+        basal_host::secrets::is_key_unavailable_or_replaced(&code).then_some(code)
     })
 }
 

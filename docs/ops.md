@@ -1164,13 +1164,14 @@ count when the alert is enqueued:
 - 3 in all other cases.
 
 A failed run in which the vault refused a declared key with `not_found` or
-`credential_replaced` is told at once, whatever the count: the key was deleted or
-replaced, so every further run fails until a new version is approved. The
-notice's `error_kind` is then the vault's code, not the `script` that the run
-itself ended with. It opens the same episode as any other failure, so the owner
-hears of it once until a run succeeds. A run that succeeds because its script
-caught the refusal gives no notice. Basal logs a warning with the flow, its
-version and the code instead.
+`credential_replaced` is told at once, whatever the count. `not_found` means the
+automation could not use the saved key for that request; check the request and its
+permission. It does not show that the key was deleted or replaced.
+`credential_replaced` means the saved key was replaced. The notice's `error_kind`
+is the vault's code, not the `script` that the run itself ended with. The notice
+opens the same episode as any other failure, so the owner hears of it once until
+a run succeeds. A run that succeeds because its script caught the refusal gives
+no notice. Basal logs a warning with the flow, its version and the code instead.
 
 If the run failed because the script passed on the refusal of one of its calls to
 a module, the notice's `error_kind` is `script:<module>.<code>`, for example
