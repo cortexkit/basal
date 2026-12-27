@@ -115,7 +115,10 @@ scheduler's time zone database. If the name can't be resolved or is outside
 The manifest also gains a `template` object, required whenever `params` is present:
 - `max_per_agent`: 1 to 100. The most live instances of this template one agent may have.
 - `max_live` (optional): 1 to 10,000. The most live instances of this template across all agents.
-- `max_lifetime`: a duration. Every instance expires, and none may outlive this. For a template whose schedule fires once, allow at least 7 days more than its time can lie ahead: that is how long an instance lives on after its time, if it may, so that a computer that was off can catch up.
+- `max_lifetime` (required): a duration or `"until_stopped"`. With a duration, no copy may outlive that limit. For a one-shot schedule, allow at least 7 days more than its time can lie ahead so a computer that was off can catch up. `"until_stopped"` explicitly permits a regular copy with no end. It is refused with a one-shot `at` schedule, `fire_is_due: true` or `on_create: true`; setting either flag to `false` is allowed. Changing a duration to `"until_stopped"` requires approval and does not change any running copy.
+
+A catalog template that uses `"until_stopped"` requires `cap/basal.ongoing@1`.
+Basal builds that support it advertise `cap-basal-ongoing/v1`.
 
 A `duration` parameter's `min` must be at least basal's minimum schedule interval (60 seconds), including a script-only duration. A template whose `min` is lower is refused at registration with `template_bound_invalid`. A duration used as `trigger.schedule.interval` must also have `max` at most `365d`, the scheduler's ceiling. A script-only duration may have a larger positive maximum. Minimums must not exceed maximums; path/repo roots must be absolute after `~` expansion, or `"$projects"`; host, root and enum lists contain distinct entries. Host and root lists are nonempty, with at most 64 entries.
 
@@ -315,7 +318,9 @@ Request:
 {"template": "string", "version": 1, "params": {}, "expires_in": "7d"}
 ```
 
-Omit `version` to use the current approved version. `expires_in` is a duration, at most the template's `max_lifetime`. An instance whose schedule fires once (`at`) ends no earlier than 7 days after that time, or as late as `max_lifetime` allows, because a computer that is off at that time runs it when it is back. A shorter `expires_in` isn't refused, but raised to that end. An omitted `params` is the same as `{}`. Missing values use their defaults, if declared, or return `param_missing`.
+Omit `version` to use the newest approved version. For a dated version, give an `expires_in` duration no greater than `max_lifetime`. An instance whose schedule fires once (`at`) ends no earlier than 7 days after that time, or as late as `max_lifetime` allows. A shorter `expires_in` is raised to that end so a computer that was off can catch up. For an `until_stopped` version, omit `expires_in` to start a copy with no end, or give a duration whose end can be represented as a timestamp. `null`, non-strings and invalid durations are not omission. An omitted `params` is the same as `{}`. Missing values use their defaults, if declared, or return `param_missing`.
+
+A new or restarted copy without an end requires Agent Coordination on this computer to advertise `flow-instances-without-end/v1`. If that capability is missing or can't be checked, Basal refuses with `version_not_approved`; update Agent Coordination before trying again. Basal does not start a dated substitute. This check does not apply to dated copies or edits to an existing ensured copy.
 
 When a built-in template has moved to the catalog, either its old name or the
 catalog id works for instantiation. For example, `remind-at` and
@@ -331,7 +336,18 @@ Reply:
  "params": {}, "expires_at": 1793001600000, "new": true}
 ```
 
-`params` is echoed in canonical form, and `expires_at`, the real end, is in Unix milliseconds. Calling again with the same template, agent and values is idempotent: it moves the instance to the given version, extends `expires_at` to the new `expires_in` without ever shortening it, and answers `new: false`. If the instance is switched off, it stays off and the reply has `paused: true`; the `flow` tool also says why and what starts it again.
+`params` is echoed in canonical form. `expires_at` is Unix milliseconds or `null` for a copy without an end. The same template, agent and canonical values identify the same copy. For a live copy, a successful repeat answers `new: false` and does not switch on a paused copy (the reply has `paused: true`). The `flow` tool says why it is paused and what starts it again.
+
+| Existing copy | Selected version | `expires_in` omitted | `expires_in` given |
+|---|---|---|---|
+| None, ended or expired | `until_stopped` | Start without an end | Start with the requested end, ignoring any old end |
+| None, ended or expired | Dated | `invalid_params` for `expires_in` | Start with a dated end; keep a later old end only if it fits within the selected limit |
+| Live, finite | `until_stopped` | Keep its end, even on a version change | Use the later end |
+| Live, finite | Dated | `invalid_params` for `expires_in` | Use the later end, unless changing versions would place the existing end beyond the selected limit (`lifetime_too_long`) |
+| Live, without end | `until_stopped` | Keep it without end | `invalid_params` for `expires_in`; end the copy first |
+| Live, without end | Dated | `lifetime_too_long`; end the copy first | `lifetime_too_long`; end the copy first |
+
+Refusals do not change the copy. A repeat never drops a finite end. Pausing an ongoing copy does not free its slot; ending or removing it does.
 
 After a person uninstalls a watch, a new or reopened instance for the same
 owning agent, resolved template, and target also comes back with `paused: true`,
@@ -374,7 +390,8 @@ values are checked against the bounds of the approved version that the copy runs
 and that version doesn't change, whatever `version` the call names. A value that
 is left out gets its default. The reply is the usual one with the copy's
 `flow_id`, `new: false`, and `expires_at: null`, because such a copy has no end;
-`expires_in` has no effect. The schedule counts from the call, so
+omit `expires_in` for this edit. A duration supplied for this edit has no effect.
+The schedule counts from the call, so
 `next_fire_at_ms` follows the new values, and a run that is under way keeps the
 old ones. Later `flow.instance.ensure` calls, also with a generation that was
 sent before, keep the values and return them.
@@ -464,7 +481,7 @@ no instances. This is a preview only and never resets real state.
 
 ### Listing, disabling and enabling
 
-`flow.list` (scoped to the caller as for every flow) shows instances with `template`, `version`, `params` and `expires_at`. An instance that ended, expired or was revoked has `over` set to that word; the `flow` tool lists it only when asked for its id. `flow.disable` and `flow.enable` work on an agent's own instances as on any of its flows.
+`flow.list` (scoped to the caller as for every flow) shows instances with `template`, `version`, `params` and `expires_at`. A copy without end has `expires_at: null`; app rows omit `expires_at_ms` for such a copy. An instance that ended, expired or was revoked has `over` set to that word; the `flow` tool lists it only when asked for its id. `flow.disable` and `flow.enable` work on an agent's own instances as on any of its flows.
 
 ### Refusals
 
@@ -476,7 +493,9 @@ no instances. This is a preview only and never resets real state.
 | `agent_registry_unavailable` | core's agent registry could not be read (core restarting, a timeout, an unreadable reply); nothing is created, and the same call can be repeated | `{"retryable": true}` |
 | `param_missing`, `param_unknown`, `param_out_of_bounds` | one parameter is missing, undeclared, or outside its bounds | `{"param": name, "bound": ...}`; parameters are checked in name order and the first failure is reported |
 | `project_folders_unavailable` | a parameter is bound to [the registered projects](#project-folders), and their folders can't be read; nothing is created, and the same call can be repeated | `{"retryable": true}` |
-| `lifetime_too_long` | `expires_in` exceeds `max_lifetime` | |
+| `invalid_params` | `expires_in` is the wrong type or not a valid, representable duration; an ordinary dated request omits it; or a live copy with no end is given a finite duration on an `until_stopped` version | `{"field":"expires_in"}` for lifetime refusals after decoding |
+| `lifetime_too_long` | `expires_in` exceeds the signed limit; a different dated version cannot accommodate the existing live end; or a live copy without end is asked to use a dated version | |
+| `version_not_approved` | among other approval refusals, Agent Coordination's capability for starting a copy without end is absent or unknown | message says to update Agent Coordination |
 | `instance_limit_reached` | the agent already has `max_per_agent` live instances of this template, or the template has `max_live` across all agents | `{"limit": n, "scope": "agent" \| "template"}`; expired and ended instances don't count. An agent that has the one ensured copy [sets its values](#values-of-an-ensured-copy) instead, unless that copy doesn't run yet |
 | `template_placeholder_invalid` | at registration: a placeholder is in a position or of a type this document doesn't allow | names the field |
 | `template_bound_invalid` | at registration: a bound breaks its rules | names the field |
@@ -485,7 +504,7 @@ no instances. This is a preview only and never resets real state.
 | `template_values_required` | dry run names a registered template without `params` | |
 | `params_not_allowed` | dry run of a template instance supplies `params` | |
 | `not_a_template_instance` | a non-template run calls `instance.end()` | |
-| `sink_instance_expired` | core receives a digest write at or after `expires_at` on its own clock | `{"flow_id": id, "expires_at_ms": ms}` |
+| `sink_instance_expired` | core receives a digest write at or after a finite `expires_at` on its own clock | `{"flow_id": id, "expires_at_ms": ms}` |
 | `sink_flow_not_installed` | core receives a write from an ended or revoked instance | |
 | `not_found` | the operator ends an unknown flow id | |
 | `not_permitted` | unauthorized caller or ending another agent's instance | |
@@ -522,7 +541,7 @@ The retrievable body is the JSON object:
 
 `flow_instance_expired` also includes `params`, the instance's canonical parameter object, so core can tell the instance's owning agent which watch parameters have expired.
 
-`flow.instantiate` replies, lifecycle bodies and `flow.instance.live` snapshots also include `next_fire_at_ms`: the schedule's next due time in integer epoch milliseconds, or `null` when the instance has no active schedule, is disabled, revoked, ended or expired, or its one-shot has already fired.
+`expires_at` is always present in lifecycle bodies and `flow.instance.live` entries. It is `null` for a copy without an end; `flow_instance_expired` always carries an integer timestamp. `flow.instantiate` replies, lifecycle bodies and `flow.instance.live` snapshots also include `next_fire_at_ms`: the schedule's next due time in integer epoch milliseconds, or `null` when the instance has no active schedule, is disabled, revoked, ended or expired, or its one-shot has already fired.
 
 The optional boolean `template.fire_is_due` declares that the fire time is the awaited date (absent means `false`); replies, lifecycle bodies and live snapshots report it from the instance's approved version beside `next_fire_at_ms`, and core uses that time as the due date for waiting board items only when it is `true`, as in `remind-at`, not polling watches.
 
@@ -537,7 +556,7 @@ Changes, sequence increments and immutable event bodies commit together in a dur
 `seq` strictly increases with every change to that instance, across all five events, though not by one: it is the time of the change in Unix milliseconds, or one more than the last `seq` if that is higher. It is an order, not a count, and a gap says nothing about lost events. Because of the time of day it goes on rising after an older copy of basal's database was put back. So a reader drops any event whose `seq` is at or below the last one it applied for that `flow_id`. That makes redelivery and reordering harmless: the bus delivers at least once and can reorder across a reconnect. The message id (`Nats-Msg-Id`) is `<flow_id>:<seq>`, so the bus deduplicates a republished change.
 
 The events don't enforce expiry; they confirm it:
-- **A reader enforces `expires_at` itself, on its own clock,** refusing an instance's writes at the deadline whether or not `flow_instance_expired` has arrived, so a lagging bus can never extend a write window.
+- **A reader enforces a finite `expires_at` itself, on its own clock,** refusing an instance's writes at the deadline whether or not `flow_instance_expired` has arrived, so a lagging bus can never extend a write window. A null end has no deadline; it does not bypass pause, revoke or end.
 - **After a restart, a reader rebuilds from basal, not from the stream:** it subscribes to the five events first, then calls `flow.instance.live`, then applies buffered and later events whose `seq` is above the snapshot's. Subscribing first closes the gap where a change between the two would be missed. An instance the reader still tracks that is absent from the snapshot is treated as ended. The stream's retention therefore never matters.
 
 ## Test vectors
@@ -551,4 +570,8 @@ Instance id vectors are pinned in [`test-vectors/templates/instance-ids.json`](.
 | `watch` | `agent_d1e7002e2c9b9f43` | `{"interval":"15m","path":"/work/notes/todo"}` | `watch_d5475a5580c9b252` |
 | `watch` | `agent_47120287c700722b` | `{"interval":"900s","path":"/work/notes/todo"}` | `watch_9ab76103d538a9e1` |
 
-The JSON corpus also pins quotes, backslashes and non-ASCII UTF-8 text, and equivalent UTC timestamp spellings. Captured lifecycle notice subjects, headers and digests, `events_get` request/reply bytes, and a `flow.instance.live` request and reply are pinned in [`lifecycle.json`](../test-vectors/templates/lifecycle.json); the module tests produce them through the real NATS publisher and dispatcher.
+The JSON corpus also pins quotes, backslashes and non-ASCII UTF-8 text, and equivalent UTC timestamp spellings. Captured lifecycle notice subjects, headers and digests, `events_get` request/reply bytes, and a `flow.instance.live` request and reply are pinned in [`lifecycle.json`](../test-vectors/templates/lifecycle.json); the module tests produce them through the real NATS publisher and dispatcher. [Ongoing lifecycle samples](../test-vectors/template-instance-ongoing-v1-pretag/) show the null end.
+
+### Upgrade and undo
+
+Basal writes a v78 schema marker to `store.db` on upgrade, even if no ongoing copies are started. Older builds refuse that store. Upgrade Basal and Agent Coordination together; to undo the upgrade, restore the pre-update store backup and both pre-update binaries. Putting back the binaries alone is not an undo.

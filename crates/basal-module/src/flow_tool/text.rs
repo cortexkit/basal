@@ -381,7 +381,12 @@ pub(super) fn unknown_event_module(module: &str, groups: &[EventGroup<'_>]) -> S
     }
 }
 
-pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) -> String {
+pub(super) fn summary(
+    action: &str,
+    result: &Value,
+    list_text: &FlowListText,
+    persona_managed: bool,
+) -> String {
     let id = field(result, "flow_id");
     let mut lines = match action {
         "install" => {
@@ -513,7 +518,7 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                 }
                 if let Some(copy) = settable {
                     line.push_str(&format!(
-                        ". To change its params, such as its time, instantiate template {} with the new ones; a param you leave out gets its default, and expires_in is still required but has no effect on it",
+                        ". To change its params, such as its time, instantiate template {} with the new ones and omit expires_in; a param you leave out gets its default",
                         copy.template
                     ));
                 }
@@ -529,8 +534,7 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
                 ""
             }
         )],
-        // Only a copy that Agent Coordination keeps has no end.
-        "instantiate" if result["expires_at"].is_null() => {
+        "instantiate" if persona_managed => {
             let mut line = format!(
                 "Your copy {id} of {} v{} now has params {}; it came with your persona or an ability and has no end",
                 field(result, "template"),
@@ -546,6 +550,13 @@ pub(super) fn summary(action: &str, result: &Value, list_text: &FlowListText) ->
             line.push('.');
             vec![line]
         }
+        "instantiate" if result["expires_at"].is_null() => vec![format!(
+            "Instance {id} {} from {} v{}; {}.",
+            if result["new"] == true { "created" } else { "kept" },
+            field(result, "template"),
+            version(&result["version"]),
+            if result["paused"] == true { "no end date" } else { "runs until stopped" }
+        )],
         "instantiate" => vec![format!(
             "Instance {id} {} from {} v{}; expires {}.",
             if result["new"] == true {

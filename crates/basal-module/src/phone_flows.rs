@@ -797,7 +797,14 @@ pub(super) fn startable_templates(
         }
         let settings = basal_core::templates::parameter_list(&manifest)
             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        lines.push(format!("{name}: {settings}"));
+        let limit = basal_core::templates::policy(&manifest)
+            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+        let lifetime = if limit.max_lifetime == "until_stopped" {
+            "Until stopped: omit expires_in for no end, or give a duration".into()
+        } else {
+            format!("give expires_in up to {}", limit.max_lifetime)
+        };
+        lines.push(format!("{name}: {settings}; {lifetime}"));
     }
     Ok(lines)
 }
