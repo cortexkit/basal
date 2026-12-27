@@ -9,6 +9,7 @@
   const G = globalThis;
   const create = Object.create;
   const objectKeys = Object.keys;
+  const objectHasOwn = Object.hasOwn;
   const define = Object.defineProperty;
   const descriptor = Object.getOwnPropertyDescriptor;
   const prototypeOf = Object.getPrototypeOf;
@@ -82,6 +83,15 @@
     return promise;
   }
   function hostError(data, position, tool) {
+    // The app uses detail.causes to translate errors. Strip that metadata
+    // from the script's copy to preserve the original error shape.
+    const detail = data !== null && typeof data === 'object' && objectHasOwn(data, 'detail')
+      ? data.detail
+      : null;
+    if (detail !== null && typeof detail === 'object' && objectHasOwn(detail, 'causes')) {
+      delete detail.causes;
+      if (ownKeys(detail).length === 0) delete data.detail;
+    }
     const error = new ErrorCtor(data !== null && typeof data === 'object' && typeof data.message === 'string'
       ? data.message : 'tool call rejected');
     define(error, 'name', { value: 'HostError', writable: true, configurable: true });

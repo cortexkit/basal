@@ -91,6 +91,15 @@
   }
 
   function hostError(data, position) {
+    // The app uses detail.causes to translate errors. Strip that metadata
+    // from the script's copy to preserve the original error shape.
+    const detail = data !== null && typeof data === 'object' && ObjectHasOwn(data, 'detail')
+      ? data.detail
+      : null;
+    if (detail !== null && typeof detail === 'object' && ObjectHasOwn(detail, 'causes')) {
+      delete detail.causes;
+      if (ReflectOwnKeys(detail).length === 0) delete data.detail;
+    }
     const message = data !== null && typeof data === 'object' && typeof data.message === 'string'
       ? data.message
       : 'host call rejected';
