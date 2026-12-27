@@ -2115,7 +2115,11 @@ fn template_dry_run_at_fires_once_immediately_with_canonical_timestamp() {
     let mut m = manifest();
     m["params"] = json!({"at":{"type":"timestamp","max_ahead":"1d"}});
     m["trigger"] = json!({"schedule":{"at":"$params.at"}});
-    register(&f, &m, "return {params, trigger, now: Date.now()};");
+    let source = serde_json::to_string_pretty(&m).unwrap();
+    f.module
+        .rt
+        .register_approved_package_fixture("return {params, trigger, now: Date.now()};", &source)
+        .unwrap();
     let reply = dry(
         &f,
         &agent(OWNER),
@@ -2256,6 +2260,13 @@ fn instance_dry_run_uses_bound_values_owner_grants_and_approved_version() {
         "return {self, params, read: await fs.read(params.path).catch(e => e.data.code)};",
     );
     let instance = create(&f, OWNER, json!({"note":"bound","path":target}), 1, "1h").unwrap();
+    let real = admitted(&f, id(&instance), "real-for-preview");
+    f.module.engine.run_until_idle(50).unwrap();
+    let real = f.module.rt.run(&real).unwrap();
+    let result: Value = serde_json::from_str(real.result.as_deref().unwrap()).unwrap();
+    assert_eq!(result["self"], json!({"agent_id":OWNER}));
+    assert_eq!(result["params"], instance["params"]);
+    assert_eq!(result["read"]["text"], "bound");
     m["version"] = json!(2);
     m["changes"] =
         json!("Changes the test behavior to exercise an upgrade while retaining its state.");
@@ -2265,7 +2276,7 @@ fn instance_dry_run_uses_bound_values_owner_grants_and_approved_version() {
         assert_eq!(reply["version"], 1);
         assert_eq!(
             reply["summary"]["runs"][0]["result"],
-            json!({"self":{"agent_id":OWNER},"params":instance["params"],"read":"captured"}),
+            json!({"self":result["self"],"params":result["params"],"read":"captured"}),
             "{reply:#}"
         );
     }

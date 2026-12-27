@@ -206,19 +206,41 @@ fn a_project_folder_replaced_by_a_symlink_is_refused_even_with_a_recent_list() {
     std::fs::write(elsewhere.join("report.txt"), "private").unwrap();
     f.catalog.set_project_folders(&[&site]);
     let instance = create(&f, &site.join("report.txt")).unwrap();
+    let preview = || {
+        let reads = f.catalog.project_folder_reads();
+        let reply = f
+            .module
+            .handle(
+                &agent(OWNER),
+                "flow.dry_run",
+                json!({
+                    "flow_id":instance["flow_id"], "trigger":{},
+                }),
+            )
+            .unwrap();
+        assert_eq!(f.catalog.project_folder_reads(), reads + 1);
+        reply["summary"]["runs"][0]["result"].clone()
+    };
+    assert_eq!(preview()["code"], "captured");
     std::fs::remove_dir(&site).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &site).unwrap();
     // Before the minute is over the old list is used; after it, the registered
     // path is read again and now leads to the other folder.
     for key in ["recent list", "new list"] {
         let run = admit(&f, &instance, key);
+        let actual = result(&f, &run);
         assert_eq!(
-            result(&f, &run),
+            actual,
             json!({
                 "code":"denied",
                 "message":"the folder of the setting `path` no longer belongs to a project on this computer",
             }),
             "{key}"
+        );
+        assert_eq!(
+            preview(),
+            actual,
+            "a preview must recheck the same bound path"
         );
         f.clock.advance(MINUTE);
     }

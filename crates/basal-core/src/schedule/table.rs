@@ -5,9 +5,8 @@
 //! trigger, its spec, whether it is active, the instant intervals count
 //! from, the next due time and the last due time that fired. The row keeps
 //! no code: a fire runs the flow's approved version at the moment it is
-//! admitted. Every function here takes the caller's transaction, and the
-//! install path calls them in the transactions that approve, disable and
-//! enable the flow.
+//! admitted. The install path updates schedules in the transactions that
+//! approve, disable and enable the flow.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -290,6 +289,50 @@ pub(crate) fn rebind_instance(
     approve_inner(tx, flow, now, config, false, true)
 }
 
+struct ApprovalSchedule<'a> {
+    flow_id: &'a str,
+    compiled: CompiledSchedule,
+    version: i64,
+    spec: String,
+    anchor: Timestamp,
+}
+
+impl<'a> ApprovalSchedule<'a> {
+    fn new(flow: &'a ScheduledFlow, now: Timestamp) -> Result<Self> {
+        let compiled = validate(&flow.spec)
+            .map_err(|e| CoreError::Invalid(format!("{}: {e}", flow.flow_id)))?;
+        let version = version_sql(flow.version)?;
+        let spec = serde_json::to_string(&flow.spec)
+            .map_err(|e| CoreError::Invalid(format!("schedule spec: {e}")))?;
+        Ok(Self {
+            flow_id: &flow.flow_id,
+            compiled,
+            version,
+            spec,
+            anchor: anchor_at(now)?,
+        })
+    }
+
+    fn next_due_after(&self, after: Timestamp) -> Result<Option<i64>> {
+        if let super::When::At { at } = &self.compiled.when
+            && *at == after
+        {
+            return Ok(Some(to_ms(*at)));
+        }
+        Ok(self
+            .compiled
+            .next_due_after(self.anchor, after)
+            .map_err(|e| due_error(self.flow_id, e))?
+            .map(to_ms))
+    }
+}
+
+/// A preview must be schedulable, but only real approvals store the schedule.
+pub(crate) fn check_new_approval(flow: &ScheduledFlow, now: Timestamp) -> Result<()> {
+    ApprovalSchedule::new(flow, now)?.next_due_after(now)?;
+    Ok(())
+}
+
 fn approve_inner(
     tx: &Transaction,
     flow: &ScheduledFlow,
@@ -298,34 +341,18 @@ fn approve_inner(
     monotonic: bool,
     new_values: bool,
 ) -> Result<Approval> {
-    let compiled =
-        validate(&flow.spec).map_err(|e| CoreError::Invalid(format!("{}: {e}", flow.flow_id)))?;
-    let version = version_sql(flow.version)?;
-    let spec = serde_json::to_string(&flow.spec)
-        .map_err(|e| CoreError::Invalid(format!("schedule spec: {e}")))?;
-    let anchor = anchor_at(now)?;
-    let next_due_after = |after: Timestamp| -> Result<Option<i64>> {
-        if let super::When::At { at } = &compiled.when
-            && *at == after
-        {
-            return Ok(Some(to_ms(*at)));
-        }
-        Ok(compiled
-            .next_due_after(anchor, after)
-            .map_err(|e| due_error(&flow.flow_id, e))?
-            .map(to_ms))
-    };
+    let schedule = ApprovalSchedule::new(flow, now)?;
 
     let Some(old) = load(tx, &flow.flow_id)? else {
-        let next_due = next_due_after(now)?;
+        let next_due = schedule.next_due_after(now)?;
         tx.execute(
             "INSERT INTO schedules (flow_id, version, spec, state, anchor_ms, next_due_ms, \
              last_fired_ms, updated_at) VALUES (?1, ?2, ?3, 'active', ?4, ?5, NULL, ?6)",
             params![
                 flow.flow_id,
-                version,
-                spec,
-                to_ms(anchor),
+                schedule.version,
+                schedule.spec,
+                to_ms(schedule.anchor),
                 next_due,
                 to_ms(now)
             ],
@@ -363,15 +390,15 @@ fn approve_inner(
     // between the old version's last fire and now were never its to fire,
     // so the swap itself creates no missed time.
     let counted_from = now;
-    let next_due = next_due_after(counted_from)?;
+    let next_due = schedule.next_due_after(counted_from)?;
     tx.execute(
         "UPDATE schedules SET version = ?2, spec = ?3, anchor_ms = ?4, next_due_ms = ?5, \
          updated_at = ?6 WHERE flow_id = ?1",
         params![
             flow.flow_id,
-            version,
-            spec,
-            to_ms(anchor),
+            schedule.version,
+            schedule.spec,
+            to_ms(schedule.anchor),
             next_due,
             to_ms(now)
         ],

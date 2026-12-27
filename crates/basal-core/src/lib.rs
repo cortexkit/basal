@@ -53,7 +53,9 @@ pub mod decisions;
 pub mod display;
 mod dry_run_runtime;
 mod preparation;
-pub use dry_run_runtime::{ScratchRuntime, remove_abandoned_scratch};
+pub use dry_run_runtime::{
+    PreparedPreview, PreviewBinding, PreviewPrepareError, ScratchRuntime, remove_abandoned_scratch,
+};
 pub mod bus_outbox;
 pub mod catalog_consumer;
 mod catalog_copy_cards;

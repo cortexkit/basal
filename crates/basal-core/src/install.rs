@@ -1569,17 +1569,7 @@ pub(crate) fn approve_with_resolved_agents(
         [flow_id],
     )?;
     let (reference, provenance) = provenance;
-    let (kind, rule) = match provenance {
-        ApprovalProvenance::Card => ("card", None),
-        ApprovalProvenance::Policy(rule) => ("policy", Some(rule)),
-        ApprovalProvenance::Import => ("import", None),
-        ApprovalProvenance::Unknown => ("unknown", None),
-    };
-    tx.execute(
-        "UPDATE installs SET state = 'approved', approval_ref = ?3, approved_at = ?4, approval_kind=?5, approval_rule=?6, install_check_error=NULL \
-         WHERE flow_id = ?1 AND version = ?2",
-        params![flow_id, version_i64(version), reference, now_ms, kind, rule],
-    )?;
+    write_install_approval(tx, flow_id, version, now_ms, (reference, provenance))?;
     if crate::grant_loss::retirement_cleared_by(tx, flow_id, &author, &manifest, resolved_agents)? {
         tx.execute("UPDATE flows SET agent_retirement=NULL, disabled_reason=CASE WHEN disabled_by IN ('basal','core') AND disabled_reason='agent_retired' THEN 'retirement_cleared' ELSE disabled_reason END WHERE flow_id=?1", [flow_id])?;
     }
@@ -1589,10 +1579,7 @@ pub(crate) fn approve_with_resolved_agents(
         tx.query_row("SELECT owner FROM flows WHERE flow_id=?1", [flow_id], |r| {
             r.get(0)
         })?;
-    tx.execute(
-        "UPDATE flows SET approved_version = ?2, owner = ?3, first_approved_at = COALESCE(first_approved_at, ?4), removed=0, removed_by=NULL, removed_at=NULL WHERE flow_id = ?1",
-        params![flow_id, version_i64(version), author, now_ms],
-    )?;
+    write_flow_approval(tx, flow_id, version, &author, now_ms)?;
     crate::attribution::flow_approved(tx, flow_id, old_owner.as_deref() != Some(&author), now_ms)?;
     let approval = schedule_approved(tx, flow_id, version, now_ms, schedule)?;
     // Revocation stops the approved version, not its successor. Keep stops
@@ -1631,6 +1618,41 @@ pub(crate) fn approve_with_resolved_agents(
     Ok(approval)
 }
 
+pub(crate) fn write_install_approval(
+    tx: &Transaction,
+    flow_id: &str,
+    version: u32,
+    now_ms: i64,
+    (reference, provenance): (&str, ApprovalProvenance<'_>),
+) -> Result<()> {
+    let (kind, rule) = match provenance {
+        ApprovalProvenance::Card => ("card", None),
+        ApprovalProvenance::Policy(rule) => ("policy", Some(rule)),
+        ApprovalProvenance::Import => ("import", None),
+        ApprovalProvenance::Unknown => ("unknown", None),
+    };
+    tx.execute(
+        "UPDATE installs SET state = 'approved', approval_ref = ?3, approved_at = ?4, approval_kind=?5, approval_rule=?6, install_check_error=NULL \
+         WHERE flow_id = ?1 AND version = ?2",
+        params![flow_id, version_i64(version), reference, now_ms, kind, rule],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn write_flow_approval(
+    tx: &Transaction,
+    flow_id: &str,
+    version: u32,
+    author: &str,
+    now_ms: i64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE flows SET approved_version = ?2, owner = ?3, first_approved_at = COALESCE(first_approved_at, ?4), removed=0, removed_by=NULL, removed_at=NULL WHERE flow_id = ?1",
+        params![flow_id, version_i64(version), author, now_ms],
+    )?;
+    Ok(())
+}
+
 pub fn fixed_recipients(manifest: &Manifest) -> bool {
     use crate::manifest::{AUDIENCE_TARGET, SinkGrant};
     let fixed = |agent: &str| agent != AUDIENCE_TARGET;
@@ -1663,20 +1685,8 @@ fn schedule_approved(
     now_ms: i64,
     config: &SchedulerConfig,
 ) -> std::result::Result<Option<Approval>, InstallError> {
-    let manifest_text: String = tx.query_row(
-        "SELECT manifest FROM installs WHERE flow_id = ?1 AND version = ?2",
-        params![flow_id, version_i64(version)],
-        |r| r.get(0),
-    )?;
-    let manifest = Manifest::parse_stored(&manifest_text)
-        .map_err(|e| CoreError::Corrupt(format!("installed manifest of {flow_id}: {e}")))?;
-    match manifest.trigger.schedule {
-        Some(spec) => {
-            let flow = ScheduledFlow {
-                flow_id: flow_id.to_owned(),
-                version: u64::from(version),
-                spec,
-            };
+    match installed_schedule(tx, flow_id, version)? {
+        Some(flow) => {
             let approval = schedule::table::approve(tx, &flow, timestamp(now_ms)?, config)?;
             Ok(Some(approval))
         }
@@ -1685,6 +1695,37 @@ fn schedule_approved(
             Ok(None)
         }
     }
+}
+
+pub(crate) fn check_preview_schedule(
+    tx: &Transaction,
+    flow_id: &str,
+    version: u32,
+    now_ms: i64,
+) -> Result<()> {
+    if let Some(flow) = installed_schedule(tx, flow_id, version)? {
+        schedule::table::check_new_approval(&flow, timestamp(now_ms)?)?;
+    }
+    Ok(())
+}
+
+fn installed_schedule(
+    tx: &Transaction,
+    flow_id: &str,
+    version: u32,
+) -> Result<Option<ScheduledFlow>> {
+    let manifest_text: String = tx.query_row(
+        "SELECT manifest FROM installs WHERE flow_id = ?1 AND version = ?2",
+        params![flow_id, version_i64(version)],
+        |r| r.get(0),
+    )?;
+    let manifest = Manifest::parse_stored(&manifest_text)
+        .map_err(|e| CoreError::Corrupt(format!("installed manifest of {flow_id}: {e}")))?;
+    Ok(manifest.trigger.schedule.map(|spec| ScheduledFlow {
+        flow_id: flow_id.to_owned(),
+        version: u64::from(version),
+        spec,
+    }))
 }
 
 fn timestamp(ms: i64) -> Result<jiff::Timestamp> {
@@ -2438,19 +2479,6 @@ impl Runtime {
     /// (any schedule an earlier version had is removed).
     #[cfg(any(test, feature = "test-support"))]
     pub fn approve(
-        &self,
-        flow_id: &str,
-        version: u32,
-        code_hash: &[u8; 32],
-        approval_ref: &str,
-    ) -> std::result::Result<Option<Approval>, InstallError> {
-        self.approve_as_card(flow_id, version, code_hash, approval_ref)
-    }
-
-    /// Records `approval_ref` as card proof without any card. Production
-    /// reaches it only through `ScratchRuntime::approve_for_preview`, so a
-    /// real store is never approved this way.
-    pub(crate) fn approve_as_card(
         &self,
         flow_id: &str,
         version: u32,

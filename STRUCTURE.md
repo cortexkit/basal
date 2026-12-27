@@ -55,6 +55,7 @@ The LPAC worker launch, job-owned child processes and the shared spawn lock (`sr
 - **Flow scopes:** `standing.rs` (current and work-retained installation facts), `standing/preview.rs` (historical package selection for dry runs), `flow_scope_source.rs` (scope candidate and route lookups), `flow_scope.rs` (route retention and scope readiness), `flow_scope_publisher.rs` (scope publication and expiry timer).
 - **Triggers:** `schedule/` (spec, due times, the schedules table, ticks), `events.rs` (event receipts and per-flow queues), `admission.rs`, `run_admission.rs`.
 - **Runs:** `runtime.rs` (`Runtime`, `Config`), `staged_runtime.rs` (how the runtime is composed), `driver.rs` and `run_driver/` (an activation), `run_store/` (in-memory run actors, the terminal committer, lock order), `run_records/` (the record types), `run_log/` (segments, sync, recovery, restore, and the doctor's read-only look), `run_store_sql.rs` (the SQLite control plane), `run_host.rs`, `run_readers.rs`, `run_removal.rs`, `run_retention.rs`, `preparation.rs`.
+- **Dry-run isolation:** `dry_run_runtime.rs` owns the disposable store, prepares a local approval without a schedule or card, and binds preview inputs at admission.
 - **Limits and accounting:** `authorize.rs`, `rate.rs`, `tokens.rs`, `classify_cost.rs`, `kv.rs`, `state_epoch.rs`.
 - **Operator side:** `decisions.rs`, `run_decisions.rs`, `reconcile.rs`, `grant_loss.rs`, `owner_notice.rs`, `owner_cards.rs`, `secret_revocation.rs`, `ops.rs` (health), `retention.rs`, `maintenance.rs` (the next wake time).
 - **Codemode:** `codemode/` (admission, catalog digest, supervisor, held calls and custody, the `model` tool, the run store, retention).
@@ -67,7 +68,7 @@ The LPAC worker launch, job-owned child processes and the shared spawn lock (`sr
 - `ops.rs`: dispatches every management op and implements the `flow.*`, `package.*`, template and `events_get` ops. `phone_flows.rs`: `flow.overview`, `flow.details`, `flow.uninstall`. `diagnostics_findings.rs`: `diagnostics.findings`. `serve.rs` refuses a flow-scoped route everything but `diagnostics.findings`.
 - `tool.rs`, `codemode.rs`: the `codemode` tool. `flow_tool.rs`, `flow_tool/text.rs`: the `flow` tool.
 - `engine.rs`: the loop. `pool.rs`, `process.rs`, `windows.rs`: worker processes. `events.rs`: the `m_basal` reader.
-- `card.rs`: install card fields. `dryrun.rs`: dry runs. `engram_catalog.rs`: the backup catalog. `fatal.rs`, `metrics.rs`.
+- `card.rs`: install card fields. `dryrun.rs`: preview validation, synthetic and scheduled replay planning, capture policy and summaries. `engram_catalog.rs`: the backup catalog. `fatal.rs`, `metrics.rs`.
 - `harness.rs`, `harness_transport.rs`, `unconfigured.rs`, `bin/ck-basal-harness.rs`: the module against mocks, for tests. `rig_kill.rs`: the rig's kill switch (feature `rig-kill-hook` only).
 
 ### `basal-testkit` and `basal-rig`
