@@ -460,6 +460,48 @@ fn creation_wakes_the_agent_once_with_the_reason_no_notices_come() {
 }
 
 #[test]
+fn creation_reports_only_that_the_github_connection_ended() {
+    let repo = "example-org/alpha";
+    let reason = "github_account_disconnected";
+    let mut result = json!({"covered":false,"reason":reason,"account":"example-org"});
+    for detail in [
+        "admin_left",
+        "app_removed",
+        "moved",
+        "disconnected",
+        "future",
+    ] {
+        result["disconnected"] = json!(detail);
+        check_disconnected(repo, &result);
+    }
+    result.as_object_mut().unwrap().remove("disconnected");
+    result.as_object_mut().unwrap().remove("account");
+    check_disconnected(repo, &result);
+    result["account"] = json!({"name":"private"});
+    check_disconnected(repo, &result);
+
+    result["covered"] = json!(true);
+    let t = Test::with_coverage(repo, false, recorded(json!({"result":result})));
+    assert!(t.writes().is_empty());
+}
+
+fn check_disconnected(repo: &str, result: &Value) {
+    let t = Test::with_coverage(repo, false, recorded(json!({"result":result})));
+    let writes = t.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(
+        writes[0]["item"],
+        json!({
+            "title": format!("No notices for {repo}"),
+            "body": format!("No notices will come for \"{repo}\". CortexKit's GitHub app is no longer connected to the account that owns this repository."),
+            "data": {"repo":repo,"reason":"github_account_disconnected","observed":{}},
+            "links": []
+        })
+    );
+}
+
+#[test]
 fn creation_without_an_end_warns_once_and_keeps_listening() {
     let vector = sample(&coverage_file("not-your-project.json"));
     let repo = vector["request"]["arguments"]["repository"]
@@ -540,6 +582,10 @@ fn creation_tells_of_a_renamed_repository_whether_or_not_it_is_covered() {
     );
     for (result, text) in [
         (vector["reply"]["result"].clone(), &named),
+        (
+            json!({"covered":false,"reason":"github_account_disconnected","current_name":"example-org/omega"}),
+            &named,
+        ),
         (
             json!({"covered":false,"reason":"not_watched_yet","current_name":"example-org/omega"}),
             &named,

@@ -216,6 +216,7 @@ async function checkCoverage() {
     ['not_your_project', `${never}. It's in none of your projects, and your GitHub bot isn't connected to it. Check the name. If it's wrong, end this automation and start it with the right one.`],
     ['several_projects', `${never}. It belongs to more than one project on this computer, so no Fonso gets its notices.`],
     ['repository_not_readable', `${never}. The GitHub sign-in on this computer can't read it.`],
+    ['github_account_disconnected', `${never}. CortexKit's GitHub app is no longer connected to the account that owns this repository.`],
     ['no_github_sign_in', `${notYet}, because this computer has no GitHub sign-in. They start by themselves once there is one, so leave this automation running.`],
     ['repository_not_chosen', `${notYet}, because CortexKit's GitHub app may not see it. They start by themselves once the person chooses this repository for the app on GitHub, so tell them and leave this automation running.`],
     ['not_watched_yet', `${notYet}, because Service Connections isn't watching it at the moment. They start by themselves when it does, so leave this automation running.`],
