@@ -366,6 +366,28 @@ fn confirm_copied_catalog(store: &Store) {
 }
 
 #[test]
+fn confirming_the_package_cannot_restore_a_copy_marked_for_removal() {
+    let fixture = catalog_fixture();
+    let store = fixture.store();
+    let before = joined(&held(store));
+    assert!(before.would_resume().contains("copy"));
+
+    // A package can be installed again while its old copy still owes a removal.
+    exec(
+        store,
+        "UPDATE catalog_copies SET detach_generation=1,detach_deferred='moving' WHERE flow_id='copy'",
+    );
+    let snapshot = held(store);
+    let copy = snapshot.candidates().find(|c| c.flow_id == "copy").unwrap();
+    assert_eq!(copy.catalog_qualified, Some(true));
+    assert!(!copy.locally_eligible);
+    let review = joined(&snapshot);
+    assert_ne!(before.review_id(), review.review_id());
+    assert!(review.would_resume().contains("ordinary"));
+    assert!(!review.would_resume().contains("copy"));
+}
+
+#[test]
 fn damaged_catalog_refuses_only_catalog_but_invalid_binding_refuses_everything() {
     let fixture = catalog_fixture();
     let store = fixture.store();
