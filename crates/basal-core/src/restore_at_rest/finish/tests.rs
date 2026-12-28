@@ -16,6 +16,9 @@ use crate::{
     },
 };
 
+#[path = "restart.rs"]
+mod restart;
+
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "finish-repeat",
     this_computer: true,
@@ -150,25 +153,63 @@ fn reviewed_repeat_after_reopen_ignores_findings_and_leaves_cleared_task_unchang
 
 #[test]
 fn no_review_repeat_after_reopen_has_no_receipt() {
+    for this_computer in [true, false] {
+        check_no_review_after_reopen(Inputs {
+            this_computer,
+            ..INPUTS
+        });
+    }
+}
+
+fn check_no_review_after_reopen(inputs: Inputs<'_>) {
     let mut f = Fixture::new("finish-no-review-repeat");
-    assert!(prepare(f.store(), INPUTS).unwrap().held_flow_ids.is_empty());
+    f.store()
+        .write(|tx| {
+            add_flow(tx, "paused-timer", "own", Some("operator:person"), false);
+            schedule(tx, "paused-timer", &one_shot(50_000), None, true);
+            restart::seed_program(tx, "copied-program", 1)
+        })
+        .unwrap();
+    assert!(prepare(f.store(), inputs).unwrap().held_flow_ids.is_empty());
     drop(f.take_reopened());
     let serving = open(f.root()).unwrap();
+    serving.set_clock(Clock::manual(inputs.read_at_ms));
+    assert!(matches!(serving.restore_hold(), RestoreHold::Held(_)));
+    assert_eq!(outbox(&serving).len(), 1);
     assert_eq!(
-        finish(&serving, INPUTS.run_id, FinishDecision::NoReview).unwrap(),
+        review::read_store(&serving).unwrap().unwrap().held_count(),
+        0
+    );
+    assert_eq!(
+        finish(&serving, inputs.run_id, FinishDecision::NoReview).unwrap(),
         FinishOutcome::Recorded { receipt: None },
     );
     assert!(matches!(serving.restore_hold(), RestoreHold::Held(_)));
+    assert!(matches!(
+        serving.read(binding::load_binding).unwrap(),
+        binding::Evidence::Released(_)
+    ));
     assert_eq!(
-        check_repeat(&serving, INPUTS.run_id, FinishDecision::NoReview),
+        check_repeat(&serving, inputs.run_id, FinishDecision::NoReview),
         FinishOutcome::Repeat { receipt: None },
     );
     assert!(matches!(serving.restore_hold(), RestoreHold::Held(_)));
     drop(serving);
 
     let reopened = open(f.root()).unwrap();
+    assert!(matches!(reopened.restore_hold(), RestoreHold::Absent));
+    assert!(outbox(&reopened).is_empty());
+    reopened.read(|conn| {
+        assert_eq!(released_receipt(conn, inputs.run_id)?, None);
+        assert!(restart::enabled(conn)?.is_empty());
+        assert_eq!(conn.query_row(
+            "SELECT disabled_by FROM flows WHERE flow_id='paused-timer' AND state='disabled' AND removed=0",
+            [], |row| row.get::<_, String>(0),
+        )?, "operator:person");
+        Ok(())
+    }).unwrap();
     assert_eq!(
-        check_repeat(&reopened, INPUTS.run_id, FinishDecision::NoReview),
+        check_repeat(&reopened, inputs.run_id, FinishDecision::NoReview),
         FinishOutcome::Repeat { receipt: None },
     );
     assert_eq!(
@@ -178,7 +219,7 @@ fn no_review_repeat_after_reopen_has_no_receipt() {
     assert_eq!(
         check_repeat(
             &reopened,
-            INPUTS.run_id,
+            inputs.run_id,
             FinishDecision::Reviewed {
                 review_id: REVIEW_ID,
                 choice: ReleaseChoice::KeepAllOff,
@@ -215,7 +256,10 @@ fn copied_revoke_at_the_floor_blocks_every_choice_even_in_backoff() {
                     schedule(tx, "timer", &spec, Some(50_000), false);
                 }
                 tx.execute_batch(
-                    "INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at) VALUES
+                    "INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at,delivered_at,bus_published_at) VALUES
+                       (1,1,'secret.revoke_flow_grants','timer','{}',1,2,NULL),
+                       (2,1,'secret.revoke_flow_grants','timer','{}',1,NULL,2);
+                     INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at) VALUES
                        (3,1,'secret.revoke_flow_grants','timer','{}',90000);",
                 )?;
                 Ok(())
@@ -258,19 +302,22 @@ fn copied_revoke_at_the_floor_blocks_every_choice_even_in_backoff() {
                 tx.execute_batch(
                     "UPDATE outbox SET failed_at=1,failure_code='test_failed' WHERE seq=3;
                  INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at) VALUES
-                   (4,1,'secret.revoke_flow_grants','timer','{}',90000);",
+                    (4,1,'secret.revoke_flow_grants','timer','{}',1);",
                 )?;
                 Ok(())
             })
             .unwrap();
         let before = outbox(&store);
-        assert_eq!(before.len(), 2);
+        assert_eq!(before.len(), 4);
         let result = finish(&store, INPUTS.run_id, decision()).unwrap();
         assert!(
             matches!(result, FinishOutcome::Recorded { receipt } if receipt.is_some() == choice.is_some())
         );
         assert_eq!(outbox(&store), before);
-        let enabled_timers: i64 = store
+        drop(store);
+        let reopened = open(f.root()).unwrap();
+        assert_eq!(outbox(&reopened), before);
+        let enabled_timers: i64 = reopened
             .read(|conn| {
                 Ok(conn.query_row(
                     "SELECT count(*) FROM flows JOIN schedules USING (flow_id)
