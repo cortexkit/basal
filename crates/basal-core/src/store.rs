@@ -351,6 +351,15 @@ impl Store {
         &self.store_id
     }
 
+    /// Only a fresh start after release tells the CortexKit service which
+    /// backup review tasks are complete.
+    pub fn opened_after_restore_release(&self) -> bool {
+        matches!(
+            &*self.restore.lock().unwrap(),
+            CachedRestore::Released { .. }
+        )
+    }
+
     /// Binding for cards filed by this store. Held and invalid stores cannot file.
     pub fn consent_restore_store(&self) -> Result<Option<&str>> {
         match &*self.restore.lock().unwrap() {

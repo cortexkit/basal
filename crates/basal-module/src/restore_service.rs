@@ -4,17 +4,53 @@ use basal_core::{
     Store,
     restore_at_rest::{PendingTask, confirm_pending_task, pending_tasks},
 };
+#[cfg(test)]
 use cortexkit_restore::run::{RestoreRunReply, RunState};
 use subc_client_rs::ModuleHandle;
-use tokio::task::spawn_blocking;
+use tokio::{sync::oneshot, task::spawn_blocking};
 
 const CAPABILITY: &str = "restore-run/v1";
+
+pub(crate) struct Connection {
+    handle: ModuleHandle,
+    runtime: tokio::runtime::Handle,
+    running: std::sync::Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
+}
+
+impl Connection {
+    pub(crate) fn new(handle: &ModuleHandle) -> Self {
+        Self {
+            handle: handle.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            running: Default::default(),
+        }
+    }
+
+    // Called at most once while the handler owns the transition to Ready.
+    pub(crate) fn start(&self, store: Weak<Store>) {
+        let (stop, stopped) = oneshot::channel();
+        let task = self
+            .runtime
+            .spawn(acknowledge(self.handle.clone(), store, stopped));
+        *basal_proto::util::lock(&self.running) = Some((stop, task));
+    }
+
+    /// Cancel service waits, but join any local store operation before shutdown.
+    pub(crate) async fn stop(&self) {
+        let running = basal_proto::util::lock(&self.running).take();
+        if let Some((stop, task)) = running {
+            let _ = stop.send(());
+            task.await.expect("restore acknowledgement task panicked");
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unavailable;
 
 /// Checks the run before the caller lifts the local pause on restored Automations.
 /// The caller must take `stored_run` from the validated pause record, not from a request.
+#[cfg(test)]
 pub(crate) async fn check_finished(
     handle: &ModuleHandle,
     stored_run: &str,
@@ -69,8 +105,10 @@ pub(crate) async fn mark_done(
 
 /// Acknowledges outstanding placement tasks once per registration of a released store.
 /// The registration owner cancels this on shutdown.
-pub(crate) async fn acknowledge(handle: ModuleHandle, store: Weak<Store>) {
-    if handle.daemon_supports(CAPABILITY) && acknowledge_pending(&handle, &store).await.is_err() {
+async fn acknowledge(handle: ModuleHandle, store: Weak<Store>, stopped: oneshot::Receiver<()>) {
+    if handle.daemon_supports(CAPABILITY)
+        && acknowledge_pending(&handle, &store, stopped).await.is_err()
+    {
         tracing::warn!(target: "restore_service", "stopped restore acknowledgement after a local storage failure");
     }
 }
@@ -80,6 +118,7 @@ struct LocalFailure;
 async fn acknowledge_pending(
     handle: &ModuleHandle,
     store: &Weak<Store>,
+    mut stopped: oneshot::Receiver<()>,
 ) -> Result<(), LocalFailure> {
     let mut delay = Duration::from_secs(1);
     while store.strong_count() != 0 {
@@ -97,7 +136,12 @@ async fn acknowledge_pending(
             if store.strong_count() == 0 {
                 return Ok(());
             }
-            if mark_done(handle, task.run(), task.code()).await.is_err() {
+            let answer = tokio::select! {
+                biased;
+                _ = &mut stopped => return Ok(()),
+                answer = mark_done(handle, task.run(), task.code()) => answer,
+            };
+            if answer.is_err() {
                 retry = true;
                 continue;
             }
@@ -117,7 +161,10 @@ async fn acknowledge_pending(
             break;
         }
         // Reread the receipt after backoff instead of resending the old snapshot.
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            _ = &mut stopped => return Ok(()),
+            _ = tokio::time::sleep(delay) => {}
+        }
         delay = (delay * 2).min(Duration::from_secs(60));
     }
     Ok(())
@@ -148,6 +195,7 @@ fn confirm(store: &Weak<Store>, task: &PendingTask) -> Confirmation {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn request_restart(handle: &ModuleHandle) -> Result<(), Unavailable> {
     if !handle.daemon_supports(CAPABILITY) {
         return Err(Unavailable);

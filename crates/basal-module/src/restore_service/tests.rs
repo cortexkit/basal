@@ -10,7 +10,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-use super::{Unavailable, acknowledge, check_finished, mark_done, request_restart};
+use super::{Connection, Unavailable, check_finished, mark_done, request_restart};
+
+async fn acknowledge(handle: ModuleHandle, store: std::sync::Weak<Store>) {
+    let (_stop, stopped) = oneshot::channel();
+    super::acknowledge(handle, store, stopped).await;
+}
 
 const RUN: &str = "rr_9da95001c17845e88500869270afb3aa";
 const OTHER_RUN: &str = "rr_c9d7fe29c88d47dea687fd82c7df3369";
@@ -290,6 +295,38 @@ fn pending_codes(store: &Store) -> Vec<&'static str> {
 
 fn done() -> Reply {
     Reply::Response(json!({"op":"restore.todo"}))
+}
+
+#[tokio::test]
+async fn shutdown_wins_over_the_next_service_request_and_keeps_the_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = released_store(&dir, &[PAUSED]);
+    exercise(true, false, vec![], async |handle| {
+        let connection = Connection::new(handle);
+        connection.start(Arc::downgrade(&store));
+        connection.stop().await;
+        connection.stop().await;
+        assert_eq!(pending_codes(&store), [PAUSED]);
+    })
+    .await;
+}
+
+#[test]
+fn a_commit_cut_does_not_make_a_confirmed_task_pending_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = released_store(&dir, &[PAUSED, DUE]);
+    let tasks = store.read(pending_tasks).unwrap();
+    let weak = Arc::downgrade(&store);
+    let cut = weak.clone();
+    store.on_next_write_for_test(move || cut.upgrade().unwrap().cut());
+    assert!(matches!(
+        super::confirm(&weak, &tasks[0]),
+        super::Confirmation::Uncertain
+    ));
+    drop(store);
+    let reopened =
+        Store::open_serving(dir.path().join("store.db"), Durability::throwaway()).unwrap();
+    assert_eq!(pending_codes(&reopened), [DUE]);
 }
 
 #[tokio::test]

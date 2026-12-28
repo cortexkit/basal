@@ -241,6 +241,7 @@ pub struct BasalHandler {
     ready: Arc<ReadyHosts>,
     event_transport: Arc<Option<Arc<dyn basal_host::transport::Transport>>>,
     registration: Arc<OnceLock<Registration>>,
+    restore_service: Arc<OnceLock<crate::restore_service::Connection>>,
     daemon_capabilities: Arc<basal_host::subc_catalog::DaemonCapabilities>,
     install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
     install_settings_file: Option<String>,
@@ -296,6 +297,7 @@ impl BasalHandler {
             ready: Arc::new(Box::new(|| {})),
             event_transport: Arc::new(None),
             registration: Arc::default(),
+            restore_service: Arc::default(),
             daemon_capabilities: Arc::new(basal_host::subc_catalog::DaemonCapabilities::default()),
             install_settings: Arc::default(),
             install_settings_file: None,
@@ -314,6 +316,8 @@ impl BasalHandler {
     /// requests. Only the handle says when this computer regained its place
     /// after a replacement. The earlier HELLO_ACK callback omits that fact.
     pub fn start_registered(&self, handle: &ModuleHandle) {
+        self.restore_service
+            .get_or_init(|| crate::restore_service::Connection::new(handle));
         match Registration::read(handle) {
             Ok(registration) => self.start_registration(registration),
             Err(error) => crate::fatal::exit_after_store_failure(error),
@@ -384,6 +388,9 @@ impl BasalHandler {
             Phase::Stopped => return,
             _ => None,
         };
+        if let Some(service) = self.restore_service.get() {
+            service.stop().await;
+        }
         let startup = lock(&self.startup).take();
         let transport = self.event_transport.clone();
         tokio::task::spawn_blocking(move || {
@@ -803,6 +810,7 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
         ready,
         phase,
         event_transport,
+        restore_service,
         install_settings,
         on_store_failure,
         ..
@@ -820,13 +828,20 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                 let prepared = Module::prepare(&config, startup_hooks())?;
                 let dependencies = hosts();
                 let spawner: Arc<dyn Spawn> = Arc::new(ProcessSpawner::new(&config.pool));
-                Module::start_prepared(
+                let mut released = None;
+                let module = Module::start_prepared(
                     config,
                     dependencies,
                     spawner,
                     prepared,
-                    |store, recovered| initialize(store, recovered),
-                )
+                    |store, recovered| {
+                        if store.opened_after_restore_release() {
+                            released = Some(Arc::downgrade(&store));
+                        }
+                        initialize(store, recovered)
+                    },
+                )?;
+                Ok::<_, String>((module, released))
             })();
             match attempt {
                 Ok(module) => break Ok(module),
@@ -838,7 +853,7 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
             }
         };
         match started {
-            Ok(mut module) => {
+            Ok((mut module, released)) => {
                 let mut phase = lock(&phase);
                 if matches!(*phase, Phase::Stopped) {
                     drop(phase);
@@ -908,6 +923,9 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                 module.fatal.when_raised(move |why| on_store_failure(why));
                 if ordinary {
                     module.engine.spawn_loop();
+                    if let (Some(service), Some(store)) = (restore_service.get(), released) {
+                        service.start(store);
+                    }
                 }
                 tracing::info!(target: "engine", "basal is serving");
                 *phase = Phase::Ready(module);
