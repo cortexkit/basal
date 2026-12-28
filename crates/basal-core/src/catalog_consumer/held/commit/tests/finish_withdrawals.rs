@@ -225,16 +225,17 @@ fn finish_withdrawals_detaches_and_retires_quietly_after_reopen() {
         query(store, "SELECT removed FROM flows WHERE flow_id='archived'"),
         [vec![SqlValue::Integer(1)]]
     );
-    for kind in ["flow_copy_changed.v1", "secret.revoke_flow_grants"] {
-        assert_eq!(
-            query(
-                store,
-                &format!("SELECT flow_id FROM outbox WHERE kind='{kind}'")
-            ),
-            [vec![SqlValue::Text("archived".into())]],
-            "{kind}"
-        );
-    }
+    // Reopening the archive announces the removal here. The copied installation
+    // ID does not authorize revoking a permission on this computer.
+    assert_eq!(
+        query(
+            store,
+            "SELECT flow_id FROM outbox WHERE kind='flow_copy_changed.v1'"
+        ),
+        [vec![SqlValue::Text("archived".into())]]
+    );
+    let revokes = "SELECT * FROM outbox WHERE kind='secret.revoke_flow_grants'";
+    assert!(query(store, revokes).is_empty());
     let generation = commit(&f.rt, "reinstall", vec![root("gone", 1)]);
     assert!(matches!(
         f.rt.ensure_catalog_instance(
