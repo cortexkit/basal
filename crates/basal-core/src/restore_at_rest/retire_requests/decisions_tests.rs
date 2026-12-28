@@ -42,7 +42,7 @@ fn saturation() -> DecisionContext {
     }
 }
 
-fn seed(tx: &Transaction<'_>) -> crate::Result<()> {
+pub(super) fn seed(tx: &Transaction<'_>) -> crate::Result<()> {
     tx.execute_batch(
         "INSERT INTO flows(flow_id,owner,approved_version,created_at)
              VALUES ('lost','agent-a',1,1);
@@ -137,7 +137,7 @@ fn retire_held(tx: &Transaction<'_>) -> crate::Result<()> {
     retire(tx, &binding)
 }
 
-fn replay(card: &DecisionRecord, id: &str) -> DecisionAnswer {
+pub(super) fn replay(card: &DecisionRecord, id: &str) -> DecisionAnswer {
     DecisionAnswer {
         grant_context: None,
         elicitation_id: id.into(),
