@@ -5,6 +5,7 @@ use std::fmt;
 use rusqlite::Transaction;
 
 use crate::catalog_consumer::held::release::set::CatalogEvidenceEpoch;
+use crate::replacement::veto_for_run;
 use crate::{Result, Store};
 
 use super::super::{
@@ -153,7 +154,7 @@ impl Snapshot {
                 install_id: current.and_then(|pin| pin.install.as_deref()),
                 expired: row.time.expired,
                 catalog_qualified: row.catalog.as_ref().map(|catalog| catalog.qualified),
-                locally_eligible: row.locally_eligible,
+                locally_eligible: row.locally_eligible && !self.candidates.replacement_veto,
                 digest: row.digest,
             }
         })
@@ -172,6 +173,7 @@ pub fn read_snapshot(tx: &Transaction<'_>, epoch: CatalogEpoch<'_>) -> Result<Sn
     match read::read(epoch.store, tx)? {
         read::Snapshot::NotHeld => Ok(SnapshotRead::NotHeld),
         read::Snapshot::AdvancementNeeded(crossing) => {
+            veto_for_run(tx, &crossing.run_id)?;
             Ok(SnapshotRead::AdvancementNeeded(Advancement(crossing)))
         }
         read::Snapshot::Ready {

@@ -76,7 +76,11 @@ fn store_record(tx: &Transaction<'_>, record: &Value) -> crate::Result<()> {
 }
 
 pub(crate) fn simulate_release(store: &Store) {
-    simulate_release_with(store, ReleaseResult::NoReviewNeeded {});
+    store.write(|tx| simulate_release_in_tx(store, tx)).unwrap();
+}
+
+pub(crate) fn simulate_release_in_tx(store: &Store, tx: &Transaction<'_>) -> crate::Result<()> {
+    release_in_tx(tx, store.store_id(), ReleaseResult::NoReviewNeeded {})
 }
 
 fn simulate_release_with(store: &Store, result: ReleaseResult) {

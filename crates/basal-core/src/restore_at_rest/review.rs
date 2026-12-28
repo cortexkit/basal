@@ -82,14 +82,23 @@ impl fmt::Display for PageError {
 impl std::error::Error for PageError {}
 
 impl Review {
-    /// Project a prepared-store summary after it has been checked against the
-    /// local restore record. Supply eligibility evidence for exactly its held
-    /// flows. The clock affects when occurrences become due but is not itself
-    /// part of the revision.
-    pub fn new(
+    #[cfg(test)]
+    pub(super) fn new(
         summary: &Summary,
         now_ms: i64,
         evidence: &BTreeMap<String, Evidence>,
+    ) -> Result<Self> {
+        Self::new_with_veto(summary, now_ms, evidence, false)
+    }
+
+    /// Project the held set with the replacement decision from the same snapshot.
+    /// The clock affects when occurrences become due but is not itself part of
+    /// the revision.
+    fn new_with_veto(
+        summary: &Summary,
+        now_ms: i64,
+        evidence: &BTreeMap<String, Evidence>,
+        replacement_veto: bool,
     ) -> Result<Self> {
         let held_flow_ids: BTreeSet<_> = summary.held_flow_ids.iter().cloned().collect();
         if summary.run_id.is_empty()
@@ -119,8 +128,9 @@ impl Review {
         for (flow_id, flow) in evidence {
             frame(&mut hash, flow_id.as_bytes());
             hash.update(&flow.identity_digest);
-            hash.update(&[u8::from(flow.eligible)]);
-            if flow.eligible {
+            let eligible = flow.eligible && !replacement_veto;
+            hash.update(&[u8::from(eligible)]);
+            if eligible {
                 would_resume.insert(flow_id.clone());
             } else {
                 reasons.insert(flow_id.clone(), Reason::NotVerified);
@@ -167,6 +177,10 @@ impl Review {
         missed.sort_unstable_by(|a, b| {
             (a.due_ms, &a.flow_id, &a.trigger_id).cmp(&(b.due_ms, &b.flow_id, &b.trigger_id))
         });
+        // A veto must invalidate the old review even when no flow's eligibility changes.
+        if replacement_veto {
+            frame(&mut hash, b"replacement-veto");
+        }
 
         Ok(Self {
             run: summary.run_id.clone(),

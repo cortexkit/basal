@@ -71,6 +71,9 @@ pub(in crate::restore_at_rest) fn advance(
         .map(|crossing| crossing.boundary_ms);
     let crossing = observed_boundary.max(watermark.latest_crossing(summary, write_at));
     if let Some(boundary_ms) = crossing {
+        // A newly crossed deadline invalidates the displayed review before its
+        // eligibility is checked again. Validate the veto before saving that deadline.
+        crate::replacement::veto_for_run(tx, &summary.run_id)?;
         watermark.cutoff = Some(boundary_ms);
         watermark.check_boundaries(summary)?;
         watermark.checksum = watermark.checksum()?;

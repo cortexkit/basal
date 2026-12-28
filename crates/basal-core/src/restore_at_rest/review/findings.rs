@@ -165,7 +165,12 @@ impl Validated<'_> {
             })
             .collect();
         let cutoff = binding.watermark.effective_cutoff(&binding.summary);
-        let mut review = Review::new(&binding.summary, cutoff, &evidence)?;
+        let mut review = Review::new_with_veto(
+            &binding.summary,
+            cutoff,
+            &evidence,
+            self.candidates.replacement_veto,
+        )?;
         // Only refine the default cause. The review already decided eligibility
         // and marked missed reminders, which take precedence over other facts.
         for (row, finding) in self.candidates.rows.iter().zip(self.ordered) {

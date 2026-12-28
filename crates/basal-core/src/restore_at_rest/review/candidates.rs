@@ -49,6 +49,7 @@ impl fmt::Debug for Candidate {
 pub(crate) struct Candidates {
     pub(crate) binding: Box<Binding>,
     pub(crate) rows: Vec<Candidate>,
+    pub(super) replacement_veto: bool,
 }
 
 impl fmt::Debug for Candidates {
@@ -128,6 +129,7 @@ pub(super) fn read_bound(
     binding: Box<Binding>,
 ) -> Result<Candidates> {
     validate_serving(tx, &binding)?;
+    let replacement_veto = crate::replacement::veto_for_run(tx, &binding.summary.run_id)?;
 
     let mut statement = tx.prepare_cached(
         "SELECT f.package, f.approved_version,
@@ -161,7 +163,11 @@ pub(super) fn read_bound(
             row.finish(&binding, catalog)
         })
         .collect();
-    Ok(Candidates { binding, rows })
+    Ok(Candidates {
+        binding,
+        rows,
+        replacement_veto,
+    })
 }
 
 fn candidate(

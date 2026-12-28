@@ -20,6 +20,7 @@ use crate::{
 
 mod privacy;
 mod reuse;
+mod veto;
 
 const WATERMARK: &str = "restore.review_watermark";
 const END: i64 = 75_000;
@@ -309,7 +310,14 @@ fn a_save_or_commit_error_never_returns_a_composed_snapshot() {
 }
 
 fn catalog_fixture() -> Fixture {
-    let fixture = Fixture::new("review-catalog");
+    let fixture = unconfirmed_catalog_fixture("review-catalog");
+    confirm_copied_catalog(fixture.store());
+    assert_eq!(joined(&held(fixture.store())).would_resume().len(), 2);
+    fixture
+}
+
+fn unconfirmed_catalog_fixture(name: &str) -> Fixture {
+    let fixture = Fixture::new(name);
     let store = fixture.store();
     store.write(|tx| {
         add_flow(tx, "ordinary", "own", None, false);
@@ -326,6 +334,10 @@ fn catalog_fixture() -> Fixture {
         Ok(())
     }).unwrap();
     prepare(store, INPUTS).unwrap();
+    fixture
+}
+
+fn confirm_copied_catalog(store: &Store) {
     store
         .write(|tx| {
             let Evidence::Held(binding) = binding::load_binding(tx)? else {
@@ -351,8 +363,6 @@ fn catalog_fixture() -> Fixture {
             marker.save(tx)
         })
         .unwrap();
-    assert_eq!(joined(&held(store)).would_resume().len(), 2);
-    fixture
 }
 
 #[test]
