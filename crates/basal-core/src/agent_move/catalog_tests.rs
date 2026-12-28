@@ -109,6 +109,83 @@ fn approve(rt: &Runtime, generation: i64, statements: bool) {
     answer(rt, &filed(rt, &card, InstallChoice::Approved, statements));
 }
 
+fn restored_use_catalog_answer(choice: InstallChoice, expected: restored_use::State) {
+    use restored_use::tests::{assert_mark, reset_marks};
+
+    let f = runtime();
+    let rt = &f.rt;
+    reset_marks(rt, &[AGENT]);
+    roots(rt, 1, Some((1, 1, false)));
+    let card = pending(rt, 1);
+    assert_eq!(ensure(rt, 2).unwrap()["card_id"], card);
+    let decision = filed(rt, &card, choice, false);
+    assert_mark(rt, AGENT, restored_use::State::Unused);
+    answer(rt, &decision);
+    assert_mark(rt, AGENT, expected);
+    reset_marks(rt, &[AGENT]);
+    answer(rt, &decision);
+    assert_mark(rt, AGENT, restored_use::State::Unused);
+}
+
+#[test]
+fn restored_use_marks_an_accepted_catalog_approval() {
+    restored_use_catalog_answer(InstallChoice::Approved, restored_use::State::Used);
+}
+
+#[test]
+fn restored_use_marks_an_accepted_catalog_decline() {
+    restored_use_catalog_answer(InstallChoice::Declined, restored_use::State::Used);
+}
+
+#[test]
+fn restored_use_does_not_mark_catalog_expiry() {
+    restored_use_catalog_answer(InstallChoice::Expired, restored_use::State::Unused);
+}
+
+#[test]
+fn restored_use_marks_only_a_still_current_catalog_decline_during_a_freeze() {
+    use restored_use::tests::{assert_mark, reset_marks};
+
+    for obsolete in [false, true] {
+        let f = runtime();
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        let card = pending(rt, 1);
+        let decision = filed(rt, &card, InstallChoice::Declined, false);
+        cut(rt, CUT);
+        if obsolete {
+            // Same pending card, but it no longer names the copy's intent.
+            rt.store()
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE catalog_copies SET intent_seq=intent_seq+1 WHERE flow_id=?1",
+                        [&decision.subject],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        reset_marks(rt, &[AGENT]);
+        answer(rt, &decision);
+        assert_eq!(
+            text(rt, "SELECT state FROM catalog_copy_cards"),
+            ["declined"]
+        );
+        assert_mark(
+            rt,
+            AGENT,
+            if obsolete {
+                restored_use::State::Unused
+            } else {
+                restored_use::State::Used
+            },
+        );
+        reset_marks(rt, &[AGENT]);
+        answer(rt, &decision);
+        assert_mark(rt, AGENT, restored_use::State::Unused);
+    }
+}
+
 fn cut(rt: &Runtime, id: &str) -> Staged {
     rt.store()
         .write(|tx| {
@@ -1958,7 +2035,7 @@ fn a_change_admitted_before_the_freeze_is_refused_when_it_writes() {
         "catalog ensure" => ensure(rt, 1),
         "install" => rt.install_for_owner(&version("new", 1, AGENT)),
         "operator install" => rt.install(&version("own", 3, "operator")),
-        "card" => rt.begin_install_filing(InstallKind::Flow, "own", 2, PROVIDER, &Value::Null),
+        "card" => rt.begin_install_filing(InstallKind::Flow, "own", 2, PROVIDER, &Value::Null, crate::cards::FilingOrigin::Basal),
         "disable" => rt.disable_flow("own", &agent, "test"),
         "enable" => rt.enable_flow_as("own", &agent),
         "uninstall" => rt.uninstall_flow("own"),

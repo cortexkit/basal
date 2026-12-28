@@ -165,6 +165,7 @@ fn persona_off_filing_recovers_two_versions_after_the_on_commit() {
         3,
         &provider,
         &Value::Null,
+        basal_core::cards::FilingOrigin::Basal,
     )
     .unwrap();
     switch(&module, id, false);

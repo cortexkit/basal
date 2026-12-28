@@ -96,6 +96,7 @@ fn reconcile_bound_instances(
     persona_id: &str,
     version: Option<u32>,
     now: i64,
+    operator_switch: bool,
 ) -> Result<usize> {
     let mut stmt = tx.prepare(
         "SELECT f.flow_id, f.state='disabled', f.removed OR EXISTS(
@@ -120,14 +121,30 @@ fn reconcile_bound_instances(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut changed = 0;
     for (id, disabled, inactive) in instances {
-        if instance_is_off(tx, &id)? {
-            changed += usize::from(pause_instance(tx, &id, now)?);
+        let owner = if operator_switch {
+            crate::agent_move::restored_use::flow_owner(tx, &id)?
+        } else {
+            None
+        };
+        let toggled = if instance_is_off(tx, &id)? {
+            let paused = pause_instance(tx, &id, now)?;
+            changed += usize::from(paused);
+            paused
         } else if disabled && inactive {
             // Remove the switch's stop without reopening the instance. The
             // next ensure or template renewal can resume its schedule then.
-            install::restore_enable_flag(tx, &id, now)?;
+            install::restore_enable_flag(tx, &id, now)? != install::EnableChange::Unchanged
         } else if disabled {
-            changed += usize::from(install::resume_disabled(tx, &id, now)?);
+            let result = install::resume_disabled(tx, &id, now)?;
+            // Lifting the persona pause is a local edit even if the copy
+            // stays paused because this computer was replaced.
+            changed += usize::from(result == install::EnableChange::Enabled);
+            result != install::EnableChange::Unchanged
+        } else {
+            false
+        };
+        if toggled {
+            crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
         }
     }
     Ok(changed)
@@ -141,7 +158,7 @@ pub(crate) fn record_attached(
     now: i64,
 ) -> Result<()> {
     // A new binding can start or end a pause for instances without a named persona.
-    reconcile_bound_instances(tx, package, persona_id, Some(version), now)?;
+    reconcile_bound_instances(tx, package, persona_id, Some(version), now, false)?;
     Ok(())
 }
 
@@ -213,7 +230,7 @@ impl Runtime {
                 )?
             } != 0;
             let instances = if changed {
-                reconcile_bound_instances(tx, package, persona_id, None, now)?
+                reconcile_bound_instances(tx, package, persona_id, None, now, true)?
             } else {
                 0
             };

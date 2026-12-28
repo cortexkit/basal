@@ -332,6 +332,11 @@ fn a_catalog_stop_survives_first_materialization_and_refresh() {
 
 #[test]
 fn persona_refusal_is_not_a_request_to_resume_later() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
     let f = runtime();
     let rt = &f.rt;
     let text = json!({"id":"persona-package","version":1,"purpose":"Test persona switch",
@@ -350,20 +355,24 @@ fn persona_refusal_is_not_a_request_to_resume_later() {
             .unwrap()
             .0
     );
+    reset_marks(rt, &[OWNER]);
     assert!(matches!(
         rt.enable_flow_as(FLOW, &operator()),
         Err(InstallError::PersonaOff(_))
     ));
+    assert_mark(rt, OWNER, State::Unused);
     assert_paused(rt, FLOW, crate::persona_off::DISABLED_BY, 0);
     assert!(stop(rt, FLOW).is_some());
-    assert!(
+    assert_eq!(
         rt.switch_persona("persona-package", "persona", true, "operator")
-            .unwrap()
-            .unwrap()
-            .0
+            .unwrap(),
+        Some((true, 0))
     );
+    assert_mark(rt, OWNER, State::Used);
     assert_paused(rt, FLOW, ACTOR, 0);
+    reset_marks(rt, &[OWNER]);
     assert_resumed(rt, FLOW, 0);
+    assert_mark(rt, OWNER, State::Used);
 }
 
 #[test]

@@ -1450,6 +1450,8 @@ pub(crate) fn supersede_pending_card(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalProvenance<'a> {
     Card,
+    /// The vault confirmed the keys after the person's answer was recorded.
+    CardAfterKeys,
     Policy(&'a str),
     Import,
     Unknown,
@@ -1563,7 +1565,10 @@ pub(crate) fn approve_with_resolved_agents(
             Some("fixed recipients require a card approval")
         } else if uninstalled(tx, flow_id)? {
             Some("a flow that the operator removed requires a card approval")
-        } else if provenance.1 == ApprovalProvenance::Card {
+        } else if matches!(
+            provenance.1,
+            ApprovalProvenance::Card | ApprovalProvenance::CardAfterKeys
+        ) {
             Some("card provenance requires card proof")
         } else {
             None
@@ -1572,6 +1577,11 @@ pub(crate) fn approve_with_resolved_agents(
             return Err(CoreError::Invalid(reason.into()).into());
         }
     }
+    let restored_owner = if provenance.1 == ApprovalProvenance::Card {
+        crate::agent_move::restored_use::flow_owner(tx, flow_id)?
+    } else {
+        None
+    };
     supersede_older_pending_cards(tx, flow_id, version, now_ms)?;
     crate::secret_revocation::retire_approved(tx, flow_id, now_ms)?;
     tx.execute(
@@ -1625,6 +1635,13 @@ pub(crate) fn approve_with_resolved_agents(
             now_ms,
         )?;
     }
+    if provenance == ApprovalProvenance::Card {
+        crate::agent_move::restored_use::mark_owners_in_tx(
+            tx,
+            restored_owner.as_deref(),
+            Some(&author),
+        )?;
+    }
     Ok(approval)
 }
 
@@ -1636,7 +1653,7 @@ pub(crate) fn write_install_approval(
     (reference, provenance): (&str, ApprovalProvenance<'_>),
 ) -> Result<()> {
     let (kind, rule) = match provenance {
-        ApprovalProvenance::Card => ("card", None),
+        ApprovalProvenance::Card | ApprovalProvenance::CardAfterKeys => ("card", None),
         ApprovalProvenance::Policy(rule) => ("policy", Some(rule)),
         ApprovalProvenance::Import => ("import", None),
         ApprovalProvenance::Unknown => ("unknown", None),
@@ -2328,7 +2345,7 @@ impl Runtime {
         &self,
         request: &InstallRequest,
     ) -> std::result::Result<Installed, InstallError> {
-        self.install_with_owner_check(request, false, None)
+        self.install_with_owner_check(request, false, None, true)
             .map(|(installed, _)| installed)
     }
 
@@ -2337,7 +2354,7 @@ impl Runtime {
         &self,
         request: &InstallRequest,
     ) -> std::result::Result<Installed, InstallError> {
-        self.install_with_owner_check(request, true, None)
+        self.install_with_owner_check(request, true, None, true)
             .map(|(installed, _)| installed)
     }
 
@@ -2351,7 +2368,16 @@ impl Runtime {
         request: &InstallRequest,
         policy: &crate::install_policy::PolicyIntake,
     ) -> std::result::Result<(Installed, Vec<serde_json::Value>), InstallError> {
-        self.install_with_owner_check(request, true, Some(policy))
+        self.install_with_owner_check(request, true, Some(policy), true)
+    }
+
+    /// Validate a version that arrived in a move without recording local use.
+    pub fn recheck_moved_install(
+        &self,
+        request: &InstallRequest,
+        policy: &crate::install_policy::PolicyIntake,
+    ) -> std::result::Result<(Installed, Vec<serde_json::Value>), InstallError> {
+        self.install_with_owner_check(request, true, Some(policy), false)
     }
 
     fn install_with_owner_check(
@@ -2359,6 +2385,7 @@ impl Runtime {
         request: &InstallRequest,
         require_owner: bool,
         policy: Option<&crate::install_policy::PolicyIntake>,
+        local_request: bool,
     ) -> std::result::Result<(Installed, Vec<serde_json::Value>), InstallError> {
         let cap = basal_proto::MAX_SCRIPT_BYTES;
         if request.script.len() > cap {
@@ -2440,6 +2467,11 @@ impl Runtime {
                 }
                 None => Default::default(),
             };
+            let owner = if local_request {
+                crate::agent_move::restored_use::flow_owner(tx, &manifest.id)?
+            } else {
+                None
+            };
             let installed = record(tx, &manifest, request, validation, now)?;
             // The settings don't stand for the operator where a loop is allowed,
             // and a card may have been filed since the bytes were read.
@@ -2465,6 +2497,13 @@ impl Runtime {
                     &self.config().schedule,
                 )?;
                 approved = true;
+            }
+            if local_request && (installed.new || approved) {
+                crate::agent_move::restored_use::mark_owners_in_tx(
+                    tx,
+                    owner.as_deref(),
+                    Some(&request.author),
+                )?;
             }
             Ok((installed, decision.facts))
         };
@@ -2542,7 +2581,12 @@ impl Runtime {
         let now = self.config().clock.now_ms();
         let changed = decide(self, |tx| {
             crate::agent_move::refuse_held_flow(tx, flow_id)?;
-            disable(tx, flow_id, actor, reason, now)
+            let owner = crate::agent_move::restored_use::flow_owner(tx, flow_id)?;
+            let changed = disable(tx, flow_id, actor, reason, now)?;
+            if changed && matches!(actor, Actor::Agent(_) | Actor::Operator(_)) {
+                crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
+            }
+            Ok(changed)
         })?;
         // Wake activations waiting for outcomes, so their next call is
         // checked against the flow's new state without delay.
@@ -2580,6 +2624,7 @@ impl Runtime {
             if facts.removed {
                 return Ok(false);
             }
+            let owner = crate::agent_move::restored_use::flow_owner(tx, flow_id)?;
             disable(tx, flow_id, actor, "uninstalled", now)?;
             if facts.is_instance() {
                 crate::templates::end(tx, flow_id, now)?;
@@ -2601,6 +2646,9 @@ impl Runtime {
                 "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
                 [flow_id],
             )?;
+            if matches!(actor, Actor::Agent(_) | Actor::Operator(_)) {
+                crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
+            }
             Ok(true)
         })
         .and_then(|removed| {
@@ -2636,8 +2684,12 @@ impl Runtime {
         let mut creation = None;
         let changed = decide(self, |tx| {
             crate::agent_move::refuse_held_flow(tx, flow_id)?;
+            let owner = crate::agent_move::restored_use::flow_owner(tx, flow_id)?;
             let changed = enable_for(tx, flow_id, actor, now, matches!(actor, Actor::Operator(_)))?;
             creation = self.start_owed_creation(tx, flow_id, now)?;
+            if changed {
+                crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
+            }
             Ok(changed)
         })?;
         self.creation_committed(creation.as_ref())
@@ -2813,7 +2865,7 @@ fn enable_disabled(
     if operator_resume && is_disabled(tx, flow_id)? {
         crate::replacement_stop::clear(tx, flow_id)?;
     }
-    Ok(resume(tx, flow_id, now_ms)?)
+    Ok(resume_disabled(tx, flow_id, now_ms)?)
 }
 
 #[derive(PartialEq, Eq)]
@@ -2872,11 +2924,11 @@ pub(crate) fn restore_enable_flag(
     }
 }
 
-pub(crate) fn resume_disabled(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
-    Ok(resume(tx, flow_id, now_ms)? == EnableChange::Enabled)
-}
-
-fn resume(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<EnableChange> {
+pub(crate) fn resume_disabled(
+    tx: &Transaction,
+    flow_id: &str,
+    now_ms: i64,
+) -> Result<EnableChange> {
     let result = restore_enable_flag(tx, flow_id, now_ms)?;
     if result == EnableChange::Enabled {
         crate::grant_loss::clear(tx, flow_id, now_ms)?;

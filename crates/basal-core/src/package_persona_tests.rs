@@ -44,6 +44,98 @@ fn allow(persona: &Persona) -> Option<PersonaIntake<'_>> {
 }
 
 #[test]
+fn restored_use_of_an_ensured_copy_requires_changed_settings() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
+    let f = TestRuntime::new();
+    let rt = &f.rt;
+    let agent = "agent_0000000000000031";
+    f.catalog.add_agent(agent);
+    let mut template: Value = serde_json::from_str(&manifest(1, &[])).unwrap();
+    template["params"] = json!({"label":{"type":"string","max_bytes":16,"default":"initial"}});
+    template["template"] = json!({"max_per_agent":1,"max_lifetime":"1d"});
+    rt.register_approved_package_fixture(SCRIPT, &template.to_string())
+        .unwrap();
+    let copy = rt.ensure_instance(PACKAGE, 1, agent, 1).unwrap();
+
+    for (label, expected) in [
+        ("initial", State::Unused),
+        ("updated", State::Used),
+        ("updated", State::Unused),
+    ] {
+        reset_marks(rt, &[agent]);
+        let (reply, notes) = rt
+            .instantiate_selected(
+                PACKAGE,
+                Some(1),
+                agent,
+                &json!({"label":label}),
+                "1h",
+                InstanceMaker::Agent { agent_id: agent },
+            )
+            .unwrap();
+        assert!(notes.persona_managed);
+        assert_eq!(reply["flow_id"], copy["flow_id"]);
+        assert_eq!(reply["params"]["label"], label);
+        assert_mark(rt, agent, expected);
+    }
+}
+
+#[test]
+fn restored_use_of_a_persona_switch_belongs_only_to_the_copies_it_changed() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
+    let f = TestRuntime::new();
+    let rt = &f.rt;
+    let persona = persona();
+    let changed = "agent_0000000000000031";
+    let stopped = "agent_0000000000000032";
+    f.catalog.add_agent(changed);
+    f.catalog.add_agent(stopped);
+    reset_marks(rt, &[changed, stopped]);
+    rt.register_package_with_persona(REGISTRAR, SCRIPT, &manifest(1, &["echo"]), allow(&persona))
+        .unwrap();
+    rt.ensure_instance(PACKAGE, 1, changed, 1).unwrap();
+    rt.ensure_instance(PACKAGE, 1, changed, 2).unwrap();
+    rt.ensure_instance(PACKAGE, 1, stopped, 1).unwrap();
+    assert_mark(rt, changed, State::Unused);
+    assert_mark(rt, stopped, State::Unused);
+    rt.disable_flow(
+        &instance_id(PACKAGE, stopped),
+        &crate::Actor::Operator("operator".into()),
+        "manual",
+    )
+    .unwrap();
+    reset_marks(rt, &[stopped]);
+
+    for on in [false, true] {
+        assert_eq!(
+            rt.switch_persona(PACKAGE, &persona.id, on, "operator")
+                .unwrap(),
+            Some((true, 1))
+        );
+        assert_mark(rt, changed, State::Used);
+        assert_mark(rt, stopped, State::Unused);
+        reset_marks(rt, &[changed]);
+        assert_eq!(
+            rt.switch_persona(PACKAGE, &persona.id, on, "operator")
+                .unwrap(),
+            Some((false, 0))
+        );
+        assert_mark(rt, changed, State::Unused);
+    }
+    rt.remove_instance_as(PackageReconciler::Core, PACKAGE, changed, 3)
+        .unwrap();
+    assert_mark(rt, changed, State::Unused);
+}
+
+#[test]
 fn persona_off_filing_fences_preparation_and_marking_but_not_completion() {
     let f = TestRuntime::new();
     let rt = &f.rt;
@@ -59,7 +151,14 @@ fn persona_off_filing_fences_preparation_and_marking_but_not_completion() {
     }
     let kind = InstallKind::Package;
     let Filing::Send(attempt) = rt
-        .begin_install_filing(kind, PACKAGE, 2, "test", &Value::Null)
+        .begin_install_filing(
+            kind,
+            PACKAGE,
+            2,
+            "test",
+            &Value::Null,
+            crate::cards::FilingOrigin::Basal,
+        )
         .unwrap()
     else {
         panic!("expected a reserved attempt");
@@ -74,8 +173,15 @@ fn persona_off_filing_fences_preparation_and_marking_but_not_completion() {
     };
     switch(false);
     assert!(matches!(
-        rt.begin_install_filing(kind, PACKAGE, 2, "test", &Value::Null)
-            .unwrap(),
+        rt.begin_install_filing(
+            kind,
+            PACKAGE,
+            2,
+            "test",
+            &Value::Null,
+            crate::cards::FilingOrigin::Basal
+        )
+        .unwrap(),
         Filing::DeferredPersonaOff { attempt: Some(1) }
     ));
     assert!(!rt.store_install_request(&attempt, &request, &[]).unwrap());
@@ -229,12 +335,25 @@ fn ensure_recomputes_growth_when_the_approved_baseline_changes_before_commit() {
 
 #[test]
 fn ensure_cannot_approve_a_card_declined_before_send_completion() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
     let f = TestRuntime::new();
     let rt = &f.rt;
+    reset_marks(rt, &["SYNAPSE"]);
     rt.register_package(SCRIPT, &manifest(1, &["echo"]))
         .unwrap();
     let Filing::Send(attempt) = rt
-        .begin_install_filing(InstallKind::Package, PACKAGE, 1, "cingulate", &Value::Null)
+        .begin_install_filing(
+            InstallKind::Package,
+            PACKAGE,
+            1,
+            "cingulate",
+            &Value::Null,
+            crate::cards::FilingOrigin::Basal,
+        )
         .unwrap()
     else {
         panic!("expected a reserved unsent card");
@@ -267,6 +386,7 @@ fn ensure_cannot_approve_a_card_declined_before_send_completion() {
         )
         .unwrap()
     );
+    assert_mark(rt, "SYNAPSE", State::Unused);
     let error = rt
         .ensure_instance_with_persona(
             PackageReconciler::Core,
@@ -298,7 +418,14 @@ fn stored_pending_version_with_prepared_unsent_card_approves_and_withdraws() {
     let text = manifest(1, &["echo"]);
     rt.register_package(SCRIPT, &text).unwrap();
     let Filing::Send(attempt) = rt
-        .begin_install_filing(InstallKind::Package, PACKAGE, 1, "cingulate", &Value::Null)
+        .begin_install_filing(
+            InstallKind::Package,
+            PACKAGE,
+            1,
+            "cingulate",
+            &Value::Null,
+            crate::cards::FilingOrigin::Basal,
+        )
         .unwrap()
     else {
         panic!("expected a reserved unsent card");

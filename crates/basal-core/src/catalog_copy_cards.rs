@@ -51,12 +51,14 @@ const CURRENT: &str = "FROM catalog_copy_cards a JOIN catalog_copies c USING(flo
       AND c.detach_deferred IS NULL AND c.removed_by IS NULL
       AND i.revoked_at IS NULL AND i.installed=1
       AND (a.origin<>'update' OR c.update_version=a.version)
-      AND NOT EXISTS (SELECT 1 FROM catalog_copy_cards n WHERE n.flow_id=a.flow_id AND n.version=a.version AND n.attempt>a.attempt)
-      AND NOT EXISTS (SELECT 1 FROM agent_move_holds h WHERE h.agent_id=c.agent_id AND h.kind IN ('frozen','moved','archived'))";
+      AND NOT EXISTS (SELECT 1 FROM catalog_copy_cards n WHERE n.flow_id=a.flow_id AND n.version=a.version AND n.attempt>a.attempt)";
+const AVAILABLE: &str = "AND NOT EXISTS (SELECT 1 FROM agent_move_holds h WHERE h.agent_id=c.agent_id AND h.kind IN ('frozen','moved','archived'))";
+const FROZEN: &str =
+    "AND EXISTS (SELECT 1 FROM agent_move_holds h WHERE h.agent_id=c.agent_id AND h.kind='frozen')";
 
 pub(crate) fn current(conn: &Connection, card: &str) -> Result<bool> {
     Ok(conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 {CURRENT} AND a.card_id=?1)"),
+        &format!("SELECT EXISTS(SELECT 1 {CURRENT} {AVAILABLE} AND a.card_id=?1)"),
         [card],
         |r| r.get(0),
     )?)
@@ -68,7 +70,7 @@ impl Runtime {
         self.store().read(|conn| {
             let versions = conn
                 .query_row(
-                    &format!("SELECT c.package,c.version,a.version {CURRENT} AND a.card_id=?1 AND a.origin='update'"),
+                    &format!("SELECT c.package,c.version,a.version {CURRENT} {AVAILABLE} AND a.card_id=?1 AND a.origin='update'"),
                     [card_id],
                     |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -88,7 +90,7 @@ impl Runtime {
     /// key, so a card that did arrive is not raised twice.
     pub fn catalog_cards_to_file(&self) -> Result<Vec<(String, u32, String)>> {
         self.store().read(|conn| {
-            Ok(conn.prepare(&format!("SELECT a.flow_id,a.version,a.card_id {CURRENT}
+            Ok(conn.prepare(&format!("SELECT a.flow_id,a.version,a.card_id {CURRENT} {AVAILABLE}
                 AND (a.request IS NOT NULL OR a.statements_requested=0)
                 AND a.send_result IS NOT 'filed'
                 AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
@@ -572,7 +574,8 @@ impl Runtime {
                 }
                 None => answer.choice,
             };
-            let Some(copy) = target(tx, &card)? else {
+            let person_answer = matches!(phase, crate::secret_install_wait::AnswerPhase::Person);
+            let Some(copy) = target(tx, &card, AVAILABLE)? else {
                 // The rows of a copy stay as they are while its agent is
                 // archived or moving, so an approval has no effect then. When
                 // that ends, `ask_again` files a new card unless the person has
@@ -583,7 +586,16 @@ impl Runtime {
                     InstallChoice::Declined => "declined",
                     InstallChoice::Expired => "expired",
                 };
-                return finish(tx, &card, state, None, now);
+                // A decline of a current copy still stands if the freeze is lifted.
+                let held_decline = refusal.is_none()
+                    && person_answer
+                    && choice == InstallChoice::Declined
+                    && target(tx, &card, FROZEN)?.is_some();
+                finish(tx, &card, state, None, now)?;
+                if held_decline {
+                    crate::agent_move::restored_use::mark_used_in_tx(tx, &card.author)?;
+                }
+                return Ok(());
             };
             if refusal.is_some() {
                 return finish(tx, &card, "refused", refusal, now);
@@ -612,9 +624,18 @@ impl Runtime {
                             now,
                         )?
                     {
+                        crate::agent_move::restored_use::mark_used_in_tx(tx, &card.author)?;
                         return Ok(());
                     }
-                    materialize(tx, &card, &copy, answer, now, &self.config().schedule)
+                    materialize(
+                        tx,
+                        &card,
+                        &copy,
+                        answer,
+                        now,
+                        &self.config().schedule,
+                        person_answer,
+                    )
                 }
                 InstallChoice::Declined => {
                     if copy.origin == "update" {
@@ -622,7 +643,11 @@ impl Runtime {
                     } else {
                         announce_first_use_decline(tx, &card.card_id, now)?;
                     }
-                    finish(tx, &card, "declined", None, now)
+                    finish(tx, &card, "declined", None, now)?;
+                    if person_answer {
+                        crate::agent_move::restored_use::mark_used_in_tx(tx, &card.author)?;
+                    }
+                    Ok(())
                 }
                 InstallChoice::Expired => lapse(tx, &card, now),
             }
@@ -730,13 +755,13 @@ struct Target {
     had_statements: bool,
 }
 
-fn target(tx: &Transaction<'_>, card: &CardRecord) -> Result<Option<Target>> {
+fn target(tx: &Transaction<'_>, card: &CardRecord, residence: &str) -> Result<Option<Target>> {
     let copy = tx
         .query_row(
             &format!(
                 "SELECT c.package,a.origin,c.version,i.manifest,a.created_at,
              a.install_id,a.had_statements
-            {CURRENT} AND a.card_id=?1"
+             {CURRENT} {residence} AND a.card_id=?1"
             ),
             [&card.card_id],
             |r| {
@@ -781,6 +806,7 @@ fn materialize(
     answer: &InstallAnswer,
     now: i64,
     config: &crate::schedule::SchedulerConfig,
+    person_answer: bool,
 ) -> Result<()> {
     let manifest = crate::manifest::Manifest::parse_stored(&copy.manifest)
         .map_err(|error| CoreError::Corrupt(error.to_string()))?;
@@ -818,6 +844,9 @@ fn materialize(
         sending=0,send_result='filed',request_id=?3 WHERE card_id=?1",
         params![card.card_id, now, answer.elicitation_id],
     )?;
+    if person_answer {
+        crate::agent_move::restored_use::mark_used_in_tx(tx, &card.author)?;
+    }
     Ok(())
 }
 

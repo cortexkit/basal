@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::{State, clear_in_tx, mark_used_in_tx, read};
-use crate::{CoreError, Result};
+use crate::{Actor, CoreError, InstallRequest, Result, Runtime};
 use rusqlite::{Connection, Transaction, params};
 
 pub(crate) fn seed_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
@@ -17,6 +17,25 @@ pub(crate) fn use_records(conn: &Connection) -> Result<BTreeMap<String, String>>
         .prepare("SELECT key,value FROM meta WHERE key GLOB 'restore.agent.use:*'")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn reset_marks(rt: &Runtime, agents: &[&str]) {
+    rt.store()
+        .write(|tx| {
+            for agent in agents {
+                super::seed_unused_for_test(tx, agent)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+pub(crate) fn assert_mark(rt: &Runtime, agent: &str, state: State) {
+    assert_eq!(
+        rt.store().read(|conn| read(conn, agent)).unwrap(),
+        Some(state),
+        "{agent}"
+    );
 }
 
 #[test]
@@ -70,4 +89,59 @@ fn only_the_exact_two_text_values_are_readable() {
         blob
     );
     tx.commit().unwrap();
+}
+
+#[test]
+fn restored_use_marks_only_successful_direct_install_and_flow_edits() {
+    use crate::agent_move::tests::AGENT;
+    use crate::runtime_authorization_regressions::TestRuntime;
+    use serde_json::json;
+
+    let f = TestRuntime::new();
+    f.catalog.add_agent(AGENT);
+    let rt = &f.rt;
+    let flow = "restored-use";
+    let request = InstallRequest {
+        script: "return 1;".into(),
+        manifest: json!({"id":flow,"version":1,"purpose":"Test restored use.",
+            "explanation":"An automation with a conventional schedule.",
+            "trigger":{"schedule":{"interval":"1h"}}})
+        .to_string(),
+        author: AGENT.into(),
+        loop_override: false,
+    };
+    let person = Actor::Operator("operator".into());
+    let expected = |state| {
+        assert_mark(rt, AGENT, state);
+        assert_mark(rt, "operator", State::Unused);
+    };
+    reset_marks(rt, &[AGENT, "operator"]);
+    let installed = rt.install(&request).unwrap();
+    assert!(installed.new);
+    expected(State::Used);
+    rt.approve(flow, 1, &installed.code_hash, "card").unwrap();
+
+    reset_marks(rt, &[AGENT]);
+    assert!(!rt.install(&request).unwrap().new);
+    assert!(!rt.enable_flow_as(flow, &person).unwrap());
+    assert!(
+        rt.disable_flow(flow, &Actor::Agent("not-owner".into()), "manual")
+            .is_err()
+    );
+    expected(State::Unused);
+    assert!(rt.disable_flow(flow, &person, "manual").unwrap());
+    expected(State::Used);
+
+    reset_marks(rt, &[AGENT]);
+    assert!(!rt.disable_flow(flow, &person, "manual").unwrap());
+    expected(State::Unused);
+    assert!(rt.enable_flow_as(flow, &person).unwrap());
+    expected(State::Used);
+
+    reset_marks(rt, &[AGENT]);
+    assert!(rt.uninstall_flow(flow).unwrap());
+    expected(State::Used);
+    reset_marks(rt, &[AGENT]);
+    assert!(!rt.uninstall_flow(flow).unwrap());
+    expected(State::Unused);
 }

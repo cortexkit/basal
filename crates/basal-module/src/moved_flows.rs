@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use basal_core::agent_move::waiting::{CANT_RUN_HERE, Due, NOT_READY, Reason, Waiting};
+use basal_core::cards::FilingOrigin;
 use basal_core::install_policy::PolicyIntake;
 use basal_core::{InstallError, InstallRequest, card_render};
 use basal_host::consent::InstallKind;
@@ -25,6 +26,7 @@ use basal_host::install_settings::EntorhinalWorkspaceAuthority;
 use basal_proto::util::lock;
 
 use super::{InstallFiler, OpError};
+use crate::ops::FlowFilingRequester;
 
 const RETRY_MIN: Duration = Duration::from_millis(250);
 /// A person who installs a missing program waits this long at most. Each try of
@@ -320,7 +322,7 @@ impl InstallFiler {
             author: moved.agent.clone(),
             loop_override: false,
         };
-        let (installed, facts) = match self.rt.install_with_policy(&request, &policy) {
+        let (installed, facts) = match self.rt.recheck_moved_install(&request, &policy) {
             Ok(outcome) => outcome,
             Err(error) => return self.not_installed(error),
         };
@@ -328,8 +330,17 @@ impl InstallFiler {
             agent_id: &moved.agent,
             name: &name,
         };
-        let filing =
-            self.prepare_flow_filing(author, &manifest, &request, &installed, facts, &names)?;
+        let filing = self.prepare_flow_filing(
+            FlowFilingRequester {
+                author,
+                origin: FilingOrigin::Basal,
+            },
+            &manifest,
+            &request,
+            &installed,
+            facts,
+            &names,
+        )?;
         self.finish_filing(
             InstallKind::Flow,
             &installed.flow_id,
