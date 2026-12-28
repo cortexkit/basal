@@ -1,19 +1,36 @@
 use super::*;
 use crate::restore_lock::RestoreLock;
+use basal_core::{Boundary, Clock, NoHooks, Step};
+use rusqlite::{Connection, OpenFlags};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn config(data: &Path) -> ModuleConfig {
+    ModuleConfig {
+        store_path: data.join("store.db"),
+        durability: Durability::throwaway(),
+        runtime: Config {
+            clock: Clock::manual(20_000),
+            ..Config::default()
+        },
+        pool: PoolConfig::new("unused", crate::process::WorkerLaunch::Plain),
+        engine: EngineConfig::default(),
+        dry_run: DryRunConfig::new(data.join("dry-run")),
+    }
+}
+
+fn decision() -> ReplacementDecision {
+    ReplacementDecision::from_registration(Some("0123456789abcdef0123456789abcdef"), Some(37))
+        .unwrap()
+        .unwrap()
+}
 
 #[test]
 fn service_locks_before_open_and_through_the_last_store_handle() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("automation-data");
-    let config = ModuleConfig {
-        store_path: data.join("store.db"),
-        durability: Durability::throwaway(),
-        runtime: Config::default(),
-        pool: PoolConfig::new("unused", crate::process::WorkerLaunch::Plain),
-        engine: EngineConfig::default(),
-        dry_run: DryRunConfig::new(data.join("dry-run")),
-    };
-    let prepare = || Module::prepare(&config, Arc::new(basal_core::NoHooks));
+    let config = config(&data);
+    let prepare = || Module::prepare(&config, None, Arc::new(NoHooks));
     let restoring = RestoreLock::acquire(&data).unwrap();
     assert!(prepare().err().unwrap().contains("locking the store"));
     assert!(!data.exists());
@@ -28,4 +45,104 @@ fn service_locks_before_open_and_through_the_last_store_handle() {
     );
     drop(request);
     drop(RestoreLock::acquire(&data).unwrap());
+}
+
+struct BeforeRecovery {
+    db: PathBuf,
+    seen: AtomicBool,
+}
+
+impl Hooks for BeforeRecovery {
+    fn at(&self, _: &str, boundary: &Boundary) -> Step {
+        if *boundary == Boundary::MigrationSweepReady {
+            let db =
+                Connection::open_with_flags(&self.db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(
+                flow_state(&db),
+                (
+                    "disabled".into(),
+                    Some("operator:replacement".into()),
+                    Some(20_000)
+                ),
+                "the replacement pause must already be committed during the migration sweep"
+            );
+            assert_eq!(
+                RestoreLock::acquire(self.db.parent().unwrap())
+                    .err()
+                    .unwrap()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            self.seen.store(true, Ordering::Relaxed);
+        }
+        Step::Continue
+    }
+}
+
+fn flow_state(db: &Connection) -> (String, Option<String>, Option<i64>) {
+    db.query_row(
+        "SELECT state,disabled_by,disabled_at FROM flows WHERE flow_id='normal'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn seed(config: &ModuleConfig, extra_sql: &str) {
+    let store = config.open_store().unwrap();
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO flows(flow_id,created_at,approved_version) VALUES ('normal',1,1)",
+                [],
+            )?;
+            tx.execute_batch(extra_sql)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn service_commits_replacement_under_lock_before_host_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(&root.path().join("automation-data"));
+    seed(&config, "");
+    let probe = Arc::new(BeforeRecovery {
+        db: config.store_path.clone(),
+        seen: AtomicBool::new(false),
+    });
+    let prepared = Module::prepare(&config, Some(&decision()), probe.clone()).unwrap();
+    assert!(probe.seen.load(Ordering::Relaxed));
+    drop(prepared);
+}
+
+#[test]
+fn service_refuses_invalid_restore_before_changing_rows_with_or_without_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(&root.path().join("automation-data"));
+    seed(
+        &config,
+        "INSERT INTO meta VALUES ('restore.at_rest','broken');",
+    );
+    let decision = decision();
+    for replacement in [Some(&decision), None] {
+        let error = Module::prepare(&config, replacement, Arc::new(NoHooks))
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("missing restore.local_initialization"),
+            "{error}"
+        );
+        let store = config.open_store().unwrap();
+        assert!(matches!(store.restore_hold(), RestoreHold::Invalid(_)));
+        store.read(|db| {
+            assert_eq!(flow_state(db), ("enabled".into(), None, None));
+            assert_eq!(
+                db.query_row("SELECT value FROM meta WHERE key='restore.at_rest'", [], |r| r.get::<_, String>(0))?,
+                "broken"
+            );
+            assert_eq!(db.query_row("SELECT count(*) FROM meta WHERE key GLOB 'replacement*' OR key='migration_phase'", [], |r| r.get::<_, i64>(0))?, 0);
+            Ok(())
+        }).unwrap();
+    }
 }

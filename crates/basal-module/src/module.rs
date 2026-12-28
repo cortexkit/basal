@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use basal_core::cards::{Decided, Decision};
 use basal_core::decisions::Answered;
+use basal_core::replacement_decision::ReplacementDecision;
 use basal_core::run_host::RecoveredHosts;
 use basal_core::{Config, Durability, Hooks, InstallError, RestoreHold, Runtime, Store};
 use basal_host::{
@@ -195,11 +196,13 @@ impl Module {
         Self::start_with_store(config, hosts, spawner, |_, _| Ok(()))
     }
 
-    /// Classify the store before attempting flow recovery or binding adapters.
+    /// Apply the replacement decision from the daemon registration to the
+    /// locked store before attempting flow recovery or binding adapters.
     /// A failed preparation cannot retain an adapter's writer lease or start
     /// pool workers.
     pub(crate) fn prepare(
         config: &ModuleConfig,
+        replacement: Option<&ReplacementDecision>,
         hooks: Arc<dyn basal_core::Hooks>,
     ) -> Result<PreparedStore, String> {
         let folder = config.store_path.parent().ok_or("missing store folder")?;
@@ -207,6 +210,9 @@ impl Module {
             .map_err(|e| format!("locking the store for startup: {e}"))?;
         let store = Store::open_locked(&config.store_path, config.durability, guard.into_file())
             .map_err(|e| format!("opening the store at {}: {e}", config.store_path.display()))?;
+        store
+            .apply_replacement(replacement, config.runtime.clock.now_ms())
+            .map_err(|e| format!("checking the store for a replacement pause: {e}"))?;
         Self::prepare_store(config, hooks, Arc::new(store))
     }
 

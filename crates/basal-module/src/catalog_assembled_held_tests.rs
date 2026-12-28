@@ -833,7 +833,7 @@ async fn ordinary_startup_ignores_catalog_marker_but_invalid_restore_cannot_star
     // path without terminating the test process or starting any adapters.
     let read_count = backup.reads();
     let config = service_config(backup.db().to_owned(), Fixture::config());
-    assert!(Module::prepare(&config, Arc::new(NoHooks)).is_err());
+    assert!(Module::prepare(&config, None, Arc::new(NoHooks)).is_err());
     assert_eq!(backup.reads(), read_count);
     assert_eq!(backup.ack_ids(), [G]);
 }
