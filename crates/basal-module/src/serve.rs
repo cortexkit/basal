@@ -321,13 +321,11 @@ impl BasalHandler {
     }
 
     fn start_registration(&self, registration: Registration) {
-        let path = registration.path.clone();
-        let machine = registration.machine.clone();
-        if self.registration.set(registration).is_err() {
+        if self.registration.set(registration.clone()).is_err() {
             crate::fatal::exit_after_store_failure("Automations has already registered".into());
             return;
         }
-        start(path, machine, self);
+        start(registration, self);
     }
 
     #[cfg(test)]
@@ -764,7 +762,7 @@ fn store_path(storage: Option<&Value>) -> Result<PathBuf, String> {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Registration {
     path: PathBuf,
     machine: Option<String>,
@@ -793,7 +791,12 @@ const OPEN_RETRY: Duration = Duration::from_secs(10);
 
 /// Opens the store and starts the module on its own thread: opening can wait
 /// for an exiting predecessor's lease, and HELLO_ACK must not wait with it.
-fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
+fn start(registration: Registration, handler: &BasalHandler) {
+    let Registration {
+        path,
+        machine: machine_id,
+        replacement,
+    } = registration;
     let mut startup = lock(&handler.startup);
     let BasalHandler {
         configure,
@@ -817,7 +820,7 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
             // bound Broca store would hold the old write lease across retries.
             let attempt = (|| {
                 let config = configure(path.clone());
-                let prepared = Module::prepare(&config, startup_hooks())?;
+                let prepared = Module::prepare(&config, replacement.as_ref(), startup_hooks())?;
                 let dependencies = hosts();
                 let spawner: Arc<dyn Spawn> = Arc::new(ProcessSpawner::new(&config.pool));
                 Module::start_prepared(
@@ -2823,7 +2826,11 @@ mod startup_tests {
                 }))
                 .with_event_reader(probe.clone());
 
-            start(config.store_path.clone(), Some("local".into()), &handler);
+            handler.start_registration(Registration {
+                path: config.store_path.clone(),
+                machine: Some("local".into()),
+                replacement: None,
+            });
             let startup = lock(&handler.startup).take().unwrap();
             startup.join().unwrap();
             let module = {
@@ -3129,7 +3136,11 @@ mod startup_tests {
             }),
         )
         .with_event_reader(transport);
-        start(dir.join("data/store.db"), Some("local".into()), &handler);
+        handler.start_registration(Registration {
+            path: dir.join("data/store.db"),
+            machine: Some("local".into()),
+            replacement: None,
+        });
         let first = tokio::time::timeout(Duration::from_secs(5), read.recv()).await;
         let first_sync = tokio::time::timeout(Duration::from_secs(5), sync.recv()).await;
         handler.shutdown().await;

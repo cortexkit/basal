@@ -1,5 +1,8 @@
 mod common;
+#[path = "codemode_scope/replacement.rs"]
+mod replacement;
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +15,7 @@ use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::connection_file::{ConnectionInfo, Endpoint, SCHEMA_VERSION, write_atomic};
 use subc_transport::{authenticate_server, read_frame, write_frame};
+use tokio::net::{TcpListener, TcpStream};
 
 use basal_host::run_scope::{Open, Opened, Scope};
 use basal_host::transport::{Transport, WireError};
@@ -68,6 +72,94 @@ fn frame(kind: FrameType, channel: u16, epoch: u32, corr: u64, body: Value) -> F
         serde_json::to_vec(&body).unwrap(),
     )
     .unwrap()
+}
+
+const MACHINE: &str = "0123456789abcdef0123456789abcdef";
+
+struct Daemon {
+    listener: TcpListener,
+    info: ConnectionInfo,
+    file: PathBuf,
+}
+
+impl Daemon {
+    async fn listen(dir: &Path, session: u8) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let info = ConnectionInfo {
+            schema: SCHEMA_VERSION,
+            wire_version: None,
+            endpoints: vec![Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: vec![7; 32],
+            daemon_id: [session; 16],
+            pid: std::process::id(),
+            daemon_ver: "0.44.5".into(),
+        };
+        let file = dir.join("connection.json");
+        write_atomic(&file, &info).unwrap();
+        Self {
+            listener,
+            info,
+            file,
+        }
+    }
+
+    async fn register(self, path: &Path, mut ack: Value) -> TcpStream {
+        let (mut stream, _) = self.listener.accept().await.unwrap();
+        authenticate_server(
+            &mut stream,
+            &self.info.key,
+            &self.info.daemon_id,
+            &self.info.daemon_ver,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let hello = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        ack["negotiated_ver"] = json!(subc_protocol::PROTOCOL_VERSION);
+        ack["storage"] = json!(cortexkit_store_types::StorageDescriptor {
+            module_id: "basal".into(),
+            storage_namespace: "core".into(),
+            isolation: cortexkit_store_types::Isolation::Module,
+            backend: cortexkit_store_types::StorageBackend::Sqlite {
+                path: path.to_string_lossy().into_owned(),
+            },
+        });
+        write_frame(
+            &mut stream,
+            &frame(FrameType::HelloAck, 0, 0, hello.header.corr, ack),
+        )
+        .await
+        .unwrap();
+        stream
+    }
+}
+
+async fn wait_until_ready(stream: &mut TcpStream) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let request = json!(ModuleControlRequest::HealthCheck {});
+        write_frame(stream, &frame(FrameType::Request, 0, 0, 40, request))
+            .await
+            .unwrap();
+        let health = read_frame(stream).await.unwrap().unwrap();
+        assert_eq!(
+            (health.header.ty, health.header.corr),
+            (FrameType::Response, 40)
+        );
+        let body: Value = serde_json::from_slice(&health.body).unwrap();
+        if body["status"] == "ok" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "module did not become ready: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[test]
@@ -128,14 +220,8 @@ fn codemode_handler_attests_via_real_sdk_and_replaces_the_describe_connection() 
     // so the service must restart Automations before reusing its store.
     for session in 1..=3 {
         runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let info = ConnectionInfo {
-                schema: SCHEMA_VERSION, wire_version: None,
-                endpoints: vec![Endpoint { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port() }],
-                key: vec![7; 32], daemon_id: [session; 16], pid: std::process::id(), daemon_ver: "0.44.5".into(),
-            };
-            let file = dir.join("connection.json");
-            write_atomic(&file, &info).unwrap();
+            let daemon = Daemon::listen(&dir, session).await;
+            let file = daemon.file.clone();
             let records = descriptions.clone();
             let path = store_path.clone();
             let run_opens = opens.clone();
@@ -143,32 +229,14 @@ fn codemode_handler_attests_via_real_sdk_and_replaces_the_describe_connection() 
                 // A panicked handler may leave the socket open without replying.
                 // Bound the daemon protocol too, not only the serving future.
                 tokio::time::timeout(Duration::from_secs(60), async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                authenticate_server(&mut stream, &info.key, &info.daemon_id, "0.44.5", Duration::from_secs(5)).await.unwrap();
-                let hello = read_frame(&mut stream).await.unwrap().unwrap();
-                assert_eq!(hello.header.ty, FrameType::Hello);
-                let storage = cortexkit_store_types::StorageDescriptor {
-                    module_id: "basal".into(), storage_namespace: "core".into(),
-                    isolation: cortexkit_store_types::Isolation::Module,
-                    backend: cortexkit_store_types::StorageBackend::Sqlite { path: path.to_string_lossy().into_owned() },
-                };
-                write_frame(&mut stream, &frame(FrameType::HelloAck, 0, 0, hello.header.corr, json!({
-                    "negotiated_ver": subc_protocol::PROTOCOL_VERSION, "subc_ops": ["scope.describe"], "subc_capabilities": [],
-                    "machine_id": "0123456789abcdef0123456789abcdef",
+                let mut stream = daemon.register(&path, json!({
+                    "subc_ops": ["scope.describe"], "subc_capabilities": [],
+                    "machine_id": MACHINE,
                     "counts_since_ms": 40 + session,
-                    "counts_again_ms": if session == 3 { 42 } else { 37 },
-                    "storage": storage
-                }))).await.unwrap();
+                    "counts_again_ms": if session == 3 { 42 } else { 37 }
+                })).await;
                 if session == 3 { return; }
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                loop {
-                    write_frame(&mut stream, &frame(FrameType::Request, 0, 0, 40, serde_json::to_value(ModuleControlRequest::HealthCheck {}).unwrap())).await.unwrap();
-                    let health = read_frame(&mut stream).await.unwrap().unwrap();
-                    let body: Value = serde_json::from_slice(&health.body).unwrap();
-                    if body["status"] == "ok" { break; }
-                    assert!(tokio::time::Instant::now() < deadline, "module did not become ready: {body}");
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                wait_until_ready(&mut stream).await;
                 let bind = ModuleControlRequest::RouteBind {
                     route_channel: 7, epoch: 1,
                     target: subc_protocol::RouteTarget::ToolProvider { module_id: "basal".into() },
