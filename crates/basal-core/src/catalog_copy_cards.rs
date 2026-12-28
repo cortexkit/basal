@@ -35,7 +35,7 @@ pub(crate) fn reserve(tx: &Transaction<'_>, r: Reservation<'_>) -> Result<String
     tx.execute(
         "INSERT INTO catalog_copy_cards (flow_id,version,attempt,card_id,origin,code_hash,install_id,intent_seq,state,author,created_at,ensure_generation)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,?10,?11)",
-         params![r.flow_id,r.version,attempt,card,r.origin,r.hash.as_slice(),cards::mint_install_id()?,r.intent_seq,r.agent,r.now,r.ensure_generation],
+         params![r.flow_id,r.version,attempt,card,r.origin,r.hash.as_slice(),cards::mint_install_id(tx)?,r.intent_seq,r.agent,r.now,r.ensure_generation],
     )?;
     if r.origin != "update" {
         enqueue_copy_changed(tx, r.flow_id, CopyState::Pending(&card), r.now)?;

@@ -403,7 +403,7 @@ pub(crate) fn materialize_version(
         params![id, version],
         |r| r.get::<_, bool>(0),
     )? {
-        let install_id = cards::mint_install_id()?;
+        let install_id = cards::mint_install_id(tx)?;
         tx.execute(
             "INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES (?1,?2,?3)",
             params![id, version, install_id],
@@ -847,7 +847,7 @@ impl Runtime {
                 })
                 .transpose()?;
             if new {
-                let install_id = cards::mint_install_id()?;
+                let install_id = cards::mint_install_id(tx)?;
                 tx.execute("INSERT INTO package_versions (package,version,script,manifest,code_hash,registered_at) VALUES (?1,?2,?3,?4,?5,?6)", params![manifest.id,manifest.version,script,text,hash.as_slice(),self.config().clock.now_ms()])?;
                 tx.execute("INSERT INTO package_approvals(package,version,code_hash,install_id) VALUES (?1,?2,?3,?4)", params![manifest.id,manifest.version,hash.as_slice(),install_id])?;
                 crate::classify_cost::record_package(

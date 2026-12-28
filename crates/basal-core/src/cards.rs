@@ -200,7 +200,7 @@ pub fn record(
         if let Some(current) = current {
             return Ok(current);
         }
-        let minted = mint_install_id()?;
+        let minted = mint_install_id(tx)?;
         tx.execute(
             "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
             params![flow_id, version, minted],
@@ -236,7 +236,29 @@ pub fn record(
     load(tx, &id)?.ok_or_else(|| CoreError::Store(format!("card {id} vanished after insert")))
 }
 
-pub(crate) fn mint_install_id() -> Result<String> {
+pub(crate) fn mint_install_id(tx: &Transaction<'_>) -> Result<String> {
+    let id = random_identifier()?;
+    if crate::restore_at_rest::is_restored(tx)? {
+        tx.execute(
+            "INSERT INTO local_install_ids (install_id) VALUES (?1)",
+            [&id],
+        )?;
+    }
+    Ok(id)
+}
+
+pub(crate) fn lacks_install_id_proof(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    if !crate::restore_at_rest::is_restored(tx)? {
+        return Ok(false);
+    }
+    Ok(tx.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM local_install_ids WHERE install_id=?1)",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn random_identifier() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|e| CoreError::Store(format!("install id entropy unavailable: {e}")))?;
@@ -885,7 +907,7 @@ impl Runtime {
             let install_id = match stored.install_id {
                 Some(id) => id,
                 None => {
-                    let install_id = mint_install_id()?;
+                    let install_id = mint_install_id(tx)?;
                     let sql = match kind {
                         InstallKind::Flow => "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
                         InstallKind::Package => "UPDATE package_approvals SET install_id=?3 WHERE package=?1 AND version=?2",

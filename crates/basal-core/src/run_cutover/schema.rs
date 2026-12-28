@@ -566,7 +566,8 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         version: 79,
         // Earlier readers do not check whether a restored database is awaiting
         // review. They could deliver a copied program's result to a new chat.
-        statements: "CREATE TABLE restored_programs (run_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;",
+        statements: "CREATE TABLE restored_programs (run_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;
+                     CREATE TABLE local_install_ids (install_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;",
     },
 ];
 

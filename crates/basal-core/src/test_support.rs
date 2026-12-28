@@ -35,7 +35,7 @@ pub fn seed_stored_version(
             )?;
             tx.execute(
                 "INSERT INTO package_approvals(package,version,code_hash,install_id) VALUES (?1,?2,?3,?4)",
-                rusqlite::params![manifest.id, manifest.version, hash.as_slice(), crate::cards::mint_install_id()?],
+                rusqlite::params![manifest.id, manifest.version, hash.as_slice(), crate::cards::random_identifier()?],
             )?;
             approve_package_fixture(tx, &manifest.id, manifest.version, &hash, rt.config().clock.now_ms())?;
             crate::classify_cost::record_package(tx, &manifest.id, manifest.version, &policies)

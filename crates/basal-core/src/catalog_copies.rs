@@ -1142,7 +1142,7 @@ fn serve_catalog_install(
     ).optional()?;
     let install_id = match serving {
         Some(id) => id,
-        None => crate::cards::mint_install_id()?,
+        None => crate::cards::mint_install_id(tx)?,
     };
     supersede_open(tx, flow, now)?;
     catalog_copy_cards::serve(

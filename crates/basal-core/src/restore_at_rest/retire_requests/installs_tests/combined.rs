@@ -90,6 +90,7 @@ fn retire_and_repeat(store: &Store) -> Vec<TableRows> {
             "decision_withdrawals",
             "install_cards",
             "installs",
+            "local_install_ids",
             "obligations",
             "package_approvals",
             "package_cards",

@@ -1,0 +1,162 @@
+use super::{Inputs, prepare};
+use crate::restore_at_rest::interrupted::tests::{Fixture, dump, dump_entire_store};
+use crate::{CoreError, Store, catalog_copy_cards, secret_revocation};
+
+const INPUTS: Inputs<'static> = Inputs {
+    run_id: "install-origin",
+    this_computer: true,
+    restored_at_ms: 10_000,
+    read_at_ms: 11_000,
+};
+
+pub(super) fn revokes(store: &Store) -> Vec<String> {
+    store
+        .read(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT json_extract(body, '$.request.flow_install_id') FROM outbox
+                     WHERE kind='secret.revoke_flow_grants' ORDER BY seq",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+}
+
+fn reserve(store: &Store, flow: &str) -> String {
+    store
+        .write(|tx| {
+            let card = catalog_copy_cards::reserve(
+                tx,
+                catalog_copy_cards::Reservation {
+                    flow_id: flow,
+                    agent: "operator",
+                    version: 1,
+                    hash: &[0; 32],
+                    intent_seq: 1,
+                    origin: "update",
+                    ensure_generation: None,
+                    now: 1,
+                },
+            )?;
+            Ok(tx.query_row(
+                "SELECT install_id FROM catalog_copy_cards WHERE card_id=?1",
+                [card],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+pub(super) fn proofs(store: &Store) -> Vec<String> {
+    store
+        .read(|conn| {
+            Ok(conn
+                .prepare("SELECT install_id FROM local_install_ids ORDER BY install_id")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+}
+
+fn enqueue(store: &Store, flow: &str, id: &str, now: i64, late_approval: bool) {
+    store
+        .write(|tx| secret_revocation::enqueue_catalog_attempt(tx, flow, id, 1, now, late_approval))
+        .unwrap();
+}
+
+#[test]
+fn only_a_new_committed_preparation_resets_install_origin_proofs() {
+    let f = Fixture::new("prepare-install-origin");
+    let store = f.store();
+    reserve(store, "legacy-attempt");
+    assert!(proofs(store).is_empty());
+    let cards = store
+        .read(|conn| Ok(dump(conn, "catalog_copy_cards")))
+        .unwrap();
+
+    let first = prepare(store, INPUTS).unwrap();
+    assert!(proofs(store).is_empty());
+    assert!(revokes(store).is_empty());
+    assert_eq!(
+        store
+            .read(|conn| Ok(dump(conn, "catalog_copy_cards")))
+            .unwrap(),
+        cards
+    );
+
+    let fresh = reserve(store, "local-attempt");
+    assert_eq!(proofs(store), [fresh.as_str()]);
+    let writes = store.write_transactions_for_test();
+    let before = dump_entire_store(store);
+    assert_eq!(prepare(store, INPUTS).unwrap(), first);
+    assert_eq!(store.write_transactions_for_test(), writes);
+    assert_eq!(dump_entire_store(store), before);
+
+    let next = Inputs {
+        run_id: "install-origin-again",
+        ..INPUTS
+    };
+    store
+        .write(|tx| {
+            Ok(tx.execute_batch(
+                "CREATE TRIGGER fail_preparation BEFORE UPDATE OF value ON meta
+                 WHEN NEW.key='restore.program_exclusions' BEGIN
+                     SELECT CASE WHEN EXISTS (SELECT 1 FROM local_install_ids)
+                         THEN RAISE(ABORT, 'origin proofs were not reset') END;
+                     SELECT RAISE(ABORT, 'test failure after proof reset');
+                 END;",
+            )?)
+        })
+        .unwrap();
+    let before = dump_entire_store(store);
+    let error = prepare(store, next).unwrap_err();
+    assert!(
+        matches!(error, CoreError::Store(message) if message.contains("test failure after proof reset"))
+    );
+    assert_eq!(proofs(store), [fresh]);
+    assert_eq!(dump_entire_store(store), before);
+
+    store
+        .write(|tx| Ok(tx.execute_batch("DROP TRIGGER fail_preparation")?))
+        .unwrap();
+    prepare(store, next).unwrap();
+    assert!(proofs(store).is_empty());
+    assert!(revokes(store).is_empty());
+}
+
+#[test]
+fn proved_catalog_cleanup_deduplicates_but_late_approval_adds_another_job() {
+    let f = Fixture::new("catalog-cleanup-origin");
+    let store = f.store();
+    let copied_job = reserve(store, "copied-with-job");
+    let copied = reserve(store, "copied-without-job");
+    enqueue(store, "copied-with-job", &copied_job, 1, false);
+    assert_eq!(revokes(store), [copied_job.as_str()]);
+    let outbox = || store.read(|conn| Ok(dump(conn, "outbox"))).unwrap();
+    let copied_outbox = outbox();
+
+    prepare(store, INPUTS).unwrap();
+    assert_eq!(outbox(), copied_outbox);
+    for late in [false, true] {
+        enqueue(store, "copied-without-job", &copied, 2, late);
+        enqueue(store, "copied-with-job", &copied_job, 2, late);
+    }
+    assert_eq!(outbox(), copied_outbox);
+    assert_eq!(revokes(store), [copied_job.as_str()]);
+
+    let fresh = reserve(store, "locally-reserved");
+    assert_eq!(proofs(store), [fresh.as_str()]);
+    enqueue(store, "locally-reserved", &fresh, 3, false);
+    assert_eq!(revokes(store), [copied_job.as_str(), fresh.as_str()]);
+    let first = outbox();
+    assert_eq!(first[..1], copied_outbox);
+    enqueue(store, "locally-reserved", &fresh, 4, false);
+    assert_eq!(outbox(), first);
+    enqueue(store, "locally-reserved", &fresh, 5, true);
+    assert_eq!(
+        revokes(store),
+        [copied_job.as_str(), fresh.as_str(), fresh.as_str()]
+    );
+    assert_eq!(outbox()[..2], first);
+}

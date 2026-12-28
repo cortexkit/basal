@@ -346,26 +346,36 @@ fn restored_programs_migration_79_preserves_a_populated_v78_store() {
     let mut after = store_contents(&conn);
     after.remove("sqlite_schema");
     assert_eq!(after.remove("restored_programs"), Some(vec![]));
+    assert_eq!(after.remove("local_install_ids"), Some(vec![]));
     assert_eq!(after, before);
-    assert_eq!(
-        conn.query_row(
-            "SELECT wr FROM pragma_table_list WHERE name='restored_programs'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap(),
-        1,
-        "the primary key must own the table's storage"
-    );
-    assert_eq!(
-        conn.query_row(
-            "SELECT type, \"notnull\", pk FROM pragma_table_info('restored_programs') WHERE name='run_id'",
-            [],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-        )
-        .unwrap(),
-        ("TEXT".into(), 1, 1)
-    );
+    for (table, key) in [
+        ("restored_programs", "run_id"),
+        ("local_install_ids", "install_id"),
+    ] {
+        assert_eq!(
+            conn.query_row(
+                "SELECT wr FROM pragma_table_list WHERE name=?1",
+                [table],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1,
+            "the primary key must own the table's storage"
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT type, \"notnull\", pk FROM pragma_table_info(?1) WHERE name=?2",
+                [table, key],
+                |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?
+                )),
+            )
+            .unwrap(),
+            ("TEXT".into(), 1, 1)
+        );
+    }
 }
 
 fn v78_chain() -> cortexkit_store::MarkedChain<'static> {
@@ -449,10 +459,14 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
     after.remove("cortexkit_schema_version").unwrap();
     assert_and_remove_needed(&mut after, 79);
     assert_eq!(after.remove("restored_programs"), Some(vec![]));
+    assert_eq!(after.remove("local_install_ids"), Some(vec![]));
     let schema = after.get_mut("sqlite_schema").unwrap();
     let rows = schema.len();
-    schema.retain(|row| row[1] != rusqlite::types::Value::Text("restored_programs".into()));
-    assert_eq!(schema.len() + 1, rows);
+    schema.retain(|row| {
+        !matches!(&row[1], rusqlite::types::Value::Text(name)
+            if name == "restored_programs" || name == "local_install_ids")
+    });
+    assert_eq!(schema.len() + 2, rows);
     assert_eq!(after, before);
     drop(store);
     drop(observer);
