@@ -541,10 +541,9 @@ unsent local rejection like other manifest refusals, and capture dry runs
 refuse the call the same way, so a preview catches the mistake.
 
 Any author may request a workspace or global audience through `flow.install`;
-the requester does not grant that reach. Core allows self installs by default,
-asks for workspace installs by default (configurable), and always asks for
-global installs. Basal never accepts a policy approval for global reach, even
-at startup recovery: that audience needs core's card answer.
+the requester does not grant that reach. By default, eligible self installs
+and workspace installs by a verified project lead can proceed without a card.
+Global installs always need a card answer, including during startup recovery.
 
 `sink.digest(agent, item, action, options)` delivers `item` to the agent's digest
 through prefrontal, which validates it strictly. `action` is `silent`,

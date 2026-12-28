@@ -106,7 +106,7 @@ fn persona_view(generation: u64, persona: &str, attempt: u64) -> ConfigView {
         json!({
             "flow_install": {
                 "self": "allow",
-                "workspace": "ask",
+                "workspace": "allow",
                 "persona": persona,
                 "net_hosts": [],
             }

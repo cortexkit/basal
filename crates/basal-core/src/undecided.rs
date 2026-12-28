@@ -463,6 +463,10 @@ mod tests {
             assert!(Instant::now() < deadline, "the end of the run hangs");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // close_in_progress can return false while the thread still owns the
+        // store. Join it so Windows can remove the files when the test ends.
+        rt.quiesce();
+        assert_eq!(rt.thread_handle_count(), 0, "the closer was not joined");
     }
 
     fn count(rt: &Runtime, sql: &str) -> i64 {

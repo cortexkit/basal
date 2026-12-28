@@ -1,7 +1,8 @@
 //! Local install policy and stored approval provenance.
 
 use basal_host::install_settings::{
-    DaemonInstallSettings, InstallMode, InstallSettings, WorkspaceAuthority, WorkspaceCheck,
+    DaemonInstallSettings, InstallMode, InstallSettings, WORKSPACE_DEFAULT, WorkspaceAuthority,
+    WorkspaceCheck,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
@@ -177,7 +178,7 @@ impl PolicyIntake {
         let workspace = daemon
             .workspace
             .or(imported.workspace)
-            .unwrap_or(InstallMode::Ask);
+            .unwrap_or(WORKSPACE_DEFAULT);
         let hosts = daemon
             .net_hosts
             .as_deref()

@@ -130,6 +130,10 @@ impl Test {
     /// Creates the instance, lets its creation run ask about the repository
     /// and get `coverage`, and checks that the run succeeds.
     fn with_coverage(repo: &str, global: bool, coverage: HostOutcome) -> Self {
+        Self::start(repo, global, coverage, Some("365d"))
+    }
+
+    fn start(repo: &str, global: bool, coverage: HostOutcome, duration: Option<&str>) -> Self {
         let host = Arc::new(GithubHost {
             mock: MockHost::default(),
             bodies: Mutex::default(),
@@ -204,17 +208,24 @@ impl Test {
             .unwrap();
             "github-events".into()
         } else {
+            let manifest = if duration.is_none() {
+                let mut value: Value = serde_json::from_str(MANIFEST).unwrap();
+                value["template"]["max_lifetime"] = json!("until_stopped");
+                value.to_string()
+            } else {
+                MANIFEST.to_string()
+            };
             let registered = f
                 .module
                 .handle(
                     &Caller::Operator,
                     "package.register",
-                    json!({"manifest":MANIFEST,"script":SCRIPT}),
+                    json!({"manifest":manifest,"script":SCRIPT}),
                 )
                 .unwrap();
             assert_eq!(registered["package"], TEMPLATE);
             let stored = f.module.rt.get_package(TEMPLATE, VERSION).unwrap();
-            assert_eq!(stored["manifest"], MANIFEST);
+            assert_eq!(stored["manifest"], manifest);
             assert_eq!(stored["script"], SCRIPT);
             assert_eq!(registered["outcome"], "card_raised");
             assert!(consent.decide(
@@ -223,8 +234,29 @@ impl Test {
                 "operator",
             ));
             assert!(consent.undelivered().is_empty(), "the decision was applied");
-            let instance = f.module.handle(&agent(OWNER), "flow.instantiate",
-                json!({"template":TEMPLATE,"version":VERSION,"params":{"repo":repo},"expires_in":"365d"})).unwrap();
+            let instance = if let Some(duration) = duration {
+                f.module.handle(&agent(OWNER), "flow.instantiate",
+                    json!({"template":TEMPLATE,"version":VERSION,"params":{"repo":repo},"expires_in":duration})).unwrap()
+            } else {
+                use basal_core::packages::InstanceMaker;
+                use basal_core::templates::InstanceLifetimeRequest;
+                let (instance, _) = f
+                    .module
+                    .rt
+                    .instantiate_selected_with_lifetime(
+                        TEMPLATE,
+                        Some(VERSION),
+                        OWNER,
+                        &json!({"repo":repo}),
+                        InstanceLifetimeRequest::Omitted {
+                            without_end_capability: Some(true),
+                        },
+                        InstanceMaker::Agent { agent_id: OWNER },
+                    )
+                    .unwrap();
+                assert_eq!(instance.get("expires_at"), Some(&Value::Null));
+                instance
+            };
             assert_eq!(instance["agent_id"], OWNER);
             assert_eq!(instance["params"], json!({"repo":repo}));
             instance["flow_id"].as_str().unwrap().into()
@@ -428,6 +460,24 @@ fn creation_wakes_the_agent_once_with_the_reason_no_notices_come() {
         assert_eq!(t.writes().len(), 2, "{file}");
         assert_eq!(t.host.coverage_requests.lock().unwrap().len(), 1, "{file}");
     }
+}
+
+#[test]
+fn creation_without_an_end_warns_once_and_keeps_listening() {
+    let vector = sample(&coverage_file("not-your-project.json"));
+    let repo = vector["request"]["arguments"]["repository"]
+        .as_str()
+        .unwrap();
+    let t = Test::start(repo, false, recorded(vector["reply"].clone()), None);
+    let writes = t.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(writes[0]["item"]["title"], format!("No notices for {repo}"));
+    let mut issue = opened(ISSUE_SAMPLE);
+    issue["repo"] = json!(repo);
+    t.run(ISSUE, repo, issue);
+    assert_eq!(t.writes().len(), 2);
+    assert_eq!(t.host.coverage_requests.lock().unwrap().len(), 1);
 }
 
 #[test]

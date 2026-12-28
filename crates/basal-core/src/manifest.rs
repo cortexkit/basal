@@ -1952,6 +1952,11 @@ mod tests {
             (
                 json!({"on_create":true,"schedule":{"interval":"1h"}}),
                 None,
+                true,
+            ),
+            (
+                json!({"on_create":true,"schedule":{"interval":"1h"}}),
+                Some(true),
                 false,
             ),
             (

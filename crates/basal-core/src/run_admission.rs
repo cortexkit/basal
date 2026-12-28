@@ -205,11 +205,12 @@ impl RunAdmission {
         flow: &str,
         ctx: &AdmitContext,
     ) -> Result<Admission> {
-        let expires_at_ms: i64 = tx.query_row(
+        let stored_end: i64 = tx.query_row(
             "SELECT expires_at FROM template_instances WHERE flow_id=?1",
             [flow],
             |r| r.get(0),
         )?;
+        let expires_at_ms = crate::templates::instance_deadline(stored_end);
         let source = crate::templates::creation_source_incarnation(tx, flow)?;
         let trigger = serde_json::json!({"kind":"created","expires_at_ms":expires_at_ms});
         self.current(
