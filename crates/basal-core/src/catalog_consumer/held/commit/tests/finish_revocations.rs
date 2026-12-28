@@ -61,7 +61,7 @@ fn seed_copied_rows(store: &Store) {
         .unwrap();
 }
 
-fn record_denial(store: &Store, denied: &Root) {
+pub(super) fn record_denial(store: &Store, denied: &Root) {
     assert!(
         store
             .read(|conn| Ok(load_state(conn)?.unwrap().marker.denials.is_empty()))

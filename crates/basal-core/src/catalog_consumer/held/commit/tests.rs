@@ -14,6 +14,7 @@ use crate::{RestoreHold, Store};
 
 mod candidates;
 mod finish_revocations;
+mod finish_withdrawals;
 mod ordinary_denials;
 mod review;
 

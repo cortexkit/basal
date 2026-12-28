@@ -449,16 +449,7 @@ pub(crate) fn detach_package(
         .query_map([package], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (flow, agent) in copies {
-        let held = match agent_move::hold(tx, &agent)? {
-            Some(agent_move::Hold::Frozen { .. }) => Some("moving"),
-            Some(agent_move::Hold::Archived { .. }) => Some("archived"),
-            None | Some(agent_move::Hold::Moved { .. }) => None,
-        };
-        if let Some(reason) = held {
-            // Leave the move's or archive's flow rows intact. The transaction
-            // settling the hold will detach the copy.
-            tx.execute("UPDATE catalog_copies SET detach_deferred=?2,detach_generation=?3 WHERE flow_id=?1",
-                params![flow, reason, generation])?;
+        if defer_detach_if_held(tx, &flow, &agent, generation)? {
             enqueue_copy_changed(tx, &flow, CopyState::NotInstalled, now)?;
         } else {
             let (detached_runs, had_flow) =
@@ -470,6 +461,25 @@ pub(crate) fn detach_package(
         }
     }
     Ok(())
+}
+
+pub(crate) fn defer_detach_if_held(
+    tx: &Transaction<'_>,
+    flow: &str,
+    agent: &str,
+    generation: i64,
+) -> crate::Result<bool> {
+    let reason = match agent_move::hold(tx, agent)? {
+        Some(agent_move::Hold::Frozen { .. }) => "moving",
+        Some(agent_move::Hold::Archived { .. }) => "archived",
+        None | Some(agent_move::Hold::Moved { .. }) => return Ok(false),
+    };
+    // Leave the flow intact for the transaction that settles the hold.
+    tx.execute(
+        "UPDATE catalog_copies SET detach_deferred=?2,detach_generation=?3 WHERE flow_id=?1",
+        params![flow, reason, generation],
+    )?;
+    Ok(true)
 }
 
 pub(crate) fn finish_deferred_detaches(

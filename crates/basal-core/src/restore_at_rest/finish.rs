@@ -113,7 +113,7 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         let cutoff = binding.watermark.effective_cutoff(summary).max(now);
         retire_requests::retire(tx, &binding)?;
         moved::retire(tx)?;
-        detach::finish(tx, now)?;
+        detach::finish(tx, &selected, now)?;
         retire_catalog::apply(tx, &marker, &selected, now)?;
         queues::retire(tx, &binding)?;
         event_floor::record(tx, cutoff)?;
@@ -144,6 +144,15 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
             ))
         }
     })
+}
+
+pub(super) fn refuse_selected(selected: &BTreeSet<String>, flow: &str) -> Result<()> {
+    if selected.contains(flow) {
+        return Err(CoreError::Corrupt(format!(
+            "selected Catalog flow {flow} cannot be rearmed"
+        )));
+    }
+    Ok(())
 }
 
 fn check_copied_revokes(tx: &Transaction<'_>, outbox_floor: u64) -> Result<()> {
