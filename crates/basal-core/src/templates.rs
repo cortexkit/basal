@@ -2153,17 +2153,21 @@ impl crate::Runtime {
                 // arranged elsewhere may have ended with the old lifetime.
                 let has_creation = effective_manifest.trigger.on_create == Some(true);
                 // Nobody can resume an instance that is removed or over. If a
-                // person stopped it, it therefore comes back stopped, without
-                // the run, and switching it on starts the run. If the run
+                // person stopped it or this computer was replaced, it comes
+                // back stopped, without the run. Resume starts the run. If the run
                 // couldn't be admitted then, the next call here starts it. Any
                 // other refusal of the run leaves things as they were.
-                let stopped_by_person = target_removal.is_some()
+                let stopped_by_operator = target_removal.is_some()
                     || (existing.is_some()
                         && crate::install::flow(tx, &id)?
                             .and_then(|flow| flow.disabled_by)
                             .is_some_and(|by| crate::install::is_operator(&by)));
-                let on_create =
-                    has_creation && !stopped_by_person && (starting || creation_missing(tx, &id)?);
+                let replacement_stopped =
+                    existing.is_some() && crate::replacement_stop::read(tx, &id)?.is_some();
+                let on_create = has_creation
+                    && !stopped_by_operator
+                    && !replacement_stopped
+                    && (starting || creation_missing(tx, &id)?);
                 if reopen {
                     crate::events::refuse_waiting(tx, &id)?;
                     // What the old lifetime had planned must not run in the
@@ -2220,7 +2224,7 @@ impl crate::Runtime {
                     tx.execute("DELETE FROM meta WHERE key=?1", [creation_source_key(&id)])?;
                 }
                 if replaced {
-                    crate::agent_move::lift_replaced(tx, &id)?;
+                    crate::agent_move::lift_replaced(tx, &id, now)?;
                 }
                 crate::attribution::flow_approved(tx, &id, false, now)?;
                 crate::agent_move::lift_reissued(tx, &id, reopen, now)?;
@@ -2310,7 +2314,7 @@ impl crate::Runtime {
                     );
                 if (own || can_update_question)
                     && waiting.is_none()
-                    && stopped_by_person
+                    && stopped_by_operator
                     && event.is_some()
                 {
                     crate::decisions::resume::request(
@@ -2493,7 +2497,7 @@ impl crate::Runtime {
         now: i64,
     ) -> crate::Result<Option<crate::admission::Admission>> {
         use crate::admission::Admission;
-        if !creation_missing(tx, flow)? {
+        if !creation_missing(tx, flow)? || crate::replacement_stop::read(tx, flow)?.is_some() {
             return Ok(None);
         }
         tx.execute_batch("SAVEPOINT owed_creation")?;

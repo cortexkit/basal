@@ -1189,7 +1189,7 @@ impl Runtime {
             crate::attribution::flow_approved(tx, &id, false, now)?;
             crate::agent_move::lift_reissued(tx, &id, was_removed, now)?;
             if replaced {
-                crate::agent_move::lift_replaced(tx, &id)?;
+                crate::agent_move::lift_replaced(tx, &id, now)?;
             }
             // A same-version generation changes only ordering and removal.
             // In particular, a disabled schedule must not be reset by a resend.

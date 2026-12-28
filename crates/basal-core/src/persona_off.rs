@@ -125,7 +125,7 @@ fn reconcile_bound_instances(
         } else if disabled && inactive {
             // Remove the switch's stop without reopening the instance. The
             // next ensure or template renewal can resume its schedule then.
-            install::restore_enable_flag(tx, &id)?;
+            install::restore_enable_flag(tx, &id, now)?;
         } else if disabled {
             changed += usize::from(install::resume_disabled(tx, &id, now)?);
         }

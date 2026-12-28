@@ -61,7 +61,8 @@ const REPLACED_REASON: &str = "replaced_by_move";
 /// A SQL condition on a row of `flows`: a person switched the flow off. A move
 /// keeps that when it stops the flow itself, because the agent can start the
 /// same template here again, and the person's stop then still holds.
-const STOPPED_BY_PERSON: &str = "(state='disabled' AND COALESCE(disabled_by,'') LIKE 'operator:%')";
+const STOPPED_BY_PERSON: &str = "(state='disabled' AND disabled_by LIKE 'operator:%'
+    AND disabled_by NOT IN ('operator:restore','operator:replacement'))";
 
 /// A SQL condition: the agent of the flow `flow` is held, by a row of
 /// `agent_move_holds` that `which` accepts. `flow` is SQL for a flow id, and
@@ -2212,9 +2213,9 @@ fn start_schedule(tx: &Transaction, flow_id: &str, since_ms: i64, now_ms: i64) -
     Ok(())
 }
 
-/// A moved flow is approved here: put it back in the source's own enable
-/// state, with its schedule as [`start_schedule`] says. A pause for a lost
-/// permission ends instead, because the permission belongs to one computer and
+/// A moved flow is approved here: restore the source's enable state unless a
+/// local pause still holds it off. Its schedule follows [`start_schedule`]. A
+/// pause for a lost permission ends, because the permission belongs to one computer and
 /// nothing would check for it here. Nothing changes when the flow isn't waiting,
 /// or when someone else has disabled or enabled it since it arrived.
 pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
@@ -2240,18 +2241,17 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
     let restore: Map<String, Value> = serde_json::from_str(&restore)
         .map_err(|e| CoreError::Corrupt(format!("move restore of {flow_id}: {e}")))?;
     if restore.get("state").and_then(Value::as_str) == Some("enabled") {
-        tx.execute(
-            "UPDATE flows SET state='enabled',disabled_by=NULL,disabled_reason=NULL,disabled_at=NULL WHERE flow_id=?1",
-            [flow_id],
-        )?;
+        let change = crate::install::restore_enable_flag(tx, flow_id, now_ms)?;
         // An instance that ended while it waited keeps its schedule stopped.
         if !crate::packages::removed(tx, flow_id)? {
             end_if_too_late(tx, flow_id, since_ms, now_ms)?;
-            match start_schedule(tx, flow_id, since_ms, now_ms) {
-                // One unreadable schedule stays stopped. It must not fail the
-                // check of all the others.
-                Ok(()) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
-                Err(error) => return Err(error),
+            if change == crate::install::EnableChange::Enabled {
+                match start_schedule(tx, flow_id, since_ms, now_ms) {
+                    // One unreadable schedule stays stopped. It must not fail the
+                    // check of all the others.
+                    Ok(()) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
     } else {
@@ -2272,6 +2272,9 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
             // others.
             Ok(()) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
             Err(error) => return Err(error),
+        }
+        if crate::replacement_stop::read(tx, flow_id)?.is_some() {
+            crate::schedule::table::disable_at_ms(tx, flow_id, now_ms)?;
         }
     }
     Ok(true)
@@ -2305,10 +2308,10 @@ pub(crate) fn lift_reissued(
 /// Undoes the stop that a move gave a flow which the incoming copy didn't carry
 /// (`removed_by` is [`REPLACED`]), because the flow is started here again. A
 /// person's own stop stays.
-pub(crate) fn lift_replaced(tx: &Transaction, flow_id: &str) -> Result<()> {
+pub(crate) fn lift_replaced(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
     let by = crate::install::flow(tx, flow_id)?.and_then(|flow| flow.disabled_by);
     if by.as_deref() == Some(MOVE_ACTOR) {
-        crate::install::restore_enable_flag(tx, flow_id)?;
+        crate::install::restore_enable_flag(tx, flow_id, now_ms)?;
     }
     Ok(())
 }
@@ -2367,8 +2370,8 @@ impl crate::Runtime {
                 if crate::persona_off::keeps_stopped(tx, &flow, now)? {
                     continue;
                 }
-                crate::install::restore_enable_flag(tx, &flow)?;
-                if over {
+                let change = crate::install::restore_enable_flag(tx, &flow, now)?;
+                if over || change != crate::install::EnableChange::Enabled {
                     continue;
                 }
                 match crate::schedule::table::enable(tx, &flow, at) {
