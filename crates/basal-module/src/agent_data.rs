@@ -592,7 +592,7 @@ impl AgentData {
                         }
                         let local = agent_move::local(c, &r.r#ref)?;
                         let why = if local == Local::Advanced {
-                            Some(agent_move::advance(c, &r.r#ref)?)
+                            Some(why_advanced(c, &r.r#ref)?)
                         } else {
                             None
                         };
@@ -625,9 +625,7 @@ impl AgentData {
         for (r, local) in refs.iter().zip(locals) {
             let entry = match local {
                 None => DivergedEntry::new(DivergedState::Unknown),
-                Some((Local::Advanced, _, _, why)) => {
-                    advanced_entry(why.map(|why| why.sentence(REASON_MAX_BYTES)).as_deref())
-                }
+                Some((Local::Advanced, _, _, why)) => advanced_entry(why.as_deref()),
                 Some((Local::Unused, _, _, _)) => DivergedEntry::new(DivergedState::AtCut),
                 Some((Local::AtCut, false, _, _)) => DivergedEntry::new(DivergedState::AtCut),
                 // A carried item takes the place of the sealed item probe.
@@ -1809,6 +1807,7 @@ fn busy_refusal(agent: &str, busy: agent_move::Busy) -> Refusal {
 /// carries no basal item: they would keep running here beside the agent's
 /// copy elsewhere.
 const NO_ITEM_REASON: &str = "this computer still has the Fonso's automations, and the incoming move carries none to replace them";
+const REPLACEMENT_CONFLICT_REASON: &str = "The destination has automation data from before it was replaced. Moving this Fonso there could overwrite that data.";
 
 /// An `advanced` answer with `reason` as its operator text, or without one
 /// if the role contract refuses the text.
@@ -1842,7 +1841,11 @@ fn fork_without_item(
 
 /// The operator sentence for a [`Local::Advanced`] answer.
 fn why_advanced(conn: &rusqlite::Connection, agent: &str) -> basal_core::Result<String> {
-    Ok(agent_move::advance(conn, agent)?.sentence(REASON_MAX_BYTES))
+    let advance = agent_move::advance(conn, agent)?;
+    if advance.replacement_conflict(conn, agent)? {
+        return Ok(REPLACEMENT_CONFLICT_REASON.into());
+    }
+    Ok(advance.sentence(REASON_MAX_BYTES))
 }
 
 fn collided(collision: &agent_move::Collision) -> Refusal {

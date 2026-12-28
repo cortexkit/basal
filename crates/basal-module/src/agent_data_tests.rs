@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use basal_core::replacement_decision::ReplacementDecision;
 use basal_core::{Config, Durability, InstallRequest, NoHooks};
 use basal_host::door::FakeDoor;
 use basal_host::mock::MockHost;
@@ -36,6 +37,9 @@ mod version_tests;
 
 #[path = "agent_data_waiting_tests.rs"]
 mod waiting_tests;
+
+#[path = "agent_data_replacement_tests.rs"]
+mod replacement_tests;
 
 #[path = "card_renewal_tests.rs"]
 mod card_renewal_tests;
@@ -82,7 +86,9 @@ struct Computer {
 
 impl Drop for Computer {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -93,6 +99,26 @@ impl Computer {
 
     fn with_transport(tag: &str, door: &Arc<FakeDoor>, transport: Arc<dyn Transport>) -> Self {
         let dir = basal_core::test_support::timestamp_scratch("agent-data", tag);
+        Self::start_at(dir, door, transport, None)
+    }
+
+    fn reopen(mut self, door: &Arc<FakeDoor>, decision: &ReplacementDecision) -> Self {
+        let dir = std::mem::take(&mut self.dir);
+        drop(self);
+        Self::start_at(
+            dir,
+            door,
+            Arc::new(crate::unconfigured::NoWaitingTransport),
+            Some(decision),
+        )
+    }
+
+    fn start_at(
+        dir: std::path::PathBuf,
+        door: &Arc<FakeDoor>,
+        transport: Arc<dyn Transport>,
+        replacement: Option<&ReplacementDecision>,
+    ) -> Self {
         std::fs::create_dir_all(&dir).unwrap();
         let catalog = MockCatalog::standard();
         catalog.add_named_agent(AGENT, "Moved agent");
@@ -100,28 +126,32 @@ impl Computer {
         let host = MockHost::new();
         let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
         pool.warm_spares = 0;
-        let module = Module::start(
-            ModuleConfig {
-                store_path: dir.join("store.db"),
-                durability: Durability::throwaway(),
-                runtime: Config {
-                    clock: basal_core::Clock::manual(1_000_000),
-                    install_gate: basal_core::InstallGate::Off,
-                    ..Config::default()
-                },
-                pool,
-                engine: EngineConfig::default(),
-                dry_run: DryRunConfig::new(dir.join("dry")),
+        let config = ModuleConfig {
+            store_path: dir.join("store.db"),
+            durability: Durability::throwaway(),
+            runtime: Config {
+                clock: basal_core::Clock::manual(1_000_000),
+                install_gate: basal_core::InstallGate::Off,
+                ..Config::default()
             },
-            Hosts {
-                transport,
-                host: Arc::new(host.clone()),
-                catalog: Arc::new(catalog.clone()),
-                consent: Arc::new(consent.clone()),
-                hooks: Arc::new(NoHooks),
-            },
-            Arc::new(NoWorkers),
-        )
+            pool,
+            engine: EngineConfig::default(),
+            dry_run: DryRunConfig::new(dir.join("dry")),
+        };
+        let hosts = Hosts {
+            transport,
+            host: Arc::new(host.clone()),
+            catalog: Arc::new(catalog.clone()),
+            consent: Arc::new(consent.clone()),
+            hooks: Arc::new(NoHooks),
+        };
+        let workers = Arc::new(NoWorkers);
+        let module = if let Some(decision) = replacement {
+            let prepared = Module::prepare(&config, Some(decision), hosts.hooks.clone()).unwrap();
+            Module::start_prepared(config, hosts, workers, prepared, |_, _| Ok(()))
+        } else {
+            Module::start(config, hosts, workers)
+        }
         .unwrap();
         module.agent_data.set_door(door.clone());
         Self {
