@@ -104,7 +104,14 @@ fn with_an_expired_card(on: &Computer) {
     let fields = json!({"wire_author":{"operator":true},"warnings":[],
         "dry_run_summary":{"error":"no worker"}});
     let Filing::Send(attempt) = rt
-        .begin_install_filing(InstallKind::Flow, FLOW, 1, PROVIDER, &fields)
+        .begin_install_filing(
+            InstallKind::Flow,
+            FLOW,
+            1,
+            PROVIDER,
+            &fields,
+            basal_core::cards::FilingOrigin::Basal,
+        )
         .unwrap()
     else {
         panic!("a new install has a card to send");
@@ -134,6 +141,8 @@ fn filer(on: &Computer, consent: Arc<dyn Consent>) -> InstallFiler {
 
 #[test]
 fn only_a_permanent_answer_about_the_key_ends_the_next_card() {
+    use basal_core::agent_move::restored_use::{State, read, seed_unused_for_test};
+
     let vault = |code: &str, retryable: bool| {
         Answer::Vault(ConsentError::Secret {
             code: code.into(),
@@ -188,6 +197,8 @@ fn only_a_permanent_answer_about_the_key_ends_the_next_card() {
         let computer = Computer::new("card-renewal", &door);
         wait_for_the_worker(&computer);
         with_an_expired_card(&computer);
+        let store = computer.module.rt.store();
+        store.write(|tx| seed_unused_for_test(tx, AGENT)).unwrap();
         let filer = filer(&computer, Arc::new(Peers(answer.clone())));
 
         let (kind, id, version, card) = filer.cards_to_send().unwrap().remove(0);
@@ -203,6 +214,10 @@ fn only_a_permanent_answer_about_the_key_ends_the_next_card() {
             filer.cards_to_send().unwrap().len(),
             usize::from(card.state == CardState::Pending),
             "{answer:?}"
+        );
+        assert_eq!(
+            store.read(|conn| read(conn, AGENT)).unwrap(),
+            Some(State::Unused)
         );
     }
 }

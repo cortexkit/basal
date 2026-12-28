@@ -75,6 +75,57 @@ fn instantiate(agent: &str, params: Value, expires_in: &str) -> Value {
     json!({"template":"docs-proposals","version":1,"agent_id":agent,"params":params,"expires_in":expires_in})
 }
 
+#[test]
+fn restored_use_marks_core_instantiate_renewal_and_end_but_not_no_ops() {
+    use basal_core::agent_move::restored_use::{State, read, seed_unused_for_test};
+
+    let core = Caller::Core;
+    let f = setup(&core);
+    let store = f.module.rt.store();
+    let reset = || store.write(|tx| seed_unused_for_test(tx, OWNER)).unwrap();
+    let state = || store.read(|conn| read(conn, OWNER)).unwrap();
+    let request = instantiate(OWNER, json!({"project_id":"pj-restored"}), "30d");
+    let start = || {
+        f.module
+            .handle(&core, INSTANTIATE, request.clone())
+            .unwrap()
+    };
+
+    reset();
+    assert!(
+        f.module
+            .handle(&core, INSTANTIATE, instantiate(OWNER, json!({}), "30d"))
+            .is_err()
+    );
+    assert_eq!(state(), Some(State::Unused));
+    let first = start();
+    assert_eq!(first["new"], true);
+    assert_eq!(state(), Some(State::Used));
+
+    reset();
+    assert_eq!(start()["expires_at"], first["expires_at"]);
+    assert_eq!(state(), Some(State::Unused));
+    f.clock.advance(HOUR);
+    assert_ne!(start()["expires_at"], first["expires_at"]);
+    assert_eq!(state(), Some(State::Used));
+
+    let end = || {
+        f.module
+            .handle(
+                &core,
+                "flow.instance.end",
+                json!({"flow_id":first["flow_id"]}),
+            )
+            .unwrap()
+    };
+    reset();
+    assert_eq!(end()["ended"], true);
+    assert_eq!(state(), Some(State::Used));
+    reset();
+    assert_eq!(end()["ended"], false);
+    assert_eq!(state(), Some(State::Unused));
+}
+
 fn record(
     f: &Fixture,
     core: &Caller,

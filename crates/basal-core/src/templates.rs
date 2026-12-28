@@ -1576,6 +1576,8 @@ struct ExistingInstance {
     expiry_notified: Option<bool>,
     current_version: Option<u32>,
     removed_by: Option<String>,
+    grant_guards: Option<String>,
+    waiting_after_move: bool,
 }
 
 /// A moved copy carries its deadline. Only a finite copy staying at the
@@ -2044,13 +2046,15 @@ impl crate::Runtime {
                 };
                 undo_early_end(tx, &id, now)?;
                 let existing = tx.query_row(
-                    "SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at,t.expiry_notified,t.current_version,f.removed_by
+                    "SELECT f.package,f.owner,f.approved_version,f.removed,t.params,t.expires_at,t.expiry_notified,t.current_version,f.removed_by,
+                            t.grant_guards, EXISTS(SELECT 1 FROM agent_move_pending p WHERE p.flow_id=f.flow_id)
                      FROM flows f LEFT JOIN template_instances t USING(flow_id) WHERE f.flow_id=?1",
                     [&id],
                     |r| Ok(ExistingInstance {
                         package: r.get(0)?, owner: r.get(1)?, approved_version: r.get(2)?, removed: r.get(3)?,
                         params: r.get(4)?, end: r.get(5)?, expiry_notified: r.get(6)?, current_version: r.get(7)?,
                         removed_by: r.get(8)?,
+                        grant_guards: r.get(9)?, waiting_after_move: r.get(10)?,
                     }),
                 ).optional()?;
                 // A move back replaces an instance that the incoming copy
@@ -2329,6 +2333,18 @@ impl crate::Runtime {
                 if crate::install::is_disabled(tx, &id)? {
                     reply["paused"] = json!(true);
                 }
+                if waiting.is_none()
+                    && (starting
+                        || event.is_some()
+                        || existing.as_ref().is_some_and(|e| {
+                            e.current_version != Some(version)
+                                || e.grant_guards.as_deref() != Some(&grant_guards)
+                                || e.waiting_after_move
+                        }))
+                {
+                    // The ID check above ensures an existing copy has this owner.
+                    crate::agent_move::restored_use::mark_used_in_tx(tx, agent)?;
+                }
                 tx.execute_batch("RELEASE template_instantiation")?;
                 Ok(reply)
             },
@@ -2456,6 +2472,7 @@ impl crate::Runtime {
                             table::disable(tx, &flow, time)?;
                         }
                     }
+                    crate::agent_move::restored_use::mark_used_in_tx(tx, agent)?;
                 }
                 let next_fire = table::load(tx, &flow)?
                     .filter(|schedule| !paused && schedule.state == table::ScheduleState::Active)
@@ -2641,8 +2658,12 @@ impl crate::Runtime {
                 return Ok(None);
             }
             crate::agent_move::refuse_held_flow(tx, flow_id)?;
+            let owner = crate::agent_move::restored_use::flow_owner(tx, flow_id)?;
             let ended = end(tx, flow_id, now)?;
             targets = crate::run_removal::capture(tx, flow_id, now)?;
+            if ended {
+                crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
+            }
             Ok(Some(json!({"flow_id":flow_id,"ended":ended})))
         })?;
         self.shared.signal.bump();

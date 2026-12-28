@@ -51,6 +51,44 @@ pub fn mark_used_in_tx(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     Ok(())
 }
 
+/// Capture the move inventory's owner before an edit can change attribution.
+pub(crate) fn flow_owner(tx: &Transaction<'_>, flow: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT agent_id FROM agent_move_flow_agents WHERE flow_id=?1",
+            [flow],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// A version can involve both the current owner and a different author.
+pub(crate) fn mark_owners_in_tx(
+    tx: &Transaction<'_>,
+    owner: Option<&str>,
+    author: Option<&str>,
+) -> Result<()> {
+    for agent in owner
+        .into_iter()
+        .chain(author.filter(|a| Some(*a) != owner))
+    {
+        if !agent.is_empty() && agent != OPERATOR_ACTOR && !agent.starts_with("local:") {
+            mark_used_in_tx(tx, agent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Seed an unused mark for tests of local actions after the restore hold ends.
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_unused_for_test(tx: &Transaction<'_>, agent: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES (?1,'unused') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [key(agent)],
+    )?;
+    Ok(())
+}
+
 /// Removes the record in the transaction that completes a move or archive.
 pub fn clear_in_tx(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     tx.execute("DELETE FROM meta WHERE key=?1", [key(agent)])?;

@@ -53,7 +53,7 @@ use std::{
 };
 
 use basal_core::card_render::{self, AgentNames};
-use basal_core::cards::{Filing, FilingAttempt};
+use basal_core::cards::{Filing, FilingAttempt, FilingOrigin};
 use basal_core::display::BOUND_PARAMS;
 use basal_core::install_policy::PersonaIntake;
 use basal_core::manifest::{Audience, Manifest, ManifestError, duration_ms};
@@ -1807,6 +1807,9 @@ impl Module {
             &installed,
             policy_facts,
             &names,
+            FilingOrigin::LocalRequest {
+                author: &request.author,
+            },
         )?;
         let reply = filer.finish_filing(
             InstallKind::Flow,
@@ -1947,12 +1950,14 @@ impl InstallFiler {
         version: u32,
         provider: &str,
         fields: &Value,
+        origin: FilingOrigin<'_>,
     ) -> Result<Filing, OpError> {
         self.rt
-            .begin_install_filing(kind, id, version, provider, fields)
+            .begin_install_filing(kind, id, version, provider, fields, origin)
             .map_err(|e| self.filing_error(kind, e))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_flow_filing(
         &self,
         author: card_render::Author<'_>,
@@ -1961,6 +1966,7 @@ impl InstallFiler {
         installed: &basal_core::Installed,
         policy_facts: Vec<Value>,
         names: &AgentNames,
+        origin: FilingOrigin<'_>,
     ) -> Result<Filing, OpError> {
         let id = &installed.flow_id;
         let version = installed.version;
@@ -2000,7 +2006,7 @@ impl InstallFiler {
             if !policy_facts.is_empty() {
                 fields["policy_facts"] = json!(policy_facts);
             }
-            filing = self.begin_filing(kind, id, version, &provider, &fields)?;
+            filing = self.begin_filing(kind, id, version, &provider, &fields, origin)?;
             if let Filing::Send(attempt) = &filing {
                 // The old card can have ended during the trial run.
                 renewal = attempt.request.is_none()
@@ -2537,7 +2543,14 @@ impl InstallFiler {
             card_render::add_dynamic_tools(&mut catalog, &stored.manifest, self.catalog.as_ref());
             let manifest = Manifest::parse_stored(&stored.manifest)
                 .map_err(|e| self.core_error(CoreError::Corrupt(e.to_string())))?;
-            filing = self.begin_filing(kind, id, version, &provider, &Value::Null)?;
+            filing = self.begin_filing(
+                kind,
+                id,
+                version,
+                &provider,
+                &Value::Null,
+                FilingOrigin::Basal,
+            )?;
             let Filing::Send(attempt) = &filing else {
                 return Ok(());
             };
@@ -2677,7 +2690,14 @@ impl InstallFiler {
             let stored = self.card_versions(kind, id, version)?;
             card_render::add_dynamic_tools(&mut catalog, &stored.manifest, self.catalog.as_ref());
             if new {
-                filing = self.begin_filing(kind, id, version, &provider, &Value::Null)?;
+                filing = self.begin_filing(
+                    kind,
+                    id,
+                    version,
+                    &provider,
+                    &Value::Null,
+                    FilingOrigin::Basal,
+                )?;
             }
             if let Filing::Send(attempt) = &filing
                 && attempt.request.is_none()
@@ -4403,6 +4423,7 @@ mod catalog_status_tests {
                     version,
                     "mock-consent",
                     &Value::Null,
+                    FilingOrigin::Basal,
                 )
                 .unwrap()
             {

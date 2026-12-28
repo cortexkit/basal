@@ -78,7 +78,14 @@ fn send(rt: &Runtime, attempt: &FilingAttempt, result: Result<&str, WireError>) 
 fn begin(rt: &Runtime, version: u32) -> FilingAttempt {
     let fields = json!({"wire_author":{"scope":"head"}});
     match rt
-        .begin_install_filing(InstallKind::Flow, FLOW, version, PROVIDER, &fields)
+        .begin_install_filing(
+            InstallKind::Flow,
+            FLOW,
+            version,
+            PROVIDER,
+            &fields,
+            crate::cards::FilingOrigin::Basal,
+        )
         .unwrap()
     {
         Filing::Send(attempt) => attempt,
@@ -183,9 +190,15 @@ fn hold(rt: &Runtime) {
 
 #[test]
 fn an_expired_card_with_keys_is_followed_by_a_new_attempt() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
     let f = runtime();
     let rt = &f.rt;
     let old = filed(rt, 1, true);
+    reset_marks(rt, &[AGENT]);
     rt.config().clock.advance(DAY);
     let expired = answer(rt, &old, InstallChoice::Expired);
 
@@ -209,8 +222,48 @@ fn an_expired_card_with_keys_is_followed_by_a_new_attempt() {
     prepare(rt, &attempt, true);
     send(rt, &attempt, Ok("card-1"));
     assert!(to_file(rt).is_empty());
+    assert_mark(rt, AGENT, State::Unused);
     answer(rt, &card(rt, 1), InstallChoice::Approved);
     assert_eq!(rt.install_status(FLOW, None).unwrap()["state"], "active");
+    assert_mark(rt, AGENT, State::Used);
+}
+
+#[test]
+fn restored_use_marks_only_a_new_explicit_filing_for_unchanged_bytes() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+    use crate::cards::FilingOrigin;
+
+    let f = runtime();
+    let rt = &f.rt;
+    install(rt, 1, false);
+    reset_marks(rt, &[AGENT]);
+    let begin = || {
+        rt.begin_install_filing(
+            InstallKind::Flow,
+            FLOW,
+            1,
+            PROVIDER,
+            &json!({}),
+            FilingOrigin::LocalRequest { author: AGENT },
+        )
+        .unwrap()
+    };
+    let Filing::Send(first) = begin() else {
+        panic!("expected a new install attempt")
+    };
+    assert_mark(rt, AGENT, State::Used);
+    prepare(rt, &first, false);
+    send(rt, &first, Ok("first"));
+    reset_marks(rt, &[AGENT]);
+    let Filing::Filed(repeat) = begin() else {
+        panic!("expected the existing attempt")
+    };
+    assert_eq!(repeat.attempt, first.attempt);
+    assert_eq!(repeat.install_id, first.install_id);
+    assert_mark(rt, AGENT, State::Unused);
 }
 
 #[test]

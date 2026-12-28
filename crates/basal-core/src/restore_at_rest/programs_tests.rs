@@ -378,7 +378,14 @@ fn consent_install_requests_keep_their_binding_and_bytes_across_retries() {
             (InstallKind::CatalogCopy, "copy", "catalog_copy_cards"),
         ] {
             let Filing::Send(attempt) = rt
-                .begin_install_filing(kind, id, 1, "cingulate", &json!({}))
+                .begin_install_filing(
+                    kind,
+                    id,
+                    1,
+                    "cingulate",
+                    &json!({}),
+                    crate::cards::FilingOrigin::Basal,
+                )
                 .unwrap()
             else {
                 panic!("expected a reserved attempt for {id}");

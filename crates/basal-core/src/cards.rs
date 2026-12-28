@@ -263,6 +263,7 @@ pub fn decide(
     if card.state != CardState::Pending {
         return Ok(Decided::AlreadyDecided(card.state));
     }
+    let owner = crate::agent_move::restored_use::flow_owner(tx, &card.flow_id)?;
     let state = match decision {
         Decision::Reject => CardState::Rejected,
         Decision::Approve => match install::approve(
@@ -288,11 +289,14 @@ pub fn decide(
             [card_id],
         )?;
     }
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE install_cards SET state = ?2, decided_by = ?3, decided_at = ?4 \
          WHERE card_id = ?1 AND state = 'pending'",
         params![card_id, state.as_str(), decided_by, now_ms],
     )?;
+    if changed != 0 && matches!(state, CardState::Approved | CardState::Rejected) {
+        crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
+    }
     Ok(Decided::Applied(state))
 }
 
@@ -391,6 +395,13 @@ pub enum Filing {
     DeferredPersonaOff {
         attempt: Option<i64>,
     },
+}
+
+/// Who asked to file a new install attempt. Resends do not record local use.
+#[derive(Clone, Copy)]
+pub enum FilingOrigin<'a> {
+    Basal,
+    LocalRequest { author: &'a str },
 }
 
 pub(crate) fn table(kind: InstallKind) -> (&'static str, &'static str) {
@@ -826,6 +837,7 @@ impl Runtime {
         version: u32,
         provider: &str,
         card_text: &Value,
+        origin: FilingOrigin<'_>,
     ) -> std::result::Result<Filing, InstallError> {
         let now = self.config().clock.now_ms();
         let (table, key) = table(kind);
@@ -852,6 +864,15 @@ impl Runtime {
             if kind == InstallKind::Flow {
                 crate::agent_move::refuse_held_flow(tx, id)?;
             }
+            let local_author = match (kind, origin) {
+                (InstallKind::Flow, FilingOrigin::LocalRequest { author }) => Some(author),
+                _ => None,
+            };
+            let owner = if local_author.is_some() {
+                crate::agent_move::restored_use::flow_owner(tx, id)?
+            } else {
+                None
+            };
             let old = card_for(tx, kind, id, version)?;
             let mut stored = version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
             if kind == InstallKind::Flow
@@ -895,6 +916,7 @@ impl Runtime {
                 tx.execute("UPDATE package_approvals SET attempt=?3 WHERE package=?1 AND version=?2",params![id,version,attempt])?;
             }
             let card = card_for(tx, kind, id, version)?.ok_or_else(|| CoreError::Corrupt("recorded install card missing".into()))?;
+            crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), local_author)?;
             Ok(Ok(Filing::Send(FilingAttempt {kind, card, attempt, install_id, provider: provider.into(), request: None})))
         })?
     }
@@ -1493,8 +1515,14 @@ impl Runtime {
                     return Ok((true, true, false));
                 }
                 let state = if answer.choice == InstallChoice::Declined { "declined" } else { "expired" };
+                let owner = if answer.kind == InstallKind::Flow && answer.choice == InstallChoice::Declined {
+                    crate::agent_move::restored_use::flow_owner(tx, &card.flow_id)?
+                } else {
+                    None
+                };
                 finish_attempt(tx, answer.kind, &card, state, None, now)?;
                 if answer.choice == InstallChoice::Declined {
+                    crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
                     tell(&card, CardOutcome::Declined)?;
                 }
                 return Ok((true, true, false));
@@ -1503,12 +1531,16 @@ impl Runtime {
                 tracing::warn!(target: "consent", elicitation = %answer.elicitation_id, "install answer refused: approval lacks verified presence");
                 return Ok((false, false, false));
             }
-            if gate_keys && secret_install_wait::enqueue(tx, answer.kind, &card, provider, answer, now)? {
-                return Ok((true, true, false));
+            if gate_keys {
+                let owner = crate::agent_move::restored_use::flow_owner(tx, &card.flow_id)?;
+                if secret_install_wait::enqueue(tx, answer.kind, &card, provider, answer, now)? {
+                    crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), Some(&card.author))?;
+                    return Ok((true, true, false));
+                }
             }
             let provenance = (answer.elicitation_id.as_str(), install::ApprovalProvenance::Card);
             match answer.kind {
-                InstallKind::Flow => match install::approve_with_resolved_agents(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card, now, &self.config().schedule, &resolved) {
+                InstallKind::Flow => match install::approve_with_origin(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card, now, &self.config().schedule, &resolved, matches!(phase, AnswerPhase::Person)) {
                     Ok(_) => {}
                     Err(InstallError::StaleVersion { .. } | InstallError::Revoked { .. }) => return Ok((true, false, false)),
                     Err(InstallError::AgentRetired { .. }) => {

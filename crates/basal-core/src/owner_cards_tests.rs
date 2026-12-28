@@ -487,7 +487,14 @@ fn file_as(
     let fields = json!({"wire_author":author});
     let attempt = match f
         .rt
-        .begin_install_filing(kind, id, version, PROVIDER, &fields)
+        .begin_install_filing(
+            kind,
+            id,
+            version,
+            PROVIDER,
+            &fields,
+            crate::cards::FilingOrigin::Basal,
+        )
         .unwrap()
     {
         Filing::Send(attempt) => attempt,
@@ -541,6 +548,121 @@ fn deliver(f: &Fixture, answer: &InstallAnswer) -> crate::Result<bool> {
 
 fn answer(f: &Fixture, attempt: &FilingAttempt, choice: InstallChoice) {
     assert!(deliver(f, &reply(attempt, choice)).unwrap());
+}
+
+#[test]
+fn restored_use_records_both_owners_on_install_and_on_an_accepted_transfer() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
+    const NEXT_OWNER: &str = "agent_1111111111111111";
+    let f = computer();
+    let rt = &f.rt;
+    let v1 = rt.install(&own(&f, 1)).unwrap();
+    rt.approve(NOTES, 1, &v1.code_hash, "first").unwrap();
+    let mut request = own(&f, 2);
+    request.author = NEXT_OWNER.into();
+    reset_marks(rt, &[AGENT, NEXT_OWNER]);
+    let v2 = rt.install(&request).unwrap();
+    assert!(v2.new);
+    for agent in [AGENT, NEXT_OWNER] {
+        assert_mark(rt, agent, State::Used);
+    }
+    assert_eq!(
+        rt.flow(NOTES).unwrap().unwrap().owner.as_deref(),
+        Some(AGENT)
+    );
+
+    reset_marks(rt, &[AGENT, NEXT_OWNER]);
+    let attempt = file_as(
+        &f,
+        InstallKind::Flow,
+        NOTES,
+        2,
+        json!({"scope":"operator"}),
+        false,
+    );
+    for agent in [AGENT, NEXT_OWNER] {
+        assert_mark(rt, agent, State::Unused);
+    }
+    let rolled_back: crate::Result<()> = rt.store().write(|tx| {
+        crate::install::approve(
+            tx,
+            NOTES,
+            2,
+            &v2.code_hash,
+            ("rollback", crate::install::ApprovalProvenance::Card),
+            crate::install::ApprovalProof::Card,
+            rt.config().clock.now_ms(),
+            &rt.config().schedule,
+        )
+        .unwrap();
+        Err(crate::CoreError::Invalid("rollback".into()))
+    });
+    assert!(rolled_back.is_err());
+    for agent in [AGENT, NEXT_OWNER] {
+        assert_mark(rt, agent, State::Unused);
+    }
+
+    answer(&f, &attempt, InstallChoice::Approved);
+    for agent in [AGENT, NEXT_OWNER] {
+        assert_mark(rt, agent, State::Used);
+    }
+    assert_eq!(
+        rt.flow(NOTES).unwrap().unwrap().owner.as_deref(),
+        Some(NEXT_OWNER)
+    );
+    reset_marks(rt, &[AGENT, NEXT_OWNER]);
+    answer(&f, &attempt, InstallChoice::Approved);
+    for agent in [AGENT, NEXT_OWNER] {
+        assert_mark(rt, agent, State::Unused);
+    }
+}
+
+#[test]
+fn restored_use_marks_a_decline_but_not_expiry_or_a_replay() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
+    for (choice, expected) in [
+        (InstallChoice::Declined, State::Used),
+        (InstallChoice::Expired, State::Unused),
+    ] {
+        let f = computer();
+        let attempt = file(&f, &own(&f, 1), json!({"scope":"head"}));
+        reset_marks(&f.rt, &[AGENT]);
+        answer(&f, &attempt, choice);
+        assert_mark(&f.rt, AGENT, expected);
+        reset_marks(&f.rt, &[AGENT]);
+        answer(&f, &attempt, choice);
+        assert_mark(&f.rt, AGENT, State::Unused);
+    }
+}
+
+#[test]
+fn restored_use_ignores_stale_or_withdrawn_install_answers() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
+    let f = computer();
+    let attempt = file(&f, &own(&f, 1), json!({"scope":"head"}));
+    reset_marks(&f.rt, &[AGENT]);
+    let mut stale = reply(&attempt, InstallChoice::Approved);
+    stale.attempt += 1;
+    deliver(&f, &stale).unwrap();
+    assert_mark(&f.rt, AGENT, State::Unused);
+    exec(
+        &f,
+        "UPDATE install_cards SET state='withdrawn',decided_by='basal',decided_at=1",
+    );
+    answer(&f, &attempt, InstallChoice::Approved);
+    assert_mark(&f.rt, AGENT, State::Unused);
 }
 
 /// The messages to the agent among everything that the bus gets now.
@@ -675,6 +797,11 @@ fn an_approval_of_a_paused_automation_says_so() {
 
 #[test]
 fn an_approval_that_waits_for_a_key_is_told_once_the_vault_has_decided() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
     for (state, message) in [("granted", "approved"), ("ended", "declined:key_missing")] {
         let f = computer();
         let vault = |state: &str| {
@@ -683,7 +810,12 @@ fn an_approval_that_waits_for_a_key_is_told_once_the_vault_has_decided() {
         };
         vault("pending");
         let attempt = file(&f, &own_with_key(&f), json!({"scope":"head"}));
+        reset_marks(&f.rt, &[AGENT]);
         answer(&f, &attempt, InstallChoice::Approved);
+        assert_mark(&f.rt, AGENT, State::Used);
+        reset_marks(&f.rt, &[AGENT]);
+        answer(&f, &attempt, InstallChoice::Approved);
+        assert_mark(&f.rt, AGENT, State::Unused);
         f.rt.poll_flow_install_keys().unwrap();
         assert!(said(&f).is_empty(), "the version doesn't serve yet");
         vault(state);
@@ -692,6 +824,7 @@ fn an_approval_that_waits_for_a_key_is_told_once_the_vault_has_decided() {
             f.rt.poll_flow_install_keys().unwrap();
         }
         assert_eq!(said(&f), [message]);
+        assert_mark(&f.rt, AGENT, State::Unused);
     }
 }
 
