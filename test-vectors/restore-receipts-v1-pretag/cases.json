@@ -1,0 +1,78 @@
+[
+  {
+    "conflict_code": "restore_changed",
+    "conflicting_submit": {
+      "choice": "switch_back_on",
+      "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+      "run": "finish-repeat"
+    },
+    "pending": {
+      "restore": {
+        "count": 1,
+        "missed": 0,
+        "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+        "run": "finish-repeat"
+      }
+    },
+    "readback": {
+      "choice": "keep_all_off",
+      "released": true,
+      "restore": null,
+      "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+      "run": "finish-repeat"
+    },
+    "readback_request": {
+      "run": "finish-repeat"
+    },
+    "receipt": {
+      "choice": "keep_all_off",
+      "released": true,
+      "restore": null,
+      "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+      "run": "finish-repeat"
+    },
+    "submit": {
+      "choice": "keep_all_off",
+      "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+      "run": "finish-repeat"
+    }
+  },
+  {
+    "conflict_code": "restore_changed",
+    "conflicting_submit": {
+      "choice": "keep_all_off",
+      "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+      "run": "finish-repeat"
+    },
+    "pending": {
+      "restore": {
+        "count": 1,
+        "missed": 0,
+        "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+        "run": "finish-repeat"
+      }
+    },
+    "readback": {
+      "choice": "switch_back_on",
+      "released": true,
+      "restore": null,
+      "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+      "run": "finish-repeat"
+    },
+    "readback_request": {
+      "run": "finish-repeat"
+    },
+    "receipt": {
+      "choice": "switch_back_on",
+      "released": true,
+      "restore": null,
+      "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+      "run": "finish-repeat"
+    },
+    "submit": {
+      "choice": "switch_back_on",
+      "review_id": "d98940eb77fb402fd2169aa5eca55d8a0aaebfbd8ffef6882198a7770ab02bdd",
+      "run": "finish-repeat"
+    }
+  }
+]

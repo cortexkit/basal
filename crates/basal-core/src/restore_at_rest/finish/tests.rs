@@ -97,6 +97,64 @@ fn current_review(store: &Store) -> (Review, Vec<Finding>) {
 }
 
 #[test]
+fn restore_review_receipts_match_readback_after_restart() {
+    let mut cases = Vec::new();
+    for (choice, other) in [
+        (ReleaseChoice::KeepAllOff, ReleaseChoice::SwitchBackOn),
+        (ReleaseChoice::SwitchBackOn, ReleaseChoice::KeepAllOff),
+    ] {
+        let mut f = held_fixture("receipt-example", true);
+        let store = serving(&mut f);
+        let (review, findings) = current_review(&store);
+        assert!(review.would_resume().contains("timer"));
+        let run = INPUTS.run_id;
+        let review_id = review.review_id();
+        let decision = |choice| FinishDecision::Reviewed {
+            review_id,
+            choice,
+            findings: &findings,
+        };
+        let FinishOutcome::Recorded {
+            receipt: Some(saved),
+        } = finish(&store, run, decision(choice)).unwrap()
+        else {
+            panic!("expected a recorded choice");
+        };
+        assert_eq!(
+            check_repeat(&store, run, decision(other)),
+            FinishOutcome::Changed
+        );
+        drop(store);
+        let reopened = open(f.root()).unwrap();
+        let readback = reopened
+            .read(|conn| released_receipt(conn, run))
+            .unwrap()
+            .unwrap();
+        assert_eq!(readback, saved);
+        assert_eq!(
+            check_repeat(&reopened, run, decision(choice)),
+            FinishOutcome::Repeat {
+                receipt: Some(saved.clone())
+            }
+        );
+        let request = |choice| json!({"run":run,"review_id":review_id,"choice":choice});
+        cases.push(json!({
+            "pending":review.status(), "submit":request(choice), "receipt":saved,
+            "conflicting_submit":request(other), "conflict_code":"restore_changed",
+            "readback_request":{"run":run}, "readback":readback,
+        }));
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/restore-receipts-v1-pretag/cases.json");
+    let text = serde_json::to_string_pretty(&cases).unwrap() + "\n";
+    if std::env::var_os("BASAL_WRITE_VECTORS").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &text).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+}
+
+#[test]
 fn finish_outcome_debug_redacts_receipts() {
     let receipt = Some(json!({"run": INPUTS.run_id, "review_id": REVIEW_ID}));
     assert_eq!(format!("{:?}", FinishOutcome::Changed), "Changed");
