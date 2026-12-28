@@ -33,7 +33,6 @@ pub struct CheckedStep {
     undo_folder: Option<PathBuf>,
     document_sha256: Option<String>,
     confirmed_at_ms: Option<u64>,
-    this_computer: bool,
     plan: Plan,
 }
 
@@ -71,7 +70,11 @@ impl CheckedStep {
     }
 
     pub fn this_computer(&self) -> bool {
-        self.this_computer
+        self.plan.this_computer
+    }
+
+    pub(super) fn plan(&self) -> &Plan {
+        &self.plan
     }
 
     pub(super) fn check_loss(&self, inventory: &[HereNow]) -> Result<(), RestoreError> {
@@ -95,7 +98,7 @@ impl PartialEq for CheckedStep {
             && self.undo_folder().map(Path::as_os_str) == other.undo_folder().map(Path::as_os_str)
             && self.document_sha256 == other.document_sha256
             && self.confirmed_at_ms == other.confirmed_at_ms
-            && self.this_computer == other.this_computer
+            && self.this_computer() == other.this_computer()
     }
 }
 
@@ -261,7 +264,6 @@ pub fn check_step(call: &Call, response: Value) -> Result<CheckedStep, RestoreEr
         undo_folder: step.undo.clone(),
         document_sha256: step.document_sha256.clone(),
         confirmed_at_ms: reply.confirmed_at_ms,
-        this_computer: plan.this_computer,
         plan: plan.clone(),
     })
 }

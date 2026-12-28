@@ -107,6 +107,39 @@ fn binds_the_exact_step_and_pair_independent_of_plan_entries() {
 }
 
 #[test]
+fn check_and_place_compare_the_backup_source_with_the_confirmed_plan() {
+    for phase in [Phase::Check, Phase::Place] {
+        let mut fixture = HandoffFixture::new(phase);
+        verify(&fixture).unwrap();
+        fixture.document["computer"]["machine_id"] = json!("different-source");
+        fixture.write_document();
+        assert_folder_unreadable(&fixture);
+
+        fixture.document.as_object_mut().unwrap().remove("computer");
+        fixture.write_document();
+        assert_folder_unreadable(&fixture);
+
+        fixture.run.reply["plan"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lost");
+        sign_plan(&mut fixture.run.reply);
+        verify(&fixture).unwrap();
+
+        fixture.document["computer"] = json!({"machine_id":"private-source-computer"});
+        fixture.write_document();
+        assert_folder_unreadable(&fixture);
+
+        // A backup can identify this computer even if the plan has no `lost` entry.
+        fixture.run.reply["plan"]["this_computer"] = json!(true);
+        sign_plan(&mut fixture.run.reply);
+        fixture.document["this_computer"] = json!(true);
+        fixture.write_document();
+        verify(&fixture).unwrap();
+    }
+}
+
+#[test]
 fn refuses_both_machine_scope_mismatches() {
     for step_flag in [false, true] {
         let mut fixture = HandoffFixture::new(Phase::Place);
