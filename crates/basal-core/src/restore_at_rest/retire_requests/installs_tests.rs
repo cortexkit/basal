@@ -24,7 +24,7 @@ const NOW: i64 = 120_000;
 type Row = BTreeMap<String, SqlValue>;
 type TableRows = (String, Vec<Vec<SqlValue>>);
 
-fn copied_store(name: &str) -> (Fixture, Store) {
+fn copied_store(name: &str, seed: impl FnOnce(&Transaction<'_>) -> Result<()>) -> (Fixture, Store) {
     let mut f = Fixture::new(name);
     f.store().write(seed).unwrap();
     prepare(
@@ -130,6 +130,17 @@ fn expect_retired_cards(kind: InstallKind, mut expected: Vec<Row>, current: Vec<
             }
             set(row, "sending", SqlValue::Integer(0));
         }
+        // These are current Catalog attempts with an active installed version
+        // in the fixture. The three historical attempts have no matching intent.
+        if kind == InstallKind::CatalogCopy
+            && [
+                "unfiled", "prepared", "filed", "sending", "lost", "declined", "keys",
+            ]
+            .iter()
+            .any(|case| row["flow_id"] == text(&subject(kind, case)))
+        {
+            set(row, "disposition", text("backup_restored:2"));
+        }
     }
     assert_eq!(expected.len(), current.len());
     for (expected, current) in expected.iter().zip(&current) {
@@ -173,7 +184,7 @@ fn expect_replaced_ids(
 
 #[test]
 fn retires_pending_install_attempts_but_preserves_history_and_unrelated_state() {
-    let (_f, store) = copied_store("retire-install-transport");
+    let (_f, store) = copied_store("retire-install-transport", seed);
     let before = dump_entire_store(&store);
     let cards = KINDS.map(|kind| snapshot(&store, cards::table(kind).0));
     let installs = snapshot(&store, "installs");
@@ -216,8 +227,54 @@ fn retires_pending_install_attempts_but_preserves_history_and_unrelated_state() 
 }
 
 #[test]
+fn marks_only_the_last_nonapproved_attempt_of_each_current_catalog_intent() {
+    let (_f, store) = copied_store("retire-catalog-winners", |tx| {
+        tx.execute_batch(
+            "UPDATE catalog_generation SET committed=1, acked=1, committed_id='synthetic-generation';
+             INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,first_use_code,update_version)
+               VALUES ('versioned','versioned','agent','on',2,'kept',2),
+                      ('revoked','revoked','agent','on',2,NULL,NULL),
+                      ('inactive','inactive','agent','on',2,NULL,NULL),
+                      ('approved','approved','agent','on',2,NULL,NULL);
+             INSERT INTO catalog_installs(package,version,code_hash,manifest,script,item_id,incarnation,state_epoch,op_kinds,generation,installed,revoked_at)
+               SELECT package,3,zeroblob(32),'{}','return 1',package,'fixture',1,'[]',1,
+                      package <> 'inactive',CASE package WHEN 'revoked' THEN 5 END FROM catalog_copies;
+             INSERT INTO catalog_copy_cards(flow_id,version,attempt,card_id,origin,code_hash,install_id,
+                 intent_seq,state,created_at,disposition,rejected_reason,answer_error,answer_error_at)
+               SELECT flow_id,2,6,flow_id || '-older','ensure',zeroblob(32),flow_id || '-older',
+                      2,'declined',1,NULL,'declined','saved_error',2 FROM catalog_copies;
+             INSERT INTO catalog_copy_cards(flow_id,version,attempt,card_id,origin,code_hash,install_id,
+                 intent_seq,state,created_at,disposition,rejected_reason,answer_error,answer_error_at)
+               SELECT flow_id,1,1,flow_id || '-winner','ensure',zeroblob(32),flow_id || '-winner',
+                      2,CASE flow_id WHEN 'approved' THEN 'approved' ELSE 'withdrawn' END,
+                      1,'late_approval','original_cause','saved_error',2 FROM catalog_copies;
+             INSERT INTO catalog_copy_cards(flow_id,version,attempt,card_id,origin,code_hash,install_id,
+                 intent_seq,state,created_at)
+               VALUES ('versioned',3,1,'old-intent','ensure',zeroblob(32),'old-intent',1,'stale',1);",
+        )?;
+        Ok(())
+    });
+    let before = dump_entire_store(&store);
+    let mut expected = snapshot(&store, "catalog_copy_cards");
+    for row in &mut expected {
+        let SqlValue::Text(card) = &row["card_id"] else {
+            panic!("expected a Catalog card id");
+        };
+        let mark = match card.as_str() {
+            "versioned-winner" => "backup_restored:3",
+            "revoked-winner" | "inactive-winner" => "backup_restored",
+            _ => continue,
+        };
+        set(row, "disposition", text(mark));
+    }
+    store.write(retire_held).unwrap();
+    assert_eq!(snapshot(&store, "catalog_copy_cards"), expected);
+    assert_unchanged(&before, &dump_entire_store(&store), &["catalog_copy_cards"]);
+}
+
+#[test]
 fn copied_install_transport_is_inert_after_restart_and_lift_but_new_requests_can_file() {
-    let (f, store) = copied_store("recover-retired-install-transport");
+    let (f, store) = copied_store("recover-retired-install-transport", seed);
     store.write(retire_held).unwrap();
     simulate_release(&store);
     let before = dump_entire_store(&store);

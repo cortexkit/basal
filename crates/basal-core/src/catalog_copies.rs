@@ -534,6 +534,20 @@ pub(crate) fn settle_local_hold(
     announce_missed_declines(tx, Some(agent), now)
 }
 
+fn restore_coverage(disposition: Option<&str>) -> Option<&str> {
+    match disposition? {
+        // No unrevoked version was installed, so only the attempt's own
+        // version is covered.
+        "backup_restored" => Some(""),
+        mark => mark.strip_prefix("backup_restored:"),
+    }
+}
+
+fn restore_covers(disposition: Option<&str>, attempt: u32, installed: u32) -> bool {
+    restore_coverage(disposition)
+        .is_some_and(|version| attempt == installed || version.parse() == Ok(installed))
+}
+
 /// Tell Agent Coordination about each first use that the person declined while
 /// the agent was archived or moving. The end of a hold does this for its agent.
 /// The start does it for every agent without a hold, because an earlier version
@@ -546,7 +560,7 @@ pub(crate) fn announce_missed_declines(
 ) -> crate::Result<()> {
     let cards = tx
         .prepare(
-            "SELECT a.card_id FROM catalog_copies c
+            "SELECT a.card_id,a.disposition FROM catalog_copies c
              JOIN catalog_copy_cards a ON a.rowid=(SELECT MAX(n.rowid) FROM catalog_copy_cards n
                  WHERE n.flow_id=c.flow_id AND n.intent_seq=c.intent_seq)
              WHERE (?1 IS NULL OR c.agent_id=?1) AND c.intent='on' AND c.removed_by IS NULL
@@ -559,10 +573,14 @@ pub(crate) fn announce_missed_declines(
                AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
              ORDER BY c.flow_id",
         )?
-        .query_map([only_agent], |r| r.get::<_, String>(0))?
+        .query_map([only_agent], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for card in cards {
-        catalog_copy_cards::announce_first_use_decline(tx, &card, now)?;
+    for (card, disposition) in cards {
+        if restore_coverage(disposition.as_deref()).is_none() {
+            catalog_copy_cards::announce_first_use_decline(tx, &card, now)?;
+        }
     }
     Ok(())
 }
@@ -590,7 +608,7 @@ pub(crate) fn ask_again(
     // when that version is installed, `replace_first_use` asks at once.
     let copies = tx
         .prepare(
-            "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update'
+            "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update',a.version,a.disposition
              FROM catalog_copies c
              JOIN catalog_installs i ON i.package=c.package AND i.installed=1 AND i.revoked_at IS NULL
              JOIN catalog_copy_cards a ON a.rowid=(SELECT MAX(n.rowid) FROM catalog_copy_cards n
@@ -619,14 +637,17 @@ pub(crate) fn ask_again(
                     intent_seq: r.get(3)?,
                 },
                 r.get::<_, bool>(4)?,
+                r.get::<_, u32>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (copy, update) in copies {
+    for (copy, update, attempted_version, disposition) in copies {
         let Some(target) = Installed::read(tx, &copy.package)? else {
             continue;
         };
-        if card_target(tx, &copy.package, &target)?.askable
+        if !restore_covers(disposition.as_deref(), attempted_version, target.version)
+            && card_target(tx, &copy.package, &target)?.askable
             && catalog_copy_cards::owns_flow_id(tx, &copy.flow, &copy.package, &copy.agent)?
         {
             let origin = if update { "update" } else { "replacement" };
@@ -1010,6 +1031,19 @@ pub(crate) fn reconcile_copy_version(
     // cannot cover the target version, even if the grants did not grow. A copy
     // with statements also needs a card: the vault has not confirmed the grant.
     if approved_via_install || had_statements || !next.growth_from(&previous).is_empty() {
+        let last_attempt = tx
+            .query_row(
+                "SELECT version,disposition FROM catalog_copy_cards
+                 WHERE flow_id=?1 AND intent_seq=?2 ORDER BY rowid DESC LIMIT 1",
+                params![flow, seq],
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        if last_attempt.is_some_and(|(version, disposition)| {
+            restore_covers(disposition.as_deref(), version, target.version)
+        }) {
+            return Ok(false);
+        }
         tx.execute(
             "UPDATE catalog_copies SET update_version=?2 WHERE flow_id=?1",
             params![flow, target.version],
