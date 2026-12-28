@@ -50,6 +50,10 @@ impl ReplacementDecision {
             old.machine_id != self.machine_id || old.counts_again_ms < self.counts_again_ms
         })
     }
+
+    pub(crate) fn machine_id(&self) -> &str {
+        &self.machine_id
+    }
 }
 
 #[cfg(test)]

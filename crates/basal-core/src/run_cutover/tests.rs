@@ -615,3 +615,164 @@ fn migrated_success_receipts_exclude_legacy_call_values() {
         })
         .unwrap();
 }
+
+#[test]
+fn replacement_removes_legacy_live_runs_and_leaves_unknown_calls_reconcilable() {
+    use crate::{Clock, Config, RunState, Runtime, replacement_decision::ReplacementDecision};
+
+    for converted_live in [false, true] {
+        let mut f = Fixture::new();
+        f.store()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,created_at) VALUES ('flow',1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        if converted_live {
+            let migration = f.migration(Arc::new(NoHooks));
+            while migration.phase().unwrap() != Phase::BrocaCalls {
+                migration.advance().unwrap();
+            }
+        }
+        let store = f.store();
+        let decision = ReplacementDecision::from_registration(Some("A"), Some(10)).unwrap();
+        store.apply_replacement(decision.as_ref(), 100).unwrap();
+        store
+            .read(|conn| {
+                assert_eq!(crate::store::has_table(conn, "live_runs")?, converted_live);
+                let queued: Vec<String> = conn
+                    .prepare(
+                        "SELECT json_extract(body,'$.run_id') FROM outbox WHERE kind='run.removed'",
+                    )?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(queued, ["live"]);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        f.reopen();
+
+        let runtime = Runtime::new(
+            f.store(),
+            Arc::new(basal_host::mock::MockHost::new()),
+            Arc::new(basal_host::MockCatalog::standard()),
+            Arc::new(NoHooks),
+            None,
+            Config {
+                clock: Clock::manual(100),
+                auto_resume: false,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let run = runtime.run("live").unwrap();
+        assert_eq!(run.state, RunState::Cancelled);
+        assert_eq!(run.error_kind.as_deref(), Some("removed"));
+        assert!(runtime.removals_complete().unwrap());
+        runtime
+            .store()
+            .read(|conn| {
+                let call = sql::obligation(conn, "live", 0)?
+                    .expect("accepted mutation must stay reconcilable");
+                assert_eq!(call.state, sql::ObligationState::Open);
+                assert_eq!(call.receipt, None);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            runtime
+                .unknown(&basal_host::UnknownOutcome {
+                    run_id: "live".into(),
+                    position: 0,
+                    handle: "handle:live".into(),
+                    reason: basal_host::UnknownReason::ProviderLostRun,
+                    detail: "provider forgot the run".into(),
+                })
+                .unwrap(),
+            Some(basal_host::CompletionAck::Accepted)
+        );
+        runtime
+            .store()
+            .read(|conn| {
+                let call = sql::obligation(conn, "live", 0)?
+                    .expect("accepted mutation must stay reconcilable");
+                assert_eq!(call.state, sql::ObligationState::Settled);
+                assert_eq!(call.receipt, Some(sql::Receipt::Unknown));
+                let failed = sql::history(conn, "failed")?.unwrap();
+                assert_eq!(failed.state, RunState::Failed);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn replacement_does_not_bless_changes_to_a_captured_schedule_or_planned_fire() {
+    use crate::replacement_decision::ReplacementDecision;
+
+    for (name, damage) in [
+        ("schedules", "UPDATE schedules SET next_due_ms=999"),
+        ("schedule_fires", "UPDATE schedule_fires SET due_ms=999"),
+    ] {
+        let f = Fixture::new();
+        let migration = f.migration(Arc::new(NoHooks));
+        let store = f.store();
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,created_at) VALUES ('flow',1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        migration.advance().unwrap();
+        assert_eq!(migration.phase().unwrap(), Phase::Create);
+        store.write(|tx| Ok(tx.execute_batch(damage)?)).unwrap();
+        let snapshot = || {
+            store
+                .read(|conn| {
+                    let row = conn.query_row(
+                        "SELECT value,state,next_due_ms,(SELECT due_ms FROM schedule_fires)
+                 FROM meta CROSS JOIN schedules WHERE key='migration_audit'",
+                        [],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, i64>(3)?,
+                            ))
+                        },
+                    )?;
+                    Ok(row)
+                })
+                .unwrap()
+        };
+        let before = snapshot();
+        let decision = ReplacementDecision::from_registration(Some("A"), Some(10)).unwrap();
+        let err = store.apply_replacement(decision.as_ref(), 100).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("post-check {name}")),
+            "{err}"
+        );
+        assert_eq!(snapshot(), before);
+        store
+            .read(|conn| {
+                let unchanged: bool = conn.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM meta WHERE key GLOB 'replacement*')
+                 AND NOT EXISTS(SELECT 1 FROM outbox WHERE kind='run.removed')
+                 AND (SELECT state FROM flows WHERE flow_id='flow')='enabled'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(unchanged);
+                Ok(())
+            })
+            .unwrap();
+    }
+}

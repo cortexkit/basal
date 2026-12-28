@@ -29,6 +29,23 @@ pub(crate) fn capture(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<Vec<
     capture_runs(tx, flow, now, None)
 }
 
+/// A startup pause can precede run-log conversion. Queue the same immutable
+/// IDs from the legacy table; conversion and recovery will find them by ID.
+pub(crate) fn capture_legacy(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<()> {
+    let ids = tx
+        .prepare_cached(
+            "SELECT run_id FROM runs WHERE flow_id=?1
+             AND state IN ('pending','running','suspended','needs_reconcile')
+             ORDER BY admit_seq,run_id",
+        )?
+        .query_map([flow], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        queue(tx, flow, &id, now, None)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn capture_catalog(
     tx: &Transaction<'_>,
     flow: &str,

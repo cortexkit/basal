@@ -144,6 +144,10 @@ enum LocalIdentity {
 }
 
 impl ProgramExclusions {
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
     pub(super) fn load(conn: &Connection) -> Result<Option<Self>> {
         let Some(text) = binding::meta(conn, KEY)? else {
             return Ok(None);
