@@ -132,8 +132,17 @@ pub enum RestoreHold {
 enum CachedRestore {
     Pristine,
     Held(Arc<restore_at_rest::Summary>),
-    Released { program_floor: u64 },
+    Released {
+        program_floor: u64,
+        run_id: Arc<str>,
+    },
     Invalid(Arc<str>),
+}
+
+pub(crate) enum HomeWaitServing {
+    NotServing,
+    Pristine,
+    Released(Arc<str>),
 }
 
 pub struct Store {
@@ -362,8 +371,15 @@ impl Store {
         )
     }
 
-    pub(crate) fn serves_home_waits(&self) -> bool {
-        self.serving && matches!(self.restore_hold(), RestoreHold::Absent)
+    pub(crate) fn home_wait_serving(&self) -> HomeWaitServing {
+        if !self.serving {
+            return HomeWaitServing::NotServing;
+        }
+        match &*self.restore.lock().unwrap() {
+            CachedRestore::Pristine => HomeWaitServing::Pristine,
+            CachedRestore::Released { run_id, .. } => HomeWaitServing::Released(run_id.clone()),
+            CachedRestore::Held(_) | CachedRestore::Invalid(_) => HomeWaitServing::NotServing,
+        }
     }
 
     /// Binding for cards filed by this store. Held and invalid stores cannot file.
@@ -398,7 +414,7 @@ impl Store {
             CachedRestore::Held(summary) => {
                 Ok(Some(summary.old_rows_through.codemode_late_results))
             }
-            CachedRestore::Released { program_floor } => Ok(Some(*program_floor)),
+            CachedRestore::Released { program_floor, .. } => Ok(Some(*program_floor)),
             CachedRestore::Invalid(reason) => Err(CoreError::Corrupt(reason.to_string())),
         }
     }
@@ -723,6 +739,7 @@ fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, CachedR
                 id,
                 CachedRestore::Released {
                     program_floor: record.codemode_late_results,
+                    run_id: record.run_id().into(),
                 },
             )
         }

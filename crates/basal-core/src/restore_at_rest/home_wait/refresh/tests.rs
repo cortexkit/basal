@@ -12,11 +12,12 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     Clock, Durability, Store, agent_move,
+    codemode::store::insert_run,
     restore_at_rest::{
         FinishDecision, FinishOutcome, Inputs, Summary,
         barriers::{held_runtime, runtime},
         finish,
-        interrupted::tests::{Fixture, dump},
+        interrupted::tests::{Fixture, dump, new_program},
         prepare, programs,
     },
 };
@@ -73,6 +74,14 @@ fn deadline() -> Instant {
 }
 
 fn staged(name: &str, owners: &[&str]) -> Fixture {
+    staged_with(name, owners, |_| Ok(()))
+}
+
+fn staged_with(
+    name: &str,
+    owners: &[&str],
+    seed: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+) -> Fixture {
     let mut f = Fixture::new(name);
     f.store()
         .write(|tx| {
@@ -83,7 +92,7 @@ fn staged(name: &str, owners: &[&str]) -> Fixture {
                     [owner],
                 )?;
             }
-            Ok(())
+            seed(tx)
         })
         .unwrap();
     prepare(f.store(), INPUTS).unwrap();
@@ -150,6 +159,85 @@ fn run_page(rt: &Runtime, homes: &dyn Transport, cleared: usize, remaining: bool
             remaining
         }
     );
+}
+
+#[test]
+fn a_pristine_runtime_returns_an_empty_page_without_store_work() {
+    let mut f = Fixture::new("refresh-pristine");
+    drop(f.take_reopened());
+    let rt = open(&f, true);
+    let reads = rt.store().burst_reads_for_test();
+    let writes = rt.store().write_transactions_for_test();
+    let wakes = wakes(&rt);
+    run_page(&rt, &Script(no_reads), 0, false);
+    assert_eq!(rt.store().burst_reads_for_test(), reads);
+    assert_eq!(rt.store().write_transactions_for_test(), writes);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    rt.stop_for_recovery();
+    assert_eq!(
+        rt.refresh_restored_homes(&Script(no_reads), deadline(), None)
+            .unwrap(),
+        HomeWaitRefresh::NotServing,
+    );
+    assert_eq!(rt.store().burst_reads_for_test(), reads);
+    assert_eq!(rt.store().write_transactions_for_test(), writes);
+}
+
+#[test]
+fn unresolved_reads_skip_the_copied_program_scan_but_clearing_detects_damage() {
+    let f = staged_with("refresh-copied-programs", &["owner"], |tx| {
+        for i in 1..=128 {
+            assert!(insert_run(
+                tx,
+                &new_program(&format!("copied-{i:03}"), 1),
+                None
+            )?);
+        }
+        Ok(())
+    });
+    commit_finish(&held_runtime(&f));
+    let rt = open(&f, true);
+    let scans = programs::FINGERPRINT_READS.get();
+    let writes = rt.store().write_transactions_for_test();
+    let wakes = wakes(&rt);
+
+    let mut away = claim("owner", 1);
+    away["status"] = json!("held_elsewhere");
+    run_page(
+        &rt,
+        &answering(&["owner"], json!({"agents":[away]})),
+        0,
+        true,
+    );
+    assert_eq!(programs::FINGERPRINT_READS.get(), scans);
+    assert_eq!(rt.store().write_transactions_for_test(), writes);
+
+    // Keep the count unchanged so validation must detect a changed ID.
+    let homes = Script(|op: &str, params: Value| {
+        assert_eq!(op, "agent.where_many");
+        assert_eq!(params, json!({"agentIds":["owner"]}));
+        rt.store()
+            .write(|tx| {
+                assert_eq!(
+                    tx.execute(
+                        "UPDATE restored_programs SET run_id='damaged' WHERE run_id='copied-001'",
+                        []
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+        Ok(json!({"agents":[claim("owner", 1)]}))
+    });
+    assert!(matches!(
+        rt.refresh_restored_homes(&homes, deadline(), None),
+        Err(crate::CoreError::Corrupt(reason)) if reason.contains("restored_programs does not match"),
+    ));
+    assert_eq!(programs::FINGERPRINT_READS.get(), scans + 1);
+    assert_eq!(waits(&rt), [("owner".into(), INPUTS.run_id.into())]);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
 }
 
 #[test]

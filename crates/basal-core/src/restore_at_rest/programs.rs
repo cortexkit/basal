@@ -289,7 +289,14 @@ pub(super) fn check_fingerprint(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FINGERPRINT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn fingerprint(conn: &Connection) -> Result<(u64, String)> {
+    #[cfg(test)]
+    FINGERPRINT_READS.set(FINGERPRINT_READS.get() + 1);
     let mut statement = conn.prepare("SELECT run_id FROM restored_programs ORDER BY run_id")?;
     let mut ids = statement.query([])?;
     let mut hash = blake3::Hasher::new();

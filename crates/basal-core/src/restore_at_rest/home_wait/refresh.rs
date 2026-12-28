@@ -7,6 +7,7 @@ use super::{END, PREFIX};
 use crate::{
     Result, Runtime,
     restore_at_rest::binding::{self, Evidence},
+    store::HomeWaitServing,
 };
 
 #[cfg(test)]
@@ -51,51 +52,63 @@ impl Runtime {
         position: Option<&HomeWaitPosition>,
     ) -> Result<HomeWaitRefresh> {
         let store = self.store();
-        let serving = || store.serves_home_waits() && !self.is_stopping();
+        if self.is_stopping() {
+            return Ok(HomeWaitRefresh::NotServing);
+        }
+        // Use the release validated at open to select whom to ask. Full durable
+        // validation reads the copied program IDs and is only needed to clear.
+        let run = match store.home_wait_serving() {
+            HomeWaitServing::NotServing => return Ok(HomeWaitRefresh::NotServing),
+            HomeWaitServing::Pristine => {
+                return Ok(HomeWaitRefresh::Page {
+                    cleared: 0,
+                    next_position: None,
+                    remaining: false,
+                });
+            }
+            HomeWaitServing::Released(run) => run,
+        };
+        let serving = || {
+            !self.is_stopping()
+                && matches!(store.home_wait_serving(), HomeWaitServing::Released(current) if current == run)
+        };
+        let (page, next_position) = store.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let result = page(&tx, position)?;
+            tx.commit()?;
+            Ok(result)
+        })?;
+
         if !serving() {
             return Ok(HomeWaitRefresh::NotServing);
         }
-        let (page, next_position, run) = store.read(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let (page, next_position) = page(&tx, position)?;
-            let run = if page.iter().any(|wait| !wait.retired) && Instant::now() < deadline {
-                release_run(&tx, store.store_id())?
-            } else {
-                None
-            };
-            tx.commit()?;
-            Ok((page, next_position, run))
-        })?;
-
+        let candidates = || page.iter().filter(|wait| !wait.retired && wait.run == *run);
+        let homes = confirmed_here(transport, candidates().map(Wait::owner), deadline);
         let mut cleared = 0;
-        if let Some(run) = run.filter(|_| serving()) {
-            let candidates = || page.iter().filter(|wait| !wait.retired && wait.run == run);
-            let homes = confirmed_here(transport, candidates().map(Wait::owner), deadline);
-            if !homes.is_empty() && serving() {
-                cleared = store.write_after_commit(
-                    |tx| {
-                        if !serving() || release_run(tx, store.store_id())?.as_ref() != Some(&run) {
-                            return Ok(0);
-                        }
-                        let mut delete = tx.prepare_cached(
-                            "DELETE FROM meta WHERE key=?1 AND value=?2 AND NOT EXISTS (
+        if !homes.is_empty() && serving() {
+            cleared = store.write_after_commit(
+                |tx| {
+                    if !serving() || release_run(tx, store.store_id())?.as_deref() != Some(&*run) {
+                        return Ok(0);
+                    }
+                    let mut delete = tx.prepare_cached(
+                        "DELETE FROM meta WHERE key=?1 AND value=?2 AND NOT EXISTS (
                                  SELECT 1 FROM retired_agent_confirmations WHERE agent_id=?3)",
-                        )?;
-                        let mut cleared = 0;
-                        for wait in candidates().filter(|wait| homes.contains_key(wait.owner())) {
-                            cleared += delete.execute(params![wait.key, wait.run, wait.owner()])?;
-                        }
-                        Ok(cleared)
-                    },
-                    |&cleared| {
-                        if cleared != 0 {
-                            store.instance_ends.invalidate();
-                        }
-                    },
-                )?;
-                if cleared != 0 {
-                    self.shared.signal.bump();
-                }
+                    )?;
+                    let mut cleared = 0;
+                    for wait in candidates().filter(|wait| homes.contains_key(wait.owner())) {
+                        cleared += delete.execute(params![wait.key, wait.run, wait.owner()])?;
+                    }
+                    Ok(cleared)
+                },
+                |&cleared| {
+                    if cleared != 0 {
+                        store.instance_ends.invalidate();
+                    }
+                },
+            )?;
+            if cleared != 0 {
+                self.shared.signal.bump();
             }
         }
 
