@@ -298,6 +298,9 @@ pub trait Transport: Send + Sync {
     ) -> Result<Box<dyn crate::identity_watch::Subscription>, WireError> {
         Err(WireError::NeverSent("identity watch unavailable".into()))
     }
+    fn open_residence_watch(&self) -> Result<Box<dyn crate::residence::Subscription>, WireError> {
+        Err(WireError::NeverSent("residence watch unavailable".into()))
+    }
     fn open_replacement_watch(
         &self,
     ) -> Result<Box<dyn crate::replacement::Subscription>, WireError> {
@@ -2081,6 +2084,33 @@ impl Transport for SubcTransport {
             .block_on(self.consumer()?.subscribe(
                 RouteTarget::ManagementSurface {
                     module_id: identity_watch::MODULE.into(),
+                },
+                self.identity.clone(),
+                bytes,
+                SubscribeOptions {
+                    route_open_timeout: self.timeout,
+                    route_retry_deadline: self.timeout,
+                    ..Default::default()
+                },
+            ))
+            .map_err(map_error)?;
+        Ok(Box::new(SubcWatch {
+            handle: self.handle.clone(),
+            subscription,
+        }))
+    }
+
+    fn open_residence_watch(&self) -> Result<Box<dyn crate::residence::Subscription>, WireError> {
+        use crate::residence::{SubcWatch, WATCH};
+        use subc_client_rs::consumer::SubscribeOptions;
+
+        let body = management_body(WATCH, json!({}));
+        let bytes = serde_json::to_vec(&body).map_err(|e| WireError::NeverSent(e.to_string()))?;
+        let subscription = self
+            .handle
+            .block_on(self.consumer()?.subscribe(
+                RouteTarget::ManagementSurface {
+                    module_id: crate::identity_watch::MODULE.into(),
                 },
                 self.identity.clone(),
                 bytes,
