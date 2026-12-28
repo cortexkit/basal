@@ -24,6 +24,13 @@ Most new flow versions are therefore patches of the Catalog version before them.
 `remind-at` 7 was 6.0.1, for example, so 8 is 6.0.2. To try another number once,
 add `--package-version <flow-name>=<major.minor.patch>`.
 
+From a package's second release on, the author writes `CHANGELOG.md` in its
+template directory, newest version first. The first line must be `## <version>`
+using the effective Catalog version (including any override), not the inner
+flow version. The script copies the committed note byte for byte to the package
+root and lists it in `ck.json`. Correct stale notes and commit them before
+generating.
+
 Take only the packages that you want to release from the output. `watch-file` and
 `watch-git` need an Automations that declares `cap-basal-projects/v1`; older
 computers skip them. A manifest with `template.max_lifetime` set to
@@ -37,7 +44,8 @@ this script; its `ck.json` follows the published one.
 
 When signing later, use the integer flow version as the record's `flow_version`.
 
-To regenerate the code hash rows, run the focused test from the repo root:
+Run this command from the repo root to check the code hashes. The test prints
+the generated hashes and reports any missing or stale rows:
 
 ```sh
 cargo test -p basal-core --test catalog_packages --locked catalog_packages_match_basal_intake -- --exact --nocapture

@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::Arc,
 };
 
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 
 #[path = "../examples/catalog-packages/generate.rs"]
 mod generate;
-use generate::{REPO_URL, VersionOverride, generate_from_worktree, root};
+use generate::{REPO_URL, VersionOverride, generate_from_worktree, revision, root};
 
 const MAIL_DESCRIPTION: &str = "Whether new mail arrived for the address you chose for this Fonso, without its sender, subject or text.";
 
@@ -122,6 +123,7 @@ fn catalog_packages_match_basal_intake() {
     let again = scratch.0.join("again");
     let patched = scratch.0.join("patched");
     let root = root();
+    let page = fs::read_to_string(root.join("script/README.catalog-packages.md")).unwrap();
     let rev = "0123456789abcdef0123456789abcdef01234567";
     generate_from_worktree(&root, rev, &out, None).unwrap();
     generate_from_worktree(&root, rev, &again, None).unwrap();
@@ -139,47 +141,32 @@ fn catalog_packages_match_basal_intake() {
     .unwrap();
 
     let packages = [
-        ("remind-at", 8, "6.0.2", true, None),
-        ("watch-file", 7, "5.1.0", true, None),
-        ("watch-git", 8, "5.2.0", true, None),
-        ("watch-github", 9, "7.0.2", true, None),
-        (
-            "review-findings",
-            6,
-            "2.1.0",
-            true,
-            Some("03417a0b9b7db579360d4ecbc1910de0e5e90fdb4a6a0b0233fa66b0e2e19e36"),
-        ),
-        (
-            "github-repo-events",
-            9,
-            "5.3.0",
-            true,
-            Some("bcf0e9406d143b691dbabc78734424e8d2b1bbe907ba1ab127914b304ddcce06"),
-        ),
-        (
-            "github-ci-watch",
-            6,
-            "3.1.0",
-            true,
-            Some("0b5c4dd279c03bd6ee5163c6b16b76b5c5731ae8603210d71cc87f14b23c757a"),
-        ),
-        ("board-tidy", 13, "9.0.4", false, None),
-        (
-            "daily-check-in",
-            5,
-            "2.1.0",
-            true,
-            Some("2dff781a901488d237062cbd87f8c20cfaa9c8a06b3ed89d46b938d818e1895f"),
-        ),
-        ("mail-address", 1, "1.0.0", false, None),
+        ("remind-at", 8, "6.0.2", true, false),
+        ("watch-file", 7, "5.1.0", true, false),
+        ("watch-git", 8, "5.2.0", true, false),
+        ("watch-github", 9, "7.0.2", true, false),
+        ("review-findings", 6, "2.1.0", true, true),
+        ("github-repo-events", 9, "5.3.0", true, true),
+        ("github-ci-watch", 6, "3.1.0", true, true),
+        ("board-tidy", 13, "9.0.4", false, false),
+        ("daily-check-in", 5, "2.1.0", true, true),
+        ("mail-address", 1, "1.0.0", false, false),
     ];
     assert_eq!(fs::read_dir(&out).unwrap().count(), packages.len());
-    for (flow_name, version, catalog_version, is_template, ongoing_hash) in packages {
+    let mut missing_rows = Vec::new();
+    for (flow_name, version, catalog_version, is_template, ongoing) in packages {
         let dir = format!("flow-{flow_name}");
         let package = out.join(&dir);
         let source = root.join("templates").join(flow_name);
-        assert_eq!(fs::read_dir(&package).unwrap().count(), 3, "{flow_name}");
+        let has_changelog = matches!(
+            flow_name,
+            "review-findings" | "github-repo-events" | "github-ci-watch" | "daily-check-in"
+        );
+        assert_eq!(
+            fs::read_dir(&package).unwrap().count(),
+            3 + usize::from(has_changelog),
+            "{flow_name}"
+        );
         let read = |file| {
             let bytes = fs::read_to_string(package.join(file)).unwrap();
             assert_eq!(
@@ -231,7 +218,7 @@ fn catalog_packages_match_basal_intake() {
             assert!(flow["params"].is_object(), "{flow_name} lost its params");
             assert_eq!(
                 flow["template"]["max_lifetime"] == "until_stopped",
-                ongoing_hash.is_some(),
+                ongoing,
                 "{flow_name}"
             );
         } else {
@@ -262,7 +249,7 @@ fn catalog_packages_match_basal_intake() {
             json!(["cap/mail.address@1"])
         } else if matches!(flow_name, "watch-file" | "watch-git") {
             json!(["cap/basal.projects@1"])
-        } else if ongoing_hash.is_some() {
+        } else if ongoing {
             json!(["cap/basal.ongoing@1"])
         } else {
             json!([])
@@ -276,13 +263,23 @@ fn catalog_packages_match_basal_intake() {
             ck["body"],
             json!({"manifest": "flow.json", "script": "flow.js"})
         );
-        assert_eq!(
-            ck["files"],
-            json!([
-                {"path": "flow.js", "sha256": sha256(&script), "bytes": script.len()},
-                {"path": "flow.json", "sha256": sha256(&manifest), "bytes": manifest.len()},
-            ])
-        );
+        let mut files = Vec::new();
+        if has_changelog {
+            let note = fs::read(source.join("CHANGELOG.md")).unwrap();
+            for package in [&package, &again.join(&dir), &patched] {
+                assert_eq!(fs::read(package.join("CHANGELOG.md")).unwrap(), note);
+            }
+            files.push(
+                json!({"path": "CHANGELOG.md", "sha256": sha256(&note), "bytes": note.len()}),
+            );
+        } else {
+            assert!(!package.join("CHANGELOG.md").exists(), "{flow_name}");
+        }
+        files.extend([
+            json!({"path": "flow.js", "sha256": sha256(&script), "bytes": script.len()}),
+            json!({"path": "flow.json", "sha256": sha256(&manifest), "bytes": manifest.len()}),
+        ]);
+        assert_eq!(ck["files"], json!(files), "{flow_name}");
 
         let expected_hash = code_hash(&script, &manifest);
         let prepared = rt
@@ -299,8 +296,10 @@ fn catalog_packages_match_basal_intake() {
             .unwrap_or_else(|err| panic!("{id} v{version} failed catalog intake: {err:?}"));
         let review = rt.review_catalog_root(&prepared).unwrap();
         assert_eq!(review.code_hash, expected_hash);
-        if let Some(hash) = ongoing_hash {
-            assert_eq!(hex(&review.code_hash), hash, "{flow_name}");
+        let hash = hex(&review.code_hash);
+        let row = format!("| `{id}` | {version} | {catalog_version} | `{hash}` |");
+        if !page.lines().any(|line| line == row) {
+            missing_rows.push(row);
         }
         if !is_template {
             assert!(review.previous.is_none());
@@ -347,8 +346,13 @@ fn catalog_packages_match_basal_intake() {
                 );
             }
         }
-        println!("{id} {version} {}", hex(&review.code_hash));
+        println!("{id} {version} {hash}");
     }
+    assert!(
+        missing_rows.is_empty(),
+        "Catalog version table is missing these generated rows:\n{}",
+        missing_rows.join("\n")
+    );
 }
 
 fn copy_package_inputs(checkout: &Path) {
@@ -365,7 +369,135 @@ fn copy_package_inputs(checkout: &Path) {
         for file in ["manifest.json", "flow.js"] {
             fs::copy(flow.path().join(file), copy.join(file)).unwrap();
         }
+        let changelog = flow.path().join("CHANGELOG.md");
+        if changelog.try_exists().unwrap() {
+            fs::copy(changelog, copy.join("CHANGELOG.md")).unwrap();
+        }
     }
+}
+
+#[test]
+fn catalog_packages_use_the_effective_version_for_release_notes() {
+    let scratch = Scratch(timestamp_scratch("catalog-packages", "note-version"));
+    let (checkout, out) = (scratch.0.join("checkout"), scratch.0.join("out"));
+    copy_package_inputs(&checkout);
+    let path = "templates/mail-address/CHANGELOG.md";
+    let note = checkout.join(path);
+    let patched = VersionOverride::parse("mail-address=1.0.9").unwrap();
+    for (heading, version_override, expected) in [
+        ("## 1.0.9", None, "1.0.0"),
+        ("## 1.0.0", Some(patched), "1.0.9"),
+    ] {
+        fs::write(&note, format!("{heading}\n- Improved notifications\n")).unwrap();
+        let err = generate_from_worktree(&checkout, "0123", &out, version_override).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("{path}: first line must be `## {expected}`")
+        );
+        assert!(!out.exists());
+    }
+
+    let mut bytes = "## 1.0.9\n- Notifications in français\n## 1.0.0\n- Initial release: "
+        .as_bytes()
+        .to_vec();
+    bytes.resize(32_768, b'x');
+    fs::write(&note, &bytes).unwrap();
+    generate_from_worktree(&checkout, "0123", &out, Some(patched)).unwrap();
+    let package = out.join("flow-mail-address");
+    assert_eq!(fs::read(package.join("CHANGELOG.md")).unwrap(), bytes);
+    let ck: Value = serde_json::from_slice(&fs::read(package.join("ck.json")).unwrap()).unwrap();
+    assert_eq!(ck["version"], "1.0.9");
+    assert_eq!(
+        ck["files"][0],
+        json!({"path": "CHANGELOG.md", "sha256": sha256(&bytes), "bytes": 32_768})
+    );
+}
+
+#[test]
+fn catalog_packages_reject_bad_release_notes_before_writing() {
+    let scratch = Scratch(timestamp_scratch("catalog-packages", "bad-note"));
+    let (checkout, out) = (scratch.0.join("checkout"), scratch.0.join("out"));
+    copy_package_inputs(&checkout);
+    let path = "templates/mail-address/CHANGELOG.md";
+    let mut oversized = b"## 1.0.0\n- ".to_vec();
+    oversized.resize(32_769, b'x');
+    let cases: &[(&[u8], &str)] = &[
+        (&oversized, "exceeds 32768 bytes"),
+        (b"## 1.0.0\n- \xff\n", "not UTF-8"),
+        (b"## 1.0.0\n- Text\r\n", "contains a carriage return"),
+        (b"## 1.0.0 \n- Text\n", "first line must be `## 1.0.0`"),
+        (b"\n## 1.0.0\n- Text\n", "first line must be `## 1.0.0`"),
+        (b"", "first line must be `## 1.0.0`"),
+    ];
+    for (bytes, reason) in cases {
+        fs::write(checkout.join(path), bytes).unwrap();
+        let err = generate_from_worktree(&checkout, "0123", &out, None).unwrap_err();
+        let err = err.to_string();
+        assert!(err.starts_with(&format!("{path}: {reason}")), "{err}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn catalog_packages_read_release_notes_from_the_named_git_revision() {
+    let scratch = Scratch(timestamp_scratch("catalog-packages", "git-notes"));
+    let (checkout, out) = (scratch.0.join("checkout"), scratch.0.join("out"));
+    copy_package_inputs(&checkout);
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(&checkout)
+            .args([
+                "-c",
+                "user.name=Package Test",
+                "-c",
+                "user.email=package-test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.autocrlf=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let commit = |message| {
+        git(&["add", "--all"]);
+        git(&["commit", "-qm", message]);
+        revision(&checkout).unwrap()
+    };
+    git(&["init", "-q"]);
+    let path = checkout.join("templates/review-findings/CHANGELOG.md");
+    let note = fs::read(&path).unwrap();
+    let pinned = commit("Package inputs");
+
+    fs::remove_file(&path).unwrap();
+    let not_a_blob = checkout.join("templates/mail-address/CHANGELOG.md");
+    fs::create_dir(&not_a_blob).unwrap();
+    fs::write(not_a_blob.join("entry"), b"Not a changelog").unwrap();
+    let newer = commit("Change the package inputs");
+    fs::write(&path, b"Dirty worktree note").unwrap();
+
+    generate::generate(&checkout, &pinned, &out, None).unwrap();
+    assert_eq!(
+        fs::read(out.join("flow-review-findings/CHANGELOG.md")).unwrap(),
+        note
+    );
+    assert!(!out.join("flow-mail-address/CHANGELOG.md").exists());
+
+    let rejected = scratch.0.join("rejected");
+    let err = generate::generate(&checkout, &newer, &rejected, None).unwrap_err();
+    assert!(
+        err.to_string().starts_with(&format!(
+            "git cat-file blob {newer}:templates/mail-address/CHANGELOG.md:"
+        )),
+        "{err}"
+    );
+    assert!(!rejected.exists());
 }
 
 /// Refuse to guess a Catalog version: a guess could fall outside the package
