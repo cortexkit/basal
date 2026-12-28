@@ -588,7 +588,74 @@ fn seed_on_create(rt: &Runtime) -> Value {
 }
 
 #[test]
+fn restored_use_is_atomic_with_a_new_non_preview_admission() {
+    use crate::agent_move::restored_use::{self, State, tests::*};
+
+    let f = Fixture::new("restored-use-admission");
+    f.schema();
+    for flow in ["restored-admission", "restored-preview"] {
+        f.scheduled(flow);
+    }
+    let owner = "agent_admission";
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET owner=?1 WHERE flow_id IN ('restored-admission','restored-preview')",
+                [owner],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    reset_marks(&f.rt, &[owner, "other-agent"]);
+    let path = f.path(Arc::new(NoHooks));
+    let preview = f.store.write(|tx| {
+        path.current_attempt(
+            tx,
+            "restored-preview",
+            "preview",
+            JsonText::null(),
+            "manual",
+            &ctx(100),
+            None,
+            None,
+            Some(&RunInputs::preview(json!({}), json!({}), json!([]))),
+        )
+    });
+    assert!(matches!(preview.unwrap(), Admission::Admitted { .. }));
+    assert_mark(&f.rt, owner, State::Unused);
+
+    let aborted = f.store.write(|tx| {
+        let admitted = path.fixture_current(
+            tx,
+            "restored-admission",
+            "local",
+            JsonText::null(),
+            &ctx(100),
+        )?;
+        assert!(matches!(admitted, Admission::Admitted { .. }));
+        assert_eq!(restored_use::read(tx, owner)?, Some(State::Used));
+        Err::<(), _>(CoreError::Invalid("abort admission".into()))
+    });
+    assert!(matches!(aborted, Err(CoreError::Invalid(_))));
+    assert_eq!(f.ids().len(), 1);
+    assert_mark(&f.rt, owner, State::Unused);
+
+    let admit = |path: &RunAdmission| {
+        path.admit_trigger("restored-admission", "local", JsonText::null(), &ctx(100))
+    };
+    let Admission::Admitted { run_id } = admit(&path).unwrap() else {
+        panic!("expected a new live run");
+    };
+    assert_mark(&f.rt, owner, State::Used);
+    assert_mark(&f.rt, "other-agent", State::Unused);
+    reset_marks(&f.rt, &[owner]);
+    assert_eq!(admit(&path).unwrap(), Admission::Duplicate { run_id });
+    assert_mark(&f.rt, owner, State::Unused);
+}
+
+#[test]
 fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
+    use crate::agent_move::restored_use::{State, tests::*};
     use crate::decisions::{Answered, CardState, KEEP};
     let f = Fixture::new("removed-watch-answer");
     let template = "cortexkit--flow-watch-github";
@@ -634,7 +701,10 @@ fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
         .unwrap();
     let mut declined = raise("decline");
     declined.choice = Some(KEEP.into());
+    reset_marks(&f.rt, &["BASAL", "operator"]);
     assert_eq!(answer(&declined), Answered::Now(CardState::Declined));
+    assert_mark(&f.rt, "BASAL", State::Used);
+    assert_mark(&f.rt, "operator", State::Unused);
     assert_eq!(start("decline")["paused"], true);
     assert!(f.rt.decisions_due().unwrap().is_empty());
     let old = raise("changed");
@@ -642,6 +712,7 @@ fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
     let current = raise("changed");
     assert_eq!(current.flow_id, old.flow_id);
     assert_ne!(current.dedup_key, old.dedup_key);
+    reset_marks(&f.rt, &["BASAL"]);
     assert_eq!(answer(&old), Answered::AlreadyAnswered(CardState::Stale));
     let mut wrong = current.clone();
     wrong.grant_context = old.grant_context.clone();
@@ -650,11 +721,15 @@ fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
     unverified.presence_verified = false;
     assert!(f.rt.answer_decision_on(&path, &unverified).is_err());
     assert!(f.ids().is_empty());
+    assert_mark(&f.rt, "BASAL", State::Unused);
     assert_eq!(answer(&current), Answered::Now(CardState::Applied));
+    assert_mark(&f.rt, "BASAL", State::Used);
+    reset_marks(&f.rt, &["BASAL"]);
     assert_eq!(
         answer(&current),
         Answered::AlreadyAnswered(CardState::Applied)
     );
+    assert_mark(&f.rt, "BASAL", State::Unused);
     assert!(f.rt.flow(&current.flow_id).unwrap().unwrap().enabled);
     assert!(!f.rt.flow(&declined.flow_id).unwrap().unwrap().enabled);
     assert_eq!(f.ids().len(), 1);
@@ -695,7 +770,9 @@ fn operator_removal_approval_is_bound_to_one_still_paused_lifetime() {
     );
     assert_eq!(f.ids().len(), 3);
     f.rt.config().clock.set(3_601_001);
+    reset_marks(&f.rt, &["BASAL"]);
     assert_eq!(answer(&late), Answered::Now(CardState::Stale));
+    assert_mark(&f.rt, "BASAL", State::Unused);
     assert!(!f.rt.flow(&late.flow_id).unwrap().unwrap().enabled);
 }
 

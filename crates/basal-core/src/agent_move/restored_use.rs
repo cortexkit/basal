@@ -54,12 +54,15 @@ pub fn mark_used_in_tx(tx: &Transaction<'_>, agent: &str) -> Result<()> {
 /// Capture the move inventory's owner before an edit can change attribution.
 pub(crate) fn flow_owner(tx: &Transaction<'_>, flow: &str) -> Result<Option<String>> {
     Ok(tx
-        .query_row(
-            "SELECT agent_id FROM agent_move_flow_agents WHERE flow_id=?1",
-            [flow],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT agent_id FROM agent_move_flow_agents WHERE flow_id=?1")?
+        .query_row([flow], |row| row.get(0))
         .optional()?)
+}
+
+/// Marks a use when the writer knows the flow but has not resolved its owner.
+pub(crate) fn mark_flow_used_in_tx(tx: &Transaction<'_>, flow: &str) -> Result<()> {
+    let owner = flow_owner(tx, flow)?;
+    mark_owners_in_tx(tx, owner.as_deref(), None)
 }
 
 /// A version can involve both the current owner and a different author.

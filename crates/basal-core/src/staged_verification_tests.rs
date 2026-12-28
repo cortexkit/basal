@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     Boundary, Hooks, Step,
+    agent_move::restored_use::{self, State as UseState, tests::*},
     run_log::{self, RunLog},
     run_records::Record,
     run_store_sql as sql,
@@ -39,7 +40,7 @@ fn log_config(root: &std::path::Path, store: &Store, hooks: Arc<dyn Hooks>) -> r
     }
 }
 
-fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
+fn restore_case(case: RestoreCase, cut: Option<Boundary>, refuse_retrigger: bool) {
     let f = Fixture::new(false);
     let mut ids = Vec::new();
     for flow in ["cancel-lost", "retrigger-lost"] {
@@ -179,7 +180,22 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
         config(&clock),
     )
     .unwrap();
+    if refuse_retrigger {
+        // Model the restore stop and unused mark without issuing a new user edit.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE flows SET owner='agent_reader',state='disabled',disabled_by='operator:restore' WHERE flow_id='retrigger-lost'",
+                    [],
+                )?;
+                restored_use::seed_unused_for_test(tx, "agent_reader")
+            })
+            .unwrap();
+    }
     rt.recover().unwrap();
+    if refuse_retrigger {
+        assert_mark(&rt, "agent_reader", UseState::Unused);
+    }
     assert!(rt.startable().unwrap().is_empty());
     for id in &ids {
         let run = rt.run(id).unwrap();
@@ -204,9 +220,15 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
         .reconcile_history_lost(&ids[1], true, "operator")
         .unwrap()
         .unwrap();
-    let replacement_id = replacement.run_id().unwrap();
-    assert_ne!(replacement_id, ids[1]);
-    assert!(hosts.registry().get(replacement_id).is_some());
+    if refuse_retrigger {
+        assert_eq!(replacement, Admission::Disabled);
+        assert_mark(&rt, "agent_reader", UseState::Used);
+        assert!(hosts.registry().snapshot().is_empty());
+    } else {
+        let replacement_id = replacement.run_id().unwrap();
+        assert_ne!(replacement_id, ids[1]);
+        assert!(hosts.registry().get(replacement_id).is_some());
+    }
     let registered = i64::try_from(hosts.registry().snapshot().len()).unwrap();
     store
         .read(|c| {
@@ -248,10 +270,76 @@ fn each_restore_cause_holds_lost_slots_until_cancel_or_retrigger() {
         RestoreCase::Older,
         RestoreCase::Newer,
     ] {
-        restore_case(case, None);
+        restore_case(case, None, false);
     }
 }
 
 pub(crate) fn crash_case(boundary: Boundary) {
-    restore_case(RestoreCase::Absent, Some(boundary));
+    restore_case(RestoreCase::Absent, Some(boundary), false);
+}
+
+#[test]
+fn whole_run_cancel_marks_restored_use_even_if_the_retry_is_disabled() {
+    restore_case(RestoreCase::Absent, None, true);
+}
+
+#[test]
+fn live_admission_mark_survives_a_cardless_resolution_audit_failure() {
+    use crate::{reconcile::Resolution, run_records::Body};
+
+    let f = Fixture::new(false);
+    let flow = "reconcile-audit-error";
+    f.install(flow, 1, json!({"ops":[{"module":"test","op":"write"}]}));
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET owner='agent_reader' WHERE flow_id=?1",
+                [flow],
+            )?;
+            restored_use::seed_unused_for_test(tx, "agent_reader")
+        })
+        .unwrap();
+    let id = f.admit(flow, "manual");
+    assert_mark(&f.rt, "agent_reader", UseState::Used);
+
+    f.host.accept.store(true, Ordering::SeqCst);
+    let mut worker = ScriptedWorker::new(vec![
+        op(0, "write", json!({})),
+        WorkerMessage::Blocked { awaiting: vec![0] },
+        suspended(vec![0]),
+    ]);
+    assert!(matches!(
+        f.rt.activate(&id, &mut worker).unwrap(),
+        ActivationEnd::Suspended { .. }
+    ));
+    let hosts = f.rt.shared.staged_hosts.as_ref().unwrap();
+    let run = hosts.registry().get(&id).unwrap();
+    run.enter()
+        .unwrap()
+        .finish(|records| {
+            records.append(
+                records.state().generation,
+                Body::Unknown {
+                    position: 0,
+                    reason: "basal_restarted".into(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.rt.store().write(|tx| {
+        // Fail the SQLite write after the answer has synced to the run log.
+        tx.execute_batch("CREATE TRIGGER reject_test_answer BEFORE INSERT ON audit
+            WHEN NEW.action='reconcile.applied' BEGIN SELECT RAISE(ABORT,'test answer audit failure'); END")?;
+        Ok(())
+    }).unwrap();
+    let error =
+        f.rt.reconcile(&id, 0, Resolution::ReconciledAsApplied, "operator")
+            .unwrap_err();
+    assert!(
+        error.to_string().contains("test answer audit failure"),
+        "{error}"
+    );
+    run.read_state(|state| assert_eq!(state.calls[&0].resolutions[0].choice, "applied"));
+    assert_mark(&f.rt, "agent_reader", UseState::Used);
 }

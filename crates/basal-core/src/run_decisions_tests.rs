@@ -1,9 +1,33 @@
 use super::*;
 use crate::{
+    agent_move::restored_use::{self, State as UseState},
     decisions::{self, Answered, CardState},
     reconcile::Resolution,
 };
 use basal_host::{DecisionAnswer, DecisionKind, DecisionPath};
+
+const RESTORED_OWNER: &str = "agent_reconcile";
+
+fn restored_owner(f: &Fixture) {
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO flows(flow_id,owner,created_at) VALUES(?1,?2,0)",
+                params![f.live.flow_id, RESTORED_OWNER],
+            )?;
+            restored_use::seed_unused_for_test(tx, RESTORED_OWNER)
+        })
+        .unwrap();
+}
+
+fn assert_mark(f: &Fixture, state: UseState) {
+    assert_eq!(
+        f.store
+            .read(|c| restored_use::read(c, RESTORED_OWNER))
+            .unwrap(),
+        Some(state)
+    );
+}
 
 fn unknown(f: &Fixture) {
     f.seed(true, false);
@@ -57,6 +81,7 @@ fn raised(
 #[test]
 fn leave_only_declines_the_card_and_does_not_block_a_later_resolution() {
     let f = Fixture::new();
+    restored_owner(&f);
     unknown(&f);
     let cards = f.hosts.decisions_due(100).unwrap();
     assert_eq!(cards.len(), 1);
@@ -66,9 +91,13 @@ fn leave_only_declines_the_card_and_does_not_block_a_later_resolution() {
         f.hosts.answer_decision(&path, &answer, 101).unwrap().0,
         Answered::Now(CardState::Declined)
     );
+    assert_mark(&f, UseState::Used);
     assert_eq!(f.log.records.lock().unwrap().len(), before);
     assert!(f.state().calls[&0].unknown.is_some());
     assert!(f.hosts.decisions_due(102).unwrap().is_empty());
+    f.store
+        .write(|tx| restored_use::seed_unused_for_test(tx, RESTORED_OWNER))
+        .unwrap();
     assert_eq!(
         f.hosts
             .resolve(
@@ -82,6 +111,7 @@ fn leave_only_declines_the_card_and_does_not_block_a_later_resolution() {
             .unwrap(),
         RunState::Pending
     );
+    assert_mark(&f, UseState::Used);
     let state = f.state();
     assert!(state.calls[&0].unknown.is_none());
     assert_eq!(state.calls[&0].resolutions.len(), 1);
@@ -91,6 +121,7 @@ fn leave_only_declines_the_card_and_does_not_block_a_later_resolution() {
 #[test]
 fn live_resolution_syncs_exact_attempt_once_and_replays_observed_usage() {
     let f = Fixture::new();
+    restored_owner(&f);
     unknown(&f);
     let cards = f.hosts.decisions_due(100).unwrap();
     let (path, answer) = raised(&f, &cards[0], decisions::APPLIED);
@@ -98,10 +129,15 @@ fn live_resolution_syncs_exact_attempt_once_and_replays_observed_usage() {
         f.hosts.answer_decision(&path, &answer, 101).unwrap().0,
         Answered::Now(CardState::Applied)
     );
+    assert_mark(&f, UseState::Used);
+    f.store
+        .write(|tx| restored_use::seed_unused_for_test(tx, RESTORED_OWNER))
+        .unwrap();
     assert_eq!(
         f.hosts.answer_decision(&path, &answer, 102).unwrap().0,
         Answered::AlreadyAnswered(CardState::Applied)
     );
+    assert_mark(&f, UseState::Unused);
     assert_eq!(f.state().calls[&0].resolutions.len(), 1);
     assert!(
         f.state().calls[&0]
@@ -123,6 +159,7 @@ fn live_resolution_syncs_exact_attempt_once_and_replays_observed_usage() {
     )
     .unwrap();
     assert!(recovered.decisions_due(104).unwrap().is_empty());
+    assert_mark(&f, UseState::Unused);
     let state = recovered
         .registry()
         .get(&f.live.run_id)
@@ -134,6 +171,7 @@ fn live_resolution_syncs_exact_attempt_once_and_replays_observed_usage() {
     assert_eq!(state.calls[&0].arrival, f.state().calls[&0].arrival);
 
     let f = Fixture::new();
+    restored_owner(&f);
     unknown(&f);
     f.hosts
         .resolve(
@@ -145,6 +183,7 @@ fn live_resolution_syncs_exact_attempt_once_and_replays_observed_usage() {
             100,
         )
         .unwrap();
+    assert_mark(&f, UseState::Used);
     let arrival = f.state().calls[&0].arrival.clone().unwrap();
     assert_eq!(
         arrival.usage,
@@ -248,6 +287,7 @@ fn decisions_due_revalidates_registry_generation_after_its_sqlite_transaction() 
 #[test]
 fn recovered_durable_resolution_finishes_an_open_card_without_reasking() {
     let f = Fixture::new();
+    restored_owner(&f);
     unknown(&f);
     let card = f.hosts.decisions_due(100).unwrap().remove(0);
     f.run()
@@ -279,7 +319,9 @@ fn recovered_durable_resolution_finishes_an_open_card_without_reasking() {
         f.clock.clone(),
     )
     .unwrap();
+    assert_mark(&f, UseState::Unused);
     assert!(recovered.decisions_due(101).unwrap().is_empty());
+    assert_mark(&f, UseState::Used);
     let cards = f.store.read(decisions::all).unwrap();
     assert_eq!(cards[0].seq, card.seq);
     assert_eq!(cards[0].state, CardState::Applied);
@@ -288,6 +330,7 @@ fn recovered_durable_resolution_finishes_an_open_card_without_reasking() {
 #[test]
 fn cancel_card_commits_with_terminal_history_and_recovers_before_attach() {
     let f = Fixture::new();
+    restored_owner(&f);
     unknown(&f);
     f.hosts
         .configure_decisions(Arc::new(Effects), Arc::new(Effects))
@@ -298,6 +341,7 @@ fn cancel_card_commits_with_terminal_history_and_recovers_before_attach() {
         f.hosts.answer_decision(&path, &answer, 101).unwrap().0,
         Answered::Now(CardState::Applied)
     );
+    assert_mark(&f, UseState::Used);
     assert_eq!(
         f.store
             .read(|c| sql::history(c, &f.live.run_id))
@@ -313,6 +357,7 @@ fn cancel_card_commits_with_terminal_history_and_recovers_before_attach() {
     );
 
     let f = Fixture::new();
+    restored_owner(&f);
     unknown(&f);
     f.hosts.decisions_due(100).unwrap();
     f.run()
@@ -344,9 +389,11 @@ fn cancel_card_commits_with_terminal_history_and_recovers_before_attach() {
         f.clock.clone(),
     )
     .unwrap();
+    assert_mark(&f, UseState::Unused);
     recovered
         .configure_decisions(Arc::new(Effects), Arc::new(Effects))
         .unwrap();
+    assert_mark(&f, UseState::Used);
     assert!(recovered.registry().get(&f.live.run_id).is_none());
     assert_eq!(
         f.store.read(decisions::all).unwrap()[0].state,
@@ -572,6 +619,7 @@ fn competing_effective_answers_have_one_exact_attempt_winner() {
 #[test]
 fn an_old_card_cannot_resolve_a_new_unknown_attempt() {
     let f = Fixture::new();
+    restored_owner(&f);
     unknown(&f);
     let card = f.hosts.decisions_due(100).unwrap().remove(0);
     f.hosts
@@ -583,6 +631,9 @@ fn an_old_card_cannot_resolve_a_new_unknown_attempt() {
             None,
             101,
         )
+        .unwrap();
+    f.store
+        .write(|tx| restored_use::seed_unused_for_test(tx, RESTORED_OWNER))
         .unwrap();
     f.run()
         .enter()
@@ -615,6 +666,7 @@ fn an_old_card_cannot_resolve_a_new_unknown_attempt() {
             .is_err()
     );
     assert_eq!(f.log.records.lock().unwrap().len(), before);
+    assert_mark(&f, UseState::Unused);
     let new_card = f.hosts.decisions_due(103).unwrap().remove(0);
     assert_eq!(new_card.instance, 2);
     assert!(f.state().calls[&0].unknown.is_some());
@@ -687,8 +739,10 @@ fn every_answer_to_a_closed_runs_card_settles_its_call() {
         ),
     ] {
         let f = Fixture::new();
+        restored_owner(&f);
         accepted_unknown(&f);
         f.close();
+        assert_mark(&f, UseState::Unused);
         assert_eq!(f.obligation().state, ObligationState::Unknown);
         let card = f.hosts.decisions_due(100).unwrap().remove(0);
         let (path, answer) = raised(&f, &card, choice);
@@ -697,6 +751,7 @@ fn every_answer_to_a_closed_runs_card_settles_its_call() {
             Answered::Now(card_state),
             "{choice}"
         );
+        assert_mark(&f, UseState::Used);
         let row = f.obligation();
         assert_eq!(
             (row.state, row.receipt),
@@ -724,6 +779,7 @@ fn every_answer_to_a_closed_runs_card_settles_its_call() {
 #[test]
 fn an_expired_closed_card_keeps_its_call_unknown() {
     let f = Fixture::new();
+    restored_owner(&f);
     accepted_unknown(&f);
     f.close();
     let card = f.hosts.decisions_due(100).unwrap().remove(0);
@@ -734,6 +790,7 @@ fn an_expired_closed_card_keeps_its_call_unknown() {
         Answered::Now(CardState::Expired)
     );
     assert_eq!(f.obligation().state, ObligationState::Unknown);
+    assert_mark(&f, UseState::Unused);
 }
 
 /// Older builds closed a timed-out call as `open` with nothing able to
@@ -889,6 +946,7 @@ fn an_answer_and_the_undecided_end_have_one_winner() {
 fn a_recorded_undecided_end_waits_for_the_engine_but_an_operators_cancel_does_not() {
     for (elicitation_id, undecided) in [("decision-id", true), ("", false)] {
         let f = Fixture::new();
+        restored_owner(&f);
         expired(&f);
         f.clock.set(100 + DAY);
         f.run()
@@ -932,6 +990,14 @@ fn a_recorded_undecided_end_waits_for_the_engine_but_an_operators_cancel_does_no
         if undecided {
             assert!(recovered.end_undecided(&f.live.run_id, false).unwrap());
         }
+        assert_mark(
+            &f,
+            if undecided {
+                UseState::Unused
+            } else {
+                UseState::Used
+            },
+        );
         assert_eq!(error_kind(&f).as_deref(), undecided.then_some("undecided"));
         let actions: Vec<(String, String)> = f
             .store
