@@ -4,6 +4,8 @@ mod cause_samples;
 mod common;
 #[path = "flow_causes/phone.rs"]
 mod flow_causes;
+#[path = "flow_causes/replacement.rs"]
+mod replacement_causes;
 
 use basal_host::{CardDecision, transport::WireError};
 use basal_module::caller::Caller;

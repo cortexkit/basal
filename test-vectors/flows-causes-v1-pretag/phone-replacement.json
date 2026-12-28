@@ -1,0 +1,165 @@
+{
+  "as_of_ms": 1777593600000,
+  "flows": [
+    {
+      "allowed_actions": [
+        "resume",
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": {
+        "by": "operator",
+        "reason": "paused"
+      },
+      "flow_id": "fresh-arrival",
+      "last_run": null,
+      "owner": "agent_phone_owner",
+      "purpose": "A test flow.",
+      "state": "disabled",
+      "title": "Synthetic flow",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    },
+    {
+      "allowed_actions": [
+        "resume",
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": {
+        "by": "operator",
+        "causes": [
+          {
+            "code": "computer_replaced",
+            "group": "settings"
+          }
+        ],
+        "reason": "This automation paused because this computer was replaced."
+      },
+      "flow_id": "normal",
+      "last_run": null,
+      "owner": "agent_phone_owner",
+      "purpose": "A test flow.",
+      "state": "disabled",
+      "title": "Synthetic flow",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    },
+    {
+      "allowed_actions": [
+        "resume",
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": {
+        "by": "operator",
+        "causes": [
+          {
+            "code": "computer_replaced",
+            "group": "settings"
+          }
+        ],
+        "reason": "This automation paused because this computer was replaced."
+      },
+      "flow_id": "ownerless",
+      "last_run": null,
+      "owner": null,
+      "purpose": "A test flow.",
+      "state": "disabled",
+      "title": "Synthetic flow",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    },
+    {
+      "allowed_actions": [
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": {
+        "by": "move",
+        "causes": [
+          {
+            "code": "move_not_checked",
+            "group": "wait"
+          }
+        ],
+        "code": "not_checked",
+        "reason": "It came along when its Fonso moved here and doesn't run yet, because Automations hasn't looked at it yet. Look again in a moment."
+      },
+      "flow_id": "pending-move",
+      "last_run": null,
+      "owner": "agent_phone_owner",
+      "purpose": "A test flow.",
+      "state": "disabled",
+      "title": "Synthetic flow",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    },
+    {
+      "allowed_actions": [
+        "resume",
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": {
+        "by": "operator",
+        "reason": "Leave paused for now"
+      },
+      "flow_id": "person-paused",
+      "last_run": null,
+      "owner": "agent_phone_owner",
+      "purpose": "A test flow.",
+      "state": "disabled",
+      "title": "Synthetic flow",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    }
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
+}

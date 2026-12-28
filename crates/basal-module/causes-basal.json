@@ -51,6 +51,12 @@
       ]
     },
     {
+      "code": "computer_replaced",
+      "group": "settings",
+      "about": "This automation paused because this computer was replaced.",
+      "values": []
+    },
+    {
       "code": "event_reader_retrying",
       "group": "wait",
       "about": "Automations is trying to receive events again. Some automations may start late.",

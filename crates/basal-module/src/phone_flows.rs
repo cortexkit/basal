@@ -1091,7 +1091,7 @@ fn entries(
              AND (?1 IS NOT NULL OR NOT {gone})
           ORDER BY {gone}, CASE WHEN {gone} THEN {GONE_AT} END DESC,
                    CASE WHEN {gone} THEN f.flow_id END DESC, f.flow_id"))?;
-    let rows = statement.query_map(rusqlite::params![flows, basal_core::cards::WAITING_ON_KEYS, now, CORE_MODULE], |r| {
+    let rows = statement.query_and_then(rusqlite::params![flows, basal_core::cards::WAITING_ON_KEYS, now, CORE_MODULE], |r| {
         let flow_id: String = r.get(0)?;
         let approved: Option<u32> = r.get(1)?;
         let state: String = r.get(2)?;
@@ -1108,22 +1108,26 @@ fn entries(
         let state = if removed { "removed" } else if approved.is_none() { "pending_approval" } else if state == "disabled" { "disabled" } else if reconcile { "needs_reconcile" } else { "enabled" };
         let package: Option<String> = r.get(10)?;
         let move_stop = disabled_by.as_deref() == Some(basal_core::agent_move::MOVE_ACTOR);
+        let disabled = if let Some(by) = disabled_by {
+            let replacement = basal_core::flow_actions::replacement_pause(c, &flow_id, &by, disabled_reason.as_deref())?;
+            let mut disabled = json!({
+                "by":disabled_kind(&by),
+                "reason":super::disabled_reason(&by, disabled_reason.as_deref(), waits.map(Reason::sentence_to_person), replacement),
+            });
+            // For an app that says it in its own words.
+            if let (Some(moved), true) = (moved, move_stop) {
+                disabled["code"] = json!(moved.code);
+            }
+            if !removed {
+                flow_causes::disabled(&mut disabled, &by, disabled_reason.as_deref(), moved, replacement);
+            }
+            disabled
+        } else {
+            Value::Null
+        };
         let mut value = json!({
             "flow_id":flow_id,"owner":owner,"version":r.get::<_,Option<u32>>(9)?,"state":state,
-            "disabled":disabled_by.map(|by| {
-                let mut disabled = json!({
-                    "by":disabled_kind(&by),
-                    "reason":super::disabled_reason(&by, disabled_reason.clone(), waits.map(Reason::sentence_to_person)),
-                });
-                // For an app that says it in its own words.
-                if let (Some(moved), true) = (moved, by == basal_core::agent_move::MOVE_ACTOR) {
-                    disabled["code"] = json!(moved.code);
-                }
-                if !removed {
-                    flow_causes::disabled(&mut disabled, &by, disabled_reason.as_deref(), moved);
-                }
-                disabled
-            }),
+            "disabled":disabled,
             "audience":null,"last_run":null,
         });
         let projected = r.get::<_, bool>(38)?;
@@ -1201,7 +1205,7 @@ fn entries(
             None
         };
         Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?,r.get::<_,Option<String>>("bound_params")?))
-    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    })?.collect::<basal_core::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
     let mut family_titles = BTreeMap::new();

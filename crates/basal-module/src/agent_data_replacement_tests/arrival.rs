@@ -190,6 +190,18 @@ fn a_fresh_import_at_the_same_clock_time_replaces_concealed_and_donor_stops() {
         ["enabled", "disabled"]
     );
     assert_eq!(receiver.sql("SELECT disabled_by||':'||disabled_reason||':'||disabled_at FROM flows WHERE flow_id='f-beta'"), ["operator:incoming:leave it off:7"]);
+    let detail = receiver
+        .module
+        .handle(
+            &Caller::Operator,
+            "flow.details",
+            json!({"flow_id": "f-beta"}),
+        )
+        .unwrap();
+    assert_eq!(
+        detail["disabled"],
+        json!({"by": "operator", "reason": "leave it off"})
+    );
     assert_eq!(
         receiver.sql("SELECT state FROM schedules ORDER BY flow_id"),
         ["active", "disabled"]

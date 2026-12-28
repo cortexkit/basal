@@ -2,6 +2,7 @@
 
 use basal_core::RunState;
 use basal_core::agent_move::{MOVE_ACTOR, waiting};
+use basal_core::flow_actions::ReplacementPause;
 use basal_core::install::{RUNTIME_ACTOR, basal_disable};
 use basal_host::DisabledReason;
 use cortexkit_causes::{Cause, Causes, Group, MAX_MODULE_CHARS, Started, Value as CauseValue};
@@ -17,6 +18,7 @@ pub(crate) enum Fact {
     AgentRetired,
     ApprovalDeclined,
     ApprovalExpired,
+    ComputerReplaced,
     ChangeUnknown,
     NeedsReconcile,
     NotFound,
@@ -52,6 +54,7 @@ impl Fact {
             AgentRetired => ("agent_retired", Group::NOT_FOUND),
             ApprovalDeclined => ("approval_declined", Group::PERMISSION),
             ApprovalExpired => ("approval_expired", Group::WAIT),
+            ComputerReplaced => ("computer_replaced", Group::SETTINGS),
             ChangeUnknown => ("flow_change_unknown", Group::OTHER),
             NeedsReconcile => ("flow_needs_reconcile", Group::OTHER),
             NotFound => ("flow_not_found", Group::NOT_FOUND),
@@ -154,7 +157,11 @@ pub(crate) fn disabled(
     actor: &str,
     code: Option<&str>,
     moved: Option<&waiting::Reason>,
+    replacement: ReplacementPause,
 ) {
+    if let ReplacementPause::ComputerReplaced = replacement {
+        return self::row(row, Fact::ComputerReplaced);
+    }
     // The actor distinguishes stored codes from a person's free-text reason.
     let fact = match (actor, code) {
         (MOVE_ACTOR, _) => return on_row(row, move_cause(moved)),
