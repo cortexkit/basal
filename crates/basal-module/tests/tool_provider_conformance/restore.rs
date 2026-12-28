@@ -296,11 +296,26 @@ async fn real_starts_quarantine_the_backup_and_only_unmarked_start_recovers() {
             if held {
                 assert_ne!(id, original_id);
                 assert_eq!(&id, held_id.get_or_insert_with(|| id.clone()));
-                bounded("the event reader requesting a test credential", async {
-                    while probe.transport_calls.lock().unwrap().is_empty() {
-                        tokio::task::yield_now().await;
-                    }
-                })
+                // A held store follows the local Catalog but must not replay
+                // a copied request. Wait for both independent startup reads.
+                bounded(
+                    "the event reader and Catalog requesting their inputs",
+                    async {
+                        loop {
+                            {
+                                let calls = probe.transport_calls.lock().unwrap();
+                                if calls.iter().any(|(_, op, _)| op == "ckbus.credential")
+                                    && calls
+                                        .iter()
+                                        .any(|(_, op, _)| op == "catalog.install_generation")
+                                {
+                                    break;
+                                }
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    },
+                )
                 .await;
             } else {
                 assert_eq!(id, original_id);
@@ -334,15 +349,13 @@ async fn real_starts_quarantine_the_backup_and_only_unmarked_start_recovers() {
                 );
                 assert_eq!(probe.host.total_sends(), 0);
                 assert!(probe.host.install_queries().is_empty());
-                assert!(
-                    probe
-                        .transport_calls
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .all(|(module, op, _)| (module.as_str(), op.as_str())
-                            == ("ckbus", "ckbus.credential"))
-                );
+                assert!(probe.transport_calls.lock().unwrap().iter().all(
+                    |(module, op, _)| matches!(
+                        (module.as_str(), op.as_str()),
+                        ("ckbus", "ckbus.credential")
+                            | ("entorhinal", "catalog.install_generation")
+                    )
+                ));
                 assert!(!data.join("run-log").exists());
             } else {
                 assert!(data.join("run-log").is_dir());

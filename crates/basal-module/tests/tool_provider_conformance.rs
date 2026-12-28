@@ -117,6 +117,10 @@ impl Transport for MockCore {
         if (module, op) == ("ckbus", "ckbus.credential") {
             return Err(WireError::NeverSent("no connected test bus".into()));
         }
+        if (module, op) == ("entorhinal", "catalog.install_generation") {
+            assert_eq!(params, json!({}));
+            return Err(WireError::NeverSent("no connected test catalog".into()));
+        }
         if let Some(reply) = basal_module::unconfigured::no_waiting_reply(module, op, &params) {
             return Ok(reply);
         }
