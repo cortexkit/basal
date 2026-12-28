@@ -37,6 +37,8 @@ mod barriers;
 #[cfg(test)]
 mod binding_tests;
 #[cfg(test)]
+mod event_floor;
+#[cfg(test)]
 mod move_tests;
 #[cfg(test)]
 pub(crate) mod programs_tests;
