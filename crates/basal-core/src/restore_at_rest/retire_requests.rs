@@ -3,6 +3,7 @@ use rusqlite::Transaction;
 use super::binding::{self, Evidence, InitializationState};
 use crate::{CoreError, clock};
 
+mod catalog;
 mod closed_runs;
 mod decisions;
 mod installs;
@@ -41,7 +42,8 @@ pub(super) fn retire(tx: &Transaction<'_>, binding: &binding::Binding) -> crate:
     }
     closed_runs::retire(tx, now)?;
     decisions::retire(tx, now)?;
-    installs::retire(tx, now)
+    installs::retire(tx, now)?;
+    catalog::mark_retired_attempts(tx)
 }
 
 #[cfg(test)]

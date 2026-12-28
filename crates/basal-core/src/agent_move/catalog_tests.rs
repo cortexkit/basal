@@ -22,14 +22,23 @@ fn runtime() -> TestRuntime {
 }
 
 fn roots(rt: &Runtime, generation: i64, root: Option<(u32, u32, bool)>) -> Commit {
+    roots_with_target(rt, generation, root, AGENT)
+}
+
+fn roots_with_target(
+    rt: &Runtime,
+    generation: i64,
+    root: Option<(u32, u32, bool)>,
+    target: &str,
+) -> Commit {
     let prepared = root.map(|(version, epoch, wider)| {
         let mut manifest = json!({
             "id":PACKAGE,"version":version,"state_epoch":epoch,
             "purpose":"Test agent moves.","explanation":"A scheduled flow used by an individual agent.",
-            "trigger":{"schedule":{"interval":"1h"}},"status":[AGENT]
+            "trigger":{"schedule":{"interval":"1h"}},"status":[target]
         });
         if wider {
-            manifest["facts"] = json!({"targets":[AGENT],"text":false});
+            manifest["facts"] = json!({"targets":[target],"text":false});
         }
         rt.prepare_catalog_root(Root {
             item_id: format!("item-{version}"),
@@ -1008,6 +1017,229 @@ const DECLINES: &str = "SELECT count(*) FROM outbox WHERE kind='flow_copy_change
 
 fn end_hold(rt: &Runtime) {
     rt.store().write(|tx| lift(tx, AGENT, CUT, 2000)).unwrap();
+}
+
+fn copied_catalog_attempt(
+    rt: &Runtime,
+    card: &str,
+    state: &str,
+    version_at_retirement: Option<u32>,
+) {
+    let disposition = match version_at_retirement {
+        Some(version) => format!("backup_restored:{version}"),
+        None => "backup_restored".into(),
+    };
+    // Model the rows after a backup review ends. Recovery can run at startup
+    // or when flow activity resumes after an agent move.
+    rt.store()
+        .write(|tx| {
+            let changed = tx.execute(
+                "UPDATE catalog_copy_cards SET state=?2,disposition=?3,provider=NULL,decided_at=1500,
+                   rejected_reason=CASE ?2 WHEN 'refused' THEN 'backup_restored' ELSE rejected_reason END,
+                   decided_by=CASE ?2 WHEN 'refused' THEN 'basal' ELSE decided_by END
+                 WHERE card_id=?1",
+                params![card, state, disposition],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+const PENDING_CATALOG_CARD: &str = "SELECT card_id FROM catalog_copy_cards WHERE state='pending'";
+const PENDING_CATALOG_VERSION: &str =
+    "SELECT version FROM catalog_copy_cards WHERE state='pending'";
+
+#[test]
+fn retired_catalog_attempts_wait_for_a_version_after_the_backup() {
+    for update in [false, true] {
+        for state in ["refused", "withdrawn"] {
+            let f = runtime();
+            let rt = &f.rt;
+            roots(rt, 1, Some((1, 1, false)));
+            let attempted = if update {
+                approve(rt, 1, false);
+                roots(rt, 2, Some((2, 1, true)));
+                2
+            } else {
+                pending(rt, 1);
+                1
+            };
+            let card = text(rt, PENDING_CATALOG_CARD).remove(0);
+            cut(rt, CUT);
+            let installed = attempted + 1;
+            roots(rt, i64::from(installed), Some((installed, 1, true)));
+            copied_catalog_attempt(rt, &card, state, Some(installed));
+            let attempts = count(rt, ATTEMPTS);
+            end_hold(rt);
+            rt.recover_unprepared_install_attempts().unwrap();
+            assert_eq!(count(rt, OPEN), 0, "{state}, update: {update}");
+            assert_eq!(count(rt, ATTEMPTS), attempts);
+            assert_eq!(count(rt, DECLINES), 0);
+            if update {
+                assert_eq!(count(rt, "SELECT version FROM catalog_copies"), 1);
+                assert_eq!(
+                    count(rt, "SELECT update_version IS NULL FROM catalog_copies"),
+                    1
+                );
+            }
+
+            cut(rt, BACK);
+            let next = installed + 1;
+            roots(rt, i64::from(next), Some((next, 1, true)));
+            assert_eq!(count(rt, OPEN), 0);
+            rt.store().write(|tx| lift(tx, AGENT, BACK, 3000)).unwrap();
+            rt.recover_unprepared_install_attempts().unwrap();
+            assert_eq!(count(rt, OPEN), 1);
+            assert_eq!(count(rt, ATTEMPTS), attempts + 1);
+            assert_eq!(count(rt, PENDING_CATALOG_VERSION), i64::from(next));
+        }
+    }
+}
+
+#[test]
+fn retired_catalog_update_preserves_updates_that_need_no_new_card() {
+    for covered_by_install in [false, true] {
+        let f = runtime();
+        let rt = &f.rt;
+        roots(rt, 1, Some((1, 1, false)));
+        approve(rt, 1, false);
+        roots(rt, 2, Some((2, 1, true)));
+        let card = text(rt, PENDING_CATALOG_CARD).remove(0);
+        cut(rt, CUT);
+        if covered_by_install {
+            roots_with_target(rt, 3, Some((3, 1, true)), "$self");
+        } else {
+            roots(rt, 3, Some((3, 1, false)));
+        }
+        copied_catalog_attempt(rt, &card, "refused", Some(3));
+        end_hold(rt);
+        assert_eq!(count(rt, "SELECT version FROM catalog_copies"), 3);
+        assert_eq!(count(rt, "SELECT approved_version FROM flows"), 3);
+        assert_eq!(count(rt, OPEN), 0);
+        assert_eq!(count(rt, ATTEMPTS), 2);
+        assert_eq!(
+            count(
+                rt,
+                "SELECT approved_via IS 'catalog_install' FROM catalog_copies"
+            ),
+            i64::from(covered_by_install)
+        );
+    }
+}
+
+#[test]
+fn retired_catalog_recovery_still_asks_for_an_update_after_an_approved_winner() {
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    approve(rt, 1, false);
+    cut(rt, CUT);
+    roots(rt, 2, Some((2, 1, true)));
+    assert_eq!(count(rt, OPEN), 0);
+    end_hold(rt);
+    rt.recover_unprepared_install_attempts().unwrap();
+    assert_eq!(count(rt, OPEN), 1);
+    assert_eq!(count(rt, ATTEMPTS), 2);
+    assert_eq!(count(rt, PENDING_CATALOG_VERSION), 2);
+}
+
+#[test]
+fn retired_catalog_lapsed_winner_is_quiet_at_start_until_an_uncovered_version() {
+    for state in ["stale", "withdrawn", "expired"] {
+        for covered in [None, Some(2)] {
+            let f = runtime();
+            let rt = &f.rt;
+            roots(rt, 1, Some((1, 1, false)));
+            let older = pending(rt, 1);
+            answer(rt, &filed(rt, &older, InstallChoice::Expired, true));
+            rt.recover_unprepared_install_attempts().unwrap();
+            let winner = text(rt, PENDING_CATALOG_CARD).remove(0);
+            assert_ne!(winner, older);
+            assert_eq!(count(rt, ATTEMPTS), 2);
+            filed(rt, &winner, InstallChoice::Expired, true);
+            copied_catalog_attempt(rt, &winner, state, covered);
+
+            let mut generation = 1;
+            if let Some(version) = covered {
+                generation += 1;
+                roots(rt, generation, Some((version, 1, false)));
+                rt.recover_unprepared_install_attempts().unwrap();
+                assert_eq!(count(rt, ATTEMPTS), 2, "{state}, retirement version");
+                generation += 1;
+                roots(rt, generation, Some((1, 1, false)));
+            }
+            rt.recover_unprepared_install_attempts().unwrap();
+            assert_eq!(count(rt, ATTEMPTS), 2, "{state}, attempt version");
+            assert_eq!(count(rt, OPEN), 0);
+
+            roots(rt, generation + 1, Some((3, 1, false)));
+            assert_eq!(count(rt, OPEN), 0);
+            for _ in 0..2 {
+                rt.recover_unprepared_install_attempts().unwrap();
+                assert_eq!(count(rt, ATTEMPTS), 3);
+                assert_eq!(count(rt, OPEN), 1);
+                assert_eq!(count(rt, PENDING_CATALOG_VERSION), 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn retired_catalog_declines_are_not_announced_but_prior_announcements_remain() {
+    for covered in [None, Some(1)] {
+        for announced in [false, true] {
+            let f = runtime();
+            let rt = &f.rt;
+            roots(rt, 1, Some((1, 1, false)));
+            let card = pending(rt, 1);
+            let decline = filed(rt, &card, InstallChoice::Declined, false);
+            if !announced {
+                cut(rt, CUT);
+            }
+            answer(rt, &decline);
+            assert_eq!(count(rt, DECLINES), i64::from(announced));
+            let cause = "SELECT json_array(state,rejected_reason) FROM catalog_copy_cards";
+            let cause_before = text(rt, cause);
+            assert_eq!(cause_before, [r#"["declined",null]"#]);
+            copied_catalog_attempt(rt, &card, "declined", covered);
+            if !announced {
+                end_hold(rt);
+            }
+            rt.recover_unprepared_install_attempts().unwrap();
+            assert_eq!(count(rt, DECLINES), i64::from(announced));
+            assert_eq!(text(rt, cause), cause_before);
+            assert_eq!(count(rt, OPEN), 0);
+            let reply = ensure(rt, 1).unwrap();
+            assert_eq!(
+                reply["state"],
+                if announced { "declined" } else { "pending" }
+            );
+            assert_eq!(reply["card_id"], card);
+            assert_eq!(count(rt, ATTEMPTS), 1);
+        }
+    }
+}
+
+#[test]
+fn retired_catalog_first_use_replays_the_old_ensure_and_allows_a_new_one() {
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    let old = ensure(rt, 1).unwrap();
+    copied_catalog_attempt(rt, old["card_id"].as_str().unwrap(), "refused", Some(1));
+    rt.recover_unprepared_install_attempts().unwrap();
+    assert_eq!(ensure(rt, 1).unwrap(), old);
+    assert_eq!(count(rt, ATTEMPTS), 1);
+    assert_eq!(count(rt, OPEN), 0);
+    assert_eq!(count(rt, DECLINES), 0);
+
+    let new = ensure(rt, 2).unwrap();
+    assert_eq!(new["state"], "pending");
+    assert_ne!(new["card_id"], old["card_id"]);
+    assert_eq!(ensure(rt, 2).unwrap(), new);
+    assert_eq!(count(rt, ATTEMPTS), 2);
+    assert_eq!(count(rt, OPEN), 1);
 }
 
 #[test]
