@@ -95,6 +95,18 @@ pub(super) fn seed(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn seed_moved_waits(tx: &Transaction<'_>) -> Result<()> {
+    seed_attempt(tx, InstallKind::Flow, "filed")?;
+    seed_target(tx, InstallKind::Flow, "no-card", "flow-no-card", None)?;
+    tx.execute("UPDATE flows SET disabled_by='move'", [])?;
+    tx.execute(
+        "INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
+         SELECT flow_id,?1,?2,version,code_hash,'{\"state\":\"enabled\"}',1 FROM installs",
+        params![AGENT, CUT],
+    )?;
+    Ok(())
+}
+
 fn seed_attempt(tx: &Transaction<'_>, kind: InstallKind, case: &str) -> Result<()> {
     let subject = subject(kind, case);
     let old_id = old_id(kind, case);

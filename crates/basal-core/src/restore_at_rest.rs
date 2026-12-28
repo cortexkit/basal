@@ -38,6 +38,8 @@ mod barriers;
 #[cfg(test)]
 mod binding_tests;
 #[cfg(test)]
+mod detach;
+#[cfg(test)]
 mod event_floor;
 #[cfg(test)]
 mod move_tests;

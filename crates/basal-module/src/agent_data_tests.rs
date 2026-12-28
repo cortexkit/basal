@@ -78,11 +78,14 @@ struct Computer {
     consent: MockConsent,
     catalog: MockCatalog,
     dir: std::path::PathBuf,
+    cleanup: TestDirectory,
 }
 
-impl Drop for Computer {
+struct TestDirectory(std::path::PathBuf);
+
+impl Drop for TestDirectory {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -98,6 +101,24 @@ impl Computer {
         catalog.add_named_agent(AGENT, "Moved agent");
         let consent = MockConsent::new();
         let host = MockHost::new();
+        let hosts = Hosts {
+            transport,
+            host: Arc::new(host.clone()),
+            catalog: Arc::new(catalog.clone()),
+            consent: Arc::new(consent.clone()),
+            hooks: Arc::new(NoHooks),
+        };
+        Self {
+            module: Self::start_module(&dir, door, hosts),
+            host,
+            consent,
+            catalog,
+            cleanup: TestDirectory(dir.clone()),
+            dir,
+        }
+    }
+
+    fn start_module(dir: &std::path::Path, door: &Arc<FakeDoor>, hosts: Hosts) -> Arc<Module> {
         let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
         pool.warm_spares = 0;
         let module = Module::start(
@@ -113,23 +134,39 @@ impl Computer {
                 engine: EngineConfig::default(),
                 dry_run: DryRunConfig::new(dir.join("dry")),
             },
-            Hosts {
-                transport,
-                host: Arc::new(host.clone()),
-                catalog: Arc::new(catalog.clone()),
-                consent: Arc::new(consent.clone()),
-                hooks: Arc::new(NoHooks),
-            },
+            hosts,
             Arc::new(NoWorkers),
         )
         .unwrap();
         module.agent_data.set_door(door.clone());
-        Self {
-            module: Arc::new(module),
+        Arc::new(module)
+    }
+
+    fn restart(self, door: &Arc<FakeDoor>) -> Self {
+        let Self {
+            module,
             host,
             consent,
             catalog,
             dir,
+            cleanup,
+        } = self;
+        let transport = module.flow_transport.clone();
+        drop(module);
+        let hosts = Hosts {
+            transport,
+            host: Arc::new(host.clone()),
+            catalog: Arc::new(catalog.clone()),
+            consent: Arc::new(consent.clone()),
+            hooks: Arc::new(NoHooks),
+        };
+        Self {
+            module: Self::start_module(&dir, door, hosts),
+            host,
+            consent,
+            catalog,
+            dir,
+            cleanup,
         }
     }
 

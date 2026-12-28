@@ -355,7 +355,8 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
                 c.state,c.disposition,c.rejected_reason,COALESCE(c.sending=0 AND c.send_result='filed',0),
                 EXISTS(SELECT 1 FROM install_cards n WHERE n.flow_id=p.flow_id AND n.version>p.version
                          AND n.state='pending' AND n.send_result='filed'),
-                c.retry_at IS NOT NULL,p.since
+                c.retry_at IS NOT NULL,p.since,
+                COALESCE(c.state='refused' AND c.rejected_reason='backup_restored' AND c.provider IS NULL,0)
          FROM agent_move_pending p JOIN flows f ON f.flow_id=p.flow_id
          LEFT JOIN template_instances t ON t.flow_id=p.flow_id
          LEFT JOIN install_cards c ON c.flow_id=p.flow_id AND c.version=p.version
@@ -372,6 +373,10 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
         // that waits for its card would replace this one, so one card is enough.
         let card = if package.is_some() {
             None
+        } else if r.get(18)? {
+            // A restore ended this version's card. Only an explicit install
+            // may submit it again, including where settings would approve it.
+            Some(CARD_ENDED)
         } else if r.get(15)? {
             Some(WAITS_FOR_CARD)
         } else {
