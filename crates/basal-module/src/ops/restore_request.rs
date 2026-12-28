@@ -1,0 +1,181 @@
+//! Operator requests for the pending review or the last saved answer.
+
+use super::{Caller, OpError, invalid_params, phone_flows};
+use serde::Deserialize;
+
+#[derive(Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Choice {
+    SwitchBackOn,
+    KeepAllOff,
+}
+
+#[derive(Deserialize, PartialEq, Eq, Debug)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Request {
+    Status {},
+    Run {
+        run: String,
+    },
+    Page {
+        run: String,
+        review_id: String,
+        offset: usize,
+    },
+    Submit {
+        run: String,
+        review_id: String,
+        choice: Choice,
+    },
+}
+
+impl Request {
+    /// Decode from the original frame. The generic management decoder stores
+    /// params as a JSON value, which loses duplicate keys such as two choices.
+    pub(crate) fn parse(
+        caller: &Caller,
+        request: &crate::serve::WireRequest,
+        body: &[u8],
+    ) -> Result<Self, OpError> {
+        #[derive(Deserialize)]
+        struct Frame {
+            method: String,
+            params: Request,
+        }
+        let invalid = || invalid_params("Invalid restore review request.");
+        phone_flows::operator(caller, &request.method)?;
+        if !request.params.is_object() {
+            return Err(invalid());
+        }
+        let Frame { method, params } = serde_json::from_slice(body).map_err(|_| invalid())?;
+        let valid = match &params {
+            Self::Status {} => method == "flow.restore_status",
+            Self::Run { run } => method == "flow.restore_status" && !run.is_empty(),
+            Self::Page { run, review_id, .. } => {
+                method == "flow.restore_status" && !run.is_empty() && !review_id.is_empty()
+            }
+            Self::Submit { run, review_id, .. } => {
+                method == "flow.restore_resume"
+                    && request.params["choice"].is_string()
+                    && !run.is_empty()
+                    && !review_id.is_empty()
+            }
+        };
+        (valid && method == request.method)
+            .then_some(params)
+            .ok_or_else(invalid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATUS: &str = "flow.restore_status";
+    const SUBMIT: &str = "flow.restore_resume";
+    const YES: &str = r#"{"run":"r","review_id":"v","choice":"switch_back_on"}"#;
+    const NO: &str = r#"{"run":"r","review_id":"v","choice":"keep_all_off"}"#;
+    const PAGE: &str = r#"{"run":"r","review_id":"v","offset":0}"#;
+
+    fn parse(caller: &Caller, method: &str, params: &str) -> Result<Request, OpError> {
+        let body = format!(r#"{{"method":"{method}","params":{params}}}"#);
+        Request::parse(
+            caller,
+            &serde_json::from_str(&body).unwrap(),
+            body.as_bytes(),
+        )
+    }
+
+    #[test]
+    fn accepts_the_two_explicit_choices_and_three_status_reads() {
+        for caller in [Caller::Operator, Caller::OperatorApp] {
+            assert_eq!(parse(&caller, STATUS, "{}"), Ok(Request::Status {}));
+            assert_eq!(
+                parse(&caller, STATUS, r#"{"run":"r"}"#),
+                Ok(Request::Run { run: "r".into() })
+            );
+            assert_eq!(
+                parse(&caller, STATUS, PAGE),
+                Ok(Request::Page {
+                    run: "r".into(),
+                    review_id: "v".into(),
+                    offset: 0
+                })
+            );
+            for (p, choice) in [(YES, Choice::SwitchBackOn), (NO, Choice::KeepAllOff)] {
+                assert_eq!(
+                    parse(&caller, SUBMIT, p),
+                    Ok(Request::Submit {
+                        run: "r".into(),
+                        review_id: "v".into(),
+                        choice
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_other_callers_before_interpreting_their_choice() {
+        for caller in [
+            Caller::Core,
+            Caller::Local,
+            Caller::Other("unknown".into()),
+            Caller::Module {
+                module_id: "example".into(),
+            },
+            Caller::Agent {
+                agent_id: "agent_a".into(),
+                scope_ref: "head".into(),
+                scope_kind: subc_protocol::scope::ScopeKind::Head,
+            },
+        ] {
+            for (method, p) in [(STATUS, PAGE), (SUBMIT, YES), (SUBMIT, "null")] {
+                assert_eq!(
+                    parse(&caller, method, p).unwrap_err(),
+                    phone_flows::operator(&caller, method).unwrap_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_cannot_submit_and_a_submission_has_no_default() {
+        for (method, p) in [
+            (STATUS, YES),
+            (STATUS, NO),
+            (SUBMIT, PAGE),
+            (SUBMIT, "{}"),
+            (STATUS, r#"{"run":"r","review_id":"v","offset":-1}"#),
+            (
+                SUBMIT,
+                r#"{"run":"r","review_id":"v","choice":"switch_back_on","choice":"keep_all_off"}"#,
+            ),
+            (
+                SUBMIT,
+                r#"{"run":"r","run":"s","review_id":"v","choice":"switch_back_on"}"#,
+            ),
+            (
+                SUBMIT,
+                r#"{"run":"r","review_id":"v","choice":"switch_back_on","ids":["copy"]}"#,
+            ),
+            (SUBMIT, r#"{"run":"r","review_id":"v","choice":null}"#),
+            (
+                SUBMIT,
+                r#"{"run":"r","review_id":"v","choice":{"switch_back_on":null}}"#,
+            ),
+            (
+                SUBMIT,
+                r#"{"run":"r","review_id":"","choice":"keep_all_off"}"#,
+            ),
+            (SUBMIT, r#"["r","v","switch_back_on"]"#),
+            (STATUS, r#"{"run":""}"#),
+            (STATUS, "[]"),
+        ] {
+            assert_eq!(
+                parse(&Caller::Operator, method, p).unwrap_err(),
+                invalid_params("Invalid restore review request.")
+            );
+        }
+    }
+}

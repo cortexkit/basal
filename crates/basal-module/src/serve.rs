@@ -931,7 +931,7 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
 pub(crate) struct WireRequest {
     pub(crate) method: String,
     #[serde(default)]
-    params: Value,
+    pub(crate) params: Value,
 }
 
 /// Whether a route's stamp admits it to `agent-data`: Entorhinal's own

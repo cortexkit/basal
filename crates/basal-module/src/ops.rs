@@ -91,6 +91,8 @@ mod copy_display;
 pub(crate) mod moved_flows;
 #[path = "phone_flows.rs"]
 mod phone_flows;
+#[cfg(test)]
+pub(crate) mod restore_request;
 
 #[derive(Default)]
 pub(crate) struct FlowListText {
