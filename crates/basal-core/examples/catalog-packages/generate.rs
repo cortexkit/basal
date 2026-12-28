@@ -81,14 +81,20 @@ pub fn root() -> PathBuf {
 #[cfg_attr(test, allow(dead_code))]
 pub fn revision(root: &Path) -> Result<String> {
     Ok(
-        String::from_utf8(git(root, &["rev-parse", "--verify", "HEAD"])?)?
+        String::from_utf8(git(git_command(root), &["rev-parse", "--verify", "HEAD"])?)?
             .trim_end()
             .to_owned(),
     )
 }
 
-fn git(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let output = Command::new("git").current_dir(root).args(args).output()?;
+fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(root);
+    command
+}
+
+fn git(mut command: Command, args: &[&str]) -> io::Result<Vec<u8>> {
+    let output = command.args(args).output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "git {}: {}",
@@ -239,25 +245,30 @@ pub fn generate(
     out: &Path,
     version: Option<VersionOverride<'_>>,
 ) -> Result<()> {
+    generate_with_git(revision, out, version, || git_command(root))
+}
+
+pub(crate) fn generate_with_git(
+    revision: &str,
+    out: &Path,
+    version: Option<VersionOverride<'_>>,
+    command: impl Fn() -> Command,
+) -> Result<()> {
     // Read everything from the same commit the source URL names, even in a dirty checkout.
-    let page = String::from_utf8(git(root, &["show", &format!("{revision}:{PAGE}")])?)?;
+    let git = |args: &[&str]| git(command(), args);
+    let page = String::from_utf8(git(&["show", &format!("{revision}:{PAGE}")])?)?;
     generate_with_reader(
         revision,
         out,
         &page,
         version,
-        |flow_name, file| {
-            git(
-                root,
-                &["show", &format!("{revision}:templates/{flow_name}/{file}")],
-            )
-        },
+        |flow_name, file| git(&["show", &format!("{revision}:templates/{flow_name}/{file}")]),
         |flow_name| {
             let path = format!("templates/{flow_name}/{CHANGELOG}");
-            if git(root, &["ls-tree", "--name-only", revision, "--", &path])?.is_empty() {
+            if git(&["ls-tree", "--name-only", revision, "--", &path])?.is_empty() {
                 return Ok(None);
             }
-            git(root, &["cat-file", "blob", &format!("{revision}:{path}")]).map(Some)
+            git(&["cat-file", "blob", &format!("{revision}:{path}")]).map(Some)
         },
     )
 }
