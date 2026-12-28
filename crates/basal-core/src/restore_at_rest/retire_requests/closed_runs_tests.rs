@@ -56,7 +56,7 @@ fn detail(position: u64, class: StoredClass, accepted: Option<&str>) -> Value {
     })
 }
 
-fn seed(tx: &Transaction<'_>) -> crate::Result<()> {
+pub(super) fn seed(tx: &Transaction<'_>) -> crate::Result<()> {
     for (id, live) in [
         ("closed", false),
         ("historical", true),

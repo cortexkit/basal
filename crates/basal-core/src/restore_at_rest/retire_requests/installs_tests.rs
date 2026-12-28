@@ -18,6 +18,7 @@ use crate::{
     cards::{self, Filing},
 };
 
+mod combined;
 mod fixtures;
 use fixtures::{AGENT, ATTEMPT, CUT, KINDS, PROVIDER, VERSION, answer, old_id, seed, subject};
 
