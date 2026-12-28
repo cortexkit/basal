@@ -9,9 +9,9 @@ fn no_waiting() -> Arc<dyn Transport> {
     Arc::new(crate::unconfigured::NoWaitingTransport)
 }
 
-fn simulate_post_retirement_release(dir: &Path, this_computer: bool) {
+fn restore_and_keep_off(dir: &Path, this_computer: bool) {
+    use basal_core::restore_at_rest::{FinishDecision, FinishOutcome, ReleaseChoice, review};
     use basal_core::{RestoreHold, Store, restore_at_rest};
-    use rusqlite::params;
 
     let path = dir.join("store.db");
     // The staged backup includes the SQLite store, not the serving run log.
@@ -31,44 +31,33 @@ fn simulate_post_retirement_release(dir: &Path, this_computer: bool) {
 
     let held = Store::open_serving(&path, Durability::throwaway()).unwrap();
     assert!(matches!(held.restore_hold(), RestoreHold::Held(_)));
-    held.write(|tx| {
-        assert_eq!(restored_use::read(tx, AGENT)?, Some(restored_use::State::Unused));
-        // Test boundary: model the released rows after copied work has been
-        // retired. This does not run retirement, release, or apply a review choice.
-        // Keep the disabled flow state and per-owner use records from restore preparation.
-        tx.execute_batch(
-            "UPDATE obligations SET state='settled',receipt_unknown=1,settled_at=999999 WHERE state='unknown';
-             UPDATE decision_cards SET state='stale',answered_at=999999 WHERE state='open';
-             UPDATE install_cards SET state='refused',decided_by='basal',decided_at=999999 WHERE state='pending';",
-        )?;
-
-        // Serving startup also validates the release record's store binding.
-        let key = "restore.program_exclusions";
-        let text: String = tx.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))?;
-        let mut record: Value = serde_json::from_str(&text).unwrap();
-        let store_id = held.store_id();
-        assert_eq!(record["disposition"]["identity"]["store_id"], store_id);
-        #[derive(serde::Serialize)]
-        struct Released<'a> {
-            state: &'static str,
-            store_id: &'a str,
-            result: Value,
+    assert_eq!(
+        held.read(|conn| restored_use::read(conn, AGENT)).unwrap(),
+        Some(restored_use::State::Unused)
+    );
+    let snapshot = review::read_store(&held).unwrap().unwrap();
+    assert!(snapshot.held_count() > 0);
+    // Keep all off does not depend on a successful permission or residence check.
+    let findings = snapshot.gather(no_waiting().as_ref(), std::time::Instant::now(), |_| {
+        review::Checks {
+            facts_digest: [0; 32],
+            permission: review::Permission::Unavailable,
+            replacement: review::Replacement::Unavailable,
         }
-        let disposition = Released { state: "released", store_id, result: json!({"state":"no_review_needed"}) };
-        let body = serde_json::to_string(&(
-            &record["version"], &record["run_id"], &disposition,
-            &record["restored_programs_count"], &record["restored_programs_digest"],
-            &record["codemode_late_results"],
-        )).unwrap();
-        let mut checksum = blake3::Hasher::new();
-        checksum.update(b"basal.restore.program_exclusions.v1\0");
-        checksum.update(body.as_bytes());
-        record["disposition"] = json!(disposition);
-        record["checksum"] = json!(checksum.finalize().to_hex().to_string());
-        tx.execute("UPDATE meta SET value=?1 WHERE key=?2", params![record.to_string(), key])?;
-        assert_eq!(tx.execute("DELETE FROM meta WHERE key IN ('restore.at_rest','restore.local_initialization')", [])?, 2);
-        Ok(())
-    }).unwrap();
+    });
+    let review::Join::Review(page) = snapshot.join(&findings).unwrap() else {
+        panic!("expected a current review");
+    };
+    let decision = FinishDecision::Reviewed {
+        review_id: page.review_id(),
+        choice: ReleaseChoice::KeepAllOff,
+        findings: &findings,
+    };
+    assert!(matches!(
+        restore_at_rest::finish(&held, snapshot.run_id(), decision).unwrap(),
+        FinishOutcome::Recorded { receipt: Some(receipt) } if receipt["choice"] == "keep_all_off"
+    ));
+    assert!(matches!(held.restore_hold(), RestoreHold::Held(_)));
 }
 
 const INSTALL_CARD: &str = "INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,created_at)
@@ -95,7 +84,7 @@ fn restored(door: &Arc<FakeDoor>, transport: Arc<dyn Transport>, historical: boo
         computer.exec(SNAPSHOT);
     }
     let computer = computer.restart_with(door, true, None, |dir| {
-        simulate_post_retirement_release(dir, historical);
+        restore_and_keep_off(dir, historical);
     });
     assert!(matches!(
         computer.module.rt.store().restore_hold(),
@@ -109,9 +98,17 @@ fn restored(door: &Arc<FakeDoor>, transport: Arc<dyn Transport>, historical: boo
     if historical {
         assert_eq!(computer.sql("SELECT state FROM install_cards"), ["refused"]);
         assert_eq!(computer.sql("SELECT state FROM decision_cards"), ["stale"]);
+        assert!(computer.sql("SELECT run_id FROM obligations").is_empty());
+        let settled = computer
+            .module
+            .rt
+            .store()
+            .read(|conn| basal_core::run_store_sql::obligation(conn, "run-a-1", 0))
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            computer.sql("SELECT state||':'||receipt_unknown FROM obligations"),
-            ["settled:1"]
+            settled.receipt,
+            Some(basal_core::run_store_sql::Receipt::Unknown)
         );
     }
     computer
@@ -253,7 +250,10 @@ fn busy_row(receiver: &Computer, expected: &str) {
     receiver.exec(match expected {
         "run_active" => LIVE_RUN,
         "reconcile_open" => "UPDATE decision_cards SET state='open',answered_at=NULL",
-        "obligation" => "UPDATE obligations SET state='unknown',receipt_unknown=0,settled_at=NULL",
+        "obligation" => {
+            "INSERT INTO obligations(run_id,position,state,audit_at,detail)
+             VALUES ('run-a-1',1,'unknown',100,'{}')"
+        }
         "approval_open" => {
             "UPDATE install_cards SET state='pending',decided_by=NULL,decided_at=NULL"
         }
