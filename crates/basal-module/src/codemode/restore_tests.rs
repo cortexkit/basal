@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use subc_protocol::{BindIdentity, Principal};
 
+#[path = "late_restore_tests.rs"]
 mod late_restore_tests;
 
 const NOW: i64 = 10_000;

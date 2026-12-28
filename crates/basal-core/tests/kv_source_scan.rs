@@ -598,11 +598,11 @@ impl Scan {
         }
         // These exact write-only statements are not readers. Do not exempt their
         // files: a SELECT added to an epoch reset or migration still needs review.
-        // Detaching a catalog copy discards its stored values in the same
-        // transaction that captures its runs; their overlays drain before the
-        // removal is acknowledged.
+        // Ordinary removal and restore share the same write-only cleanup for
+        // a detached Catalog copy. Neither path may read the stored values.
         if ((path.ends_with("basal-core/src/state_epoch.rs") && function == "reset")
-            || (path.ends_with("basal-core/src/catalog_copies.rs") && function == "detach_copy"))
+            || (path.ends_with("basal-core/src/catalog_copies.rs")
+                && function == "clear_detached_flow_work"))
             && words == ["delete", "from", "kv", "where", "flow_id", "1"]
             || (path.ends_with("basal-core/src/run_cutover/schema.rs")
                 && token.text.contains("CREATE TABLE kv (")
@@ -1454,6 +1454,28 @@ fn scan_checks_files_reachable_from_both_tests_and_production() {
         ),
     ]);
     assert_eq!(scan(&fixture.0).violations.len(), 1);
+}
+
+#[test]
+fn catalog_cleanup_allows_only_the_flow_delete_in_its_current_owner() {
+    let fixture = Fixture::new(&[(
+        "basal-core/src/catalog_copies.rs",
+        r#"fn clear_detached_flow_work() {
+            execute("DELETE FROM kv WHERE flow_id=?1");
+            query("SELECT value FROM kv WHERE flow_id=?1");
+            execute("DELETE FROM kv");
+        }
+        fn detach_copy() { execute("DELETE FROM kv WHERE flow_id=?1"); }"#,
+    )]);
+    let scan = scan(&fixture.0);
+    assert_eq!(scan.violations.len(), 3, "{scan:?}");
+    for line in [3, 4, 6] {
+        let site = format!("catalog_copies.rs:{line}: kv SQL outside");
+        assert!(
+            scan.violations.iter().any(|v| v.contains(&site)),
+            "{scan:?}"
+        );
+    }
 }
 
 #[test]

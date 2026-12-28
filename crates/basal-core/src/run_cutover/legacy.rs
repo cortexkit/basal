@@ -77,6 +77,18 @@ pub(super) fn blob32(row: &Row, key: &str) -> Result<[u8; 32]> {
 pub(super) fn json(row: &Row, key: &str) -> Result<Value> {
     serde_json::from_str(text(row, key)?).map_err(|e| corrupt(format!("{key}: {e}")))
 }
+/// When another computer replaces this one, we may need to pause automations
+/// before conversion. Recovery can still find these run IDs after conversion.
+pub(crate) fn live_ids_for_flow(c: &Connection, flow: &str) -> Result<Vec<String>> {
+    Ok(c.prepare_cached(
+        "SELECT run_id FROM runs WHERE flow_id=?1
+         AND state IN ('pending','running','suspended','needs_reconcile')
+         ORDER BY admit_seq,run_id",
+    )?
+    .query_map([flow], |r| r.get(0))?
+    .collect::<rusqlite::Result<_>>()?)
+}
+
 pub(super) fn run_ids(c: &Connection, terminal: bool) -> Result<Vec<String>> {
     let predicate = if terminal { "IN" } else { "NOT IN" };
     let query = format!(
