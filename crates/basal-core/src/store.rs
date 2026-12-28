@@ -154,6 +154,7 @@ pub struct Store {
     pub(crate) restore_preparation: Mutex<()>,
     clock: Mutex<crate::clock::Clock>,
     fresh: bool,
+    serving: bool,
     /// Set for the scratch store of a dry run.
     disposable: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -275,6 +276,7 @@ impl Store {
             restore_preparation: Mutex::new(()),
             clock: Mutex::new(crate::clock::Clock::system()),
             fresh: false,
+            serving,
             disposable: storage_namespace == DRY_RUN_OWNER_NAMESPACE,
             #[cfg(any(test, feature = "test-support"))]
             write_transactions: std::sync::atomic::AtomicU64::new(0),
@@ -358,6 +360,10 @@ impl Store {
             &*self.restore.lock().unwrap(),
             CachedRestore::Released { .. }
         )
+    }
+
+    pub(crate) fn serves_home_waits(&self) -> bool {
+        self.serving && matches!(self.restore_hold(), RestoreHold::Absent)
     }
 
     /// Binding for cards filed by this store. Held and invalid stores cannot file.

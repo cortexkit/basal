@@ -150,6 +150,13 @@ impl ProgramExclusions {
         &self.run_id
     }
 
+    pub(super) fn released_store_id(&self) -> Option<&str> {
+        match &self.disposition {
+            Disposition::Released { store_id, .. } => Some(store_id),
+            Disposition::Held { .. } => None,
+        }
+    }
+
     pub(super) fn load(conn: &Connection) -> Result<Option<Self>> {
         let Some(text) = binding::meta(conn, KEY)? else {
             return Ok(None);

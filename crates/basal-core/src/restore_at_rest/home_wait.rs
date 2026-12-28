@@ -1,5 +1,7 @@
 //! Receiver-local waits for confirmation of a restored agent's home.
 
+pub(super) mod refresh;
+
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, Transaction, params};

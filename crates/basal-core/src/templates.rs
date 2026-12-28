@@ -2872,6 +2872,10 @@ fn announced() -> String {
 }
 
 impl InstanceEnds {
+    pub(crate) fn invalidate(&self) {
+        *basal_proto::util::lock(&self.0) = None;
+    }
+
     fn known(store: &crate::Store, conn: &rusqlite::Connection) -> crate::Result<KnownEnds> {
         // SQLite's update hook is silent for the table of holds, so the holds
         // themselves are compared. There are hardly ever any.

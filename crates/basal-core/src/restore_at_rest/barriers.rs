@@ -256,7 +256,7 @@ fn config() -> Config {
     }
 }
 
-fn runtime(store: Arc<Store>, with_log: bool) -> Runtime {
+pub(super) fn runtime(store: Arc<Store>, with_log: bool) -> Runtime {
     let config = config();
     let recovered = with_log
         .then(|| Runtime::recover_hosts(store.clone(), Arc::new(NoHooks), &config).unwrap());
