@@ -961,6 +961,10 @@ impl ScopePublisher {
             let current = rt
                 .store()
                 .read(|conn| {
+                    if crate::restore_at_rest::home_wait::blocks_execution(conn, &head.source.flow)?
+                    {
+                        return Ok(false);
+                    }
                     let live = source::one(
                         conn,
                         now,

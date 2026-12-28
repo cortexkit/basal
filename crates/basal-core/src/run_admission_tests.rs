@@ -8,6 +8,9 @@ use serde_json::json;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "execution_home_wait_tests.rs"]
+mod home_wait;
+
 struct Watermark(EpochLsn);
 impl AdmissionLog for Watermark {
     fn synced_lsn(&self) -> EpochLsn {

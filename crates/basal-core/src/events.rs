@@ -422,7 +422,9 @@ pub(crate) fn offer_with(
         // A sustained flood keeps the queue full. Only then does an arrival
         // count towards the auto-disable policy: while the queue still takes
         // it, it is part of a burst that basal is working off.
-        if queued >= BACKLOG_BOUND {
+        if queued >= BACKLOG_BOUND
+            && !crate::restore_at_rest::home_wait::blocks_execution(tx, flow)?
+        {
             crate::rate::check(tx, flow, crate::rate::Kind::Run, ctx.now_ms, &ctx.rate)?;
         }
         Admission::RateLimited
@@ -433,7 +435,11 @@ pub(crate) fn offer_with(
             report.admitted += 1;
         }
         Admission::Duplicate { .. } | Admission::Tombstoned { .. } => report.duplicate += 1,
-        Admission::RateLimited | Admission::Draining | Admission::StateBusy | Admission::Frozen => {
+        Admission::RateLimited
+        | Admission::Draining
+        | Admission::StateBusy
+        | Admission::Frozen
+        | Admission::RestorePending => {
             if queued < BACKLOG_BOUND {
                 receipt(tx, flow, notice, "backlog", ctx.now_ms)?;
                 report.queued += 1;

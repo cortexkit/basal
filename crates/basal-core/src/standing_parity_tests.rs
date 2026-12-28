@@ -186,6 +186,7 @@ pub(super) enum ErrorKind {
     Invalid,
     Unavailable,
     AgentHeld,
+    RestoreHomePending,
     SlotBusy,
     Timeout,
 }
@@ -204,6 +205,7 @@ fn error_kind(error: &CoreError) -> ErrorKind {
         CoreError::Invalid(_) => ErrorKind::Invalid,
         CoreError::Unavailable(_) => ErrorKind::Unavailable,
         CoreError::AgentHeld(_) => ErrorKind::AgentHeld,
+        CoreError::RestoreHomePending => ErrorKind::RestoreHomePending,
         CoreError::SlotBusy { .. } => ErrorKind::SlotBusy,
         CoreError::Timeout { .. } => ErrorKind::Timeout,
     }

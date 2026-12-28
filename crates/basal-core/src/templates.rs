@@ -1535,6 +1535,7 @@ fn creation_refused(
             "a previous run still holds the instance's state",
         ),
         Admission::Frozen => ("frozen", "the instance is held for an agent move"),
+        Admission::RestorePending => return Err(crate::CoreError::RestoreHomePending),
     };
     refused(
         reason,

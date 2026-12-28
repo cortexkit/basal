@@ -1693,6 +1693,12 @@ impl Runtime {
                         detail: "waiting for local install gate".into(),
                         retry_in: self.gate_wait(id).unwrap_or(self.config.install_gate_retry),
                     })),
+                    Err(error @ CoreError::RestoreHomePending) => {
+                        Ok(Err(ActivationEnd::Deferred {
+                            detail: error.to_string(),
+                            retry_in: self.config.install_gate_retry,
+                        }))
+                    }
                     Ok(
                         claim @ (run_driver::Claim::Revoked { .. } | run_driver::Claim::Removed),
                     ) => {
@@ -2141,7 +2147,8 @@ impl Runtime {
     pub(crate) fn staged_startable(&self) -> Result<Vec<(String, String)>> {
         let hosts = self.shared.staged_hosts.as_ref().expect("staged runtime");
         let ids: Vec<(String,String,bool)> = self.store().read(|c| {
-            Ok(c.prepare("SELECT r.run_id,r.flow_id,f.state='enabled' FROM live_runs r JOIN flows f USING(flow_id) WHERE r.history_lost=0 AND f.removed=0 AND NOT EXISTS(SELECT 1 FROM outbox q WHERE q.kind='run.removed' AND q.delivered_at IS NULL AND CAST(json_extract(q.body,'$.run_id') AS TEXT)=r.run_id) AND (r.template_incarnation IS NULL OR EXISTS(SELECT 1 FROM template_instances t WHERE t.flow_id=r.flow_id AND t.incarnation=r.template_incarnation)) AND NOT EXISTS(SELECT 1 FROM live_runs o WHERE o.flow_id=r.flow_id AND o.admit_seq<r.admit_seq) ORDER BY r.admit_seq,r.run_id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+            let waiting = crate::restore_at_rest::home_wait::blocks_execution_sql("f.flow_id");
+            Ok(c.prepare_cached(&format!("SELECT r.run_id,r.flow_id,f.state='enabled' FROM live_runs r JOIN flows f USING(flow_id) WHERE r.history_lost=0 AND f.removed=0 AND NOT {waiting} AND NOT EXISTS(SELECT 1 FROM outbox q WHERE q.kind='run.removed' AND q.delivered_at IS NULL AND CAST(json_extract(q.body,'$.run_id') AS TEXT)=r.run_id) AND (r.template_incarnation IS NULL OR EXISTS(SELECT 1 FROM template_instances t WHERE t.flow_id=r.flow_id AND t.incarnation=r.template_incarnation)) AND NOT EXISTS(SELECT 1 FROM live_runs o WHERE o.flow_id=r.flow_id AND o.admit_seq<r.admit_seq) ORDER BY r.admit_seq,r.run_id"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
         })?;
         let now = self.config.clock.now_ms();
         let mut ready = Vec::new();

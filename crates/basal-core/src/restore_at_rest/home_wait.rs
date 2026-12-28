@@ -22,6 +22,27 @@ pub(crate) fn contains(conn: &Connection, agent: &str) -> Result<bool> {
         .query_row([key(agent)], |row| row.get(0))?)
 }
 
+/// A SQL condition on a flow id. Find the effective owner before probing its
+/// one meta key, so unrelated waits and other metadata are not visited.
+pub(crate) fn blocks_execution_sql(flow: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM meta AS home_wait WHERE home_wait.key='{PREFIX}' || (
+            SELECT COALESCE(home_flow.owner, (
+                SELECT MIN(authored.author) FROM installs AS authored
+                WHERE authored.flow_id=home_flow.flow_id
+                HAVING COUNT(DISTINCT authored.author)=1
+            )) FROM flows AS home_flow WHERE home_flow.flow_id={flow}
+        ))"
+    )
+}
+
+pub(crate) fn blocks_execution(conn: &Connection, flow: &str) -> Result<bool> {
+    let waiting = blocks_execution_sql("?1");
+    Ok(conn
+        .prepare_cached(&format!("SELECT {waiting}"))?
+        .query_row([flow], |row| row.get(0))?)
+}
+
 pub(crate) fn clear_in_tx(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     if contains(tx, agent)? {
         tx.prepare_cached("DELETE FROM meta WHERE key=?1")?

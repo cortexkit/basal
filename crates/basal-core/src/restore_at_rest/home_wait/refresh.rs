@@ -99,6 +99,9 @@ impl Runtime {
                     for wait in candidates().filter(|wait| homes.contains_key(wait.owner())) {
                         cleared += delete.execute(params![wait.key, wait.run, wait.owner()])?;
                     }
+                    if cleared != 0 {
+                        store.overview_changes().scope.mark();
+                    }
                     Ok(cleared)
                 },
                 |&cleared| {

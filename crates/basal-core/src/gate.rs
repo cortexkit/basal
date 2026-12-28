@@ -453,6 +453,11 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
             detail: "the catalog copy no longer approves the run's pinned install".into(),
         });
     }
+    if crate::restore_at_rest::home_wait::blocks_execution(conn, flow)? {
+        // Unlike a transient install check, a home wait ends on a store update,
+        // not an install-gate retry timer.
+        return Err(CoreError::RestoreHomePending);
+    }
     Ok(Gate::Open)
 }
 
