@@ -28,7 +28,7 @@ fn read_set<'a>(
         let Evidence::Held(binding) = load_binding(&tx)? else {
             panic!("expected a held binding");
         };
-        store.held_catalog_set(&tx, &binding, epoch, pins)
+        store.held_catalog_set(&tx, &binding, epoch, None, pins)
     })
 }
 
@@ -228,9 +228,13 @@ fn older_snapshot_cannot_qualify_after_confirmation_is_lost_and_replaced() {
         panic!("expected a held binding");
     };
     assert!(
-        facts(store.held_catalog_set(&tx, &binding, epoch, PINS).unwrap())
-            .values()
-            .all(|e| e.qualified)
+        facts(
+            store
+                .held_catalog_set(&tx, &binding, epoch, None, PINS)
+                .unwrap()
+        )
+        .values()
+        .all(|e| e.qualified)
     );
 
     refresh(store, &Value::Null, false);
@@ -245,9 +249,13 @@ fn older_snapshot_cannot_qualify_after_confirmation_is_lost_and_replaced() {
             .all(|e| e.qualified)
     );
     assert!(
-        facts(store.held_catalog_set(&tx, &binding, epoch, PINS).unwrap())
-            .values()
-            .all(|e| !e.qualified)
+        facts(
+            store
+                .held_catalog_set(&tx, &binding, epoch, None, PINS)
+                .unwrap()
+        )
+        .values()
+        .all(|e| !e.qualified)
     );
 }
 
@@ -363,7 +371,7 @@ fn sqlite_failures_from_marker_or_pin_reads_fail_the_whole_set() {
                 panic!("expected a held binding");
             };
             tx.execute_batch(&format!("ALTER TABLE {table} RENAME TO inaccessible"))?;
-            f.store.held_catalog_set(tx, &binding, epoch, PINS)
+            f.store.held_catalog_set(tx, &binding, epoch, None, PINS)
         });
         assert!(
             matches!(result, Err(CoreError::Store(message)) if message.contains("no such table"))

@@ -9,7 +9,7 @@ use crate::{CoreError, Result, Store};
 
 #[cfg(test)]
 use super::super::binding::{self, Evidence};
-use super::super::{binding::Binding, serving::validate_serving};
+use super::super::{binding::Binding, catalog::Marker, serving::validate_serving};
 use super::digest;
 
 mod catalog;
@@ -118,7 +118,7 @@ pub(crate) fn read(
     let Evidence::Held(binding) = binding::load_binding(tx)? else {
         return Ok(None);
     };
-    read_bound(store, tx, epoch, binding).map(Some)
+    read_bound(store, tx, epoch, binding, None).map(Some)
 }
 
 /// Read candidates using the binding already validated in this transaction.
@@ -127,6 +127,7 @@ pub(super) fn read_bound(
     tx: &Transaction<'_>,
     epoch: CatalogEvidenceEpoch,
     binding: Box<Binding>,
+    marker: Option<&Marker>,
 ) -> Result<Candidates> {
     validate_serving(tx, &binding)?;
     let replacement_veto = crate::replacement::veto_for_run(tx, &binding.summary.run_id)?;
@@ -150,7 +151,7 @@ pub(super) fn read_bound(
             .ok_or_else(|| CoreError::Corrupt("missing restore candidate flow".into()))?;
         rows.push(candidate(tx, flow_id, row, &times)?);
     }
-    let evidence = catalog::read(store, tx, &binding, epoch, &rows)?;
+    let evidence = catalog::read(store, tx, &binding, epoch, marker, &rows)?;
     let rows = rows
         .into_iter()
         .map(|row| {

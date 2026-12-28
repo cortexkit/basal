@@ -7,6 +7,7 @@ use rusqlite::Transaction;
 use crate::catalog_consumer::held::release::set::{
     CatalogEvidenceEpoch, CatalogPackageEvidence, CatalogSet,
 };
+use crate::restore_at_rest::catalog::Marker;
 use crate::{Result, Store};
 
 use super::{Binding, Kind, LocalCandidate};
@@ -18,6 +19,7 @@ pub(super) fn read(
     tx: &Transaction<'_>,
     binding: &Binding,
     epoch: CatalogEvidenceEpoch,
+    marker: Option<&Marker>,
     rows: &[LocalCandidate],
 ) -> Result<Packages> {
     // Read Catalog after the other local facts, so the set's final epoch
@@ -28,9 +30,11 @@ pub(super) fn read(
             .filter(|_| is_catalog(row.kind))
             .map(|package| (package, row.approved_version))
     });
-    Ok(match store.held_catalog_set(tx, binding, epoch, pins)? {
-        CatalogSet::Available(evidence) | CatalogSet::Unavailable(evidence) => evidence,
-    })
+    Ok(
+        match store.held_catalog_set(tx, binding, epoch, marker, pins)? {
+            CatalogSet::Available(evidence) | CatalogSet::Unavailable(evidence) => evidence,
+        },
+    )
 }
 
 pub(super) fn is_catalog(kind: Kind) -> bool {

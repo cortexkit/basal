@@ -6,7 +6,7 @@ use crate::packages::PackageError;
 use crate::restore_at_rest::catalog::DeniedPin;
 use crate::restore_at_rest::{FinishDecision, FinishOutcome, finish};
 
-fn commit(rt: &Runtime, id: &str, roots: Vec<Root>) -> i64 {
+pub(super) fn commit(rt: &Runtime, id: &str, roots: Vec<Root>) -> i64 {
     let expected = rt.catalog_progress().unwrap().committed;
     let prepared = roots
         .into_iter()

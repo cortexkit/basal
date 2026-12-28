@@ -229,17 +229,8 @@ pub(crate) fn end_instances(
     generation: Option<i64>,
     now: i64,
 ) -> Result<Vec<String>> {
-    let ids = tx
-        .prepare(
-            "SELECT f.flow_id FROM flows f JOIN template_instances t USING(flow_id)
-         JOIN catalog_installs i ON i.package=f.package AND i.version=t.current_version
-         WHERE f.package=?1 AND f.removed=0 AND (?2 IS NULL OR t.current_version=?2)
-           AND t.expires_at>?3 AND json_type(i.manifest,'$.params')='object' ORDER BY f.flow_id",
-        )?
-        .query_map(params![package, version, now], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut runs = Vec::new();
-    for id in ids {
+    for id in ending_instance_ids(tx, package, version, now)? {
         crate::templates::end(tx, &id, now)?;
         runs.extend(match generation {
             Some(generation) => crate::run_removal::capture_catalog(tx, &id, now, generation)?,
@@ -247,4 +238,21 @@ pub(crate) fn end_instances(
         });
     }
     Ok(runs)
+}
+
+pub(crate) fn ending_instance_ids(
+    tx: &Transaction<'_>,
+    package: &str,
+    version: Option<u32>,
+    now: i64,
+) -> Result<Vec<String>> {
+    Ok(tx
+        .prepare(
+            "SELECT f.flow_id FROM flows f JOIN template_instances t USING(flow_id)
+         JOIN catalog_installs i ON i.package=f.package AND i.version=t.current_version
+         WHERE f.package=?1 AND f.removed=0 AND (?2 IS NULL OR t.current_version=?2)
+           AND t.expires_at>?3 AND json_type(i.manifest,'$.params')='object' ORDER BY f.flow_id",
+        )?
+        .query_map(params![package, version, now], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }

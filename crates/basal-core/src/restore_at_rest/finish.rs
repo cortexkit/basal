@@ -14,12 +14,15 @@ use crate::{
 use super::{
     ReleaseChoice,
     binding::{self, Evidence, InitializationState},
+    catalog::Marker,
     detach, event_floor, moved,
     programs::{ProgramExclusions, ReleaseResult},
     queues, rearm, retire_requests,
-    review::{self, Finding, Recompute},
+    review::{self, CatalogEpoch, Finding, Recompute},
     validate_serving,
 };
+
+mod retire_catalog;
 
 /// A decision for a stored restore run.
 pub enum FinishDecision<'a> {
@@ -72,6 +75,9 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
             ));
         };
         validate_serving(tx, &binding)?;
+        let epoch = CatalogEpoch::capture(store);
+        let marker = Marker::load_held(tx, &binding)?;
+        marker.validate_negative_sets()?;
 
         let summary = &binding.summary;
         let empty = summary.held_flow_ids.is_empty();
@@ -85,7 +91,8 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
                 choice,
                 findings,
             } if !empty => {
-                let Recompute::Current(review) = review::recompute(store, tx, review_id, findings)?
+                let Recompute::Current(review) =
+                    review::recompute_with_marker(tx, epoch, review_id, findings, &marker)?
                 else {
                     return Ok(FinishOutcome::Changed);
                 };
@@ -107,6 +114,7 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         retire_requests::retire(tx, &binding)?;
         moved::retire(tx)?;
         detach::finish(tx, now)?;
+        retire_catalog::apply(tx, &marker, &selected, now)?;
         queues::retire(tx, &binding)?;
         event_floor::record(tx, cutoff)?;
         rearm::apply(tx, &binding, &selected)?;

@@ -392,18 +392,25 @@ pub(crate) fn stop_revoked_version(
 ) -> crate::Result<()> {
     // Keep the copy's approved version for comparison with the next update.
     // Drop its schedule and pending fires so the successor can arm a fresh schedule.
-    let serving = tx
+    for flow in revoked_version_copies(tx, package, version)? {
+        crate::schedule::table::remove(tx, &flow)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn revoked_version_copies(
+    tx: &Transaction<'_>,
+    package: &str,
+    version: u32,
+) -> crate::Result<Vec<String>> {
+    Ok(tx
         .prepare(
             "SELECT f.flow_id FROM flows f JOIN catalog_copies c
              ON c.flow_id=f.flow_id AND c.package=f.package AND c.agent_id=f.owner
              WHERE c.package=?1 AND c.version=?2 AND f.approved_version=?2",
         )?
         .query_map(params![package, version], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for flow in serving {
-        crate::schedule::table::remove(tx, &flow)?;
-    }
-    Ok(())
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn supersede_open(tx: &Transaction<'_>, flow: &str, now: i64) -> crate::Result<()> {

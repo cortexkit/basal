@@ -43,7 +43,7 @@ fn held(store: &Store) -> Snapshot {
     read_store(store).unwrap().unwrap()
 }
 
-pub(in crate::restore_at_rest) fn cleared(snapshot: &Snapshot) -> Vec<Finding> {
+pub(crate) fn cleared(snapshot: &Snapshot) -> Vec<Finding> {
     findings_with_permission(snapshot, |_| Permission::Cleared)
 }
 

@@ -13,6 +13,7 @@ use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{RestoreHold, Store};
 
 mod candidates;
+mod finish_revocations;
 mod ordinary_denials;
 mod review;
 
@@ -47,6 +48,15 @@ fn root(name: &str, version: u32) -> Root {
         version,
         script: format!("return {version};"),
     }
+}
+
+fn template_root(name: &str, version: u32) -> Root {
+    let mut template = root(name, version);
+    let mut manifest: Value = serde_json::from_str(&template.manifest).unwrap();
+    manifest["params"] = json!({});
+    manifest["template"] = json!({"max_per_agent":10,"max_lifetime":"1d"});
+    template.manifest = manifest.to_string();
+    template
 }
 
 fn catalog_runtime() -> TestRuntime {
