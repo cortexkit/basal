@@ -16,6 +16,7 @@ mod candidates;
 mod finish_revocations;
 mod finish_withdrawals;
 mod ordinary_denials;
+mod release_coverage;
 mod review;
 
 const INPUTS: Inputs<'static> = Inputs {
