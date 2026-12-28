@@ -102,6 +102,84 @@ fn flow_held(a: &Computer, flow: &str) -> bool {
 }
 
 #[test]
+fn replacement_leaves_the_existing_archive_sealed_and_its_local_reopen_off() {
+    let door = FakeDoor::new();
+    let source = Computer::new("replacement-archived-local", &door);
+    source.seed();
+    let prepared = archive_agent(&door, &source);
+    let session = session_ref(AGENT, ARCHIVE_CUT);
+    let bytes = door.stream(&session);
+    let source = source.reopen(&door, &replacement_tests::decision());
+    let imported = restore(&source, Op::Import, ARCHIVE_CUT).unwrap();
+    assert_eq!(
+        imported["items"][0]["digest"],
+        prepared["items"][0]["digest"]
+    );
+    assert_eq!(door.stream(&session), bytes);
+    restore(&source, Op::Activate, ARCHIVE_CUT).unwrap();
+    assert!(source.sql(HOLDS).is_empty());
+    assert_eq!(
+        source.sql(FLOWS),
+        [
+            "f-alpha:disabled:operator:replacement:computer_replaced:0:1",
+            "f-beta:disabled:operator:operator:paused:0:1"
+        ]
+    );
+    assert_eq!(
+        source.sql(SCHEDULES),
+        ["f-alpha:disabled", "f-beta:disabled"]
+    );
+    assert_eq!(source.sql(KV), ["f-alpha:count:4:4"]);
+}
+
+#[test]
+fn an_archive_prepared_after_replacement_brings_only_ordinary_pauses_elsewhere() {
+    let door = FakeDoor::new();
+    let source = Computer::new("replacement-archive-source", &door);
+    let receiver = Computer::new("replacement-archive-receiver", &door);
+    let (alpha, beta) = source.seed();
+    source.exec("UPDATE flows SET disabled_by='operator:archive-author',disabled_reason='leave it off' WHERE flow_id='f-beta'");
+    let source = source.reopen(&door, &replacement_tests::decision());
+    archive_agent(&door, &source);
+    restore(&receiver, Op::Import, ARCHIVE_CUT).unwrap();
+    restore(&receiver, Op::Activate, ARCHIVE_CUT).unwrap();
+    assert!(
+        receiver
+            .sql("SELECT key FROM meta WHERE key LIKE 'replacement%'")
+            .is_empty()
+    );
+    assert_eq!(
+        receiver.sql("SELECT flow_id FROM agent_move_pending ORDER BY flow_id"),
+        ["f-alpha", "f-beta"]
+    );
+    receiver
+        .module
+        .rt
+        .approve("f-alpha", 1, &alpha, "receiver-card")
+        .unwrap();
+    receiver
+        .module
+        .rt
+        .approve("f-beta", 1, &beta, "receiver-card")
+        .unwrap();
+    assert_eq!(
+        receiver.sql(FLOWS),
+        [
+            "f-alpha:disabled:operator:operator:paused:0:1",
+            "f-beta:disabled:operator:archive-author:leave it off:0:1"
+        ]
+    );
+    assert_eq!(
+        receiver.sql("SELECT CAST(disabled_at AS TEXT) FROM flows WHERE flow_id='f-beta'"),
+        ["5"]
+    );
+    assert_eq!(
+        receiver.sql(SCHEDULES),
+        ["f-alpha:disabled", "f-beta:disabled"]
+    );
+}
+
+#[test]
 fn an_archive_release_keeps_the_flows_frozen_and_refuses_changes_as_archived() {
     let door = FakeDoor::new();
     let a = Computer::new("archive-release", &door);

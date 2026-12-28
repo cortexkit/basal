@@ -94,7 +94,7 @@ fn restored(door: &Arc<FakeDoor>, transport: Arc<dyn Transport>, historical: boo
         computer.flow(LOCAL);
         computer.exec(SNAPSHOT);
     }
-    let computer = computer.restart_with(door, true, |dir| {
+    let computer = computer.restart_with(door, true, None, |dir| {
         simulate_post_retirement_release(dir, historical);
     });
     assert!(matches!(
@@ -267,6 +267,28 @@ fn busy_reason(row: &str) -> &str {
     } else {
         row
     }
+}
+
+#[test]
+fn a_later_replacement_does_not_hide_work_since_restore() {
+    let door = FakeDoor::new();
+    source_item(&door, true, BACK, BACK);
+    let receiver = restored(&door, no_waiting(), true);
+    receiver.install_draft("f-after-restore");
+    assert_eq!(mark(&receiver), ["used"]);
+    let receiver = receiver.reopen(&door, &replacement_tests::decision());
+    assert!(flows(&receiver).iter().any(|flow| flow == LOCAL));
+    assert_eq!(
+        receiver.sql("SELECT flow_id FROM flows WHERE removed=0 AND NOT EXISTS (SELECT 1 FROM meta WHERE key='replacement_stop:' || flow_id)"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        step(&receiver, Op::Diverged).unwrap(),
+        json!({"refs":[{"state":"advanced","reason":USE_REASON}]})
+    );
+    let before = checkpoint(&receiver);
+    assert_used(step(&receiver, Op::Import).unwrap_err());
+    assert_eq!(checkpoint(&receiver), before);
 }
 
 #[test]

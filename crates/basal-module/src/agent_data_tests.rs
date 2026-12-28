@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use basal_core::replacement_decision::ReplacementDecision;
 use basal_core::{Config, Durability, InstallRequest, NoHooks};
 use basal_host::door::FakeDoor;
 use basal_host::mock::MockHost;
@@ -39,6 +40,9 @@ mod version_tests;
 
 #[path = "agent_data_waiting_tests.rs"]
 mod waiting_tests;
+
+#[path = "agent_data_replacement_tests.rs"]
+mod replacement_tests;
 
 #[path = "card_renewal_tests.rs"]
 mod card_renewal_tests;
@@ -113,6 +117,7 @@ impl Computer {
             &host,
             &catalog,
             Arc::new(consent.clone()),
+            None,
         );
         Self {
             module,
@@ -128,13 +133,19 @@ impl Computer {
 
     fn restart(self, door: &Arc<FakeDoor>) -> Self {
         let restored = self.restored;
-        self.restart_with(door, restored, |_| {})
+        self.restart_with(door, restored, None, |_| {})
+    }
+
+    fn reopen(self, door: &Arc<FakeDoor>, decision: &ReplacementDecision) -> Self {
+        let restored = self.restored;
+        self.restart_with(door, restored, Some(decision), |_| {})
     }
 
     fn restart_with(
         self,
         door: &Arc<FakeDoor>,
         restored: bool,
+        replacement: Option<&ReplacementDecision>,
         offline: impl FnOnce(&Path),
     ) -> Self {
         let Self {
@@ -156,7 +167,15 @@ impl Computer {
         } else {
             Arc::new(consent.clone())
         };
-        let module = Self::start_module(&dir, door, transport.clone(), &host, &catalog, adapter);
+        let module = Self::start_module(
+            &dir,
+            door,
+            transport.clone(),
+            &host,
+            &catalog,
+            adapter,
+            replacement,
+        );
         Self {
             module,
             host,
@@ -176,31 +195,36 @@ impl Computer {
         host: &MockHost,
         catalog: &MockCatalog,
         consent: Arc<dyn basal_host::Consent>,
+        replacement: Option<&ReplacementDecision>,
     ) -> Arc<Module> {
         let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
         pool.warm_spares = 0;
-        let module = Module::start(
-            ModuleConfig {
-                store_path: dir.join("store.db"),
-                durability: Durability::throwaway(),
-                runtime: Config {
-                    clock: basal_core::Clock::manual(1_000_000),
-                    install_gate: basal_core::InstallGate::Off,
-                    ..Config::default()
-                },
-                pool,
-                engine: EngineConfig::default(),
-                dry_run: DryRunConfig::new(dir.join("dry")),
+        let config = ModuleConfig {
+            store_path: dir.join("store.db"),
+            durability: Durability::throwaway(),
+            runtime: Config {
+                clock: basal_core::Clock::manual(1_000_000),
+                install_gate: basal_core::InstallGate::Off,
+                ..Config::default()
             },
-            Hosts {
-                transport,
-                host: Arc::new(host.clone()),
-                catalog: Arc::new(catalog.clone()),
-                consent,
-                hooks: Arc::new(NoHooks),
-            },
-            Arc::new(NoWorkers),
-        )
+            pool,
+            engine: EngineConfig::default(),
+            dry_run: DryRunConfig::new(dir.join("dry")),
+        };
+        let hosts = Hosts {
+            transport,
+            host: Arc::new(host.clone()),
+            catalog: Arc::new(catalog.clone()),
+            consent,
+            hooks: Arc::new(NoHooks),
+        };
+        let workers = Arc::new(NoWorkers);
+        let module = if let Some(decision) = replacement {
+            let prepared = Module::prepare(&config, Some(decision), hosts.hooks.clone()).unwrap();
+            Module::start_prepared(config, hosts, workers, prepared, |_, _| Ok(()))
+        } else {
+            Module::start(config, hosts, workers)
+        }
         .unwrap();
         module.agent_data.set_door(door.clone());
         Arc::new(module)
