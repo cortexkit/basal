@@ -5,6 +5,7 @@ use crate::{CoreError, clock};
 
 mod closed_runs;
 mod decisions;
+mod installs;
 
 /// Retire copied requests in the caller's store write without ending the hold.
 pub(super) fn retire(tx: &Transaction<'_>, binding: &binding::Binding) -> crate::Result<()> {
@@ -40,10 +41,12 @@ pub(super) fn retire(tx: &Transaction<'_>, binding: &binding::Binding) -> crate:
     }
     closed_runs::retire(tx, now)?;
     decisions::retire(tx, now)?;
-    Ok(())
+    installs::retire(tx, now)
 }
 
 #[cfg(test)]
 mod closed_runs_tests;
 #[cfg(test)]
 mod decisions_tests;
+#[cfg(test)]
+mod installs_tests;
