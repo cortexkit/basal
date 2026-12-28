@@ -5,7 +5,7 @@
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use basal_core::agent_move::waiting::Due;
+use basal_core::agent_move::waiting::{CARD_ENDED, Due};
 use basal_host::CardDecision;
 use basal_host::install_settings::{InstallMode, InstallSettings};
 
@@ -507,6 +507,119 @@ fn a_start_asks_about_a_flow_that_an_earlier_build_left_waiting() {
     b.module.rt.recheck_moved_flows(None, None).unwrap();
     b.module.engine.pass().unwrap();
     wait_for("the card is filed", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+}
+
+// Match the row written by core's retirement transaction. The attempt and
+// its identity stay on the card even though its provider is detached.
+fn retire_moved_card(on: &Computer) {
+    on.exec(
+        "UPDATE installs SET install_id='0123456789abcdef0123456789abcdef' WHERE flow_id='own-review';
+         UPDATE install_cards SET state='refused', decided_by='basal', decided_at=1000000,
+           rejected_reason='backup_restored', provider=NULL, request=NULL, statements=NULL,
+           statements_expires_at_ms=NULL, disposition=NULL, retry_at=NULL, retry_failures=NULL,
+           checked_at=NULL, send_result=CASE WHEN sending=1 THEN 'unknown' ELSE send_result END,
+           sending=0 WHERE flow_id='own-review' AND version=1 AND state='pending'",
+    );
+}
+
+#[test]
+fn a_retired_moved_flow_waits_for_an_explicit_install() {
+    let (door, a, b) = two("own-restored");
+    let manifest = own_manifest("own-review", on_review());
+    wrote(&a, &manifest);
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("the card was filed before backup", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+    let card_id = b.consent.cards()[0].card_id.clone();
+    let old_id = b.sql("SELECT install_id FROM install_cards");
+    retire_moved_card(&b);
+
+    let check = |on: &Computer| {
+        let waiting = on.module.rt.waiting_after_move().unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].reason.code, CARD_ENDED);
+        assert_eq!(waiting[0].due, Due::Never);
+        assert_eq!(flow_state(on, "own-review"), "disabled:move:-");
+        assert_eq!(
+            on.sql("SELECT state||':'||attempt FROM install_cards"),
+            ["refused:1"]
+        );
+        assert_eq!(on.sql("SELECT install_id FROM install_cards"), old_id);
+        assert_eq!(on.consent.raise_count(&card_id), 1);
+    };
+
+    // A previous look would ordinarily be retried, even without an engine
+    // recheck. Run a pass directly so an assertion cannot outrun the worker.
+    b.exec("UPDATE agent_move_pending SET checked_at=1,retry_at=NULL");
+    pass(&b, TEN_MINUTES);
+    check(&b);
+
+    settings(&b, InstallMode::Allow);
+    b.module.rt.recheck_moved_flows(None, None).unwrap();
+    b.module.engine.pass().unwrap();
+    pass(&b, TEN_MINUTES);
+    check(&b);
+
+    b.sample("source", "agent_data.prepare", BACK).unwrap();
+    b.sample("source-abort", "agent_data.abort", BACK).unwrap();
+    b.module.engine.pass().unwrap();
+    pass(&b, TEN_MINUTES);
+    check(&b);
+
+    let b = b.restart(&door);
+    settings(&b, InstallMode::Allow);
+    b.module.engine.pass().unwrap();
+    pass(&b, TEN_MINUTES);
+    check(&b);
+
+    settings(&b, InstallMode::Ask);
+    let reply = b
+        .module
+        .handle(
+            &b.agent(),
+            "flow.install",
+            json!({"script":"return 'own-review';","manifest":manifest.to_string()}),
+        )
+        .unwrap();
+    assert_eq!(reply["attempt"], 2, "{reply}");
+    assert_eq!(reasons(&b), ["own-review:waits_for_card"]);
+    assert_ne!(b.sql("SELECT install_id FROM install_cards"), old_id);
+    assert_eq!(b.consent.raise_count(&card_id), 2);
+}
+
+#[test]
+fn a_retired_moved_flow_is_looked_at_on_a_new_arrival_of_the_same_version() {
+    let (door, a, b) = two("own-restored-arrival");
+    wrote(&a, &own_manifest("own-review", on_review()));
+    settings(&a, InstallMode::Ask);
+    settings(&b, InstallMode::Ask);
+    moved(&door, &a, &b, CUT);
+    b.module.engine.pass().unwrap();
+    wait_for("the card was filed before backup", || {
+        reasons(&b) == ["own-review:waits_for_card"]
+    });
+    retire_moved_card(&b);
+
+    moved(&door, &b, &a, BACK);
+    a.module.engine.pass().unwrap();
+    approved_by_card(&a, "own-review");
+    assert_eq!(
+        b.sql("SELECT rejected_reason FROM install_cards"),
+        ["backup_restored"]
+    );
+
+    moved(&door, &a, &b, ABORTED);
+    assert!(b.sql("SELECT state FROM install_cards").is_empty());
+    let waiting = b.module.rt.waiting_after_move().unwrap();
+    assert_eq!(waiting[0].version, 1);
+    assert_eq!(waiting[0].arrival, ABORTED);
+    b.module.engine.pass().unwrap();
+    wait_for("the new arrival is submitted", || {
         reasons(&b) == ["own-review:waits_for_card"]
     });
 }

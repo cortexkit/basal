@@ -14,6 +14,7 @@ use crate::restore_at_rest::{
 };
 use crate::{
     Clock, Config, Durability, NoHooks, Result, Runtime, Store, agent_move,
+    agent_move::waiting::{self, CARD_ENDED, Due, Reason, WAITS_FOR_CARD},
     cards::{self, Filing},
 };
 
@@ -270,6 +271,69 @@ fn marks_only_the_last_nonapproved_attempt_of_each_current_catalog_intent() {
     store.write(retire_held).unwrap();
     assert_eq!(snapshot(&store, "catalog_copy_cards"), expected);
     assert_unchanged(&before, &dump_entire_store(&store), &["catalog_copy_cards"]);
+}
+
+#[test]
+fn retirement_ends_the_exact_moved_flow_card_without_inventing_one() {
+    let (f, store) = copied_store("retired-moved-flow", fixtures::seed_moved_waits);
+    let before = store.read(|conn| waiting::list(conn, None, NOW)).unwrap();
+    assert_eq!(before[0].reason.code, WAITS_FOR_CARD);
+    assert_eq!(before[1].flow_id, "flow-no-card");
+    assert_eq!(before[1].due, Due::Now);
+    let waits = snapshot(&store, "agent_move_pending");
+    let decisions = snapshot(&store, "decision_cards");
+    store.write(retire_held).unwrap();
+
+    let cards = snapshot(&store, "install_cards");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["flow_id"], text("flow-filed"));
+    assert_eq!(cards[0]["version"], SqlValue::Integer(VERSION.into()));
+    assert_eq!(cards[0]["state"], text("refused"));
+    assert_eq!(cards[0]["rejected_reason"], text("backup_restored"));
+    assert_eq!(cards[0]["provider"], SqlValue::Null);
+    assert_eq!(snapshot(&store, "agent_move_pending"), waits);
+    assert_eq!(snapshot(&store, "decision_cards"), decisions);
+
+    simulate_release(&store);
+    drop(store);
+    let rt = Runtime::new(
+        Arc::new(open(&f)),
+        Arc::new(MockHost::new()),
+        Arc::new(MockCatalog::standard()),
+        Arc::new(NoHooks),
+        None,
+        Config {
+            clock: Clock::manual(NOW),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let after = rt.waiting_after_move().unwrap();
+    assert_eq!(after[0].reason, Reason::new(CARD_ENDED, None));
+    assert_eq!(after[0].due, Due::Never);
+    assert!(!rt.still_to_ask(&before[0]).unwrap());
+    assert!(rt.still_to_ask(&before[1]).unwrap());
+    assert_eq!(
+        rt.store()
+            .read(|conn| waiting::unasked(conn, &after[0].flow_id, VERSION, &after[0].code_hash))
+            .unwrap(),
+        Some(false),
+        "an explicit install can still submit the version"
+    );
+
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE install_cards SET rejected_reason='other_refusal'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        rt.still_to_ask(&before[0]).unwrap(),
+        "other refusals remain eligible"
+    );
 }
 
 #[test]
