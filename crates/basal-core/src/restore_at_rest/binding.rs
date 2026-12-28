@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{MARKER_KEY, MARKER_VERSION, Summary, positions, programs, validate, watermark};
 use crate::{CoreError, Result};
@@ -144,15 +144,7 @@ pub fn released_receipt(conn: &Connection, run: &str) -> Result<Option<Value>> {
     if record.run_id != run {
         return Ok(None);
     }
-    Ok(record.reviewed().map(|(review_id, choice)| {
-        json!({
-            "restore": null,
-            "released": true,
-            "run": record.run_id,
-            "review_id": review_id,
-            "choice": choice,
-        })
-    }))
+    Ok(record.release_receipt())
 }
 
 pub(super) fn save_prepared(
@@ -172,6 +164,18 @@ pub(super) fn save_prepared(
     }
     .save(tx)?;
     programs::ProgramExclusions::save_held(tx, summary, None)
+}
+
+#[cfg(test)]
+pub(super) fn remove_held_markers(tx: &Transaction<'_>) -> Result<()> {
+    if tx.execute(
+        "DELETE FROM meta WHERE key IN (?1,?2)",
+        [MARKER_KEY, INITIALIZATION_KEY],
+    )? != 2
+    {
+        return Err(CoreError::Corrupt("missing restore hold markers".into()));
+    }
+    Ok(())
 }
 
 fn marker_digest(text: &str) -> String {

@@ -60,7 +60,7 @@ impl fmt::Debug for ReleaseResult {
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ReleaseChoice {
+pub enum ReleaseChoice {
     SwitchBackOn,
     KeepAllOff,
 }
@@ -219,19 +219,6 @@ impl ProgramExclusions {
             KEY,
         )?;
         positions::check_late_floor(conn, self.codemode_late_results)
-    }
-
-    pub(super) fn reviewed(&self) -> Option<(&str, ReleaseChoice)> {
-        let Disposition::Released {
-            result: ReleaseResult::Reviewed {
-                review_id, choice, ..
-            },
-            ..
-        } = &self.disposition
-        else {
-            return None;
-        };
-        Some((review_id, *choice))
     }
 
     fn held(store_id: Option<&str>) -> Disposition {

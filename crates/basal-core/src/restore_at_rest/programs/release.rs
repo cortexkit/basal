@@ -3,17 +3,75 @@ use std::fmt;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 #[cfg(test)]
 use serde::{Deserialize, de::IntoDeserializer};
+use serde_json::{Value, json};
 
 use crate::{
     Result,
     restore_at_rest::binding::{self, Evidence},
 };
 
-use super::{Disposition, PendingCause, ReleaseResult};
+use super::{Disposition, PendingCause, ProgramExclusions, ReleaseResult};
 #[cfg(test)]
-use super::{ProgramExclusions, ReleaseChoice, record_error};
+use super::{ReleaseChoice, record_error};
 #[cfg(test)]
-use crate::restore_at_rest::Summary;
+use crate::restore_at_rest::{FinishDecision, FinishOutcome, Summary};
+
+impl ProgramExclusions {
+    pub(in crate::restore_at_rest) fn release_receipt(&self) -> Option<Value> {
+        let Disposition::Released {
+            result: ReleaseResult::Reviewed {
+                review_id, choice, ..
+            },
+            ..
+        } = &self.disposition
+        else {
+            return None;
+        };
+        Some(json!({
+            "restore": null,
+            "released": true,
+            "run": self.run_id,
+            "review_id": review_id,
+            "choice": choice,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(in crate::restore_at_rest) fn repeat_finish(
+        &self,
+        run: &str,
+        decision: FinishDecision<'_>,
+    ) -> FinishOutcome {
+        let Disposition::Released { result, .. } = &self.disposition else {
+            return FinishOutcome::Changed;
+        };
+        if self.run_id != run {
+            return FinishOutcome::Changed;
+        }
+
+        // Findings and remaining placement tasks are not part of a recorded decision.
+        match (result, decision) {
+            (
+                ReleaseResult::Reviewed {
+                    review_id, choice, ..
+                },
+                FinishDecision::Reviewed {
+                    review_id: submitted_id,
+                    choice: submitted_choice,
+                    ..
+                },
+            ) if review_id == submitted_id && *choice == submitted_choice => {
+                FinishOutcome::Repeat {
+                    receipt: self.release_receipt(),
+                }
+            }
+            (ReleaseResult::NoReviewNeeded {}, FinishDecision::NoReview) => {
+                FinishOutcome::Repeat { receipt: None }
+            }
+            _ => FinishOutcome::Changed,
+        }
+    }
+}
 
 #[cfg(test)]
 impl ProgramExclusions {

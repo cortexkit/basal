@@ -39,7 +39,7 @@ const REVIEW_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456
 #[path = "programs/release_tests.rs"]
 mod release_tests;
 
-fn prepare_with_reminders(
+pub(super) fn prepare_with_reminders(
     store: &Store,
     inputs: Inputs<'_>,
     due_ms: i64,
@@ -83,7 +83,7 @@ pub(crate) fn simulate_release_in_tx(store: &Store, tx: &Transaction<'_>) -> cra
     release_in_tx(tx, store.store_id(), ReleaseResult::NoReviewNeeded {})
 }
 
-fn simulate_release_with(store: &Store, result: ReleaseResult) {
+pub(super) fn simulate_release_with(store: &Store, result: ReleaseResult) {
     store
         .write(|tx| release_in_tx(tx, store.store_id(), result))
         .unwrap();
@@ -92,13 +92,7 @@ fn simulate_release_with(store: &Store, result: ReleaseResult) {
 fn release_in_tx(tx: &Transaction<'_>, store_id: &str, result: ReleaseResult) -> crate::Result<()> {
     let record = ProgramExclusions::load(tx)?.expect("prepared program record");
     record.save_release(tx, store_id, result)?;
-    assert_eq!(
-        tx.execute(
-            "DELETE FROM meta WHERE key IN (?1,?2)",
-            [MARKER_KEY, INITIALIZATION_KEY]
-        )?,
-        2
-    );
+    binding::remove_held_markers(tx)?;
     assert!(matches!(
         binding::load_binding(tx)?,
         binding::Evidence::Released(_)
@@ -106,7 +100,7 @@ fn release_in_tx(tx: &Transaction<'_>, store_id: &str, result: ReleaseResult) ->
     Ok(())
 }
 
-fn open(root: &Path) -> crate::Result<Store> {
+pub(super) fn open(root: &Path) -> crate::Result<Store> {
     Store::open_serving(root.join("core.db"), Durability::throwaway())
 }
 
@@ -114,7 +108,7 @@ fn exec(store: &Store, sql: &str) {
     store.write(|tx| Ok(tx.execute_batch(sql)?)).unwrap();
 }
 
-fn snapshot_without_lease(store: &Store) -> Vec<(String, Vec<Vec<SqlValue>>)> {
+pub(super) fn snapshot_without_lease(store: &Store) -> Vec<(String, Vec<Vec<SqlValue>>)> {
     let mut snapshot = dump_entire_store(store);
     // Taking the writer lease advances the `cortexkit_fence` counter even on an inspection open.
     snapshot.retain(|(table, _)| table != "cortexkit_fence");
