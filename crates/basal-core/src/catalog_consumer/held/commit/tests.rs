@@ -13,6 +13,7 @@ use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{RestoreHold, Store};
 
 mod candidates;
+mod ordinary_denials;
 mod review;
 
 const INPUTS: Inputs<'static> = Inputs {
