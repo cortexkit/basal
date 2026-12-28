@@ -1538,9 +1538,15 @@ impl Runtime {
                     return Ok((true, true, false));
                 }
             }
-            let provenance = (answer.elicitation_id.as_str(), install::ApprovalProvenance::Card);
+            let provenance = (
+                answer.elicitation_id.as_str(),
+                match (answer.kind, phase) {
+                    (InstallKind::Flow, AnswerPhase::Keys { .. }) => install::ApprovalProvenance::CardAfterKeys,
+                    _ => install::ApprovalProvenance::Card,
+                },
+            );
             match answer.kind {
-                InstallKind::Flow => match install::approve_with_origin(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card, now, &self.config().schedule, &resolved, matches!(phase, AnswerPhase::Person)) {
+                InstallKind::Flow => match install::approve_with_resolved_agents(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card, now, &self.config().schedule, &resolved) {
                     Ok(_) => {}
                     Err(InstallError::StaleVersion { .. } | InstallError::Revoked { .. }) => return Ok((true, false, false)),
                     Err(InstallError::AgentRetired { .. }) => {

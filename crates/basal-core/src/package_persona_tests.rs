@@ -44,6 +44,47 @@ fn allow(persona: &Persona) -> Option<PersonaIntake<'_>> {
 }
 
 #[test]
+fn restored_use_of_an_ensured_copy_requires_changed_settings() {
+    use crate::agent_move::restored_use::{
+        State,
+        tests::{assert_mark, reset_marks},
+    };
+
+    let f = TestRuntime::new();
+    let rt = &f.rt;
+    let agent = "agent_0000000000000031";
+    f.catalog.add_agent(agent);
+    let mut template: Value = serde_json::from_str(&manifest(1, &[])).unwrap();
+    template["params"] = json!({"label":{"type":"string","max_bytes":16,"default":"initial"}});
+    template["template"] = json!({"max_per_agent":1,"max_lifetime":"1d"});
+    rt.register_approved_package_fixture(SCRIPT, &template.to_string())
+        .unwrap();
+    let copy = rt.ensure_instance(PACKAGE, 1, agent, 1).unwrap();
+
+    for (label, expected) in [
+        ("initial", State::Unused),
+        ("updated", State::Used),
+        ("updated", State::Unused),
+    ] {
+        reset_marks(rt, &[agent]);
+        let (reply, notes) = rt
+            .instantiate_selected(
+                PACKAGE,
+                Some(1),
+                agent,
+                &json!({"label":label}),
+                "1h",
+                InstanceMaker::Agent { agent_id: agent },
+            )
+            .unwrap();
+        assert!(notes.persona_managed);
+        assert_eq!(reply["flow_id"], copy["flow_id"]);
+        assert_eq!(reply["params"]["label"], label);
+        assert_mark(rt, agent, expected);
+    }
+}
+
+#[test]
 fn restored_use_of_a_persona_switch_belongs_only_to_the_copies_it_changed() {
     use crate::agent_move::restored_use::{
         State,

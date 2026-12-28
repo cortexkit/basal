@@ -26,6 +26,7 @@ use basal_host::install_settings::EntorhinalWorkspaceAuthority;
 use basal_proto::util::lock;
 
 use super::{InstallFiler, OpError};
+use crate::ops::FlowFilingRequester;
 
 const RETRY_MIN: Duration = Duration::from_millis(250);
 /// A person who installs a missing program waits this long at most. Each try of
@@ -330,13 +331,15 @@ impl InstallFiler {
             name: &name,
         };
         let filing = self.prepare_flow_filing(
-            author,
+            FlowFilingRequester {
+                author,
+                origin: FilingOrigin::Basal,
+            },
             &manifest,
             &request,
             &installed,
             facts,
             &names,
-            FilingOrigin::Basal,
         )?;
         self.finish_filing(
             InstallKind::Flow,

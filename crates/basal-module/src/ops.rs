@@ -407,6 +407,11 @@ pub(crate) struct InstallFiler {
     pub(crate) serial: Mutex<()>,
 }
 
+pub(crate) struct FlowFilingRequester<'a> {
+    pub(crate) author: card_render::Author<'a>,
+    pub(crate) origin: FilingOrigin<'a>,
+}
+
 impl CardVersions {
     fn render<'a>(
         &'a self,
@@ -1801,15 +1806,17 @@ impl Module {
         };
         let _filing = basal_proto::util::lock(&filer.serial);
         let filing = filer.prepare_flow_filing(
-            author,
+            FlowFilingRequester {
+                author,
+                origin: FilingOrigin::LocalRequest {
+                    author: &request.author,
+                },
+            },
             manifest,
             request,
             &installed,
             policy_facts,
             &names,
-            FilingOrigin::LocalRequest {
-                author: &request.author,
-            },
         )?;
         let reply = filer.finish_filing(
             InstallKind::Flow,
@@ -1957,17 +1964,16 @@ impl InstallFiler {
             .map_err(|e| self.filing_error(kind, e))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_flow_filing(
         &self,
-        author: card_render::Author<'_>,
+        requester: FlowFilingRequester<'_>,
         manifest: &Manifest,
         request: &InstallRequest,
         installed: &basal_core::Installed,
         policy_facts: Vec<Value>,
         names: &AgentNames,
-        origin: FilingOrigin<'_>,
     ) -> Result<Filing, OpError> {
+        let FlowFilingRequester { author, origin } = requester;
         let id = &installed.flow_id;
         let version = installed.version;
         let kind = InstallKind::Flow;

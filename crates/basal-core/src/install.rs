@@ -1450,6 +1450,8 @@ pub(crate) fn supersede_pending_card(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalProvenance<'a> {
     Card,
+    /// The vault confirmed the keys after the person's answer was recorded.
+    CardAfterKeys,
     Policy(&'a str),
     Import,
     Unknown,
@@ -1501,33 +1503,6 @@ pub(crate) fn approve_with_resolved_agents(
     now_ms: i64,
     schedule: &SchedulerConfig,
     resolved_agents: &crate::grant_loss::ResolvedAgents,
-) -> std::result::Result<Option<Approval>, InstallError> {
-    approve_with_origin(
-        tx,
-        flow_id,
-        version,
-        code_hash,
-        provenance,
-        proof,
-        now_ms,
-        schedule,
-        resolved_agents,
-        provenance.1 == ApprovalProvenance::Card,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn approve_with_origin(
-    tx: &Transaction,
-    flow_id: &str,
-    version: u32,
-    code_hash: &[u8; 32],
-    provenance: (&str, ApprovalProvenance<'_>),
-    proof: ApprovalProof,
-    now_ms: i64,
-    schedule: &SchedulerConfig,
-    resolved_agents: &crate::grant_loss::ResolvedAgents,
-    person_answer: bool,
 ) -> std::result::Result<Option<Approval>, InstallError> {
     type VersionRow = (Vec<u8>, String, String, Option<i64>, String);
     let row: Option<VersionRow> = tx
@@ -1590,7 +1565,10 @@ pub(crate) fn approve_with_origin(
             Some("fixed recipients require a card approval")
         } else if uninstalled(tx, flow_id)? {
             Some("a flow that the operator removed requires a card approval")
-        } else if provenance.1 == ApprovalProvenance::Card {
+        } else if matches!(
+            provenance.1,
+            ApprovalProvenance::Card | ApprovalProvenance::CardAfterKeys
+        ) {
             Some("card provenance requires card proof")
         } else {
             None
@@ -1599,7 +1577,7 @@ pub(crate) fn approve_with_origin(
             return Err(CoreError::Invalid(reason.into()).into());
         }
     }
-    let restored_owner = if person_answer {
+    let restored_owner = if provenance.1 == ApprovalProvenance::Card {
         crate::agent_move::restored_use::flow_owner(tx, flow_id)?
     } else {
         None
@@ -1657,7 +1635,7 @@ pub(crate) fn approve_with_origin(
             now_ms,
         )?;
     }
-    if person_answer {
+    if provenance == ApprovalProvenance::Card {
         crate::agent_move::restored_use::mark_owners_in_tx(
             tx,
             restored_owner.as_deref(),
@@ -1675,7 +1653,7 @@ pub(crate) fn write_install_approval(
     (reference, provenance): (&str, ApprovalProvenance<'_>),
 ) -> Result<()> {
     let (kind, rule) = match provenance {
-        ApprovalProvenance::Card => ("card", None),
+        ApprovalProvenance::Card | ApprovalProvenance::CardAfterKeys => ("card", None),
         ApprovalProvenance::Policy(rule) => ("policy", Some(rule)),
         ApprovalProvenance::Import => ("import", None),
         ApprovalProvenance::Unknown => ("unknown", None),
