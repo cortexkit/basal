@@ -143,6 +143,45 @@ fn stale_selection_or_new_independent_pause_rolls_back_the_whole_set() {
 }
 
 #[test]
+fn a_separate_stop_prevents_the_entire_selection_from_starting() {
+    use crate::replacement_stop::{self, Stop};
+
+    for replacement in [true, false] {
+        let f = timers("rearm-replacement");
+        let stop = Stop {
+            replacement,
+            donor_pause: !replacement,
+            at_ms: 15_000,
+        };
+        f.store()
+            .write(|tx| replacement_stop::write(tx, "later", stop))
+            .unwrap();
+        let result = f.store().write(|tx| {
+            let b = binding(tx)?;
+            apply(tx, &b, &BTreeSet::from(["cycle".into(), "later".into()]))
+        });
+        assert!(
+            matches!(result, Err(CoreError::Corrupt(ref s)) if s == "restore pause no longer matches")
+        );
+        f.store()
+            .read(|c| {
+                assert_eq!(replacement_stop::read(c, "later")?, Some(stop));
+                assert_eq!(
+                    c.query_row(
+                        "SELECT count(*) FROM flows JOIN schedules USING(flow_id)
+                 WHERE flows.disabled_by=?1 AND flows.removed=0 AND schedules.state='disabled'",
+                        [RESTORE_HOLD],
+                        |r| r.get::<_, i64>(0),
+                    )?,
+                    3
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn release_cannot_inherit_a_live_schedule_or_an_old_planned_fire() {
     let f = timers("rearm-planned");
     for planned in [true, false] {

@@ -898,18 +898,33 @@ pub(crate) fn serve(
         module: basal_host::core_identity::CORE_MODULE,
     }
     .stored();
-    tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by)
-        VALUES (?1,?2,?3,?4,?5,?4,?6) ON CONFLICT(flow_id) DO UPDATE SET
+    // A copy awaiting its first approval can already be stopped even though
+    // it has no flow row. Materialize it stopped, before arming the schedule.
+    let stop = crate::replacement_stop::read(tx, copy.flow)?;
+    let (state, by, reason, at) = match stop {
+        Some(stop) => {
+            let (by, reason) = stop.labels();
+            ("disabled", Some(by), Some(reason), Some(stop.at_ms))
+        }
+        None => ("enabled", None, None, None),
+    };
+    tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by,
+                                    state,disabled_by,disabled_reason,disabled_at)
+        VALUES (?1,?2,?3,?4,?5,?4,?6,?7,?8,?9,?10) ON CONFLICT(flow_id) DO UPDATE SET
         approved_version=excluded.approved_version,removed=0,removed_by=NULL,removed_at=NULL,
+        state=CASE WHEN flows.state='enabled' THEN excluded.state ELSE flows.state END,
+        disabled_by=CASE WHEN flows.state='enabled' AND excluded.state='disabled' THEN excluded.disabled_by ELSE flows.disabled_by END,
+        disabled_reason=CASE WHEN flows.state='enabled' AND excluded.state='disabled' THEN excluded.disabled_reason ELSE flows.disabled_reason END,
+        disabled_at=CASE WHEN flows.state='enabled' AND excluded.state='disabled' THEN excluded.disabled_at ELSE flows.disabled_at END,
         first_approved_at=COALESCE(flows.first_approved_at,excluded.first_approved_at)",
-         params![copy.flow,copy.agent,version,now,copy.package,made_by])?;
+         params![copy.flow,copy.agent,version,now,copy.package,made_by,state,by,reason,at])?;
     if !was_live {
         crate::events::refuse_waiting(tx, copy.flow)?;
     }
     if replaced {
         // A move back can bring no copy of a package that ran here before. The
         // stop that the move gave the flow ends now that the copy is approved.
-        crate::agent_move::lift_replaced(tx, copy.flow)?;
+        crate::agent_move::lift_replaced(tx, copy.flow, now)?;
     }
     let (card, approved_via, had_statements) = match copy.approval {
         CopyApproval::Card(id, had_statements) => (Some(id), None, had_statements),

@@ -95,7 +95,10 @@ pub(super) fn apply(
             params![id, RESTORE_HOLD],
             |row| row.get(0),
         )?;
-        if !paused || !crate::install::restore_enable_flag(tx, id)? {
+        if !paused
+            || crate::install::restore_enable_flag(tx, id, now)?
+                != crate::install::EnableChange::Enabled
+        {
             return Err(CoreError::Corrupt("restore pause no longer matches".into()));
         }
         table::enable(tx, id, when)?;
