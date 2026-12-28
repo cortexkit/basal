@@ -5,6 +5,8 @@ use basal_host::{MockCatalog, mock::MockHost};
 use super::*;
 use crate::{Actor, Config, Durability, NoHooks, Runtime, replacement_stop};
 
+#[path = "replacement_cards_tests.rs"]
+mod cards;
 #[path = "replacement_restore_tests.rs"]
 mod restore;
 #[path = "replacement_runtime_tests.rs"]
@@ -31,7 +33,10 @@ impl Folder {
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        let result = std::fs::remove_dir_all(&self.0);
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
     }
 }
 
@@ -177,6 +182,8 @@ fn empty_store_saves_only_the_receipt_and_distinguishes_damaged_records() {
     for bad in [
         "{",
         r#"{"decisions":[],"unknown":true}"#,
+        r#"{"decisions":[["A",10]]}"#,
+        r#"{"decisions":[{"machine_id":"private-field-text","counts_again_ms":"private-field-text"}]}"#,
         r#"{"decisions":[{"machine_id":"A","counts_again_ms":1},{"machine_id":"A","counts_again_ms":2}]}"#,
     ] {
         store
@@ -189,7 +196,8 @@ fn empty_store_saves_only_the_receipt_and_distinguishes_damaged_records() {
             })
             .unwrap();
         apply(&store, None, NOW, 0).unwrap();
-        assert!(apply(&store, Some(&decision("A", 1)), NOW, 0).is_err());
+        let error = apply(&store, Some(&decision("A", 1)), NOW, 0).unwrap_err();
+        assert!(!error.to_string().contains("private-field-text"));
         assert_eq!(meta(&store, RECEIPT_KEY).as_deref(), Some(bad));
     }
     exec(
@@ -359,7 +367,7 @@ fn stops_all_old_copies_and_discards_only_their_unadmitted_work() {
             &store,
             "SELECT count(*) FROM decision_cards WHERE flow_id='limit' AND state='open'"
         ),
-        1
+        0
     );
     assert_eq!(
         meta(&store, "replacement_arrival:arriving"),

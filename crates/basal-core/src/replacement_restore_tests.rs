@@ -121,7 +121,10 @@ fn consume_veto_participates_in_the_release_transaction_and_keeps_independent_la
     exec(
         &store,
         "INSERT INTO agent_move_cuts(cut_id,side,step,refs,updated_at)
-         VALUES ('arriving','receiver','imported','[]',1)",
+         VALUES ('arriving','receiver','imported','[]',1);
+         INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at,
+                                    consent_path,elicitation_id)
+         VALUES ('copied','reenable','normal',1,1,'{}','open',1,'consent:cingulate','donor-card');",
     );
     let rollback: Result<()> = store.write(|tx| {
         assert!(consume_replacement_veto(tx, RUN, NOW)?);
@@ -146,6 +149,10 @@ fn consume_veto_participates_in_the_release_transaction_and_keeps_independent_la
     );
     assert!(key(&store, FLOW).unwrap().replacement);
     assert!(key(&store, "persona").unwrap().replacement);
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM decision_withdrawals"),
+        0
+    );
     assert_eq!(
         meta(&store, "replacement_arrival:arriving"),
         Some(NOW.to_string())

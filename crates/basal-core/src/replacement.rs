@@ -1,7 +1,10 @@
 //! Apply a registration decision before any startup recovery can start work.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 
 use crate::{
     CoreError, RestoreHold, Result, Store,
@@ -17,7 +20,40 @@ pub(crate) const STAGED_PREFIX: &str = "replacement_arrival:";
 #[serde(deny_unknown_fields)]
 struct Receipt {
     // Kept sorted so lookup is by computer, never by wall-clock time.
+    #[serde(deserialize_with = "read_decisions")]
     decisions: Vec<ReplacementDecision>,
+}
+
+fn read_decisions<'de, D: Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<ReplacementDecision>, D::Error> {
+    #[derive(Deserialize)]
+    struct Entry(#[serde(deserialize_with = "read_decision_object")] ReplacementDecision);
+
+    Vec::<Entry>::deserialize(de).map(|entries| entries.into_iter().map(|entry| entry.0).collect())
+}
+
+fn read_decision_object<'de, D: Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<ReplacementDecision, D::Error> {
+    struct DecisionObject;
+
+    impl<'de> Visitor<'de> for DecisionObject {
+        type Value = ReplacementDecision;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a replacement decision object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            ReplacementDecision::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    de.deserialize_map(DecisionObject)
 }
 
 impl Receipt {
@@ -77,7 +113,7 @@ fn read_record<T: DeserializeOwned>(conn: &Connection, key: &str) -> Result<Opti
                 return Err(CoreError::Corrupt(format!("{key}: expected a JSON object")));
             }
             serde_json::from_str(&text)
-                .map_err(|error| CoreError::Corrupt(format!("{key}: {error}")))
+                .map_err(|_| CoreError::Corrupt(format!("{key}: malformed record")))
         })
         .transpose()
 }
@@ -169,12 +205,12 @@ impl Store {
                     save_record(tx, VETO_KEY, &Veto { run_id: run_id.into() })?;
                 }
             } else if let Some(veto) = pending.veto {
-                consume_replacement_veto(tx, &veto.run_id, now_ms)?;
+                consume_veto(tx, &veto.run_id, now_ms, pending.receipt.is_some())?;
             } else {
                 if matches!(load_binding(tx)?, Evidence::Held(_)) {
                     return Err(CoreError::Corrupt("replacement: restore hold changed".into()));
                 }
-                pause_copies(tx, now_ms)?;
+                pause_copies(tx, now_ms, true)?;
             }
             if let Some(receipt) = pending.receipt {
                 save_record(tx, RECEIPT_KEY, &receipt)?;
@@ -193,18 +229,27 @@ pub(crate) fn veto_for_run(conn: &Connection, run_id: &str) -> Result<bool> {
 }
 
 /// Apply a held replacement decision as part of the caller's release write.
-/// The caller supplies the validated hold's run ID and changes the hold
-/// markers in the same store transaction, under its writer lease.
+/// The caller supplies the validated hold's run ID, retires copied decisions,
+/// and changes the hold markers in the same store transaction.
 pub fn consume_replacement_veto(tx: &Transaction<'_>, run_id: &str, now_ms: i64) -> Result<bool> {
+    consume_veto(tx, run_id, now_ms, false)
+}
+
+fn consume_veto(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    now_ms: i64,
+    withdraw_questions: bool,
+) -> Result<bool> {
     if !veto_for_run(tx, run_id)? {
         return Ok(false);
     }
-    pause_copies(tx, now_ms)?;
+    pause_copies(tx, now_ms, withdraw_questions)?;
     tx.execute("DELETE FROM meta WHERE key=?1", [VETO_KEY])?;
     Ok(true)
 }
 
-fn pause_copies(tx: &Transaction<'_>, now_ms: i64) -> Result<()> {
+fn pause_copies(tx: &Transaction<'_>, now_ms: i64, withdraw_questions: bool) -> Result<()> {
     // A move can leave a Catalog copy waiting for its first ensure. Its row
     // looks removed, or doesn't exist yet, but an on intent still owns a copy.
     let copies = tx
@@ -228,7 +273,9 @@ fn pause_copies(tx: &Transaction<'_>, now_ms: i64) -> Result<()> {
             "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
             [&id],
         )?;
-        crate::decisions::close_stale_reenable(tx, &id, now_ms)?;
+        if withdraw_questions {
+            crate::decisions::withdraw_reenable_for_replacement(tx, &id, now_ms)?;
+        }
         if live_runs {
             crate::run_removal::capture(tx, &id, now_ms)?;
         }
