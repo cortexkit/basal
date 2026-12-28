@@ -16,7 +16,19 @@ const SETBACK: i64 = 1_000;
 
 struct Fixture {
     rt: Runtime,
-    root: PathBuf,
+    // Drop after Runtime so no open store handle prevents cleanup on Windows.
+    _scratch: Scratch,
+}
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let result = std::fs::remove_dir_all(&self.0);
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
 }
 
 impl Fixture {
@@ -47,7 +59,10 @@ impl Fixture {
             },
         )
         .unwrap();
-        Self { rt, root }
+        Self {
+            rt,
+            _scratch: Scratch(root),
+        }
     }
 
     fn approve(&self, flow: &str) {
@@ -105,7 +120,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.rt.quiesce();
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
