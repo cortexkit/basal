@@ -10,11 +10,15 @@ use rusqlite::{Transaction, types::Value as SqlValue};
 use serde_json::{Value, json};
 
 use super::{
-    Inputs, MARKER_KEY, binding,
+    Inputs, MARKER_KEY, Summary, binding,
     interrupted::tests::{Fixture, dump_entire_store, new_program},
     prepare,
-    programs::{self, PendingCause, ProgramExclusions, ReleaseChoice, ReleaseResult},
+    programs::{
+        self, ProgramExclusions, ReleaseChoice, ReleaseResult,
+        release::{confirm_pending_task, pending_tasks},
+    },
     released_receipt,
+    stopped::tests::{add_flow, manifest, one_shot, run, schedule},
 };
 use crate::{
     CoreError, Durability, NoHooks, RestoreHold, Runtime, Store,
@@ -32,16 +36,30 @@ const INPUTS: Inputs<'static> = Inputs {
 const INITIALIZATION_KEY: &str = "restore.local_initialization";
 const REVIEW_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-fn reviewed(choice: ReleaseChoice) -> ReleaseResult {
-    ReleaseResult::Reviewed {
-        review_id: REVIEW_ID.into(),
-        choice,
-        pending: vec![
-            PendingCause::AutomationsPaused,
-            PendingCause::RemindersDue,
-            PendingCause::RemindersUnfinished,
-        ],
-    }
+#[path = "programs/release_tests.rs"]
+mod release_tests;
+
+fn prepare_with_reminders(
+    store: &Store,
+    inputs: Inputs<'_>,
+    due_ms: i64,
+    include_started: bool,
+) -> Summary {
+    store
+        .write(|tx| {
+            let scheduled = format!("{}-scheduled", inputs.run_id);
+            add_flow(tx, &scheduled, "own", None, false);
+            schedule(tx, &scheduled, &one_shot(due_ms), Some(due_ms), false);
+            if include_started {
+                let started = format!("{}-started", inputs.run_id);
+                add_flow(tx, &started, "own", None, false);
+                let due = inputs.restored_at_ms - 1_000;
+                run(tx, &started, due, &manifest(&one_shot(due)), "{}", true);
+            }
+            Ok(())
+        })
+        .unwrap();
+    prepare(store, inputs).unwrap()
 }
 
 fn record(conn: &rusqlite::Connection) -> crate::Result<Value> {
@@ -63,19 +81,25 @@ pub(crate) fn simulate_release(store: &Store) {
 
 fn simulate_release_with(store: &Store, result: ReleaseResult) {
     store
-        .write(|tx| {
-            let record = ProgramExclusions::load(tx)?.expect("prepared program record");
-            record.save_release_for_test(tx, store.store_id(), result)?;
-            assert_eq!(
-                tx.execute(
-                    "DELETE FROM meta WHERE key IN (?1,?2)",
-                    [MARKER_KEY, INITIALIZATION_KEY]
-                )?,
-                2
-            );
-            Ok(())
-        })
+        .write(|tx| release_in_tx(tx, store.store_id(), result))
         .unwrap();
+}
+
+fn release_in_tx(tx: &Transaction<'_>, store_id: &str, result: ReleaseResult) -> crate::Result<()> {
+    let record = ProgramExclusions::load(tx)?.expect("prepared program record");
+    record.save_release(tx, store_id, result)?;
+    assert_eq!(
+        tx.execute(
+            "DELETE FROM meta WHERE key IN (?1,?2)",
+            [MARKER_KEY, INITIALIZATION_KEY]
+        )?,
+        2
+    );
+    assert!(matches!(
+        binding::load_binding(tx)?,
+        binding::Evidence::Released(_)
+    ));
+    Ok(())
 }
 
 fn open(root: &Path) -> crate::Result<Store> {
@@ -114,10 +138,10 @@ fn released_receipt_returns_only_the_current_exact_review_after_reopen() {
         (ReleaseChoice::KeepAllOff, "keep_all_off"),
     ] {
         let mut f = Fixture::new(label);
-        prepare(f.store(), INPUTS).unwrap();
+        let summary = prepare_with_reminders(f.store(), INPUTS, 8_000, true);
         drop(f.take_reopened());
         let held = open(f.root()).unwrap();
-        let result = reviewed(choice);
+        let result = ReleaseResult::reviewed(&summary, REVIEW_ID, choice).unwrap();
         assert_eq!(format!("{result:?}"), "ReleaseResult { .. }");
         simulate_release_with(&held, result);
         assert_eq!(
@@ -153,6 +177,16 @@ fn released_receipt_returns_only_the_current_exact_review_after_reopen() {
                 assert!(conn.is_autocommit());
                 let tx = conn.unchecked_transaction()?;
                 assert_eq!(released_receipt(&tx, INPUTS.run_id)?, expected);
+                let tasks = pending_tasks(&tx)?;
+                assert!(tasks.iter().all(|task| task.run() == INPUTS.run_id));
+                assert_eq!(
+                    tasks.iter().map(|task| task.code()).collect::<Vec<_>>(),
+                    [
+                        "restore_automations_paused",
+                        "restore_reminders_due",
+                        "restore_reminders_unfinished",
+                    ]
+                );
                 assert_eq!(released_receipt(&tx, "PROGRAM-EXCLUSIONS")?, None);
                 assert_eq!(released_receipt(&tx, "")?, None);
                 Ok(())
@@ -177,6 +211,7 @@ fn released_receipt_returns_only_the_current_exact_review_after_reopen() {
 #[test]
 fn released_receipt_is_absent_for_pristine_held_and_no_review_needed() {
     let assert_absent = |store: &Store| {
+        assert!(store.read(pending_tasks).unwrap().is_empty());
         assert_eq!(
             store
                 .read(|conn| released_receipt(conn, INPUTS.run_id))
@@ -679,11 +714,15 @@ fn released_program_record_rejects_malformed_or_damaged_evidence() {
 #[test]
 fn released_receipt_rejects_checksum_and_semantic_damage() {
     let mut f = Fixture::new("damaged-review-receipt");
-    prepare(f.store(), INPUTS).unwrap();
+    let summary = prepare_with_reminders(f.store(), INPUTS, 8_000, true);
     drop(f.take_reopened());
     let serving = open(f.root()).unwrap();
-    simulate_release_with(&serving, reviewed(ReleaseChoice::SwitchBackOn));
+    simulate_release_with(
+        &serving,
+        ReleaseResult::reviewed(&summary, REVIEW_ID, ReleaseChoice::SwitchBackOn).unwrap(),
+    );
     let good = serving.read(record).unwrap();
+    let tasks = serving.read(pending_tasks).unwrap();
 
     let checksum = "checksum does not match";
     let bad_id = "invalid released review id";
@@ -715,24 +754,36 @@ fn released_receipt_rejects_checksum_and_semantic_damage() {
             recheck(&mut edited);
         }
         serving.write(|tx| store_record(tx, &edited)).unwrap();
+        let expected = CoreError::Corrupt(format!("restore.program_exclusions: {message}"));
         for run in [INPUTS.run_id, "another-run"] {
             assert_eq!(
                 serving
                     .read(|conn| released_receipt(conn, run))
                     .unwrap_err(),
-                CoreError::Corrupt(format!("restore.program_exclusions: {message}"))
+                expected
             );
         }
+        assert_eq!(serving.read(pending_tasks).unwrap_err(), expected);
+        assert_eq!(
+            serving
+                .write(|tx| confirm_pending_task(tx, &tasks[0]))
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(serving.read(record).unwrap(), edited);
     }
 }
 
 #[test]
 fn released_receipt_rejects_old_and_unknown_shapes() {
     let mut f = Fixture::new("unknown-review-receipt");
-    prepare(f.store(), INPUTS).unwrap();
+    let summary = prepare_with_reminders(f.store(), INPUTS, 8_000, true);
     drop(f.take_reopened());
     let serving = open(f.root()).unwrap();
-    simulate_release_with(&serving, reviewed(ReleaseChoice::KeepAllOff));
+    simulate_release_with(
+        &serving,
+        ReleaseResult::reviewed(&summary, REVIEW_ID, ReleaseChoice::KeepAllOff).unwrap(),
+    );
     let good = serving.read(record).unwrap();
 
     let old = json!({"state": "released", "store_id": serving.store_id()});
