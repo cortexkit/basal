@@ -1,18 +1,18 @@
-use super::{FinishDecision, FinishOutcome, ReleaseChoice};
+use rusqlite::types::Value as SqlValue;
+use serde_json::json;
+
+use super::{FinishDecision, FinishOutcome, ReleaseChoice, finish};
 use crate::{
-    Store,
+    CoreError, RestoreHold, Store,
+    clock::Clock,
     restore_at_rest::{
-        Inputs,
-        binding::{self, Evidence},
-        confirm_pending_task,
+        Inputs, binding, confirm_pending_task,
         interrupted::tests::Fixture,
         pending_tasks, prepare,
-        programs::ReleaseResult,
-        programs_tests::{
-            open, prepare_with_reminders, simulate_release, simulate_release_with,
-            snapshot_without_lease,
-        },
+        programs_tests::{open, prepare_with_reminders, snapshot_without_lease},
         released_receipt,
+        review::{self, Finding, Join, Review},
+        stopped::tests::{add_flow, manifest, one_shot, schedule},
     },
 };
 
@@ -23,27 +23,47 @@ const INPUTS: Inputs<'static> = Inputs {
     read_at_ms: 20_000,
 };
 const REVIEW_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const OTHER_REVIEW_ID: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 const WATERMARK_KEY: &str = "restore.review_watermark";
 
 fn check_repeat(store: &Store, run: &str, decision: FinishDecision<'_>) -> FinishOutcome {
     let before = snapshot_without_lease(store);
-    let outcome = store
-        .read(|conn| {
-            let Evidence::Released(record) = binding::load_binding(conn)? else {
-                panic!("expected a persisted release");
-            };
-            Ok(record.repeat_finish(run, decision))
-        })
-        .unwrap();
+    let outcome = finish(store, run, decision).unwrap();
     assert_eq!(snapshot_without_lease(store), before);
     outcome
+}
+
+fn current_review(store: &Store) -> (Review, Vec<Finding>) {
+    let snapshot = review::read_store(store).unwrap().unwrap();
+    let findings = review::cleared(&snapshot);
+    let Join::Review(review) = snapshot.join(&findings).unwrap() else {
+        panic!("expected a current review");
+    };
+    (review, findings)
+}
+
+#[test]
+fn finish_outcome_debug_redacts_receipts() {
+    let receipt = Some(json!({"run": INPUTS.run_id, "review_id": REVIEW_ID}));
+    assert_eq!(format!("{:?}", FinishOutcome::Changed), "Changed");
+    assert_eq!(
+        format!(
+            "{:?}",
+            FinishOutcome::Recorded {
+                receipt: receipt.clone()
+            }
+        ),
+        "Recorded { .. }",
+    );
+    assert_eq!(
+        format!("{:?}", FinishOutcome::Repeat { receipt }),
+        "Repeat { .. }"
+    );
 }
 
 #[test]
 fn reviewed_repeat_after_reopen_ignores_findings_and_leaves_cleared_task_unchanged() {
     let mut f = Fixture::new("finish-reviewed-repeat");
-    let summary = prepare_with_reminders(f.store(), INPUTS, 8_000, false);
+    prepare_with_reminders(f.store(), INPUTS, 8_000, false);
     let watermark = f
         .store()
         .read(|conn| binding::meta(conn, WATERMARK_KEY))
@@ -51,11 +71,33 @@ fn reviewed_repeat_after_reopen_ignores_findings_and_leaves_cleared_task_unchang
         .unwrap();
     drop(f.take_reopened());
     let serving = open(f.root()).unwrap();
+    serving.set_clock(Clock::manual(INPUTS.restored_at_ms));
     let choice = ReleaseChoice::SwitchBackOn;
-    simulate_release_with(
-        &serving,
-        ReleaseResult::reviewed(&summary, REVIEW_ID, choice).unwrap(),
+    let (review, findings) = current_review(&serving);
+    let review_id = review.review_id();
+    let receipt = serving
+        .read(|conn| released_receipt(conn, INPUTS.run_id))
+        .unwrap();
+    assert_eq!(receipt, None);
+    assert_eq!(
+        finish(
+            &serving,
+            INPUTS.run_id,
+            FinishDecision::Reviewed {
+                review_id,
+                choice,
+                findings: &findings
+            },
+        )
+        .unwrap(),
+        FinishOutcome::Recorded {
+            receipt: Some(json!({
+                "restore": null, "released": true, "run": INPUTS.run_id,
+                "review_id": review_id, "choice": "switch_back_on",
+            }))
+        },
     );
+    assert!(matches!(serving.restore_hold(), RestoreHold::Held(_)));
     let tasks = serving.read(pending_tasks).unwrap();
     assert_eq!(tasks.len(), 2);
     assert_eq!(tasks[1].code(), "restore_reminders_due");
@@ -84,15 +126,15 @@ fn reviewed_repeat_after_reopen_ignores_findings_and_leaves_cleared_task_unchang
         findings: &[],
     };
     assert_eq!(
-        check_repeat(&reopened, INPUTS.run_id, reviewed(REVIEW_ID, choice)),
+        check_repeat(&reopened, INPUTS.run_id, reviewed(review_id, choice)),
         FinishOutcome::Repeat { receipt },
     );
     for (run, decision) in [
-        ("different-run", reviewed(REVIEW_ID, choice)),
-        (INPUTS.run_id, reviewed(OTHER_REVIEW_ID, choice)),
+        ("different-run", reviewed(review_id, choice)),
+        (INPUTS.run_id, reviewed(REVIEW_ID, choice)),
         (
             INPUTS.run_id,
-            reviewed(REVIEW_ID, ReleaseChoice::KeepAllOff),
+            reviewed(review_id, ReleaseChoice::KeepAllOff),
         ),
         (INPUTS.run_id, FinishDecision::NoReview),
     ] {
@@ -112,7 +154,16 @@ fn no_review_repeat_after_reopen_has_no_receipt() {
     assert!(prepare(f.store(), INPUTS).unwrap().held_flow_ids.is_empty());
     drop(f.take_reopened());
     let serving = open(f.root()).unwrap();
-    simulate_release(&serving);
+    assert_eq!(
+        finish(&serving, INPUTS.run_id, FinishDecision::NoReview).unwrap(),
+        FinishOutcome::Recorded { receipt: None },
+    );
+    assert!(matches!(serving.restore_hold(), RestoreHold::Held(_)));
+    assert_eq!(
+        check_repeat(&serving, INPUTS.run_id, FinishDecision::NoReview),
+        FinishOutcome::Repeat { receipt: None },
+    );
+    assert!(matches!(serving.restore_hold(), RestoreHold::Held(_)));
     drop(serving);
 
     let reopened = open(f.root()).unwrap();
@@ -137,4 +188,102 @@ fn no_review_repeat_after_reopen_has_no_receipt() {
         FinishOutcome::Changed,
     );
     assert!(reopened.read(pending_tasks).unwrap().is_empty());
+}
+
+fn outbox(store: &Store) -> Vec<Vec<SqlValue>> {
+    snapshot_without_lease(store)
+        .into_iter()
+        .find(|(table, _)| table == "outbox")
+        .unwrap()
+        .1
+}
+
+#[test]
+fn copied_revoke_at_the_floor_blocks_every_choice_even_in_backoff() {
+    for choice in [
+        None,
+        Some(ReleaseChoice::KeepAllOff),
+        Some(ReleaseChoice::SwitchBackOn),
+    ] {
+        let mut f = Fixture::new("finish-copied-revoke");
+        f.store()
+            .write(|tx| {
+                if choice.is_some() {
+                    let spec = one_shot(50_000);
+                    add_flow(tx, "timer", "own", None, false);
+                    review::own_payload(tx, "timer", "return 1;", &manifest(&spec))?;
+                    schedule(tx, "timer", &spec, Some(50_000), false);
+                }
+                tx.execute_batch(
+                    "INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at) VALUES
+                       (3,1,'secret.revoke_flow_grants','timer','{}',90000);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let summary = prepare(f.store(), INPUTS).unwrap();
+        assert_eq!(summary.old_rows_through.outbox, 3);
+        drop(f.take_reopened());
+        let store = open(f.root()).unwrap();
+        store.set_clock(Clock::manual(20_000));
+        let reviewed = choice.map(|choice| {
+            let (review, findings) = current_review(&store);
+            assert_eq!(
+                review
+                    .would_resume()
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["timer"],
+            );
+            (review, findings, choice)
+        });
+        let decision = || match &reviewed {
+            Some((review, findings, choice)) => FinishDecision::Reviewed {
+                review_id: review.review_id(),
+                choice: *choice,
+                findings,
+            },
+            None => FinishDecision::NoReview,
+        };
+        let before = snapshot_without_lease(&store);
+        assert!(matches!(
+            finish(&store, INPUTS.run_id, decision()),
+            Err(CoreError::Corrupt(_)),
+        ));
+        assert_eq!(snapshot_without_lease(&store), before);
+
+        store
+            .write(|tx| {
+                tx.execute_batch(
+                    "UPDATE outbox SET failed_at=1,failure_code='test_failed' WHERE seq=3;
+                 INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at) VALUES
+                   (4,1,'secret.revoke_flow_grants','timer','{}',90000);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before = outbox(&store);
+        assert_eq!(before.len(), 2);
+        let result = finish(&store, INPUTS.run_id, decision()).unwrap();
+        assert!(
+            matches!(result, FinishOutcome::Recorded { receipt } if receipt.is_some() == choice.is_some())
+        );
+        assert_eq!(outbox(&store), before);
+        let enabled_timers: i64 = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM flows JOIN schedules USING (flow_id)
+                     WHERE flow_id='timer' AND flows.state='enabled' AND schedules.state='active'
+                       AND next_due_ms=50000",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            enabled_timers,
+            i64::from(choice == Some(ReleaseChoice::SwitchBackOn))
+        );
+    }
 }

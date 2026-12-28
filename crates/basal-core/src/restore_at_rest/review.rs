@@ -20,6 +20,8 @@ mod residence;
 use reason::Reason;
 
 pub use candidates::{Kind, Owner};
+#[cfg(test)]
+pub(super) use composition::tests::{cleared, own_payload};
 pub use composition::{
     Advancement, CandidateDescriptor, CatalogEpoch, Recompute, Snapshot, SnapshotRead,
     read_snapshot, read_store, recompute,
