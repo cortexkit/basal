@@ -41,6 +41,7 @@ use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
+use crate::agent_move::restored_use;
 use crate::error::{CoreError, Result};
 use crate::install;
 
@@ -954,7 +955,7 @@ pub fn answer_on(
             ],
         )
     };
-    if card.kind == DecisionKind::Reenable {
+    let resume_agent = if card.kind == DecisionKind::Reenable {
         let context = match card.context() {
             Ok(context) => context,
             // Nobody can tell what this card asked, so no answer to it changes the
@@ -978,7 +979,23 @@ pub fn answer_on(
         {
             return Ok((Answered::Superseded, None));
         }
-    }
+        match context {
+            DecisionContext::ResumeRemoved { agent_id, .. } => Some(agent_id),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let settle_answer = |state: CardState| -> Result<()> {
+        if settle(state)? == 1 {
+            if let Some(agent) = resume_agent.as_deref() {
+                restored_use::mark_owners_in_tx(tx, Some(agent), None)?;
+            } else {
+                restored_use::mark_flow_used_in_tx(tx, &card.flow_id)?;
+            }
+        }
+        Ok(())
+    };
     card.check_choice_presence(answer)?;
     let state = match answer.choice.as_deref() {
         None => {
@@ -996,6 +1013,7 @@ pub fn answer_on(
             else {
                 unreachable!()
             };
+            settle_answer(CardState::Declined)?;
             crate::grant_loss::stop_polling(tx, &card.flow_id, &provider, &grant)?;
             // Record that the operator switched the flow off. An update, an
             // ensure and a move all keep that. The record of the lost
@@ -1017,6 +1035,11 @@ pub fn answer_on(
         }
         Some(choice) if choice == declined => {
             audit("decision.declined", &card.dedup_key)?;
+            // A late decline still closes the card, but it no longer decides
+            // anything about the automation if the question is stale.
+            if card.kind == DecisionKind::Reenable && stands_at(tx, &card, now_ms)? {
+                settle_answer(CardState::Declined)?;
+            }
             CardState::Declined
         }
         Some(choice) if !options.iter().any(|o| o.id == choice) => {
@@ -1037,7 +1060,7 @@ pub fn answer_on(
             } else {
                 // Manual Resume also withdraws outstanding questions. Record
                 // this answer first so it isn't withdrawn as stale by itself.
-                settle(CardState::Applied)?;
+                settle_answer(CardState::Applied)?;
                 install::enable_as(
                     tx,
                     &card.flow_id,
@@ -1065,6 +1088,7 @@ pub fn answer_on(
                     else {
                         unreachable!()
                     };
+                    settle_answer(CardState::Applied)?;
                     crate::grant_loss::check_now(tx, &card.flow_id, &provider, &grant, now_ms)?;
                     audit("grant.check_now", &card.dedup_key)?;
                 }
@@ -1084,7 +1108,7 @@ pub fn answer_on(
                     }
                     // Enabling closes the flow's open re-enable card as stale.
                     // This one was answered, so record that first.
-                    settle(CardState::Applied)?;
+                    settle_answer(CardState::Applied)?;
                     install::enable(tx, &card.flow_id, now_ms).map_err(|e| match e {
                         install::InstallError::Store(e) => e,
                         other => CoreError::Invalid(other.to_string()),

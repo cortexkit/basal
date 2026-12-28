@@ -12,6 +12,7 @@
 
 use crate::{
     CoreError, Result,
+    agent_move::restored_use,
     decisions::{self, Answered, CardState, DecisionRecord},
     model::RunState,
     reconcile::Resolution,
@@ -220,8 +221,10 @@ impl RecoveredHosts {
                 // A synced resolution can outlive the card commit. Finish that
                 // commit on recovery rather than asking the operator a second time.
                 for card in &cards {
-                    if let Some(choice) = recovered_resolution(card, &before) {
-                        cas(tx, card, CardState::Applied, Some(choice), now)?;
+                    if let Some(choice) = recovered_resolution(card, &before)
+                        && cas(tx, card, CardState::Applied, Some(choice), now)?
+                    {
+                        restored_use::mark_flow_used_in_tx(tx, &card.flow_id)?;
                     }
                 }
                 decisions::open_cards(tx)
@@ -328,9 +331,12 @@ impl RecoveredHosts {
             } else {
                 CardState::Declined
             };
-            let apply_in = |tx: &Transaction<'_>| {
+            let apply_in = |tx: &Transaction<'_>, stands: bool| {
                 let changed = cas(tx, &card, state, choice, now)?;
                 if changed {
+                    if choice.is_some() && stands {
+                        restored_use::mark_flow_used_in_tx(tx, &card.flow_id)?;
+                    }
                     crate::reconcile::audit_answer(
                         tx,
                         crate::decisions::OPERATOR_ACTOR,
@@ -349,41 +355,48 @@ impl RecoveredHosts {
             };
             // Leave has no log record, but shares the answer's actor serialization
             // so it cannot win the card CAS halfway through an effective answer.
-            let changed =
-                if let Some(run) = self.registry().get(id) {
-                    let entrant = run
-                        .enter()
-                        .map_err(|_| CoreError::Unavailable("run is closing".into()))?;
-                    entrant.finish(|r| {
-                        if r.state().calls.get(&position).is_some_and(|c| {
-                            c.resolutions.iter().any(|r| r.attempts == card.instance)
-                        }) {
-                            return Ok(false);
+            let changed = if let Some(run) = self.registry().get(id) {
+                let entrant = run
+                    .enter()
+                    .map_err(|_| CoreError::Unavailable("run is closing".into()))?;
+                entrant.finish(|r| {
+                    let call = r.state().calls.get(&position);
+                    if call
+                        .is_some_and(|c| c.resolutions.iter().any(|r| r.attempts == card.instance))
+                    {
+                        return Ok(false);
+                    }
+                    let stands = call.is_some_and(|c| {
+                        c.unknown.is_some()
+                            && c.arrival.is_none()
+                            && c.intent
+                                .as_ref()
+                                .is_some_and(|i| i.attempts == card.instance)
+                    });
+                    self.store.write(|tx| apply_in(tx, stands))
+                })?
+            } else {
+                // On a live run, leave keeps the run waiting for a later
+                // answer. A closed run has nothing left to wait for, and no
+                // second card is raised for the same attempt, so leaving it
+                // settles the record. An expired card settles nothing; the
+                // row stays visible in the self-diagnosis findings.
+                self.registry()
+                    .accounting_write(&card.flow_id, &self.store, |tx| {
+                        let stands = choice.is_some() && closed_stands(tx, &card)?;
+                        let changed = apply_in(tx, stands)?;
+                        if changed && stands {
+                            crate::closed_obligations::settle_answered(
+                                tx,
+                                id,
+                                position,
+                                decisions::LEAVE,
+                                now,
+                            )?;
                         }
-                        self.store.write(|tx| apply_in(tx))
+                        Ok(changed)
                     })?
-                } else {
-                    // On a live run, leave keeps the run waiting for a later
-                    // answer. A closed run has nothing left to wait for, and no
-                    // second card is raised for the same attempt, so leaving it
-                    // settles the record. An expired card settles nothing; the
-                    // row stays visible in the self-diagnosis findings.
-                    self.registry()
-                        .accounting_write(&card.flow_id, &self.store, |tx| {
-                            let stands = choice.is_some() && closed_stands(tx, &card)?;
-                            let changed = apply_in(tx)?;
-                            if changed && stands {
-                                crate::closed_obligations::settle_answered(
-                                    tx,
-                                    id,
-                                    position,
-                                    decisions::LEAVE,
-                                    now,
-                                )?;
-                            }
-                            Ok(changed)
-                        })?
-                };
+            };
             return Ok((
                 if changed {
                     Answered::Now(state)
@@ -578,6 +591,7 @@ impl RecoveredHosts {
             records.append(state.generation, Body::Resolution(record))?;
             if resolution != Resolution::Cancel {
                 self.store.write(|tx| {
+                    restored_use::mark_flow_used_in_tx(tx, run.flow())?;
                     crate::reconcile::audit_answer(
                         tx,
                         actor,
@@ -712,6 +726,7 @@ impl RecoveredHosts {
                 }
                 let receipt =
                     Receipt::Value(crate::ids::payload_hash(outcome.settlement, &outcome.value));
+                restored_use::mark_flow_used_in_tx(tx, &history.flow_id)?;
                 if sql::settle_obligation(tx, id, position, row.handle.as_deref(), receipt, now)?
                     != SettleResult::Settled
                 {
@@ -763,6 +778,7 @@ impl RecoveredHosts {
                 {
                     return Err(CoreError::Invalid("superseded obligation attempt".into()));
                 }
+                restored_use::mark_flow_used_in_tx(tx, &history.flow_id)?;
                 if !crate::closed_obligations::settle_answered(tx, id, position, choice, now)? {
                     return Err(CoreError::Invalid("obligation changed".into()));
                 }
@@ -966,6 +982,7 @@ struct CancelWrite {
     card: Option<DecisionRecord>,
     actor: String,
     id: String,
+    flow_id: String,
     position: u64,
     now: i64,
 }
@@ -981,6 +998,7 @@ impl TerminalEffects for CancelEffects {
             card: self.card.clone(),
             actor: self.actor.clone(),
             id: self.id.clone(),
+            flow_id: live.flow_id.clone(),
             position: self.position,
             now: self.now,
         }))
@@ -988,6 +1006,7 @@ impl TerminalEffects for CancelEffects {
 }
 impl TerminalWrite for CancelWrite {
     fn apply(&self, tx: &Transaction<'_>) -> Result<()> {
+        restored_use::mark_flow_used_in_tx(tx, &self.flow_id)?;
         self.inner.apply(tx)?;
         if let Some(card) = &self.card {
             cas(tx, card, CardState::Applied, Some("cancel"), self.now)?;
@@ -1015,6 +1034,7 @@ impl RecoveredHosts {
                 ));
             }
             let live = sql::live(tx, id)?.ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
+            restored_use::mark_flow_used_in_tx(tx, &live.flow_id)?;
             sql::close_history_lost(tx, &live, now, sql::LostSnapshotMode::LiveReconcile)?;
             sql::advance_log_hwm(tx, self.watermark.synced_lsn())?;
             crate::reconcile::audit(

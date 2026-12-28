@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
 use crate::admission::{self, Admission, AdmitContext};
+use crate::agent_move::restored_use;
 use crate::display::BOUND_PARAMS;
 use crate::dry_run_runtime::PreparedPreview;
 use crate::events::{self, HeaderMatch, Notice};
@@ -302,6 +303,11 @@ impl RunAdmission {
             Err(refused) => return Ok(refused),
         };
         let approved = approved.expect("the gate refuses a flow without an approval");
+        let owner = if preview_inputs.is_none() {
+            restored_use::flow_owner(tx, flow)?
+        } else {
+            None
+        };
         crate::state_epoch::reset(tx, flow, grant.state_epoch, ctx.now_ms)?;
         let (run_id, seq) = next_run_id(tx, self.store.store_id())?;
         let snapshot = crate::runs::snapshot(
@@ -356,6 +362,7 @@ impl RunAdmission {
         )?;
         tx.execute("INSERT INTO trigger_inbox(flow_id,trigger_id,attempt,run_id,admitted_at) VALUES (?1,?2,?3,?4,?5)",
             params![flow, trigger_id, attempt, run_id, ctx.now_ms])?;
+        restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
         self.at(&run_id, Boundary::AdmissionWritten)?;
         Ok(Admission::Admitted { run_id })
     }
