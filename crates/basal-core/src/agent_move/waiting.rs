@@ -307,11 +307,14 @@ impl Waiting {
         self.code_hash != UNKNOWN_HASH && self.code_hash != *code_hash
     }
 
-    /// Whether the flow still waits for the same version since the same move.
+    /// Whether the same move and version still allow the worker to look at it.
     pub(crate) fn still(&self, conn: &Connection) -> Result<bool> {
         Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_move_pending
-               WHERE flow_id=?1 AND cut_id=?2 AND version=?3 AND code_hash=?4)",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM agent_move_pending
+                   WHERE flow_id=?1 AND cut_id=?2 AND version=?3 AND code_hash=?4 AND NOT {})",
+                super::copied_pending("restore")
+            ),
             params![
                 self.flow_id,
                 self.arrival,
@@ -355,14 +358,15 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
                 c.state,c.disposition,c.rejected_reason,COALESCE(c.sending=0 AND c.send_result='filed',0),
                 EXISTS(SELECT 1 FROM install_cards n WHERE n.flow_id=p.flow_id AND n.version>p.version
                          AND n.state='pending' AND n.send_result='filed'),
-                c.retry_at IS NOT NULL,p.since
+                c.retry_at IS NOT NULL,p.since,{}
          FROM agent_move_pending p JOIN flows f ON f.flow_id=p.flow_id
          LEFT JOIN template_instances t ON t.flow_id=p.flow_id
          LEFT JOIN install_cards c ON c.flow_id=p.flow_id AND c.version=p.version
          WHERE f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?2)
            AND (?1 IS NULL OR p.flow_id IN (SELECT value FROM json_each(?1)))
          ORDER BY p.since,p.flow_id",
-        held("p.flow_id", "TRUE")
+        held("p.flow_id", "TRUE"),
+        super::copied_pending("p.restore")
     ))?;
     let mut rows = stmt.query(params![flows, now_ms])?;
     let mut waiting = Vec::new();
@@ -400,7 +404,8 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
             None => found
                 .unwrap_or_else(|| Reason::new(if fresh { NOT_CHECKED } else { NOT_READY }, None)),
         };
-        let due = if card.is_some() || held || checking {
+        let copied: bool = r.get(18)?;
+        let due = if copied || card.is_some() || held || checking {
             Due::Never
         } else if fresh {
             Due::Now
@@ -550,9 +555,21 @@ pub(crate) fn mark_told(conn: &Connection, arrival: &Arrival) -> Result<()> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (flow_id, text) in flows {
-        let mut last = LastCheck::read(text.as_deref());
+        mark_pending_told(conn, &flow_id, text.as_deref())?;
+    }
+    Ok(())
+}
+
+/// Suppresses an arrival notice without changing the last check's explanation.
+pub(crate) fn mark_pending_told(
+    conn: &Connection,
+    flow_id: &str,
+    text: Option<&str>,
+) -> Result<()> {
+    let mut last = LastCheck::read(text);
+    if !last.told {
         last.told = true;
-        last.write(conn, &flow_id)?;
+        last.write(conn, flow_id)?;
     }
     Ok(())
 }
