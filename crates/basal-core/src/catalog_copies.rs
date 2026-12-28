@@ -851,25 +851,15 @@ fn detach_copy(
             |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)),
         )
         .optional()?;
-    // An intent can exist without a flow, and its flow id might now belong to
-    // an unrelated flow. Only detach rows owned by this copy.
-    let had_flow = tx.execute(
-        "UPDATE flows SET removed=1,removed_by='catalog',removed_at=?4,approved_version=NULL
-        WHERE flow_id=?1 AND package=?2 AND owner=?3",
-        params![flow, package, agent, now],
-    )? != 0;
+    let had_flow = mark_detached_flow(tx, flow, package, agent, now)?;
     let runs = if had_flow {
         let runs = crate::run_removal::capture_catalog(tx, flow, now, generation)?;
-        stop_flow(tx, flow)?;
-        tx.execute("DELETE FROM kv WHERE flow_id=?1", [flow])?;
+        clear_detached_flow_work(tx, flow)?;
         runs
     } else {
         Vec::new()
     };
-    tx.execute("UPDATE catalog_copies SET intent='off',intent_seq=intent_seq+1,version=NULL,
-         approved_card_id=NULL,approved_via=NULL,serving_install_id=NULL,serving_had_statements=0,kv_epoch=NULL,
-        update_version=NULL,update_code=NULL,first_use_code=NULL,declined_card_id=NULL,declined_generation=NULL,
-        removed_by='catalog',detach_deferred=NULL,detach_generation=NULL WHERE flow_id=?1", [flow])?;
+    clear_detached_intent(tx, flow)?;
     supersede_open(tx, flow, now)?;
     if let Some((version, id)) = grant {
         crate::secret_revocation::retire_catalog_install(tx, flow, &id, version, now)?;
@@ -877,6 +867,36 @@ fn detach_copy(
     clear_copy_use(tx, flow, package, agent)?;
     enqueue_copy_changed(tx, flow, CopyState::NotInstalled, now)?;
     Ok((runs, had_flow))
+}
+
+pub(crate) fn mark_detached_flow(
+    tx: &Transaction<'_>,
+    flow: &str,
+    package: &str,
+    agent: &str,
+    now: i64,
+) -> crate::Result<bool> {
+    // An intent can exist without a flow, and its flow id might now belong to
+    // an unrelated flow. Only detach rows owned by this copy.
+    Ok(tx.execute(
+        "UPDATE flows SET removed=1,removed_by='catalog',removed_at=?4,approved_version=NULL
+        WHERE flow_id=?1 AND package=?2 AND owner=?3",
+        params![flow, package, agent, now],
+    )? != 0)
+}
+
+pub(crate) fn clear_detached_flow_work(tx: &Transaction<'_>, flow: &str) -> crate::Result<()> {
+    stop_flow(tx, flow)?;
+    tx.execute("DELETE FROM kv WHERE flow_id=?1", [flow])?;
+    Ok(())
+}
+
+pub(crate) fn clear_detached_intent(tx: &Transaction<'_>, flow: &str) -> crate::Result<()> {
+    tx.execute("UPDATE catalog_copies SET intent='off',intent_seq=intent_seq+1,version=NULL,
+         approved_card_id=NULL,approved_via=NULL,serving_install_id=NULL,serving_had_statements=0,kv_epoch=NULL,
+        update_version=NULL,update_code=NULL,first_use_code=NULL,declined_card_id=NULL,declined_generation=NULL,
+        removed_by='catalog',detach_deferred=NULL,detach_generation=NULL WHERE flow_id=?1", [flow])?;
+    Ok(())
 }
 
 fn clear_copy_use(
