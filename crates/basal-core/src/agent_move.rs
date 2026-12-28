@@ -44,6 +44,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use self::restored_use::State as RestoreUse;
 use crate::standing::{self, UNKNOWN_HASH};
 use crate::{CoreError, Result, catalog_use, packages::catalog_copies, schedule::SchedulerConfig};
 pub use stream::{DecodeError, FORMAT, STREAM_CAP, Staged};
@@ -61,7 +62,8 @@ const REPLACED_REASON: &str = "replaced_by_move";
 
 /// A SQL condition on a row of `flows`: a person switched the flow off. A move
 /// keeps that when it stops the flow itself, because the agent can start the
-/// same template here again, and the person's stop then still holds.
+/// same template here again, and the person's stop then still holds. Stops
+/// imposed by restore or replacement belong to the old copy, not the person.
 const STOPPED_BY_PERSON: &str = "(state='disabled' AND disabled_by LIKE 'operator:%'
     AND disabled_by NOT IN ('operator:restore','operator:replacement'))";
 
@@ -507,7 +509,8 @@ pub fn has_live_flows(conn: &Connection, agent: &str) -> Result<bool> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Local {
     /// Nothing the cut lacks: no live flow, or live flows that match the
-    /// last cut this computer exported or imported for the agent.
+    /// last cut this computer exported or imported for the agent. A direct
+    /// move can also replace a restored copy nobody used.
     AtCut,
     /// Live flows with data no recorded cut holds.
     Advanced,
@@ -520,6 +523,24 @@ pub enum Local {
     /// carry ([`own_flows`]). Flows left that way by a cut that carried
     /// nothing are unused again for the next cut until they change.
     Unused,
+}
+
+/// What the receiver knows about the arriving cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrivalKind {
+    /// A confirmed direct move, not an archive file or carried import.
+    DirectMove,
+    /// An archive file, a carried import, or an unclassified arrival.
+    Ordinary,
+}
+
+/// Whether even an empty direct move can replace the whole restored copy.
+/// Local history is not evidence of use when it came from the backup.
+pub fn can_replace_restored(conn: &Connection, agent: &str, kind: ArrivalKind) -> Result<bool> {
+    let restored = restored_use::read(conn, agent)?;
+    Ok(kind == ArrivalKind::DirectMove
+        && restored == Some(RestoreUse::Unused)
+        && hold(conn, agent)?.is_none())
 }
 
 /// The flow ids a cut of the agent (`?1`) would carry: live flows and live
@@ -582,6 +603,22 @@ fn first_use(conn: &Connection, agent: &str) -> Result<Option<(&'static str, Str
 }
 
 pub fn local(conn: &Connection, agent: &str) -> Result<Local> {
+    local_for_arrival(conn, agent, ArrivalKind::Ordinary)
+}
+
+pub fn local_for_arrival(conn: &Connection, agent: &str, kind: ArrivalKind) -> Result<Local> {
+    match restored_use::read(conn, agent)? {
+        Some(RestoreUse::Used) => Ok(Local::Advanced),
+        Some(RestoreUse::Unused)
+            if kind == ArrivalKind::DirectMove && hold(conn, agent)?.is_none() =>
+        {
+            Ok(Local::AtCut)
+        }
+        _ => local_history(conn, agent),
+    }
+}
+
+fn local_history(conn: &Connection, agent: &str) -> Result<Local> {
     if !has_live_flows(conn, agent)? {
         return Ok(Local::AtCut);
     }
@@ -624,17 +661,21 @@ pub fn local(conn: &Connection, agent: &str) -> Result<Local> {
 pub struct Advance {
     /// `local_runs`, `local_data` or `open_card` (see [`first_use`]) when no
     /// earlier cut of the agent was recorded here; `local_changes_since_cut`
-    /// when one was and the flows changed since.
+    /// when one was and the flows changed since, or for use after a restore.
     pub code: &'static str,
     /// The flow it names: its display name, when one can be worded, and its
     /// id. `None` for `local_changes_since_cut`, which no single flow explains.
     pub flow: Option<(Option<String>, String)>,
+    used_since_restore: bool,
 }
 
 impl Advance {
-    /// One plain sentence, at most `max` bytes: the display name is left out
-    /// when the whole sentence would be longer.
+    /// One plain sentence. Fixed reasons stay intact. A flow-specific reason
+    /// is capped at `max` bytes, dropping its display name if needed.
     pub fn sentence(&self, max: usize) -> String {
+        if self.used_since_restore {
+            return "This Fonso's automations were used on the destination computer after the backup was restored.".into();
+        }
         let Some((name, flow)) = &self.flow else {
             return "this Fonso's automations changed on this computer since its last move".into();
         };
@@ -663,17 +704,26 @@ impl Advance {
 
 /// Explains a [`Local::Advanced`] answer of [`local`].
 pub fn advance(conn: &Connection, agent: &str) -> Result<Advance> {
+    if restored_use::read(conn, agent)? == Some(RestoreUse::Used) {
+        return Ok(Advance {
+            code: "local_changes_since_cut",
+            flow: None,
+            used_since_restore: true,
+        });
+    }
     if !has_cut_history(conn, agent)?
         && let Some((code, flow)) = first_use(conn, agent)?
     {
         return Ok(Advance {
             code,
             flow: Some((crate::display::stored_name(conn, &flow, None)?, flow)),
+            used_since_restore: false,
         });
     }
     Ok(Advance {
         code: "local_changes_since_cut",
         flow: None,
+        used_since_restore: false,
     })
 }
 
@@ -1215,6 +1265,7 @@ pub fn release(
     if !already_moved {
         catalog_copies::release_agent_copies(tx, agent, now_ms)?;
     }
+    restored_use::clear_in_tx(tx, agent)?;
     Ok(Released {
         flows,
         queued_events,
@@ -1275,6 +1326,7 @@ pub fn archive(
          ON CONFLICT(agent_id) DO UPDATE SET kind='archived',cut_id=excluded.cut_id,holder=excluded.holder,at=excluded.at",
         params![agent, cut_id, archive, now_ms],
     )?;
+    restored_use::clear_in_tx(tx, agent)?;
     Ok(Released {
         flows,
         queued_events,
@@ -1304,6 +1356,7 @@ pub fn reopen_with_schedule(
     if reopened {
         catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
         crate::templates::raise_early_ends(tx, now)?;
+        restored_use::clear_in_tx(tx, agent)?;
     }
     Ok(reopened)
 }
@@ -1505,8 +1558,22 @@ pub fn activate(
     staged: &Staged,
     now_ms: i64,
 ) -> Result<std::result::Result<String, ActivateRefusal>> {
+    activate_for_arrival(tx, agent, cut_id, staged, now_ms, ArrivalKind::Ordinary)
+}
+
+/// Like [`activate`], but a confirmed direct move replaces the entire unused
+/// restored copy, including scripts that aren't in the cut. This also applies
+/// when the cut carries no flows.
+pub fn activate_for_arrival(
+    tx: &Transaction,
+    agent: &str,
+    cut_id: &str,
+    staged: &Staged,
+    now_ms: i64,
+    kind: ArrivalKind,
+) -> Result<std::result::Result<String, ActivateRefusal>> {
     tx.execute_batch("SAVEPOINT agent_move_activate")?;
-    let outcome = write_staged(tx, agent, cut_id, staged, now_ms);
+    let outcome = write_staged(tx, agent, cut_id, staged, now_ms, kind);
     match &outcome {
         Ok(Ok(_)) => tx.execute_batch("RELEASE agent_move_activate")?,
         _ => tx.execute_batch("ROLLBACK TO agent_move_activate; RELEASE agent_move_activate")?,
@@ -1520,25 +1587,43 @@ fn write_staged(
     cut_id: &str,
     staged: &Staged,
     now_ms: i64,
+    kind: ArrivalKind,
 ) -> Result<std::result::Result<String, ActivateRefusal>> {
     use stream::{
         CALL, FLOW, GENERATION, HISTORY, INSTANCE, KV, POLICY, SCHEDULE, SNAPSHOT, VERSION, insert,
         values,
     };
-    // A live run can still commit its kv overlay into the receiver's copy.
-    // Only a live run blocks here: a stray open card on flows about to be
-    // replaced would otherwise hold the move at `imported` indefinitely.
-    if let Some(busy) = busy(tx, agent)?.filter(|b| b.code == "run_active") {
+    let restored = restored_use::read(tx, agent)?;
+    if kind == ArrivalKind::DirectMove && restored == Some(RestoreUse::Used) {
+        return Ok(Err(ActivateRefusal::Advanced));
+    }
+    let prior_hold = hold(tx, agent)?;
+    let unused_restore_move =
+        kind == ArrivalKind::DirectMove && restored == Some(RestoreUse::Unused);
+    let replace_restored = unused_restore_move && prior_hold.is_none();
+    // Ordinarily only a live run blocks activation: it can still commit
+    // its kv overlay. An unused restore also needs every open outcome and
+    // waiting card settled before its old copy can be discarded.
+    if let Some(busy) = busy(tx, agent)?.filter(|b| replace_restored || b.code == "run_active") {
         return Ok(Err(ActivateRefusal::Busy(busy)));
     }
-    if local(tx, agent)? == Local::Advanced {
+    if unused_restore_move && let Some(Hold::Frozen { cut_id }) = &prior_hold {
+        // The outbound cut can still be transferred, even if its fingerprint
+        // matches these rows. An incoming cut must not change the frozen copy.
+        return Ok(Err(ActivateRefusal::Busy(Busy {
+            code: "move_in_progress",
+            reason: format!("another move of this agent (cut {cut_id}) has not finished"),
+        })));
+    }
+    if restored == Some(RestoreUse::Used)
+        || (!replace_restored && local_history(tx, agent)? == Local::Advanced)
+    {
         return Ok(Err(ActivateRefusal::Advanced));
     }
     if let Some(collision) = collision(tx, agent, staged)? {
         return Ok(Err(ActivateRefusal::Collision(collision)));
     }
     // Settle local detaches before writing the incoming copy's values.
-    let prior_hold = hold(tx, agent)?;
     let departed = matches!(prior_hold, Some(Hold::Moved { .. } | Hold::Archived { .. }));
     if departed {
         catalog_copies::finish_deferred_detaches(tx, agent, now_ms)?;
@@ -1557,9 +1642,10 @@ fn write_staged(
             .collect::<rusqlite::Result<_>>()?
     };
     let incoming: BTreeSet<String> = staged.flow_ids().into_iter().collect();
-    // After a recorded move away or archive, the incoming copy says what the
-    // agent still has. Without one, nothing that is only here ever left.
-    let own: BTreeSet<String> = if departed {
+    // A recorded departure or a replaceable restore makes the incoming cut
+    // authoritative for the whole set. Otherwise keep scripts that only
+    // ever lived here.
+    let own: BTreeSet<String> = if departed || replace_restored {
         BTreeSet::new()
     } else {
         let mut stmt = tx.prepare(&own_flows())?;
@@ -1588,7 +1674,9 @@ fn write_staged(
         if !incoming.contains(flow) {
             // A flow of the agent here that the incoming copy doesn't carry:
             // its versions are gone with the old copy, so it ends removed
-            // rather than enabled with nothing to run.
+            // rather than enabled with nothing to run. A Catalog detach can
+            // leave the restore's stop behind. Mark that row replaced too,
+            // so a later copy approval lifts the stop the move gives it.
             tx.execute(
                 &format!(
                     "UPDATE flows SET owner=?2, state='disabled', \
@@ -1596,7 +1684,7 @@ fn write_staged(
                      disabled_reason=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_reason ELSE '{REPLACED_REASON}' END, \
                      disabled_at=CASE WHEN {STOPPED_BY_PERSON} THEN disabled_at ELSE ?4 END, \
                      approved_version=NULL, removed=1, removed_by=?5, removed_at=?4
-                     WHERE flow_id=?1 AND removed_by IS NOT 'catalog'"
+                     WHERE flow_id=?1 AND (removed_by IS NOT 'catalog' OR disabled_by='operator:restore')"
                 ),
                 params![flow, agent, MOVE_ACTOR, now_ms, REPLACED],
             )?;
@@ -2005,6 +2093,7 @@ fn write_staged(
         [agent],
     )?;
     catalog_use::request_sync(tx)?;
+    restored_use::clear_in_tx(tx, agent)?;
     Ok(Ok(fingerprint(tx, agent)?))
 }
 
