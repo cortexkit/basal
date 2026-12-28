@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use super::*;
 use crate::schema::MIGRATIONS;
 
+#[path = "tests/replacement.rs"]
+mod replacement;
+
 pub(super) const AGENT: &str = "agent_0123456789abcdef";
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BACK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
