@@ -52,6 +52,9 @@ pub use stream::{DecodeError, FORMAT, STREAM_CAP, Staged};
 /// How `flows.disabled_by` records a flow that moved in and waits for this
 /// computer's approval, and how `removed_by` begins on a tombstoned flow.
 pub const MOVE_ACTOR: &str = "move";
+// Kept only in the pending row's restore object. The move stream copies only
+// its source enable/disable fields, not this computer's approval hold.
+pub(crate) const COPIED_PENDING: &str = "copied_pending";
 const MOVED_PREFIX: &str = "moved:";
 /// `removed_by` of a local flow of the agent that an incoming copy replaced
 /// without carrying it: the flow is gone, but not because the agent moved
@@ -2210,7 +2213,7 @@ fn template_move_block(
 }
 
 /// Makes pending moved flows due for a check now: all of them (`None`), one
-/// flow, or every instance of one template or package.
+/// flow, or every instance of one template or package. Copied waits are retired.
 pub fn recheck(
     tx: &Transaction,
     flow_id: Option<&str>,
@@ -2218,19 +2221,32 @@ pub fn recheck(
     now_ms: i64,
 ) -> Result<usize> {
     Ok(tx.execute(
-        "UPDATE agent_move_pending SET retry_at=?3,retries=0 WHERE (?1 IS NULL OR flow_id=?1)
-           AND (?2 IS NULL OR flow_id IN (SELECT flow_id FROM flows WHERE package=?2))",
+        &format!(
+            "UPDATE agent_move_pending SET retry_at=?3,retries=0 WHERE (?1 IS NULL OR flow_id=?1)
+               AND (?2 IS NULL OR flow_id IN (SELECT flow_id FROM flows WHERE package=?2))
+               AND NOT {}",
+            copied_pending("restore")
+        ),
         params![flow_id, package, now_ms],
     )?)
 }
 
+/// SQL predicate on a pending row's `restore` column; only a JSON boolean
+/// written locally retires the wait.
+pub(crate) fn copied_pending(restore: &str) -> String {
+    format!("json_type({restore},'$.{COPIED_PENDING}') IS 'true'")
+}
+
 /// When the next pending check falls due, if any is scheduled.
 pub fn next_check_at(conn: &Connection) -> Result<Option<i64>> {
-    Ok(
-        conn.query_row("SELECT MIN(retry_at) FROM agent_move_pending", [], |r| {
-            r.get(0)
-        })?,
-    )
+    Ok(conn.query_row(
+        &format!(
+            "SELECT MIN(retry_at) FROM agent_move_pending WHERE retry_at IS NOT NULL AND NOT {}",
+            copied_pending("restore")
+        ),
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 /// How long after its arrival a flow still makes up for the times that passed
@@ -2309,6 +2325,15 @@ fn start_schedule(tx: &Transaction, flow_id: &str, since_ms: i64, now_ms: i64) -
 /// nothing would check for it here. Nothing changes when the flow isn't waiting,
 /// or when someone else has disabled or enabled it since it arrived.
 pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
+    lift_move_inner(tx, flow_id, now_ms, false)
+}
+
+fn lift_move_inner(
+    tx: &Transaction,
+    flow_id: &str,
+    now_ms: i64,
+    keep_copied_paused: bool,
+) -> Result<bool> {
     let waiting: Option<(String, i64)> = tx
         .query_row(
             "SELECT restore,since FROM agent_move_pending WHERE flow_id=?1",
@@ -2331,6 +2356,18 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
     let restore: Map<String, Value> = serde_json::from_str(&restore)
         .map_err(|e| CoreError::Corrupt(format!("move restore of {flow_id}: {e}")))?;
     if restore.get("state").and_then(Value::as_str) == Some("enabled") {
+        if keep_copied_paused
+            && restore.get(COPIED_PENDING).and_then(Value::as_bool) == Some(true)
+            && crate::replacement_stop::read(tx, flow_id)?.is_none()
+        {
+            // Package reconciliation can settle the version but cannot resume a restored copy.
+            tx.execute(
+                "UPDATE flows SET disabled_by=?2,disabled_reason='restored',disabled_at=?3 WHERE flow_id=?1",
+                params![flow_id, crate::restore_at_rest::RESTORE_HOLD, now_ms],
+            )?;
+            crate::schedule::table::disable_at_ms(tx, flow_id, now_ms)?;
+            return Ok(true);
+        }
         let change = crate::install::restore_enable_flag(tx, flow_id, now_ms)?;
         // An instance that ended while it waited keeps its schedule stopped.
         if !crate::packages::removed(tx, flow_id)? {
@@ -2370,9 +2407,9 @@ pub fn lift_move(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
     Ok(true)
 }
 
-/// Ends the wait of a moved instance that an ensure or a repeated
-/// `flow.instantiate` points at a version approved here, whichever version
-/// the source ran. The caller has checked that approval in this transaction
+/// Ends the wait of a moved instance that a repeated `flow.instantiate`
+/// points at a version approved here, whichever version the source ran.
+/// The caller has checked that approval in this transaction
 /// and saved the version on the flow. Call this before replacing the
 /// schedule: due times that passed during the move are then owed under
 /// `missed`, as when any running instance changes version, unless the instance
@@ -2387,7 +2424,28 @@ pub(crate) fn lift_reissued(
     reopened: bool,
     now_ms: i64,
 ) -> Result<()> {
-    if lift_move(tx, flow_id, now_ms)? && reopened {
+    lift_reissued_inner(tx, flow_id, reopened, now_ms, false)
+}
+
+/// The package reconciler can settle the move with an approved version, but
+/// only an explicit Resume should start a restored copy after reconciliation.
+pub(crate) fn lift_ensured(
+    tx: &Transaction,
+    flow_id: &str,
+    reopened: bool,
+    now_ms: i64,
+) -> Result<()> {
+    lift_reissued_inner(tx, flow_id, reopened, now_ms, true)
+}
+
+fn lift_reissued_inner(
+    tx: &Transaction,
+    flow_id: &str,
+    reopened: bool,
+    now_ms: i64,
+    keep_copied_paused: bool,
+) -> Result<()> {
+    if lift_move_inner(tx, flow_id, now_ms, keep_copied_paused)? && reopened {
         let now = jiff::Timestamp::from_millisecond(now_ms)
             .map_err(|e| CoreError::Invalid(e.to_string()))?;
         crate::schedule::table::disable(tx, flow_id, now)?;
@@ -2499,11 +2557,14 @@ impl crate::Runtime {
         // Most computers never receive a move: they answer from a read and
         // open no write transaction for every approval or instance event.
         let any: bool = self.store().read(|c| {
-            Ok(
-                c.query_row("SELECT EXISTS(SELECT 1 FROM agent_move_pending)", [], |r| {
-                    r.get(0)
-                })?,
-            )
+            Ok(c.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM agent_move_pending WHERE NOT {})",
+                    copied_pending("restore")
+                ),
+                [],
+                |r| r.get(0),
+            )?)
         })?;
         if !any {
             return Ok(());
@@ -2531,10 +2592,14 @@ impl crate::Runtime {
         let now = self.config().clock.now_ms();
         let report = self.store().write(|tx| {
             let mut report = CheckReport::default();
+            let mut can_check = tx.prepare(&format!(
+                "SELECT NOT {} AND (?2 IS NULL OR COALESCE(retry_at<=?2,0))
+                 FROM agent_move_pending WHERE flow_id=?1",
+                copied_pending("restore")
+            ))?;
             for p in pending(tx, flow_id)? {
-                if due_only && !tx.query_row(
-                    "SELECT COALESCE(retry_at<=?2,0) FROM agent_move_pending WHERE flow_id=?1",
-                    params![p.flow_id, now], |row| row.get::<_, bool>(0),
+                if !can_check.query_row(
+                    params![p.flow_id, due_only.then_some(now)], |row| row.get::<_, bool>(0),
                 )? {
                     continue;
                 }

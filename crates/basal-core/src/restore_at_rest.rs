@@ -44,6 +44,8 @@ mod event_floor;
 #[cfg(test)]
 mod move_tests;
 #[cfg(test)]
+mod moved;
+#[cfg(test)]
 pub(crate) mod programs_tests;
 #[cfg(test)]
 mod queues;
@@ -70,6 +72,7 @@ pub use programs::release::{PendingTask, confirm_pending_task, pending_tasks};
 pub(crate) use serving::validate_serving;
 pub use stopped::{Reminder, ReminderOutcome};
 
+pub(crate) const RESTORE_HOLD: &str = stopped::RESTORE_HOLD;
 const MARKER_KEY: &str = "restore.at_rest";
 const MARKER_VERSION: u32 = 1;
 

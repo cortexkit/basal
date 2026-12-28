@@ -2754,13 +2754,15 @@ fn early_ends(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<(Strin
          WHERE f.removed=0 AND f.agent_retirement IS NULL AND t.expiry_notified=0
            AND t.expires_at>?1 AND t.expires_at<>?2
            AND {at} IS NOT NULL AND {}
+            AND NOT EXISTS(SELECT 1 FROM agent_move_pending p WHERE p.flow_id=f.flow_id AND {})
            AND (s.next_due_ms IS NOT NULL
                 OR EXISTS(SELECT 1 FROM schedule_fires p WHERE p.flow_id=t.flow_id)
                 OR EXISTS(SELECT 1 FROM live_runs r WHERE r.flow_id=t.flow_id))
          ORDER BY t.flow_id",
         max_lifetime("package_versions"),
         max_lifetime("catalog_installs"),
-        crate::agent_move::not_held("t.flow_id")
+        crate::agent_move::not_held("t.flow_id"),
+        crate::agent_move::copied_pending("p.restore")
     ))?;
     let mut rows = stmt.query([now, NO_INSTANCE_END])?;
     let mut early = Vec::new();

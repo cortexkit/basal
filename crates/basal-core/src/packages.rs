@@ -1187,7 +1187,7 @@ impl Runtime {
             }
             materialize_version(tx, &id, version, now)?;
             crate::attribution::flow_approved(tx, &id, false, now)?;
-            crate::agent_move::lift_reissued(tx, &id, was_removed, now)?;
+            crate::agent_move::lift_ensured(tx, &id, was_removed, now)?;
             if replaced {
                 crate::agent_move::lift_replaced(tx, &id, now)?;
             }

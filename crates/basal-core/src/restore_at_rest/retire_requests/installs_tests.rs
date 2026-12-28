@@ -274,6 +274,24 @@ fn marks_only_the_last_nonapproved_attempt_of_each_current_catalog_intent() {
 }
 
 #[test]
+fn retiring_the_move_preserves_the_card_reason_and_stops_the_unfiled_request() {
+    let (_folder, store) = copied_store("retired-arrival", fixtures::seed_moved_waits);
+    store
+        .write(|tx| {
+            retire_held(tx)?;
+            crate::restore_at_rest::moved::retire(tx)?;
+            let rows = waiting::list(tx, None, NOW)?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].reason.code, CARD_ENDED);
+            assert_eq!(rows[1].reason.code, waiting::NOT_CHECKED);
+            assert!(rows.iter().all(|row| row.due == Due::Never));
+            assert!(waiting::untold(tx, NOW)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn retirement_ends_the_exact_moved_flow_card_without_inventing_one() {
     let (f, store) = copied_store("retired-moved-flow", fixtures::seed_moved_waits);
     let before = store.read(|conn| waiting::list(conn, None, NOW)).unwrap();
