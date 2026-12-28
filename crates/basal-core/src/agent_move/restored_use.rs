@@ -44,10 +44,8 @@ pub fn read(conn: &Connection, agent: &str) -> Result<Option<State>> {
 /// Marks an automation owner's first local use in the transaction that records
 /// the action. Missing or invalid records are left alone.
 pub fn mark_used_in_tx(tx: &Transaction<'_>, agent: &str) -> Result<()> {
-    tx.execute(
-        "UPDATE meta SET value='used' WHERE key=?1 AND value='unused'",
-        [key(agent)],
-    )?;
+    tx.prepare_cached("UPDATE meta SET value='used' WHERE key=?1 AND value='unused'")?
+        .execute([key(agent)])?;
     Ok(())
 }
 
