@@ -9,7 +9,7 @@ use crate::{CoreError, Result};
 #[cfg(test)]
 mod tests;
 
-const KEY: &str = "restore.catalog";
+pub(super) const KEY: &str = "restore.catalog";
 const VERSION: u32 = 1;
 
 #[cfg(test)]

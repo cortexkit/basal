@@ -54,6 +54,30 @@ impl LocalInitialization {
     }
 }
 
+/// `restore.program_exclusions` also records the outcome of the restore review.
+/// Even with no copied programs, the Catalog marker outlives that review. If the
+/// outcome is lost, treating this store as new would let copied installation IDs
+/// revoke local permissions. A saved deadline alone does not establish that the
+/// database was restored.
+pub(super) fn check_pristine(conn: &Connection) -> Result<()> {
+    let (copied, other) = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM restored_programs),
+                EXISTS (SELECT 1 FROM local_install_ids) OR
+                EXISTS (SELECT 1 FROM meta WHERE key=?1)",
+        [super::catalog::KEY],
+        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+    )?;
+    if copied {
+        return Err(CoreError::Corrupt(format!(
+            "restored_programs exists without {MARKER_KEY}"
+        )));
+    }
+    if other {
+        return Err(CoreError::Corrupt(format!("missing {}", programs::KEY)));
+    }
+    Ok(())
+}
+
 /// Reads and validates all restore evidence in the caller's SQLite snapshot.
 pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
     let text = meta(conn, MARKER_KEY)?;
@@ -65,18 +89,8 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
                 record.check_released(conn)?;
                 return Ok(Evidence::Released(record));
             }
-            let exists: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM restored_programs)",
-                [],
-                |row| row.get(0),
-            )?;
-            return if exists {
-                Err(CoreError::Corrupt(format!(
-                    "restored_programs exists without {MARKER_KEY}"
-                )))
-            } else {
-                Ok(Evidence::Pristine)
-            };
+            check_pristine(conn)?;
+            return Ok(Evidence::Pristine);
         }
         (None, Some(_)) => return Err(CoreError::Corrupt(format!("missing {MARKER_KEY}"))),
         (Some(_), None) => return Err(CoreError::Corrupt(format!("missing {INITIALIZATION_KEY}"))),

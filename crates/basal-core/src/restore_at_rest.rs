@@ -271,11 +271,15 @@ fn end_unfinished_moves(tx: &Transaction<'_>, now: i64) -> Result<()> {
 }
 
 pub(crate) fn is_restored(tx: &Transaction<'_>) -> Result<bool> {
-    Ok(tx.query_row(
+    let restored = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM meta WHERE key=?1)",
         [programs::KEY],
-        |row| row.get(0),
-    )?)
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !restored {
+        binding::check_pristine(tx)?;
+    }
+    Ok(restored)
 }
 
 fn prepare_in_tx(
