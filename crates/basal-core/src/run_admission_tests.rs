@@ -2122,6 +2122,10 @@ fn planned_runs_that_can_no_longer_start_do_not_hold_a_move() {
     f.store
         .write(|tx| {
             tx.execute("UPDATE flows SET owner='agent_a'", [])?;
+            tx.execute(
+                "INSERT INTO meta VALUES ('restore.home.wait:agent_a','restored')",
+                [],
+            )?;
             // The next pass drops none of these while it lasts.
             admission::set_draining(tx, true)
         })
@@ -2137,7 +2141,7 @@ fn planned_runs_that_can_no_longer_start_do_not_hold_a_move() {
             .unwrap_err();
         found.expect("the change was made")
     };
-    assert!(busy("").is_some());
+    assert_eq!(busy("").unwrap().code, "run_active");
     for change in [
         "UPDATE flows SET state='disabled',disabled_by='operator:operator',disabled_reason='paused',disabled_at=1",
         "UPDATE flows SET removed=1",
@@ -2148,6 +2152,14 @@ fn planned_runs_that_can_no_longer_start_do_not_hold_a_move() {
     ] {
         assert_eq!(busy(change), None, "{change}");
     }
+    f.store.write(|tx| {
+        tx.execute("UPDATE flows SET state='disabled',disabled_by='operator:operator',disabled_reason='paused',disabled_at=1", [])?;
+        crate::agent_move::freeze(tx, "agent_a", "restore-cut", 1000)?.unwrap();
+        crate::agent_move::lift(tx, "agent_a", "restore-cut", 1001)?;
+        assert!(crate::restore_at_rest::home_wait::contains(tx, "agent_a")?);
+        Ok(())
+    }).unwrap();
+    assert_eq!(f.count("schedule_fires"), 1);
 }
 
 #[test]

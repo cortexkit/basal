@@ -96,6 +96,14 @@ pub fn clear_in_tx(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     Ok(())
 }
 
+/// Owners recorded at preparation, regardless of their first-use state.
+pub(crate) fn prepared_owners(tx: &Transaction<'_>) -> Result<Vec<String>> {
+    Ok(tx
+        .prepare("SELECT substr(key,length(?1)+1) FROM meta WHERE key>=?1 AND key<?2")?
+        .query_map([PREFIX, "restore.agent.use;"], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Rebuilds the records from the staged backup after unfinished moves end.
 pub(crate) fn rebuild_in_tx(tx: &Transaction<'_>) -> Result<()> {
     tx.execute("DELETE FROM meta WHERE key GLOB ?1", [format!("{PREFIX}*")])?;

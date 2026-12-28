@@ -722,6 +722,30 @@ mod tests {
     }
 
     #[test]
+    fn retirement_keeps_a_restore_home_wait() {
+        let fixture = TestRuntime::new();
+        let rt = &fixture.rt;
+        rt.store()
+            .write(|tx| {
+                crate::agent_move::restored_use::tests::seed_meta(
+                    tx,
+                    &format!("restore.home.wait:{AGENT}"),
+                    "restored",
+                )
+            })
+            .unwrap();
+        rt.observe_agent_identity(AGENT, AgentIdentity::Retired)
+            .unwrap();
+        rt.store()
+            .read(|conn| {
+                assert!(for_agent(conn, AGENT)?.is_some());
+                assert!(crate::restore_at_rest::home_wait::contains(conn, AGENT)?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn retirement_without_flows_is_durable_and_refuses_a_late_approval() {
         let fixture = TestRuntime::new();
         let rt = &fixture.rt;

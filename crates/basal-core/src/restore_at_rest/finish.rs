@@ -14,7 +14,7 @@ use crate::{
 use super::{
     ReleaseChoice,
     binding::{self, Evidence, InitializationState},
-    detach, event_floor, moved,
+    detach, event_floor, home_wait, moved,
     programs::{ProgramExclusions, ReleaseResult},
     queues, rearm, retire_requests,
     review::{self, Finding, Recompute},
@@ -78,6 +78,7 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         let (result, selected) = match decision {
             FinishDecision::NoReview if empty => {
                 veto_for_run(tx, &summary.run_id)?;
+                home_wait::record_in_tx(tx, run, &BTreeSet::new())?;
                 (ReleaseResult::NoReviewNeeded {}, BTreeSet::new())
             }
             FinishDecision::Reviewed {
@@ -89,6 +90,7 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
                 else {
                     return Ok(FinishOutcome::Changed);
                 };
+                home_wait::record_in_tx(tx, run, review.would_resume())?;
                 let selected = match choice {
                     ReleaseChoice::SwitchBackOn => review.would_resume().clone(),
                     ReleaseChoice::KeepAllOff => BTreeSet::new(),
