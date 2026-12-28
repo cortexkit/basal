@@ -113,6 +113,10 @@ fn ongoing_handler_requires_advertisement_only_to_start_without_end() {
         let missing_duration = call(request("dated", "dated"), "dated-missing").unwrap_err();
         assert_eq!(missing_duration.code, "invalid_params");
         assert_eq!(missing_duration.detail, Some(json!({"field":"expires_in"})));
+        assert_eq!(
+            missing_duration.message,
+            "Missing expires_in. Specify how long this automation should run."
+        );
         let mut dated = request("dated", "dated");
         dated["expires_in"] = json!("1h");
         let created = call(dated.clone(), "dated-create").unwrap();
