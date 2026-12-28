@@ -20,8 +20,11 @@ mod residence;
 use reason::Reason;
 
 pub use candidates::{Kind, Owner};
+pub(super) use composition::recompute_with_marker;
 #[cfg(test)]
-pub(super) use composition::tests::{cleared, findings_with_permission, own_payload};
+pub(crate) use composition::tests::cleared;
+#[cfg(test)]
+pub(super) use composition::tests::{findings_with_permission, own_payload};
 pub use composition::{
     Advancement, CandidateDescriptor, CatalogEpoch, Recompute, Snapshot, SnapshotRead,
     read_snapshot, read_store, recompute,

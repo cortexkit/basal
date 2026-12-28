@@ -41,19 +41,28 @@ impl Store {
     /// Read all requested Catalog pins using a held binding already validated
     /// in this same transaction. An absent approved version still gets the
     /// package's marker facts, but cannot select a newer installed version.
+    /// If supplied, the marker must have been loaded in this same transaction.
     pub(crate) fn held_catalog_set<'a>(
         &self,
         tx: &Transaction<'_>,
         binding: &Binding,
         epoch: CatalogEvidenceEpoch,
+        marker: Option<&Marker>,
         pins: impl IntoIterator<Item = (&'a str, Option<u32>)>,
     ) -> Result<CatalogSet> {
-        let marker = match Marker::load_held(tx, binding) {
-            Ok(marker) => Some(marker),
-            Err(CoreError::Corrupt(_)) => None,
-            Err(error) => return Err(error),
+        let loaded;
+        let marker = match marker {
+            Some(marker) => Some(marker),
+            None => {
+                loaded = match Marker::load_held(tx, binding) {
+                    Ok(marker) => Some(marker),
+                    Err(CoreError::Corrupt(_)) => None,
+                    Err(error) => return Err(error),
+                };
+                loaded.as_ref()
+            }
         };
-        let confirmation = match &marker {
+        let confirmation = match marker {
             Some(marker) => usable_confirmation(tx, marker)?,
             None => None,
         };
@@ -69,15 +78,14 @@ impl Store {
                     }),
                 None => (None, false),
             };
-            let baseline = marker.as_ref().and_then(|m| m.baseline.get(package));
+            let baseline = marker.and_then(|m| m.baseline.get(package));
             let selected = marker
-                .as_ref()
                 .and_then(|m| m.selection.as_ref())
                 .and_then(|s| s.packages.get(package));
-            let withdrawn = marker.as_ref().is_some_and(|m| is_withdrawn(m, package));
+            let withdrawn = marker.is_some_and(|m| is_withdrawn(m, package));
             let mut denied = directly_revoked;
             let mut qualified = false;
-            if let (Some(marker), Some(identity)) = (&marker, &pinned) {
+            if let (Some(marker), Some(identity)) = (marker, &pinned) {
                 denied |= marker.pin_denied(identity);
                 qualified = baseline == Some(identity)
                     && matches!(

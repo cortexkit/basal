@@ -12,7 +12,7 @@ use crate::grant_growth::{self, GrantVersion, Growth};
 use crate::manifest::{IntakeKind, ManifestError};
 use crate::packages::RegistrationIntake;
 use crate::persona::{BoundViolation, OpKinds, OpObservation};
-use crate::restore_at_rest::catalog::Marker;
+use crate::restore_at_rest::catalog::{DeniedPin, Marker};
 use crate::{CoreError, InstallError, Manifest, RestoreHold, Runtime, install, packages};
 
 pub mod held;
@@ -728,6 +728,7 @@ impl Runtime {
     ) -> Result<Commit, Error> {
         let mut revoked_runs = Vec::new();
         let result = self.store().write(|tx| {
+            let released_marker = Marker::load_released(tx)?;
             let progress = progress(tx)?;
             // A read started before another local commit must not replace it,
             // even if the stale ready id has never been committed before.
@@ -793,10 +794,16 @@ impl Runtime {
                     InstallWrite::Insert
                 };
                 write_catalog_install(tx, entry, sequence, write)?;
-                // A degraded active closure can name a pin that the ready
-                // closure installs for the first time. Do not serve it between
-                // committing the ready generation and recording revocation.
-                if revoked_pins.iter().any(|pin| pin.matches_root(root))
+                // A generation can install a pin denied during restore or
+                // reported revoked by Catalog. Revoke it before copies can use it.
+                let denied_during_restore = released_marker.as_ref().is_some_and(|marker| {
+                    marker.denials.contains(&DeniedPin {
+                        item_id: root.item_id.clone(),
+                        catalog_semver: root.catalog_semver.clone(),
+                        archive_sha256: root.archive_sha256.clone(),
+                    })
+                });
+                if (denied_during_restore || revoked_pins.iter().any(|pin| pin.matches_root(root)))
                     && let Some((_, runs)) = packages::update_catalog_install_pin(
                         tx,
                         &root.package,

@@ -5,20 +5,11 @@ use crate::restore_at_rest::catalog::HELD_MARKER_LOADS;
 use crate::restore_at_rest::review::candidates::{Candidate, Candidates, Kind, read};
 use crate::{CoreError, ids};
 
-fn template_root(version: u32) -> Root {
-    let mut template = root("template", version);
-    let mut manifest: Value = serde_json::from_str(&template.manifest).unwrap();
-    manifest["params"] = json!({});
-    manifest["template"] = json!({"max_per_agent":10,"max_lifetime":"1d"});
-    template.manifest = manifest.to_string();
-    template
-}
-
-fn mixed_fixture() -> TestRuntime {
+pub(super) fn mixed_fixture() -> TestRuntime {
     let f = catalog_runtime();
     let rt = &f.rt;
-    let roots =
-        [root("copy", 1), template_root(1)].map(|root| rt.prepare_catalog_root(root).unwrap());
+    let roots = [root("copy", 1), template_root("template", 1)]
+        .map(|root| rt.prepare_catalog_root(root).unwrap());
     assert!(matches!(
         rt.commit_catalog_generation(0, "backup", &roots, &[])
             .unwrap(),
@@ -97,7 +88,7 @@ fn one_set_read_qualifies_both_catalog_kinds_only_with_current_confirmation() {
     let f = mixed_fixture();
     let rt = &f.rt;
     let store = rt.store();
-    let roots = [root("copy", 1), template_root(1)];
+    let roots = [root("copy", 1), template_root("template", 1)];
 
     let snapshot = current(store);
     let (copy, template) = assert_mixed(&snapshot, false, false);
@@ -154,7 +145,7 @@ fn damaged_catalog_evidence_leaves_ordinary_candidate_eligible() {
         rt,
         "G",
         true,
-        vec![root("copy", 1), template_root(1)],
+        vec![root("copy", 1), template_root("template", 1)],
         false,
     );
     assert_mixed(&current(store), true, true);
@@ -228,7 +219,7 @@ fn catalog_upgrade_keeps_held_template_end_and_cannot_replace_the_original_pin()
         rt,
         "G",
         true,
-        vec![root("copy", 1), template_root(2)],
+        vec![root("copy", 1), template_root("template", 2)],
         false,
     );
     assert_eq!(read_end_rows(), pristine_ends);
@@ -260,7 +251,7 @@ fn catalog_upgrade_keeps_held_template_end_and_cannot_replace_the_original_pin()
         rt,
         "H",
         true,
-        vec![root("copy", 1), template_root(2)],
+        vec![root("copy", 1), template_root("template", 2)],
         false,
     );
     let snapshot = current(store);

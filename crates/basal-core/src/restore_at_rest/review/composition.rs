@@ -10,6 +10,7 @@ use crate::{Result, Store};
 
 use super::super::{
     binding::Binding,
+    catalog::Marker,
     watermark::{advance, read},
 };
 use super::{
@@ -19,6 +20,7 @@ use super::{
 
 mod reuse;
 
+pub(in crate::restore_at_rest) use reuse::recompute_with_marker;
 pub use reuse::{Recompute, recompute};
 
 /// Capture this for the same store before establishing the read snapshot.
@@ -55,7 +57,7 @@ impl Advancement {
                     effective_cutoff,
                     next_due_ms,
                     ..
-                } => compose(tx, epoch, binding, effective_cutoff, next_due_ms).map(Some),
+                } => compose(tx, epoch, binding, effective_cutoff, next_due_ms, None).map(Some),
             }
         })
     }
@@ -180,7 +182,8 @@ pub fn read_snapshot(tx: &Transaction<'_>, epoch: CatalogEpoch<'_>) -> Result<Sn
             binding,
             effective_cutoff,
             next_due_ms,
-        } => compose(tx, epoch, binding, effective_cutoff, next_due_ms).map(SnapshotRead::Ready),
+        } => compose(tx, epoch, binding, effective_cutoff, next_due_ms, None)
+            .map(SnapshotRead::Ready),
     }
 }
 
@@ -207,8 +210,9 @@ pub(super) fn compose(
     binding: Box<Binding>,
     effective_cutoff: i64,
     next_due_ms: Option<i64>,
+    marker: Option<&Marker>,
 ) -> Result<Snapshot> {
-    let candidates = candidates::read_bound(epoch.store, tx, epoch.epoch, binding)?;
+    let candidates = candidates::read_bound(epoch.store, tx, epoch.epoch, binding, marker)?;
     Ok(Snapshot {
         candidates,
         effective_cutoff,

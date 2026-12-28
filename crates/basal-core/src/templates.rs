@@ -2697,8 +2697,8 @@ pub(crate) fn expired(conn: &rusqlite::Connection, flow_id: &str, now: i64) -> c
 
 pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> crate::Result<bool> {
     expire_schedules(tx, now)?;
-    let changed = tx.execute("UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND removed=0 AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)", rusqlite::params![flow_id, now])?;
-    if changed > 0 {
+    let changed = mark_instance_removed(tx, flow_id, now)?;
+    if changed {
         crate::decisions::close_stale_reenable(tx, flow_id, now)?;
         crate::run_removal::capture(tx, flow_id, now)?;
         crate::template_events::enqueue_if_readable(tx, flow_id, "flow_instance_ended", now)?;
@@ -2709,7 +2709,19 @@ pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> cr
             .map_err(|e| crate::CoreError::Invalid(e.to_string()))?;
         crate::schedule::table::disable(tx, flow_id, now)?;
     }
-    Ok(changed > 0)
+    Ok(changed)
+}
+
+pub(crate) fn mark_instance_removed(
+    tx: &rusqlite::Transaction<'_>,
+    flow_id: &str,
+    now: i64,
+) -> crate::Result<bool> {
+    Ok(tx.execute(
+        "UPDATE flows SET removed=1,removed_at=?2 WHERE flow_id=?1 AND removed=0
+         AND EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)",
+        rusqlite::params![flow_id, now],
+    )? != 0)
 }
 
 /// How long an instance that runs only once lives on after its time, at least.

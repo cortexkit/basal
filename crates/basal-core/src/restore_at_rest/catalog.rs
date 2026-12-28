@@ -94,6 +94,20 @@ impl Marker {
         Ok(marker)
     }
 
+    pub(crate) fn load_released(tx: &Transaction<'_>) -> Result<Option<Self>> {
+        let binding::Evidence::Released(release) = binding::load_binding(tx)? else {
+            return Ok(None);
+        };
+        let marker = Self::decode(tx)?.ok_or_else(|| corrupt("missing marker"))?;
+        if marker.run_id != release.run_id() {
+            return Err(corrupt("marker belongs to a different restore run"));
+        }
+        // Ordinary commits can advance beyond the held selection, but must
+        // continue to honor the denials recorded during the hold.
+        marker.validate_negative_sets()?;
+        Ok(Some(marker))
+    }
+
     fn decode(conn: &Connection) -> Result<Option<Self>> {
         // SQLite's TEXT affinity does not exclude blobs. A wrong value type
         // is invalid evidence, not an operational error opening the store.
@@ -164,6 +178,23 @@ impl Marker {
                     return Err(corrupt("confirmation includes a denied identity"));
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_negative_sets(&self) -> Result<()> {
+        if self.denials.iter().any(|pin| {
+            pin.item_id.is_empty() || pin.catalog_semver.is_empty() || pin.archive_sha256.is_empty()
+        }) {
+            return Err(corrupt("incomplete denied pin"));
+        }
+        if let Some(selection) = &self.selection
+            && selection
+                .pending_withdrawals
+                .iter()
+                .any(|name| name.is_empty() || selection.packages.contains_key(name))
+        {
+            return Err(corrupt("invalid pending withdrawal"));
         }
         Ok(())
     }

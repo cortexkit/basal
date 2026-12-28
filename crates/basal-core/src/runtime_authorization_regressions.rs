@@ -88,6 +88,35 @@ impl TestRuntime {
         .expect("runtime restart");
         Self { rt, catalog, _dir }
     }
+
+    /// Closes SQLite and opens it again as a serving store. For a held store,
+    /// model placing the backup without the original run log.
+    pub fn reopen_serving(self) -> Self {
+        let Self { rt, catalog, _dir } = self;
+        let config = Config::clone(&rt.config);
+        let held = matches!(rt.store().restore_hold(), RestoreHold::Held(_));
+        drop(rt);
+        if held {
+            match std::fs::remove_dir_all(_dir.0.join("run-log")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("removing original run log: {error}"),
+            }
+        }
+        let store = Arc::new(
+            Store::open_serving(_dir.0.join("store.sqlite"), Durability::throwaway())
+                .expect("serving store reopen"),
+        );
+        let host = Arc::new(MockHost::new());
+        let hooks = Arc::new(NoHooks);
+        let rt = if matches!(store.restore_hold(), RestoreHold::Held(_)) {
+            Runtime::new_held(store, host, catalog.clone(), hooks, config)
+        } else {
+            Runtime::new(store, host, catalog.clone(), hooks, None, config)
+        }
+        .expect("runtime restart on reopened store");
+        Self { rt, catalog, _dir }
+    }
 }
 
 #[test]

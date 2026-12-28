@@ -1,10 +1,10 @@
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 use rusqlite::{Connection, Transaction, params, types::Value as SqlValue};
 use serde_json::json;
 
-use super::finish;
+use super::{finish, withdraw};
 use crate::restore_at_rest::{
     Inputs,
     binding::Evidence,
@@ -236,7 +236,7 @@ fn retire_and_finish(tx: &Transaction<'_>) -> crate::Result<()> {
     retire_requests::retire(tx, &binding)?;
     let before = rows(tx, UNTOUCHED);
     let uses = agent_move::restored_use::tests::use_records(tx)?;
-    finish(tx, RELEASE_AT)?;
+    finish(tx, &BTreeSet::new(), RELEASE_AT)?;
     assert_eq!(rows(tx, UNTOUCHED), before);
     assert_eq!(agent_move::restored_use::tests::use_records(tx)?, uses);
     Ok(())
@@ -269,7 +269,7 @@ fn restored_detach_finishes_after_retirement_without_rearming_on_reinstall() {
             received_backlog(tx, &collision)?;
             let before = rows(tx, LOCAL);
             assert!(
-                matches!(finish(tx, RELEASE_AT), Err(CoreError::Corrupt(message))
+                matches!(finish(tx, &BTreeSet::new(), RELEASE_AT), Err(CoreError::Corrupt(message))
             if message.contains("pending card remains"))
             );
             assert_eq!(rows(tx, LOCAL), before);
@@ -329,7 +329,9 @@ fn restored_detach_finishes_after_retirement_without_rearming_on_reinstall() {
         assert_eq!(count(conn, "SELECT count(*) FROM catalog_copy_cards WHERE state='refused' AND rejected_reason='backup_restored'"), 4);
         Ok(rows(conn, LOCAL))
     }).unwrap();
-    store.write(|tx| finish(tx, RELEASE_AT + 1)).unwrap();
+    store
+        .write(|tx| finish(tx, &BTreeSet::new(), RELEASE_AT + 1))
+        .unwrap();
     assert_eq!(store.read(|conn| Ok(rows(conn, LOCAL))).unwrap(), finished);
 
     // Model the completed release for the ordinary Catalog reconciler.
@@ -382,10 +384,41 @@ fn restored_detach_rejects_an_owned_live_run_without_changing_any_copy() {
     run(&tx, "z-live", 2_000, "{}", "{}", true);
     let before = rows(&tx, &["catalog_copies", "flows", "live_runs"]);
     assert!(
-        matches!(finish(&tx, RELEASE_AT), Err(CoreError::Corrupt(message))
+        matches!(finish(&tx, &BTreeSet::new(), RELEASE_AT), Err(CoreError::Corrupt(message))
         if message.contains("live run remains") && message.contains("z-live"))
     );
     assert_eq!(rows(&tx, &["catalog_copies", "flows", "live_runs"]), before);
+}
+
+#[test]
+fn restored_withdrawal_refuses_remaining_live_runs_and_cards() {
+    let mut conn = connection();
+    let tx = conn.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq) VALUES
+             ('busy','pkg','agent','on',1);
+         INSERT INTO flows(flow_id,package,owner,approved_version,created_at)
+             VALUES ('busy','pkg','agent',1,1);
+         INSERT INTO catalog_copy_cards(flow_id,version,attempt,card_id,origin,code_hash,
+                                        install_id,intent_seq,state,created_at)
+             VALUES ('busy',1,1,'card','ensure',zeroblob(32),'install',1,'pending',1);",
+    )
+    .unwrap();
+    let before = rows(&tx, LOCAL);
+    assert!(
+        matches!(withdraw(&tx, "pkg", 2, &BTreeSet::new(), RELEASE_AT),
+        Err(CoreError::Corrupt(message)) if message == "pending card remains for Catalog withdrawal of busy")
+    );
+    assert_eq!(rows(&tx, LOCAL), before);
+
+    tx.execute("DELETE FROM catalog_copy_cards", []).unwrap();
+    run(&tx, "busy", 2_000, "{}", "{}", true);
+    let before = rows(&tx, LOCAL);
+    assert!(
+        matches!(withdraw(&tx, "pkg", 2, &BTreeSet::new(), RELEASE_AT),
+        Err(CoreError::Corrupt(message)) if message == "live run remains for Catalog withdrawal of busy")
+    );
+    assert_eq!(rows(&tx, LOCAL), before);
 }
 
 #[test]
@@ -407,6 +440,6 @@ fn restored_detach_leaves_held_and_unrelated_intents_untouched() {
     )
     .unwrap();
     let before = rows(&tx, LOCAL);
-    finish(&tx, RELEASE_AT).unwrap();
+    finish(&tx, &BTreeSet::new(), RELEASE_AT).unwrap();
     assert_eq!(rows(&tx, LOCAL), before);
 }
