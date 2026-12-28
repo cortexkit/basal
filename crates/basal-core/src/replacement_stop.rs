@@ -7,6 +7,7 @@ use crate::{CoreError, Result};
 
 pub(crate) const ACTOR: &str = "operator:replacement";
 pub(crate) const REASON: &str = "computer_replaced";
+pub(crate) const KEY_PREFIX: &str = "replacement_stop:";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +29,7 @@ impl Stop {
 }
 
 pub(crate) fn key(flow_id: &str) -> String {
-    format!("replacement_stop:{flow_id}")
+    format!("{KEY_PREFIX}{flow_id}")
 }
 
 /// A present but unreadable record is still a stop, never permission to run.

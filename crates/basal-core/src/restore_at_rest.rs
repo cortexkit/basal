@@ -27,6 +27,7 @@ pub(crate) mod catalog;
 mod interrupted;
 mod positions;
 mod programs;
+mod replacement;
 pub mod review;
 mod serving;
 mod stopped;
@@ -276,6 +277,7 @@ fn prepare_in_tx(
         ),
     };
     let restored_at_ms = inputs.restored_at_ms;
+    replacement::convert_donor_stops(tx, restored_at_ms)?;
     end_unfinished_moves(tx, restored_at_ms)?;
     let classified = stopped::classify_reminders(tx, restored_at_ms)?;
     let flows = PausedFlows::read(tx)?;

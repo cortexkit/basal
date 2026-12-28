@@ -58,24 +58,34 @@ fn store_record(tx: &Transaction<'_>, record: &Value) -> crate::Result<()> {
 }
 
 pub(crate) fn simulate_release(store: &Store) {
-    simulate_release_with(store, ReleaseResult::NoReviewNeeded {});
+    store.write(|tx| simulate_release_in_tx(store, tx)).unwrap();
+}
+
+pub(crate) fn simulate_release_in_tx(store: &Store, tx: &Transaction<'_>) -> crate::Result<()> {
+    save_simulated_release(store, tx, ReleaseResult::NoReviewNeeded {})
 }
 
 fn simulate_release_with(store: &Store, result: ReleaseResult) {
     store
-        .write(|tx| {
-            let record = ProgramExclusions::load(tx)?.expect("prepared program record");
-            record.save_release_for_test(tx, store.store_id(), result)?;
-            assert_eq!(
-                tx.execute(
-                    "DELETE FROM meta WHERE key IN (?1,?2)",
-                    [MARKER_KEY, INITIALIZATION_KEY]
-                )?,
-                2
-            );
-            Ok(())
-        })
+        .write(|tx| save_simulated_release(store, tx, result))
         .unwrap();
+}
+
+fn save_simulated_release(
+    store: &Store,
+    tx: &Transaction<'_>,
+    result: ReleaseResult,
+) -> crate::Result<()> {
+    let record = ProgramExclusions::load(tx)?.expect("prepared program record");
+    record.save_release_for_test(tx, store.store_id(), result)?;
+    assert_eq!(
+        tx.execute(
+            "DELETE FROM meta WHERE key IN (?1,?2)",
+            [MARKER_KEY, INITIALIZATION_KEY]
+        )?,
+        2
+    );
+    Ok(())
 }
 
 fn open(root: &Path) -> crate::Result<Store> {

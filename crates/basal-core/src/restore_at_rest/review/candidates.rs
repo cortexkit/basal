@@ -49,6 +49,7 @@ impl fmt::Debug for Candidate {
 pub(crate) struct Candidates {
     pub(crate) binding: Box<Binding>,
     pub(crate) rows: Vec<Candidate>,
+    pub(super) replacement_veto: bool,
 }
 
 impl fmt::Debug for Candidates {
@@ -161,7 +162,11 @@ pub(super) fn read_bound(
             row.finish(&binding, catalog)
         })
         .collect();
-    Ok(Candidates { binding, rows })
+    Ok(Candidates {
+        binding,
+        rows,
+        replacement_veto: false,
+    })
 }
 
 fn candidate(
