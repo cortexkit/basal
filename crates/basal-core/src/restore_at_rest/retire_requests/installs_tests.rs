@@ -20,6 +20,7 @@ use crate::{
 
 mod combined;
 mod fixtures;
+mod retained;
 use fixtures::{AGENT, ATTEMPT, CUT, KINDS, PROVIDER, VERSION, answer, old_id, seed, subject};
 
 const NOW: i64 = 120_000;

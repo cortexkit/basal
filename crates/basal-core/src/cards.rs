@@ -905,8 +905,8 @@ impl Runtime {
                 stored = version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
             }
             let install_id = match stored.install_id {
-                Some(id) => id,
-                None => {
+                Some(id) if !lacks_install_id_proof(tx, &id)? => id,
+                _ => {
                     let install_id = mint_install_id(tx)?;
                     let sql = match kind {
                         InstallKind::Flow => "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",

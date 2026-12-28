@@ -1,6 +1,8 @@
 use super::*;
 use crate::restore_at_rest::{
-    FinishDecision, FinishOutcome, ReleaseChoice, origin_tests::revokes, review,
+    FinishDecision, FinishOutcome, ReleaseChoice,
+    origin_tests::{proofs, revokes},
+    review,
 };
 
 const ARCHIVE_CUT: &str = "fixture-archive-cut";
@@ -122,4 +124,117 @@ fn restored_archive_proof_lookup_error_rolls_back_keyed_detach() {
         matches!(error, CoreError::Store(message) if message.contains("no such table: local_install_ids"))
     );
     assert_eq!(store.read(|conn| Ok(rows(conn, &tables))).unwrap(), before);
+}
+
+fn pending_update(rt: &Runtime, version: u32) -> (String, String) {
+    rt.store().read(|conn| {
+        Ok(conn.query_row(
+            "SELECT card_id,install_id FROM catalog_copy_cards WHERE flow_id=?1 AND version=?2 AND state='pending'",
+            params![instance_id(PACKAGE, SERVING), version],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }).unwrap()
+}
+
+fn serving_id(rt: &Runtime) -> String {
+    rt.store().read(|conn| {
+        Ok(conn.query_row(
+            "SELECT serving_install_id FROM catalog_copies WHERE flow_id=?1 AND serving_had_statements=1",
+            [instance_id(PACKAGE, SERVING)],
+            |r| r.get(0),
+        )?)
+    }).unwrap()
+}
+
+fn update_and_remove_keyed_copy(rt: &Runtime, copied: &str, restored: bool) {
+    let store = rt.store();
+    let path = basal_host::DecisionPath::Consent("cingulate".into());
+    assert_eq!(serving_id(rt), copied);
+    assert!(proofs(store).is_empty());
+
+    catalog(rt, 2, Some(2));
+    let (card, replacement) = pending_update(rt, 2);
+    assert!(
+        rt.answer_install_on(&path, &file_answer(rt, &card))
+            .unwrap()
+    );
+    assert_eq!(serving_id(rt), replacement);
+    let mut expected = Vec::new();
+    if !restored {
+        expected.push(copied.to_owned());
+    }
+    assert_eq!(revokes(store), expected);
+
+    catalog(rt, 3, Some(3));
+    let (card, declined) = pending_update(rt, 3);
+    let mut answer = file_answer(rt, &card);
+    answer.choice = InstallChoice::Declined;
+    assert!(rt.answer_install_on(&path, &answer).unwrap());
+    assert_eq!(
+        store
+            .read(|conn| crate::cards::catalog_card(conn, &card))
+            .unwrap()
+            .unwrap()
+            .state,
+        crate::cards::CardState::Declined
+    );
+    expected.push(declined.clone());
+    assert_eq!(revokes(store), expected);
+
+    catalog(rt, 4, Some(4));
+    let (card, superseded) = pending_update(rt, 4);
+    file_answer(rt, &card);
+    store
+        .write(|tx| crate::catalog_copy_cards::supersede_catalog_attempt(tx, &card, RELEASE_AT))
+        .unwrap();
+    expected.push(superseded.clone());
+    assert_eq!(revokes(store), expected);
+    assert_eq!(serving_id(rt), replacement);
+
+    catalog(rt, 5, None);
+    assert_detached(store);
+    expected.push(replacement.clone());
+    assert_eq!(revokes(store), expected);
+    let mut minted = if restored {
+        vec![replacement, declined, superseded]
+    } else {
+        Vec::new()
+    };
+    minted.sort();
+    assert_eq!(proofs(store), minted);
+}
+
+#[test]
+fn restored_catalog_replacement_and_cleanup_revoke_only_fresh_attempts() {
+    let f = TestRuntime::new();
+    f.catalog.add_agent(SERVING);
+    let source = &f.rt;
+    catalog(source, 1, Some(1));
+    let answer = file_answer(source, &ensure(source, SERVING));
+    assert!(
+        source
+            .answer_install_on(
+                &basal_host::DecisionPath::Consent("cingulate".into()),
+                &answer
+            )
+            .unwrap()
+    );
+    let copied = serving_id(source);
+    let restored = finish_and_reopen(stage(source.store()));
+
+    update_and_remove_keyed_copy(source, &copied, false);
+
+    let rt = Runtime::new(
+        Arc::new(restored),
+        Arc::new(basal_host::mock::MockHost::new()),
+        f.catalog.clone(),
+        Arc::new(NoHooks),
+        None,
+        Config {
+            clock: crate::Clock::manual(RELEASE_AT),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    update_and_remove_keyed_copy(&rt, &copied, true);
 }
