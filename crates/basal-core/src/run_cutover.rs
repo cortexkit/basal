@@ -7,6 +7,7 @@
 //! startup.
 
 mod audit;
+pub(crate) use audit::pause_replacement_schedules;
 mod convert;
 pub(crate) mod legacy;
 mod pages;

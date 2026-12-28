@@ -1530,6 +1530,23 @@ pub(crate) fn close_stale_reenable(tx: &Transaction, flow_id: &str, now_ms: i64)
     close_stale(tx, DecisionKind::Reenable, flow_id, now_ms)
 }
 
+/// Replacement makes earlier offers to resume old copies stale, even when
+/// the independent stop that originally prompted the question still stands.
+pub(crate) fn withdraw_reenable_for_replacement(
+    tx: &Transaction,
+    flow_id: &str,
+    now_ms: i64,
+) -> Result<()> {
+    for card in select(
+        tx,
+        "WHERE kind='reenable' AND flow_id=?1 AND state='open'",
+        [flow_id],
+    )? {
+        withdraw(tx, &card, now_ms)?;
+    }
+    Ok(())
+}
+
 /// Close the flow's open cards of one kind that no longer stand. Store the
 /// original endpoint and card id in decision_withdrawals so retraction survives
 /// restarts and provider outages.

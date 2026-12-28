@@ -115,6 +115,12 @@ fn digest(c: &Connection, query: &str) -> Result<Digest> {
     Ok(hash.finish())
 }
 fn table(c: &Connection, name: &str) -> Result<Digest> {
+    let mut hash = HashRows::new();
+    visit_table(c, name, |row| hash.add(&row))?;
+    Ok(hash.finish())
+}
+
+fn visit_table(c: &Connection, name: &str, visit: impl FnMut(Row) -> Result<()>) -> Result<()> {
     let mut keys: Vec<(i64, String)> = Vec::new();
     legacy::visit(c, &format!("PRAGMA table_info(\"{name}\")"), [], |r| {
         let pk = integer(&r, "pk")?;
@@ -127,7 +133,7 @@ fn table(c: &Connection, name: &str) -> Result<Digest> {
     if keys.is_empty() {
         return Err(corrupt(format!("no primary key for {name}")));
     }
-    digest(
+    legacy::visit(
         c,
         &format!(
             "SELECT * FROM \"{name}\" ORDER BY {}",
@@ -136,6 +142,8 @@ fn table(c: &Connection, name: &str) -> Result<Digest> {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
+        [],
+        visit,
     )
 }
 fn load(c: &Connection) -> Result<Audit> {
@@ -160,6 +168,70 @@ fn require(name: &str, expected: &Digest, actual: &Digest) -> Result<()> {
         return Err(corrupt(format!(
             "post-check {name}: expected {expected:?}, got {actual:?}"
         )));
+    }
+    Ok(())
+}
+
+/// Replacement may intervene between cutover's capture and final check.
+/// Prove which schedules and planned fires the pause is allowed to change
+/// from the captured rows, not from whatever the write leaves behind.
+pub(crate) fn pause_replacement_schedules(
+    tx: &Transaction<'_>,
+    copies: &[String],
+    now_ms: i64,
+) -> Result<()> {
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let captured = !matches!(
+        super::phase_from_connection(tx)?,
+        super::Phase::Sweep | super::Phase::Done
+    );
+    let mut expected = Vec::new();
+    let audit = if captured {
+        let audit = load(tx)?;
+        let selected: BTreeSet<&str> = copies.iter().map(String::as_str).collect();
+        for name in ["schedules", "schedule_fires"] {
+            let before = audit
+                .tables
+                .get(name)
+                .ok_or_else(|| corrupt(format!("missing captured digest for {name}")))?;
+            let (mut current, mut projected) = (HashRows::new(), HashRows::new());
+            visit_table(tx, name, |mut row| {
+                current.add(&row)?;
+                if selected.contains(text(&row, "flow_id")?) {
+                    if name == "schedule_fires" {
+                        return Ok(());
+                    }
+                    row.insert("state".into(), json!("disabled"));
+                    row.insert("updated_at".into(), json!(now_ms));
+                }
+                projected.add(&row)
+            })?;
+            require(name, before, &current.finish())?;
+            expected.push((name, projected.finish()));
+        }
+        Some(audit)
+    } else {
+        None
+    };
+
+    for flow in copies {
+        crate::schedule::table::disable_at_ms(tx, flow, now_ms)?;
+    }
+
+    if let Some(mut audit) = audit {
+        let mut changed = false;
+        for (name, projected) in expected {
+            require(name, &projected, &table(tx, name)?)?;
+            if audit.tables[name] != projected {
+                audit.tables.insert(name.into(), projected);
+                changed = true;
+            }
+        }
+        if changed {
+            save(tx, &audit)?;
+        }
     }
     Ok(())
 }
