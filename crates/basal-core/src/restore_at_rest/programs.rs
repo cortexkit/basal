@@ -9,6 +9,9 @@ use serde::{
 use super::{Summary, binding, positions};
 use crate::{CoreError, Result};
 
+#[cfg(test)]
+pub(super) mod release;
+
 pub(super) const KEY: &str = "restore.program_exclusions";
 const VERSION: u32 = 1;
 
@@ -64,7 +67,7 @@ pub(super) enum ReleaseChoice {
 }
 
 // Match the cause codes in Summary::todo, in lexicographic order.
-#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(super) enum PendingCause {
     #[serde(rename = "restore_automations_paused")]
     AutomationsPaused,
@@ -226,21 +229,6 @@ impl ProgramExclusions {
             return None;
         };
         Some((review_id, *choice))
-    }
-
-    #[cfg(test)]
-    pub(super) fn save_release_for_test(
-        mut self,
-        tx: &Transaction<'_>,
-        store_id: &str,
-        result: ReleaseResult,
-    ) -> Result<()> {
-        assert_eq!(self.disposition, Self::held(Some(store_id)));
-        self.disposition = Disposition::Released {
-            store_id: store_id.into(),
-            result,
-        };
-        self.save(tx)
     }
 
     fn held(store_id: Option<&str>) -> Disposition {

@@ -37,6 +37,8 @@ mod barriers;
 #[cfg(test)]
 mod binding_tests;
 #[cfg(test)]
+mod event_floor;
+#[cfg(test)]
 mod move_tests;
 #[cfg(test)]
 pub(crate) mod programs_tests;
@@ -44,6 +46,8 @@ pub(crate) mod programs_tests;
 mod queues;
 #[cfg(test)]
 mod rearm;
+#[cfg(test)]
+mod retire_requests;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]
@@ -279,6 +283,7 @@ fn prepare_in_tx(
     };
     let restored_at_ms = inputs.restored_at_ms;
     end_unfinished_moves(tx, restored_at_ms)?;
+    crate::agent_move::restored_use::rebuild_in_tx(tx)?;
     let classified = stopped::classify_reminders(tx, restored_at_ms)?;
     let flows = PausedFlows::read(tx)?;
     let prior_floors = earlier

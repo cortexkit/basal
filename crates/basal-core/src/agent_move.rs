@@ -33,6 +33,7 @@
 //! and the holds are store rows, so every step survives a restart and a
 //! repeated request is answered the same way.
 
+pub mod restored_use;
 pub mod stream;
 pub mod waiting;
 

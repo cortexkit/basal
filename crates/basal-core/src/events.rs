@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Admission, CoreError, Manifest, Result, Runtime, admission, install};
 
 mod cache;
+pub(crate) mod restore;
 pub(crate) use cache::{ParsedManifests, SubscriptionDiagnostics};
 
 #[cfg(test)]
@@ -368,13 +369,20 @@ pub(crate) fn after_first_approval(
     first_approved: Option<i64>,
     now: i64,
 ) -> Result<bool> {
+    let undated = notice.published_at_ms == 0;
+    // The local-clock exception applies only to first approval. It cannot
+    // make an undated notice or one at or below the restore floor eligible.
+    let after_restore = restore::floor(tx, &restore::key(flow))?
+        .is_none_or(|floor| !undated && notice.published_at_ms > floor);
     // An approval time from before the clock was put back says nothing about
     // this event. One without a publishing time stays refused, as for any other
     // flow.
-    let undated = notice.published_at_ms == 0;
-    if first_approved.is_some_and(|first| {
-        notice.published_at_ms >= first || (crate::clock::put_back_since(first, now) && !undated)
-    }) {
+    if after_restore
+        && first_approved.is_some_and(|first| {
+            notice.published_at_ms >= first
+                || (crate::clock::put_back_since(first, now) && !undated)
+        })
+    {
         return Ok(true);
     }
     tx.execute("INSERT INTO event_flow_health(flow_id,skipped_before_install) VALUES (?1,1) ON CONFLICT(flow_id) DO UPDATE SET skipped_before_install=skipped_before_install+1", [flow])?;
