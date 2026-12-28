@@ -3421,7 +3421,7 @@ impl Module {
                     WHERE {} ORDER BY f.flow_id",
                 listed_flows(ids.is_some())
             ))?;
-            let rows = stmt.query_map(rusqlite::params![ids, owner, as_of], |r| {
+            let rows = stmt.query_and_then(rusqlite::params![ids, owner, as_of], |r| {
                 let flow_id: String = r.get(0)?;
                 let approved: Option<u32> = r.get(1)?;
                 let disabled_by: Option<String> = r.get(3)?;
@@ -3446,11 +3446,15 @@ impl Module {
                     "approved_version": approved,
                     "pending_version": r.get::<_, Option<u32>>(6)?,
                     "disabled": match disabled_by {
-                        Some(by) => json!({
-                            "by": disabled_kind(&by),
-                            "reason": disabled_reason(&by, r.get(4)?, moved.get(&flow_id).cloned()),
-                            "at": r.get::<_, Option<i64>>(5)?,
-                        }),
+                        Some(by) => {
+                            let stored: Option<String> = r.get(4)?;
+                            let replacement = basal_core::flow_actions::replacement_pause(c, &flow_id, &by, stored.as_deref())?;
+                            json!({
+                                "by": disabled_kind(&by),
+                                "reason": disabled_reason(&by, stored.as_deref(), moved.get(&flow_id).cloned(), replacement),
+                                "at": r.get::<_, Option<i64>>(5)?,
+                            })
+                        }
                         None => Value::Null,
                     },
                     "last_run": last_run,
@@ -3466,7 +3470,7 @@ impl Module {
                     basal_core::install_policy::approval_view(r.get(19)?, r.get(20)?),
                 )).transpose()?;
                 Ok((row, instance, approval))
-            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            })?.collect::<basal_core::Result<Vec<_>>>()?;
             // One read for all listed flows, not one for each: ended template
             // instances stay listed, so their number keeps growing.
             let listed = json!(rows.iter().map(|(row, ..)| &row["flow_id"]).collect::<Vec<_>>()).to_string();
@@ -4129,12 +4133,24 @@ fn disabled_kind(by: &str) -> &str {
     }
 }
 
-/// Why a flow is disabled, as the replies say it. The store has only a code for
-/// a flow that waits after a move, so the reply takes the sentence in `moved`.
-fn disabled_reason(by: &str, stored: Option<String>, moved: Option<String>) -> Option<String> {
-    moved
-        .filter(|_| by == basal_core::agent_move::MOVE_ACTOR)
-        .or(stored)
+/// Render the visible stop, using a sentence rather than a local storage code.
+fn disabled_reason(
+    by: &str,
+    stored: Option<&str>,
+    moved: Option<String>,
+    replacement: basal_core::flow_actions::ReplacementPause,
+) -> Option<String> {
+    use basal_core::flow_actions::ReplacementPause::*;
+
+    match replacement {
+        ComputerReplaced => {
+            Some("This automation paused because this computer was replaced.".into())
+        }
+        Ordinary => Some("paused".into()),
+        Unrelated => moved
+            .filter(|_| by == basal_core::agent_move::MOVE_ACTOR)
+            .or_else(|| stored.map(str::to_owned)),
+    }
 }
 
 struct InstalledVersion {

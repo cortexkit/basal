@@ -7,11 +7,37 @@
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::install::{InstallError, is_operator};
-use crate::{Result, agent_move, persona_off};
+use crate::{Result, agent_move, persona_off, replacement_stop};
 
 pub const PAUSE: &str = "pause";
 pub const RESUME: &str = "resume";
 pub const UNINSTALL: &str = "uninstall";
+
+/// How to display the replacement labels on a flow's visible stop.
+#[derive(Clone, Copy)]
+pub enum ReplacementPause {
+    Unrelated,
+    Ordinary,
+    ComputerReplaced,
+}
+
+/// The labels can arrive in copied data. Only a local stop record confirms a
+/// replacement; the same labels without that fact mean an ordinary pause.
+pub fn replacement_pause(
+    conn: &Connection,
+    flow_id: &str,
+    actor: &str,
+    reason: Option<&str>,
+) -> Result<ReplacementPause> {
+    if actor != replacement_stop::ACTOR || reason != Some(replacement_stop::REASON) {
+        return Ok(ReplacementPause::Unrelated);
+    }
+    if replacement_stop::read(conn, flow_id)?.is_some_and(|stop| stop.replacement) {
+        Ok(ReplacementPause::ComputerReplaced)
+    } else {
+        Ok(ReplacementPause::Ordinary)
+    }
+}
 
 /// The stored facts that decide about a flow's actions.
 pub struct FlowFacts {
