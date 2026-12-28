@@ -43,6 +43,8 @@ pub(crate) mod programs_tests;
 #[cfg(test)]
 mod queues;
 #[cfg(test)]
+mod rearm;
+#[cfg(test)]
 mod review_tests;
 #[cfg(test)]
 mod serving_tests;
