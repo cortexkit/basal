@@ -124,7 +124,7 @@ fn received_backlog(tx: &Transaction<'_>, flow: &str) -> crate::Result<()> {
     Ok(())
 }
 
-fn stage(source: &Store) -> Store {
+pub(in crate::restore_at_rest) fn stage(source: &Store) -> Store {
     let path = source
         .read(|conn| {
             let root = Path::new(conn.path().unwrap())
@@ -152,7 +152,7 @@ fn stage(source: &Store) -> Store {
     Store::open_serving(path, Durability::throwaway()).unwrap()
 }
 
-fn deferred_backup() -> (TestRuntime, InstallAnswer) {
+pub(in crate::restore_at_rest) fn deferred_backup() -> (TestRuntime, InstallAnswer) {
     let f = TestRuntime::new();
     let rt = &f.rt;
     for agent in [SERVING, ABSENT, COLLISION, ARCHIVED] {

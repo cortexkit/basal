@@ -45,4 +45,4 @@ pub(super) fn retire(tx: &Transaction<'_>) -> crate::Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
