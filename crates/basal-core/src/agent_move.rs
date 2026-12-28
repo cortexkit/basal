@@ -33,6 +33,7 @@
 //! and the holds are store rows, so every step survives a restart and a
 //! repeated request is answered the same way.
 
+mod replacement;
 pub mod stream;
 pub mod waiting;
 
@@ -418,6 +419,10 @@ pub fn save_cut(tx: &Transaction, cut: &Cut, now_ms: i64) -> Result<()> {
             now_ms
         ],
     )?;
+    // Archive reopen can activate a cut without writing staged flows.
+    if matches!(cut.step.as_str(), "activated" | "aborted") {
+        replacement::take_arrival(tx, &cut.cut_id)?;
+    }
     Ok(())
 }
 
@@ -631,6 +636,29 @@ pub struct Advance {
 }
 
 impl Advance {
+    /// Whether this conflict identifies automation stopped by a replacement on
+    /// this computer. An explanation without a named flow needs the stop on
+    /// every live copy, including Catalog intents awaiting their first flow.
+    pub fn replacement_conflict(&self, conn: &Connection, agent: &str) -> Result<bool> {
+        let stopped = |id: &str| {
+            crate::replacement_stop::read(conn, id).map(|stop| stop.is_some_and(|s| s.replacement))
+        };
+        if let Some((_, id)) = &self.flow {
+            return stopped(id);
+        }
+        let mut stmt = conn.prepare(&live_flow_ids())?;
+        let mut ids = stmt.query([agent])?;
+        let mut any = false;
+        while let Some(row) = ids.next()? {
+            let id: String = row.get(0)?;
+            if !stopped(&id)? {
+                return Ok(false);
+            }
+            any = true;
+        }
+        Ok(any)
+    }
+
     /// One plain sentence, at most `max` bytes: the display name is left out
     /// when the whole sentence would be longer.
     pub fn sentence(&self, max: usize) -> String {
@@ -821,25 +849,10 @@ pub fn encode(
     for flow in flows {
         let id = flow["flow_id"].as_str().unwrap_or_default().to_owned();
         let wrote = if let Some(copy) = copies.remove(&id) {
-            let keep_disable = flow["disabled_by"]
-                .as_str()
-                .is_some_and(stream::carries_disable);
-            let disable = |key| {
-                if keep_disable {
-                    flow[key].clone()
-                } else {
-                    Value::Null
-                }
-            };
             write_catalog_frame(
                 &mut writer,
                 copy,
-                json!({
-                    "created_at": flow["created_at"],
-                    "disabled_by": disable("disabled_by"),
-                    "disabled_reason": disable("disabled_reason"),
-                    "disabled_at": disable("disabled_at"),
-                }),
+                replacement::catalog_flow(conn, &id, Some(&flow))?,
             )
         } else {
             withdrawn.extend(withdrawn_version(conn, &id)?);
@@ -878,8 +891,9 @@ pub fn encode(
             history.push((run_id, hash));
         }
     }
-    for copy in copies.into_values() {
-        if let Err(message) = write_catalog_frame(&mut writer, copy, Value::Null) {
+    for (id, copy) in copies {
+        let flow = replacement::catalog_flow(conn, &id, None)?;
+        if let Err(message) = write_catalog_frame(&mut writer, copy, flow) {
             return Ok(Err(message));
         }
     }
@@ -1028,6 +1042,8 @@ fn write_flow_frames(
     }
     let mut versions = versions;
     let mut schedule = schedule;
+    let stop = crate::replacement_stop::read(conn, id)?;
+    let person = stop.and_then(|_| replacement::person_stop(&flow));
     // A flow that moved in and still waits for approval here leaves in
     // the state it arrived with, so the next computer waits for the
     // same approval instead of finding it stopped by this move.
@@ -1040,8 +1056,7 @@ fn write_flow_frames(
         .optional()?;
     if let Some((version, restore, _)) = &waiting {
         let version = *version;
-        let restore: Map<String, Value> = serde_json::from_str(restore)
-            .map_err(|e| CoreError::Corrupt(format!("move restore of {id}: {e}")))?;
+        let restore = replacement::decode_restore(id, restore)?;
         for key in ["state", "disabled_by", "disabled_reason", "disabled_at"] {
             flow.insert(key.into(), restore.get(key).cloned().unwrap_or(Value::Null));
         }
@@ -1059,6 +1074,16 @@ fn write_flow_frames(
             for s in schedule.iter_mut() {
                 s.insert("state".into(), json!("active"));
             }
+        }
+    }
+    if let Some(stop) = stop {
+        // A person's stop on the live copy takes precedence over a person's
+        // stop saved while waiting for move approval.
+        let fields = person.or_else(|| replacement::person_stop(&flow));
+        flow.extend(replacement::exported_disable(stop, fields));
+        flow.insert("state".into(), json!("disabled"));
+        for s in &mut schedule {
+            s.insert("state".into(), json!("disabled"));
         }
     }
     flow.insert(
@@ -1536,6 +1561,11 @@ fn write_staged(
     if let Some(collision) = collision(tx, agent, staged)? {
         return Ok(Err(ActivateRefusal::Collision(collision)));
     }
+    let recorded = replacement::take_arrival(tx, cut_id)?;
+    let incoming: BTreeSet<String> = staged.flow_ids().into_iter().collect();
+    if !recorded {
+        replacement::clear_replaced_intents(tx, agent, &incoming)?;
+    }
     // Settle local detaches before writing the incoming copy's values.
     let prior_hold = hold(tx, agent)?;
     let departed = matches!(prior_hold, Some(Hold::Moved { .. } | Hold::Archived { .. }));
@@ -1555,7 +1585,6 @@ fn write_staged(
         stmt.query_map([agent], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let incoming: BTreeSet<String> = staged.flow_ids().into_iter().collect();
     // After a recorded move away or archive, the incoming copy says what the
     // agent still has. Without one, nothing that is only here ever left.
     let own: BTreeSet<String> = if departed {
@@ -1584,6 +1613,9 @@ fn write_staged(
             continue;
         }
         clear_old_copy(tx, flow, now_ms)?;
+        if !recorded {
+            crate::replacement_stop::clear(tx, flow)?;
+        }
         if !incoming.contains(flow) {
             // A flow of the agent here that the incoming copy doesn't carry:
             // its versions are gone with the old copy, so it ends removed
@@ -1615,6 +1647,7 @@ fn write_staged(
             Err(_) => return rejected(format!("catalog copy {id} conflicts with a local flow")),
         }
         match write_catalog_copy(tx, copy, agent, now_ms) {
+            Ok(true) if recorded => replacement::stop_arriving_copy(tx, id, now_ms)?,
             Ok(true) => {}
             Ok(false) => {
                 dropped_kv.insert(id);
@@ -1781,9 +1814,9 @@ fn write_staged(
                 Ok(row) => row,
                 Err(m) => return rejected(m),
             };
-            if waits.is_some() {
-                // Stopped with its next due time kept: when the flow is
-                // approved here, `missed` decides what the gap owes.
+            if waits.is_some() || recorded {
+                // Keep the next due time without activating the schedule. A
+                // pending move approval or a replacement stop holds the flow off.
                 let at = SCHEDULE
                     .iter()
                     .position(|(n, _)| *n == "state")
@@ -1812,6 +1845,9 @@ fn write_staged(
                 "INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since,retry_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?7)",
                 params![id, agent, cut_id, version, hash, source_state.to_string(), now_ms],
             )?;
+        }
+        if recorded {
+            replacement::stop_arriving_copy(tx, id, now_ms)?;
         }
     }
     for (kind, table, columns) in [

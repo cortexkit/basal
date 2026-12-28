@@ -1,6 +1,9 @@
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 
 use super::{tests::AGENT, *};
+
+#[path = "catalog_tests/replacement.rs"]
+mod replacement;
 use crate::catalog_consumer::{ActiveReconcile, Commit, Root};
 use crate::catalog_use::{
     delivery_tests::{Index, identity},
