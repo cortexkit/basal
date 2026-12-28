@@ -1698,6 +1698,9 @@ fn schedule_approved(
     match installed_schedule(tx, flow_id, version)? {
         Some(flow) => {
             let approval = schedule::table::approve(tx, &flow, timestamp(now_ms)?, config)?;
+            if crate::replacement_stop::read(tx, flow_id)?.is_some() {
+                schedule::table::disable_at_ms(tx, flow_id, now_ms)?;
+            }
             Ok(Some(approval))
         }
         None => {
@@ -2633,7 +2636,7 @@ impl Runtime {
         let mut creation = None;
         let changed = decide(self, |tx| {
             crate::agent_move::refuse_held_flow(tx, flow_id)?;
-            let changed = enable_as(tx, flow_id, actor, now)?;
+            let changed = enable_for(tx, flow_id, actor, now, matches!(actor, Actor::Operator(_)))?;
             creation = self.start_owed_creation(tx, flow_id, now)?;
             Ok(changed)
         })?;
@@ -2695,6 +2698,16 @@ pub fn enable_as(
     actor: &Actor,
     now_ms: i64,
 ) -> std::result::Result<bool, InstallError> {
+    enable_for(tx, flow_id, actor, now_ms, false)
+}
+
+fn enable_for(
+    tx: &Transaction,
+    flow_id: &str,
+    actor: &Actor,
+    now_ms: i64,
+    operator_resume: bool,
+) -> std::result::Result<bool, InstallError> {
     let Some(record) = flow(tx, flow_id)? else {
         return Err(InstallError::NoSuchFlow(flow_id.to_owned()));
     };
@@ -2741,15 +2754,22 @@ pub fn enable_as(
                         && !crate::grant_loss::has_polling(tx, flow_id)? => {}
                 _ => return Err(refused()),
             }
+            if let Some(stop) = crate::replacement_stop::read(tx, flow_id)? {
+                return Err(InstallError::NotYourDisable {
+                    flow_id: flow_id.to_owned(),
+                    disabled_by: stop.labels().0.into(),
+                });
+            }
         }
     }
-    let changed = enable(tx, flow_id, now_ms)?;
+    let result = enable_disabled(tx, flow_id, now_ms, operator_resume)?;
+    let changed = result == EnableChange::Enabled;
     if changed {
         schedule::table::resume_reminder(tx, flow_id, timestamp(now_ms)?)?;
     }
-    if changed && matches!(actor, Actor::Operator(_)) {
-        // A recreated instance keeps the uninstall as evidence while it
-        // waits for the person. Only its own Resume clears that removal.
+    if result != EnableChange::Unchanged && matches!(actor, Actor::Operator(_)) {
+        // A recreated instance keeps the uninstall as evidence until the
+        // person lifts that stop, even if a separate pause still stands.
         tx.execute(
             "UPDATE flows SET removed_by=NULL, removed_at=NULL
              WHERE flow_id=?1 AND removed=0
@@ -2761,7 +2781,8 @@ pub fn enable_as(
     Ok(changed)
 }
 
-/// Enables a disabled flow again (operator only). Its saturation history
+/// Ends a disable without clearing any separate replacement stop. If the flow
+/// switches on, its saturation history
 /// is cleared, so windows from before the disable cannot count towards
 /// disabling it again. Its schedule, if it has one, starts again in the same
 /// commit, first due after `now_ms`: time spent disabled is not missed.
@@ -2772,37 +2793,108 @@ pub fn enable(
     flow_id: &str,
     now_ms: i64,
 ) -> std::result::Result<bool, InstallError> {
+    Ok(enable_disabled(tx, flow_id, now_ms, false)? == EnableChange::Enabled)
+}
+
+fn enable_disabled(
+    tx: &Transaction,
+    flow_id: &str,
+    now_ms: i64,
+    operator_resume: bool,
+) -> std::result::Result<EnableChange, InstallError> {
     if let Some(refusal) = facts(tx, flow_id)?.standing_refusal() {
         return Err(refusal.install(flow_id));
     }
     if crate::persona_off::keeps_stopped(tx, flow_id, now_ms)? {
-        return Ok(false);
+        return Ok(EnableChange::Unchanged);
     }
-    Ok(resume_disabled(tx, flow_id, now_ms)?)
+    // A card can speak for the operator about one specific stop. Only an
+    // explicit Resume can clear the other stop as part of enabling this row.
+    if operator_resume && is_disabled(tx, flow_id)? {
+        crate::replacement_stop::clear(tx, flow_id)?;
+    }
+    Ok(resume(tx, flow_id, now_ms)?)
 }
 
-pub(crate) fn restore_enable_flag(tx: &Transaction, flow_id: &str) -> Result<bool> {
-    Ok(tx.execute(
+#[derive(PartialEq, Eq)]
+pub(crate) enum EnableChange {
+    Unchanged,
+    /// The visible stop ended, but a separate pause still holds the flow off.
+    StillPaused,
+    Enabled,
+}
+
+pub(crate) fn restore_enable_flag(
+    tx: &Transaction,
+    flow_id: &str,
+    now_ms: i64,
+) -> Result<EnableChange> {
+    if let Some(stop) = crate::replacement_stop::read(tx, flow_id)? {
+        let prior: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT disabled_by, disabled_reason FROM flows WHERE flow_id=?1 AND state='disabled'",
+                [flow_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((prior_by, prior_reason)) = prior else {
+            return Ok(EnableChange::Unchanged);
+        };
+        let (by, reason) = stop.labels();
+        tx.execute(
+            "UPDATE flows SET disabled_by=?2, disabled_reason=?3, disabled_at=?4 WHERE flow_id=?1",
+            params![flow_id, by, reason, now_ms],
+        )?;
+        if !stop.replacement {
+            crate::replacement_stop::clear(tx, flow_id)?;
+        }
+        if prior_by.as_deref().is_some_and(basal_disable)
+            && prior_reason.as_deref() == Some("grant_lost")
+        {
+            crate::grant_loss::clear(tx, flow_id, now_ms)?;
+        }
+        if prior_by.as_deref() == Some(RUNTIME_ACTOR) {
+            reset_saturation(tx, flow_id)?;
+        }
+        crate::decisions::close_stale_reenable(tx, flow_id, now_ms)?;
+        schedule::table::disable_at_ms(tx, flow_id, now_ms)?;
+        return Ok(EnableChange::StillPaused);
+    }
+    if tx.execute(
         "UPDATE flows SET state = 'enabled', disabled_by = NULL, disabled_reason = NULL, \
          disabled_at = NULL WHERE flow_id = ?1 AND state = 'disabled'",
         [flow_id],
-    )? != 0)
+    )? != 0
+    {
+        Ok(EnableChange::Enabled)
+    } else {
+        Ok(EnableChange::Unchanged)
+    }
 }
 
 pub(crate) fn resume_disabled(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<bool> {
-    let changed = restore_enable_flag(tx, flow_id)?;
-    if changed {
+    Ok(resume(tx, flow_id, now_ms)? == EnableChange::Enabled)
+}
+
+fn resume(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<EnableChange> {
+    let result = restore_enable_flag(tx, flow_id, now_ms)?;
+    if result == EnableChange::Enabled {
         crate::grant_loss::clear(tx, flow_id, now_ms)?;
         crate::decisions::close_stale_reenable(tx, flow_id, now_ms)?;
-        tx.execute(
-            "UPDATE rate_windows SET saturated = 0 WHERE flow_id = ?1",
-            [flow_id],
-        )?;
+        reset_saturation(tx, flow_id)?;
+        if !crate::packages::removed(tx, flow_id)? {
+            schedule::table::enable(tx, flow_id, timestamp(now_ms)?)?;
+        }
     }
-    if changed && !crate::packages::removed(tx, flow_id)? {
-        schedule::table::enable(tx, flow_id, timestamp(now_ms)?)?;
-    }
-    Ok(changed)
+    Ok(result)
+}
+
+fn reset_saturation(tx: &Transaction, flow_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE rate_windows SET saturated = 0 WHERE flow_id = ?1",
+        [flow_id],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
