@@ -343,12 +343,22 @@ fn refuses_non_utf8_scratch_before_creating_targets() {
         .root
         .path()
         .join(OsStr::from_bytes(b"nonutf-\xff"));
-    fs::create_dir(&work).unwrap();
+    let created = match fs::create_dir(&work) {
+        Ok(()) => true,
+        // The macOS file system can reject the name itself. Still test staging.
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => false,
+        Err(error) => panic!("cannot prepare scratch directory: {error}"),
+    };
+    let before = names(fixture.run.root.path());
     assert_refusal(
         stage_restore(verify(&fixture), 0, &work).unwrap_err(),
         RestoreErrorKind::StageFailed,
     );
-    assert!(names(&work).is_empty());
+    assert_eq!(names(fixture.run.root.path()), before);
+    if created {
+        assert!(names(&work).is_empty());
+    }
 }
 
 #[test]
