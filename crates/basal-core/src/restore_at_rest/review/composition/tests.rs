@@ -44,13 +44,20 @@ fn held(store: &Store) -> Snapshot {
 }
 
 pub(in crate::restore_at_rest) fn cleared(snapshot: &Snapshot) -> Vec<Finding> {
+    findings_with_permission(snapshot, |_| Permission::Cleared)
+}
+
+pub(in crate::restore_at_rest) fn findings_with_permission(
+    snapshot: &Snapshot,
+    permission: impl Fn(&str) -> Permission,
+) -> Vec<Finding> {
     snapshot
         .candidates()
         .map(|row| Finding {
             flow_id: row.flow_id.into(),
             candidate_digest: row.digest,
             facts_digest: [71; 32],
-            permission: Permission::Cleared,
+            permission: permission(row.flow_id),
             replacement: Replacement::Cleared,
         })
         .collect()

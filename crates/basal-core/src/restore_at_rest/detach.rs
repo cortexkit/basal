@@ -51,4 +51,4 @@ pub(super) fn finish(tx: &Transaction<'_>, now_ms: i64) -> crate::Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

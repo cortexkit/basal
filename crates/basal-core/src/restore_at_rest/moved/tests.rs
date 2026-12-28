@@ -16,7 +16,7 @@ const AGENT: &str = "ALF";
 const SCRIPT: &str = "return true;";
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEXT_CUT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const ENABLED: &str =
+pub(in crate::restore_at_rest) const ENABLED: &str =
     r#"{"state":"enabled","disabled_by":null,"disabled_reason":null,"disabled_at":null}"#;
 const PAUSED: &str = r#"{"state":"disabled","disabled_by":"operator:person","disabled_reason":"paused","disabled_at":7}"#;
 
@@ -28,7 +28,14 @@ fn manifest(id: &str, version: u32) -> Value {
     })
 }
 
-fn seed_wait(conn: &Connection, flow: &str, cut: &str, restore: &str, now: i64) -> Result<()> {
+pub(in crate::restore_at_rest) fn seed_wait(
+    conn: &Connection,
+    flow: &str,
+    cut: &str,
+    version: u32,
+    restore: &str,
+    now: i64,
+) -> Result<()> {
     conn.execute(
         "UPDATE flows SET state='disabled',disabled_by='move',disabled_reason='moved_pending_approval',disabled_at=?2
          WHERE flow_id=?1",
@@ -36,10 +43,10 @@ fn seed_wait(conn: &Connection, flow: &str, cut: &str, restore: &str, now: i64) 
     )?;
     assert_eq!(conn.execute(
         "INSERT INTO agent_move_pending(flow_id,agent_id,cut_id,version,code_hash,restore,since)
-         SELECT f.flow_id,f.owner,?2,1,COALESCE(i.code_hash,p.code_hash),?3,?4 FROM flows f
-         LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=1
-         LEFT JOIN package_versions p ON p.package=f.package AND p.version=1 WHERE f.flow_id=?1",
-        params![flow, cut, restore, now],
+         SELECT f.flow_id,f.owner,?2,?5,COALESCE(i.code_hash,p.code_hash),?3,?4 FROM flows f
+         LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=?5
+         LEFT JOIN package_versions p ON p.package=f.package AND p.version=?5 WHERE f.flow_id=?1",
+        params![flow, cut, restore, now, version],
     )?, 1);
     conn.execute(
         "UPDATE schedules SET state='disabled' WHERE flow_id=?1",
@@ -71,7 +78,7 @@ fn staged_script(rt: &Runtime, flow: &str, cut: &str, now: i64) {
                 "UPDATE flows SET owner=?2 WHERE flow_id=?1",
                 params![flow, AGENT],
             )?;
-            seed_wait(tx, flow, cut, ENABLED, now)
+            seed_wait(tx, flow, cut, 1, ENABLED, now)
         })
         .unwrap();
 }
@@ -261,7 +268,7 @@ fn copied_template_waits_do_not_recheck_or_extend() {
                 at
             ],
         )?;
-        seed_wait(tx, flow, cut, ENABLED, now)
+        seed_wait(tx, flow, cut, 1, ENABLED, now)
     };
     rt.store()
         .write(|tx| {
@@ -340,7 +347,7 @@ fn automatic_ensure_keeps_copied_flows_paused_until_resume() {
         let reply = rt.ensure_instance(package, 1, AGENT, 1).unwrap();
         let flow = reply["flow_id"].as_str().unwrap().to_owned();
         rt.store()
-            .write(|tx| seed_wait(tx, &flow, CUT, restore, now))
+            .write(|tx| seed_wait(tx, &flow, CUT, 1, restore, now))
             .unwrap();
         copies.push((package, flow));
     }
