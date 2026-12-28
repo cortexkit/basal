@@ -1,20 +1,20 @@
 use std::fmt;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-#[cfg(test)]
 use serde::{Deserialize, de::IntoDeserializer};
 use serde_json::{Value, json};
 
 use crate::{
     Result,
-    restore_at_rest::binding::{self, Evidence},
+    restore_at_rest::{
+        FinishDecision, FinishOutcome, Summary,
+        binding::{self, Evidence},
+    },
 };
 
-use super::{Disposition, PendingCause, ProgramExclusions, ReleaseResult};
-#[cfg(test)]
-use super::{ReleaseChoice, record_error};
-#[cfg(test)]
-use crate::restore_at_rest::{FinishDecision, FinishOutcome, Summary};
+use super::{
+    Disposition, PendingCause, ProgramExclusions, ReleaseChoice, ReleaseResult, record_error,
+};
 
 impl ProgramExclusions {
     pub(in crate::restore_at_rest) fn release_receipt(&self) -> Option<Value> {
@@ -36,7 +36,6 @@ impl ProgramExclusions {
         }))
     }
 
-    #[cfg(test)]
     pub(in crate::restore_at_rest) fn repeat_finish(
         &self,
         run: &str,
@@ -71,10 +70,7 @@ impl ProgramExclusions {
             _ => FinishOutcome::Changed,
         }
     }
-}
 
-#[cfg(test)]
-impl ProgramExclusions {
     pub(in crate::restore_at_rest) fn save_release(
         mut self,
         tx: &Transaction<'_>,
@@ -93,7 +89,6 @@ impl ProgramExclusions {
     }
 }
 
-#[cfg(test)]
 impl ReleaseResult {
     pub(in crate::restore_at_rest) fn reviewed(
         summary: &Summary,

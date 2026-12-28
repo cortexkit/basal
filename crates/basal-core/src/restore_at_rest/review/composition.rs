@@ -217,4 +217,4 @@ pub(super) fn compose(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::restore_at_rest) mod tests;

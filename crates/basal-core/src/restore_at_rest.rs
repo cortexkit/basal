@@ -24,11 +24,17 @@
 
 pub(crate) mod binding;
 pub(crate) mod catalog;
+mod detach;
+mod event_floor;
 mod finish;
 mod interrupted;
+mod moved;
 mod positions;
 mod programs;
+mod queues;
+mod rearm;
 mod replacement;
+mod retire_requests;
 pub mod review;
 mod serving;
 mod stopped;
@@ -39,21 +45,9 @@ mod barriers;
 #[cfg(test)]
 mod binding_tests;
 #[cfg(test)]
-mod detach;
-#[cfg(test)]
-mod event_floor;
-#[cfg(test)]
 mod move_tests;
 #[cfg(test)]
-mod moved;
-#[cfg(test)]
 pub(crate) mod programs_tests;
-#[cfg(test)]
-mod queues;
-#[cfg(test)]
-mod rearm;
-#[cfg(test)]
-mod retire_requests;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]
@@ -69,7 +63,7 @@ use crate::{CoreError, Result, Store};
 
 pub(crate) use binding::load_binding;
 pub use binding::released_receipt;
-pub use finish::{FinishDecision, FinishOutcome};
+pub use finish::{FinishDecision, FinishOutcome, finish};
 pub use programs::ReleaseChoice;
 pub use programs::release::{PendingTask, confirm_pending_task, pending_tasks};
 pub(crate) use serving::validate_serving;

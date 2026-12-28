@@ -43,7 +43,7 @@ fn held(store: &Store) -> Snapshot {
     read_store(store).unwrap().unwrap()
 }
 
-fn cleared(snapshot: &Snapshot) -> Vec<Finding> {
+pub(in crate::restore_at_rest) fn cleared(snapshot: &Snapshot) -> Vec<Finding> {
     snapshot
         .candidates()
         .map(|row| Finding {
@@ -79,7 +79,12 @@ fn dump_except_watermark(store: &Store) -> Vec<(String, Vec<Vec<SqlValue>>)> {
     snapshot
 }
 
-fn own_payload(tx: &Transaction<'_>, flow: &str, script: &str, manifest: &str) -> Result<()> {
+pub(in crate::restore_at_rest) fn own_payload(
+    tx: &Transaction<'_>,
+    flow: &str,
+    script: &str,
+    manifest: &str,
+) -> Result<()> {
     approve_own(tx, flow)?;
     let hash = crate::ids::code_hash(script, manifest);
     tx.execute(

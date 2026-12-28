@@ -45,7 +45,6 @@ impl Binding {
 }
 
 impl LocalInitialization {
-    #[cfg(test)]
     pub(super) fn same_marker(&self, other: &Self) -> bool {
         self.run_id == other.run_id && self.marker_digest == other.marker_digest
     }
@@ -166,7 +165,6 @@ pub(super) fn save_prepared(
     programs::ProgramExclusions::save_held(tx, summary, None)
 }
 
-#[cfg(test)]
 pub(super) fn remove_held_markers(tx: &Transaction<'_>) -> Result<()> {
     if tx.execute(
         "DELETE FROM meta WHERE key IN (?1,?2)",
