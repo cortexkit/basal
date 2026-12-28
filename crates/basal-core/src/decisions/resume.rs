@@ -154,7 +154,10 @@ pub(crate) fn request(tx: &Transaction<'_>, flow: &str, now: i64, new_request: b
     };
     // A restore can put the counter back. A random key prevents a late
     // reply from naming a later request with the same instance number.
-    let key = format!("flow_decision:resume:{}", crate::cards::mint_install_id()?);
+    let key = format!(
+        "flow_decision:resume:{}",
+        crate::cards::random_identifier()?
+    );
     tx.execute(
         "INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at)
          SELECT ?1,'reenable',?2,?3,COALESCE(MAX(instance),0)+1,?4,'open',?5

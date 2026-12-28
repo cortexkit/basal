@@ -150,7 +150,7 @@ fn renew(tx: &Transaction<'_>, flow: &str, version: u32, now: i64) -> Result<()>
         )?;
         return Ok(());
     }
-    let install_id = cards::mint_install_id()?;
+    let install_id = cards::mint_install_id(tx)?;
     tx.execute(
         "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
         params![flow, version, install_id],

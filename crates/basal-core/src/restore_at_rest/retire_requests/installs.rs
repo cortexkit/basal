@@ -51,7 +51,7 @@ fn replace_ids(tx: &Transaction<'_>, select: &str, update: &str) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut statement = tx.prepare(update)?;
     for rowid in rows {
-        statement.execute(params![cards::mint_install_id()?, rowid])?;
+        statement.execute(params![cards::mint_install_id(tx)?, rowid])?;
     }
     Ok(())
 }

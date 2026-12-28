@@ -544,6 +544,45 @@ fn consent_install_requests_keep_their_binding_and_bytes_across_retries() {
 }
 
 #[test]
+fn lost_release_record_never_makes_an_empty_program_history_look_pristine() {
+    let mut f = Fixture::new("lost-release-empty-programs");
+    let summary = prepare(f.store(), INPUTS).unwrap();
+    assert_eq!(summary.restored_programs_count, 0);
+    drop(f.take_reopened());
+    let store = open(f.root()).unwrap();
+    assert!(matches!(
+        super::finish(&store, INPUTS.run_id, super::FinishDecision::NoReview).unwrap(),
+        super::FinishOutcome::Recorded { receipt: None }
+    ));
+    drop(store);
+    let store = open(f.root()).unwrap();
+    assert!(
+        store
+            .write(|tx| crate::cards::lacks_install_id_proof(tx, "copied"))
+            .unwrap()
+    );
+    exec(
+        &store,
+        "DELETE FROM meta WHERE key='restore.program_exclusions'",
+    );
+    let proof = store.write(|tx| crate::cards::lacks_install_id_proof(tx, "copied"));
+    drop(store);
+    refuse(f.root(), "missing restore.program_exclusions");
+    assert!(matches!(proof, Err(CoreError::Corrupt(_))));
+}
+
+#[test]
+fn local_installation_proofs_alone_rule_out_a_pristine_store() {
+    let mut f = Fixture::new("orphaned-local-ids");
+    exec(
+        f.store(),
+        "INSERT INTO local_install_ids(install_id) VALUES ('issued-here')",
+    );
+    drop(f.take_reopened());
+    refuse(f.root(), "missing restore.program_exclusions");
+}
+
+#[test]
 fn held_program_record_requires_all_evidence_even_with_no_copied_ids() {
     let mut f = Fixture::new("program-record-held");
     prepare(f.store(), INPUTS).unwrap();

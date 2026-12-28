@@ -76,6 +76,9 @@ fn enqueue_install(
     retirement: bool,
     now: i64,
 ) -> Result<()> {
+    if crate::cards::lacks_install_id_proof(tx, id)? {
+        return Ok(());
+    }
     let mut request = json!({"flow_install_id":id});
     if version_specific {
         request["flow_version"] = json!(version);
@@ -96,6 +99,9 @@ pub(crate) fn enqueue_catalog_attempt(
     now: i64,
     late_approval: bool,
 ) -> Result<()> {
+    if crate::cards::lacks_install_id_proof(tx, id)? {
+        return Ok(());
+    }
     let body = catalog_body(id, version, false);
     if late_approval {
         tx.execute(
@@ -114,6 +120,9 @@ pub(crate) fn retire_catalog_install(
     version: u32,
     now: i64,
 ) -> Result<()> {
+    if crate::cards::lacks_install_id_proof(tx, id)? {
+        return Ok(());
+    }
     enqueue_body(tx, flow, &catalog_body(id, version, true), now)
 }
 
@@ -311,15 +320,20 @@ pub(crate) fn end_attempt(
     install_id: &str,
     now: i64,
 ) -> Result<()> {
-    let manifest: String = tx.query_row(
-        "SELECT manifest FROM installs WHERE flow_id=?1 AND version=?2",
-        params![flow, version],
-        |row| row.get(0),
+    let (manifest, rotate): (String, bool) = tx.query_row(
+        "SELECT manifest, install_id IS ?3 AND state='validated' AND revoked_at IS NULL
+         FROM installs WHERE flow_id=?1 AND version=?2",
+        params![flow, version, install_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if crate::stored_secret::has_secrets(&manifest, flow, version) {
         enqueue_install(tx, flow, install_id, version, true, false, now)?;
     }
-    tx.execute("UPDATE installs SET install_id=?4 WHERE flow_id=?1 AND version=?2 AND install_id=?3 AND state='validated' AND revoked_at IS NULL",
-        params![flow,version,install_id,crate::cards::mint_install_id()?])?;
+    if rotate {
+        tx.execute(
+            "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
+            params![flow, version, crate::cards::mint_install_id(tx)?],
+        )?;
+    }
     Ok(())
 }

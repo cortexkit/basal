@@ -107,7 +107,7 @@ pub(super) fn seed_moved_waits(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn seed_attempt(tx: &Transaction<'_>, kind: InstallKind, case: &str) -> Result<()> {
+pub(super) fn seed_attempt(tx: &Transaction<'_>, kind: InstallKind, case: &str) -> Result<()> {
     let subject = subject(kind, case);
     let old_id = old_id(kind, case);
     let target_id = match case {
@@ -200,7 +200,7 @@ fn seed_attempt(tx: &Transaction<'_>, kind: InstallKind, case: &str) -> Result<(
     Ok(())
 }
 
-fn seed_target(
+pub(super) fn seed_target(
     tx: &Transaction<'_>,
     kind: InstallKind,
     case: &str,

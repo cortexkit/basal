@@ -21,6 +21,8 @@ use crate::{
     runtime_authorization_regressions::{TestRuntime, connection},
 };
 
+mod origin;
+
 const PACKAGE: &str = "restore-detach";
 const SERVING: &str = "serving";
 const ABSENT: &str = "absent";
@@ -296,6 +298,7 @@ fn restored_detach_finishes_after_retirement_without_rearming_on_reinstall() {
     );
     assert_eq!(store.read(|conn| Ok(rows(conn, LOCAL))).unwrap(), before);
     store.write(retire_and_finish).unwrap();
+    assert!(crate::restore_at_rest::origin_tests::revokes(&store).is_empty());
 
     let finished = store.read(|conn| {
         assert_eq!(count(conn, "SELECT sum(intent_seq) FROM catalog_copies WHERE intent='off'"), original_seq + 3);

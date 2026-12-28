@@ -1365,7 +1365,7 @@ pub fn record(
             request.author,
             i64::from(request.loop_override),
             now_ms,
-            crate::cards::mint_install_id()?,
+            crate::cards::mint_install_id(tx)?,
         ],
     )?;
     crate::classify_cost::record_install(tx, &flow_id, version, &tool_policies)?;
@@ -1868,7 +1868,7 @@ pub(crate) fn record_version_change(
         Some(id) => id,
         None => {
             // A legacy flow or parent may not have been assigned an identity yet.
-            let id = crate::cards::mint_install_id()?;
+            let id = crate::cards::mint_install_id(tx)?;
             tx.execute(assign, params![flow, version, id])?;
             id
         }

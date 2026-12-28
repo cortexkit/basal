@@ -94,6 +94,7 @@ fn roll_back_fixture(conn: &mut Connection, version: i64) {
         0
     );
     tx.execute("DROP TABLE restored_programs", []).unwrap();
+    tx.execute("DROP TABLE local_install_ids", []).unwrap();
     assert_eq!(
         tx.execute(
             "DELETE FROM cortexkit_schema_version WHERE namespace=?1 AND version>?2",

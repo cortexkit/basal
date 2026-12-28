@@ -20,6 +20,7 @@ use crate::{
 
 mod combined;
 mod fixtures;
+mod retained;
 use fixtures::{AGENT, ATTEMPT, CUT, KINDS, PROVIDER, VERSION, answer, old_id, seed, subject};
 
 const NOW: i64 = 120_000;
@@ -156,9 +157,10 @@ fn expect_replaced_ids(
     table: &str,
     key: &str,
     mut expected: Vec<Row>,
-) {
+) -> Vec<String> {
     let current = snapshot(store, table);
     assert_eq!(expected.len(), current.len());
+    let mut ids = Vec::new();
     let mut minted = vec!["unfiled", "prepared", "filed", "sending", "lost"];
     if kind == InstallKind::Flow {
         minted.push("keys");
@@ -178,10 +180,12 @@ fn expect_replaced_ids(
             );
             assert_eq!(id.len(), 32);
             assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+            ids.push(id.clone());
             set(before, "install_id", text(id));
         }
         assert_eq!(after, before, "{table}, {:?}", before[key]);
     }
+    ids
 }
 
 #[test]
@@ -196,13 +200,19 @@ fn retires_pending_install_attempts_but_preserves_history_and_unrelated_state() 
     for (kind, expected) in KINDS.into_iter().zip(cards) {
         expect_retired_cards(kind, expected, snapshot(&store, cards::table(kind).0));
     }
-    expect_replaced_ids(&store, InstallKind::Flow, "installs", "flow_id", installs);
-    expect_replaced_ids(
+    let mut replacements =
+        expect_replaced_ids(&store, InstallKind::Flow, "installs", "flow_id", installs);
+    replacements.extend(expect_replaced_ids(
         &store,
         InstallKind::Package,
         "package_approvals",
         "package",
         packages,
+    ));
+    replacements.sort();
+    assert_eq!(
+        crate::restore_at_rest::origin_tests::proofs(&store),
+        replacements
     );
 
     let after = dump_entire_store(&store);
@@ -214,6 +224,7 @@ fn retires_pending_install_attempts_but_preserves_history_and_unrelated_state() 
             "package_cards",
             "catalog_copy_cards",
             "installs",
+            "local_install_ids",
             "package_approvals",
         ],
     );

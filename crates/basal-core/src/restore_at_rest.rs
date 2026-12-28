@@ -47,6 +47,8 @@ mod binding_tests;
 #[cfg(test)]
 mod move_tests;
 #[cfg(test)]
+mod origin_tests;
+#[cfg(test)]
 pub(crate) mod programs_tests;
 #[cfg(test)]
 mod review_tests;
@@ -268,12 +270,25 @@ fn end_unfinished_moves(tx: &Transaction<'_>, now: i64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_restored(tx: &Transaction<'_>) -> Result<bool> {
+    let restored = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM meta WHERE key=?1)",
+        [programs::KEY],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !restored {
+        binding::check_pristine(tx)?;
+    }
+    Ok(restored)
+}
+
 fn prepare_in_tx(
     tx: &Transaction<'_>,
     inputs: Inputs<'_>,
     evidence: Evidence,
     catalog: catalog::Preparation,
 ) -> Result<Summary> {
+    tx.execute("DELETE FROM local_install_ids", [])?;
     let (earlier, released_floors) = match evidence {
         Evidence::Pristine => (None, None),
         Evidence::Held(binding) => (Some(binding), None),
