@@ -9,7 +9,6 @@ use serde::{
 use super::{Summary, binding, positions};
 use crate::{CoreError, Result};
 
-#[cfg(test)]
 pub(super) mod release;
 
 pub(super) const KEY: &str = "restore.program_exclusions";

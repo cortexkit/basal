@@ -63,6 +63,7 @@ use crate::{CoreError, Result, Store};
 
 pub(crate) use binding::load_binding;
 pub use binding::released_receipt;
+pub use programs::release::{PendingTask, confirm_pending_task, pending_tasks};
 pub(crate) use serving::validate_serving;
 pub use stopped::{Reminder, ReminderOutcome};
 

@@ -1,19 +1,21 @@
 use std::fmt;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
+#[cfg(test)]
 use serde::{Deserialize, de::IntoDeserializer};
 
-use super::{
-    Disposition, PendingCause, ProgramExclusions, ReleaseChoice, ReleaseResult, record_error,
-};
 use crate::{
     Result,
-    restore_at_rest::{
-        Summary,
-        binding::{self, Evidence},
-    },
+    restore_at_rest::binding::{self, Evidence},
 };
 
+use super::{Disposition, PendingCause, ReleaseResult};
+#[cfg(test)]
+use super::{ProgramExclusions, ReleaseChoice, record_error};
+#[cfg(test)]
+use crate::restore_at_rest::Summary;
+
+#[cfg(test)]
 impl ProgramExclusions {
     pub(in crate::restore_at_rest) fn save_release(
         mut self,
@@ -33,6 +35,7 @@ impl ProgramExclusions {
     }
 }
 
+#[cfg(test)]
 impl ReleaseResult {
     pub(in crate::restore_at_rest) fn reviewed(
         summary: &Summary,
@@ -64,17 +67,18 @@ impl ReleaseResult {
     }
 }
 
-pub(in crate::restore_at_rest) struct PendingTask {
+/// A pending placement task read from a validated release receipt.
+pub struct PendingTask {
     run: String,
     cause: PendingCause,
 }
 
 impl PendingTask {
-    pub(in crate::restore_at_rest) fn run(&self) -> &str {
+    pub fn run(&self) -> &str {
         &self.run
     }
 
-    pub(in crate::restore_at_rest) fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self.cause {
             PendingCause::AutomationsPaused => "restore_automations_paused",
             PendingCause::RemindersDue => "restore_reminders_due",
@@ -90,7 +94,7 @@ impl fmt::Debug for PendingTask {
 }
 
 /// Reads outstanding placement tasks from one validated SQLite snapshot.
-pub(in crate::restore_at_rest) fn pending_tasks(conn: &Connection) -> Result<Vec<PendingTask>> {
+pub fn pending_tasks(conn: &Connection) -> Result<Vec<PendingTask>> {
     let tx = if conn.is_autocommit() {
         Some(Transaction::new_unchecked(
             conn,
@@ -120,10 +124,7 @@ pub(in crate::restore_at_rest) fn pending_tasks(conn: &Connection) -> Result<Vec
 
 /// Call only after the service confirms this run and cause code.
 /// Returns whether the task was still outstanding and was removed.
-pub(in crate::restore_at_rest) fn confirm_pending_task(
-    tx: &Transaction<'_>,
-    task: &PendingTask,
-) -> Result<bool> {
+pub fn confirm_pending_task(tx: &Transaction<'_>, task: &PendingTask) -> Result<bool> {
     let Evidence::Released(mut record) = binding::load_binding(tx)? else {
         return Ok(false);
     };

@@ -1,5 +1,6 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
+use basal_core::{Durability, Store, restore_at_rest::pending_tasks};
 use serde_json::{Value, json};
 use subc_client_rs::{HandlerOutcome, ModuleHandle, ModuleHandler, RequestCtx, serve_with_handle};
 use subc_protocol::{Flags, Frame, FrameType, PROTOCOL_VERSION, Priority};
@@ -9,7 +10,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-use super::{Unavailable, check_finished, mark_done, request_restart};
+use super::{Unavailable, acknowledge, check_finished, mark_done, request_restart};
 
 const RUN: &str = "rr_9da95001c17845e88500869270afb3aa";
 const OTHER_RUN: &str = "rr_c9d7fe29c88d47dea687fd82c7df3369";
@@ -236,6 +237,148 @@ fn restart(reply: Reply) -> Step {
 
 fn error(code: &str) -> Reply {
     Reply::Error(json!({"code":code, "message":"synthetic refusal"}))
+}
+
+fn released_store(dir: &tempfile::TempDir, codes: &[&str]) -> Arc<Store> {
+    let path = dir.path().join("store.db");
+    let store = Store::open(&path, Durability::throwaway()).unwrap();
+    let store_id = store.store_id();
+    let review_id = "a".repeat(64);
+    let pending = serde_json::to_string(codes).unwrap();
+    let digest = blake3::hash(b"");
+    // Seed a synthetic receipt directly: there is no production release writer yet.
+    // The checksum covers the serialized fields in their stored order.
+    let disposition = format!(
+        r#"{{"state":"released","store_id":"{store_id}","result":{{"state":"reviewed","review_id":"{review_id}","choice":"keep_all_off","pending":{pending}}}}}"#
+    );
+    let body = format!(r#"[1,"{RUN}",{disposition},0,"{digest}",0]"#);
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"basal.restore.program_exclusions.v1\0");
+    hash.update(body.as_bytes());
+    let receipt = json!({
+        "version": 1,
+        "run_id": RUN,
+        "disposition": serde_json::from_str::<Value>(&disposition).unwrap(),
+        "restored_programs_count": 0,
+        "restored_programs_digest": digest.to_string(),
+        "codemode_late_results": 0,
+        "checksum": hash.finalize().to_string(),
+    });
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES('restore.program_exclusions',?1)",
+                [receipt.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let store = Arc::new(Store::open_serving(path, Durability::throwaway()).unwrap());
+    assert_eq!(pending_codes(&store), codes);
+    store
+}
+
+fn pending_codes(store: &Store) -> Vec<&'static str> {
+    store
+        .read(pending_tasks)
+        .unwrap()
+        .into_iter()
+        .map(|task| task.code())
+        .collect()
+}
+
+fn done() -> Reply {
+    Reply::Response(json!({"op":"restore.todo"}))
+}
+
+#[tokio::test]
+async fn acknowledge_reloads_and_retries_only_the_failed_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = released_store(&dir, &[PAUSED, DUE, UNFINISHED]);
+    let reads = store.burst_reads_for_test().0;
+    exercise(
+        true,
+        false,
+        vec![
+            todo(PAUSED, done()),
+            todo(DUE, error("unknown_control_op")),
+            todo(UNFINISHED, error("run_unknown")),
+            todo(DUE, done()),
+        ],
+        async |handle| {
+            acknowledge(handle.clone(), Arc::downgrade(&store)).await;
+            assert!(pending_codes(&store).is_empty(), "receipt still has tasks");
+            assert_eq!(store.burst_reads_for_test().0, reads + 3);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn acknowledge_without_capability_or_pending_tasks_sends_no_requests() {
+    for (capable, codes) in [(false, [PAUSED].as_slice()), (true, [].as_slice())] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = released_store(&dir, codes);
+        let reads = store.burst_reads_for_test().0;
+        exercise(capable, false, vec![], async |handle| {
+            acknowledge(handle.clone(), Arc::downgrade(&store)).await;
+            assert_eq!(store.burst_reads_for_test().0, reads + u64::from(capable));
+            assert_eq!(pending_codes(&store), codes);
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn acknowledge_with_gone_store_sends_no_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = released_store(&dir, &[PAUSED]);
+    let weak = Arc::downgrade(&store);
+    drop(store);
+    exercise(true, false, vec![], async |handle| {
+        acknowledge(handle.clone(), weak).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn acknowledge_on_unreadable_receipt_stops_before_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = released_store(&dir, &[PAUSED]);
+    store
+        .write(|tx| {
+            tx.execute_batch("UPDATE meta SET value='{}' WHERE key='restore.program_exclusions'")?;
+            Ok(())
+        })
+        .unwrap();
+    let reads = store.burst_reads_for_test().0;
+    exercise(true, false, vec![], async |handle| {
+        acknowledge(handle.clone(), Arc::downgrade(&store)).await;
+        assert_eq!(store.burst_reads_for_test().0, reads + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn acknowledge_stops_when_the_confirmation_cannot_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = released_store(&dir, &[PAUSED, DUE]);
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER refuse_confirmation BEFORE UPDATE ON meta
+                 WHEN NEW.key = 'restore.program_exclusions'
+                 BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    exercise(true, false, vec![todo(PAUSED, done())], async |handle| {
+        acknowledge(handle.clone(), Arc::downgrade(&store)).await;
+        assert_eq!(pending_codes(&store), [PAUSED, DUE]);
+    })
+    .await;
 }
 
 #[tokio::test]
