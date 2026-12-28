@@ -16,8 +16,14 @@ use crate::{
     },
 };
 
+#[path = "cutoff.rs"]
+mod cutoff;
+#[path = "refusal.rs"]
+mod refusal;
 #[path = "restart.rs"]
 mod restart;
+#[path = "rollback.rs"]
+mod rollback;
 
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "finish-repeat",
@@ -27,12 +33,58 @@ const INPUTS: Inputs<'static> = Inputs {
 };
 const REVIEW_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WATERMARK_KEY: &str = "restore.review_watermark";
+const TIMER_DUE: i64 = 50_000;
 
 fn check_repeat(store: &Store, run: &str, decision: FinishDecision<'_>) -> FinishOutcome {
+    finish_unchanged(store, run, decision).unwrap()
+}
+
+fn finish_unchanged(
+    store: &Store,
+    run: &str,
+    decision: FinishDecision<'_>,
+) -> crate::Result<FinishOutcome> {
     let before = snapshot_without_lease(store);
-    let outcome = finish(store, run, decision).unwrap();
+    let outcome = finish(store, run, decision);
     assert_eq!(snapshot_without_lease(store), before);
     outcome
+}
+
+fn seeded(name: &str, active: bool) -> Fixture {
+    let f = Fixture::new(name);
+    f.store()
+        .write(|tx| {
+            let spec = one_shot(TIMER_DUE);
+            add_flow(
+                tx,
+                "timer",
+                "own",
+                (!active).then_some("operator:person"),
+                false,
+            );
+            review::own_payload(tx, "timer", "return 1;", &manifest(&spec))?;
+            schedule(tx, "timer", &spec, active.then_some(TIMER_DUE), !active);
+            restart::seed_program(tx, "copied-program", 1)
+        })
+        .unwrap();
+    assert_eq!(outbox(f.store()).len(), 1);
+    f
+}
+
+fn held_fixture(name: &str, active: bool) -> Fixture {
+    let f = seeded(name, active);
+    let summary = prepare(f.store(), INPUTS).unwrap();
+    assert_eq!(summary.held_flow_ids.len(), usize::from(active));
+    assert_eq!(summary.restored_programs_count, 1);
+    f
+}
+
+fn serving(f: &mut Fixture) -> Store {
+    drop(f.take_reopened());
+    let store = open(f.root()).unwrap();
+    store.set_clock(Clock::manual(INPUTS.read_at_ms));
+    assert_eq!(outbox(&store).len(), 1);
+    store
 }
 
 fn current_review(store: &Store) -> (Review, Vec<Finding>) {
@@ -255,21 +307,23 @@ fn copied_revoke_at_the_floor_blocks_every_choice_even_in_backoff() {
                     review::own_payload(tx, "timer", "return 1;", &manifest(&spec))?;
                     schedule(tx, "timer", &spec, Some(50_000), false);
                 }
+                restart::seed_program(tx, "copied-program", 1)?;
                 tx.execute_batch(
                     "INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at,delivered_at,bus_published_at) VALUES
-                       (1,1,'secret.revoke_flow_grants','timer','{}',1,2,NULL),
-                       (2,1,'secret.revoke_flow_grants','timer','{}',1,NULL,2);
+                       (2,1,'secret.revoke_flow_grants','timer','{}',1,2,NULL),
+                       (3,1,'secret.revoke_flow_grants','timer','{}',1,NULL,2);
                      INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at) VALUES
-                       (3,1,'secret.revoke_flow_grants','timer','{}',90000);",
+                       (4,1,'secret.revoke_flow_grants','timer','{}',90000);",
                 )?;
                 Ok(())
             })
             .unwrap();
         let summary = prepare(f.store(), INPUTS).unwrap();
-        assert_eq!(summary.old_rows_through.outbox, 3);
+        assert_eq!(summary.old_rows_through.outbox, 4);
         drop(f.take_reopened());
         let store = open(f.root()).unwrap();
         store.set_clock(Clock::manual(20_000));
+        assert_eq!(outbox(&store).len(), 4);
         let reviewed = choice.map(|choice| {
             let (review, findings) = current_review(&store);
             assert_eq!(
@@ -300,23 +354,25 @@ fn copied_revoke_at_the_floor_blocks_every_choice_even_in_backoff() {
         store
             .write(|tx| {
                 tx.execute_batch(
-                    "UPDATE outbox SET failed_at=1,failure_code='test_failed' WHERE seq=3;
+                    "UPDATE outbox SET failed_at=1,failure_code='test_failed' WHERE seq=4;
                  INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at) VALUES
-                    (4,1,'secret.revoke_flow_grants','timer','{}',1);",
+                     (5,1,'secret.revoke_flow_grants','timer','{}',1);",
                 )?;
                 Ok(())
             })
             .unwrap();
         let before = outbox(&store);
-        assert_eq!(before.len(), 4);
+        assert_eq!(before.len(), 5);
+        // Release retires only the first outbox row, leaving all revokes unchanged.
+        let revokes = &before[1..];
         let result = finish(&store, INPUTS.run_id, decision()).unwrap();
         assert!(
             matches!(result, FinishOutcome::Recorded { receipt } if receipt.is_some() == choice.is_some())
         );
-        assert_eq!(outbox(&store), before);
+        assert_eq!(outbox(&store), revokes);
         drop(store);
         let reopened = open(f.root()).unwrap();
-        assert_eq!(outbox(&reopened), before);
+        assert_eq!(outbox(&reopened), revokes);
         let enabled_timers: i64 = reopened
             .read(|conn| {
                 Ok(conn.query_row(
