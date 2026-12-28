@@ -1,6 +1,5 @@
 //! Connect the blocking admission host to the SDK's live module control
-//! connection. HELLO_ACK starts store preparation before the SDK returns its
-//! handle, so host construction waits off the async runtime until attachment.
+//! connection. Production attaches the registered handle before store recovery.
 
 use std::sync::{Arc, Condvar, Mutex, Weak};
 

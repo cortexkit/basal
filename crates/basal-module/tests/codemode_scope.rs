@@ -123,7 +123,10 @@ fn codemode_handler_attests_via_real_sdk_and_replaces_the_describe_connection() 
     // which would now stop the module; keep it running so the second session
     // finds the same module and store.
     .keep_running_after_connection_end();
-    for session in 1..=2 {
+    // Choosing between copies of a computer changes only counts_since_ms. The third
+    // connection says this computer regained its place after being replaced,
+    // so the service must restart Automations before reusing its store.
+    for session in 1..=3 {
         runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let info = ConnectionInfo {
@@ -151,8 +154,12 @@ fn codemode_handler_attests_via_real_sdk_and_replaces_the_describe_connection() 
                 };
                 write_frame(&mut stream, &frame(FrameType::HelloAck, 0, 0, hello.header.corr, json!({
                     "negotiated_ver": subc_protocol::PROTOCOL_VERSION, "subc_ops": ["scope.describe"], "subc_capabilities": [],
+                    "machine_id": "0123456789abcdef0123456789abcdef",
+                    "counts_since_ms": 40 + session,
+                    "counts_again_ms": if session == 3 { 42 } else { 37 },
                     "storage": storage
                 }))).await.unwrap();
+                if session == 3 { return; }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 loop {
                     write_frame(&mut stream, &frame(FrameType::Request, 0, 0, 40, serde_json::to_value(ModuleControlRequest::HealthCheck {}).unwrap())).await.unwrap();
@@ -205,7 +212,17 @@ fn codemode_handler_attests_via_real_sdk_and_replaces_the_describe_connection() 
                 Duration::from_secs(60),
                 subc_client_rs::serve_with_handle(&file, basal_module::manifest::manifest(), handler.clone()),
             ).await.expect("SDK connection setup stalled").unwrap();
-            connection.attach(handle, runtime.handle().clone());
+            if session == 3 {
+                assert!(subc_client_rs::ModuleHandler::check_resume(&handler, &handle).await.is_err());
+                daemon.await.unwrap();
+                return;
+            }
+            connection.attach(handle.clone(), runtime.handle().clone());
+            if session == 1 {
+                handler.start_registered(&handle);
+            } else {
+                subc_client_rs::ModuleHandler::check_resume(&handler, &handle).await.unwrap();
+            }
             tokio::time::timeout(Duration::from_secs(15), serving).await.unwrap().unwrap();
             daemon.await.unwrap();
         });

@@ -423,7 +423,8 @@ fn startup_transaction_child() {
             drop(stream);
             std::fs::write(root.join("eof"), "daemon closed").unwrap();
         });
-        let (_, serving) = subc_client_rs::serve_with_handle(&file, basal_module::manifest::manifest(), handler).await.unwrap();
+        let (handle, serving) = subc_client_rs::serve_with_handle(&file, basal_module::manifest::manifest(), handler.clone()).await.unwrap();
+        handler.start_registered(&handle);
         serving.await.unwrap();
         daemon.await.unwrap();
     });

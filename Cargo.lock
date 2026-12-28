@@ -779,9 +779,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-causes"
-version = "0.1.1"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fad8161bf51f387a7fce5ee114755f0ef5fd9ab664e7e042b93be8ba1e43fc3c"
+checksum = "aabc4af1a56b30d8b20633d2185bd8a077f4cef07e285c658c30f3fe4a4d83db"
 dependencies = [
  "serde",
  "serde_json",
@@ -939,9 +939,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.11"
+version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48da1a6622dce4d287004e820507935beedcf7e6125e480b9787a489a74b319b"
+checksum = "5352f5c7876a1a4cc4ef50f02c983aad8423e77bd3ed8fe07f7f039a328f7bf2"
 dependencies = [
  "serde",
  "serde_json",
@@ -974,20 +974,21 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-harness"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54901f6290132d5f70ffbf6bd3e06d31c128cb70566a73fb201866b8394bb8aa"
+checksum = "f4ecbff53b4be82fe8e68ea76e3a664ed6ca2ab34a3eda0b841c63cabbb1535f"
 dependencies = [
  "async-trait",
 ]
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.72"
+version = "0.10.102"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef98865b7142f91eadf36ce84a003a0bc614bf03193c5c868a966d3b5ff8d3b6"
+checksum = "f4834a1ebdc063113455b20625acd6283121d7f2add367d758e3467d6202ab81"
 dependencies = [
  "base64",
+ "cortexkit-causes",
  "cortexkit-rich-ui-syntax",
  "cortexkit-role-budget",
  "cortexkit-role-tool-provider",
@@ -1046,9 +1047,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.42"
+version = "0.15.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95697562caed8893a0e691def68f1768640107e623554032d75adecb83fa8354"
+checksum = "511921d950dfffb360a483b79a6e8d5847e744522014da205baa474fa1b2b52f"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -1061,9 +1062,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider-conformance"
-version = "0.15.47"
+version = "0.15.51"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb0503b5c5c08ef97b4c4140ea45d00c0b57c44881b3faf47ad7236bc55a29b4"
+checksum = "fd267e8421692ecff7e46ceb6ecdf8ae50d4f79f3e496945ee59f04d2739e10c"
 dependencies = [
  "async-trait",
  "cortexkit-role-harness",
@@ -3075,9 +3076,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.36"
+version = "0.52.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b90fc8d143c13a58506fd1a8bc0557771f1cae87866c7d7bb13ccd69c65f39f3"
+checksum = "abb6f093b318c22fc3c42eb0bbb3332e5a1dc75ad1ba9f431badfb53febe105c"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3110,9 +3111,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.28"
+version = "0.52.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "093357a3c2c5b639c7823ef7b6a0ce1bc1c2d9c954f6fc732c45c27f230110a4"
+checksum = "195a549d3c9f13305f71b66d55a31b03f7294f6091661cf817201b5f1b338a69"
 dependencies = [
  "serde",
  "serde_json",
@@ -3131,9 +3132,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.96"
+version = "0.1.98"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7cad694f2d54952682fcfce2414b13d5c6f566f19c141693ee9fc458b69323d"
+checksum = "0b6dc4d6f8663dc3aa30638dc2f03814b6b92d0540f05269851256f621fadeb3"
 dependencies = [
  "libc",
  "plist",
@@ -3164,12 +3165,13 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.19"
+version = "0.40.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c18000b2b297c20f57c8701fc5faad654521be0f4058346f54307a99b0eec4b4"
+checksum = "b1504bb64dd8a7db1dfd7582c63bd33e736c8ed179bca28307423e43c658daaf"
 dependencies = [
  "base64",
  "cortexkit-causes",
+ "cortexkit-restore",
  "serde",
  "serde_json",
  "sha2",

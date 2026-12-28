@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use subc_client_rs::{
     BindDecision, ConnectionEnd, HandlerOutcome, HealthAnswer, HealthReport, HealthStatus,
-    ModuleHandler, RequestCtx, RouteBindRequest, RouteHandle,
+    ModuleHandle, ModuleHandler, RequestCtx, ResumeRefused, RouteBindRequest, RouteHandle,
 };
 use subc_protocol::scope::ScopeStamp;
 use subc_protocol::{ModuleHelloAckBody, Principal};
@@ -240,7 +240,7 @@ pub struct BasalHandler {
     initialize: Arc<InitializeHosts>,
     ready: Arc<ReadyHosts>,
     event_transport: Arc<Option<Arc<dyn basal_host::transport::Transport>>>,
-    initialized: Arc<std::sync::atomic::AtomicBool>,
+    registration: Arc<OnceLock<Registration>>,
     daemon_capabilities: Arc<basal_host::subc_catalog::DaemonCapabilities>,
     install_settings: Arc<basal_host::install_settings::DaemonInstallSettings>,
     install_settings_file: Option<String>,
@@ -282,9 +282,6 @@ impl BasalHandler {
         let handler = Self::new(Box::new(|_| unreachable!()), Box::new(|| unreachable!()));
         *lock(&handler.phase) = Phase::Ready(module);
         handler
-            .initialized
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        handler
     }
 
     pub fn new(configure: Configure, hosts: MakeHosts) -> Self {
@@ -298,7 +295,7 @@ impl BasalHandler {
             initialize: Arc::new(Box::new(|_, _| Ok(()))),
             ready: Arc::new(Box::new(|| {})),
             event_transport: Arc::new(None),
-            initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            registration: Arc::default(),
             daemon_capabilities: Arc::new(basal_host::subc_catalog::DaemonCapabilities::default()),
             install_settings: Arc::default(),
             install_settings_file: None,
@@ -311,6 +308,35 @@ impl BasalHandler {
             drain_on_connection_end: true,
             drain_overran: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Call once after the SDK returns the initial registration, before serving
+    /// requests. Only the handle says when this computer regained its place
+    /// after a replacement. The earlier HELLO_ACK callback omits that fact.
+    pub fn start_registered(&self, handle: &ModuleHandle) {
+        match Registration::read(handle) {
+            Ok(registration) => self.start_registration(registration),
+            Err(error) => crate::fatal::exit_after_store_failure(error),
+        }
+    }
+
+    fn start_registration(&self, registration: Registration) {
+        let path = registration.path.clone();
+        let machine = registration.machine.clone();
+        if self.registration.set(registration).is_err() {
+            crate::fatal::exit_after_store_failure("Automations has already registered".into());
+            return;
+        }
+        start(path, machine, self);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_test_registration(&self, ack: &ModuleHelloAckBody) {
+        self.start_registration(Registration {
+            path: store_path(ack.storage.as_ref()).unwrap(),
+            machine: ack.machine_id.clone(),
+            replacement: None,
+        });
     }
 
     pub fn with_install_settings_file(mut self, path: String) -> Self {
@@ -724,8 +750,8 @@ impl BasalHandler {
 
 /// The daemon must name the store's place. A guessed one would open an empty
 /// store beside the real one, or in a folder other accounts share.
-fn store_path(ack: &ModuleHelloAckBody) -> Result<PathBuf, String> {
-    let descriptor = match &ack.storage {
+fn store_path(storage: Option<&Value>) -> Result<PathBuf, String> {
+    let descriptor = match storage {
         Some(value) => serde_json::from_value::<StorageDescriptor>(value.clone())
             .map_err(|e| format!("HELLO_ACK's storage descriptor is invalid: {e}"))?,
         None => return Err("the daemon named no place for the store".to_owned()),
@@ -735,6 +761,29 @@ fn store_path(ack: &ModuleHelloAckBody) -> Result<PathBuf, String> {
         other => Err(format!(
             "basal needs a SQLite store, the daemon offered {other:?}"
         )),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Registration {
+    path: PathBuf,
+    machine: Option<String>,
+    replacement: Option<basal_core::replacement_decision::ReplacementDecision>,
+}
+
+impl Registration {
+    fn read(handle: &ModuleHandle) -> Result<Self, String> {
+        let machine = handle.machine_id().map(|id| id.as_str());
+        let replacement = basal_core::replacement_decision::ReplacementDecision::from_registration(
+            machine,
+            handle.counts_again_ms(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            path: store_path(handle.storage())?,
+            machine: machine.map(str::to_owned),
+            replacement,
+        })
     }
 }
 
@@ -1133,24 +1182,19 @@ impl ModuleHandler for BasalHandler {
     async fn on_hello_ack(&self, ack: &ModuleHelloAckBody) {
         // Reconnects can change daemon capabilities without reopening the store.
         self.daemon_capabilities.observe_hello_ack(ack);
-        // A replacement SDK connection changes the describer, not the module's
-        // store, workers or runtime. Reopening would contend with our own lease.
-        if self
-            .initialized
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return;
+    }
+
+    async fn check_resume(&self, handle: &ModuleHandle) -> Result<(), ResumeRefused> {
+        // A new decision needs a fresh recovery, not another store owner on
+        // the connection that is already using the writer lease.
+        let incoming = Registration::read(handle).map_err(|reason| ResumeRefused { reason })?;
+        if self.registration.get() != Some(&incoming) {
+            return Err(ResumeRefused {
+                reason: "The computer, replacement decision or store changed. Restart Automations."
+                    .into(),
+            });
         }
-        match store_path(ack) {
-            Ok(path) => start(path, ack.machine_id.clone(), self),
-            Err(e) => {
-                tracing::error!(target: "store", "{e}");
-                *lock(&self.phase) = Phase::Failed(e);
-                // A descriptor that cannot name a store cannot become healthy
-                // by serving more requests. Let supervision retry startup.
-                std::process::exit(crate::fatal::EXIT_STORE_FAILURE);
-            }
-        }
+        Ok(())
     }
 
     async fn health(&self) -> HealthReport {
@@ -1462,10 +1506,6 @@ mod capability_tests {
         )
         .with_daemon_capabilities(capabilities.clone());
         assert!(!capabilities.supports_catalog_events());
-        // Exercise the reconnect callback without starting a second store owner.
-        handler
-            .initialized
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         for present in [false, true, false, true] {
             let ack = serde_json::from_value(json!({
                 "negotiated_ver": subc_protocol::PROTOCOL_VERSION,

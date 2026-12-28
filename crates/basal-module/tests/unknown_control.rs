@@ -234,7 +234,13 @@ async fn unknown_control_field_is_refused_and_the_following_health_check_is_answ
             hooks: Arc::new(basal_core::NoHooks),
         }),
     );
-    let serving = subc_client_rs::serve_with(&connection_file, manifest(), handler);
+    let serving = async {
+        let (handle, serving) =
+            subc_client_rs::serve_with_handle(&connection_file, manifest(), handler.clone())
+                .await?;
+        handler.start_registered(&handle);
+        serving.await
+    };
     tokio::time::timeout(Duration::from_secs(10), serving)
         .await
         .expect("basal serve loop exits after GOODBYE")

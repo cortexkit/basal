@@ -1156,13 +1156,14 @@ async fn wire_replies_are_bare_objects_and_route_stamps_gate_access() {
         .expect("fake daemon exchange timed out");
     });
 
-    let (_handle, serving) = tokio::time::timeout(
+    let (handle, serving) = tokio::time::timeout(
         Duration::from_secs(20),
-        subc_client_rs::serve_with_handle(&connection_file, manifest(), handler),
+        subc_client_rs::serve_with_handle(&connection_file, manifest(), handler.clone()),
     )
     .await
     .expect("serve_with_handle timed out")
     .unwrap();
+    handler.start_registered(&handle);
     tokio::time::timeout(Duration::from_secs(50), serving)
         .await
         .expect("serving timed out")

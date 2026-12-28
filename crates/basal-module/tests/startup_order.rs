@@ -77,10 +77,13 @@ fn run_connects_the_hosts_only_after_registration_with_serving_running() {
     let registered = run
         .find("serve_from_env_with_handle(")
         .expect("registration");
+    let start = run
+        .find("handler.start_registered(&handle)")
+        .expect("registered startup");
     let serving = run.find("tokio::spawn(serving)").expect("serving spawned");
     let attach = run.find("transport.attach()").expect("hosts connect");
     assert!(
-        registered < serving && serving < attach,
+        registered < start && start < serving && serving < attach,
         "the consumer is bound through the registered connection, which must be served first"
     );
     assert!(

@@ -117,6 +117,10 @@ impl Transport for MockCore {
         if (module, op) == ("ckbus", "ckbus.credential") {
             return Err(WireError::NeverSent("no connected test bus".into()));
         }
+        if (module, op) == ("entorhinal", "catalog.install_generation") {
+            assert_eq!(params, json!({}));
+            return Err(WireError::NeverSent("no connected test catalog".into()));
+        }
         if let Some(reply) = basal_module::unconfigured::no_waiting_reply(module, op, &params) {
             return Ok(reply);
         }
@@ -593,13 +597,14 @@ impl Harness for Subject {
             handler = handler.with_event_reader(core.clone());
         }
         let provider = tokio::spawn(async move {
-            let (_, serving) = subc_client_rs::serve_with_handle(
+            let (handle, serving) = subc_client_rs::serve_with_handle(
                 &file,
                 basal_module::manifest::manifest(),
-                handler,
+                handler.clone(),
             )
             .await
             .unwrap();
+            handler.start_registered(&handle);
             serving.await.unwrap();
         });
         let (mut stream, _) = bounded("the provider connecting", listener.accept())
@@ -763,6 +768,7 @@ impl ToolProviderSubject for Subject {
     fn capabilities(&self) -> BTreeSet<Capability> {
         [
             Capability::ScopeStamp,
+            Capability::LaterEpoch,
             Capability::CallKey,
             Capability::SchemaPin,
             Capability::HeldCalls,
@@ -931,6 +937,8 @@ async fn basal_tool_provider_conforms_for_declared_capabilities() {
     println!("{}", report.render());
     for name in [
         "role_describe_shape",
+        "withdraw_under_a_later_epoch",
+        "withdraw_under_an_earlier_epoch_refused",
         "call_mode_matches_catalog",
         "system_text_digests_match_text",
         "system_text_preflight_digest_stable",

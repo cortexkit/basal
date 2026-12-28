@@ -31,8 +31,7 @@ enum HookEvent {
 }
 
 /// Delegates the settings hooks to a real BasalHandler and records when each
-/// hook finished so the fake daemon can synchronize without polling. Leaving
-/// `on_hello_ack` at its default avoids opening a store or starting workers.
+/// hook finished so the fake daemon can synchronize without polling.
 struct SettingsOnly {
     inner: BasalHandler,
     events: UnboundedSender<HookEvent>,

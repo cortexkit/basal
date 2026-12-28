@@ -39,6 +39,7 @@ async fn hello(handler: &BasalHandler, db: &Path, machine_id: Option<&str>) {
     }))
     .unwrap();
     handler.on_hello_ack(&ack).await;
+    handler.start_test_registration(&ack);
 }
 
 #[tokio::test]
