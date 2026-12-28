@@ -45,6 +45,11 @@ impl Binding {
 }
 
 impl LocalInitialization {
+    #[cfg(test)]
+    pub(super) fn same_marker(&self, other: &Self) -> bool {
+        self.run_id == other.run_id && self.marker_digest == other.marker_digest
+    }
+
     fn save(&self, tx: &Transaction<'_>) -> Result<()> {
         save_meta(tx, INITIALIZATION_KEY, &encode(INITIALIZATION_KEY, self)?)
     }

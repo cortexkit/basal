@@ -24,16 +24,7 @@ pub(super) fn retire(tx: &Transaction<'_>, binding: &binding::Binding) -> crate:
             "restore request retirement requires an initialized hold".into(),
         ));
     }
-    let expected = serde_json::to_value(&binding.initialization);
-    let actual = serde_json::to_value(&current.initialization);
-    let (Ok(expected), Ok(actual)) = (expected, actual) else {
-        return Err(CoreError::Store(
-            "cannot encode restore binding identity".into(),
-        ));
-    };
-    if expected["run_id"] != actual["run_id"]
-        || expected["marker_digest"] != actual["marker_digest"]
-    {
+    if !current.initialization.same_marker(&binding.initialization) {
         return Err(CoreError::Invalid(
             "restore request retirement binding does not match".into(),
         ));
