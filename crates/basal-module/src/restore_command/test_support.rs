@@ -184,6 +184,9 @@ impl HandoffFixture {
         lease_contents: &[u8],
     ) -> Self {
         run.reply["plan"]["this_computer"] = json!(this_computer);
+        if !this_computer {
+            run.reply["plan"]["lost"] = json!({"machine_id":"private-source-computer"});
+        }
         sign_plan(&mut run.reply);
         let mut store = FolderEntry::new(STORE_ID, "items/private-store");
         store.extra.insert("note".into(), json!(PRIVATE_NOTE));

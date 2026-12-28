@@ -109,10 +109,14 @@ pub fn verify_handoff(step: CheckedStep) -> Result<VerifiedHandoff, RestoreError
             .as_deref()
             .map(|path| Path::new(path).as_os_str())
             != Some(undo.as_os_str())
-        || handoff.this_computer != step.this_computer()
     {
         return Err(folder_unreadable());
     }
+    // The document digest binds the files to the step, not the source to
+    // the confirmed plan. Keep source identifiers out of the refusal.
+    handoff
+        .check_source(step.plan())
+        .map_err(|_| folder_unreadable())?;
 
     // The service plan lists release metadata. Only the authenticated handoff
     // document says which files arrived.
