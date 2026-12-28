@@ -1,6 +1,9 @@
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 
-use super::{tests::AGENT, *};
+use super::{
+    tests::{AGENT, RestoreCopy, empty_arrival},
+    *,
+};
 use crate::catalog_consumer::{ActiveReconcile, Commit, Root};
 use crate::catalog_use::{
     delivery_tests::{Index, identity},
@@ -225,6 +228,278 @@ fn count(rt: &Runtime, sql: &str) -> i64 {
     rt.store()
         .read(|conn| Ok(conn.query_row(sql, [], |r| r.get(0))?))
         .unwrap()
+}
+
+fn restored_runtime(store: crate::Store) -> Runtime {
+    use std::sync::Arc;
+
+    let catalog = basal_host::MockCatalog::standard();
+    catalog.add_agent(AGENT);
+    Runtime::new(
+        Arc::new(store),
+        Arc::new(basal_host::mock::MockHost::new()),
+        Arc::new(catalog),
+        Arc::new(crate::NoHooks),
+        None,
+        crate::Config::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn restored_arrival_retires_catalog_authority_and_ends_the_restore_stop() {
+    for ended in [false, true] {
+        let copy = RestoreCopy::new();
+        let rt = restored_runtime(copy.open());
+        roots(&rt, 1, Some((1, 1, false)));
+        let old_card = pending(&rt, 1);
+        let old_answer = filed(&rt, &old_card, InstallChoice::Approved, false);
+        answer(&rt, &old_answer);
+        let now = rt.config().clock.now_ms();
+        drop(rt);
+
+        let rt = restored_runtime(copy.prepare_and_simulate_release(copy.open(), now));
+        assert_eq!(
+            text(&rt, "SELECT disabled_by FROM flows"),
+            ["operator:restore"]
+        );
+        if ended {
+            // Catalog can independently detach a stopped copy without making
+            // the automation count as used. Replace its removed row too.
+            roots(&rt, 2, None);
+            assert_eq!(
+                text(&rt, "SELECT removed_by||':'||disabled_by FROM flows"),
+                ["catalog:operator:restore"]
+            );
+        }
+        restored_use::tests::assert_mark(&rt, AGENT, RestoreUse::Unused);
+        rt.store()
+            .write(|tx| {
+                activate_for_arrival(
+                    tx,
+                    AGENT,
+                    BACK,
+                    &empty_arrival(),
+                    now + 1,
+                    ArrivalKind::DirectMove,
+                )?
+                .unwrap();
+                assert_eq!(restored_use::read(tx, AGENT)?, None);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            text(&rt, "SELECT removed_by||':'||disabled_by FROM flows"),
+            ["moved:replaced:move"]
+        );
+        assert_eq!(
+            count(
+                &rt,
+                "SELECT count(*) FROM catalog_copies WHERE approved_card_id IS NULL AND version IS NULL AND serving_install_id IS NULL"
+            ),
+            1
+        );
+        if ended {
+            roots(&rt, 3, Some((1, 1, false)));
+        }
+        let fresh = pending(&rt, 4);
+        assert_ne!(fresh, old_card);
+        answer(&rt, &old_answer);
+        assert_eq!(
+            count(
+                &rt,
+                "SELECT count(*) FROM catalog_copies WHERE version IS NULL"
+            ),
+            1
+        );
+        answer(&rt, &filed(&rt, &fresh, InstallChoice::Approved, false));
+        assert_eq!(text(&rt, COPY_STATE), ["enabled:-:0:active"]);
+        assert!(matches!(
+            rt.admit_trigger(
+                &instance_id(PACKAGE, AGENT),
+                "after-restore-move",
+                basal_proto::JsonText::null(),
+            )
+            .unwrap(),
+            Admission::Admitted { .. }
+        ));
+    }
+}
+
+#[test]
+fn restored_departure_allows_starting_the_same_template_after_an_empty_return() {
+    let copy = RestoreCopy::new();
+    let mut rt = restored_runtime(copy.open());
+    std::sync::Arc::make_mut(&mut rt.config).clock = crate::Clock::manual(NOW);
+    install_reminder(&rt, 1);
+    let id = remind(&rt, 1)["flow_id"].as_str().unwrap().to_owned();
+    drop(rt);
+    let mut rt = restored_runtime(copy.prepare_and_simulate_release(copy.open(), NOW));
+    std::sync::Arc::make_mut(&mut rt.config).clock = crate::Clock::manual(NOW + 100);
+    rt.store()
+        .write(|tx| restored_use::mark_used_in_tx(tx, AGENT))
+        .unwrap();
+    assert_eq!(
+        text(&rt, "SELECT disabled_by FROM flows"),
+        ["operator:restore"]
+    );
+    come_back_with_nothing(&rt);
+    let restarted = remind(&rt, 1);
+    assert_eq!(restarted["flow_id"], id);
+    assert_eq!(text(&rt, COPY_STATE), ["enabled:-:0:active"]);
+}
+
+fn script_request(script: &str) -> crate::InstallRequest {
+    crate::InstallRequest {
+        script: script.into(),
+        manifest: json!({
+            "id":"restored-script","version":1,"purpose":"Test restored scripts.",
+            "explanation":"An automation with a conventional schedule.",
+            "trigger":{"schedule":{"interval":"1h"}}
+        })
+        .to_string(),
+        author: AGENT.into(),
+        loop_override: false,
+    }
+}
+
+fn file_script_card(rt: &Runtime, id: &str) -> InstallAnswer {
+    use crate::cards::{Filing, FilingOrigin};
+
+    let Filing::Send(attempt) = rt
+        .begin_install_filing(
+            InstallKind::Flow,
+            "restored-script",
+            1,
+            PROVIDER,
+            &json!({}),
+            FilingOrigin::Basal,
+        )
+        .unwrap()
+    else {
+        panic!("expected a new install card")
+    };
+    let binding = json!({"fixture":id});
+    let request = json!({"dedup_key":id, "binding":binding});
+    assert!(rt.store_install_request(&attempt, &request, &[]).unwrap());
+    let filed = rt.mark_install_sending(&attempt).unwrap().unwrap();
+    rt.finish_install_send(&attempt, &Ok(id.into())).unwrap();
+    InstallAnswer {
+        kind: InstallKind::Flow,
+        elicitation_id: id.into(),
+        dedup_key: Some(id.into()),
+        subject: "restored-script".into(),
+        version: 1,
+        code_hash: crate::ids::hex(&attempt.card.code_hash),
+        binding: filed["binding"].clone(),
+        attempt: attempt.attempt,
+        choice: InstallChoice::Approved,
+        presence_verified: true,
+    }
+}
+
+#[test]
+fn restored_arrival_carried_script_needs_its_own_approval_and_stop_state() {
+    let person = crate::Actor::Operator("operator".into());
+    for (incoming_script, source_stopped, local_stopped) in [
+        ("return 1;", false, false),
+        ("return 2;", true, false),
+        ("return 1;", false, true),
+        ("return 2;", true, true),
+    ] {
+        let source = runtime();
+        let version = source.rt.install(&script_request(incoming_script)).unwrap();
+        source
+            .rt
+            .approve(
+                "restored-script",
+                1,
+                &version.code_hash,
+                "incoming-approval",
+            )
+            .unwrap();
+        if source_stopped {
+            source
+                .rt
+                .disable_flow("restored-script", &person, "source-pause")
+                .unwrap();
+        }
+        let staged = cut(&source.rt, BACK);
+
+        let copy = RestoreCopy::new();
+        let rt = restored_runtime(copy.open());
+        rt.install(&script_request("return 1;")).unwrap();
+        let old_answer = file_script_card(&rt, "copied-answer");
+        answer(&rt, &old_answer);
+        if local_stopped {
+            rt.disable_flow("restored-script", &person, "local-pause")
+                .unwrap();
+        }
+        let now = rt.config().clock.now_ms();
+        drop(rt);
+        let store = copy.prepare_and_simulate_release(copy.open(), now);
+        store
+            .write(|tx| {
+                let stop = if local_stopped {
+                    "operator:operator"
+                } else {
+                    "operator:restore"
+                };
+                assert_eq!(
+                    tx.query_row("SELECT disabled_by FROM flows", [], |r| r
+                        .get::<_, String>(0))?,
+                    stop
+                );
+                activate_for_arrival(tx, AGENT, BACK, &staged, now + 1, ArrivalKind::DirectMove)?
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let rt = restored_runtime(copy.open());
+        assert_eq!(
+            text(
+                &rt,
+                "SELECT state||':'||COALESCE(approval_ref,'-') FROM installs"
+            ),
+            ["validated:-"]
+        );
+        assert_eq!(text(&rt, "SELECT script FROM installs"), [incoming_script]);
+        assert!(rt.cards("restored-script").unwrap().is_empty());
+        let new_answer = file_script_card(&rt, "fresh-answer");
+        assert!(
+            !rt.answer_install_on(
+                &basal_host::DecisionPath::Consent(PROVIDER.into()),
+                &old_answer
+            )
+            .unwrap()
+        );
+        assert_eq!(text(&rt, "SELECT state FROM installs"), ["validated"]);
+        assert_eq!(
+            text(&rt, "SELECT state||':'||disabled_by FROM flows"),
+            ["disabled:move"]
+        );
+        answer(&rt, &new_answer);
+        drop(rt);
+        let rt = restored_runtime(copy.open());
+        let state = if source_stopped {
+            "disabled:source-pause"
+        } else {
+            "enabled:-"
+        };
+        assert_eq!(
+            text(
+                &rt,
+                "SELECT state||':'||COALESCE(disabled_reason,'-') FROM flows"
+            ),
+            [state]
+        );
+        assert_eq!(
+            text(&rt, "SELECT state||':'||approval_ref FROM installs"),
+            ["approved:fresh-answer"]
+        );
+    }
 }
 
 #[test]

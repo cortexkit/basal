@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -1068,4 +1068,481 @@ fn encoding_prepares_no_statement_for_each_run() {
     let (many, long) = prepared(40);
     assert!(long > short, "the runs are in the stream");
     assert_eq!(few, many);
+}
+
+pub(super) struct RestoreCopy(PathBuf);
+
+impl RestoreCopy {
+    pub(super) fn new() -> Self {
+        use std::sync::Arc;
+
+        let copy = Self(crate::test_support::timestamp_scratch(
+            "agent-move",
+            "restored",
+        ));
+        crate::run_cutover::Migration::new(
+            Arc::new(copy.open()),
+            copy.0.join("run-log"),
+            Arc::new(crate::NoHooks),
+        )
+        .run()
+        .unwrap();
+        copy
+    }
+
+    pub(super) fn open(&self) -> crate::Store {
+        crate::Store::open_serving(self.0.join("core.db"), crate::Durability::throwaway()).unwrap()
+    }
+
+    pub(super) fn prepare_and_simulate_release(
+        &self,
+        store: crate::Store,
+        now: i64,
+    ) -> crate::Store {
+        use crate::restore_at_rest::{Inputs, prepare, programs_tests::simulate_release};
+
+        // A backup carries the SQLite database state, not the live run log.
+        drop(store);
+        std::fs::remove_dir_all(self.0.join("run-log")).unwrap();
+        let store = self.open();
+        prepare(
+            &store,
+            Inputs {
+                run_id: "arrival-at-a-restored-store",
+                this_computer: true,
+                restored_at_ms: now,
+                read_at_ms: now,
+            },
+        )
+        .unwrap();
+        drop(store);
+        let held = self.open();
+        // Model the post-retirement released rows; this doesn't run retirement
+        // or the review writer. The prepared stops and use marks stay as written.
+        held.write(|tx| {
+            tx.execute_batch(&format!(
+                "UPDATE obligations SET state='settled',receipt_unknown=1,settled_at={now} WHERE state='unknown';
+                 UPDATE decision_cards SET state='stale',answered_at={now} WHERE state='open';
+                 UPDATE install_cards SET state='refused',decided_by='basal',decided_at={now} WHERE state='pending';"
+            ))?;
+            Ok(())
+        }).unwrap();
+        simulate_release(&held);
+        drop(held);
+        let released = self.open();
+        assert!(matches!(
+            released.restore_hold(),
+            crate::RestoreHold::Absent
+        ));
+        released
+    }
+}
+
+impl Drop for RestoreCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn restored_copy() -> (RestoreCopy, crate::Store) {
+    let copy = RestoreCopy::new();
+    let store = copy.open();
+    store.write(|tx| {
+        populate(tx);
+        tx.execute_batch(
+            "UPDATE template_instances SET incarnation=7,seq=19;
+             INSERT INTO flows(flow_id,owner,created_at,state,disabled_by,disabled_reason,disabled_at,agent_retirement)
+                 SELECT 'f-retired',owner,created_at,'disabled','agent_retired','agent_retired',100,'{}' FROM flows WHERE flow_id='f-alpha';
+             INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+                 SELECT 'f-retired',version,code_hash,manifest,script,author,'validated',installed_at FROM installs WHERE flow_id='f-alpha' AND version=2;
+             INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,created_at)
+                 SELECT 'copied-card','f-alpha',2,code_hash,author,'{}','pending',1 FROM installs WHERE flow_id='f-alpha' AND version=2;
+             INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at)
+                 VALUES ('copied-decision','reenable','f-beta',1,0,'{}','open',1);
+             INSERT INTO obligations(run_id,position,state,audit_at,detail) VALUES ('run-src-1',0,'unknown',100,'{}');
+             INSERT INTO package_approvals(package,version,code_hash,state,approval_ref)
+                 SELECT package,version,code_hash,'approved','stay' FROM package_versions;
+             INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+                 SELECT package,version,'item','local',code_hash,script,manifest,0,'[]',0,1 FROM package_versions;
+             INSERT INTO persona_off(package,persona_id,off_by,off_at) VALUES ('remind-at','local:test','operator:operator',123);",
+        )?;
+        Ok(())
+    }).unwrap();
+    let store = copy.prepare_and_simulate_release(store, 10_000);
+    (copy, store)
+}
+
+pub(super) fn empty_arrival() -> Staged {
+    Staged {
+        agent: AGENT.into(),
+        cut_id: BACK.into(),
+        counts: Default::default(),
+        records: vec![],
+    }
+}
+
+fn save_test_cut(tx: &Transaction, cut_id: &str, side: &str, step: &str, now: i64) -> Result<()> {
+    save_cut(
+        tx,
+        &Cut {
+            cut_id: cut_id.into(),
+            agent: Some(AGENT.into()),
+            side: side.into(),
+            step: step.into(),
+            refs: json!([]),
+            session_ref: Some("0".repeat(32)),
+            end_offset: None,
+            digest: None,
+            fingerprint: Some(fingerprint(tx, AGENT)?),
+            dropped: None,
+        },
+        now,
+    )
+}
+
+#[test]
+fn restored_arrival_replaces_the_whole_old_set_full_or_empty() {
+    let source = migrated();
+    populate(&source);
+    source
+        .execute(
+            "UPDATE flows SET owner='agent_elsewhere' WHERE flow_id='f-beta'",
+            [],
+        )
+        .unwrap();
+    let full = staged_from(&source, BACK);
+    assert!(!full.flow_ids().contains(&"f-beta".into()));
+    for (with_stream, staged) in [(true, full), (false, empty_arrival())] {
+        let (copy, store) = restored_copy();
+        store
+            .write(|tx| {
+                assert_eq!(
+                    local(tx, AGENT)?,
+                    Local::Advanced,
+                    "the backup holds old history and kv"
+                );
+                assert_eq!(
+                    local_for_arrival(tx, AGENT, ArrivalKind::Ordinary)?,
+                    Local::Advanced
+                );
+                assert!(can_replace_restored(tx, AGENT, ArrivalKind::DirectMove)?);
+                assert_eq!(
+                    local_for_arrival(tx, AGENT, ArrivalKind::DirectMove)?,
+                    Local::AtCut
+                );
+                assert_eq!(busy(tx, AGENT)?, None, "no copied work is still open");
+                assert_eq!(
+                    rows(tx, "SELECT disabled_by FROM flows WHERE flow_id='f-alpha'"),
+                    ["operator:restore"]
+                );
+                let before = encode(tx, AGENT, BACK)?;
+                restored_use::mark_used_in_tx(tx, AGENT)?;
+                assert_eq!(
+                    encode(tx, AGENT, BACK)?,
+                    before,
+                    "the receiver-local mark never travels"
+                );
+                restored_use::seed_unused_for_test(tx, AGENT)?;
+                activate_for_arrival(tx, AGENT, BACK, &staged, 11_000, ArrivalKind::DirectMove)?
+                    .unwrap();
+                save_test_cut(tx, BACK, "receiver", "activated", 11_000)?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        copy.open().read(|c| {
+            assert_eq!(restored_use::read(c, AGENT)?, None);
+            assert_eq!(restored_use::read(c, "agent_other")?, Some(RestoreUse::Unused));
+            assert_eq!(rows(c, "SELECT flow_id||':'||removed_by||':'||disabled_by FROM flows WHERE flow_id IN ('f-beta','f-retired') ORDER BY flow_id"),
+                ["f-beta:moved:replaced:operator:operator", "f-retired:moved:replaced:move"]);
+            assert!(rows(c, "SELECT flow_id FROM installs WHERE flow_id IN ('f-beta','f-retired')").is_empty());
+            assert!(rows(c, "SELECT card_id FROM install_cards").is_empty());
+            assert_eq!(rows(c, "SELECT version||':'||approval_ref FROM installs WHERE flow_id='f-other'"), ["1:core:card"]);
+            assert_eq!(rows(c, "SELECT value FROM kv WHERE flow_id='f-other'"), ["9"]);
+            assert_eq!(rows(c, "SELECT approval_ref FROM package_approvals"), ["stay"]);
+            assert_eq!(rows(c, "SELECT item_id||':'||installed FROM catalog_installs"), ["item:1"]);
+            assert_eq!(rows(c, "SELECT persona_id||':'||off_by||':'||off_at FROM persona_off"), ["local:test:operator:operator:123"]);
+            assert_eq!(rows(c, "SELECT run_id FROM tombstones WHERE kind='trigger'"), ["run-src-1"]);
+            if with_stream {
+                assert_eq!(rows(c, "SELECT incarnation||':'||seq FROM template_instances"), ["7:19"]);
+                assert_eq!(rows(c, "SELECT state FROM installs WHERE flow_id='f-alpha' AND version=1"), ["validated"]);
+                assert_eq!(rows(c, "SELECT disabled_by||':'||disabled_reason FROM flows WHERE flow_id='f-alpha'"), ["move:moved_pending_approval"]);
+                assert_eq!(rows(c, "SELECT json_extract(restore,'$.state') FROM agent_move_pending WHERE flow_id='f-alpha'"), ["enabled"]);
+                assert_eq!(rows(c, "SELECT run_id FROM run_history"), ["run-src-1"]);
+            } else {
+                assert!(rows(c, "SELECT flow_id FROM template_instances").is_empty(), "an omitted instance has no floor");
+                assert!(rows(c, "SELECT run_id FROM run_history").is_empty());
+                assert_eq!(rows(c, "SELECT removed_by||':'||disabled_by FROM flows WHERE flow_id='f-alpha'"), ["moved:replaced:move"]);
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+const LIVE_RUN: &str = "INSERT INTO live_runs(run_id,flow_id,flow_version,trigger_id,trigger_kind,trigger,attempt,admitted_at,admit_seq,admit_epoch,admit_segment,admit_offset,deadline_ms,self_input,params_input,grant_guards,end_instance,snapshot_id)
+    VALUES('run-live','f-alpha',1,'live','manual','{}',1,70,2,1,0,0,100,'{}','{}','[]',0,41)";
+
+#[test]
+fn restored_arrival_checks_bad_value_used_and_each_busy_guard() {
+    use restored_use::tests::{seed_meta, use_records};
+
+    let source = migrated();
+    populate(&source);
+    let (_copy, store) = restored_copy();
+    for staged in [staged_from(&source, BACK), empty_arrival()] {
+        for (code, sql) in [
+            ("run_active", LIVE_RUN),
+            (
+                "reconcile_open",
+                "UPDATE obligations SET state='unknown',receipt_unknown=0,settled_at=NULL",
+            ),
+            (
+                "reconcile_open",
+                "UPDATE decision_cards SET state='open',answered_at=NULL",
+            ),
+            (
+                "approval_open",
+                "UPDATE install_cards SET state='pending',decided_by=NULL,decided_at=NULL",
+            ),
+        ] {
+            let result = store.write(|tx| {
+                tx.execute(sql, [])?;
+                let apply = || {
+                    activate_for_arrival(tx, AGENT, BACK, &staged, 11_000, ArrivalKind::DirectMove)
+                };
+                let changes = tx.total_changes();
+                assert!(
+                    matches!(apply()?, Err(ActivateRefusal::Busy(b)) if b.code == code),
+                    "{code}: {sql}"
+                );
+                assert_eq!(tx.total_changes(), changes);
+                assert_eq!(restored_use::read(tx, AGENT)?, Some(RestoreUse::Unused));
+
+                restored_use::mark_used_in_tx(tx, AGENT)?;
+                let changes = tx.total_changes();
+                assert_eq!(apply()?, Err(ActivateRefusal::Advanced));
+                assert_eq!(tx.total_changes(), changes);
+                assert_eq!(restored_use::read(tx, AGENT)?, Some(RestoreUse::Used));
+
+                let key = format!("restore.agent.use:{AGENT}");
+                seed_meta(tx, &key, "Used")?;
+                let changes = tx.total_changes();
+                assert!(matches!(apply(), Err(CoreError::Corrupt(_))));
+                assert!(matches!(
+                    local_for_arrival(tx, AGENT, ArrivalKind::DirectMove),
+                    Err(CoreError::Corrupt(_))
+                ));
+                assert_eq!(tx.total_changes(), changes);
+                assert_eq!(use_records(tx)?[&key], "Used");
+                Err::<(), _>(CoreError::Invalid("rollback test cases".into()))
+            });
+            assert!(matches!(result, Err(CoreError::Invalid(s)) if s == "rollback test cases"));
+        }
+    }
+}
+
+#[test]
+fn restored_arrival_used_overrides_a_matching_cut_or_no_live_flows() {
+    let (_copy, store) = restored_copy();
+    store.write(|tx| {
+        save_test_cut(tx, CUT, "receiver", "activated", 10_001)?;
+        assert_eq!(local(tx, AGENT)?, Local::AtCut);
+        restored_use::mark_used_in_tx(tx, AGENT)?;
+        assert_eq!(local(tx, AGENT)?, Local::Advanced, "the cut fingerprint still matches");
+        tx.execute("UPDATE flows SET removed=1,removed_by='moved:test' WHERE owner=?1", [AGENT])?;
+        assert!(!has_live_flows(tx, AGENT)?);
+        for kind in [ArrivalKind::DirectMove, ArrivalKind::Ordinary] {
+            assert_eq!(local_for_arrival(tx, AGENT, kind)?, Local::Advanced);
+            let why = advance(tx, AGENT)?;
+            assert_eq!(why.code, "local_changes_since_cut");
+            assert_eq!(why.sentence(200), "This Fonso's automations were used on the destination computer after the backup was restored.");
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn restored_arrival_cannot_replace_a_matching_frozen_export() {
+    let source = migrated();
+    populate(&source);
+    for staged in [staged_from(&source, BACK), empty_arrival()] {
+        let (_copy, store) = restored_copy();
+        store.write(|tx| {
+            save_test_cut(tx, BACK, "receiver", "imported", 10_001)?;
+            // Before the outbound freeze the unused record overrides history.
+            assert!(can_replace_restored(tx, AGENT, ArrivalKind::DirectMove)?);
+            freeze(tx, AGENT, CUT, 10_002)?.unwrap();
+            assert_eq!(local_for_arrival(tx, AGENT, ArrivalKind::DirectMove)?, Local::Advanced);
+            save_test_cut(tx, CUT, "source", "exported", 10_003)?;
+            assert_eq!(local_for_arrival(tx, AGENT, ArrivalKind::DirectMove)?, Local::AtCut);
+            assert!(!can_replace_restored(tx, AGENT, ArrivalKind::DirectMove)?);
+            let cuts = (cut(tx, CUT)?, cut(tx, BACK)?);
+            let changes = tx.total_changes();
+            assert!(matches!(
+                activate_for_arrival(tx, AGENT, BACK, &staged, 10_004, ArrivalKind::DirectMove)?,
+                Err(ActivateRefusal::Busy(b)) if b.code == "move_in_progress"
+            ));
+            assert_eq!(tx.total_changes(), changes);
+            assert_eq!((cut(tx, CUT)?, cut(tx, BACK)?), cuts);
+            assert_eq!(hold(tx, AGENT)?, Some(Hold::Frozen { cut_id: CUT.into() }));
+            assert_eq!(restored_use::read(tx, AGENT)?, Some(RestoreUse::Unused));
+
+            lift(tx, AGENT, CUT, 10_005)?;
+            assert!(can_replace_restored(tx, AGENT, ArrivalKind::DirectMove)?);
+            activate_for_arrival(tx, AGENT, BACK, &staged, 10_006, ArrivalKind::DirectMove)?.unwrap();
+            assert_eq!(restored_use::read(tx, AGENT)?, None);
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn restored_arrival_ordinary_activation_keeps_own_unused_scripts() {
+    for kind in [ArrivalKind::Ordinary, ArrivalKind::DirectMove] {
+        let copy = RestoreCopy::new();
+        let store = copy.open();
+        store.write(|tx| {
+            tx.execute("INSERT INTO flows(flow_id,owner,created_at) VALUES ('only-here',?1,1)", [AGENT])?;
+            tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at) VALUES ('only-here',1,zeroblob(32),'{}','',?1,'validated',1)", [AGENT])?;
+            Ok(())
+        }).unwrap();
+        let store = copy.prepare_and_simulate_release(store, 10_000);
+        store
+            .write(|tx| {
+                if kind == ArrivalKind::DirectMove {
+                    restored_use::clear_in_tx(tx, AGENT)?;
+                }
+                assert_eq!(local_for_arrival(tx, AGENT, kind)?, Local::Unused);
+                activate_for_arrival(tx, AGENT, BACK, &empty_arrival(), 11_000, kind)?.unwrap();
+                assert_eq!(rows(tx, "SELECT flow_id FROM installs"), ["only-here"]);
+                assert_eq!(restored_use::read(tx, AGENT)?, None);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn restored_arrival_ordinary_activation_only_refuses_live_runs_as_busy() {
+    for marked in [false, true] {
+        let (_copy, store) = restored_copy();
+        store
+            .write(|tx| {
+                if !marked {
+                    restored_use::clear_in_tx(tx, AGENT)?;
+                }
+                save_test_cut(tx, CUT, "receiver", "activated", 10_001)?;
+                tx.execute_batch(LIVE_RUN)?;
+                assert!(
+                    matches!(activate(tx, AGENT, BACK, &empty_arrival(), 10_002)?,
+                Err(ActivateRefusal::Busy(b)) if b.code == "run_active")
+                );
+                tx.execute("DELETE FROM live_runs", [])?;
+                tx.execute(
+                    "UPDATE install_cards SET state='pending',decided_by=NULL,decided_at=NULL",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE decision_cards SET state='open',answered_at=NULL",
+                    [],
+                )?;
+                assert_eq!(busy(tx, AGENT)?.unwrap().code, "reconcile_open");
+                activate(tx, AGENT, BACK, &empty_arrival(), 10_003)?.unwrap();
+                assert_eq!(restored_use::read(tx, AGENT)?, None);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn restored_arrival_collision_and_staged_write_failure_keep_both_owners() {
+    let source = migrated();
+    populate(&source);
+    let full = staged_from(&source, BACK);
+    let mut broken = full.clone();
+    broken.records.retain(|r| r["kind"] != "snapshot");
+    source
+        .execute("UPDATE flows SET owner=?1 WHERE flow_id='f-other'", [AGENT])
+        .unwrap();
+    let crossing = staged_from(&source, BACK);
+    let (_copy, store) = restored_copy();
+    store.write(|tx| {
+        let marks = restored_use::tests::use_records(tx)?;
+        let fingerprints = || Ok::<_, CoreError>((fingerprint(tx, AGENT)?, fingerprint(tx, "agent_other")?));
+        let before = fingerprints()?;
+        let changes = tx.total_changes();
+        assert_eq!(activate_for_arrival(tx, AGENT, BACK, &crossing, 11_000, ArrivalKind::DirectMove)?,
+            Err(ActivateRefusal::Collision(Collision { flow_id: "f-other".into(), owner: Some("agent_other".into()) })));
+        assert_eq!(tx.total_changes(), changes);
+        assert!(matches!(activate_for_arrival(tx, AGENT, BACK, &broken, 11_000, ArrivalKind::DirectMove)?,
+            Err(ActivateRefusal::Rejected(message)) if message.contains("doesn't carry")));
+        assert_eq!(fingerprints()?, before);
+        assert_eq!(restored_use::tests::use_records(tx)?, marks);
+        assert_eq!(rows(tx, "SELECT state FROM install_cards"), ["refused"]);
+        assert_eq!(rows(tx, "SELECT disabled_by FROM flows WHERE flow_id='f-alpha'"), ["operator:restore"]);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn restored_departure_only_clears_the_used_mark_on_commit() {
+    for archives in [false, true] {
+        let (copy, store) = restored_copy();
+        store
+            .write(|tx| {
+                restored_use::mark_used_in_tx(tx, AGENT)?;
+                freeze(tx, AGENT, CUT, 10_001)?.unwrap();
+                lift(tx, AGENT, CUT, 10_002)?;
+                assert_eq!(restored_use::read(tx, AGENT)?, Some(RestoreUse::Used));
+                freeze(tx, AGENT, CUT, 10_003)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let deliver = |tx: &Transaction| {
+            if archives {
+                archive(tx, AGENT, CUT, "archive", 10_004)?;
+            } else {
+                release(tx, AGENT, CUT, "other-computer", 10_004)?;
+            }
+            assert_eq!(restored_use::read(tx, AGENT)?, None);
+            save_test_cut(tx, CUT, "source", "released", 10_004)?;
+            Ok(())
+        };
+        let failed = store.write(|tx| {
+            deliver(tx)?;
+            Err::<(), _>(CoreError::Invalid("rollback departure".into()))
+        });
+        assert!(matches!(failed, Err(CoreError::Invalid(s)) if s == "rollback departure"));
+        store
+            .write(|tx| {
+                assert_eq!(restored_use::read(tx, AGENT)?, Some(RestoreUse::Used));
+                assert_eq!(hold(tx, AGENT)?, Some(Hold::Frozen { cut_id: CUT.into() }));
+                assert_eq!(cut(tx, CUT)?, None);
+                deliver(tx)
+            })
+            .unwrap();
+        drop(store);
+        copy.open()
+            .read(|c| {
+                assert_eq!(restored_use::read(c, AGENT)?, None);
+                assert_eq!(
+                    restored_use::read(c, "agent_other")?,
+                    Some(RestoreUse::Unused)
+                );
+                let stop = if archives { "operator:restore" } else { "move" };
+                assert_eq!(
+                    rows(c, "SELECT disabled_by FROM flows WHERE flow_id='f-alpha'"),
+                    [stop]
+                );
+                assert_eq!(
+                    rows(c, "SELECT disabled_by FROM flows WHERE flow_id='f-beta'"),
+                    ["operator:operator"]
+                );
+                assert_eq!(cut(c, CUT)?.unwrap().step, "released");
+                assert_eq!(local(c, AGENT)?, Local::AtCut);
+                Ok(())
+            })
+            .unwrap();
+    }
 }
