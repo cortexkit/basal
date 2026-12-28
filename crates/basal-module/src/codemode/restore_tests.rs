@@ -1,6 +1,7 @@
 use super::*;
 use basal_core::codemode::store::{NewRun, Status, Terminal};
-use basal_core::{Durability, RestoreHold, restore_at_rest};
+use basal_core::restore_at_rest::{self, FinishDecision, FinishOutcome};
+use basal_core::{Durability, RestoreHold};
 use basal_host::run_scope;
 use basal_host::transport::{Transport, WireError};
 use cortexkit_role_tool_provider::{CallMode, call::ToolCallRequestExt};
@@ -12,6 +13,7 @@ use subc_protocol::{BindIdentity, Principal};
 mod late_restore_tests;
 
 const NOW: i64 = 10_000;
+const RESTORE_RUN_ID: &str = "copy";
 
 #[derive(Default)]
 struct Core {
@@ -81,7 +83,7 @@ impl Fixture {
         restore_at_rest::prepare(
             &store,
             restore_at_rest::Inputs {
-                run_id: "copy",
+                run_id: RESTORE_RUN_ID,
                 this_computer: false,
                 restored_at_ms: NOW - 1,
                 read_at_ms: NOW - 1,
@@ -97,43 +99,13 @@ impl Fixture {
         Arc::new(store)
     }
 
-    fn simulate_release_and_reopen(&self) -> Arc<Store> {
+    fn release_and_reopen(&self) -> Arc<Store> {
         let held = self.serving();
         let id = held.store_id().to_owned();
-        held.write(|tx| {
-            let key = "restore.program_exclusions";
-            let text: String =
-                tx.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))?;
-            let mut record: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(record["disposition"]["identity"]["store_id"], id);
-            record["disposition"] = json!({"state":"released", "store_id":id});
-            let body = json!([
-                record["version"],
-                record["run_id"],
-                record["disposition"],
-                record["restored_programs_count"],
-                record["restored_programs_digest"],
-                record["codemode_late_results"],
-            ]);
-            let mut checksum = blake3::Hasher::new();
-            checksum.update(b"basal.restore.program_exclusions.v1\0");
-            checksum.update(body.to_string().as_bytes());
-            record["checksum"] = json!(checksum.finalize().to_hex().to_string());
-            tx.execute(
-                "UPDATE meta SET value=?1 WHERE key=?2",
-                params![record.to_string(), key],
-            )?;
-            assert_eq!(
-                tx.execute(
-                    "DELETE FROM meta WHERE key IN
-                ('restore.at_rest','restore.local_initialization')",
-                    []
-                )?,
-                2
-            );
-            Ok(())
-        })
-        .unwrap();
+        assert_eq!(
+            restore_at_rest::finish(&held, RESTORE_RUN_ID, FinishDecision::NoReview).unwrap(),
+            FinishOutcome::Recorded { receipt: None }
+        );
         assert!(matches!(held.restore_hold(), RestoreHold::Held(_)));
         drop(held);
         let released =
@@ -338,8 +310,23 @@ fn copied_keyed_programs_never_reattach_read_or_withdraw_saved_data() {
                 unknown
             );
         }
+        // Withdrawal accepts a later epoch of the same scope, but not an earlier one.
+        let mut later_epoch = broca.clone();
+        later_epoch.scope.as_mut().unwrap().scope_epoch += 1;
+        assert_eq!(
+            codemode.withdraw(&later_epoch, &withdraw_key(key)).unwrap(),
+            unknown
+        );
+        let mut earlier_epoch = broca.clone();
+        earlier_epoch.scope.as_mut().unwrap().scope_epoch -= 1;
+        assert!(
+            codemode
+                .withdraw(&earlier_epoch, &withdraw_key(key))
+                .is_err()
+        );
+
         let mut wrong_scope = broca.clone();
-        wrong_scope.scope.as_mut().unwrap().scope_epoch += 1;
+        wrong_scope.scope.as_mut().unwrap().scope_ref = "different-scope".into();
         assert!(codemode.withdraw(&wrong_scope, &withdraw_key(key)).is_err());
         assert_eq!(
             codemode.withdraw(&other, &withdraw_key("missing")).unwrap(),
@@ -513,7 +500,7 @@ fn released_chat_reads_local_results_but_never_copied_or_pruned_programs() {
         .unwrap();
     f.prepare(staged);
 
-    let store = f.simulate_release_and_reopen();
+    let store = f.release_and_reopen();
     store
         .write(|tx| {
             tx.execute(
@@ -575,7 +562,7 @@ fn released_chat_late_results_and_acknowledgements_exclude_the_copied_prefix() {
         Ok(())
     }).unwrap();
     f.prepare(staged);
-    let store = f.simulate_release_and_reopen();
+    let store = f.release_and_reopen();
     let codemode = f.start(store.clone());
     let broca = route(false);
     let empty = codemode.late(&broca, json!({})).unwrap();
