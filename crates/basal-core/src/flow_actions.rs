@@ -55,6 +55,7 @@ pub struct FlowFacts {
     persona_off: bool,
     /// The flow's agent is archived or lives on another computer.
     away: bool,
+    catalog_waiting: bool,
 }
 
 /// Why nobody, not even the operator, can enable a flow now.
@@ -83,12 +84,13 @@ impl EnableRefusal {
 /// takes no query per flow.
 pub fn columns() -> String {
     let away = crate::agent_move::held("f.flow_id", "hold.kind<>'frozen'");
+    let catalog_ready = crate::standing::not_waiting_catalog("f.flow_id");
     format!(
         "f.state='enabled',f.approved_version IS NOT NULL,f.removed,f.removed_by,
          COALESCE(f.agent_retirement,CASE WHEN f.disabled_reason='agent_retired' THEN '{{}}' END),
          f.disabled_by,f.package IS NOT NULL,
          (SELECT i.expires_at FROM template_instances i WHERE i.flow_id=f.flow_id),
-         {},{away}",
+         {},{away},NOT ({catalog_ready})",
         persona_off::instance_is_off_sql()
     )
 }
@@ -111,6 +113,7 @@ impl FlowFacts {
             expires_at: stored_end.and_then(crate::templates::instance_deadline),
             persona_off: row.get(first + 8)?,
             away: row.get(first + 9)?,
+            catalog_waiting: row.get(first + 10)?,
         })
     }
 
@@ -173,6 +176,7 @@ impl FlowFacts {
         }
         if can_run
             && !self.enabled
+            && !self.catalog_waiting
             && self.disabled_by.as_deref() != Some(agent_move::MOVE_ACTOR)
             && self.enable_refusal().is_none()
         {

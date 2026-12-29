@@ -741,6 +741,12 @@ impl InstallFiler {
             InstallError::FlowRemoved(f) => {
                 OpError::new("flow_removed", format!("flow {f} is removed"))
             }
+            InstallError::CatalogCheckPending => OpError::new("restore_pending", e.to_string())
+                .with_detail(Some(json!({"retryable":true}))),
+            InstallError::CatalogPinNotInstalled => {
+                OpError::new("version_not_approved", e.to_string())
+                    .with_detail(Some(json!({"reason":"not_installed"})))
+            }
             InstallError::PersonaOff(f) => {
                 OpError::new("persona_off", format!("the persona for flow {f} is off"))
             }
@@ -824,6 +830,15 @@ impl Module {
     }
 
     fn flow_change_error(&self, caller: &Caller, error: InstallError) -> OpError {
+        match error {
+            InstallError::Revoked { .. } => {
+                return OpError::new("version_revoked", error.to_string());
+            }
+            InstallError::CatalogCheckPending | InstallError::CatalogPinNotInstalled => {
+                return self.install_error(error);
+            }
+            _ => {}
+        }
         if let InstallError::Store(CoreError::AgentHeld(agent)) = error {
             // The transaction saw a hold that began after the preflight.
             // Reuse the legacy read that distinguishes a move from an archive.
