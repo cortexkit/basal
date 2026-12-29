@@ -173,7 +173,11 @@ pub(crate) struct CapturedOutgoing<'lock> {
     effects: CapturedUndoEffects,
 }
 
-impl CapturedOutgoing<'_> {
+impl<'lock> CapturedOutgoing<'lock> {
+    pub(crate) fn lock(&self) -> &'lock RestoreLock {
+        self.lock
+    }
+
     /// After confirming the service still authorizes the same Undo step, verify the
     /// live files before creating the record that will be published as pending.
     pub(crate) fn into_handoff_record(

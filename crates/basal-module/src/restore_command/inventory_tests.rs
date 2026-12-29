@@ -66,7 +66,7 @@ fn seed_wal(data: &Path) {
     });
 }
 
-pub(super) fn seed_wal_with(data: &Path, write: impl FnOnce(&Connection)) {
+pub(in crate::restore_command) fn seed_wal_with(data: &Path, write: impl FnOnce(&Connection)) {
     let producer = data.with_file_name("producer");
     let path = seed_store(&producer);
     let writer = Connection::open(path).unwrap();

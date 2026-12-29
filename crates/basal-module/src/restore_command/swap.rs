@@ -25,6 +25,9 @@ use super::{RestoreError, RestoreErrorKind};
 mod disk;
 #[path = "swap_undo.rs"]
 mod undo_impl;
+#[cfg(test)]
+#[path = "undo_pending.rs"]
+mod undo_pending;
 
 pub use undo_impl::{UndoOutcome, undo};
 

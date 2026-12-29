@@ -395,4 +395,4 @@ mod hex_digest {
 }
 
 #[path = "undo_handoff_tests.rs"]
-mod tests;
+pub(super) mod tests;
