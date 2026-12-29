@@ -10,6 +10,8 @@ use crate::process::WorkerLaunch;
 
 use super::*;
 
+#[path = "swap_consume_tests.rs"]
+mod consume_tests;
 #[path = "swap_promotion_tests.rs"]
 mod promotion_tests;
 

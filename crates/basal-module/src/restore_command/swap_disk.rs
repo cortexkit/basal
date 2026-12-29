@@ -10,6 +10,10 @@ pub(super) enum Operation {
     Rename,
     SyncFile,
     SyncParent,
+    #[cfg(test)]
+    OpenInspection,
+    #[cfg(test)]
+    CloseInspection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,15 +32,16 @@ pub(super) fn unobserved(_: Operation, _: Edge, _: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn observe(
+pub(super) fn observe<T>(
     observer: &mut impl Observe,
     operation: Operation,
     path: &Path,
-    action: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
+    action: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     observer(operation, Edge::Before, path)?;
-    action()?;
-    observer(operation, Edge::After, path)
+    let result = action()?;
+    observer(operation, Edge::After, path)?;
+    Ok(result)
 }
 
 fn leaf_path(path: &Path) -> io::Result<PathBuf> {

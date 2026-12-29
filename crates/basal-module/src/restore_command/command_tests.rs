@@ -171,6 +171,36 @@ async fn place_refuses_pending_ready_and_unreadable_undo_without_creating_a_stag
 }
 
 #[tokio::test]
+async fn consume_sidecar_exception_does_not_admit_here_check_or_place() {
+    let (main, lease) = converted_store_pair(|_| {});
+    for phase in [Phase::Here, Phase::Check, Phase::Place] {
+        let fixture = HandoffFixture::with_files(phase, false, None, &main, &lease);
+        let run = &fixture.run;
+        fs::create_dir(&run.data).unwrap();
+        drop(Store::open(run.data.join(STORE_FILE), Durability::default()).unwrap());
+        fs::write(run.data.join("store.db-wal"), b"").unwrap();
+        fs::write(run.data.join("store.db-shm"), b"orphaned index").unwrap();
+        if phase == Phase::Place {
+            subc_os::create_private_directory_exclusive(&run.undo).unwrap();
+        }
+        let before = snapshot(&run.data);
+        let answer = run_command(&run.call, run).await;
+        assert_eq!(answer.code, codes::HERE_UNREADABLE, "{phase:?}");
+        if phase == Phase::Here {
+            let pre_plan = Call::parse(["--here", "--json"]).unwrap();
+            assert_eq!(
+                run_command(&pre_plan, run).await.code,
+                codes::HERE_UNREADABLE
+            );
+        }
+        assert_eq!(snapshot(&run.data), before);
+        if phase == Phase::Place {
+            assert!(fs::read_dir(&run.undo).unwrap().next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn undo_pending_precedes_a_changed_service_step_but_not_lock_contention() {
     let run = RunFixture::new(Phase::Here);
     let lock = RestoreLock::acquire(&run.data).unwrap();

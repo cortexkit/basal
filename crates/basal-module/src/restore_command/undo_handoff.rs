@@ -61,6 +61,13 @@ impl<const N: usize> TryFrom<String> for LowerHex<N> {
 #[serde(transparent)]
 pub(crate) struct StoreId(LowerHex<16>);
 
+impl StoreId {
+    pub(crate) fn as_str(&self) -> &str {
+        let LowerHex(value) = &self.0;
+        value
+    }
+}
+
 impl TryFrom<String> for StoreId {
     type Error = ErrorKind;
 
@@ -80,7 +87,7 @@ impl ExchangeId {
         Ok(Self(LowerHex(hex(&bytes))))
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         let LowerHex(value) = &self.0;
         value
     }

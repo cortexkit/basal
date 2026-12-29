@@ -73,6 +73,33 @@ pub(crate) fn check_original(
     }
 }
 
+pub(crate) fn check_consume_original<'record>(
+    lock: &RestoreLock,
+    expected: &'record Original,
+) -> io::Result<&'record StoreId> {
+    let Original::Database { store_id, main } = expected else {
+        return Err(invalid());
+    };
+    let mut files = StoreFiles::open_main(lock.canonical_folder())
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    require(&main_identity(lock, &files)? == main)?;
+    let sidecars = files.open_sidecars().map_err(|_| invalid())?;
+    if let Some(shm) = sidecars.unpaired_shm() {
+        // An interrupted inspection can leave an empty WAL beside its index.
+        // Only consume can ignore that index, after matching the bound main file.
+        let wal = sidecars.wal.as_ref().ok_or_else(invalid)?;
+        check_sidecar_volume(wal, main.volume)?;
+        check_sidecar_volume(shm, main.volume)?;
+    }
+    files.wal = sidecars.into_nonempty_wal();
+    if let Some(wal) = &files.wal {
+        check_sidecar_volume(wal, main.volume)?;
+    }
+    require(&snapshot_store_id(lock, &mut files, None)? == store_id)?;
+    Ok(store_id)
+}
+
 impl<'a> OriginalLocation<'a> {
     fn folder(&self, lock: &RestoreLock) -> PathBuf {
         match self {
@@ -97,13 +124,20 @@ fn database_identity(
     let mut files = open_store(&location.folder(lock))?;
     let main = main_identity(lock, &files)?;
     require(expected.is_none_or(|expected| expected == &main))?;
-    let undo = location.undo();
+    let store_id = snapshot_store_id(lock, &mut files, location.undo())?;
+    Ok((store_id, main))
+}
+
+fn snapshot_store_id(
+    lock: &RestoreLock,
+    files: &mut StoreFiles,
+    undo: Option<&Path>,
+) -> io::Result<StoreId> {
     let scratch = InventoryScratch::create(lock.canonical_folder(), undo).map_err(|_| invalid())?;
     let (conn, _) = files
         .snapshot(None, undo, scratch.path(), |_| Ok(()))
         .map_err(|_| invalid())?;
-    let store_id = read_store_id(&conn).map_err(|_| invalid())?;
-    Ok((store_id, main))
+    read_store_id(&conn).map_err(|_| invalid())
 }
 
 fn read_store_id(conn: &Connection) -> rusqlite::Result<StoreId> {
@@ -149,10 +183,14 @@ fn main_identity(lock: &RestoreLock, files: &StoreFiles) -> io::Result<FileIdent
     let (volume, links, index) = file_location(&files.main).map_err(|error| error.kind())?;
     require(links == 1 && volume == destination_volume(lock)?)?;
     if let Some(wal) = &files.wal {
-        let (wal_volume, links, _) = file_location(wal).map_err(|error| error.kind())?;
-        require(links == 1 && wal_volume == volume)?;
+        check_sidecar_volume(wal, volume)?;
     }
     Ok(FileIdentity { volume, index })
+}
+
+fn check_sidecar_volume(file: &fs::File, volume: u64) -> io::Result<()> {
+    let (sidecar_volume, links, _) = file_location(file).map_err(|error| error.kind())?;
+    require(links == 1 && sidecar_volume == volume)
 }
 
 fn destination_volume(lock: &RestoreLock) -> io::Result<u64> {
