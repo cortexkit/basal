@@ -366,10 +366,14 @@ impl std::fmt::Display for InstallError {
                 f,
                 "{flow_id} v{version} was revoked and can't be approved again; install a new version"
             )?,
-            Self::RestoredApprovalRequired => f.write_str(
-                "This automation came from another computer. The operator has to resume it in Automations.",
-            )?,
-            Self::RestoredVersionRemoved => f.write_str("the operator removed this saved version")?,
+            Self::RestoredApprovalRequired => {
+                return f.write_str(
+                    "This automation came from another computer. The operator has to resume it in Automations.",
+                );
+            }
+            Self::RestoredVersionRemoved => {
+                f.write_str("the operator removed this saved version")?
+            }
             Self::NotYourDisable {
                 flow_id,
                 disabled_by,
@@ -3081,6 +3085,32 @@ fn refuse_restored_enable(
         });
     }
     Ok(())
+}
+
+/// Standing refusals for the Resume action on Flows. `f`, `w` and `pin`
+/// are the flow, its restore wait and its nonrevoked saved install. With no
+/// explicit owner, any sole author of the flow has to be the pin's author.
+/// The request still checks the exact target in the writer before reserving.
+pub fn restored_resume_blocked_sql() -> String {
+    use crate::restore_at_rest::home_wait::contains_sql;
+
+    let owner_waits = contains_sql("f.owner");
+    let author_waits = contains_sql("pin.author");
+    let move_actor = crate::agent_move::MOVE_ACTOR;
+    format!(
+        "CASE WHEN pin.version IS NULL THEN 0 ELSE (
+            f.approved_version IS NOT NULL OR f.state<>'disabled' OR f.removed=1 OR f.package IS NOT NULL
+            OR f.disabled_by IS '{move_actor}' OR f.agent_retirement IS NOT NULL OR f.disabled_reason IS 'agent_retired'
+            OR pin.state NOT IN ('approved','validated') OR pin.code_hash<>w.code_hash
+            OR (w.install_id IS NOT NULL AND w.install_id IS NOT pin.install_id)
+            OR EXISTS (SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id)
+            OR EXISTS (SELECT 1 FROM catalog_copies c WHERE c.flow_id=f.flow_id)
+            OR EXISTS (SELECT 1 FROM agent_move_pending m WHERE m.flow_id=f.flow_id AND m.version=pin.version)
+            OR EXISTS (SELECT 1 FROM agent_move_holds h WHERE h.agent_id IN (f.owner,pin.author))
+            OR EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id IN (f.owner,pin.author))
+            OR {owner_waits} OR {author_waits}
+        ) END"
+    )
 }
 
 #[derive(PartialEq, Eq)]

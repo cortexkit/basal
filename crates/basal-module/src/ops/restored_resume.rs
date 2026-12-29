@@ -5,44 +5,129 @@ use serde_json::json;
 
 use crate::dryrun::{DryRunRequest, DryTrigger, Mode};
 
-use super::{InstallFiler, OpError, consent_refusal};
+use super::{InstallError, InstallFiler, OpError, OpResult, consent_refusal};
+use crate::caller::Caller;
+use crate::flow_causes::{self, Fact, Stage};
+
+pub(super) mod read;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ResumeReply {
+    Enabled,
+    Disabled,
+    Card(String),
+    DeliveryUnknown,
+    Keys,
+}
+
+impl ResumeReply {
+    pub(super) fn into_op_result(self, caller: &Caller, flow: &str) -> OpResult {
+        let (error, fact, stage) = match self {
+            Self::Enabled => return Ok(json!({"flow_id":flow,"state":"enabled","changed":true})),
+            Self::Disabled => {
+                return Ok(json!({"flow_id":flow,"state":"disabled","changed":false}));
+            }
+            Self::Card(id) => (
+                OpError::new(
+                    "waiting_for_card",
+                    "The automation is still paused. Open Approvals to review it.",
+                )
+                .with_detail(Some(json!({"card_filed":true,"elicitation_id":id}))),
+                Fact::WaitingForCard,
+                Stage::Read,
+            ),
+            Self::DeliveryUnknown => (
+                OpError::new(
+                    "approval_delivery_unknown",
+                    "The automation is still paused. Check Approvals before trying again.",
+                ),
+                Fact::WaitingForCard,
+                Stage::ChangeMayHaveHappened,
+            ),
+            Self::Keys => (
+                OpError::new(
+                    "waiting_for_key",
+                    "The automation is still paused. It needs a saved key.",
+                ),
+                Fact::WaitingForKey,
+                Stage::Read,
+            ),
+        };
+        Err(flow_causes::error(caller, error, fact, stage))
+    }
+}
 
 impl InstallFiler {
-    pub(crate) fn resume_restored(&self, flow: &str) -> Result<Option<Filing>, OpError> {
+    pub(super) fn resume_restored(&self, flow: &str) -> Result<Option<ResumeReply>, OpError> {
         let Some(target) = self
             .rt
             .restored_resume_target(flow)
-            .map_err(|e| self.install_error(e))?
+            .map_err(|e| self.resume_check_error(e))?
         else {
             return Ok(None);
         };
         let names = match self
             .rt
             .restored_resume_preflight(&target)
-            .map_err(|e| self.install_error(e))?
+            .map_err(|e| self.resume_check_error(e))?
         {
-            Filing::New => {
-                self.recipient_names(flow, target.version(), Some(&target.request().author))?
-            }
+            Filing::New => self
+                .recipient_names(flow, target.version(), Some(&target.request().author))
+                .map_err(resume_retry)?,
             _ => AgentNames::default(),
         };
         let _serial = basal_proto::util::lock(&self.serial);
         let filing = match self
             .rt
             .restored_resume_preflight(&target)
-            .map_err(|e| self.install_error(e))?
+            .map_err(|e| self.resume_check_error(e))?
         {
-            Filing::New => self.prepare_restored_resume(&target, &names)?,
+            Filing::New => self
+                .prepare_restored_resume(&target, &names)
+                .map_err(resume_retry)?,
             other => other,
         };
-        let Filing::Send(attempt) = &filing else {
-            return Ok(Some(filing));
+        let failure = match &filing {
+            Filing::Send(attempt) => self
+                .send_install_attempt(attempt)
+                .err()
+                .map(|error| (attempt, error)),
+            _ => None,
         };
-        self.send_install_attempt(attempt)?;
-        self.rt
-            .recover_install_filing(InstallKind::Flow, flow, target.version())
-            .map(Some)
-            .map_err(|e| self.install_error(e))
+        // A provider answer or another stop can commit during the send. Even
+        // an obsolete preparation (Idle) can observe that result, but cannot
+        // reserve another attempt on the same press.
+        let (enabled, card) = self
+            .rt
+            .store()
+            .read(|c| read::outcome(c, flow))
+            .map_err(|e| self.core_error(e))?;
+        if let Some((attempt, error)) = failure
+            && (card.failed_send(&attempt.install_id)
+                || !matches!(
+                    error.code.as_str(),
+                    "consent_unavailable" | "consent_refused" | super::SECRET_CARD_UNSUPPORTED
+                ))
+        {
+            return Err(resume_retry(error));
+        }
+        Ok(Some(if enabled {
+            ResumeReply::Enabled
+        } else {
+            match card.phase() {
+                read::Phase::Keys => ResumeReply::Keys,
+                read::Phase::Confirmed(id) => ResumeReply::Card(id.to_owned()),
+                read::Phase::Unconfirmed => ResumeReply::DeliveryUnknown,
+                _ => ResumeReply::Disabled,
+            }
+        }))
+    }
+
+    fn resume_check_error(&self, error: InstallError) -> OpError {
+        match error {
+            InstallError::Revoked { .. } => OpError::new("version_revoked", error.to_string()),
+            other => self.install_error(other),
+        }
     }
 
     fn prepare_restored_resume(
@@ -137,4 +222,15 @@ impl InstallFiler {
         }
         Ok(filing)
     }
+}
+
+fn resume_retry(error: OpError) -> OpError {
+    if matches!(error.code.as_str(), "consent_unavailable" | "vault_locked") {
+        return OpError::new(
+            "consent_unavailable",
+            "The automation is still paused. Try Resume again.",
+        )
+        .with_detail(Some(json!({"retryable":true})));
+    }
+    error
 }
