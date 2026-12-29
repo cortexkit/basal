@@ -656,9 +656,12 @@ fn owner_failure_streak_uses_history_and_its_deadline_exemption_flag() {
 
 #[test]
 fn secret_retirement_waits_for_live_runs_and_releases_after_terminal_commit() {
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
+
     let f = Fixture::new(false);
     f.install("secret-reader", 1, json!({}));
     let id = f.admit("secret-reader", "first");
+    replacement::seed_unused(f.rt.store());
     // The synthetic vault request carries no credentials. Retirement liveness
     // is exercised by a run admitted through the staged runtime.
     f.rt.store().write(|tx|{tx.execute("INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES(?1,'secret.revoke_flow_grants','secret-reader',?2,?1)",params![f.clock.now_ms(),json!({"request":{"flow_install_id":"synthetic-install"},"retirement":true,"version":1}).to_string()])?;Ok(())}).unwrap();
@@ -682,6 +685,7 @@ fn secret_retirement_waits_for_live_runs_and_releases_after_terminal_commit() {
     ));
     f.rt.drain_secret_revocations().unwrap();
     assert_eq!(f.host.revokes.load(Ordering::SeqCst), 1);
+    replacement::assert_use(f.rt.store(), ReplacementUse::Unused);
     f.rt.store()
         .read(|c| {
             assert!(

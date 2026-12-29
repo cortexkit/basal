@@ -326,15 +326,20 @@ fn release_differences_keep_withdrawals_for_packages_installed_during_hold() {
 
 #[test]
 fn active_commits_repair_copies_and_advance_without_touching_automation() {
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
+
     let f = fixture();
     let rt = &f.rt;
     let store = rt.store();
-    let untouched = snapshot(store, false);
+    let mut untouched = snapshot(store, false);
+    untouched.remove("undo_use");
     assert_eq!(untouched["catalog_copies"].len(), 1);
     assert_eq!(untouched["flows"].len(), 1);
     assert!(!untouched["outbox"].is_empty());
+    replacement::seed_unused(store);
 
     let (first, _) = apply(rt, "G", true, vec![root("a", 1)], false);
+    replacement::assert_use(store, ReplacementUse::Used);
     assert_eq!(first.progress().acked, first.progress().committed);
     assert_selection(store, "G", &["example--a"], &["example--b"]);
     let fixed = root("a", 1);
@@ -386,6 +391,7 @@ fn active_commits_repair_copies_and_advance_without_touching_automation() {
         .unwrap();
 
     let unchanged = root("a", 1);
+    replacement::seed_unused(store);
     let mut value = reply("H", true, std::slice::from_ref(&unchanged));
     value["active"]["closure"]
         .as_array_mut()
@@ -408,10 +414,12 @@ fn active_commits_repair_copies_and_advance_without_touching_automation() {
     };
     assert_eq!(second.progress().acked, second.progress().committed);
     assert_selection(store, "H", &["example--a"], &["example--b"]);
+    replacement::assert_use(store, ReplacementUse::Unused);
 
     let mut reselected = root("b", 1);
     reselected.archive_sha256 = "new-pin-same-row".into();
     let (ready, _) = apply(rt, "I", false, vec![reselected], false);
+    replacement::assert_use(store, ReplacementUse::Used);
     assert_eq!(ready.progress().acked, second.progress().committed);
     assert_selection(store, "I", &[], &[]);
     store
@@ -451,7 +459,9 @@ fn active_commits_repair_copies_and_advance_without_touching_automation() {
             .unwrap(),
         vec![vec![SqlValue::Integer(2)]]
     );
-    assert_eq!(snapshot(store, false), untouched);
+    let mut after = snapshot(store, false);
+    after.remove("undo_use");
+    assert_eq!(after, untouched);
 }
 
 #[test]

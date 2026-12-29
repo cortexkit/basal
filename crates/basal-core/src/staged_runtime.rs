@@ -301,6 +301,7 @@ struct Effects {
 impl TerminalWrite for Effects {
     fn apply(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
         if let Some(actor) = &self.audit_actor {
+            crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
             crate::reconcile::audit(tx, actor, "cancel", Some(&self.live.run_id), None, "")?;
         }
         let owns = crate::run_removal::same_incarnation(

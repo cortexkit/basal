@@ -6,8 +6,8 @@ use super::{
 };
 use crate::Runtime;
 use crate::catalog_consumer::{
-    Error, InstallWrite, PreparedRoot, Root, check_identity, next_sequence, observation_disagrees,
-    progress, write_catalog_install, write_catalog_progress,
+    Error, InstallWrite, PreparedRoot, Root, catalog_install_changes, check_identity,
+    next_sequence, observation_disagrees, progress, write_catalog_install, write_catalog_progress,
 };
 use crate::restore_at_rest::catalog::{PackageIdentity, Selection};
 
@@ -105,7 +105,8 @@ impl Runtime {
                 return Ok(Ok(HeldCommit::Ignored));
             }
             let sequence = next_sequence(&position.progress)?;
-            let selection = match new_selection(id, sequence, roots, marker.selection.take()) {
+            let previous = marker.selection.take();
+            let selection = match new_selection(id, sequence, roots, previous.as_ref()) {
                 Ok(selection) => selection,
                 Err(error) => return Ok(Err(error)),
             };
@@ -119,6 +120,10 @@ impl Runtime {
                     "read does not match the prepared generation",
                 )));
             }
+            let mut changed = previous.as_ref().is_some_and(|previous| {
+                previous.packages != selection.packages
+                    || previous.pending_withdrawals != selection.pending_withdrawals
+            });
 
             let copied_through = marker.preparation_sequence;
             let mut writes = Vec::with_capacity(roots.len());
@@ -148,6 +153,9 @@ impl Runtime {
                     |row| row.get::<_, bool>(0),
                 )?;
             for (entry, write) in roots.iter().zip(writes) {
+                if !changed {
+                    changed = catalog_install_changes(tx, entry, write)?;
+                }
                 write_catalog_install(tx, entry, sequence, write)?;
             }
             let no_ack_needed =
@@ -162,6 +170,9 @@ impl Runtime {
                 }
             };
             marker.save(tx)?;
+            if changed {
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+            }
             Ok(Ok(HeldCommit::Applied {
                 position: HeldProgress {
                     run_id: position.run_id,
@@ -178,7 +189,7 @@ fn new_selection(
     id: &str,
     sequence: i64,
     roots: &[PreparedRoot],
-    previous: Option<Selection>,
+    previous: Option<&Selection>,
 ) -> Result<Selection, Error> {
     let mut packages = BTreeMap::new();
     for entry in roots {
@@ -203,7 +214,7 @@ fn new_selection(
         }
     }
     let mut pending_withdrawals = previous
-        .map(|selection| selection.pending_withdrawals)
+        .map(|selection| selection.pending_withdrawals.clone())
         .unwrap_or_default();
     pending_withdrawals.retain(|name| !packages.contains_key(name));
     Ok(Selection {

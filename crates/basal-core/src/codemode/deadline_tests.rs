@@ -94,6 +94,7 @@ fn absent_legacy_stamp_deadline_logs_debug_without_refusing() {
 
 #[test]
 fn tool_scope_open_checks_the_attested_deadline() {
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
     use basal_host::{
         run_scope,
         transport::{Transport, WireError},
@@ -124,6 +125,7 @@ fn tool_scope_open_checks_the_attested_deadline() {
         }
     }
     let store = super::super::store::tests::temp_store();
+    replacement::seed_unused(&store.store);
     let clock = Clock::manual(100);
     let host = basal_host::mock::MockHost::default();
     let owner = Principal::Reserved {
@@ -169,6 +171,7 @@ fn tool_scope_open_checks_the_attested_deadline() {
     )
     .unwrap();
     assert!(matches!(result, Admission::Admitted { .. }), "{result:?}");
+    replacement::assert_use(&store.store, ReplacementUse::Used);
     let logs = logs.0.lock().unwrap();
     assert_eq!(logs.len(), 1, "{logs:?}");
     assert_eq!(logs[0].0, tracing::Level::WARN);

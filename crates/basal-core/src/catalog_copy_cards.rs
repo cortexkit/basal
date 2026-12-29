@@ -661,6 +661,7 @@ impl Runtime {
                     && target(tx, &card, FROZEN)?.is_some();
                 finish(tx, &card, state, None, now)?;
                 if held_decline {
+                    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                     crate::agent_move::restored_use::mark_used_in_tx(tx, &card.author)?;
                 }
                 return Ok(());
@@ -692,6 +693,7 @@ impl Runtime {
                             now,
                         )?
                     {
+                        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                         crate::agent_move::restored_use::mark_used_in_tx(tx, &card.author)?;
                         return Ok(());
                     }
@@ -714,6 +716,7 @@ impl Runtime {
                     }
                     finish(tx, &card, "declined", None, now)?;
                     if person_answer {
+                        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                         crate::agent_move::restored_use::mark_used_in_tx(tx, &card.author)?;
                     }
                     Ok(())
@@ -931,6 +934,7 @@ fn materialize(
         sending=0,send_result='filed',request_id=?3 WHERE card_id=?1",
         params![card.card_id, now, answer.elicitation_id],
     )?;
+    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
     if person_answer {
         crate::agent_move::restored_use::mark_used_in_tx(tx, &card.author)?;
     }

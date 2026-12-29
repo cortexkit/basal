@@ -123,8 +123,11 @@ fn assert_no_approval_effects(rt: &Runtime) {
 
 #[test]
 fn original_source_and_preview_bindings_are_present_at_admission() {
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
+
     let f = Fixture::new("binding");
     let rt = f.rt();
+    replacement::seed_unused(rt.store());
     rt.store()
         .write(|tx| {
             tx.execute_batch(
@@ -161,6 +164,7 @@ fn original_source_and_preview_bindings_are_present_at_admission() {
     else {
         panic!("the first preview fire must be admitted")
     };
+    replacement::assert_use(rt.store(), ReplacementUse::Unused);
     assert_eq!(
         prepared.admit_trigger("first", trigger.clone()).unwrap(),
         Admission::Duplicate {

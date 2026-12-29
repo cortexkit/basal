@@ -239,6 +239,7 @@ pub fn record(
             install_id
         ],
     )?;
+    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
     load(tx, &id)?.ok_or_else(|| CoreError::Store(format!("card {id} vanished after insert")))
 }
 
@@ -328,6 +329,7 @@ pub fn decide(
         params![card_id, state.as_str(), decided_by, now_ms],
     )?;
     if changed != 0 && matches!(state, CardState::Approved | CardState::Rejected) {
+        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
         crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
     }
     Ok(Decided::Applied(state))
@@ -1107,6 +1109,7 @@ impl Runtime {
             };
             let attempt =
                 reserve_install_attempt(tx, kind, (id, version), provider, card_text, now, false)?;
+            crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
             crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), local_author)?;
             Ok(Ok(Filing::Send(attempt)))
         })?
@@ -1891,6 +1894,7 @@ impl Runtime {
                 };
                 finish_attempt(tx, answer.kind, &card, state, None, now)?;
                 if answer.choice == InstallChoice::Declined {
+                    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                     crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
                     tell(&card, CardOutcome::Declined)?;
                 }
@@ -1911,6 +1915,7 @@ impl Runtime {
             if gate_keys {
                 let owner = crate::agent_move::restored_use::flow_owner(tx, &card.flow_id)?;
                 if secret_install_wait::enqueue(tx, answer.kind, &card, provider, answer, now)? {
+                    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                     crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), Some(&card.author))?;
                     return Ok((true, true, false));
                 }
@@ -1943,6 +1948,7 @@ impl Runtime {
             tx.execute(&format!("UPDATE {table} SET state='approved',decided_by='basal',decided_at=?3,sending=0,send_result='filed',request_id=?4 WHERE {key}=?1 AND version=?2"),
                 params![card.flow_id,card.version,now,answer.elicitation_id])?;
             tell(&card, CardOutcome::Approved)?;
+            crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
             Ok((true, true, true))
         })?;
         self.finish_install_answer(answer.kind, &initial.flow_id, changed, approved)?;

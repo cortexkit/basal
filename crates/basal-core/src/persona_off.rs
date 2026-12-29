@@ -238,6 +238,7 @@ impl Runtime {
                 )?
             } != 0;
             let instances = if changed {
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                 reconcile_bound_instances(tx, package, persona_id, None, now, true)?
             } else {
                 0

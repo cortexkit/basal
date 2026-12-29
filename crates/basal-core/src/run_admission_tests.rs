@@ -811,6 +811,7 @@ fn seed_on_create(rt: &Runtime) -> Value {
 #[test]
 fn restored_use_is_atomic_with_a_new_non_preview_admission() {
     use crate::agent_move::restored_use::{self, State, tests::*};
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
 
     let f = Fixture::new("restored-use-admission");
     f.schema();
@@ -828,6 +829,7 @@ fn restored_use_is_atomic_with_a_new_non_preview_admission() {
         })
         .unwrap();
     reset_marks(&f.rt, &[owner, "other-agent"]);
+    replacement::seed_unused(&f.store);
     let path = f.path(Arc::new(NoHooks));
     let preview = f.store.write(|tx| {
         path.current_attempt(
@@ -844,6 +846,7 @@ fn restored_use_is_atomic_with_a_new_non_preview_admission() {
     });
     assert!(matches!(preview.unwrap(), Admission::Admitted { .. }));
     assert_mark(&f.rt, owner, State::Unused);
+    replacement::assert_use(&f.store, ReplacementUse::Unused);
 
     let aborted = f.store.write(|tx| {
         let admitted = path.fixture_current(
@@ -860,6 +863,7 @@ fn restored_use_is_atomic_with_a_new_non_preview_admission() {
     assert!(matches!(aborted, Err(CoreError::Invalid(_))));
     assert_eq!(f.ids().len(), 1);
     assert_mark(&f.rt, owner, State::Unused);
+    replacement::assert_use(&f.store, ReplacementUse::Unused);
 
     let admit = |path: &RunAdmission| {
         path.admit_trigger("restored-admission", "local", JsonText::null(), &ctx(100))
@@ -868,10 +872,96 @@ fn restored_use_is_atomic_with_a_new_non_preview_admission() {
         panic!("expected a new live run");
     };
     assert_mark(&f.rt, owner, State::Used);
+    replacement::assert_use(&f.store, ReplacementUse::Used);
     assert_mark(&f.rt, "other-agent", State::Unused);
     reset_marks(&f.rt, &[owner]);
+    replacement::seed_unused(&f.store);
     assert_eq!(admit(&path).unwrap(), Admission::Duplicate { run_id });
     assert_mark(&f.rt, owner, State::Unused);
+    replacement::assert_use(&f.store, ReplacementUse::Unused);
+}
+
+#[test]
+fn durable_use_only_counts_admitted_event_and_manual_retry() {
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
+
+    let f = Fixture::new("durable-use-automation");
+    f.event("flow");
+    f.scheduled("manual");
+    let path = f.rt.staged_admission();
+    assert_eq!(
+        path.admit_events(&[notice(1)], &ctx(1), || Ok(()))
+            .unwrap()
+            .admitted,
+        1
+    );
+    replacement::seed_unused(&f.store);
+    assert!(matches!(
+        f.rt.admit_trigger("unknown", "never", JsonText::null()),
+        Ok(Admission::NotApproved)
+    ));
+    let report = path.admit_events(&[notice(2)], &ctx(1), || Ok(())).unwrap();
+    assert_eq!((report.admitted, report.queued), (0, 1));
+    replacement::assert_use(&f.store, ReplacementUse::Unused);
+    let later = AdmitContext {
+        now_ms: 3_600_000,
+        ..ctx(1)
+    };
+    assert_eq!(path.drain_event_backlog(&later).unwrap(), 1);
+    replacement::assert_use(&f.store, ReplacementUse::Used);
+    let Admission::Admitted { run_id } =
+        f.rt.admit_trigger("manual", "retry", JsonText::null())
+            .unwrap()
+    else {
+        panic!("expected a manual run");
+    };
+    f.rt.cancel(&run_id, "operator").unwrap();
+    replacement::seed_unused(&f.store);
+    assert!(matches!(
+        f.rt.staged_retrigger(&run_id).unwrap(),
+        Admission::Admitted { .. }
+    ));
+    replacement::assert_use(&f.store, ReplacementUse::Used);
+    assert!(
+        crate::run_retention::prune(&f.store, 20_000, 0)
+            .unwrap()
+            .pruned
+            .contains(&run_id)
+    );
+    replacement::assert_use(&f.store, ReplacementUse::Used);
+    replacement::seed_unused(&f.store);
+    assert_eq!(
+        f.rt.admit_trigger("manual", "retry", JsonText::null())
+            .unwrap(),
+        Admission::Tombstoned { run_id }
+    );
+    replacement::assert_use(&f.store, ReplacementUse::Unused);
+}
+
+#[test]
+fn durable_use_template_creation_counts_without_creation_run() {
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
+
+    let f = Fixture::new("durable-use-template");
+    let manifest = json!({
+        "id":"interval-copy","version":1,"purpose":"Test template creation.",
+        "trigger":{"schedule":{"interval":"1h"}},
+        "params":{"name":{"type":"string","max_bytes":24}},
+        "template":{"max_per_agent":10,"max_lifetime":"1d"}
+    });
+    crate::test_support::seed_stored_version(&f.rt, "return true;", &manifest.to_string(), true)
+        .unwrap();
+    let create = || {
+        f.rt.instantiate("interval-copy", 1, "BASAL", &json!({"name":"test"}), "1h")
+            .unwrap()
+    };
+    replacement::seed_unused(&f.store);
+    assert_eq!(create()["new"], true);
+    assert!(f.ids().is_empty());
+    replacement::assert_use(&f.store, ReplacementUse::Used);
+    replacement::seed_unused(&f.store);
+    assert_eq!(create()["new"], false);
+    replacement::assert_use(&f.store, ReplacementUse::Unused);
 }
 
 #[test]
@@ -1268,17 +1358,28 @@ fn operator_removal_matches_new_lifetimes_without_widening_the_removed_filter() 
 
 #[test]
 fn operator_removal_crosses_both_names_of_a_superseded_template() {
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
+
     let f = Fixture::new("operator-removal-superseded-template");
     seed_watch_replacement(&f);
     let original = start_watch(&f, "watch-github", "BASAL", 7, "original");
     let original_id = original["flow_id"].as_str().unwrap();
     f.rt.uninstall_flow(original_id).unwrap();
-    f.rt.supersede_package(
-        crate::packages::PackageRegistrar::Reconciler(crate::packages::PackageReconciler::Core),
-        "watch-github",
-        "cortexkit--flow-watch-github",
-    )
-    .unwrap();
+    let supersede = || {
+        use crate::packages::{PackageReconciler, PackageRegistrar};
+        f.rt.supersede_package(
+            PackageRegistrar::Reconciler(PackageReconciler::Core),
+            "watch-github",
+            "cortexkit--flow-watch-github",
+        )
+        .unwrap()
+    };
+    replacement::seed_unused(&f.store);
+    let result = supersede();
+    replacement::assert_use(&f.store, ReplacementUse::Used);
+    replacement::seed_unused(&f.store);
+    assert_eq!(supersede(), result);
+    replacement::assert_use(&f.store, ReplacementUse::Unused);
 
     for (name, note) in [
         ("watch-github", "using the old name"),

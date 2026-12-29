@@ -493,6 +493,7 @@ impl Transition {
             approval_events(tx, &manifest.id, manifest.version, now)?;
         }
         crate::persona_off::record_attached(tx, &manifest.id, manifest.version, &persona.id, now)?;
+        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
         Ok(Some(status))
     }
 }

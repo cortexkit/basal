@@ -369,6 +369,9 @@ impl RunAdmission {
         )?;
         tx.execute("INSERT INTO trigger_inbox(flow_id,trigger_id,attempt,run_id,admitted_at) VALUES (?1,?2,?3,?4,?5)",
             params![flow, trigger_id, attempt, run_id, ctx.now_ms])?;
+        if preview_inputs.is_none() {
+            crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+        }
         restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
         self.at(&run_id, Boundary::AdmissionWritten)?;
         Ok(Admission::Admitted { run_id })

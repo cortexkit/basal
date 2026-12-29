@@ -1,6 +1,65 @@
 use super::*;
 
 #[test]
+fn durable_use_catalog_ignores_generation_only_ensures_and_removals() {
+    use crate::CoreError;
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
+    use crate::runtime_authorization_regressions::TestRuntime;
+
+    let f = TestRuntime::new();
+    let store = f.rt.store();
+    let schedule = SchedulerConfig::default();
+    let ensure = |generation| {
+        store
+            .write(|tx| {
+                let target = EnsureTarget::read(tx, "package", "agent", &Default::default())
+                    .expect("an uninstalled package can have copy intent");
+                let reply = ensure_copy(tx, "package", "agent", generation, target, 1, &schedule)
+                    .expect("valid ensure");
+                assert_eq!(reply["generation"], generation);
+                assert_eq!(reply["state"], "not_installed");
+                Ok(())
+            })
+            .unwrap();
+    };
+    let remove = |tx: &Transaction<'_>, generation| {
+        let (reply, removed) = turn_off(tx, "package", "agent", generation, 1).unwrap();
+        assert_eq!(reply["generation"], generation);
+        assert!(!removed, "only the intent changes, not a serving flow");
+    };
+    replacement::seed_unused(store);
+    ensure(1);
+    replacement::assert_use(store, ReplacementUse::Used);
+    replacement::seed_unused(store);
+    ensure(2);
+    replacement::assert_use(store, ReplacementUse::Unused);
+    assert!(
+        store
+            .write(|tx| {
+                remove(tx, 3);
+                Err::<(), _>(CoreError::Invalid("rollback removal".into()))
+            })
+            .is_err()
+    );
+    replacement::assert_use(store, ReplacementUse::Unused);
+    store
+        .write(|tx| {
+            remove(tx, 3);
+            Ok(())
+        })
+        .unwrap();
+    replacement::assert_use(store, ReplacementUse::Used);
+    replacement::seed_unused(store);
+    store
+        .write(|tx| {
+            remove(tx, 4);
+            Ok(())
+        })
+        .unwrap();
+    replacement::assert_use(store, ReplacementUse::Unused);
+}
+
+#[test]
 fn catalog_update_reconciles_after_a_local_hold_ends() {
     let scratch = crate::test_support::timestamp_scratch("catalog-update", "hold");
     let store =

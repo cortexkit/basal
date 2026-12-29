@@ -2393,15 +2393,17 @@ impl crate::Runtime {
                 if crate::install::is_disabled(tx, &id)? {
                     reply["paused"] = json!(true);
                 }
-                if waiting.is_none()
-                    && (starting
-                        || event.is_some()
-                        || existing.as_ref().is_some_and(|e| {
-                            e.current_version != Some(version)
-                                || e.grant_guards.as_deref() != Some(&grant_guards)
-                                || e.waiting_after_move
-                        }))
-                {
+                let changed = starting
+                    || event.is_some()
+                    || existing.as_ref().is_some_and(|e| {
+                        e.current_version != Some(version)
+                            || e.grant_guards.as_deref() != Some(&grant_guards)
+                            || e.waiting_after_move
+                    });
+                if changed {
+                    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+                }
+                if waiting.is_none() && changed {
                     // The ID check above ensures an existing copy has this owner.
                     crate::agent_move::restored_use::mark_used_in_tx(tx, agent)?;
                 }
@@ -2537,6 +2539,7 @@ impl crate::Runtime {
                             table::disable(tx, &flow, time)?;
                         }
                     }
+                    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                     crate::agent_move::restored_use::mark_used_in_tx(tx, agent)?;
                 }
                 let next_fire = table::load(tx, &flow)?
@@ -2731,6 +2734,7 @@ impl crate::Runtime {
             let ended = end(tx, flow_id, now)?;
             targets = crate::run_removal::capture(tx, flow_id, now)?;
             if ended {
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                 crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
             }
             Ok(Some(json!({"flow_id":flow_id,"ended":ended})))

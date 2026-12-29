@@ -389,14 +389,25 @@ fn known_id_needs_no_write_lock_or_describe() {
 
 #[test]
 fn pruned_id_is_unknown_and_never_admitted_again() {
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
+
     let t = temp_store();
+    replacement::seed_unused(&t.store);
     let h = host_for_run("agent", "pruned");
     let mut req = request("pruned", "agent");
     req["deadline_ms"] = json!(NOW);
     stored(accept(&t.store, &h, &Clock::manual(NOW), &req));
+    replacement::assert_use(&t.store, ReplacementUse::Used);
+    replacement::seed_unused(&t.store);
+    assert!(matches!(
+        accept(&t.store, &h, &Clock::manual(NOW), &req),
+        Admission::Existing(_)
+    ));
+    replacement::assert_use(&t.store, ReplacementUse::Unused);
     super::super::retention::sweep(&t.store, NOW + 24 * 60 * 60 * 1000 + 1).unwrap();
     req["deadline_ms"] = json!(i64::MAX);
     refused(&t.store, &h, &req, "unknown_run");
+    replacement::assert_use(&t.store, ReplacementUse::Unused);
     assert_eq!(h.scope_queries().len(), 1);
     assert_eq!(
         t.store.read(|c| store::lookup(c, "pruned")).unwrap(),
