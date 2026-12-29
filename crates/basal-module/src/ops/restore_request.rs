@@ -1,10 +1,53 @@
 //! Operator requests for the pending review or the last saved answer.
 
-use super::{Caller, OpError, invalid_params, phone_flows};
-use basal_core::restore_at_rest::ReleaseChoice;
+use std::{sync::Arc, time::Instant};
+
+use basal_core::restore_at_rest::{ReleaseChoice, review::Snapshot};
 use serde::Deserialize;
+use subc_client_rs::ModuleHandle;
+
+use super::{Caller, OpError, OpResult, invalid_params, phone_flows};
+use crate::{module::Module, restore_service, serve::WireRequest};
 
 mod evidence;
+mod read;
+
+#[cfg(test)]
+#[path = "restore_request/read_tests.rs"]
+mod read_tests;
+
+pub(crate) async fn handle(
+    module: Arc<Module>,
+    caller: &Caller,
+    wire: &WireRequest,
+    frame: &[u8],
+    service: &ModuleHandle,
+    check: impl FnOnce(&Snapshot, Instant) -> evidence::CheckBatch + Send + 'static,
+) -> OpResult {
+    use evidence::Prepared;
+
+    match evidence::prepare(module.clone(), caller, wire, frame, check).await? {
+        Prepared::Answer(answer) => Ok(answer),
+        Prepared::Held {
+            request: Request::Submit { .. },
+            ..
+        } => Err(OpError::restore_pending()),
+        Prepared::Held {
+            request,
+            run,
+            findings,
+            review,
+        } => {
+            restore_service::check_finished(service, &run)
+                .await
+                .map_err(|_| OpError::restore_pending())?;
+            evidence::blocking(move || {
+                read::answer(&module, &request, &run, review.review_id(), &findings)
+            })
+            .await
+        }
+    }
+}
 
 #[derive(Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]

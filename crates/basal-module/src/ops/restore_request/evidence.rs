@@ -18,11 +18,12 @@ use serde_json::{Value, json};
 use super::{Caller, OpError, Request};
 use crate::{module::Module, serve::WireRequest};
 
+#[cfg(test)]
 #[path = "evidence_tests.rs"]
 mod tests;
 
 const BATCH_BUDGET: Duration = Duration::from_secs(5);
-type CheckBatch = Result<Vec<([u8; 32], Checks)>, ()>;
+pub(super) type CheckBatch = Result<Vec<([u8; 32], Checks)>, ()>;
 
 pub(super) enum Prepared {
     Answer(Value),

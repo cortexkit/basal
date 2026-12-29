@@ -237,6 +237,15 @@ pub(crate) struct RestoreEvidenceFixture(Held);
 
 impl RestoreEvidenceFixture {
     pub(crate) fn new(run: Option<&str>, flows: &[&str], bounded_read: BoundedRead) -> Self {
+        Self::with_setup(run, flows, bounded_read, |_| {})
+    }
+
+    pub(crate) fn with_setup(
+        run: Option<&str>,
+        flows: &[&str],
+        bounded_read: BoundedRead,
+        setup: impl FnOnce(&Module),
+    ) -> Self {
         let fixture = Fixture::new();
         for id in flows {
             let installed = fixture
@@ -261,6 +270,39 @@ impl RestoreEvidenceFixture {
                 .approve(id, 1, &installed.code_hash, "operator")
                 .unwrap();
         }
+        setup(&fixture.module);
+        Self::stage(run, fixture, bounded_read)
+    }
+
+    pub(crate) fn with_catalog_pin(run: &str, bounded_read: BoundedRead) -> Self {
+        let fixture = Fixture::new();
+        echo_kind(&fixture.catalog, OpKind::Query);
+        let package = query_version(&fixture, 1);
+        seed(&fixture, "copied-pin", std::slice::from_ref(&package));
+        fixture
+            .module
+            .rt
+            .store()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,owner,package,approved_version,created_at)
+                 VALUES('catalog-template',?1,?2,1,1)",
+                    rusqlite::params![AGENT, ID],
+                )?;
+                tx.execute(
+                    "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at)
+                 VALUES('catalog-template','{}','[]',?1)",
+                    [i64::MAX],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let held = Self::stage(Some(run), fixture, bounded_read);
+        held.0.confirm(&package);
+        held
+    }
+
+    fn stage(run: Option<&str>, fixture: Fixture, bounded_read: BoundedRead) -> Self {
         let (catalog, mut transport, dir) = Held::stop_fixture(fixture);
         Arc::get_mut(&mut transport).unwrap().bounded_read = Some(bounded_read);
         if let Some(run) = run {
