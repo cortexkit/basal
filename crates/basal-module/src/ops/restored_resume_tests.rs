@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use basal_core::restore_at_rest::{self, FinishDecision, HomeWaitRefresh, Inputs};
 use basal_core::test_support::assert_not_in_store_write;
@@ -13,9 +13,11 @@ use base64::Engine as _;
 use super::*;
 
 mod handlers;
+mod vectors;
 
 const FLOW: &str = "saved-report";
 const PROVIDER: &str = "approvals";
+const KEY_DEADLINE: i64 = 2_000_000;
 
 type DuringSend = Box<dyn FnOnce(&Value) + Send>;
 
@@ -26,6 +28,7 @@ struct Provider {
     offline: AtomicBool,
     untracked: AtomicBool,
     locked: AtomicBool,
+    catalog_reads: AtomicUsize,
     sends: Mutex<Vec<Value>>,
     prepared: Mutex<Vec<Value>>,
     replies: Mutex<VecDeque<Result<String, WireError>>>,
@@ -42,6 +45,7 @@ impl Consent for Provider {
 
     fn install_catalog(&self) -> Result<(String, Vec<Value>), ConsentError> {
         assert_not_in_store_write();
+        self.catalog_reads.fetch_add(1, Ordering::SeqCst);
         if self.offline.load(Ordering::SeqCst) {
             return Err(ConsentError::Unavailable("Approvals is offline".into()));
         }
@@ -89,7 +93,7 @@ impl Consent for Provider {
             carried: CarriedApproval::Statement {
                 statement_b64url: URL_SAFE_NO_PAD.encode(statement.to_string()),
             },
-            expires_at_ms: 2_000_000,
+            expires_at_ms: KEY_DEADLINE,
             requires_entry_card: !untracked,
             requires_fleet_statement_card: false,
             fleet_key: None,
