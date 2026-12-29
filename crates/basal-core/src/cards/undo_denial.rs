@@ -36,7 +36,13 @@ pub(crate) fn retire_denied_send(
     attempt: &FilingAttempt,
     now: i64,
 ) -> Result<bool> {
-    Ok(attempt.kind == InstallKind::Flow && retire_denied_card(tx, &attempt.card, now)?)
+    match attempt.kind {
+        InstallKind::Flow => retire_denied_card(tx, &attempt.card, now),
+        InstallKind::CatalogCopy => {
+            crate::catalog_copy_cards::rotate_denied_attempt(tx, &attempt.card, now)
+        }
+        InstallKind::Package => Ok(false),
+    }
 }
 
 /// A denial alone never authorizes a vault call. Preserve a potentially sent

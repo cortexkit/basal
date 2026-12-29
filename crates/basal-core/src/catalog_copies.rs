@@ -22,7 +22,7 @@ use crate::{
     CoreError, Runtime, agent_move, agent_retirement as identity, catalog_consumer,
     catalog_copy_cards, catalog_templates, catalog_use,
     manifest::Manifest,
-    restore_at_rest::{catalog::Marker, home_wait},
+    restore_at_rest::{catalog::Marker, home_wait, undo::denial},
     schedule::SchedulerConfig,
 };
 
@@ -339,6 +339,7 @@ pub(crate) fn resume_copy_schedules(
             || identity::for_agent(tx, &agent)?.is_some()
             || crate::persona_off::instance_is_off(tx, &flow)?
             || crate::grant_loss::has_polling(tx, &flow)?
+            || serving_denied(tx, &flow, None)?
         {
             continue;
         }
@@ -862,7 +863,7 @@ fn reserve_without_ensure(
     origin: &str,
     now: i64,
 ) -> crate::Result<bool> {
-    if copy_unavailable(tx, &copy.agent)? {
+    if copy_unavailable(tx, &copy.agent)? || serving_denied(tx, &copy.flow, None)? {
         return Ok(false);
     }
     let ensure_generation = tx
@@ -1119,11 +1120,15 @@ pub(crate) fn replace_first_use(
             "UPDATE catalog_copies SET first_use_code=NULL
          WHERE package=?1 AND intent='on'
          AND detach_generation IS NULL AND detach_deferred IS NULL AND removed_by IS NULL
-         AND NOT {waiting}
+          AND NOT {waiting} AND NOT {denied}
          AND (first_use_code IS NOT NULL OR EXISTS (SELECT 1 FROM catalog_copy_cards a
              WHERE a.flow_id=catalog_copies.flow_id AND a.state='pending' AND a.origin<>'update'
                AND a.version<>?2))
-         RETURNING flow_id,agent_id,intent_seq"
+          RETURNING flow_id,agent_id,intent_seq",
+            denied = denial::denied!(
+                "catalog_copies.serving_install_id",
+                "catalog_copies.version"
+            ),
         ))?
         .query_map(params![package, target.version], |row| {
             Ok(WantedCopy {
@@ -1212,12 +1217,15 @@ fn reconcile_copy_version_for(
     else {
         return Ok(false);
     };
-    if copy_unavailable(tx, &agent)? {
+    if copy_unavailable(tx, &agent)? || serving_denied(tx, flow, None)? {
         return Ok(false);
     }
     let Some(target) = Installed::read(tx, &package)? else {
         return Ok(false);
     };
+    if serving_denied(tx, flow, Some(target.version))? {
+        return Ok(false);
+    }
     let target_manifest = Manifest::parse_stored(&target.manifest)
         .map_err(|error| CoreError::Corrupt(error.to_string()))?;
     let template = crate::catalog_templates::has_history(tx, &package)?
@@ -1383,6 +1391,16 @@ fn serve_catalog_install(
     )
 }
 
+fn serving_denied(conn: &Connection, flow: &str, version: Option<u32>) -> crate::Result<bool> {
+    Ok(conn
+        .prepare_cached(concat!(
+            "SELECT EXISTS(SELECT 1 FROM catalog_copies c WHERE c.flow_id=?1 AND ",
+            denial::denied!("c.serving_install_id", "COALESCE(?2,c.version)"),
+            ")"
+        ))?
+        .query_row(params![flow, version], |r| r.get(0))?)
+}
+
 fn record_intent(
     tx: &Transaction<'_>,
     id: &str,
@@ -1535,7 +1553,14 @@ fn ensure_copy(
         && pin
             .zip(active)
             .is_some_and(|(pin, active)| pin.unchecked_history(active));
-    let active_version = active_version.filter(|_| !replacing_unchecked);
+    let denied = serving_denied(tx, id, None)?
+        || match &installed {
+            Some(target) if active_version.is_none() || replacing_unchecked => {
+                serving_denied(tx, id, Some(target.version))?
+            }
+            _ => false,
+        };
+    let active_version = active_version.filter(|_| !replacing_unchecked && !denied);
     let target_manifest = installed
         .as_ref()
         .map(|target| {
@@ -1571,6 +1596,9 @@ fn ensure_copy(
         } else {
             refused("package_has_params")
         });
+    }
+    if require_covered && denied {
+        return Err(refused("version_not_approved"));
     }
     let mut changed = !intent.on;
     let mut reply = match (installed, active_version) {
@@ -1615,10 +1643,13 @@ fn ensure_copy(
                     target.version,
                     &target.hash,
                 )?;
+                let covered = covered.filter(|_| !denied);
                 if covered.is_none() {
                     let update_code = intent
                         .update_refusal
-                        .filter(|(version, _)| replacing_unchecked && *version == target.version)
+                        .filter(|(version, _)| {
+                            (replacing_unchecked || denied) && *version == target.version
+                        })
                         .map(|(_, code)| code);
                     if let Some(code) = update_code.or(intent.first_use_code.filter(|_| intent.on))
                     {
@@ -1634,7 +1665,15 @@ fn ensure_copy(
                 covered
             };
             check_instance_id(tx, id, package, agent)?;
-            if replacing_unchecked {
+            if denied {
+                let manifest = target_manifest.expect("an installed target has a manifest");
+                catalog_copy_cards::prepare_params(tx, id, manifest, now)?;
+                record_intent(tx, id, package, agent, seq)?;
+                tx.execute("UPDATE catalog_copies SET removed_by=NULL WHERE flow_id=?1 AND removed_by='catalog'", [id])?;
+                let card =
+                    reserve_update_for_ensure(tx, id, agent, &target, seq, Some(generation), now)?;
+                json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
+            } else if replacing_unchecked {
                 let manifest = covered
                     .as_ref()
                     .or(target_manifest.as_ref())
@@ -1653,7 +1692,7 @@ fn ensure_copy(
                     json!({"flow_id":id,"generation":generation,"state":"ensured","version":target.version,
                         "approval":{"kind":"catalog_install"}})
                 } else {
-                    let card = reserve_update_for_ensure(tx, id, agent, &target, seq, now)?;
+                    let card = reserve_update_for_ensure(tx, id, agent, &target, seq, None, now)?;
                     json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
                 }
             } else {
@@ -1713,6 +1752,7 @@ fn reserve_update_for_ensure(
     agent: &str,
     target: &Installed,
     seq: i64,
+    regrant_generation: Option<i64>,
     now: i64,
 ) -> crate::Result<String> {
     if let Some(card) = catalog_copy_cards::current_update(tx, id)? {
@@ -1733,7 +1773,7 @@ fn reserve_update_for_ensure(
             hash: &target.hash,
             intent_seq: seq,
             origin: "update",
-            ensure_generation: None,
+            ensure_generation: regrant_generation,
             now,
         },
     )
@@ -1756,7 +1796,9 @@ fn reserve_card(
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
         )
         .optional()?;
-    if let Some((card, true)) = last {
+    if let Some((card, true)) = last
+        && !catalog_copy_cards::retire_denied_attempt(tx, &card, now)?
+    {
         tx.execute("UPDATE catalog_copy_cards SET ensure_generation=?2 WHERE card_id=?1 AND origin='ensure' AND ensure_generation IS NULL", params![card, generation])?;
         return Ok(card);
     }

@@ -10,7 +10,7 @@ use crate::catalog_consumer::StoredGrants;
 use crate::grant_growth::Growth;
 use crate::grant_loss::CopyReconciliation;
 use crate::restore_at_rest::home_wait;
-use crate::restore_at_rest::undo::{ended_attempts, tracking};
+use crate::restore_at_rest::undo::{denial, ended_attempts, tracking};
 use crate::{CoreError, Result, Runtime, agent_retirement as identity, catalog_use};
 
 pub(crate) struct Reservation<'a> {
@@ -38,7 +38,7 @@ pub(crate) fn reserve(tx: &Transaction<'_>, r: Reservation<'_>) -> Result<String
     tx.execute(
         "INSERT INTO catalog_copy_cards (flow_id,version,attempt,card_id,origin,code_hash,install_id,intent_seq,state,author,created_at,ensure_generation)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,?10,?11)",
-         params![r.flow_id,r.version,attempt,card,r.origin,r.hash.as_slice(),cards::mint_install_id(tx)?,r.intent_seq,r.agent,r.now,r.ensure_generation],
+         params![r.flow_id,r.version,attempt,card,r.origin,r.hash.as_slice(),cards::mint_proven_install_id(tx)?,r.intent_seq,r.agent,r.now,r.ensure_generation],
     )?;
     if r.origin != "update" {
         enqueue_copy_changed(tx, r.flow_id, CopyState::Pending(&card), r.now)?;
@@ -58,10 +58,21 @@ const CURRENT: &str = "FROM catalog_copy_cards a JOIN catalog_copies c USING(flo
 const AVAILABLE: &str = "AND NOT EXISTS (SELECT 1 FROM agent_move_holds h WHERE h.agent_id=c.agent_id AND h.kind IN ('frozen','moved','archived'))";
 const FROZEN: &str =
     "AND EXISTS (SELECT 1 FROM agent_move_holds h WHERE h.agent_id=c.agent_id AND h.kind='frozen')";
+// Only an explicit ensure reserves an update with an ensure generation. A
+// pending automatic update does not carry consent across a serving denial.
+const SERVING_ALLOWED: &str = concat!(
+    "AND (NOT ",
+    denial::denied!("c.serving_install_id", "c.version"),
+    " OR (a.origin='update' AND a.ensure_generation IS NOT NULL))"
+);
+const ATTEMPT_DENIED: &str = denial::denied!("a.install_id", "a.version");
 
 pub(crate) fn current(conn: &Connection, card: &str) -> Result<bool> {
     Ok(conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 {CURRENT} {AVAILABLE} AND a.card_id=?1)"),
+        &format!(
+            "SELECT EXISTS(SELECT 1 {CURRENT} {AVAILABLE} {SERVING_ALLOWED}
+                   AND NOT {ATTEMPT_DENIED} AND a.card_id=?1)"
+        ),
         [card],
         |r| r.get(0),
     )?)
@@ -71,7 +82,8 @@ pub(crate) fn may_file(conn: &Connection, card: &str) -> Result<bool> {
     let waiting = home_wait::contains_sql("c.agent_id");
     Ok(conn.query_row(
         &format!(
-            "SELECT EXISTS(SELECT 1 {CURRENT} {AVAILABLE} AND a.card_id=?1 AND NOT {waiting})"
+            "SELECT EXISTS(SELECT 1 {CURRENT} {AVAILABLE} {SERVING_ALLOWED}
+                  AND NOT {ATTEMPT_DENIED} AND a.card_id=?1 AND NOT {waiting})"
         ),
         [card],
         |r| r.get(0),
@@ -82,7 +94,8 @@ pub(crate) fn current_update(conn: &Connection, flow: &str) -> Result<Option<Str
     Ok(conn
         .query_row(
             &format!(
-                "SELECT a.card_id {CURRENT} {AVAILABLE} AND a.flow_id=?1 AND a.origin='update'"
+                "SELECT a.card_id {CURRENT} {AVAILABLE} {SERVING_ALLOWED}
+                  AND NOT {ATTEMPT_DENIED} AND a.flow_id=?1 AND a.origin='update'"
             ),
             [flow],
             |r| r.get(0),
@@ -96,7 +109,8 @@ impl Runtime {
         self.store().read(|conn| {
             let versions = conn
                 .query_row(
-                    &format!("SELECT c.package,c.version,a.version {CURRENT} {AVAILABLE} AND a.card_id=?1 AND a.origin='update'"),
+                    &format!("SELECT c.package,c.version,a.version {CURRENT} {AVAILABLE} {SERVING_ALLOWED}
+                       AND NOT {ATTEMPT_DENIED} AND a.card_id=?1 AND a.origin='update'"),
                     [card_id],
                     |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -116,7 +130,8 @@ impl Runtime {
     pub fn catalog_cards_to_file(&self) -> Result<Vec<(String, u32, String)>> {
         self.store().read(|conn| {
             let waiting = home_wait::contains_sql("c.agent_id");
-            Ok(conn.prepare(&format!("SELECT a.flow_id,a.version,a.card_id {CURRENT} {AVAILABLE}
+            Ok(conn.prepare(&format!("SELECT a.flow_id,a.version,a.card_id {CURRENT} {AVAILABLE} {SERVING_ALLOWED}
+                AND NOT {ATTEMPT_DENIED}
                 AND (a.request IS NOT NULL OR a.statements_requested=0)
                 AND a.send_result IS NOT 'filed' AND NOT {waiting}
                 AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
@@ -176,7 +191,9 @@ impl Runtime {
     /// Claim vault preparation in a committed write before the first request.
     pub fn mark_catalog_statements_requested(&self, attempt: &FilingAttempt) -> Result<bool> {
         self.store().write(|tx| {
-            if !may_file(tx, &attempt.card.card_id)? {
+            if rotate_denied_attempt(tx, &attempt.card, self.config().clock.now_ms())?
+                || !may_file(tx, &attempt.card.card_id)?
+            {
                 return Ok(false);
             }
             Ok(tx.execute(
@@ -296,7 +313,7 @@ fn cleanup(tx: &Transaction<'_>, card: &CardRecord, now: i64, late_approval: boo
         [&card.card_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if had_statements {
+    if had_statements && !denial::is_denied(tx, &id, card.version)? {
         crate::secret_revocation::enqueue_catalog_attempt(
             tx,
             &card.flow_id,
@@ -310,6 +327,20 @@ fn cleanup(tx: &Transaction<'_>, card: &CardRecord, now: i64, late_approval: boo
 }
 
 pub(crate) fn finish(
+    tx: &Transaction<'_>,
+    card: &CardRecord,
+    state: &str,
+    error: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    if retire_denied_card(tx, card, now)? {
+        return Ok(());
+    }
+    close(tx, card, state, error, now)?;
+    cleanup(tx, card, now, false)
+}
+
+fn close(
     tx: &Transaction<'_>,
     card: &CardRecord,
     state: &str,
@@ -334,7 +365,61 @@ pub(crate) fn finish(
         answer_error=?4,answer_error_at=CASE WHEN ?4 IS NOT NULL THEN ?3 END WHERE card_id=?1",
         params![card.card_id, state, now, error],
     )?;
-    cleanup(tx, card, now, false)
+    Ok(())
+}
+
+pub(crate) fn retire_denied_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<bool> {
+    match cards::catalog_card(tx, id)? {
+        Some(card) => retire_denied_card(tx, &card, now),
+        None => Ok(false),
+    }
+}
+
+fn denied_card(conn: &Connection, card: &CardRecord) -> Result<bool> {
+    match &card.install_id {
+        Some(id) => Ok(denial::is_denied(conn, id, card.version)?),
+        None => Ok(false),
+    }
+}
+
+fn retire_denied_card(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<bool> {
+    if !denied_card(tx, card)? {
+        return Ok(false);
+    }
+    if crate::agent_move::hold(tx, &card.author)?.is_some()
+        || !tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM catalog_copy_cards WHERE card_id=?1 AND install_id=?2
+             AND state='pending')",
+            )?
+            .query_row(params![card.card_id, card.install_id], |r| {
+                r.get::<_, bool>(0)
+            })?
+    {
+        return Ok(true);
+    }
+    // Keep the exact binding for a late answer. Withdrawing the denied card
+    // does not prove that the vault issued a grant for its installation.
+    close(tx, card, "withdrawn", None, now)?;
+    Ok(true)
+}
+
+pub(crate) fn rotate_denied_attempt(
+    tx: &Transaction<'_>,
+    card: &CardRecord,
+    now: i64,
+) -> Result<bool> {
+    if !denied_card(tx, card)? {
+        return Ok(false);
+    }
+    if let Some(current) = cards::catalog_card(tx, &card.card_id)?
+        && current.state == CardState::Pending
+        && current.install_id == card.install_id
+        && crate::agent_move::hold(tx, &card.author)?.is_none()
+    {
+        finish_and_renew(tx, &current, "withdrawn", now)?;
+    }
+    Ok(true)
 }
 
 /// End a pending catalog attempt in the same commit that changes its target
@@ -343,6 +428,9 @@ pub fn supersede_catalog_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Re
     if let Some(card) = cards::catalog_card(tx, id)?
         && card.state == CardState::Pending
     {
+        if retire_denied_card(tx, &card, now)? {
+            return Ok(());
+        }
         // A vault request in flight can already have issued statements even
         // when the filer has not had a chance to persist the response.
         tx.execute(
@@ -398,6 +486,9 @@ pub(crate) fn expire_retained(
     let Some(card) = cards::catalog_card(tx, &id)? else {
         return Ok(false);
     };
+    if rotate_denied_attempt(tx, &card, now)? {
+        return Ok(true);
+    }
     match card.state {
         CardState::Pending if card.waiting_on_keys() => {}
         CardState::Pending => lapse(tx, &card, now)?,
@@ -418,14 +509,14 @@ pub(crate) fn expire_retained(
 /// result finds the attempt ended and is revoked.
 pub(crate) fn recover(tx: &Transaction<'_>, only_agent: Option<&str>, now: i64) -> Result<()> {
     let ids = tx
-        .prepare(
+        .prepare(&format!(
             "SELECT a.card_id FROM catalog_copy_cards a
-        WHERE a.state='pending' AND a.statements_requested=1 AND a.request IS NULL
-          AND (?1 IS NULL OR a.author=?1)
-          AND NOT EXISTS(SELECT 1 FROM catalog_copies c JOIN catalog_installs i USING(package)
-              WHERE c.flow_id=a.flow_id AND i.installed=1 AND i.revoked_at IS NULL
-                AND i.awaiting_local_check=1)",
-        )?
+         WHERE a.state='pending' AND (?1 IS NULL OR a.author=?1)
+           AND ({ATTEMPT_DENIED} OR (a.statements_requested=1 AND a.request IS NULL
+             AND NOT EXISTS(SELECT 1 FROM catalog_copies c JOIN catalog_installs i USING(package)
+                 WHERE c.flow_id=a.flow_id AND i.installed=1 AND i.revoked_at IS NULL
+                   AND i.awaiting_local_check=1)))",
+        ))?
         .query_map([only_agent], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
@@ -440,6 +531,9 @@ pub(crate) fn recover(tx: &Transaction<'_>, only_agent: Option<&str>, now: i64) 
 fn replace_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
     let card = cards::catalog_card(tx, id)?
         .ok_or_else(|| CoreError::Corrupt("catalog recovery card missing".into()))?;
+    if rotate_denied_attempt(tx, &card, now)? {
+        return Ok(());
+    }
     tx.execute(
         "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
         [id],
@@ -452,6 +546,9 @@ fn replace_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
 /// expire after a day, and the card ends with them. The person hasn't decided
 /// anything by then, so ask again.
 fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
+    if rotate_denied_attempt(tx, card, now)? {
+        return Ok(());
+    }
     let had_statements: bool = tx.query_row(
         "SELECT had_statements FROM catalog_copy_cards WHERE card_id=?1",
         [&card.card_id],
@@ -481,7 +578,13 @@ fn finish_and_renew(tx: &Transaction<'_>, card: &CardRecord, state: &str, now: i
             ))
         },
     )?;
-    let renew = current(tx, &card.card_id)?
+    let serving_denied = denial::denied!("c.serving_install_id", "c.version");
+    let may_renew: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 {CURRENT} {AVAILABLE} AND NOT {serving_denied} AND a.card_id=?1)"),
+        [&card.card_id],
+        |r| r.get(0),
+    )?;
+    let renew = may_renew
         && identity::for_agent(tx, &card.author)?.is_none()
         && !home_wait::contains(tx, &card.author)?;
     finish(tx, card, state, None, now)?;
@@ -518,10 +621,13 @@ fn matched(
 ) -> Result<Option<CardRecord>> {
     let binding: Option<String> = conn
         .query_row(
-            "SELECT binding FROM catalog_copy_cards
+            &format!(
+                "SELECT binding FROM catalog_copy_cards a
         WHERE card_id=?1 AND provider=?2 AND binding IS NOT NULL AND
             (sending=1 OR send_result IN ('filed','unknown')) AND
-            (request_id=?3 OR (send_result IS NOT 'filed' AND (?4 IS NULL OR dedup_key=?4)))",
+             (request_id=?3 OR CASE WHEN {ATTEMPT_DENIED} THEN request_id IS NULL AND dedup_key=?4
+                 ELSE send_result IS NOT 'filed' AND (?4 IS NULL OR dedup_key=?4) END)"
+            ),
             params![id, provider, answer.elicitation_id, answer.dedup_key],
             |r| r.get(0),
         )
@@ -547,12 +653,22 @@ impl Runtime {
         elicitation_id: &str,
     ) -> Result<bool> {
         self.store().read(|c| {
-            if tracking::binding(c)?.is_some() {
-                return ended_attempts::may_need_cleanup(c, provider, elicitation_id);
+            if ended_attempts::may_need_cleanup(c, provider, elicitation_id)? {
+                return Ok(true);
             }
-            Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM catalog_copy_cards
+            let pending = c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM catalog_copy_cards a
+             JOIN local_install_ids l USING(install_id) WHERE a.provider=?1 AND a.had_statements=1
+               AND (a.request_id=?2 OR (a.request_id IS NULL AND a.send_result IS 'unknown')
+                    OR (a.request_id IS NULL AND a.sending=1))
+               AND a.state='pending' AND {ATTEMPT_DENIED})"),
+                params![provider, elicitation_id], |r| r.get::<_, bool>(0))?;
+            if tracking::binding(c)?.is_some() {
+                return Ok(pending);
+            }
+            Ok(pending || c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM catalog_copy_cards a
             WHERE provider=?1 AND request_id=?2 AND had_statements=1 AND state NOT IN ('pending','approved')
-            AND disposition IS NOT 'late_approval')", params![provider, elicitation_id], |r| r.get(0))?)
+             AND disposition IS NOT 'late_approval' AND NOT {ATTEMPT_DENIED})"),
+                params![provider, elicitation_id], |r| r.get::<_, bool>(0))?)
         })
     }
 
@@ -569,9 +685,14 @@ impl Runtime {
             "card:{}:v{}:{hash}:a{}",
             answer.subject, answer.version, answer.attempt
         );
-        let Some(card) = self
-            .store()
-            .read(|conn| matched(conn, provider, &id, answer))?
+        let Some((card, denied)) = self.store().read(|conn| {
+            matched(conn, provider, &id, answer)?
+                .map(|card| {
+                    let denied = denied_card(conn, &card)?;
+                    Ok((card, denied))
+                })
+                .transpose()
+        })?
         else {
             if answer.kind == InstallKind::CatalogCopy {
                 return self.handle_ended_install_answer(
@@ -586,13 +707,14 @@ impl Runtime {
         if card.state == CardState::Approved {
             return Ok(true);
         }
-        if !phase.applies_to(&card) {
+        if !denied && !phase.applies_to(&card) {
             return Ok(true);
         }
         let approval = answer.choice == InstallChoice::Approved && phase.decline_reason().is_none();
         // A waiting copy cannot have a new approval card. Do not query another
         // module about an inconsistent answer and hold up the provider's page.
         if approval
+            && !denied
             && card.state == CardState::Pending
             && self
                 .store()
@@ -600,7 +722,8 @@ impl Runtime {
         {
             return Ok(true);
         }
-        let gate_keys = self.gate_fleet_keys(phase, InstallKind::CatalogCopy, &card, answer)?;
+        let gate_keys =
+            !denied && self.gate_fleet_keys(phase, InstallKind::CatalogCopy, &card, answer)?;
         let now = self.config().clock.now_ms();
         let apply = |tx: &Transaction<'_>, refusal: Option<&str>| {
             if ended_attempts::answer(tx, provider, answer, phase, now)?.0 {
@@ -610,6 +733,10 @@ impl Runtime {
                 return Ok(());
             };
             if card.state == CardState::Approved {
+                return Ok(());
+            }
+            if rotate_denied_attempt(tx, &card, now)? {
+                ended_attempts::answer(tx, provider, answer, phase, now)?;
                 return Ok(());
             }
             if !phase.applies_to(&card) {
@@ -746,7 +873,7 @@ impl Runtime {
                 InstallChoice::Expired => lapse(tx, &card, now),
             }
         };
-        if approval && card.state == CardState::Pending {
+        if approval && !denied && card.state == CardState::Pending {
             let seen = identity::before_read(self, &card.author)?;
             if self
                 .store()
@@ -872,7 +999,7 @@ fn target(tx: &Transaction<'_>, card: &CardRecord, residence: &str) -> Result<Op
             &format!(
                 "SELECT c.package,a.origin,c.version,i.manifest,a.created_at,
              a.install_id,a.had_statements
-             {CURRENT} {residence} AND a.card_id=?1"
+              {CURRENT} {residence} {SERVING_ALLOWED} AND NOT {ATTEMPT_DENIED} AND a.card_id=?1"
             ),
             [&card.card_id],
             |r| {
@@ -1024,6 +1151,11 @@ pub(crate) fn serve(
         params: values,
     } = prepared;
     let version = manifest.version;
+    if denial::is_denied(tx, copy.install_id, version)? {
+        return Err(CoreError::Invalid(
+            "cannot serve a denied Catalog installation".into(),
+        ));
+    }
     let prior_grant = tx.query_row(
         "SELECT version,serving_install_id FROM catalog_copies WHERE flow_id=?1 AND serving_had_statements=1",
         [copy.flow],
@@ -1080,6 +1212,7 @@ pub(crate) fn serve(
     enqueue_copy_changed(tx, copy.flow, CopyState::Ensured(version), now)?;
     if let Some((version, id)) = prior_grant
         && id != copy.install_id
+        && !denial::is_denied(tx, &id, version)?
     {
         crate::secret_revocation::retire_catalog_install(tx, copy.flow, &id, version, now)?;
     }

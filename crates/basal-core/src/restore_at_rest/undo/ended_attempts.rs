@@ -95,19 +95,22 @@ fn retain_ordinary(
 }
 
 pub(crate) fn retain_catalog(tx: &Transaction<'_>, card_id: &str) -> Result<()> {
-    if tracking::binding(tx)?.is_none() {
-        return Ok(());
-    }
+    let tracking = tracking::binding(tx)?.is_some();
     retain(
         tx,
-        "SELECT c.provider,c.request_id,c.dedup_key,c.attempt,c.flow_id,c.version,c.install_id,
+        concat!(
+            "SELECT c.provider,c.request_id,c.dedup_key,c.attempt,c.flow_id,c.version,c.install_id,
                 c.code_hash,c.binding,NULL,c.card_id,c.disposition,
                 json_type(c.request,'$.require_presence') IS 'true'
          FROM catalog_copy_cards c JOIN local_install_ids l ON l.install_id=c.install_id
          WHERE c.card_id=?1 AND c.state='pending' AND c.had_statements=1
            AND c.provider IS NOT NULL AND c.dedup_key IS NOT NULL AND c.binding IS NOT NULL
-           AND (c.sending=1 OR c.send_result IN ('filed','unknown'))",
-        [card_id],
+            AND (c.sending=1 OR c.send_result IN ('filed','unknown'))
+            AND (?2 OR ",
+            denial::denied!("c.install_id", "c.version"),
+            ")"
+        ),
+        params![card_id, tracking],
         true,
     )
     .map(|_| ())
@@ -239,10 +242,7 @@ fn matched(conn: &Connection, provider: &str, answer: &InstallAnswer) -> Result<
         if answer.kind == InstallKind::CatalogCopy && !identity.catalog {
             continue;
         }
-        if !tracking
-            && (identity.catalog
-                || !denial::is_denied(conn, &identity.install_id, identity.version)?)
-        {
+        if !tracking && !denial::is_denied(conn, &identity.install_id, identity.version)? {
             continue;
         }
         let digest: [u8; 32] = row.get(3)?;
@@ -284,10 +284,10 @@ pub(crate) fn may_need_cleanup(conn: &Connection, provider: &str, id: &str) -> R
     Ok(conn.prepare_cached(concat!(
         "SELECT EXISTS(SELECT 1 FROM undo_ended_attempts e JOIN local_install_ids l USING(install_id)
                        WHERE e.provider=?1 AND e.request_id=?2 AND e.consumed=0 AND
-                        (?3 OR (e.catalog=0 AND ", denial::denied!("e.install_id", "e.version"), ")))
+                         (?3 OR ", denial::denied!("e.install_id", "e.version"), "))
              OR EXISTS(SELECT 1 FROM undo_ended_attempts e JOIN local_install_ids l USING(install_id)
                         WHERE e.provider=?1 AND e.request_id IS NULL AND e.consumed=0 AND
-                         (?3 OR (e.catalog=0 AND ", denial::denied!("e.install_id", "e.version"), ")))"
+                          (?3 OR ", denial::denied!("e.install_id", "e.version"), "))"
     ))?.query_row(params![provider, id, tracking], |r| r.get(0))?)
 }
 
@@ -339,8 +339,7 @@ pub(crate) fn answer(
 pub(crate) fn note_receipt(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str) -> Result<()> {
     if attempt.kind == InstallKind::Package
         || (tracking::binding(tx)?.is_none()
-            && (attempt.kind != InstallKind::Flow
-                || !denial::is_denied(tx, &attempt.install_id, attempt.card.version)?))
+            && !denial::is_denied(tx, &attempt.install_id, attempt.card.version)?)
     {
         return Ok(());
     }

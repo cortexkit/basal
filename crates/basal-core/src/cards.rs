@@ -1141,12 +1141,22 @@ impl Runtime {
             if kind == InstallKind::Flow {
                 retire_denied_flow_card(tx, id, version, now)?;
             }
-            let current = match filing_at(tx, kind, id, version, now) {
+            let mut current = match filing_at(tx, kind, id, version, now) {
                 Ok(current) => current,
                 Err(InstallError::Store(error)) => return Err(error),
                 Err(error) => return Ok(Err(error)),
             };
             if kind == InstallKind::CatalogCopy {
+                if matches!(current, Filing::Idle)
+                    && let Some(card) = card_for(tx, kind, id, version)?
+                    && card.state == CardState::Pending
+                    && crate::catalog_copy_cards::rotate_denied_attempt(tx, &card, now)?
+                {
+                    current = match card_for(tx, kind, id, version)? {
+                        Some(card) => crate::catalog_copy_cards::filing(tx, card)?,
+                        None => Filing::Idle,
+                    };
+                }
                 if let Filing::Send(attempt) = &current
                     && attempt.request.is_none()
                 {
