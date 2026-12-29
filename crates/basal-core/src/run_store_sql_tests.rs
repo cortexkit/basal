@@ -574,11 +574,11 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
     let rows = schema.len();
     schema.retain(|row| {
         !matches!(&row[1], rusqlite::types::Value::Text(name)
-            if matches!(name.as_str(), "restored_programs" | "local_install_ids" |
+            if matches!(name.as_str(), "restored_programs" | "local_install_ids" | "local_install_ids_restored" |
                 "checked_catalog_installs" | "catalog_installs_waiting" | "restored_customs" |
                 "restored_customs_ordinary_pin" | "restored_customs_immutable_pin"))
     });
-    assert_eq!(schema.len() + 7, rows);
+    assert_eq!(schema.len() + 8, rows);
     expect_checked_catalog_installs(&mut before);
     let catalog_schema = before
         .get_mut("sqlite_schema")

@@ -112,11 +112,14 @@ fn restored_archive_detaches_keyed_copy_without_revoking_copied_id() {
 fn restored_archive_proof_lookup_error_rolls_back_keyed_detach() {
     let (source, _) = archived_removal();
     let store = finish_and_reopen(stage(source.rt.store()));
-    // Opening the store must not recreate a table from a recorded migration.
+    let path = store
+        .read(|conn| Ok(conn.path().unwrap().to_owned()))
+        .unwrap();
+    // Damage after open must roll back the detach. The next open must
+    // refuse this layout before it could try the same operation again.
     store
         .write(|tx| Ok(tx.execute_batch("DROP TABLE local_install_ids")?))
         .unwrap();
-    let store = reopen_store(store);
     let tables = ["flows", "catalog_copies", "agent_move_holds", "outbox"];
     let before = store.read(|conn| Ok(rows(conn, &tables))).unwrap();
     let error = reopen_archive(&store).unwrap_err();
@@ -124,6 +127,15 @@ fn restored_archive_proof_lookup_error_rolls_back_keyed_detach() {
         matches!(error, CoreError::Store(message) if message.contains("no such table: local_install_ids"))
     );
     assert_eq!(store.read(|conn| Ok(rows(conn, &tables))).unwrap(), before);
+    drop(store);
+    assert!(matches!(
+        Store::open_serving(&path, Durability::throwaway()),
+        Err(CoreError::Corrupt(message)) if message.contains("Undo layout for local_install_ids")
+    ));
+    let conn =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert!(!crate::store::has_table(&conn, "local_install_ids").unwrap());
 }
 
 fn pending_update(rt: &Runtime, version: u32) -> (String, String) {

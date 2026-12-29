@@ -2554,7 +2554,7 @@ mod startup_tests {
                 "INSERT INTO classify_costs(kind,run_id,position,created_at,reserved,charged,args)
                  VALUES('flow','old-run',0,1,1,1,'{\"kept\":true}');
                  INSERT INTO outbox(at,kind,flow_id,body) VALUES
-                    (1,'secret.revoke_flow_grants','old-flow','{\"version\":1,\"request\":{}}'),
+                    (1,'secret.revoke_flow_grants','old-flow','{\"version\":1,\"request\":{\"flow_install_id\":\"former-install\",\"flow_version\":1}}'),
                     (1,'secret.flow_install_status','old-flow','{}'),
                     (1,'flow.owner_notice','old-flow','{}'),
                     (1,'refusal_committed','old-flow','{}');
