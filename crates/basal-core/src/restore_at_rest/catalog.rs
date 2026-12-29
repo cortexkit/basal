@@ -94,8 +94,9 @@ impl Marker {
         Ok(marker)
     }
 
-    /// Catalog selection at release, not the current active generation.
-    pub(crate) fn load_released(tx: &Transaction<'_>) -> Result<Option<Self>> {
+    /// Binding alone suffices to retain new denials. A damaged selection must
+    /// not prevent revocations, but cannot authorize a confirmation either.
+    pub(crate) fn released_for_denials(tx: &Transaction<'_>) -> Result<Option<Self>> {
         let binding::Evidence::Released(release) = binding::load_binding(tx)? else {
             return Ok(None);
         };
@@ -103,6 +104,15 @@ impl Marker {
         if marker.run_id != release.run_id() {
             return Err(corrupt("marker belongs to a different restore run"));
         }
+        marker.validate_negative_sets()?;
+        Ok(Some(marker))
+    }
+
+    /// Catalog selection at release, not the current active generation.
+    pub(crate) fn load_released(tx: &Transaction<'_>) -> Result<Option<Self>> {
+        let Some(marker) = Self::released_for_denials(tx)? else {
+            return Ok(None);
+        };
         let (sequence, id) = committed(tx)?;
         let release_sequence = marker.release_sequence();
         let release_id = marker.selection.as_ref().map(|selection| &selection.id);
@@ -113,7 +123,6 @@ impl Marker {
         }
         // A later denial prevents use now, but does not invalidate the
         // historical record of which version was installed at release.
-        marker.validate_negative_sets()?;
         marker.validate_selection()?;
         Ok(Some(marker))
     }

@@ -6,7 +6,8 @@ use crate::{
 
 mod controls;
 
-const PACKAGE: &str = "shared-updates";
+const PACKAGE: &str = "shared--updates";
+const ITEM: &str = "@shared/updates";
 const WAITING: &str = "a-waiting";
 const INTENT: &str = "b-first-use";
 const OTHER: &str = "z-other";
@@ -14,7 +15,7 @@ const ARCHIVE: &str = "000000000000000000000000000000000000000000000000000000000
 
 fn root(version: u32) -> Root {
     Root {
-        item_id: "shared-catalog-entry".into(),
+        item_id: ITEM.into(),
         incarnation: "fixture".into(),
         catalog_semver: format!("{version}.0.0"),
         archive_sha256: ARCHIVE.into(),
@@ -100,6 +101,41 @@ fn replace(rt: &Runtime, version: u32, generation: &str) -> i64 {
     before.committed + 1
 }
 
+// Confirm the package before updating it so the replacement waits only for
+// proof that the Fonso that owns the automation lives on this computer.
+fn confirm_package(rt: &Runtime, version: u32) {
+    use crate::catalog_consumer::{confirmation::ConfirmationWrite, held::GenerationEvidence};
+
+    let position = rt.released_catalog_position().unwrap().unwrap();
+    assert!(position.awaiting_local_check());
+    let entry = root(version);
+    let reply = json!({
+        "generation":42,"ready":[],"locked":[{"name":ITEM,"incarnation":entry.incarnation}],
+        "active":{"generation_id":"backup","state":"active","consumers":["basal"],
+            "closure":[{"name":ITEM,"version":entry.catalog_semver,"kind":"flow",
+                "root":true,"incarnation":entry.incarnation,"archive_sha256":ARCHIVE,
+                "manifest_sha256":"verified-by-transport"}]}
+    });
+    let read = GenerationEvidence::decode(&reply);
+    assert!(
+        rt.record_released_catalog_denials(&position, &read)
+            .unwrap()
+    );
+    let [candidate] = rt
+        .catalog_confirmation_candidates(&position, &read)
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .ok()
+        .unwrap();
+    let prepared = rt.prepare_catalog_confirmation(candidate, entry).unwrap();
+    assert_eq!(
+        rt.commit_catalog_confirmation(prepared).unwrap(),
+        ConfirmationWrite::Confirmed
+    );
+    assert_eq!(rt.catalog_progress().unwrap(), *position.progress());
+}
+
 fn serving(rt: &Runtime, owner: &str) -> (u32, u32, String, Option<String>) {
     rt.store()
         .read(|conn| {
@@ -133,6 +169,7 @@ fn mixed_catalog_replacement_waits_for_home_but_commits_and_revokes() {
     let (f, rt) = fixture("refresh-mixed-catalog", 1, true);
     drop(rt);
     let rt = open_with_log(&f);
+    confirm_package(&rt, 1);
     rt.store()
         .write(|tx| {
             tx.execute(
@@ -218,7 +255,7 @@ fn mixed_catalog_replacement_waits_for_home_but_commits_and_revokes() {
             sequence,
             "replacement",
             &[RevokedPin {
-                item_id: "shared-catalog-entry",
+                item_id: ITEM,
                 catalog_semver: "1.0.0",
                 archive_sha256: ARCHIVE,
             }]
@@ -267,6 +304,7 @@ fn mixed_catalog_replacement_waits_for_home_but_commits_and_revokes() {
 #[test]
 fn catalog_catch_up_does_not_reopen_copied_work_on_same_version_reissue() {
     let (_f, rt) = fixture("refresh-copied-catalog", 2, true);
+    confirm_package(&rt, 2);
     let sequence = replace(&rt, 2, "same-version-reissue");
     rt.record_catalog_ack(sequence, "same-version-reissue")
         .unwrap();
@@ -301,11 +339,10 @@ fn retry_requires_a_local_reservation_even_without_a_saved_request() {
     use crate::{catalog_copy_cards, packages::catalog_copies};
 
     let (f, rt) = fixture("refresh-local-reservation", 1, true);
+    confirm_package(&rt, 1);
     rt.store()
         .write(|tx| {
-            // Model a checked package and a copied attempt that has no suppression
-            // mark. Neither fact proves that the request was made here.
-            tx.execute("UPDATE catalog_installs SET awaiting_local_check=0", [])?;
+            // A missing disposition does not prove the request was made here.
             tx.execute(
                 "UPDATE catalog_copy_cards SET state='withdrawn',disposition=NULL",
                 [],
@@ -366,6 +403,7 @@ fn retry_requires_a_local_reservation_even_without_a_saved_request() {
 #[test]
 fn catalog_catch_up_requires_both_home_confirmation_and_thaw() {
     let (_f, rt) = fixture("refresh-thaw-catalog", 1, false);
+    confirm_package(&rt, 1);
     let schedule = &rt.config().schedule;
     let now = rt.config().clock.now_ms();
     let freeze = |cut| {

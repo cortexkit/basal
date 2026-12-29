@@ -18,6 +18,7 @@ mod explicit_refusals;
 mod finish_local_check;
 mod finish_revocations;
 mod finish_withdrawals;
+mod local_confirmation;
 mod ordinary_denials;
 mod ready_updates;
 mod release_coverage;
