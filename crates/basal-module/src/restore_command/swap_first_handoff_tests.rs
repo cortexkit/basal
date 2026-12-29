@@ -12,6 +12,9 @@ use super::super::super::undo_impl::{
 use super::no_handoff_tests::{PlacementOrigin, assert_no_siblings};
 use super::*;
 
+#[path = "swap_handoff_retry_tests.rs"]
+mod retry_tests;
+
 const WAL: &str = "store.db-wal";
 const RESTORED: i64 = 10;
 const UNDONE_AT: i64 = 20;
@@ -31,11 +34,15 @@ where
 }
 
 fn effects() -> CapturedUndoEffects {
+    effects_at(UNDONE_AT)
+}
+
+fn effects_at(undone_at_ms: i64) -> CapturedUndoEffects {
     let effects: UndoEffects = serde_json::from_value(json!({
         "version": 1,
         "run_id": RUN_ID,
         "restored_at_ms": RESTORED,
-        "undone_at_ms": UNDONE_AT,
+        "undone_at_ms": undone_at_ms,
         "replacement_use": "used",
         "removals": []
     }))

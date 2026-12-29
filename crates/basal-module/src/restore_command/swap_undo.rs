@@ -9,7 +9,8 @@ use super::super::inventory::undo_bindings::{
 };
 #[cfg(test)]
 use super::super::undo_handoff::{
-    CaptureWindow, DestinationDigest, ExchangeId, HandoffDigest, IntentDigest, StepBinding,
+    CaptureWindow, DestinationDigest, ExchangeId, HandoffDigest, HandoffRecord, IntentDigest,
+    Original, StepBinding,
 };
 #[cfg(test)]
 use basal_core::restore_at_rest::undo::CapturedUndoEffects;
@@ -114,11 +115,28 @@ pub(super) async fn undo_private(
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
     observer: &mut impl disk::Observe,
 ) -> Result<PrivateUndoOutcome, RestoreError> {
-    require_no_sibling(locked)?;
+    let started = matches!(start, ReplacementStart::Started);
+    if locked
+        .restore_lock()
+        .handoff_present()
+        .map_err(|_| swap_unknown())?
+    {
+        if !started {
+            return Err(swap_unknown());
+        }
+        locked
+            .recheck_with(call, read)
+            .await
+            .map_err(|_| swap_unknown())?;
+        return UndoExchange::read(locked, call)?
+            .ok_or_else(swap_unknown)?
+            .retry_handoff(observer)
+            .map(PrivateUndoOutcome::Pending);
+    }
     let Some(exchange) = UndoExchange::read(locked, call)? else {
         return Ok(PrivateUndoOutcome::NoHandoff(UndoOutcome::Nothing));
     };
-    if !exchange.entries.undoing && matches!(start, ReplacementStart::Started) {
+    if !exchange.entries.undoing && started {
         let origin = exchange
             .entries
             .starting_at(&exchange.intent, exchange.data)?;
@@ -132,7 +150,7 @@ pub(super) async fn undo_private(
     let undo = V1Undo::read(exchange)?;
     // A version 1 receipt cannot authorize switching to a handoff, even
     // if no directory has moved since that receipt was published.
-    if undo.receipt.origin.takes_replacement() && matches!(start, ReplacementStart::Started) {
+    if undo.receipt.origin.takes_replacement() && started {
         return Err(swap_unknown());
     }
     undo.finish(call, read, observer)
@@ -280,41 +298,112 @@ impl UndoExchange<'_> {
         )
         .map_err(layout_error)?;
 
-        let handoff_sha256 = pending.digest();
-        let receipt = BoundUndoing {
-            version: HANDOFF_PROOF_VERSION,
-            origin,
-            intent_sha256,
-            handoff_sha256,
-        };
+        let receipt = BoundUndoing::new(origin, intent_sha256, pending.digest());
         let receipt_bytes = record_bytes(&receipt).map_err(|_| swap_failed())?;
-        let done = BoundUndone {
-            version: HANDOFF_PROOF_VERSION,
-            intent_sha256,
-            undoing_sha256: format!("{:x}", Sha256::digest(&receipt_bytes)),
-            handoff_sha256,
-        };
-        let done_bytes = record_bytes(&done).map_err(|_| swap_failed())?;
-        publish_proof(self.undo, UNDOING, &receipt_bytes, observer)?;
-        self.sync_move_parents(observer)?;
+        self.finish_handoff(progress, &receipt, &receipt_bytes, &pending, observer)
+    }
 
-        // The fingerprint treats an empty WAL like no WAL. A Moved replacement
-        // must still match the exact staged pair, which has no sidecars at all.
-        if origin == Origin::Moved {
-            self.intent.check_pair(self.data).map_err(layout_error)?;
-        }
+    fn retry_handoff(
+        &self,
+        observer: &mut impl disk::Observe,
+    ) -> Result<PendingBinding, RestoreError> {
+        let lock = self.locked.restore_lock();
+        let intent = IntentDigest::of_bytes(&self.intent_bytes);
+        let pending =
+            undo_pending::reopen_pending(lock, self.locked.checked_step().run_id(), intent)
+                .map_err(layout_error)?;
+        let digest = pending.digest();
+        let (receipt, receipt_bytes) = if self.entries.undoing {
+            BoundUndoing::read(self.undo, intent, digest)?
+        } else {
+            let origin = self.entries.starting_at(&self.intent, self.data)?;
+            if !origin.takes_replacement() {
+                return Err(swap_unknown());
+            }
+            let receipt = BoundUndoing::new(origin, intent, digest);
+            let bytes = record_bytes(&receipt).map_err(|_| swap_failed())?;
+            (receipt, bytes)
+        };
+        let progress = self.check_layout(receipt.origin)?;
         let record = pending.record();
+        self.check_bound_original(&progress, record)?;
+        if self.entries.undone {
+            receipt.completion(&receipt_bytes).verify(self.undo)?;
+            disk::sync_parent(&self.undo.join(UNDONE), observer).map_err(|_| swap_failed())?;
+            return Ok(pending_binding(&pending));
+        }
+
+        if progress.take {
+            self.check_outgoing(record)?;
+        }
+        pending.resync(observer).map_err(layout_error)?;
+        self.finish_handoff(progress, &receipt, &receipt_bytes, &pending, observer)
+    }
+
+    fn check_bound_original(
+        &self,
+        progress: &Progress,
+        record: &HandoffRecord,
+    ) -> Result<(), RestoreError> {
+        let expected = record.original();
+        let original_present = !matches!(expected, Original::Absent {});
+        if original_present != self.intent.original_present {
+            return Err(swap_unknown());
+        }
+        let location = if progress.take || progress.return_original {
+            OriginalLocation::Saved(self.undo)
+        } else {
+            OriginalLocation::Destination
+        };
+        check_original(self.locked.restore_lock(), location, expected).map_err(layout_error)
+    }
+
+    fn check_outgoing(&self, record: &HandoffRecord) -> Result<(), RestoreError> {
+        let lock = self.locked.restore_lock();
         record
             .check_outgoing(&live_outgoing(lock).map_err(layout_error)?)
-            .map_err(layout_error)?;
+            .map_err(layout_error)
+    }
+
+    fn finish_handoff(
+        &self,
+        progress: Progress,
+        receipt: &BoundUndoing,
+        receipt_bytes: &[u8],
+        pending: &undo_pending::PendingHandoff<'_>,
+        observer: &mut impl disk::Observe,
+    ) -> Result<PendingBinding, RestoreError> {
+        let done = receipt.completion(receipt_bytes);
+        let done_bytes = record_bytes(&done).map_err(|_| swap_failed())?;
+        if !self.entries.undoing {
+            publish_proof(self.undo, UNDOING, receipt_bytes, observer)?;
+        }
+        self.sync_move_parents(observer)?;
+        if progress.take {
+            // The fingerprint treats an empty write-ahead log like no log. A Moved
+            // replacement must still match the exact staged pair, with no sidecars.
+            if receipt.origin == Origin::Moved {
+                self.intent.check_pair(self.data).map_err(layout_error)?;
+            }
+            self.check_outgoing(pending.record())?;
+        }
         self.move_directories(progress, observer)?;
-        check_original(lock, OriginalLocation::Destination, record.original())
-            .map_err(layout_error)?;
+        check_original(
+            self.locked.restore_lock(),
+            OriginalLocation::Destination,
+            pending.record().original(),
+        )
+        .map_err(layout_error)?;
         publish_proof(self.undo, UNDONE, &done_bytes, observer)?;
-        Ok(PendingBinding {
-            exchange_id: record.exchange_id().clone(),
-            handoff_digest: handoff_sha256,
-        })
+        Ok(pending_binding(pending))
+    }
+}
+
+#[cfg(test)]
+fn pending_binding(pending: &undo_pending::PendingHandoff<'_>) -> PendingBinding {
+    PendingBinding {
+        exchange_id: pending.record().exchange_id().clone(),
+        handoff_digest: pending.digest(),
     }
 }
 
@@ -546,7 +635,8 @@ struct Undone {
 }
 
 #[cfg(test)]
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct BoundUndoing {
     version: u8,
     origin: Origin,
@@ -555,12 +645,62 @@ struct BoundUndoing {
 }
 
 #[cfg(test)]
-#[derive(Serialize)]
+impl BoundUndoing {
+    fn new(origin: Origin, intent_sha256: IntentDigest, handoff_sha256: HandoffDigest) -> Self {
+        Self {
+            version: HANDOFF_PROOF_VERSION,
+            origin,
+            intent_sha256,
+            handoff_sha256,
+        }
+    }
+
+    fn read(
+        undo: &Path,
+        intent: IntentDigest,
+        handoff: HandoffDigest,
+    ) -> Result<(Self, Vec<u8>), RestoreError> {
+        let bytes = read_bound_proof(&undo.join(UNDOING))?;
+        let proof: Self = decode(&bytes)?;
+        if proof.version != HANDOFF_PROOF_VERSION
+            || !proof.origin.takes_replacement()
+            || proof.intent_sha256 != intent
+            || proof.handoff_sha256 != handoff
+        {
+            return Err(swap_unknown());
+        }
+        Ok((proof, bytes))
+    }
+
+    fn completion(&self, bytes: &[u8]) -> BoundUndone {
+        BoundUndone {
+            version: HANDOFF_PROOF_VERSION,
+            intent_sha256: self.intent_sha256,
+            undoing_sha256: format!("{:x}", Sha256::digest(bytes)),
+            handoff_sha256: self.handoff_sha256,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct BoundUndone {
     version: u8,
     intent_sha256: IntentDigest,
     undoing_sha256: String,
     handoff_sha256: HandoffDigest,
+}
+
+#[cfg(test)]
+impl BoundUndone {
+    fn verify(&self, undo: &Path) -> Result<(), RestoreError> {
+        let recorded: Self = decode(&read_bound_proof(&undo.join(UNDONE))?)?;
+        if &recorded != self {
+            return Err(swap_unknown());
+        }
+        Ok(())
+    }
 }
 
 impl Intent {
@@ -644,9 +784,19 @@ fn open_proof(path: &Path) -> Result<File, RestoreError> {
 }
 
 fn read_proof(path: &Path) -> Result<Vec<u8>, RestoreError> {
+    read_proof_bytes(open_proof(path)?)
+}
+
+#[cfg(test)]
+fn read_bound_proof(path: &Path) -> Result<Vec<u8>, RestoreError> {
+    let file = open_proof(path)?;
+    disk::check_private_record(&file).map_err(layout_error)?;
+    read_proof_bytes(file)
+}
+
+fn read_proof_bytes(file: File) -> Result<Vec<u8>, RestoreError> {
     let mut bytes = Vec::new();
-    open_proof(path)?
-        .take((RECORD_LIMIT + 1) as u64)
+    file.take((RECORD_LIMIT + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| swap_failed())?;
     if bytes.len() > RECORD_LIMIT {
