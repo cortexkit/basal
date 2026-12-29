@@ -19,6 +19,12 @@ use crate::{CoreError, Result};
 
 const VERSION: u32 = 1;
 
+/// A batch only needs to compare individual rows while it can still change
+/// the first-use record. Missing or damaged evidence can never prove non-use.
+pub(crate) fn tracking_first_use(conn: &rusqlite::Connection) -> Result<bool> {
+    Ok(use_mark::read_unused(conn)?.is_some())
+}
+
 /// SHA-256 of [`UndoEffects::canonical_json`]. The caller persists this
 /// separately from the value and supplies it on the very first apply.
 pub type UndoEffectsDigest = [u8; 32];

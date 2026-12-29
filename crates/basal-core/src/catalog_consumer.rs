@@ -893,6 +893,7 @@ impl Runtime {
                 })?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
             let now = self.config().clock.now_ms();
+            let tracking = crate::restore_at_rest::undo::tracking_first_use(tx)?;
             let mut install_changed = false;
             let mut reserved_cards = false;
             let mut settled_changed = false;
@@ -905,7 +906,7 @@ impl Runtime {
                 } else {
                     InstallWrite::Insert
                 };
-                if !install_changed {
+                if tracking && !install_changed {
                     install_changed = catalog_install_changes(tx, entry, write)?;
                 }
                 let waiting = write_catalog_install(tx, entry, sequence, write)?;
@@ -980,7 +981,7 @@ impl Runtime {
             // older in-flight read can't reinstall flows after this commit.
             let no_ack_needed = acknowledged || (roots.is_empty() && previous.is_empty());
             write_catalog_progress(tx, sequence, id, no_ack_needed)?;
-            if install_changed || reserved_cards {
+            if tracking && (install_changed || reserved_cards) {
                 crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
             }
             Ok(Ok(Commit::Applied {

@@ -120,10 +120,12 @@ impl Runtime {
                     "read does not match the prepared generation",
                 )));
             }
-            let mut changed = previous.as_ref().is_some_and(|previous| {
-                previous.packages != selection.packages
-                    || previous.pending_withdrawals != selection.pending_withdrawals
-            });
+            let tracking = crate::restore_at_rest::undo::tracking_first_use(tx)?;
+            let mut changed = tracking
+                && previous.as_ref().is_some_and(|previous| {
+                    previous.packages != selection.packages
+                        || previous.pending_withdrawals != selection.pending_withdrawals
+                });
 
             let copied_through = marker.preparation_sequence;
             let mut writes = Vec::with_capacity(roots.len());
@@ -153,7 +155,7 @@ impl Runtime {
                     |row| row.get::<_, bool>(0),
                 )?;
             for (entry, write) in roots.iter().zip(writes) {
-                if !changed {
+                if tracking && !changed {
                     changed = catalog_install_changes(tx, entry, write)?;
                 }
                 write_catalog_install(tx, entry, sequence, write)?;
