@@ -805,6 +805,7 @@ fn start(registration: Registration, handler: &BasalHandler) {
         replacement,
     } = registration;
     let mut startup = lock(&handler.startup);
+    let runtime = tokio::runtime::Handle::current();
     let BasalHandler {
         configure,
         hosts,
@@ -922,6 +923,11 @@ fn start(registration: Registration, handler: &BasalHandler) {
                 module.fatal.when_raised(move |why| on_store_failure(why));
                 if ordinary {
                     module.engine.spawn_loop();
+                    module.engine.start_restored_homes(
+                        module.flow_transport.clone(),
+                        module.catalog_filer_sender(),
+                        runtime,
+                    );
                     if let (Some(service), Some(store)) = (restore_service.get(), released) {
                         service.start(store);
                     }

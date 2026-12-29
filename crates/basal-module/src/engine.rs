@@ -31,6 +31,8 @@ use basal_host::identity_watch::{self, Next as IdentityNext};
 use basal_host::transport::Transport;
 use basal_host::{Consent, ConsentError, DecisionPath};
 
+mod restored_homes;
+
 fn final_withdrawal_refusal(code: &str) -> bool {
     // Approvals returns not_owner when no record exists under this owner, including
     // after retention deletes a settled card. Startup backfills recent ended cards,
