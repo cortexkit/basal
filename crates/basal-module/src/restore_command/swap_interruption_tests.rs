@@ -468,12 +468,7 @@ async fn interruption_matrix_undo_modified_install() {
             let handoff = snapshot(&run.handoff);
             let source = remove_handoff(&run, &handoff);
 
-            fs::write(
-                run.data.join(STORE_FILE),
-                b"new application data, not a SQLite database",
-            )
-            .unwrap();
-            fs::write(run.data.join("store.db-wal"), b"new app sidecar").unwrap();
+            change_installed_store(&run, "INSERT INTO meta VALUES('test.after_place','1')");
             fs::create_dir(run.data.join("programs")).unwrap();
             fs::write(run.data.join("programs/new"), b"new program data").unwrap();
             fs::write(run.data.join("unrelated"), PRIVATE_NOTE).unwrap();
