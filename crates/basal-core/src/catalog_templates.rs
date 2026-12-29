@@ -14,8 +14,17 @@ pub(crate) fn has_history(conn: &Connection, package: &str) -> Result<bool> {
 
 pub(crate) fn installed(conn: &Connection, package: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND installed=1
+        "SELECT EXISTS(SELECT 1 FROM checked_catalog_installs WHERE package=?1 AND installed=1
           AND revoked_at IS NULL AND json_type(manifest,'$.params')='object')",
+        [package],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn installed_waits(conn: &Connection, package: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_installs
+          WHERE package=?1 AND installed=1 AND awaiting_local_check=1)",
         [package],
         |r| r.get(0),
     )?)
@@ -29,7 +38,8 @@ pub(crate) fn select(
 ) -> Result<std::result::Result<u32, Refusal>> {
     let active = conn
         .query_row(
-            "SELECT version, revoked_at IS NOT NULL, json_type(manifest,'$.params') IS 'object'
+            "SELECT version, revoked_at IS NOT NULL, json_type(manifest,'$.params') IS 'object',
+                    awaiting_local_check
          FROM catalog_installs WHERE package=?1 AND installed=1",
             [package],
             |r| {
@@ -37,12 +47,36 @@ pub(crate) fn select(
                     r.get::<_, u32>(0)?,
                     r.get::<_, bool>(1)?,
                     r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
                 ))
             },
         )
         .optional()?;
+    let named_pin = if let Some(version) =
+        version.filter(|version| active.is_none_or(|(installed, ..)| installed != *version))
+    {
+        conn.query_row(
+            "SELECT revoked_at IS NOT NULL FROM catalog_installs WHERE package=?1 AND version=?2",
+            params![package, version],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    if active.is_some_and(|(_, revoked, ..)| revoked) || named_pin == Some(true) {
+        return Ok(Err(unavailable(
+            package,
+            version,
+            "version_revoked",
+            "revoked",
+        )));
+    }
+    if active.is_some_and(|(_, _, _, waiting)| waiting) {
+        return Ok(Err(local_check_pending()));
+    }
     if let Some(name) = catalog_name
-        && !matches!(active, Some((_, _, true)))
+        && !matches!(active, Some((_, _, true, _)))
     {
         return Ok(Err(Refusal {
             code: "not_found",
@@ -50,12 +84,10 @@ pub(crate) fn select(
             message: Some(not_installed(name)),
         }));
     }
-    if let Some((active, revoked, template)) = active
+    if let Some((active, _, template, _)) = active
         && version.is_none_or(|version| version == active)
     {
-        return Ok(if revoked {
-            Err(unavailable(package, version, "version_revoked", "revoked"))
-        } else if !template {
+        return Ok(if !template {
             Err(Refusal {
                 code: "package_not_template",
                 detail: serde_json::Value::Null,
@@ -65,22 +97,20 @@ pub(crate) fn select(
             Ok(active)
         });
     }
-    let (code, reason) = if let Some(version) = version {
-        let revoked: Option<bool> = conn.query_row(
-            "SELECT revoked_at IS NOT NULL FROM catalog_installs WHERE package=?1 AND version=?2",
-            params![package, version],
-            |r| r.get(0),
-        ).optional()?;
-        match revoked {
-            Some(true) => ("version_revoked", "revoked"),
-            Some(false) if active.is_none() => ("version_not_approved", "removed"),
-            Some(false) => ("version_not_approved", "not_installed"),
-            None => ("not_found", "not_installed"),
-        }
-    } else {
-        ("version_not_approved", "removed")
+    let (code, reason) = match (version, named_pin, active) {
+        (None, _, _) | (_, Some(_), None) => ("version_not_approved", "removed"),
+        (_, Some(_), Some(_)) => ("version_not_approved", "not_installed"),
+        _ => ("not_found", "not_installed"),
     };
     Ok(Err(unavailable(package, version, code, reason)))
+}
+
+fn local_check_pending() -> Refusal {
+    Refusal {
+        code: "restore_pending",
+        detail: json!({"retryable": true}),
+        message: Some("The Catalog has not confirmed this automation on this computer yet.".into()),
+    }
 }
 
 fn unavailable(package: &str, version: Option<u32>, code: &'static str, reason: &str) -> Refusal {
@@ -129,11 +159,35 @@ pub(crate) fn not_installed(template: &str) -> String {
 }
 
 pub(crate) fn get(conn: &Connection, package: &str, version: u32) -> Result<Option<Approved>> {
-    let row = conn
-        .prepare_cached(
-            "SELECT code_hash,script,manifest FROM catalog_installs
+    read_payload(conn, package, version,
+        "SELECT code_hash,script,manifest FROM checked_catalog_installs i
+         WHERE package=?1 AND version=?2 AND i.revoked_at IS NULL AND json_type(manifest,'$.params')='object'
+           AND EXISTS(SELECT 1 FROM checked_catalog_installs active
+                      WHERE active.package=i.package AND active.installed=1 AND active.revoked_at IS NULL)")
+}
+
+pub(crate) fn get_for_restore_review(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+) -> Result<Option<Approved>> {
+    read_payload(
+        conn,
+        package,
+        version,
+        "SELECT code_hash,script,manifest FROM catalog_installs
          WHERE package=?1 AND version=?2 AND json_type(manifest,'$.params')='object'",
-        )?
+    )
+}
+
+fn read_payload(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    sql: &str,
+) -> Result<Option<Approved>> {
+    let row = conn
+        .prepare_cached(sql)?
         .query_row(params![package, version], |r| {
             Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?))
         })

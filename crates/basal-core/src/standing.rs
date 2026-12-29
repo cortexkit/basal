@@ -88,6 +88,20 @@ macro_rules! active_catalog {
     };
 }
 
+macro_rules! checked_catalog {
+    () => {
+        "i.awaiting_local_check=0 AND EXISTS(SELECT 1 FROM checked_catalog_installs active
+          WHERE active.package=i.package AND active.installed=1 AND active.revoked_at IS NULL)"
+    };
+}
+
+macro_rules! catalog_waiting {
+    () => {
+        "EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=i.package
+          AND active.installed=1 AND (active.awaiting_local_check=1 OR i.awaiting_local_check=1))"
+    };
+}
+
 macro_rules! attached_copy {
     () => {
         "c.intent='on' AND c.detach_generation IS NULL"
@@ -169,14 +183,14 @@ macro_rules! work_ctes {
 }
 
 macro_rules! projected {
-    (serving, $current:literal, $required:literal) => {
+    (serving, $current:expr, $required:literal) => {
         $current
     };
-    (kept, $current:literal, $required:literal) => {
+    (kept, $current:expr, $required:literal) => {
         $required
     };
-    (all, $current:literal, $required:literal) => {
-        concat!("(", $current, " OR ", $required, ")")
+    (all, $current:expr, $required:literal) => {
+        concat!("((", $current, ") OR ", $required, ")")
     };
 }
 
@@ -199,7 +213,8 @@ macro_rules! scope_facts {
     SELECT flow_id,version,install_id,MAX(current) AS current,MAX(required) AS required FROM (
          SELECT f.flow_id,i.version,c.serving_install_id AS install_id,1 AS current,0 AS required",
          copy_rows!("flows f", "c.version"), "
-         WHERE f.removed=0", $flow, " AND i.version=f.approved_version AND ", approved_copy!(), "
+          WHERE f.removed=0", $flow, " AND i.version=f.approved_version AND ", approved_copy!(),
+          " AND ", checked_catalog!(), "
         UNION ALL SELECT flow_id,version,install_id,0,1 FROM catalog_work
     ) GROUP BY flow_id,version,install_id
 ), facts AS (
@@ -225,17 +240,18 @@ macro_rules! scope_facts {
       AND NOT ", instance_revoked!("pin.version"), "
     UNION ALL
     SELECT f.flow_id,pin.version,i.code_hash,pin.install_id,f.owner,i.manifest,t.params,
-        t.incarnation,COALESCE(t.current_version=pin.version,0),w.version IS NOT NULL,1,0,0,'catalog_template'",
+         t.incarnation,COALESCE(t.current_version=pin.version,0) AND (", checked_catalog!(), "),
+         w.version IS NOT NULL,(", checked_catalog!(), "),0,0,'catalog_template'",
     template_rows!("flows f", ""), "
     LEFT JOIN work w ON w.flow_id=pin.flow_id AND w.version=pin.version
     WHERE f.removed=0", $flow, " AND t.expires_at>?1 AND i.revoked_at IS NULL
-      AND ", projected!($projection, "t.current_version=pin.version", "w.version IS NOT NULL"), "
+       AND ", projected!($projection, concat!("t.current_version=pin.version AND ", checked_catalog!()), "w.version IS NOT NULL"), "
       AND json_type(i.manifest,'$.params')='object'
       AND ", active_catalog!(), "
       AND NOT ", instance_revoked!("pin.version"), "
     UNION ALL
     SELECT r.flow_id,i.version,i.code_hash,r.install_id,c.agent_id,i.manifest,
-        NULL,0,r.current,r.required,1,0,0,'catalog_copy'",
+         NULL,0,r.current,r.required,NOT ", catalog_waiting!(), ",0,0,'catalog_copy'",
     copy_rows!("catalog_routes r JOIN flows f USING(flow_id)", "r.version"), "
     WHERE i.revoked_at IS NULL", $flow, "
       AND ", projected!($projection, "r.current", "r.required"), "
@@ -292,26 +308,36 @@ pub(crate) const PACKAGED_KEY: &str = concat!(
     instance_revoked!("f.approved_version")
 );
 
-pub(crate) const TEMPLATE_APPROVAL: &str = concat!(
-    "SELECT EXISTS(SELECT 1",
-    template_rows!(
-        "(SELECT ?1 AS package, ?3 AS flow_id) f",
-        " AND pin.version=?2"
-    ),
-    " WHERE t.current_version=i.version AND i.revoked_at IS NULL AND ",
-    active_catalog!(),
-    ")"
-);
+macro_rules! template_approval {
+    ($catalog:expr) => {
+        concat!(
+            "SELECT EXISTS(SELECT 1",
+            template_rows!(
+                "(SELECT ?1 AS package, ?3 AS flow_id) f",
+                " AND pin.version=?2"
+            ),
+            " WHERE t.current_version=i.version AND i.revoked_at IS NULL
+                     AND json_type(i.manifest,'$.params')='object' AND ",
+            $catalog,
+            ")"
+        )
+    };
+}
+
+pub(crate) const TEMPLATE_APPROVAL: &str = template_approval!(checked_catalog!());
+const STORED_TEMPLATE_APPROVAL: &str = template_approval!(active_catalog!());
 
 // UNION ALL streams the copy before the own install. Keep payload selection
 // in this statement and decode only the first row.
 pub(crate) const LOCAL_APPROVAL: &str = concat!(
-    "SELECT 'catalog_copy',i.version,i.code_hash,i.script,i.manifest",
+    "SELECT 'catalog_copy',i.version,i.code_hash,i.script,i.manifest,NOT (",
+    checked_catalog!(),
+    ")",
     copy_rows!("flows f", "c.version"),
     " WHERE f.flow_id=?1 AND i.version=f.approved_version AND f.removed=0
         AND i.revoked_at IS NULL AND ",
     attached_copy!(),
-    " UNION ALL SELECT 'own',i.version,i.code_hash,i.script,i.manifest",
+    " UNION ALL SELECT 'own',i.version,i.code_hash,i.script,i.manifest,0",
     own_rows!("flows", " AND i.version=f.approved_version"),
     " WHERE f.flow_id=?1 AND i.state='approved'"
 );
@@ -319,35 +345,54 @@ pub(crate) const LOCAL_APPROVAL: &str = concat!(
 // Recovery prefers the Catalog copy because admission pins its runs to the
 // copy's install. Keep held and revoked rows here: the flags explain the state
 // of the route, but do not grant permission to run.
-pub(crate) const CURRENT: &str = concat!(
+macro_rules! current_sql {
+    ($held:literal) => { concat!(
     "WITH flow AS (
     SELECT flow_id,package,owner,approved_version FROM flows
     WHERE flow_id=?1 AND removed=0 AND approved_version IS NOT NULL
 ), facts AS (
     SELECT 0 AS priority,'catalog_copy' AS source,f.approved_version AS version,i.code_hash,
-        0 AS held,i.revoked_at IS NOT NULL AS revoked,c.serving_install_id AS install_id",
+        0 AS held,i.revoked_at IS NOT NULL AS revoked,c.serving_install_id AS install_id,
+        ", catalog_waiting!(), " AS waiting",
     copy_rows!("flow f", "c.version"),
     " WHERE i.version=f.approved_version AND ", approved_copy!(), "
     UNION ALL SELECT 1,'package',f.approved_version,v.code_hash,a.catalog_held,
-        a.state='revoked' OR ", instance_revoked!("f.approved_version"), ",pin.install_id",
+        a.state='revoked' OR ", instance_revoked!("f.approved_version"), ",pin.install_id,0",
     package_rows!("flow f", " AND pin.version=f.approved_version"),
     " WHERE a.state IN ('approved','revoked')
     UNION ALL SELECT 2,'catalog_template',f.approved_version,i.code_hash,0,
-        i.revoked_at IS NOT NULL OR ", instance_revoked!("f.approved_version"), ",pin.install_id",
+        i.revoked_at IS NOT NULL OR ", instance_revoked!("f.approved_version"), ",pin.install_id,", catalog_waiting!(),
     template_rows!("flow f", " AND pin.version=f.approved_version"),
     " WHERE t.current_version=f.approved_version AND json_type(i.manifest,'$.params')='object'
       AND ", active_catalog!(), "
-    UNION ALL SELECT 3,'own',f.approved_version,i.code_hash,0,i.revoked_at IS NOT NULL,i.install_id",
+     UNION ALL SELECT 3,'own',f.approved_version,i.code_hash,0,i.revoked_at IS NOT NULL,i.install_id,0",
     own_rows!("flow", " AND i.version=f.approved_version"),
     " WHERE f.package IS NULL AND i.state='approved'
-) SELECT s.source,s.version,s.code_hash,s.held,s.revoked OR ", id_revoked!("s.install_id"), ",s.install_id
+ ) SELECT s.source,s.version,s.code_hash,", $held, ",s.revoked OR ", id_revoked!("s.install_id"), ",s.install_id
   FROM facts s ORDER BY s.priority LIMIT 1"
-);
+    ) };
+}
+
+pub(crate) const CURRENT: &str = current_sql!("s.held OR s.waiting");
+const STORED_CURRENT: &str = current_sql!("s.held");
 
 pub(crate) fn serving_packaged_approval(
     conn: &Connection,
     flow: &str,
 ) -> Result<Option<(Source, Approved)>> {
+    Ok(match packaged_approval(conn, flow, false)? {
+        PackagedApproval::Approved(source, approval) => Some((source, approval)),
+        PackagedApproval::Missing | PackagedApproval::Waiting => None,
+    })
+}
+
+enum PackagedApproval {
+    Missing,
+    Waiting,
+    Approved(Source, Approved),
+}
+
+fn packaged_approval(conn: &Connection, flow: &str, for_review: bool) -> Result<PackagedApproval> {
     let key = conn
         .prepare_cached(PACKAGED_KEY)?
         .query_row([flow], |row| {
@@ -355,54 +400,86 @@ pub(crate) fn serving_packaged_approval(
         })
         .optional()?;
     let Some((package, version)) = key else {
-        return Ok(None);
+        return Ok(PackagedApproval::Missing);
     };
     if let Some(approval) = crate::packages::get(conn, &package, version)? {
-        return Ok(Some((Source::Package, approval)));
+        return Ok(PackagedApproval::Approved(Source::Package, approval));
     }
-    let is_template = conn
-        .prepare_cached(TEMPLATE_APPROVAL)?
-        .query_row(params![package, version, flow], |row| row.get::<_, bool>(0))?;
-    if !is_template {
-        return Ok(None);
+    let matches_template = |sql| {
+        conn.prepare_cached(sql)?
+            .query_row(params![package, version, flow], |row| row.get::<_, bool>(0))
+    };
+    if for_review {
+        if !matches_template(STORED_TEMPLATE_APPROVAL)? {
+            return Ok(PackagedApproval::Missing);
+        }
+    } else if !matches_template(TEMPLATE_APPROVAL)? {
+        return Ok(if matches_template(STORED_TEMPLATE_APPROVAL)? {
+            PackagedApproval::Waiting
+        } else {
+            PackagedApproval::Missing
+        });
     }
-    Ok(crate::catalog_templates::get(conn, &package, version)?
-        .map(|approval| (Source::CatalogTemplate, approval)))
+    let approval = if for_review {
+        crate::catalog_templates::get_for_restore_review(conn, &package, version)?
+    } else {
+        crate::catalog_templates::get(conn, &package, version)?
+    };
+    Ok(approval.map_or(PackagedApproval::Missing, |approval| {
+        PackagedApproval::Approved(Source::CatalogTemplate, approval)
+    }))
 }
 
 pub(crate) fn serving_approval(
     conn: &Connection,
     flow: &str,
 ) -> Result<Option<(Source, Approved)>> {
-    if let Some(approval) = serving_packaged_approval(conn, flow)? {
-        return Ok(Some(approval));
+    approval(conn, flow, false)
+}
+
+pub(crate) fn approval_for_restore_review(
+    conn: &Connection,
+    flow: &str,
+) -> Result<Option<(Source, Approved)>> {
+    approval(conn, flow, true)
+}
+
+fn approval(conn: &Connection, flow: &str, for_review: bool) -> Result<Option<(Source, Approved)>> {
+    match packaged_approval(conn, flow, for_review)? {
+        PackagedApproval::Approved(source, approval) => return Ok(Some((source, approval))),
+        PackagedApproval::Waiting => return Ok(None),
+        PackagedApproval::Missing => {}
     }
     let row = conn
         .prepare_cached(LOCAL_APPROVAL)?
         .query_row([flow], |row| {
-            Ok((
+            if !for_review && row.get::<_, bool>(5)? {
+                return Ok(None);
+            }
+            Ok(Some((
                 row.get(0)?,
                 row.get::<_, i64>(1)?,
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
-            ))
+            )))
         })
         .optional()?;
-    row.map(|(source, version, hash, script, manifest)| {
-        let version =
-            u32::try_from(version).map_err(|_| CoreError::Corrupt(format!("version {version}")))?;
-        Ok((
-            source,
-            Approved {
-                version,
-                code_hash: digest(hash)?,
-                script,
-                manifest,
-            },
-        ))
-    })
-    .transpose()
+    row.flatten()
+        .map(|(source, version, hash, script, manifest)| {
+            let version = u32::try_from(version)
+                .map_err(|_| CoreError::Corrupt(format!("version {version}")))?;
+            Ok((
+                source,
+                Approved {
+                    version,
+                    code_hash: digest(hash)?,
+                    script,
+                    manifest,
+                },
+            ))
+        })
+        .transpose()
 }
 
 pub(crate) struct CurrentRow {
@@ -415,8 +492,19 @@ pub(crate) struct CurrentRow {
 }
 
 pub(crate) fn serving_current(conn: &Connection, flow: &str) -> Result<Option<CurrentRow>> {
+    current(conn, flow, false)
+}
+
+pub(crate) fn current_for_restore_review(
+    conn: &Connection,
+    flow: &str,
+) -> Result<Option<CurrentRow>> {
+    current(conn, flow, true)
+}
+
+fn current(conn: &Connection, flow: &str, for_review: bool) -> Result<Option<CurrentRow>> {
     let row = conn
-        .prepare_cached(CURRENT)?
+        .prepare_cached(if for_review { STORED_CURRENT } else { CURRENT })?
         .query_row([flow], |row| {
             Ok((
                 row.get(0)?,

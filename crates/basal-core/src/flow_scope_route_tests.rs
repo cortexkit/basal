@@ -343,6 +343,54 @@ fn scope_reads_no_script_and_serving_reads_no_work() {
 }
 
 #[test]
+fn waiting_catalog_scope_keeps_work_identity_but_not_serving_authority() {
+    use crate::standing::{self, SCOPE_SERVING};
+
+    let c = connection();
+    c.execute_batch(EVERY_KIND).unwrap();
+    c.execute_batch(
+        "UPDATE catalog_installs SET awaiting_local_check=1 WHERE installed=1;
+         UPDATE catalog_run_installs SET install_id='card-b' WHERE run_id='live-copy-card';
+         UPDATE live_runs SET flow_version=2 WHERE run_id='live-template-moved'",
+    )
+    .unwrap();
+    let published = source::all(&c, 10).unwrap();
+    let retained = standing::scope_all(&c, 10).unwrap();
+    for (flow, version, run) in [
+        ("copy-card", 1, "live-copy-card"),
+        ("template-moved", 2, "live-template-moved"),
+    ] {
+        assert!(published.iter().all(|candidate| candidate.flow != flow));
+        let row = retained.iter().find(|row| row.flow == flow).unwrap();
+        assert!(row.required && !row.current && !row.approved);
+        assert!(
+            !source::for_run(&c, 10, flow, version, run)
+                .unwrap()
+                .unwrap()
+                .approved
+        );
+        assert!(
+            c.prepare_cached(SCOPE_SERVING)
+                .unwrap()
+                .query(rusqlite::params![10, flow])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+    }
+    // Unrelated waiting history cannot block a checked pin and installed row.
+    c.execute_batch("UPDATE catalog_installs SET awaiting_local_check=NOT installed")
+        .unwrap();
+    assert!(
+        source::all(&c, 10)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.flow == "template-moved")
+    );
+}
+
+#[test]
 fn a_flows_end_reads_the_routes_of_no_other_flow() {
     let fixture = TestRuntime::new();
     let rt = &fixture.rt;

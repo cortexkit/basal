@@ -46,7 +46,7 @@ pub(crate) fn reserve(tx: &Transaction<'_>, r: Reservation<'_>) -> Result<String
 // Match the exact target and the latest attempt, not the latest ensure. An
 // update stays current when a newer ensure reports the serving version.
 const CURRENT: &str = "FROM catalog_copy_cards a JOIN catalog_copies c USING(flow_id)
-    JOIN catalog_installs i ON i.package=c.package AND i.version=a.version AND i.code_hash=a.code_hash
+    JOIN checked_catalog_installs i ON i.package=c.package AND i.version=a.version AND i.code_hash=a.code_hash
     WHERE a.state='pending' AND a.author=c.agent_id AND c.intent='on' AND c.intent_seq=a.intent_seq AND c.detach_generation IS NULL
       AND c.detach_deferred IS NULL AND c.removed_by IS NULL
       AND i.revoked_at IS NULL AND i.installed=1
@@ -75,13 +75,12 @@ impl Runtime {
                     |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            versions
-                .map(|(package, from, to)| {
-                    let previous = StoredGrants::load(conn, &package, from)?;
-                    let next = StoredGrants::load(conn, &package, to)?;
-                    Ok(next.growth_from(&previous))
-                })
-                .transpose()
+            let Some((package, from, to)) = versions else {
+                return Ok(None);
+            };
+            let next = StoredGrants::load(conn, &package, to)?;
+            let previous = StoredGrants::checked_previous(conn, &package, from)?;
+            Ok(previous.map(|previous| next.growth_from(&previous)))
         })
     }
 

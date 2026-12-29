@@ -74,11 +74,20 @@ impl From<standing::ScopeRow> for Candidate {
 pub(super) fn all(conn: &Connection, now: i64) -> Result<Vec<Candidate>> {
     Ok(standing::scope_all(conn, now)?
         .into_iter()
+        // A waiting Catalog pin can still identify retained work, but cannot
+        // publish a head or authorize a new target lease.
+        .filter(|row| {
+            row.approved
+                || !matches!(
+                    row.source,
+                    standing::Source::CatalogCopy | standing::Source::CatalogTemplate
+                )
+        })
         .map(Candidate::from)
         .collect())
 }
 
-/// The route keys of the candidates that [`all`] has for this flow.
+/// Route identities for this flow, including routes still retained by work.
 pub(super) fn route_keys(conn: &Connection, now: i64, flow: &str) -> Result<HashSet<String>> {
     standing::scope_route_keys(conn, now, flow)
 }

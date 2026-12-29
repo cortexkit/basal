@@ -2764,7 +2764,7 @@ impl InstallFiler {
                     "SELECT i.manifest,i.script,
                         CASE WHEN json_type(i.connect_refs) IS 'text' THEN NULLIF(json_extract(i.connect_refs,'$'),'') END
                      FROM catalog_installs i JOIN catalog_copies c USING(package) WHERE c.flow_id=?1 AND i.version=?2",
-                    "SELECT i.manifest,i.script FROM catalog_installs i JOIN catalog_copies c USING(package) WHERE c.flow_id=?1 AND i.version=c.version AND i.version<>?2",
+                    "SELECT i.manifest,i.script FROM checked_catalog_installs i JOIN catalog_copies c USING(package) WHERE c.flow_id=?1 AND i.version=c.version AND i.version<>?2",
                     false,
                 ),
             };

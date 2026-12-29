@@ -410,7 +410,7 @@ pub(crate) fn clear(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
 /// If the permission is still missing, the first refused call pauses the flow
 /// again. The flow stays off if a person stopped it, or answered "Keep
 /// disabled" about the loss.
-pub(crate) fn resume_under_new_approval(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
+pub(crate) fn resume_under_new_approval(tx: &Transaction, flow_id: &str, now: i64) -> Result<bool> {
     let paused_by_loss: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND state='disabled'
                 AND disabled_by IN (?2,?3) AND disabled_reason='grant_lost' AND agent_retirement IS NULL)
@@ -418,10 +418,19 @@ pub(crate) fn resume_under_new_approval(tx: &Transaction, flow_id: &str, now: i6
         params![flow_id, install::BASAL_ACTOR, install::CORE_ACTOR],
         |r| r.get(0),
     )?;
-    if paused_by_loss {
-        install::enable(tx, flow_id, now).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    if !paused_by_loss
+        || crate::standing::serving_current(tx, flow_id)?.is_some_and(|row| {
+            row.held
+                && matches!(
+                    row.source,
+                    crate::standing::Source::CatalogCopy | crate::standing::Source::CatalogTemplate
+                )
+        })
+    {
+        return Ok(false);
     }
-    Ok(())
+    install::enable(tx, flow_id, now).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    Ok(true)
 }
 
 /// The flows that a lost permission keeps off although another version than the
@@ -478,15 +487,17 @@ pub(crate) fn resume_replaced_versions(
     now: i64,
 ) -> Result<bool> {
     let flows = stopped_for_a_replaced_version(tx, only_flow, only_agent)?;
-    for flow in &flows {
-        match resume_under_new_approval(tx, flow, now) {
+    let mut resumed = false;
+    for flow in flows {
+        match resume_under_new_approval(tx, &flow, now) {
             // One flow with unreadable data must not keep Basal from starting, or
             // from checking the permissions of the others.
-            Ok(()) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
+            Ok(recovered) => resumed |= recovered,
+            Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
             Err(error) => return Err(error),
         }
     }
-    Ok(!flows.is_empty())
+    Ok(resumed)
 }
 
 /// The flows that stay off because a person answered "Keep disabled" to a build

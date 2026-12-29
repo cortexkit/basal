@@ -311,6 +311,14 @@ fn persona_pin(conn: &Connection, live: &LiveRun) -> Result<Option<PersonaPin>> 
         .optional()?)
 }
 
+struct CopyRunApproval<'a> {
+    package: &'a str,
+    install_pin: bool,
+    serving: bool,
+    installed: bool,
+    replaced: bool,
+}
+
 fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
     if crate::run_removal::removed(conn, live)? {
         return Ok(Gate::Removed);
@@ -329,7 +337,7 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         [flow],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut catalog_approval_lost = false;
+    let mut copy = None;
     let stored = if let (true, Some(package)) = (catalog, package.as_deref()) {
         // Card approvals attest older versions in history. A run whose pinned
         // id is on no card started under the approval of the installation, even
@@ -349,35 +357,44 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
                      AND EXISTS (SELECT 1 FROM catalog_run_installs pin WHERE pin.run_id=?3
                         AND pin.flow_id=c.flow_id AND NOT EXISTS (SELECT 1 FROM catalog_copy_cards a
                             WHERE a.flow_id=pin.flow_id AND a.install_id=pin.install_id)),
-                     c.version IS i.version, i.revoked_at IS NOT NULL,
-                     EXISTS (SELECT 1 FROM catalog_installs active WHERE active.package=c.package AND active.installed=1),
+                      c.version IS i.version, i.revoked_at IS NOT NULL OR active.revoked_at IS NOT NULL,
+                      active.version IS NOT NULL,
                      c.intent='on' AND c.detach_generation IS NULL AND c.detach_deferred IS NULL
                      AND c.approved_card_id IS NOT NULL AND c.version IS NOT i.version
                      AND EXISTS (SELECT 1 FROM catalog_run_installs pin JOIN flows f USING(flow_id)
                         WHERE pin.run_id=?3 AND pin.flow_id=c.flow_id AND pin.install_id<>c.serving_install_id
-                          AND f.approved_version=c.version AND f.removed=0)
+                           AND f.approved_version=c.version AND f.removed=0),
+                      COALESCE(active.awaiting_local_check=1 OR i.awaiting_local_check=1,0)
               FROM catalog_copies c JOIN catalog_installs i USING(package)
+               LEFT JOIN catalog_installs active ON active.package=c.package AND active.installed=1
               WHERE c.flow_id=?1 AND i.version=?2",
              params![flow, version, live.run_id],
              |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?,
-                     r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, bool>(6)?)),
+                     r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, bool>(6)?,
+                     r.get::<_, bool>(7)?)),
          )
         .optional()?;
-        if let Some((hash, by_card, install_pin, serving, revoked, installed, replaced)) = row {
-            let by_install = install_pin
-                && installed
-                && !revoked
-                && (serving
-                    || crate::catalog_consumer::catalog_install_covers_run(
-                        conn, package, version, &hash,
-                    )?);
-            let approved = by_card || by_install;
-            catalog_approval_lost = replaced && !approved;
-            Some((hash, approved, install_pin && revoked, false))
+        if let Some((hash, by_card, install_pin, serving, revoked, installed, replaced, waiting)) =
+            row
+        {
+            copy = Some(CopyRunApproval {
+                package,
+                install_pin,
+                serving,
+                installed,
+                replaced,
+            });
+            Some((
+                hash,
+                installed && by_card,
+                revoked,
+                false,
+                installed && waiting,
+            ))
         } else {
             None
         }
-    } else if let Some(package) = package {
+    } else if let Some(package) = package.as_deref() {
         // The current instance may have advanced, but this run still depends
         // on the parent version that supplied its snapshot. The instance's
         // install id keeps that catalog version eligible across an update,
@@ -388,20 +405,21 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
                     COALESCE(a.state='revoked', 0),
                     COALESCE(a.state='declined' AND a.code_hash=v.code_hash AND EXISTS(
                         SELECT 1 FROM package_personas p WHERE p.package=v.package AND p.version=v.version AND p.reason=?3
-                      ), 0)
+                       ), 0), 0
                FROM package_versions v LEFT JOIN package_approvals a USING(package, version)
                WHERE v.package=?1 AND v.version=?2
              UNION ALL
              SELECT i.code_hash,
-                    i.revoked_at IS NULL AND (i.installed=1 OR EXISTS(
-                       SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1
-                    )), i.revoked_at IS NOT NULL, 0
+                     active.version IS NOT NULL AND i.revoked_at IS NULL,
+                     i.revoked_at IS NOT NULL OR active.revoked_at IS NOT NULL, 0,
+                     active.version IS NOT NULL AND (active.awaiting_local_check=1 OR i.awaiting_local_check=1)
                FROM catalog_installs i JOIN instance_install_ids pin ON pin.version=i.version
                JOIN template_instances t ON t.flow_id=pin.flow_id
+                LEFT JOIN catalog_installs active ON active.package=i.package AND active.installed=1
                WHERE i.package=?1 AND i.version=?2 AND pin.flow_id=?4
                  AND json_type(i.manifest,'$.params')='object'",
             params![package, version, BOUND_OP_UNRESOLVED, flow],
-            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?)),
         )
         .optional()?
     } else {
@@ -409,14 +427,14 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
         // rows that were actually approved may resume under an old version.
         conn.query_row(
             "SELECT code_hash,
-                    state='approved' OR (state='superseded' AND approved_at IS NOT NULL), 0, 0
+                    state='approved' OR (state='superseded' AND approved_at IS NOT NULL), 0, 0, 0
              FROM installs WHERE flow_id=?1 AND version=?2",
             params![flow, version],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
     };
-    let Some((hash, approved, parent_revoked, persona_held)) = stored else {
+    let Some((hash, mut approved, parent_revoked, persona_held, waiting)) = stored else {
         return Ok(Gate::Deferred);
     };
     if parent_revoked {
@@ -435,6 +453,25 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
             cause: RevokeCause::HashMismatch { core: stored, run },
             detail,
         });
+    }
+    // A card can approve an older install, but it cannot approve copied bytes
+    // on this computer. Defer before treating a replaced approval as lost.
+    if waiting {
+        return Ok(Gate::Deferred);
+    }
+    let mut catalog_approval_lost = false;
+    if let Some(copy) = copy {
+        let by_install = copy.install_pin
+            && copy.installed
+            && (copy.serving
+                || crate::catalog_consumer::catalog_install_covers_run(
+                    conn,
+                    copy.package,
+                    version,
+                    &hash,
+                )?);
+        approved |= by_install;
+        catalog_approval_lost = copy.replaced && !approved;
     }
     if persona_held {
         return Ok(Gate::Revoked {

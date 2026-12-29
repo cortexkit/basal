@@ -366,7 +366,7 @@ impl Installed {
             "SELECT version,code_hash,manifest,revoked_at IS NOT NULL,
                     json_type(connect_refs) IS 'text' AND json_extract(connect_refs,'$') <> '',
                     connect_refs IS NOT NULL,op_kinds
-             FROM catalog_installs
+             FROM checked_catalog_installs
              WHERE package=?1 AND installed=1",
             [package],
             |r| {
@@ -529,7 +529,7 @@ pub(crate) fn settle_local_hold(
     // that the copy runs, and then nothing but this ends the card.
     let flows = tx
         .prepare(
-            "SELECT c.flow_id FROM catalog_copies c JOIN catalog_installs i USING(package)
+            "SELECT c.flow_id FROM catalog_copies c JOIN checked_catalog_installs i USING(package)
          JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
          WHERE c.agent_id=?1 AND i.installed=1 AND i.revoked_at IS NULL
          AND c.intent='on' AND f.removed=0 AND f.approved_version=c.version AND c.removed_by IS NULL
@@ -627,7 +627,7 @@ pub(crate) fn ask_again(
         .prepare(
             "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update',a.version,a.disposition
              FROM catalog_copies c
-             JOIN catalog_installs i ON i.package=c.package AND i.installed=1 AND i.revoked_at IS NULL
+              JOIN checked_catalog_installs i ON i.package=c.package AND i.installed=1 AND i.revoked_at IS NULL
              JOIN catalog_copy_cards a ON a.rowid=(SELECT MAX(n.rowid) FROM catalog_copy_cards n
                  WHERE n.flow_id=c.flow_id AND n.intent_seq=c.intent_seq)
              LEFT JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
@@ -1062,12 +1062,17 @@ pub(crate) fn reconcile_copy_version(
     }
 
     use catalog_consumer::StoredGrants;
-    let previous = StoredGrants::load(tx, &package, version)?;
+    let previous = StoredGrants::checked_previous(tx, &package, version)?;
     let next = StoredGrants::load(tx, &package, target.version)?;
     // A copy approved by the catalog install needs a card if that approval
     // cannot cover the target version, even if the grants did not grow. A copy
     // with statements also needs a card: the vault has not confirmed the grant.
-    if approved_via_install || had_statements || !next.growth_from(&previous).is_empty() {
+    if approved_via_install
+        || had_statements
+        || previous
+            .as_ref()
+            .is_none_or(|previous| !next.growth_from(previous).is_empty())
+    {
         let last_attempt = tx
             .query_row(
                 "SELECT version,disposition FROM catalog_copy_cards
