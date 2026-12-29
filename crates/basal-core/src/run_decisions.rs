@@ -225,6 +225,7 @@ impl RecoveredHosts {
                     if let Some(choice) = recovered_resolution(card, &before)
                         && cas(tx, card, CardState::Applied, Some(choice), now)?
                     {
+                        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                         restored_use::mark_flow_used_in_tx(tx, &card.flow_id)?;
                     }
                 }
@@ -342,6 +343,7 @@ impl RecoveredHosts {
                 let changed = cas(tx, &card, state, choice, now)?;
                 if changed {
                     if choice.is_some() && stands {
+                        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                         restored_use::mark_flow_used_in_tx(tx, &card.flow_id)?;
                     }
                     crate::reconcile::audit_answer(
@@ -608,6 +610,7 @@ impl RecoveredHosts {
             records.append(state.generation, Body::Resolution(record))?;
             if resolution != Resolution::Cancel {
                 self.store.write(|tx| {
+                    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                     restored_use::mark_flow_used_in_tx(tx, run.flow())?;
                     crate::reconcile::audit_answer(
                         tx,
@@ -743,6 +746,7 @@ impl RecoveredHosts {
                 }
                 let receipt =
                     Receipt::Value(crate::ids::payload_hash(outcome.settlement, &outcome.value));
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                 restored_use::mark_flow_used_in_tx(tx, &history.flow_id)?;
                 if sql::settle_obligation(tx, id, position, row.handle.as_deref(), receipt, now)?
                     != SettleResult::Settled
@@ -795,6 +799,7 @@ impl RecoveredHosts {
                 {
                     return Err(CoreError::Invalid("superseded obligation attempt".into()));
                 }
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                 restored_use::mark_flow_used_in_tx(tx, &history.flow_id)?;
                 if !crate::closed_obligations::settle_answered(tx, id, position, choice, now)? {
                     return Err(CoreError::Invalid("obligation changed".into()));
@@ -1026,6 +1031,7 @@ impl TerminalEffects for CancelEffects {
 }
 impl TerminalWrite for CancelWrite {
     fn apply(&self, tx: &Transaction<'_>) -> Result<()> {
+        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
         restored_use::mark_flow_used_in_tx(tx, &self.flow_id)?;
         self.inner.apply(tx)?;
         if let Some(card) = &self.card {
@@ -1054,6 +1060,7 @@ impl RecoveredHosts {
                 ));
             }
             let live = sql::live(tx, id)?.ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
+            crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
             restored_use::mark_flow_used_in_tx(tx, &live.flow_id)?;
             sql::close_history_lost(tx, &live, now, sql::LostSnapshotMode::LiveReconcile)?;
             sql::advance_log_hwm(tx, self.watermark.synced_lsn())?;

@@ -431,6 +431,7 @@ fn prepare_in_tx(
         restored_programs_digest,
     };
     binding::save_prepared(tx, &summary, end_facts, cutoff)?;
+    undo::use_mark::prepare_in_tx(tx, inputs.run_id, restored_at_ms)?;
     catalog.save(tx, inputs.run_id)?;
     Ok(summary)
 }

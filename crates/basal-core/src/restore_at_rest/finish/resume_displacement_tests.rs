@@ -283,6 +283,8 @@ fn uninstall_keeps_the_wait_without_revoking_the_source_or_repeating_a_cleanup()
 
 #[test]
 fn newer_card_displaces_the_keyed_resume_and_its_late_answer_is_consumed() {
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
+
     let f = fixture(
         "newer-card-over-key-wait",
         interval(),
@@ -309,9 +311,11 @@ fn newer_card_displaces_the_keyed_resume_and_its_late_answer_is_consumed() {
         &f,
         Vault::new(|_| panic!("a displaced attempt must not poll the vault")),
     );
+    replacement::seed_unused(rt.store());
     assert!(answer(&rt, &pin));
     assert!(answer(&rt, &higher));
     rt.poll_flow_install_keys().unwrap();
+    replacement::assert_use(rt.store(), ReplacementUse::Unused);
     let flow = rt.flow(FLOW).unwrap().unwrap();
     assert!(!flow.enabled);
     assert_eq!(flow.approved_version, Some(PIN + 1));

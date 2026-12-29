@@ -274,6 +274,7 @@ pub(super) fn turn_off(
     if let Some(reply) = replay(tx, package, agent, &id, generation, "remove", None)? {
         return Ok((reply, false));
     }
+    let was_on = CopyIntent::read(tx, package, agent)?.on;
     let has_intent = tx.execute(
         "UPDATE catalog_copies SET intent='off',intent_seq=intent_seq+1,
          first_use_code=NULL,update_version=NULL,update_code=NULL,
@@ -293,6 +294,9 @@ pub(super) fn turn_off(
     }
     let reply = json!({"flow_id":id,"generation":generation,"removed":removed});
     record(tx, package, agent, generation, "remove", &reply)?;
+    if was_on || removed {
+        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+    }
     Ok((reply, removed))
 }
 
@@ -1568,6 +1572,7 @@ fn ensure_copy(
             refused("package_has_params")
         });
     }
+    let mut changed = !intent.on;
     let mut reply = match (installed, active_version) {
         (None, _) => {
             record_intent(tx, id, package, agent, seq)?;
@@ -1586,12 +1591,13 @@ fn ensure_copy(
                 )?
                 .is_some()
             {
-                reconcile_copy_version(tx, id, now, schedule)?;
+                changed |= reconcile_copy_version(tx, id, now, schedule)?;
             }
             let (version, approved_via_install): (u32, bool) = tx.query_row(
                 "SELECT version,approved_via IS 'catalog_install' FROM catalog_copies WHERE flow_id=?1",
                 [id], |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            changed |= Some(version) != active_version;
             let mut reply =
                 json!({"flow_id":id,"generation":generation,"state":"ensured","version":version});
             if approved_via_install {
@@ -1643,6 +1649,7 @@ fn ensure_copy(
                         )
                         .into());
                     }
+                    changed = true;
                     json!({"flow_id":id,"generation":generation,"state":"ensured","version":target.version,
                         "approval":{"kind":"catalog_install"}})
                 } else {
@@ -1665,6 +1672,7 @@ fn ensure_copy(
                         schedule,
                         CopyReconciliation::Ordinary,
                     )?;
+                    changed = true;
                     json!({"flow_id":id,"generation":generation,"state":"ensured","version":target.version,
                         "approval":{"kind":"catalog_install"}})
                 } else {
@@ -1693,6 +1701,9 @@ fn ensure_copy(
     )?;
     reply["seq"] = json!(event_seq);
     record(tx, package, agent, generation, "ensure", &reply)?;
+    if changed {
+        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+    }
     Ok(reply)
 }
 
@@ -1712,6 +1723,7 @@ fn reserve_update_for_ensure(
         "UPDATE catalog_copies SET update_version=?2,update_code=NULL WHERE flow_id=?1",
         params![id, target.version],
     )?;
+    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
     catalog_copy_cards::reserve(
         tx,
         catalog_copy_cards::Reservation {
@@ -1748,6 +1760,7 @@ fn reserve_card(
         tx.execute("UPDATE catalog_copy_cards SET ensure_generation=?2 WHERE card_id=?1 AND origin='ensure' AND ensure_generation IS NULL", params![card, generation])?;
         return Ok(card);
     }
+    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
     Ok(catalog_copy_cards::reserve(
         tx,
         catalog_copy_cards::Reservation {

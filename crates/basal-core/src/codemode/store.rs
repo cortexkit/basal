@@ -300,6 +300,7 @@ pub fn insert_run(tx: &Transaction, run: &NewRun, ended: Option<&Terminal>) -> R
     )?;
     if inserted == 1 {
         share_catalog(tx, run.catalog_digest, run.catalog)?;
+        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
     }
     Ok(inserted == 1)
 }

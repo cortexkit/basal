@@ -23,6 +23,7 @@ use crate::error::{CoreError, Result};
 use crate::flow_actions::FlowFacts;
 use crate::ids::code_hash;
 use crate::manifest::{Audience, Manifest, ManifestError, OpRef, TargetAuthority};
+use crate::restore_at_rest::undo::mark_used_in_tx as mark_replacement_used;
 use crate::runtime::Runtime;
 use crate::schedule::{self, Approval, ScheduledFlow, SchedulerConfig};
 
@@ -1751,6 +1752,7 @@ fn approve_version(
             VersionChange::Active,
             now_ms,
         )?;
+        mark_replacement_used(tx)?;
     }
     if provenance == ApprovalProvenance::Card {
         crate::agent_move::restored_use::mark_owners_in_tx(
@@ -2029,10 +2031,18 @@ pub fn revoke(
         .optional()?
         .flatten();
     if package.is_some() {
-        return revoke_instance(tx, flow_id, version, reason, now_ms);
+        let changed = revoke_instance(tx, flow_id, version, reason, now_ms)?;
+        if changed {
+            mark_replacement_used(tx)?;
+        }
+        return Ok(changed);
     }
     if crate::packages::is_registered(tx, flow_id)? {
-        return revoke_package(tx, flow_id, version, reason, now_ms);
+        let changed = revoke_package(tx, flow_id, version, reason, now_ms)?;
+        if changed {
+            mark_replacement_used(tx)?;
+        }
+        return Ok(changed);
     }
     let row: Option<(String, Option<i64>)> = tx
         .query_row(
@@ -2078,6 +2088,7 @@ pub fn revoke(
         VersionChange::Revoked,
         now_ms,
     )?;
+    mark_replacement_used(tx)?;
     Ok(true)
 }
 
@@ -2658,6 +2669,9 @@ impl Runtime {
                 None
             };
             let installed = record(tx, &manifest, request, validation, now)?;
+            if installed.new {
+                mark_replacement_used(tx)?;
+            }
             // The settings don't stand for the operator where a loop is allowed,
             // and a card may have been filed since the bytes were read.
             let undecided = installed.new
@@ -2768,6 +2782,9 @@ impl Runtime {
             crate::agent_move::refuse_held_flow(tx, flow_id)?;
             let owner = crate::agent_move::restored_use::flow_owner(tx, flow_id)?;
             let changed = disable(tx, flow_id, actor, reason, now)?;
+            if changed {
+                mark_replacement_used(tx)?;
+            }
             if changed && matches!(actor, Actor::Agent(_) | Actor::Operator(_)) {
                 crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
             }
@@ -2831,6 +2848,7 @@ impl Runtime {
                 "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
                 [flow_id],
             )?;
+            mark_replacement_used(tx)?;
             if matches!(actor, Actor::Agent(_) | Actor::Operator(_)) {
                 crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
             }
@@ -2853,7 +2871,13 @@ impl Runtime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn enable_flow(&self, flow_id: &str) -> std::result::Result<bool, InstallError> {
         let now = self.config().clock.now_ms();
-        decide(self, |tx| enable(tx, flow_id, now))
+        decide(self, |tx| {
+            let changed = enable(tx, flow_id, now)?;
+            if changed {
+                mark_replacement_used(tx)?;
+            }
+            Ok(changed)
+        })
     }
 
     /// Enables a disabled flow on behalf of `actor`, deciding whether the
@@ -2873,6 +2897,7 @@ impl Runtime {
             let changed = enable_for(tx, flow_id, actor, now, true)?;
             creation = self.start_owed_creation(tx, flow_id, now)?;
             if changed {
+                mark_replacement_used(tx)?;
                 crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
             }
             Ok(changed)

@@ -94,6 +94,7 @@ fn only_the_exact_two_text_values_are_readable() {
 #[test]
 fn restored_use_marks_only_successful_direct_install_and_flow_edits() {
     use crate::agent_move::tests::AGENT;
+    use crate::restore_at_rest::undo::{ReplacementUse, use_mark_tests as replacement};
     use crate::runtime_authorization_regressions::TestRuntime;
     use serde_json::json;
 
@@ -114,14 +115,25 @@ fn restored_use_marks_only_successful_direct_install_and_flow_edits() {
     let expected = |state| {
         assert_mark(rt, AGENT, state);
         assert_mark(rt, "operator", State::Unused);
+        replacement::assert_use(
+            rt.store(),
+            if state == State::Used {
+                ReplacementUse::Used
+            } else {
+                ReplacementUse::Unused
+            },
+        );
     };
+    let reset = || replacement::seed_unused(rt.store());
     reset_marks(rt, &[AGENT, "operator"]);
+    reset();
     let installed = rt.install(&request).unwrap();
     assert!(installed.new);
     expected(State::Used);
     rt.approve(flow, 1, &installed.code_hash, "card").unwrap();
 
     reset_marks(rt, &[AGENT]);
+    reset();
     assert!(!rt.install(&request).unwrap().new);
     assert!(!rt.enable_flow_as(flow, &person).unwrap());
     assert!(
@@ -133,15 +145,18 @@ fn restored_use_marks_only_successful_direct_install_and_flow_edits() {
     expected(State::Used);
 
     reset_marks(rt, &[AGENT]);
+    reset();
     assert!(!rt.disable_flow(flow, &person, "manual").unwrap());
     expected(State::Unused);
     assert!(rt.enable_flow_as(flow, &person).unwrap());
     expected(State::Used);
 
     reset_marks(rt, &[AGENT]);
+    reset();
     assert!(rt.uninstall_flow(flow).unwrap());
     expected(State::Used);
     reset_marks(rt, &[AGENT]);
+    reset();
     assert!(!rt.uninstall_flow(flow).unwrap());
     expected(State::Unused);
 }

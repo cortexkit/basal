@@ -990,6 +990,7 @@ pub fn answer_on(
     };
     let settle_answer = |state: CardState| -> Result<()> {
         if settle(state)? == 1 {
+            crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
             if let Some(agent) = resume_agent.as_deref() {
                 restored_use::mark_owners_in_tx(tx, Some(agent), None)?;
             } else {

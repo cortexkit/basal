@@ -125,7 +125,117 @@ fn current_review(store: &Store) -> (Review, Vec<Finding>) {
 }
 
 #[test]
+fn durable_use_starts_at_first_timer_admission_after_release() {
+    use crate::restore_at_rest::undo::use_mark::read_unused;
+    use crate::{Config, Durability, InstallRequest, NoHooks, Runtime};
+    use basal_host::{MockCatalog, mock::MockHost};
+    use std::sync::Arc;
+
+    let f = Fixture::new("durable-use-released-timer");
+    let source = f.root().join("source");
+    let placed = f.root().join("placed");
+    for path in [&source, &placed] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let source_db = source.join("core.db");
+    let placed_db = placed.join("core.db");
+    let catalog = Arc::new(MockCatalog::standard());
+    let author = "agent-a";
+    catalog.add_agent(author);
+    let clock = Clock::manual(1_000);
+    let start = |store| {
+        Runtime::new(
+            Arc::new(store),
+            Arc::new(MockHost::new()),
+            catalog.clone(),
+            Arc::new(NoHooks),
+            None,
+            Config {
+                clock: clock.clone(),
+                ..Config::default()
+            },
+        )
+        .unwrap()
+    };
+    let donor = start(Store::open(&source_db, Durability::throwaway()).unwrap());
+    let installed = donor
+        .install(&InstallRequest {
+            script: "return 1;".into(),
+            manifest: json!({"id":"timer", "version":1, "purpose":"Test restored timer admission.",
+                "explanation":"Runs once a minute without making any calls or changing stored data.",
+                "trigger":{"schedule":{"interval":"1m"}}})
+            .to_string(),
+            author: author.into(),
+            loop_override: false,
+        })
+        .unwrap();
+    donor
+        .approve("timer", 1, &installed.code_hash, "card")
+        .unwrap();
+    let due = donor
+        .scheduler()
+        .unwrap()
+        .schedule("timer")
+        .unwrap()
+        .unwrap()
+        .next_due
+        .unwrap();
+    drop(donor);
+    std::fs::copy(source_db, &placed_db).unwrap();
+
+    let offline = Store::open(&placed_db, Durability::throwaway()).unwrap();
+    prepare(&offline, INPUTS).unwrap();
+    drop(offline);
+    let store = open(&placed).unwrap();
+    store.set_clock(Clock::manual(INPUTS.read_at_ms));
+    let (review, findings) = current_review(&store);
+    assert!(review.would_resume().contains("timer"));
+    assert!(matches!(
+        finish(
+            &store,
+            INPUTS.run_id,
+            FinishDecision::Reviewed {
+                review_id: review.review_id(),
+                choice: ReleaseChoice::SwitchBackOn,
+                findings: &findings,
+            },
+        )
+        .unwrap(),
+        FinishOutcome::Recorded { .. }
+    ));
+    drop(store);
+    clock.set(INPUTS.read_at_ms);
+    let rt = start(open(&placed).unwrap());
+    let scheduler = rt.scheduler().unwrap();
+    let scheduled = scheduler.schedule("timer").unwrap().unwrap();
+    assert_eq!(scheduled.next_due, Some(due));
+    assert!(scheduler.tick().unwrap().admitted.is_empty());
+    assert_eq!(
+        rt.store().read(read_unused).unwrap(),
+        Some((INPUTS.run_id.into(), INPUTS.restored_at_ms))
+    );
+    clock.set(due.as_millisecond());
+    let tick = scheduler.tick().unwrap();
+    let quarantine = rt
+        .store()
+        .read(|conn| {
+            let mut rows =
+                conn.prepare("SELECT detail FROM audit WHERE action='schedule.corrupt'")?;
+            Ok(rows
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert!(quarantine.is_empty(), "{quarantine:?}");
+    assert!(scheduler.dropped().unwrap().is_empty());
+    assert_eq!(tick.new_runs().len(), 1, "{tick:?}");
+    assert_eq!(rt.store().read(read_unused).unwrap(), None);
+}
+
+#[test]
 fn restore_review_receipts_match_readback_after_restart() {
+    use crate::restore_at_rest::undo::use_mark::read_unused;
+
     let mut cases = Vec::new();
     for (choice, other) in [
         (ReleaseChoice::KeepAllOff, ReleaseChoice::SwitchBackOn),
@@ -135,6 +245,8 @@ fn restore_review_receipts_match_readback_after_restart() {
         let store = serving(&mut f);
         let (review, findings) = current_review(&store);
         assert!(review.would_resume().contains("timer"));
+        let unused = Some((INPUTS.run_id.into(), INPUTS.restored_at_ms));
+        assert_eq!(store.read(read_unused).unwrap(), unused);
         let run = INPUTS.run_id;
         let review_id = review.review_id();
         let decision = |choice| FinishDecision::Reviewed {
@@ -154,6 +266,7 @@ fn restore_review_receipts_match_readback_after_restart() {
         );
         drop(store);
         let reopened = open(f.root()).unwrap();
+        assert_eq!(reopened.read(read_unused).unwrap(), unused);
         let readback = reopened
             .read(|conn| released_receipt(conn, run))
             .unwrap()

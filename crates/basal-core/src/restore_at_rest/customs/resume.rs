@@ -258,6 +258,7 @@ pub(crate) fn prepare_in_tx(
          WHERE flow_id=?1 AND disabled_by=?2",
         params![flow, replacement_stop::ACTOR],
     )?;
+    crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
     agent_move::restored_use::mark_owners_in_tx(
         tx,
         target.move_owner.as_deref(),

@@ -474,7 +474,15 @@ pub(crate) fn update_catalog_install_pin(
     )?;
     let runs = if state == CatalogPinState::Revoked {
         catalog_copies::stop_revoked_version(tx, package, version)?;
-        crate::catalog_templates::end_instances(tx, package, Some(version), generation, now_ms)?
+        let runs = crate::catalog_templates::end_instances(
+            tx,
+            package,
+            Some(version),
+            generation,
+            now_ms,
+        )?;
+        crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+        runs
     } else {
         Vec::new()
     };
@@ -689,6 +697,7 @@ impl Runtime {
                 params![package, by],
             )?;
             cards::withdraw_package_cards(tx, package, self.config().clock.now_ms())?;
+            crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
             Ok(json!({"package":package,"by":by}))
         })
     }
@@ -871,6 +880,9 @@ impl Runtime {
             } else {
                 None
             };
+            if new || unowned {
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+            }
             Ok(registration(new, validated_for_card, status))
         })
     }
@@ -907,7 +919,7 @@ impl Runtime {
             }
             let row = tx
                 .query_row(
-                    "SELECT catalog_values IS NOT NULL, state='revoked', catalog_observed_at_ms \
+                    "SELECT catalog_values IS NOT NULL, state='revoked', catalog_observed_at_ms, catalog_held \
                       FROM package_approvals WHERE package=?1 AND version=?2",
                     params![package, version],
                     |r| {
@@ -915,11 +927,12 @@ impl Runtime {
                             r.get::<_, bool>(0)?,
                             r.get::<_, bool>(1)?,
                             r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, bool>(3)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((registered_with_catalog, revoked, watermark)) = row else {
+            let Some((registered_with_catalog, revoked, watermark, held)) = row else {
                 return Err(refused("version_unregistered"));
             };
             if !registered_with_catalog {
@@ -941,6 +954,9 @@ impl Runtime {
                  WHERE package=?1 AND version=?2",
                 params![package, version, state == CatalogPinState::Stale, catalog, observed_at_ms],
             )?;
+            if held != (state == CatalogPinState::Stale) || state == CatalogPinState::Revoked {
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+            }
             Ok(true)
         })?;
         if !removed_runs.is_empty() {
@@ -1162,7 +1178,8 @@ impl Runtime {
                 previous == Some(version),
                 now,
             )?;
-            let stored_values = values.as_ref().map(crate::templates::canonical_params);
+            let canonical = values.as_ref().map(crate::templates::canonical_params);
+            let params_changed = stored_values != canonical;
             if let Some(values) = &values {
                 crate::templates::effective(&mut manifest, values);
             }
@@ -1182,7 +1199,7 @@ impl Runtime {
                     persona_id=COALESCE(excluded.persona_id, (SELECT p.persona_id FROM package_personas p
                         WHERE p.package=excluded.package AND p.version=excluded.approved_version
                           AND p.persona_id=flows.persona_id))",
-                params![id, agent, version, now, package, persona.map(|persona| persona.id.as_str()), made_by, stored_values],
+                params![id, agent, version, now, package, persona.map(|persona| persona.id.as_str()), made_by, canonical],
             )?;
             if was_removed {
                 crate::events::refuse_waiting(tx, &id)?;
@@ -1246,6 +1263,9 @@ impl Runtime {
                 Some(version),
                 &reply,
             )?;
+            if new || liveness_changed || replaced || params_changed {
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+            }
             Ok(reply)
         };
         let result = identity::write(
@@ -1342,6 +1362,7 @@ impl Runtime {
                     .map_err(|e| CoreError::Invalid(e.to_string()))?;
                 schedule::table::disable(tx, &id, now)?;
                 targets = crate::run_removal::capture(tx, &id, now_ms)?;
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
             }
             let reply = json!({"flow_id":id,"generation":incoming,"removed":changed!=0});
             record_generation(tx, package, agent, incoming, "remove", None, &reply)?;

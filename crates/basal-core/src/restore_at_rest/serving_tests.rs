@@ -279,11 +279,17 @@ fn incomplete_and_malformed_evidence_is_never_an_ordinary_open() {
 
 #[test]
 fn restart_preserves_new_keyed_work_but_refuses_a_lost_exclusion_or_changed_floor() {
+    use super::undo::use_mark::read_unused;
+
     let mut f = rich_fixture("serving-mixed-programs");
     let summary = prepare(f.store(), INPUTS).unwrap();
     drop(f.take_reopened());
     let first = open(f.root()).unwrap();
     let id = first.store_id().to_owned();
+    assert_eq!(
+        first.read(read_unused).unwrap(),
+        Some((INPUTS.run_id.into(), INPUTS.restored_at_ms))
+    );
     first
         .write(|tx| {
             assert!(insert_run(tx, &new_program("local-run", 30_000), None)?);
@@ -300,6 +306,7 @@ fn restart_preserves_new_keyed_work_but_refuses_a_lost_exclusion_or_changed_floo
 
     let restart = open(f.root()).unwrap();
     held(&restart, &summary);
+    assert_eq!(restart.read(read_unused).unwrap(), None);
     assert_eq!(restart.store_id(), id);
     assert_eq!(restart.read(store::running_runs).unwrap(), ["local-run"]);
     restart.read(|conn| {

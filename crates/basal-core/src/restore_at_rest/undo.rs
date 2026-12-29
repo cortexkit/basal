@@ -4,11 +4,12 @@ mod encoding;
 mod permissions;
 mod timing;
 mod transaction;
-mod use_mark;
+pub(in crate::restore_at_rest) mod use_mark;
 
 pub use permissions::{RemovalDisposition, RemovalRecord, RemovalScope, RemovalSource};
 pub use transaction::{ApplyInputs, ApplyOutcome};
 pub use use_mark::ReplacementUse;
+pub(crate) use use_mark::mark_used_in_tx;
 
 use encoding::Named;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -159,3 +160,5 @@ impl<'de> Deserialize<'de> for UndoEffects {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod use_mark_tests;

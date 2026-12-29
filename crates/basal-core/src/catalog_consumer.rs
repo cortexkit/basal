@@ -893,16 +893,21 @@ impl Runtime {
                 })?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
             let now = self.config().clock.now_ms();
+            let mut install_changed = false;
             let mut reserved_cards = false;
             let mut settled_changed = false;
             let mut kind_changes = Vec::new();
             for (entry, stored) in roots.iter().zip(existing) {
                 let root = &entry.root;
+                let prior = previous.get(&root.package).copied();
                 let write = if stored.is_some() {
                     InstallWrite::Reuse
                 } else {
                     InstallWrite::Insert
                 };
+                if !install_changed {
+                    install_changed = catalog_install_changes(tx, entry, write)?;
+                }
                 let waiting = write_catalog_install(tx, entry, sequence, write)?;
                 // A generation can install a pin denied during restore or
                 // reported revoked by Catalog. Revoke it before copies can use it.
@@ -926,7 +931,6 @@ impl Runtime {
                 {
                     revoked_runs.extend(runs);
                 }
-                let prior = previous.get(&root.package).copied();
                 let replaced = prior.filter(|&(version, _, _)| version != root.version);
                 if let Some((version, _, Some(was_template))) = replaced
                     && was_template != entry.manifest.params.is_some()
@@ -976,6 +980,9 @@ impl Runtime {
             // older in-flight read can't reinstall flows after this commit.
             let no_ack_needed = acknowledged || (roots.is_empty() && previous.is_empty());
             write_catalog_progress(tx, sequence, id, no_ack_needed)?;
+            if install_changed || reserved_cards {
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+            }
             Ok(Ok(Commit::Applied {
                 observation_changed,
                 reserved_cards,
@@ -1120,6 +1127,9 @@ impl Runtime {
             if let Some(marker) = released_marker.filter(|_| settled_changed) {
                 marker.save(tx)?;
             }
+            if detached {
+                crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
+            }
             Ok(Some(detached))
         })?;
         let Some(detached) = detached else {
@@ -1239,6 +1249,47 @@ enum InstallWrite {
     Insert,
     Reuse,
     RepairCopy,
+}
+
+/// A new Catalog sequence can commit identical install facts. Compare the
+/// selected version, archive identity and access fields, not the sequence.
+fn catalog_install_changes(
+    tx: &Transaction<'_>,
+    entry: &PreparedRoot,
+    write: InstallWrite,
+) -> crate::Result<bool> {
+    if matches!(write, InstallWrite::Insert) {
+        return Ok(true);
+    }
+    let root = &entry.root;
+    let connect_refs = entry
+        .connect_ref
+        .as_ref()
+        .map(|reference| serde_json::json!(reference).to_string());
+    let repaired_kinds = match (write, &entry.observed) {
+        (InstallWrite::RepairCopy, Some(observed)) => Some(observed.encode_kinds()?),
+        _ => None,
+    };
+    Ok(tx
+        .prepare_cached(
+            "SELECT installed=0 OR item_id IS NOT ?3 OR incarnation IS NOT ?4
+             OR catalog_semver IS NOT ?5 OR archive_sha256 IS NOT ?6
+             OR connect_refs IS NOT ?7 OR (?8 IS NOT NULL AND op_kinds IS NOT ?8)
+         FROM catalog_installs WHERE package=?1 AND version=?2",
+        )?
+        .query_row(
+            params![
+                root.package,
+                root.version,
+                root.item_id,
+                root.incarnation,
+                root.catalog_semver,
+                root.archive_sha256,
+                connect_refs,
+                repaired_kinds
+            ],
+            |row| row.get(0),
+        )?)
 }
 
 fn write_catalog_install(
