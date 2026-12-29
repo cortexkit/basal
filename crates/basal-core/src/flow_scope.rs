@@ -1,6 +1,6 @@
 //! Scope publication and readiness for persisted flow versions.
 use crate::error::Result;
-use crate::restore_at_rest::undo::denial::denied;
+use crate::restore_at_rest::undo::denial::{denied, run_denied};
 use basal_host::flow_refusal::FlowRefusal;
 use basal_host::flow_scope::{catalog_flow_route_key, flow_route_key, route_key};
 use rusqlite::{Transaction, params};
@@ -78,6 +78,8 @@ macro_rules! retained_versions {
             $run,
             ".flow_id=?1",
             $where,
+            " AND NOT ",
+            run_denied!(concat!($run, ".run_id")),
             " AND NOT ",
             denied!(
                 "COALESCE(c.install_id,p.install_id,i.install_id)",

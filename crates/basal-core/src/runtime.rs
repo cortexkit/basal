@@ -984,6 +984,8 @@ impl Runtime {
     /// activations acknowledging the same intent concurrently. A crash may
     /// redeliver an intent, as the host's acknowledgement API allows.
     pub(crate) fn flush_refusals(&self) -> Result<()> {
+        use crate::restore_at_rest::undo::denial::is_run_denied;
+
         if self.is_stopping() {
             return Ok(());
         }
@@ -1002,7 +1004,14 @@ impl Runtime {
                 .and_then(|saved| Ok((saved.request()?, saved.refusal()?)));
             match decoded {
                 Ok((request, refusal)) => {
-                    self.shared.host.refusal_committed(&request, &refusal);
+                    // The outcome is already recorded. Drop only the queued
+                    // acknowledgement when the run's installation is denied.
+                    if !self
+                        .store()
+                        .read(|c| Ok(is_run_denied(c, &request.run_id)?))?
+                    {
+                        self.shared.host.refusal_committed(&request, &refusal);
+                    }
                 }
                 // It can never be delivered, and the refusal itself is already
                 // recorded with its run. Every activation and every start

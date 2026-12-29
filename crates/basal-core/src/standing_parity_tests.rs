@@ -4854,3 +4854,114 @@ fn undo_denial_drops_routes_retained_by_live_or_unsettled_work() {
         }
     }
 }
+
+#[test]
+fn undo_denial_retains_only_successor_routes_after_same_version_id_rotation() {
+    use crate::restore_at_rest::undo::denial::fixture_denial;
+
+    for managed in [false, true] {
+        let mut wire_slot = None;
+        let fixture = TestRuntime::with_host_factory(|_store| {
+            let wire = Arc::new(RetentionTransport::default());
+            wire_slot = Some(wire.clone());
+            let dyn_wire: Arc<dyn Transport> = wire;
+            let catalog = Arc::new(basal_host::subc_catalog::SubcCatalog::new(dyn_wire.clone()));
+            Arc::new(basal_host::routing::ModuleOpsHost::new(dyn_wire, catalog))
+        });
+        let wire = wire_slot.unwrap();
+        let rt = &fixture.rt;
+        if managed {
+            let transport: Arc<dyn Transport> = wire.clone();
+            rt.start_flow_scope_authority(&transport);
+        }
+        let flow = "undo-rotate";
+        rt.store()
+            .write(|tx| {
+                let mut b = FixtureBuilder::new(tx);
+                b.flow(flow, &flow_agent(flow), None, Some(2), false);
+                b.own_row(flow, 1, OwnOpts::superseded(Some(5)));
+                b.own_row(flow, 2, OwnOpts::APPROVED);
+                b.live_run("old-live", flow, 1, None);
+                b.history_run("old-unsettled", flow, 1, false);
+                tx.execute(
+                    "UPDATE installs SET install_id='old-id' WHERE flow_id=?1 AND version=1",
+                    [flow],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let retained = || {
+            rt.release_unused_flow_routes_for(flow).unwrap();
+            wire.live_sets.lock().unwrap()[flow].clone()
+        };
+        let key = |version| flow_route_key(flow, version);
+        assert_eq!(retained(), BTreeSet::from([key(1), key(2)]));
+        rt.store()
+            .write(|tx| {
+                fixture_denial(tx, flow, "old-id", 1, false)?;
+                tx.execute(
+                    "UPDATE installs SET install_id='new-id' WHERE flow_id=?1 AND version=1",
+                    [flow],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(retained(), BTreeSet::from([key(2)]), "managed={managed}");
+        rt.store()
+            .write(|tx| {
+                let mut b = FixtureBuilder::new(tx);
+                b.seq = 100;
+                b.live_run("new-live", flow, 1, None);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(retained(), BTreeSet::from([key(1), key(2)]));
+        rt.store()
+            .read(|c| {
+                assert!(source::for_run(c, NOW, flow, 1, "old-live")?.is_none());
+                assert!(source::for_run(c, NOW, flow, 1, "old-unsettled")?.is_none());
+                assert!(source::for_run(c, NOW, flow, 1, "new-live")?.is_some());
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn undo_denial_membership_matches_exact_pins_scope_and_unsettled_deliveries() {
+    use crate::restore_at_rest::undo::denial::{fixture_denial, is_run_denied};
+
+    let mut conn = crate::runtime_authorization_regressions::connection();
+    let tx = conn.transaction().unwrap();
+    let mut b = FixtureBuilder::new(&tx);
+    let flow = "undo-pin";
+    b.flow(flow, &flow_agent(flow), None, Some(2), false);
+    b.own_row(flow, 1, OwnOpts::superseded(Some(5)));
+    b.own_row(flow, 2, OwnOpts::APPROVED);
+    let pin = b.pin(flow, 1);
+    b.live_run("instance-run", flow, 1, None);
+    b.live_run("catalog-matching", flow, 1, Some(&pin));
+    b.live_run("catalog-nonmatching", flow, 1, Some("another-pin"));
+    b.live_run("catalog-other-version", flow, 2, Some(&pin));
+    b.history_run("closed-with-open-delivery", flow, 1, false);
+    b.history_run("closed-without-open-delivery", flow, 1, true);
+    b.history_run("catalog-closed-with-open-delivery", flow, 1, false);
+    tx.execute(
+        "INSERT INTO catalog_run_installs VALUES ('catalog-closed-with-open-delivery',?1,?2)",
+        params![flow, pin],
+    )
+    .unwrap();
+    fixture_denial(&tx, flow, &pin, 1, false).unwrap();
+    tx.commit().unwrap();
+    for (run, expected) in [
+        ("instance-run", true),
+        ("catalog-matching", true),
+        ("catalog-nonmatching", false),
+        ("catalog-other-version", false),
+        ("closed-with-open-delivery", true),
+        ("closed-without-open-delivery", false),
+        ("catalog-closed-with-open-delivery", true),
+    ] {
+        assert_eq!(is_run_denied(&conn, run).unwrap(), expected, "{run}");
+    }
+}

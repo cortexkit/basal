@@ -17,6 +17,25 @@ macro_rules! denied {
 }
 pub(crate) use denied;
 
+pub(crate) const RUN_DENIED: &str = "Undo denied the run's installation";
+
+macro_rules! run_denied {
+    ($run:expr) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM undo_denied_runs dr WHERE dr.run_id=",
+            $run,
+            ")"
+        )
+    };
+}
+pub(crate) use run_denied;
+
+// Approval rows can later change installation for the very same version.
+pub(crate) fn is_run_denied(conn: &Connection, run_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(concat!("SELECT ", run_denied!("?1")))?
+        .query_row([run_id], |row| row.get(0))
+}
+
 /// A denial follows the installation identity, not the flow or approval row.
 pub(crate) fn is_denied(
     conn: &Connection,
@@ -46,6 +65,36 @@ pub(super) fn insert(
         removal.flow_id,
         removal.install_id,
         scope,
+        version.map(std::num::NonZeroU32::get),
+    ])?;
+    // A Catalog pin takes precedence over current version-level identities.
+    // Include old approvals and instance pins, not just the serving version.
+    tx.prepare_cached(&format!(
+        "WITH work AS (
+            SELECT run_id,flow_version FROM live_runs WHERE flow_id=?3
+            UNION ALL
+            SELECT r.run_id,r.flow_version FROM run_history r WHERE r.flow_id=?3 AND (
+                EXISTS(SELECT 1 FROM obligations o WHERE o.run_id=r.run_id AND o.state<>'settled')
+                OR {pending}
+            )
+         )
+         INSERT INTO undo_denied_runs(exchange_id,position,run_id)
+         SELECT ?1,?2,w.run_id FROM work w
+         LEFT JOIN catalog_run_installs c ON c.run_id=w.run_id AND c.flow_id=?3
+         WHERE (?5 IS NULL OR w.flow_version=?5) AND CASE WHEN c.run_id IS NOT NULL
+             THEN c.install_id=?4
+             ELSE EXISTS(SELECT 1 FROM instance_install_ids p
+                         WHERE p.flow_id=?3 AND p.version=w.flow_version AND p.install_id=?4)
+               OR EXISTS(SELECT 1 FROM installs i
+                         WHERE i.flow_id=?3 AND i.version=w.flow_version AND i.install_id=?4
+                           AND (i.state='approved' OR i.approved_at IS NOT NULL)) END",
+        pending = crate::run_readers::RETIREMENT_PENDING,
+    ))?
+    .execute(params![
+        exchange_id,
+        position,
+        removal.flow_id,
+        removal.install_id,
         version.map(std::num::NonZeroU32::get),
     ])?;
     Ok(())

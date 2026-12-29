@@ -320,6 +320,14 @@ struct CopyRunApproval<'a> {
 }
 
 fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
+    use crate::restore_at_rest::undo::denial::{RUN_DENIED, is_run_denied};
+
+    if is_run_denied(conn, &live.run_id)? {
+        return Ok(Gate::Revoked {
+            cause: RevokeCause::AlreadyRevoked,
+            detail: RUN_DENIED.into(),
+        });
+    }
     if crate::run_removal::removed(conn, live)? {
         return Ok(Gate::Removed);
     }

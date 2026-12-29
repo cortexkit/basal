@@ -112,6 +112,9 @@ pub(super) fn for_run(
     version: u32,
     run: &str,
 ) -> Result<Option<Candidate>> {
+    if crate::restore_at_rest::undo::denial::is_run_denied(conn, run)? {
+        return Ok(None);
+    }
     let install = catalog_run_install(conn, flow, run)?;
     one(conn, now, flow, version, install.as_deref())
 }

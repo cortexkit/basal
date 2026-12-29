@@ -27,6 +27,9 @@ mod preparation;
 #[path = "staged_readiness_tests.rs"]
 mod readiness;
 
+#[path = "staged_undo_denial_tests.rs"]
+mod undo_denial;
+
 #[path = "staged_verification_tests.rs"]
 pub(crate) mod verification_matrix;
 
