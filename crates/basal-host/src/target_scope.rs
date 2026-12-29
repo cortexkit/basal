@@ -46,9 +46,16 @@ type TargetResultReporter = Box<dyn FnOnce(Option<(String, String)>) + Send>;
 pub struct TargetLease {
     pub scope: TargetScope,
     pub targets: BTreeSet<String>,
-    pub verify_current: Box<dyn FnOnce() -> Result<(), WireError> + Send>,
+    /// Rechecked before publication and again before configuring the route.
+    pub verify_current: Box<dyn Fn() -> Result<LeaseUse, WireError> + Send>,
     pub report_result: TargetResultReporter,
     pub retire: Box<dyn FnOnce() -> Result<(), WireError> + Send>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LeaseUse {
+    Publish,
+    ExistingOnly,
 }
 
 pub type TargetAuthorizer = dyn Fn(
@@ -70,6 +77,12 @@ pub struct TargetScopes {
 }
 
 impl TargetScopes {
+    pub(crate) fn live_pin(&self, run: &str, agent: &str, now: i64) -> Option<&TargetScope> {
+        self.pins
+            .get(&(run.into(), agent.into()))
+            .filter(|pin| pin.expires_at_ms > now)
+    }
+
     pub(crate) fn pinned(&self, run: &str, agent: &str) -> Option<&str> {
         self.pins
             .get(&(run.into(), agent.into()))

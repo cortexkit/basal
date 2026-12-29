@@ -155,6 +155,22 @@ impl Fixture {
     fn scheduled(&self, id: &str) {
         self.approve(id, 1, 1, json!({"schedule":{"interval":"1m"}}));
     }
+    fn catalog_copy(&self, id: &str) {
+        self.store.write(|tx| {
+            tx.execute("INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+                SELECT 'catalog',version,'item','incarnation',code_hash,script,manifest,1,'[]',1,1 FROM installs WHERE flow_id=?1", [id])?;
+            tx.execute("UPDATE flows SET package='catalog',owner='agent' WHERE flow_id=?1", [id])?;
+            tx.execute("INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,version,approved_via,serving_install_id)
+                VALUES(?1,'catalog','agent','on',1,1,'catalog_install','catalog-install')", [id])?;
+            Ok(())
+        }).unwrap();
+    }
+    fn catalog_wait(&self, waiting: bool) {
+        self.store.write(|tx| {
+            tx.execute("UPDATE catalog_installs SET awaiting_local_check=?1 WHERE package='catalog' AND version=1", [waiting])?;
+            Ok(())
+        }).unwrap();
+    }
     fn count(&self, table: &str) -> i64 {
         self.rt
             .store()
@@ -206,6 +222,157 @@ fn tick(path: &RunAdmission, at: i64) -> Result<TickReport> {
         &SchedulerConfig::default(),
         &ctx(100),
     )
+}
+
+#[test]
+fn waiting_catalog_fire_preserves_due_time_and_oldest_queued_payload() {
+    let f = Fixture::new("catalog-waiting-fire");
+    f.scheduled("waiting");
+    f.event("eligible");
+    f.event("bad");
+    f.schema();
+    f.catalog_copy("waiting");
+    let path = f.path(Arc::new(NoHooks));
+    for now in [61_000, 121_000] {
+        assert_eq!(tick(&path, now).unwrap().new_runs().len(), 1);
+    }
+    f.planned("waiting", "saved", 151_000);
+    f.planned("bad", "bad", i64::MAX);
+    f.planned("eligible", "good", 151_000);
+    let saved = || {
+        f.store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT seq,payload FROM schedule_fires WHERE flow_id='waiting'",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )?)
+            })
+            .unwrap()
+    };
+    let before = saved();
+    let now = Timestamp::from_millisecond(181_000).unwrap();
+    assert_eq!(
+        f.store
+            .read(|conn| schedule::tick::due_flows(conn, now))
+            .unwrap(),
+        ["waiting"]
+    );
+    f.catalog_wait(true);
+    f.store
+        .write(|tx| {
+            assert!(
+                schedule::tick::plan_flow_staged(tx, "waiting", now, &SchedulerConfig::default())?
+                    .is_none()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let due = || {
+        f.store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT next_due_ms FROM schedules WHERE flow_id='waiting'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(due(), 181_000);
+    let report = tick(&path, 181_000).unwrap();
+    assert!(report.coalesced.is_empty());
+    assert_eq!(report.admitted[0].flow_id, "eligible");
+    assert_eq!(f.count("schedule_dropped"), 1);
+    assert_eq!(f.count("schedule_fires"), 1);
+    assert_eq!(saved(), before);
+    assert_eq!(due(), 181_000);
+
+    let no_writer = f.path(Arc::new(CrashOn {
+        boundary: Boundary::AdmissionCommitted,
+        after: 1,
+        seen: AtomicUsize::new(0),
+    }));
+    assert!(tick(&no_writer, 181_000).unwrap().new_runs().is_empty());
+
+    // The old schedule is still on v1, but replacing the flow with checked v2
+    // must plan its missed times before the schedule itself is replaced.
+    f.store.write(|tx| {
+        tx.execute_batch("UPDATE catalog_installs SET installed=0 WHERE package='catalog';
+            INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+            SELECT package,2,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,2,1 FROM catalog_installs WHERE package='catalog';
+            UPDATE flows SET approved_version=2 WHERE flow_id='waiting';
+            UPDATE catalog_copies SET version=2 WHERE flow_id='waiting';")?;
+        let planned = schedule::tick::plan_flow(tx, "waiting", Timestamp::from_millisecond(250_000).unwrap(), &SchedulerConfig::default())?.unwrap();
+        assert!(planned.fires.iter().any(|fire| fire.payload.get("catch_up").is_some()));
+        Ok(())
+    }).unwrap();
+    assert!(due() > 250_000);
+}
+
+#[test]
+fn waiting_catalog_pin_checks_use_indexed_package_and_version() {
+    let f = Fixture::new("catalog-waiting-query-plan");
+    let plan = f
+        .store
+        .read(|conn| {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT f.flow_id FROM flows f
+                 WHERE f.flow_id=?1 AND {}",
+                crate::standing::not_waiting_catalog("f.flow_id")
+            );
+            Ok(conn
+                .prepare(&sql)?
+                .query_map(["flow"], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    let active = "SEARCH active USING INDEX catalog_installs_active (package=?)";
+    let pin = "SEARCH i USING INDEX sqlite_autoindex_catalog_installs_1 (package=? AND version=?)";
+    let flow = "SEARCH catalog_flow USING INDEX sqlite_autoindex_flows_1 (flow_id=?)";
+    assert!(plan.iter().any(|row| row.contains(flow)), "{plan:?}");
+    assert!(plan.iter().any(|row| row.contains(active)), "{plan:?}");
+    assert!(plan.iter().any(|row| row.contains(pin)), "{plan:?}");
+}
+
+#[test]
+fn waiting_catalog_events_queue_until_confirmation() {
+    let f = Fixture::new("catalog-waiting-event");
+    f.event("waiting");
+    f.event("unrelated");
+    f.schema();
+    f.catalog_copy("waiting");
+    f.catalog_wait(true);
+    let path = f.path(Arc::new(NoHooks));
+    let ctx = ctx(100);
+    let draining = |on| f.store.write(|tx| admission::set_draining(tx, on)).unwrap();
+    draining(true);
+    let report = path
+        .admit_events(&[notice(1), notice(2)], &ctx, || Ok(()))
+        .unwrap();
+    assert_eq!(report.queued, 4);
+    assert_eq!(report.admitted, 0);
+    draining(false);
+    let receipts = |flow| {
+        f.store
+            .read(|conn| {
+                Ok(conn
+                    .prepare("SELECT state FROM event_receipts WHERE flow_id=?1 ORDER BY rowid")?
+                    .query_map([flow], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+    assert_eq!(path.drain_event_backlog(&ctx).unwrap(), 2);
+    assert_eq!(path.drain_event_backlog(&ctx).unwrap(), 0);
+    assert_eq!(receipts("unrelated"), ["admitted", "admitted"]);
+    assert_eq!(receipts("waiting"), ["backlog", "backlog"]);
+    assert_eq!(f.count("trigger_inbox"), 2);
+    f.catalog_wait(false);
+    assert_eq!(path.drain_event_backlog(&ctx).unwrap(), 2);
+    assert_eq!(path.drain_event_backlog(&ctx).unwrap(), 0);
+    assert_eq!(receipts("waiting"), ["admitted", "admitted"]);
+    assert_eq!(f.count("trigger_inbox"), 4);
 }
 
 #[test]

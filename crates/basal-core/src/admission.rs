@@ -112,13 +112,14 @@ pub fn trigger_key(flow_id: &str, trigger_id: &str) -> String {
     format!("{}:{flow_id}\u{0}{trigger_id}", flow_id.len())
 }
 
-/// SQL for selecting work whose flow is neither move-held nor waiting to be
-/// confirmed here. Cleanup and transfer queries use their own eligibility.
+/// Scheduling and backlog delivery require both the owner and the Catalog
+/// package to be confirmed here. Cleanup and moves have separate rules.
 pub(crate) fn execution_ready_sql(flow: &str) -> String {
     format!(
-        "({} AND NOT {})",
+        "({} AND NOT {} AND {})",
         crate::agent_move::not_held(flow),
-        home_wait::blocks_execution_sql(flow)
+        home_wait::blocks_execution_sql(flow),
+        crate::standing::not_waiting_catalog(flow)
     )
 }
 

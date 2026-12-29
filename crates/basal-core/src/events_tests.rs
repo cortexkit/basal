@@ -1054,6 +1054,46 @@ fn max_age_is_per_flow_and_backlog_is_rechecked_before_admission() {
 }
 
 #[test]
+fn waiting_catalog_event_preamble_defers_before_fetching_body() {
+    let f = Fixture::new(60);
+    let run = f.run_version(2);
+    f.rt.store().write(|tx| {
+        tx.execute("INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,awaiting_local_check)
+            SELECT 'catalog',version,'item','incarnation',code_hash,script,manifest,1,'[]',1,1,1
+            FROM installs WHERE flow_id=?1", [&run.flow_id])?;
+        tx.execute("UPDATE flows SET package='catalog',owner='agent' WHERE flow_id=?1", [&run.flow_id])?;
+        tx.execute("INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,version,approved_via,serving_install_id)
+            SELECT flow_id,'catalog','agent','on',1,approved_version,'catalog_install','catalog-install'
+            FROM flows WHERE flow_id=?1", [&run.flow_id])?;
+        Ok(())
+    }).unwrap();
+    f.reply(reply(), Settlement::Fulfilled);
+    let manifest = Manifest::parse(&run.manifest).unwrap();
+    assert!(matches!(
+        f.rt.event_preamble(&run, &manifest).unwrap(),
+        Preamble::Retry
+    ));
+    assert!(f.source.calls.lock().unwrap().is_empty());
+    assert!(
+        f.rt.fixture_state(&run.run_id)
+            .unwrap()
+            .event_bodies
+            .is_empty()
+    );
+    f.rt.store()
+        .write(|tx| {
+            tx.execute("UPDATE catalog_installs SET awaiting_local_check=0", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        f.rt.event_preamble(&run, &manifest).unwrap(),
+        Preamble::Ready(_)
+    ));
+    assert_eq!(f.source.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn body_fetch_uses_notice_version() {
     for version in [1, 2, 3] {
         let f = Fixture::new(60);

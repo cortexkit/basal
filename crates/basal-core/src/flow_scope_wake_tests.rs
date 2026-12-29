@@ -178,6 +178,137 @@ fn three_kinds() -> (TestRuntime, Arc<ScopeDaemon>, String) {
     (fixture, daemon, copy)
 }
 
+#[test]
+fn waiting_catalog_scope_keeps_only_the_published_head_of_authorized_work() {
+    let (fixture, daemon, copy) = three_kinds();
+    let rt = &fixture.rt;
+    let wire: Arc<dyn Transport> = daemon.clone();
+    rt.start_flow_scope_authority(&wire);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    let head = daemon.sent.lock().unwrap()[0]
+        .records
+        .iter()
+        .find(|r| r.attributes.flow_id.as_deref() == Some(copy.as_str()))
+        .unwrap()
+        .clone();
+    let crate::Admission::Admitted { run_id } = rt
+        .admit_trigger(&copy, "first", basal_proto::JsonText::null())
+        .unwrap()
+    else {
+        panic!("the checked copy must admit a run");
+    };
+    let held = rt
+        .store()
+        .write(|tx| {
+            let run = crate::run_store_sql::live(tx, &run_id)?.unwrap();
+            rt.retain_dispatch_scope(tx, &run, 0, None)
+        })
+        .unwrap()
+        .unwrap();
+    write(
+        rt,
+        "UPDATE catalog_installs SET awaiting_local_check=1 WHERE package='example--flow-event'",
+    );
+    let before = daemon.sent.lock().unwrap().len();
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    assert_eq!(daemon.sent.lock().unwrap().len(), before);
+
+    drop(held);
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    let sent = daemon.sent.lock().unwrap();
+    assert_eq!(sent.len(), before + 1);
+    assert_eq!(sent[before].ends.len(), 1);
+    assert_eq!(sent[before].ends[0].scope_ref, head.scope_ref);
+    assert_eq!(sent[before].ends[0].scope_epoch, head.scope_epoch);
+    assert!(sent[before].records.is_empty());
+}
+
+#[test]
+fn waiting_catalog_scope_keeps_only_the_authorized_calls_target_pin() {
+    for outcome in [PinProof::Live, PinProof::Missing, PinProof::StaleEpoch] {
+        check_target_pin(outcome);
+    }
+}
+
+enum PinProof {
+    Live,
+    Missing,
+    StaleEpoch,
+}
+
+fn check_target_pin(outcome: PinProof) {
+    use crate::flow_scope::publisher;
+
+    let (fixture, daemon, copy) = three_kinds();
+    let rt = &fixture.rt;
+    let wire: Arc<dyn Transport> = daemon.clone();
+    rt.start_flow_scope_authority(&wire);
+    let mut publisher = ScopePublisher::default();
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    let crate::Admission::Admitted { run_id } = rt
+        .admit_trigger(&copy, "targeted", basal_proto::JsonText::null())
+        .unwrap()
+    else {
+        panic!("the checked copy must admit a run");
+    };
+    let now = rt.config.clock.now_ms();
+    let expiry = now + 600_000;
+    let (held, pins) = rt.store().write(|tx| {
+        let run = crate::run_store_sql::live(tx, &run_id)?.unwrap();
+        let source = source::for_run(tx, now, &copy, run.flow_version, &run_id)?.unwrap();
+        let mut pins = Vec::new();
+        for (agent, run_id, reference) in [
+            ("wanted", run_id.as_str(), "target-wanted"),
+            ("unrelated", run_id.as_str(), "target-other-agent"),
+            ("wanted", "another-run", "target-other-run"),
+        ] {
+            let epoch = publisher::epoch(tx, now)?;
+            tx.execute("INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation,agent_id,expires_at_ms)
+              VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", rusqlite::params![
+                reference, crate::store::sqlite_integer(epoch)?, copy, run.flow_version,
+                source.install, crate::store::sqlite_integer(source.incarnation)?, agent, expiry,
+            ])?;
+            if reference == "target-wanted" && matches!(outcome, PinProof::Missing) {
+                continue;
+            }
+            let epoch = if reference == "target-wanted" && matches!(outcome, PinProof::StaleEpoch) {
+                epoch - 1
+            } else {
+                epoch
+            };
+            pins.push(((run_id.to_string(), agent.to_string()), TargetScope {
+                scope_ref: reference.to_string(), epoch, expires_at_ms: expiry, delegates: false,
+            }));
+        }
+        let held = rt.retain_dispatch_scope(tx, &run, 0, Some("wanted".into()))?.unwrap();
+        Ok((held, pins))
+    }).unwrap();
+    daemon.target_pins.lock().unwrap().extend(pins);
+    write(
+        rt,
+        "UPDATE catalog_installs SET awaiting_local_check=1 WHERE package='example--flow-event'",
+    );
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    let open = || {
+        rt.store()
+            .read(|conn| {
+                Ok(conn.prepare("SELECT ref FROM flow_scope_sessions WHERE flow_id=?1 AND ended_at_ms IS NULL")?
+                    .query_map([&copy], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+    if matches!(outcome, PinProof::Live) {
+        assert_eq!(open(), ["target-wanted"]);
+    } else {
+        assert!(open().is_empty());
+    }
+    drop(held);
+    assert!(!publisher.reconcile(rt, wire.as_ref()));
+    assert!(open().is_empty());
+}
+
 /// The tables the candidate query reads are the ones that ring, apart from
 /// those left out on purpose, and SQLite's hook reports every one of them that
 /// nobody marks by hand.

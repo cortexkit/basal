@@ -380,9 +380,12 @@ pub(crate) fn expire_retained(
 pub(crate) fn recover(tx: &Transaction<'_>, only_agent: Option<&str>, now: i64) -> Result<()> {
     let ids = tx
         .prepare(
-            "SELECT card_id FROM catalog_copy_cards
-        WHERE state='pending' AND statements_requested=1 AND request IS NULL
-          AND (?1 IS NULL OR author=?1)",
+            "SELECT a.card_id FROM catalog_copy_cards a
+        WHERE a.state='pending' AND a.statements_requested=1 AND a.request IS NULL
+          AND (?1 IS NULL OR a.author=?1)
+          AND NOT EXISTS(SELECT 1 FROM catalog_copies c JOIN catalog_installs i USING(package)
+              WHERE c.flow_id=a.flow_id AND i.installed=1 AND i.revoked_at IS NULL
+                AND i.awaiting_local_check=1)",
         )?
         .query_map([only_agent], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

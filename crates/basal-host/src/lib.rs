@@ -346,9 +346,16 @@ pub enum Sent {
 /// The transport could not carry the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
-    Unavailable { sent: Sent, detail: String },
-    ScopeCut { detail: String },
+    Unavailable {
+        sent: Sent,
+        detail: String,
+    },
+    ScopeCut {
+        detail: String,
+    },
     Refused(flow_refusal::FlowRefusal),
+    /// Local target authorization stopped the call before it could be sent.
+    CatalogWaiting,
 }
 
 impl TransportError {
@@ -372,6 +379,7 @@ impl TransportError {
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CatalogWaiting => write!(f, "not sent: awaiting local Catalog confirmation"),
             Self::ScopeCut { detail } => write!(f, "scope closed during call: {detail}"),
             Self::Refused(refusal) => write!(
                 f,

@@ -121,6 +121,9 @@ pub(crate) fn admits_creation(
     ctx: &AdmitContext,
 ) -> Result<bool> {
     use crate::rate::{Take, run_fits};
+    if crate::standing::flow_catalog_wait(conn, flow)? {
+        return Ok(false);
+    }
     let gate = admission::gate_with_slots(
         conn,
         flow,
@@ -271,6 +274,9 @@ impl RunAdmission {
             if let Some(run_id) = existing {
                 return Ok(Admission::Duplicate { run_id });
             }
+        }
+        if crate::standing::flow_catalog_wait(tx, flow)? {
+            return Ok(Admission::Frozen);
         }
         let attempt = retry.unwrap_or(1);
         let read;
@@ -521,7 +527,8 @@ impl RunAdmission {
     ) -> Result<()> {
         #[cfg(test)]
         self.store.event_subscriptions.count_offer();
-        let Some(approved) = install::approved(tx, flow)? else {
+        let waiting = crate::standing::flow_catalog_wait(tx, flow)?;
+        let Some(approved) = events::subscription(tx, flow, waiting)? else {
             return Ok(());
         };
         // A flow without an event trigger never matches; skipping it here also
@@ -550,6 +557,9 @@ impl RunAdmission {
             return Ok(());
         }
         events::offer_with(tx, flow, notice, ctx, report, |trigger| {
+            if waiting {
+                return Ok(Admission::Frozen);
+            }
             self.current(
                 tx,
                 flow,

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use basal_host::{
     flow_scope::{HeadScope, ScopeSession, registered},
+    target_scope::TargetScope,
     transport::{Transport, WireError},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -39,6 +40,8 @@ pub(crate) struct ScopeProgress {
     pub target_issues: BTreeMap<(String, u32, String), (i64, ScopeIssue)>,
     transport: Option<std::sync::Weak<dyn Transport>>,
 }
+
+type TargetPins = BTreeMap<(String, String), Option<TargetScope>>;
 
 #[derive(Default)]
 pub struct ScopePublisher {
@@ -87,6 +90,7 @@ enum Announced {
 struct Published {
     record: ScopeRecord,
     route: String,
+    source: Candidate,
 }
 
 struct Head {
@@ -550,6 +554,26 @@ impl ScopePublisher {
                 return Ok(Attempt::Stable(issues));
             }
         }
+        // Snapshot transport pins outside the writer. Calls that have already
+        // selected a lease retain its exact identity in their dispatch state.
+        let pins = if same_connection {
+            let keys = basal_proto::util::lock(&rt.shared.scope_dispatches)
+                .active
+                .iter()
+                .filter(|(_, active)| {
+                    active.connection == session.connection && active.target_lease.is_none()
+                })
+                .filter_map(|((run, _), active)| Some((run.clone(), active.target.clone()?)))
+                .collect::<BTreeSet<_>>();
+            keys.into_iter()
+                .map(|(run, agent)| {
+                    let pin = transport.retained_target_pin(session, &run, &agent, now);
+                    ((run, agent), pin)
+                })
+                .collect()
+        } else {
+            TargetPins::new()
+        };
         let attempt = rt
             .store()
             .write(|tx| {
@@ -566,7 +590,18 @@ impl ScopePublisher {
                         return Ok(Attempt::InputsChanged(input));
                     }
                 }
-                plan(tx, now, new_session, heads, issues).map(Attempt::Stable)
+                let keep = if same_connection {
+                    let checked_at = rt.config.clock.now_ms();
+                    let Some(keep) =
+                        self.keep_waiting_dispatches(rt, tx, checked_at, session, &pins)?
+                    else {
+                        return Ok(Attempt::InputsChanged("target_dispatch"));
+                    };
+                    keep
+                } else {
+                    BTreeSet::new()
+                };
+                plan(tx, now, new_session, heads, issues, &keep).map(Attempt::Stable)
             })
             .map_err(store_unavailable)?;
         let mut plan = match attempt {
@@ -577,12 +612,91 @@ impl ScopePublisher {
             self.connection = Some(session.connection);
             self.published.clear();
             progress.target_issues.clear();
+            basal_proto::util::lock(&rt.shared.scope_dispatches).connection = None;
         }
         retain_target_issues(&mut progress, &stored, now);
         progress.connection = Some(session.connection);
         drop(progress);
         self.send(rt, transport, session, &mut plan)?;
         Ok(Attempt::Stable(plan.issues))
+    }
+
+    fn keep_waiting_dispatches(
+        &self,
+        rt: &Runtime,
+        conn: &Connection,
+        now: i64,
+        session: ScopeSession,
+        pins: &TargetPins,
+    ) -> Result<Option<BTreeSet<(String, u64)>>> {
+        let mut dispatches = basal_proto::util::lock(&rt.shared.scope_dispatches);
+        let mut keep = BTreeSet::new();
+        for ((run, _), active) in dispatches
+            .active
+            .iter_mut()
+            .filter(|(_, a)| a.connection == session.connection)
+        {
+            let source = &active.candidate;
+            if !crate::standing::pin_catalog_wait(conn, &source.flow, source.version)?
+                || !source::one(
+                    conn,
+                    now,
+                    &source.flow,
+                    source.version,
+                    source.catalog_install(),
+                )?
+                .is_some_and(|current| source.same_identity(&current))
+            {
+                continue;
+            }
+            if let Some(agent) = &active.target {
+                let lease = if let Some((reference, epoch)) = &active.target_lease {
+                    Some((reference.as_str(), *epoch, None))
+                } else {
+                    // A dispatch registered after the snapshot needs one of
+                    // its own before any session can be ended by this pass.
+                    let Some(pin) = pins.get(&(run.clone(), agent.clone())) else {
+                        return Ok(None);
+                    };
+                    pin.as_ref()
+                        .map(|pin| (pin.scope_ref.as_str(), pin.epoch, Some(pin.expires_at_ms)))
+                };
+                if let Some((reference, epoch, expiry)) = lease
+                    && conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM flow_scope_sessions
+                           WHERE ref=?1 AND epoch=?2 AND flow_id=?3 AND version=?4
+                             AND install_id=?5 AND incarnation=?6 AND agent_id=?7
+                             AND ended_at_ms IS NULL AND expires_at_ms>?8
+                             AND (?9 IS NULL OR expires_at_ms=?9))",
+                        )?
+                        .query_row(
+                            params![
+                                reference,
+                                crate::store::sqlite_integer(epoch)?,
+                                source.flow,
+                                source.version,
+                                source.install,
+                                crate::store::sqlite_integer(source.incarnation)?,
+                                agent,
+                                now,
+                                expiry
+                            ],
+                            |row| row.get::<_, bool>(0),
+                        )?
+                {
+                    keep.insert((reference.to_owned(), epoch));
+                }
+            } else {
+                for (reference, published) in &self.published {
+                    if source.same_identity(&published.source) {
+                        keep.insert((reference.clone(), published.record.scope_epoch));
+                    }
+                }
+            }
+            active.retained = true;
+        }
+        Ok(Some(keep))
     }
 
     /// Which agent each of these authors names, if any. Asks the registry,
@@ -776,6 +890,7 @@ fn plan(
     new_session: bool,
     heads: Vec<(Candidate, HeadScope)>,
     issues: Vec<(ScopeIssue, bool)>,
+    keep: &BTreeSet<(String, u64)>,
 ) -> Result<Plan> {
     if new_session {
         tx.execute(
@@ -798,10 +913,12 @@ fn plan(
         .collect::<std::collections::BTreeSet<_>>();
     let mut retained = BTreeMap::new();
     for (reference, epoch, install, incarnation, expiry) in active {
+        let in_flight = keep.contains(&(reference.clone(), epoch));
         let live = if let Some(expiry) = expiry {
-            expiry > now && eligible_installs.contains(&(install.as_str(), incarnation))
+            expiry > now
+                && (in_flight || eligible_installs.contains(&(install.as_str(), incarnation)))
         } else {
-            heads.contains_key(&reference)
+            in_flight || heads.contains_key(&reference)
         };
         if live {
             retained.insert(reference, epoch);
@@ -846,6 +963,25 @@ impl ScopePublisher {
         session: ScopeSession,
         plan: &mut Plan,
     ) -> std::result::Result<(), ScopeIssue> {
+        // The plan's writer has ended. A Catalog cutover can make a proposed
+        // head ineligible before we reach transport; an existing head kept
+        // for an authorized dispatch is never in this publication list.
+        plan.heads = rt
+            .store()
+            .read(|conn| {
+                let mut heads = Vec::new();
+                for head in std::mem::take(&mut plan.heads) {
+                    if !crate::standing::pin_catalog_wait(
+                        conn,
+                        &head.source.flow,
+                        head.source.version,
+                    )? {
+                        heads.push(head);
+                    }
+                }
+                Ok(heads)
+            })
+            .map_err(store_unavailable)?;
         let records = plan
             .heads
             .iter()
@@ -869,6 +1005,13 @@ impl ScopePublisher {
         let results = transport
             .publish_flow_scopes(session, records, plan.ends.clone())
             .map_err(|error| publication_error(error, "scope_publish_failed"))?;
+        // An accepted head can wake an activation as soon as its route is
+        // configured. Make that connection available to dispatch first.
+        let connection = transport
+            .flow_scope_session()
+            .filter(|s| s.synced && s.connection == session.connection)
+            .map(|s| s.connection);
+        basal_proto::util::lock(&rt.shared.scope_dispatches).connection = connection;
         if !plan.ends.is_empty() {
             rt.store().write(|tx| {
                 for end in &plan.ends {
@@ -962,6 +1105,11 @@ impl ScopePublisher {
                 .store()
                 .read(|conn| {
                     if crate::restore_at_rest::home_wait::blocks_execution(conn, &head.source.flow)?
+                        || crate::standing::pin_catalog_wait(
+                            conn,
+                            &head.source.flow,
+                            head.source.version,
+                        )?
                     {
                         return Ok(false);
                     }
@@ -995,6 +1143,7 @@ impl ScopePublisher {
                     Published {
                         route,
                         record: head.record.clone(),
+                        source: head.source.clone(),
                     },
                 );
             }
@@ -1022,6 +1171,9 @@ fn renumber(rt: &Runtime, plan: &mut Plan, refs: &BTreeSet<String>) -> Result<Ve
                 "UPDATE flow_scope_sessions SET ended_at_ms=?3,end_sent=1 WHERE ref=?1 AND epoch=?2",
                 params![head.record.scope_ref, refused, now],
             )?;
+            if crate::standing::pin_catalog_wait(tx, &head.source.flow, head.source.version)? {
+                continue;
+            }
             let floor = refused.saturating_add(SKIP_AHEAD_MS);
             head.record.scope_epoch = open_head(tx, &head.record.scope_ref, &head.source, floor)?;
             records.push(head.record.clone());

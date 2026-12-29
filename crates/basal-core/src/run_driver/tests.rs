@@ -248,12 +248,17 @@ impl Services for Service {
         lock_order::assert_lock_free();
         self.refusals.lock().unwrap().push(position);
     }
-    fn dispatch_check(&self, tx: &rusqlite::Transaction<'_>, _: &LiveRun) -> Result<()> {
+    fn dispatch_check(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        _: &LiveRun,
+        _: &Intent,
+    ) -> Result<DispatchCheck> {
         tx.execute("UPDATE meta SET value=value WHERE key='store_id'", [])?;
         if self.dispatch_revoked.load(Ordering::Acquire) {
             return Err(CoreError::Invalid("version revoked".into()));
         }
-        Ok(())
+        Ok(DispatchCheck::Authorized(None))
     }
     fn before_worker_release(&self) {
         let hook = self.before_release.lock().unwrap().take();

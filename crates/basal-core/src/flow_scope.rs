@@ -15,10 +15,82 @@ pub(crate) use publisher::trim_ended_sessions;
 pub use publisher::{ScopeIssue, ScopePublisher};
 pub use source::template_required_modules;
 
+type DispatchKey = (String, u64);
+
+#[derive(Default)]
+pub(crate) struct ScopeDispatches {
+    connection: Option<u64>,
+    active: std::collections::BTreeMap<DispatchKey, AuthorizedScope>,
+}
+
+struct AuthorizedScope {
+    connection: u64,
+    candidate: source::Candidate,
+    target: Option<String>,
+    target_lease: Option<(String, u64)>,
+    retained: bool,
+}
+
+// Registration is ordered with Catalog writes. The guard owns no lock during
+// transport and removes its entry when dispatch returns, even if it did not send.
+pub(crate) struct ScopeDispatch {
+    runtime: crate::Runtime,
+    key: DispatchKey,
+}
+
+impl Drop for ScopeDispatch {
+    fn drop(&mut self) {
+        let removed = basal_proto::util::lock(&self.runtime.shared.scope_dispatches)
+            .active
+            .remove(&self.key);
+        if removed.is_some_and(|scope| scope.retained) {
+            self.runtime.request_flow_scope_pass();
+        }
+    }
+}
+
 const LIVE_RUN_VERSIONS_SQL: &str = "SELECT DISTINCT flow_version FROM live_runs WHERE flow_id=?1";
 const OPEN_OBLIGATION_VERSIONS_SQL: &str = "SELECT DISTINCT h.flow_version FROM run_history h JOIN obligations o USING(run_id) WHERE h.flow_id=?1 AND o.state<>'settled'";
 
 impl crate::runtime::Runtime {
+    pub(crate) fn retain_dispatch_scope(
+        &self,
+        conn: &rusqlite::Connection,
+        run: &crate::run_store_sql::LiveRun,
+        position: u64,
+        target: Option<String>,
+    ) -> Result<Option<ScopeDispatch>> {
+        let mut dispatches = basal_proto::util::lock(&self.shared.scope_dispatches);
+        let Some(connection) = dispatches.connection else {
+            return Ok(None);
+        };
+        let Some(candidate) = source::catalog_dispatch(
+            conn,
+            self.config.clock.now_ms(),
+            &run.flow_id,
+            run.flow_version,
+            &run.run_id,
+        )?
+        else {
+            return Ok(None);
+        };
+        let key = (run.run_id.clone(), position);
+        dispatches.active.insert(
+            key.clone(),
+            AuthorizedScope {
+                connection,
+                candidate,
+                target,
+                target_lease: None,
+                retained: false,
+            },
+        );
+        Ok(Some(ScopeDispatch {
+            runtime: self.clone(),
+            key,
+        }))
+    }
+
     pub(crate) fn sink_identity(
         &self,
         flow: &str,
