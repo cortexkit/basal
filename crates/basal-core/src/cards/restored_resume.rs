@@ -81,8 +81,8 @@ impl Runtime {
                 ..
             } = phase
             {
-                if keys.is_empty()
-                    || &keys != poll.expected
+                if keys.required.is_empty()
+                    || Some(&keys) != poll.expected
                     || reason == Some(secret_install_wait::UNSUPPORTED)
                 {
                     finish("refused", None)?;
@@ -93,7 +93,7 @@ impl Runtime {
                     finish("declined", None)?;
                     return Ok((true, false));
                 }
-            } else if !keys.is_empty() {
+            } else if !keys.required.is_empty() {
                 if !secret_install_wait::enqueue(
                     tx,
                     InstallKind::Flow,

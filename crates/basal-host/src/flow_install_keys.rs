@@ -56,16 +56,15 @@ struct Item {
 pub struct Status(Vec<Item>);
 
 impl Status {
-    /// Only signed grants have a record id. A connection or credential is
-    /// identified by the fresh install identity and the key on that request.
-    pub fn record_id(&self, key: &Key) -> Option<&str> {
-        if key.kind != Kind::Grant {
-            return None;
+    /// The vault reports one record per name and kind. It may show an
+    /// earlier grant while the signed record identified by `record_id` is
+    /// still being delivered. That tells us nothing about the new decision.
+    pub fn grant_state(&self, key: &Key, record_id: &str) -> State {
+        match self.item(key) {
+            None => State::Ended,
+            Some(item) if item.record_id.as_deref() == Some(record_id) => item.state,
+            Some(_) => State::Pending,
         }
-        self.item(key)?
-            .record_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
     }
 
     pub fn state(&self, key: &Key) -> State {

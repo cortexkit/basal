@@ -119,13 +119,13 @@ impl InstallFiler {
             }
         };
         for statement in &mut statements {
-            let Some(key) = statement.resume_key() else {
-                self.abandon_flow_preparation(attempt)?;
-                return Err(super::secret_card_unsupported(
-                    "The vault cannot confirm this saved key. The automation is still paused.",
-                ));
-            };
-            statement.fleet_key = Some(key);
+            statement.fleet_key = statement.resume_key();
+        }
+        if !basal_core::restore_at_rest::restored_resume_tracks_keys(manifest, &statements) {
+            self.abandon_flow_preparation(attempt)?;
+            return Err(super::secret_card_unsupported(
+                "The vault cannot confirm every saved key. The automation is still paused.",
+            ));
         }
         if !self
             .rt

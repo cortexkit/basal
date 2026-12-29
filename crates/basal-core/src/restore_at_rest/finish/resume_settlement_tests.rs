@@ -206,7 +206,7 @@ fn pinned_approval_lifts_each_pause_and_counts_from_the_later_boundary() {
         ("agent:agent-a", 2_000),
         ("operator:restore", 90_000),
     ] {
-        let f = fixture(paused_by, interval(), json!([]), paused_by);
+        let f = fixture("resume-pause", interval(), json!([]), paused_by);
         let rt = runtime(&f, Arc::new(MockHost::new()));
         if paused_by == "agent:agent-a" {
             rt.store()
@@ -569,6 +569,49 @@ fn keyed_approval_waits_through_a_vault_outage_until_all_keys_are_confirmed() {
         assert_eq!(identity.flow_version, PIN);
         assert_eq!(identity.flow_code_hash, approved.code_hash);
     }
+}
+
+#[test]
+fn another_grant_for_the_same_name_neither_resumes_nor_declines() {
+    let f = fixture(
+        "resume-record-id",
+        interval(),
+        json!([key_ref("key"), provider_ref("service")]),
+        "operator:person",
+    );
+    let mut replies = [
+        ("granted", json!("older")),
+        ("ended", json!("older")),
+        ("granted", Value::Null),
+        ("granted", json!(RECORD)),
+    ]
+    .into_iter();
+    let rt = runtime(
+        &f,
+        Vault::new(move |_| {
+            let (state, id) = replies.next().unwrap();
+            let mut item = grant(state);
+            item["record_id"] = id;
+            Ok(fleet(json!([
+                {"kind":"credential","name":"service","state":"granted"}, item
+            ])))
+        }),
+    );
+    let attempt = reserve(&rt);
+    let statements = [
+        tracked(Kind::Grant, "key"),
+        tracked(Kind::Credential, "service"),
+    ];
+    let approval = file(&rt, &attempt, &statements, "resume-with-key");
+    assert!(answer(&rt, &approval));
+    for offset in [0, 10_000, 30_000] {
+        rt.config().clock.set(DONOR.read_at_ms + offset);
+        rt.poll_flow_install_keys().unwrap();
+        waiting(&rt, Some(&attempt.install_id));
+    }
+    rt.config().clock.set(DONOR.read_at_ms + 70_000);
+    rt.poll_flow_install_keys().unwrap();
+    assert!(rt.flow(FLOW).unwrap().unwrap().enabled);
 }
 
 #[test]

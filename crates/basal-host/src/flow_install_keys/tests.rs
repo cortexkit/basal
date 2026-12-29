@@ -93,10 +93,10 @@ fn flow_install_status_replays_every_vault_sample() {
         assert_eq!(status.state(&grant), grant_state, "{name}");
         if name == "all-granted" {
             assert_eq!(
-                status.record_id(&grant),
-                Some("00000000000000000000000002020001")
+                status.grant_state(&grant, "00000000000000000000000002020001"),
+                State::Granted
             );
-            assert_eq!(status.record_id(&connect), None);
+            assert_eq!(status.grant_state(&grant, "different"), State::Pending);
         }
         assert_eq!(
             status.can_connect(&connect),

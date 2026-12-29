@@ -7,7 +7,7 @@ use basal_host::transport::WireError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cards::{CardRecord, CardState, table};
 use crate::restore_at_rest::{RestoredResumeTarget, customs::resume};
@@ -35,7 +35,7 @@ pub(crate) struct KeyLook {
 #[derive(Clone, Copy)]
 pub(crate) struct RestoredKeyPoll<'a> {
     pub target: &'a RestoredResumeTarget,
-    pub expected: &'a BTreeSet<Key>,
+    pub expected: Option<&'a RestoredKeys>,
 }
 
 #[derive(Clone, Copy)]
@@ -150,12 +150,27 @@ pub fn restored_resume_tracks_keys(manifest: &Manifest, statements: &[PreparedSt
     .is_some()
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct RestoredKeys {
+    pub required: BTreeSet<Key>,
+    records: BTreeMap<String, String>,
+}
+
+impl RestoredKeys {
+    fn state(&self, status: &Status, key: &Key) -> State {
+        match self.records.get(&key.name) {
+            Some(id) if key.kind == Kind::Grant => status.grant_state(key, id),
+            _ => status.state(key),
+        }
+    }
+}
+
 /// Recheck persisted preparation, not the contents of the provider answer.
 pub(crate) fn restored_expected(
     tx: &Connection,
     target: &RestoredResumeTarget,
     card: &CardRecord,
-) -> Result<Option<BTreeSet<Key>>> {
+) -> Result<Option<RestoredKeys>> {
     let Ok(manifest) = Manifest::parse_stored(&target.request().manifest) else {
         return Ok(None);
     };
@@ -171,15 +186,23 @@ pub(crate) fn restored_expected(
             Err(_) => return Ok(None),
         },
     };
-    let keys: Vec<_> = statements
-        .iter()
-        .map(|row| {
-            row.get("fleet_key")
-                .and_then(|key| Key::deserialize(key).ok())
-        })
-        .collect();
-    Ok(tracked_keys(&manifest, keys.iter().map(Option::as_ref))
-        .filter(|keys| keys.is_empty() || deadline.is_some()))
+    let mut keys = Vec::new();
+    let mut records = BTreeMap::new();
+    for row in &statements {
+        let Ok(key) = Key::deserialize(&row["fleet_key"]) else {
+            return Ok(None);
+        };
+        if key.kind == Kind::Grant {
+            let Some(record) = basal_host::flow_grant::stored_record_id(row) else {
+                return Ok(None);
+            };
+            records.insert(key.name.clone(), record);
+        }
+        keys.push(key);
+    }
+    Ok(tracked_keys(&manifest, keys.iter().map(Some))
+        .filter(|keys| keys.is_empty() || deadline.is_some())
+        .map(|required| RestoredKeys { required, records }))
 }
 
 impl Runtime {
@@ -430,7 +453,7 @@ impl Runtime {
                 }
             };
             let (table, _) = table(wait.kind);
-            let (current, restored_target) = self.store().read(|c| {
+            let (current, restored) = self.store().read(|c| {
                 let current = c
                     .query_row(
                         &format!(
@@ -445,8 +468,14 @@ impl Runtime {
                 let restored = if current
                     && wait.kind == InstallKind::Flow
                     && let Some(card) = crate::cards::load(c, &wait.card_id)?
+                    && let Some(target) = resume::linked_target(c, &card)?
                 {
-                    resume::linked_target(c, &card)?
+                    let expected = restored_expected(c, &target, &card)?.filter(|expected| {
+                        expected.required == wait.expected
+                            && wait.identity.flow_version == card.version
+                            && wait.identity.flow_code_hash == crate::ids::hex(&card.code_hash)
+                    });
+                    Some((target, expected))
                 } else {
                     None
                 };
@@ -456,20 +485,30 @@ impl Runtime {
                 self.finish_key_poll(seq)?;
                 continue;
             }
-            let answer = self.shared.host.flow_install_key_status(&wait.identity);
-            let unsupported = matches!(&answer, Err(WireError::Refused { code, .. })
-                if code == basal_host::flow_install_keys::UNSUPPORTED);
-            let restored_unsupported = restored_target.is_some()
-                && matches!(&answer, Err(error) if error.refusal_code() == Some(UNSUPPORTED));
-            let status = answer.ok();
+            let poll = restored.as_ref().map(|(target, keys)| RestoredKeyPoll {
+                target,
+                expected: keys.as_ref(),
+            });
+            let invalid = poll.is_some_and(|p| p.expected.is_none());
+            let answer =
+                (!invalid).then(|| self.shared.host.flow_install_key_status(&wait.identity));
+            let unsupported = matches!(&answer, Some(Err(WireError::Refused { code, .. }))
+                if code == UNSUPPORTED);
+            let restored_unsupported = poll.is_some()
+                && matches!(&answer, Some(Err(error)) if error.refusal_code() == Some(UNSUPPORTED));
+            let status = answer.and_then(|reply| reply.ok());
             let now = self.config().clock.now_ms();
             let answered = status.is_some();
+            let state = |status: &Status, key: &Key| match poll.and_then(|p| p.expected) {
+                Some(saved) => saved.state(status, key),
+                None => status.state(key),
+            };
             // Only an answer of the vault may decide. A key can have been given
             // in time although this computer can't read that yet. A vault that
             // can't answer at all ends the wait at its deadline.
             let (result, retry_by) = match status.as_ref() {
-                None if restored_unsupported => (Some(Some(UNSUPPORTED)), None),
-                None if restored_target.is_some() => {
+                None if restored_unsupported || invalid => (Some(Some(UNSUPPORTED)), None),
+                None if poll.is_some() => {
                     if now >= wait.deadline {
                         (Some(Some(DEADLINE)), None)
                     } else {
@@ -480,7 +519,7 @@ impl Runtime {
                     if wait
                         .expected
                         .iter()
-                        .any(|key| status.state(key) == State::Ended) =>
+                        .any(|key| state(status, key) == State::Ended) =>
                 {
                     (Some(Some(ENDED)), None)
                 }
@@ -488,7 +527,7 @@ impl Runtime {
                     if wait
                         .expected
                         .iter()
-                        .all(|key| status.state(key) == State::Granted) =>
+                        .all(|key| state(status, key) == State::Granted) =>
                 {
                     (Some(None), None)
                 }
@@ -513,10 +552,7 @@ impl Runtime {
                 let phase = AnswerPhase::Keys {
                     install_id: &wait.identity.flow_install_id,
                     reason,
-                    restored: restored_target.as_ref().map(|target| RestoredKeyPoll {
-                        target,
-                        expected: &wait.expected,
-                    }),
+                    restored: poll,
                 };
                 match self.apply_install_answer(&path, &wait.answer, phase) {
                     Ok(_) => self.finish_key_poll(seq)?,

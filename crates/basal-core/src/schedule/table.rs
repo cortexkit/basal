@@ -261,7 +261,7 @@ pub fn approve(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, true, false, true)
+    approve_inner(tx, flow, now, config, ApprovalMode::Install)
 }
 
 /// Starts a restored flow at its new boundary. A one-shot due at the boundary
@@ -272,7 +272,7 @@ pub(crate) fn approve_restored(
     boundary: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, boundary, config, true, false, false)
+    approve_inner(tx, flow, boundary, config, ApprovalMode::Restore)
 }
 
 /// Like `approve`, but a package instance may move to a lower version: core
@@ -284,7 +284,7 @@ pub(crate) fn approve_instance(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, false, false, true)
+    approve_inner(tx, flow, now, config, ApprovalMode::Instance)
 }
 
 /// Like `approve_instance`, but the spec may differ although the version is the
@@ -297,7 +297,7 @@ pub(crate) fn rebind_instance(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, false, true, true)
+    approve_inner(tx, flow, now, config, ApprovalMode::Rebind)
 }
 
 struct ApprovalSchedule<'a> {
@@ -344,19 +344,25 @@ pub(crate) fn check_new_approval(flow: &ScheduledFlow, now: Timestamp) -> Result
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalMode {
+    Install,
+    Restore,
+    Instance,
+    Rebind,
+}
+
 fn approve_inner(
     tx: &Transaction,
     flow: &ScheduledFlow,
     now: Timestamp,
     config: &SchedulerConfig,
-    monotonic: bool,
-    new_values: bool,
-    due_at_boundary: bool,
+    mode: ApprovalMode,
 ) -> Result<Approval> {
     let schedule = ApprovalSchedule::new(flow, now)?;
 
     let Some(old) = load(tx, &flow.flow_id)? else {
-        let next_due = if due_at_boundary {
+        let next_due = if mode != ApprovalMode::Restore {
             schedule.next_due_after(now)?
         } else {
             schedule
@@ -381,7 +387,7 @@ fn approve_inner(
         return Ok(Approval::Created);
     };
 
-    if monotonic && flow.version < old.version {
+    if matches!(mode, ApprovalMode::Install | ApprovalMode::Restore) && flow.version < old.version {
         return Err(CoreError::Invalid(format!(
             "{}: version {} is older than the approved version {}",
             flow.flow_id, flow.version, old.version
@@ -391,7 +397,7 @@ fn approve_inner(
         if old.spec == flow.spec {
             return Ok(Approval::Unchanged);
         }
-        if !new_values {
+        if mode != ApprovalMode::Rebind {
             return Err(CoreError::Invalid(format!(
                 "{}: version {} already has a different schedule",
                 flow.flow_id, flow.version
