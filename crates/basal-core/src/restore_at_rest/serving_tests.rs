@@ -2,6 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use super::{
     Inputs, Summary, binding,
+    binding_tests::placement_identity,
     interrupted::tests::{Fixture, new_program, rich_fixture},
     prepare,
     stopped::{
@@ -116,6 +117,8 @@ fn an_existing_run_log_refuses_both_attempts_then_a_post_commit_failure_keeps_th
         .unwrap();
         let original_id = f.store().store_id().to_owned();
         let original_record = initialization(f.store());
+        let staged_identity = placement_identity(f.store(), INPUTS).unwrap();
+        assert!(staged_identity.is_some());
         drop(f.take_reopened());
 
         let log = f.root().join("run-log");
@@ -127,6 +130,10 @@ fn an_existing_run_log_refuses_both_attempts_then_a_post_commit_failure_keeps_th
             let inspection = offline(f.root());
             assert_eq!(inspection.store_id(), original_id);
             assert_eq!(initialization(&inspection), original_record);
+            assert_eq!(
+                placement_identity(&inspection, INPUTS).unwrap(),
+                staged_identity
+            );
             assert_eq!(
                 std::fs::read(&segment).unwrap(),
                 b"old log, not to be read as a segment"
@@ -144,6 +151,8 @@ fn an_existing_run_log_refuses_both_attempts_then_a_post_commit_failure_keeps_th
         let record: serde_json::Value = serde_json::from_str(&initialized_record).unwrap();
         assert_eq!(record["state"], "initialized");
         assert_eq!(record["store_id"], initialized_id);
+        assert!(record.get("placement_id").is_none());
+        assert_eq!(placement_identity(&first, INPUTS).unwrap(), None);
         held(&first, &summary);
         // A later startup step fails after the serving open committed.
         assert!(std::fs::create_dir_all(&blocked_private_dir).is_err());
@@ -152,6 +161,7 @@ fn an_existing_run_log_refuses_both_attempts_then_a_post_commit_failure_keeps_th
         let retry = open(f.root()).unwrap();
         assert_eq!(retry.store_id(), initialized_id);
         assert_eq!(initialization(&retry), initialized_record);
+        assert_eq!(placement_identity(&retry, INPUTS).unwrap(), None);
         assert!(!log.exists());
         drop(retry);
 
@@ -169,6 +179,7 @@ fn a_failed_initialization_write_rolls_back_the_new_id() {
     prepare(f.store(), INPUTS).unwrap();
     let original_id = f.store().store_id().to_owned();
     let record = initialization(f.store());
+    let staged_identity = placement_identity(f.store(), INPUTS).unwrap().unwrap();
     exec(f.store(), "CREATE TRIGGER refuse_initialization BEFORE UPDATE ON meta
         WHEN NEW.key='restore.local_initialization' AND json_extract(NEW.value,'$.state')='initialized'
         BEGIN SELECT RAISE(ABORT,'failed initialization write'); END;");
@@ -177,6 +188,10 @@ fn a_failed_initialization_write_rolls_back_the_new_id() {
     let inspection = offline(f.root());
     assert_eq!(inspection.store_id(), original_id);
     assert_eq!(initialization(&inspection), record);
+    assert_eq!(
+        placement_identity(&inspection, INPUTS).unwrap(),
+        Some(staged_identity)
+    );
     assert!(!f.root().join("run-log").exists());
 }
 

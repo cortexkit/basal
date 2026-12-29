@@ -1,4 +1,6 @@
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::fmt;
+
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,24 +21,50 @@ pub(crate) enum Evidence {
     Released(programs::ProgramExclusions),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct LocalInitialization {
-    run_id: String,
-    marker_digest: String,
-    #[serde(flatten)]
-    pub(crate) state: InitializationState,
+/// Identity of one prepared copy, comparable without exposing its value.
+#[derive(PartialEq, Eq)]
+pub struct PlacementIdentity(String);
+
+#[cfg(test)]
+impl PlacementIdentity {
+    pub(super) fn as_str_for_test(&self) -> &str {
+        &self.0
+    }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum InitializationState {
-    NotInitialized,
-    Initialized { store_id: String },
+impl fmt::Debug for PlacementIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlacementIdentity").finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum LocalInitialization {
+    NotInitialized {
+        run_id: String,
+        marker_digest: String,
+        // Only a missing field is legacy evidence. A present field must be an ID.
+        #[serde(
+            default,
+            deserialize_with = "decode_placement_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        placement_id: Option<String>,
+    },
+    Initialized {
+        run_id: String,
+        marker_digest: String,
+        store_id: String,
+    },
 }
 
 impl Binding {
     pub(crate) fn initialize(&mut self, tx: &Transaction<'_>, store_id: &str) -> Result<()> {
-        self.initialization.state = InitializationState::Initialized {
+        let (run_id, marker_digest) = self.initialization.marker();
+        self.initialization = LocalInitialization::Initialized {
+            run_id: run_id.into(),
+            marker_digest: marker_digest.into(),
             store_id: store_id.into(),
         };
         self.initialization.save(tx)?;
@@ -45,8 +73,23 @@ impl Binding {
 }
 
 impl LocalInitialization {
+    fn marker(&self) -> (&str, &str) {
+        match self {
+            Self::NotInitialized {
+                run_id,
+                marker_digest,
+                ..
+            }
+            | Self::Initialized {
+                run_id,
+                marker_digest,
+                ..
+            } => (run_id, marker_digest),
+        }
+    }
+
     pub(super) fn same_marker(&self, other: &Self) -> bool {
-        self.run_id == other.run_id && self.marker_digest == other.marker_digest
+        self.marker() == other.marker()
     }
 
     fn save(&self, tx: &Transaction<'_>) -> Result<()> {
@@ -107,14 +150,14 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
     validate(summary.inputs())
         .map_err(|error| CoreError::Corrupt(format!("{MARKER_KEY}: {error}")))?;
     let digest = marker_digest(&text);
-    if initialization.run_id != summary.run_id || initialization.marker_digest != digest {
+    if initialization.marker() != (summary.run_id.as_str(), digest.as_str()) {
         return Err(CoreError::Corrupt(format!(
             "{INITIALIZATION_KEY} does not match {MARKER_KEY}"
         )));
     }
-    let store_id = match &initialization.state {
-        InitializationState::NotInitialized => None,
-        InitializationState::Initialized { store_id } => {
+    let store_id = match &initialization {
+        LocalInitialization::NotInitialized { .. } => None,
+        LocalInitialization::Initialized { store_id, .. } => {
             if store_id.is_empty() || meta(conn, "store_id")?.as_ref() != Some(store_id) {
                 return Err(CoreError::Corrupt(format!(
                     "{INITIALIZATION_KEY} does not match the stored store_id"
@@ -139,6 +182,33 @@ pub(crate) fn load_binding(conn: &Connection) -> Result<Evidence> {
         initialization,
         watermark,
     })))
+}
+
+/// Reads the unused placement identity for exactly this restore in the caller's
+/// checked SQLite snapshot. A transaction must already be open on `conn`.
+/// This does not establish that the database and lease are the exact staged pair.
+pub fn staged_placement_identity(
+    conn: &Connection,
+    run_id: &str,
+    restored_at_ms: i64,
+) -> Result<Option<PlacementIdentity>> {
+    if conn.is_autocommit() {
+        return Err(CoreError::Invalid(
+            "placement identity requires a read snapshot".into(),
+        ));
+    }
+    let Evidence::Held(binding) = load_binding(conn)? else {
+        return Ok(None);
+    };
+    if binding.summary.run_id != run_id || binding.summary.restored_at_ms != restored_at_ms {
+        return Ok(None);
+    }
+    match binding.initialization {
+        LocalInitialization::NotInitialized { placement_id, .. } => {
+            Ok(placement_id.map(PlacementIdentity))
+        }
+        LocalInitialization::Initialized { .. } => Ok(None),
+    }
 }
 
 /// Reads the completed backup review for exactly `run`, if it is still current.
@@ -171,10 +241,13 @@ pub(super) fn save_prepared(
     let digest = marker_digest(&text);
     watermark::Watermark::new(summary, &digest, end_facts, cutoff)?.save(tx)?;
     save_meta(tx, MARKER_KEY, &text)?;
-    LocalInitialization {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random)
+        .map_err(|_| CoreError::Store("cannot generate placement identity".into()))?;
+    LocalInitialization::NotInitialized {
         run_id: summary.run_id.clone(),
         marker_digest: digest,
-        state: InitializationState::NotInitialized,
+        placement_id: Some(format!("{:032x}", u128::from_be_bytes(random))),
     }
     .save(tx)?;
     programs::ProgramExclusions::save_held(tx, summary, None)
@@ -191,14 +264,35 @@ pub(super) fn remove_held_markers(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn decode_placement_id<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let id = String::deserialize(d)?;
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(serde::de::Error::custom("invalid placement identity"));
+    }
+    Ok(Some(id))
+}
+
 fn marker_digest(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
 pub(super) fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-        .optional()?)
+    let mut stmt = conn.prepare("SELECT value FROM meta WHERE key=?1")?;
+    let mut rows = stmt.query([key])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let value = row.get(0)?;
+    if rows.next()?.is_some() {
+        return Err(CoreError::Corrupt(format!("duplicate {key}")));
+    }
+    Ok(Some(value))
 }
 
 pub(super) fn save_meta(tx: &Transaction<'_>, key: &str, text: &str) -> Result<()> {

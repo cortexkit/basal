@@ -1,6 +1,6 @@
 use rusqlite::Transaction;
 
-use super::binding::{self, Evidence, InitializationState};
+use super::binding::{self, Evidence, LocalInitialization};
 use crate::{CoreError, clock};
 
 mod catalog;
@@ -20,8 +20,8 @@ pub(super) fn retire(tx: &Transaction<'_>, binding: &binding::Binding) -> crate:
     };
     // Loading the binding checks the initialized id against the stored id.
     if !matches!(
-        current.initialization.state,
-        InitializationState::Initialized { .. }
+        current.initialization,
+        LocalInitialization::Initialized { .. }
     ) {
         return Err(CoreError::Invalid(
             "restore request retirement requires an initialized hold".into(),

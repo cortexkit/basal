@@ -204,6 +204,26 @@ fn stages_unowned_copy_using_literal_special_character_paths() {
     assert_eq!(read_saved(staged.store_path()).run_id, RUN_ID);
 }
 
+#[test]
+fn independent_staging_of_identical_input_has_distinct_placement_identity() {
+    let fixture = fixture_with_db(true, false, None, |_| {});
+    let first = scratch_dir(&fixture, "first-copy");
+    let second = scratch_dir(&fixture, "second-copy");
+    let first = stage_restore(verify(&fixture), RESTORED_AT_MS, &first).unwrap();
+    let second = stage_restore(verify(&fixture), RESTORED_AT_MS, &second).unwrap();
+    assert_eq!(first.summary(), second.summary());
+    assert_ne!(first.placement_identity(), second.placement_identity());
+    for staged in [&first, &second] {
+        let conn =
+            Connection::open_with_flags(staged.store_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let saved =
+            restore_at_rest::staged_placement_identity(&tx, RUN_ID, RESTORED_AT_MS).unwrap();
+        assert_eq!(saved.as_ref(), Some(staged.placement_identity()));
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn stages_with_a_verbatim_windows_drive_path() {
@@ -806,4 +826,69 @@ fn final_immutable_read_refuses_missing_undecodable_and_different_summaries() {
             RestoreErrorKind::StageFailed,
         );
     }
+}
+
+#[test]
+fn final_immutable_read_refuses_missing_or_damaged_placement_identity() {
+    let fixture = fixture_with_db(true, false, None, |_| {});
+    for (name, expression) in [
+        ("missing", "json_remove(value,'$.placement_id')"),
+        (
+            "damaged",
+            "json_set(value,'$.placement_id','private-damaged-identity')",
+        ),
+    ] {
+        let work = scratch_dir(&fixture, name);
+        let error = stage_inner(verify(&fixture), RESTORED_AT_MS, &work, |step| {
+            if step == StageStep::BeforeFinalRead {
+                let conn = Connection::open(work.join(STORE_FILE)).unwrap();
+                assert_eq!(conn.execute(
+                    &format!("UPDATE meta SET value={expression} WHERE key='restore.local_initialization'"),
+                    [],
+                ).unwrap(), 1);
+                close_fixture(conn);
+            }
+            Ok(())
+        }).unwrap_err();
+        assert!(!format!("{error:?}").contains("private-damaged-identity"));
+        assert!(!error.to_string().contains("private-damaged-identity"));
+        assert_refusal(error, RestoreErrorKind::StageFailed);
+    }
+}
+
+#[test]
+fn final_immutable_read_refuses_substituted_placement_identity_with_same_summary() {
+    let fixture = fixture_with_db(true, false, None, |_| {});
+    let work = scratch_dir(&fixture, "private-substitution");
+    let path = work.join(STORE_FILE);
+    let error = stage_inner(verify(&fixture), RESTORED_AT_MS, &work, |step| {
+        if step == StageStep::BeforeFinalRead {
+            let summary = read_saved(&path);
+            let conn = Connection::open(&path).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            let before = restore_at_rest::staged_placement_identity(&tx, RUN_ID, RESTORED_AT_MS)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                tx.execute(
+                    "UPDATE meta SET value=json_set(value,'$.placement_id',
+                     CASE WHEN json_extract(value,'$.placement_id')=?1 THEN ?2 ELSE ?1 END)
+                 WHERE key='restore.local_initialization'",
+                    ["0".repeat(32), "1".repeat(32)],
+                )
+                .unwrap(),
+                1
+            );
+            let after = restore_at_rest::staged_placement_identity(&tx, RUN_ID, RESTORED_AT_MS)
+                .unwrap()
+                .unwrap();
+            assert_ne!(before, after);
+            tx.commit().unwrap();
+            close_fixture(conn);
+            assert_eq!(read_saved(&path), summary);
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_refusal(error, RestoreErrorKind::StageFailed);
 }

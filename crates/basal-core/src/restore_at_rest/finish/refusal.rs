@@ -127,8 +127,8 @@ fn uninitialized_hold_fails_without_changes() {
         panic!("expected a prepared hold");
     };
     assert!(matches!(
-        held.initialization.state,
-        binding::InitializationState::NotInitialized
+        held.initialization,
+        binding::LocalInitialization::NotInitialized { .. }
     ));
     assert!(matches!(
         finish_unchanged(f.store(), INPUTS.run_id, FinishDecision::NoReview),
