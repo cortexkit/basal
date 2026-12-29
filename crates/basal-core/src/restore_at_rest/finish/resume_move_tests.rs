@@ -248,13 +248,13 @@ fn restored_wait_move_archive_and_replacing_import_clean_up_before_changing_rows
                         r.get(0)
                     })?;
                 assert_eq!(withdrawal, "late-card");
-                let cleanup: String = tx.query_row(
-                    "SELECT json_extract(body,'$.request.flow_install_id') FROM outbox
-                 WHERE kind='secret.revoke_flow_grants' AND flow_id=?1",
-                    [FLOW],
+                let cleanup: bool = tx.query_row(
+                    "SELECT count(*)=1 AND min(json_extract(body,'$.request.flow_install_id'))=?2
+                     FROM outbox WHERE kind='secret.revoke_flow_grants' AND flow_id=?1",
+                    params![FLOW, attempt.install_id],
                     |r| r.get(0),
                 )?;
-                assert_eq!(cleanup, attempt.install_id);
+                assert!(cleanup);
                 if action == "import" {
                     assert_eq!(agent_move::pending(tx, Some(FLOW))?.len(), 1);
                     let schedule: String = tx.query_row(
@@ -271,9 +271,23 @@ fn restored_wait_move_archive_and_replacing_import_clean_up_before_changing_rows
             })
             .unwrap();
         let saved_pause = pause(&rt);
-        // An answer may still arrive after the old card was deleted on import.
-        // The arriving version must not accept it.
-        assert_eq!(answer(&rt, &decision), action != "import");
+        // Even when import deleted the old card, its answer cleans up only
+        // that install. A repeat cannot add another job or approve the import.
+        assert!(answer(&rt, &decision));
+        assert!(answer(&rt, &decision));
+        let both_for_old = rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*)=2 AND count(CASE WHEN json_extract(body,'$.request.flow_install_id')=?2
+                AND json_extract(body,'$.request.flow_version')=?3 THEN 1 END)=2
+             FROM outbox WHERE kind='secret.revoke_flow_grants' AND flow_id=?1",
+                    params![FLOW, attempt.install_id, PIN],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })
+            .unwrap();
+        assert!(both_for_old);
         assert_eq!(pause(&rt), saved_pause);
         let flow = rt.flow(FLOW).unwrap().unwrap();
         assert_eq!(flow.approved_version, None);

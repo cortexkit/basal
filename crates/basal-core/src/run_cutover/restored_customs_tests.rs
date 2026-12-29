@@ -139,6 +139,8 @@ fn restored_customs_layout_refuses_incomplete_undo_layout() {
         "DROP TABLE undo_tracking",
         "DROP TABLE undo_removals",
         "DROP TABLE undo_ended_attempts",
+        "ALTER TABLE undo_ended_attempts DROP COLUMN catalog",
+        "DROP INDEX undo_ended_attempts_unknown",
         "DROP TABLE undo_copied_installs",
         "DROP TABLE undo_exchanges",
         "DROP TABLE undo_denials",

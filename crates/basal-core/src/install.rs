@@ -1446,6 +1446,7 @@ pub(crate) fn supersede_older_pending_cards(
     let versions = tx.prepare("SELECT version FROM install_cards WHERE flow_id=?1 AND version < ?2 AND state='pending'")?
         .query_map(params![flow_id, approved_version], |row| row.get::<_, u32>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for version in versions {
+        crate::restore_at_rest::undo::ended_attempts::retain_flow(tx, flow_id, Some(version))?;
         crate::secret_revocation::enqueue(tx, flow_id, Some(version), false, now_ms)?;
     }
     tx.execute(
@@ -1480,6 +1481,7 @@ pub(crate) fn supersede_pending_card(
 ) -> Result<()> {
     let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM install_cards WHERE flow_id=?1 AND version=?2 AND state='pending')", params![flow_id, version], |row| row.get(0))?;
     if pending {
+        crate::restore_at_rest::undo::ended_attempts::retain_flow(tx, flow_id, Some(version))?;
         crate::secret_revocation::enqueue(tx, flow_id, Some(version), false, now_ms)?;
     }
     tx.execute(

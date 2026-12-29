@@ -10,6 +10,7 @@ use crate::catalog_consumer::StoredGrants;
 use crate::grant_growth::Growth;
 use crate::grant_loss::CopyReconciliation;
 use crate::restore_at_rest::home_wait;
+use crate::restore_at_rest::undo::{ended_attempts, tracking};
 use crate::{CoreError, Result, Runtime, agent_retirement as identity, catalog_use};
 
 pub(crate) struct Reservation<'a> {
@@ -315,6 +316,7 @@ pub(crate) fn finish(
     error: Option<&str>,
     now: i64,
 ) -> Result<()> {
+    ended_attempts::retain_catalog(tx, &card.card_id)?;
     // A stale catalog attempt is discovered while applying a provider answer.
     if matches!(state, "superseded" | "withdrawn") {
         cards::enqueue_withdrawals(
@@ -544,9 +546,14 @@ impl Runtime {
         provider: &str,
         elicitation_id: &str,
     ) -> Result<bool> {
-        self.store().read(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM catalog_copy_cards
+        self.store().read(|c| {
+            if tracking::binding(c)?.is_some() {
+                return ended_attempts::may_need_cleanup(c, provider, elicitation_id);
+            }
+            Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM catalog_copy_cards
             WHERE provider=?1 AND request_id=?2 AND had_statements=1 AND state NOT IN ('pending','approved')
-            AND disposition IS NOT 'late_approval')", params![provider, elicitation_id], |r| r.get(0))?))
+            AND disposition IS NOT 'late_approval')", params![provider, elicitation_id], |r| r.get(0))?)
+        })
     }
 
     pub(crate) fn answer_catalog_copy(
@@ -566,6 +573,14 @@ impl Runtime {
             .store()
             .read(|conn| matched(conn, provider, &id, answer))?
         else {
+            if answer.kind == InstallKind::CatalogCopy {
+                return self.handle_ended_install_answer(
+                    provider,
+                    answer,
+                    phase,
+                    self.config().clock.now_ms(),
+                );
+            }
             return Ok(false);
         };
         if card.state == CardState::Approved {
@@ -588,6 +603,9 @@ impl Runtime {
         let gate_keys = self.gate_fleet_keys(phase, InstallKind::CatalogCopy, &card, answer)?;
         let now = self.config().clock.now_ms();
         let apply = |tx: &Transaction<'_>, refusal: Option<&str>| {
+            if ended_attempts::answer(tx, provider, answer, phase, now)?.0 {
+                return Ok(());
+            }
             let Some(card) = matched(tx, provider, &id, answer)? else {
                 return Ok(());
             };
@@ -605,6 +623,7 @@ impl Runtime {
                     )?;
                 }
                 if answer.choice == InstallChoice::Approved
+                    && tracking::binding(tx)?.is_none()
                     && card.rejected_reason.as_deref().is_none_or(|reason| {
                         !matches!(
                             reason,
@@ -660,6 +679,9 @@ impl Runtime {
                     && choice == InstallChoice::Declined
                     && target(tx, &card, FROZEN)?.is_some();
                 finish(tx, &card, state, None, now)?;
+                if approval {
+                    ended_attempts::answer(tx, provider, answer, phase, now)?;
+                }
                 if held_decline {
                     crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
                     crate::agent_move::restored_use::mark_used_in_tx(tx, &card.author)?;

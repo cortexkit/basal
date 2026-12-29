@@ -1,9 +1,13 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use basal_host::consent::{
+    CarriedApproval, InstallAnswer, InstallChoice, InstallKind, PreparedStatement,
+};
 use basal_host::transport::WireError;
 use basal_host::{
-    CallClass, CallRequest, CompletionSink, Dispatched, Host, MockCatalog, TransportError,
+    CallClass, CallRequest, CompletionSink, DecisionPath, Dispatched, Host, MockCatalog,
+    TransportError,
 };
 use basal_proto::CallKind;
 use rusqlite::{Transaction, params};
@@ -22,6 +26,7 @@ const INPUTS: Inputs<'static> = Inputs {
     read_at_ms: 11_000,
 };
 const NOW: i64 = 20_000;
+const PROVIDER: &str = "approvals";
 
 type VaultReply = std::result::Result<Value, WireError>;
 type DuringSend = Box<dyn FnOnce() + Send>;
@@ -173,6 +178,407 @@ fn cleanup(store: &Store) -> (String, i64) {
             Ok((id, seq))
         })
         .unwrap()
+}
+
+fn begin_ordinary(rt: &Runtime, flow: &str) -> cards::FilingAttempt {
+    match rt
+        .begin_install_filing(
+            InstallKind::Flow,
+            flow,
+            1,
+            PROVIDER,
+            &json!({}),
+            cards::FilingOrigin::Basal,
+        )
+        .unwrap()
+    {
+        cards::Filing::Send(attempt) => attempt,
+        other => panic!("expected a reserved attempt, got {other:?}"),
+    }
+}
+
+fn send_ordinary(rt: &Runtime, flow: &str, known: bool) -> (cards::FilingAttempt, InstallAnswer) {
+    rt.install(&crate::InstallRequest {
+        script: "return 1;".into(),
+        manifest: json!({"id":flow,"version":1,"purpose":"Test late grants",
+            "explanation":"Tests revocation of a late grant against a mock vault.",
+            "trigger":{"schedule":{"interval":"1h"}},
+            "secrets":[{"name":"key","target":{"scheme":"https","host":"x.test","path":"/"},"methods":["GET"]}]}).to_string(),
+        author: "operator".into(),
+        loop_override: false,
+    }).unwrap();
+    let attempt = begin_ordinary(rt, flow);
+    prepare_ordinary(rt, &attempt);
+    let hash = crate::ids::hex(&attempt.card.code_hash);
+    let sent = rt.mark_install_sending(&attempt).unwrap().unwrap();
+    if known {
+        assert!(
+            !rt.finish_install_send(&attempt, &Ok("late-answer".into()))
+                .unwrap()
+        );
+    }
+    let answer = InstallAnswer {
+        kind: InstallKind::Flow,
+        elicitation_id: "late-answer".into(),
+        dedup_key: sent["dedup_key"].as_str().map(str::to_owned),
+        subject: flow.into(),
+        version: 1,
+        code_hash: hash,
+        binding: sent["binding"].clone(),
+        attempt: attempt.attempt,
+        choice: InstallChoice::Approved,
+        presence_verified: true,
+    };
+    (attempt, answer)
+}
+
+fn prepare_ordinary(rt: &Runtime, attempt: &cards::FilingAttempt) {
+    let flow = &attempt.card.flow_id;
+    let statement = PreparedStatement {
+        request_id: "prepared-key".into(),
+        carried: CarriedApproval::Statement {
+            statement_b64url: "c3RhdGVtZW50".into(),
+        },
+        expires_at_ms: NOW + 100_000,
+        requires_entry_card: false,
+        requires_fleet_statement_card: false,
+        fleet_key: None,
+    };
+    let hash = crate::ids::hex(&attempt.card.code_hash);
+    assert!(
+        rt.store_install_request(
+            attempt,
+            &json!({"dedup_key":format!("{flow}/{}", attempt.attempt),
+        "binding":{"flow_id":flow,"attempt":attempt.attempt,"code_hash":hash,"version":1}}),
+            &[statement]
+        )
+        .unwrap()
+    );
+}
+
+fn deliver(rt: &Runtime, answer: &InstallAnswer) -> bool {
+    rt.answer_install_on(&DecisionPath::Consent(PROVIDER.into()), answer)
+        .unwrap()
+}
+
+fn close_ordinary(rt: &Runtime, attempt: &cards::FilingAttempt) {
+    rt.store()
+        .write(|tx| {
+            cards::finish_attempt(tx, InstallKind::Flow, &attempt.card, "withdrawn", None, NOW)
+        })
+        .unwrap();
+}
+
+#[test]
+fn late_cleanup_ordinary_reply_in_flight_cannot_settle_the_second_job() {
+    for replaced in [false, true] {
+        let mut f = Fixture::new("late-ordinary-cleanup");
+        let vault = Arc::new(Vault::default());
+        let rt = Arc::new(runtime(
+            Arc::new(release(&mut f)),
+            vault.clone(),
+            Clock::manual(NOW),
+        ));
+        let (attempt, answer) = send_ordinary(&rt, "keys", !replaced);
+        close_ordinary(&rt, &attempt);
+        let successor = replaced.then(|| {
+            let next = begin_ordinary(&rt, "keys");
+            prepare_ordinary(&rt, &next);
+            next
+        });
+        assert!(
+            successor
+                .as_ref()
+                .is_none_or(|next| next.install_id != attempt.install_id)
+        );
+
+        let before = records(rt.store());
+        assert_eq!(before.len(), 1);
+        let first = before[0].0.unwrap();
+        let request = json!({"flow_install_id":attempt.install_id,"flow_version":1});
+        let ack = json!({"status":"revoked","grants":1});
+        vault.expect(request.clone(), Ok(ack.clone()));
+        let during_reply = rt.clone();
+        *vault.during_send.lock().unwrap() = Some(Box::new(move || {
+            assert_pending(during_reply.store(), first, 0);
+            assert!(deliver(&during_reply, &answer));
+            let both = records(during_reply.store());
+            assert_eq!(both.len(), 2);
+            assert_ne!(both[0].0, both[1].0);
+            assert_eq!((&both[0].1, &both[0].5), (&both[1].1, &both[1].5));
+            assert!(deliver(&during_reply, &answer));
+            assert_eq!(records(during_reply.store()), both);
+            if let Some(successor) = successor {
+                assert_eq!(
+                    during_reply.card(&successor.card.card_id).unwrap(),
+                    Some(successor.card)
+                );
+                assert!(
+                    matches!(during_reply.install_filing(InstallKind::Flow, "keys", 1).unwrap(), cards::Filing::Send(next) if next.install_id == successor.install_id)
+                );
+            }
+        }));
+        rt.drain_secret_revocations().unwrap();
+        vault.assert_done();
+        let after = records(rt.store());
+        assert_eq!(after[0].5, "confirmed");
+        assert_eq!(after[1].5, "waiting");
+        assert_pending(rt.store(), after[1].0.unwrap(), 0);
+        vault.expect(request, Ok(ack));
+        rt.drain_secret_revocations().unwrap();
+        vault.assert_done();
+        assert_eq!(records(rt.store())[1].5, "confirmed");
+    }
+}
+
+#[test]
+fn late_cleanup_requires_exact_identity_and_ends_the_extra_provider_wake() {
+    for known in [false, true] {
+        let mut f = Fixture::new("late-exact-identity");
+        let rt = runtime(
+            Arc::new(release(&mut f)),
+            Arc::new(Vault::default()),
+            Clock::manual(NOW),
+        );
+        let (attempt, answer) = send_ordinary(&rt, "exact", known);
+        close_ordinary(&rt, &attempt);
+        assert!(matches!(
+            rt.install_filing(InstallKind::Flow, "exact", 1).unwrap(),
+            cards::Filing::New
+        ));
+        let wake = |provider, id| rt.catalog_answer_may_need_cleanup(provider, id).unwrap();
+        assert!(wake(PROVIDER, &answer.elicitation_id));
+        assert!(!wake("other-provider", &answer.elicitation_id));
+        assert_eq!(wake(PROVIDER, "unrelated"), !known);
+
+        let before = records(rt.store());
+        let mut unrelated = answer.clone();
+        unrelated.elicitation_id = "unrelated".into();
+        if !known {
+            unrelated.dedup_key = None;
+        }
+        deliver(&rt, &unrelated);
+        let mut wrong_binding = answer.clone();
+        wrong_binding.binding["restore_store"] = json!("copied-binding");
+        deliver(&rt, &wrong_binding);
+        let mut declined = answer.clone();
+        declined.choice = InstallChoice::Declined;
+        assert!(deliver(&rt, &declined));
+        assert_eq!(records(rt.store()), before);
+
+        assert!(deliver(&rt, &answer));
+        assert_eq!(records(rt.store()).len(), 2);
+        assert!(!wake(PROVIDER, &answer.elicitation_id));
+        assert!(!wake(PROVIDER, "unrelated"));
+    }
+}
+
+#[test]
+fn late_cleanup_uses_the_receipt_learned_after_replacement() {
+    let mut f = Fixture::new("late-receipt");
+    let rt = runtime(
+        Arc::new(release(&mut f)),
+        Arc::new(Vault::default()),
+        Clock::manual(NOW),
+    );
+    let (attempt, mut answer) = send_ordinary(&rt, "receipt", false);
+    close_ordinary(&rt, &attempt);
+    let next = begin_ordinary(&rt, "receipt");
+    assert!(
+        !rt.finish_install_send(&attempt, &Ok("late-answer".into()))
+            .unwrap()
+    );
+    assert!(
+        !rt.catalog_answer_may_need_cleanup(PROVIDER, "another-id")
+            .unwrap()
+    );
+    let mut wrong_id = answer.clone();
+    wrong_id.elicitation_id = "another-id".into();
+    deliver(&rt, &wrong_id);
+    assert_eq!(records(rt.store()).len(), 1);
+    answer.dedup_key = None;
+    assert!(deliver(&rt, &answer));
+    assert_eq!(records(rt.store()).len(), 2);
+    assert_eq!(rt.card(&next.card.card_id).unwrap(), Some(next.card));
+}
+
+#[test]
+fn late_cleanup_catalog_scope_and_damaged_kind() {
+    for damaged in [false, true] {
+        let mut f = Fixture::new("late-catalog-cleanup");
+        let vault = Arc::new(Vault::default());
+        let rt = runtime(Arc::new(release(&mut f)), vault.clone(), Clock::manual(NOW));
+        let hash = [7; 32];
+        let binding = json!({"flow_id":"catalog", "version":1,"attempt":1,"code_hash":crate::ids::hex(&hash)});
+        let install_id = rt.store().write(|tx| {
+            let id = crate::catalog_copy_cards::reserve(tx, crate::catalog_copy_cards::Reservation {
+                flow_id: "catalog", agent: "agent-a", version: 1, hash: &hash, intent_seq: 1,
+                origin: "update", ensure_generation: None, now: NOW,
+            })?;
+            let install_id: String = tx.query_row(
+                "UPDATE catalog_copy_cards SET provider=?2,request_id='catalog-answer',dedup_key='catalog-dedup',
+                 binding=?3,send_result='filed',had_statements=1,request=?4 WHERE card_id=?1 RETURNING install_id",
+                params![id, PROVIDER, binding.to_string(), json!({"require_presence":true}).to_string()], |r| r.get(0),
+            )?;
+            crate::catalog_copy_cards::supersede_catalog_attempt(tx, &id, NOW)?;
+            if damaged {
+                assert_eq!(tx.execute("UPDATE undo_ended_attempts SET catalog=0", [])?, 1);
+            }
+            Ok(install_id)
+        }).unwrap();
+        // Catalog answers arrive under the same wire kind as standalone flows.
+        let answer = InstallAnswer {
+            kind: InstallKind::Flow,
+            elicitation_id: "catalog-answer".into(),
+            dedup_key: None,
+            subject: "catalog".into(),
+            version: 1,
+            code_hash: crate::ids::hex(&hash),
+            binding,
+            attempt: 1,
+            choice: InstallChoice::Approved,
+            presence_verified: true,
+        };
+        let mut unverified = answer.clone();
+        unverified.presence_verified = false;
+        assert!(deliver(&rt, &unverified));
+        assert_eq!(records(rt.store()).len(), 1);
+        assert!(deliver(&rt, &answer));
+        assert!(deliver(&rt, &answer));
+        let jobs = records(rt.store());
+        assert_eq!(jobs.len(), if damaged { 1 } else { 2 });
+        for job in jobs {
+            assert_eq!(
+                (&job.1, job.2.as_str(), job.3, job.4),
+                (&install_id, "all_versions", None, true)
+            );
+            vault.expect(
+                json!({"flow_install_id":install_id}),
+                Ok(json!({"status":"revoked","grants":1})),
+            );
+        }
+        rt.drain_secret_revocations().unwrap();
+        vault.assert_done();
+    }
+}
+
+#[test]
+fn late_cleanup_revoked_card_only_cleans_the_old_id() {
+    let mut f = Fixture::new("late-revoked-card");
+    let rt = runtime(
+        Arc::new(release(&mut f)),
+        Arc::new(Vault::default()),
+        Clock::manual(NOW),
+    );
+    let (attempt, answer) = send_ordinary(&rt, "revoked", true);
+    rt.store()
+        .write(|tx| install::revoke(tx, "revoked", 1, "test", NOW))
+        .unwrap();
+    rt.store()
+        .write(|tx| {
+            assert_eq!(
+                tx.execute("UPDATE undo_ended_attempts SET catalog=1", [])?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(deliver(&rt, &answer));
+    assert_eq!(records(rt.store()).len(), 1, "damage cannot widen a revoke");
+    rt.store()
+        .write(|tx| Ok(tx.execute("UPDATE undo_ended_attempts SET catalog=0", [])?))
+        .unwrap();
+    // An ordinary revoke invalidates the version even though the retained
+    // card row is still pending. Its answer cannot approve that version.
+    assert!(deliver(&rt, &answer));
+    assert!(deliver(&rt, &answer));
+    let jobs = records(rt.store());
+    assert_eq!(jobs.len(), 2);
+    assert!(
+        jobs.iter()
+            .all(|job| job.1 == attempt.install_id && job.3 == Some(1))
+    );
+    assert_ne!(
+        rt.card(&attempt.card.card_id).unwrap().unwrap().state,
+        cards::CardState::Approved
+    );
+}
+
+#[test]
+fn late_cleanup_uninstall_withdraws_only_the_old_card_and_preserves_a_fresh_filing() {
+    let mut f = Fixture::new("late-uninstalled-card");
+    let vault = Arc::new(Vault::default());
+    let rt = Arc::new(runtime(
+        Arc::new(release(&mut f)),
+        vault.clone(),
+        Clock::manual(NOW),
+    ));
+    let (attempt, answer) = send_ordinary(&rt, "uninstalled", true);
+    assert!(rt.uninstall_flow("uninstalled").unwrap());
+    assert_eq!(
+        rt.card(&attempt.card.card_id).unwrap().unwrap().state,
+        cards::CardState::Withdrawn
+    );
+    let next = begin_ordinary(&rt, "uninstalled");
+    assert_ne!(next.install_id, attempt.install_id);
+    let before = records(rt.store());
+    assert_eq!(before.len(), 1);
+    assert_eq!((before[0].2.as_str(), before[0].3), ("all_versions", None));
+    vault.expect(
+        json!({"flow_install_id":attempt.install_id}),
+        Ok(json!({"status":"revoked","grants":1})),
+    );
+    let answering = rt.clone();
+    *vault.during_send.lock().unwrap() = Some(Box::new(move || {
+        assert!(deliver(&answering, &answer));
+        assert!(deliver(&answering, &answer));
+        assert_eq!(answering.card(&next.card.card_id).unwrap(), Some(next.card));
+        assert!(
+            answering
+                .flow("uninstalled")
+                .unwrap()
+                .unwrap()
+                .approved_version
+                .is_none()
+        );
+    }));
+    rt.drain_secret_revocations().unwrap();
+    let jobs = records(rt.store());
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].5, "confirmed");
+    assert_eq!(
+        (&jobs[1].1, jobs[1].3, jobs[1].5.as_str()),
+        (&attempt.install_id, Some(1), "waiting")
+    );
+    vault.expect(
+        json!({"flow_install_id":attempt.install_id,"flow_version":1}),
+        Ok(json!({"status":"revoked","grants":0})),
+    );
+    rt.drain_secret_revocations().unwrap();
+    vault.assert_done();
+}
+
+#[test]
+fn late_cleanup_approval_refused_at_the_version_floor() {
+    let mut f = Fixture::new("late-stale-card");
+    let rt = runtime(
+        Arc::new(release(&mut f)),
+        Arc::new(Vault::default()),
+        Clock::manual(NOW),
+    );
+    let (attempt, answer) = send_ordinary(&rt, "stale", true);
+    // Leave the old card pending to exercise the approval check itself,
+    // rather than the normal supersession that closes it first.
+    rt.store()
+        .write(|tx| approved(tx, "stale", 2, &cards::mint_install_id(tx)?))
+        .unwrap();
+    assert!(records(rt.store()).is_empty());
+    assert!(deliver(&rt, &answer));
+    assert!(deliver(&rt, &answer));
+    let jobs = records(rt.store());
+    assert_eq!(jobs.len(), 1);
+    assert_eq!((&jobs[0].1, jobs[0].3), (&attempt.install_id, Some(1)));
+    assert_eq!(rt.flow("stale").unwrap().unwrap().approved_version, Some(2));
 }
 
 #[test]

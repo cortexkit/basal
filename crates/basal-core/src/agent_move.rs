@@ -1522,6 +1522,7 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
     // Queue cleanup while the old card and its local install identity still
     // exist. Deleting the installs below then removes the wait by cascade.
     customs::displace_attempt(tx, flow_id, now_ms)?;
+    crate::restore_at_rest::undo::ended_attempts::retain_flow(tx, flow_id, None)?;
     crate::cards::enqueue_withdrawals(
         tx,
         basal_host::consent::InstallKind::Flow,

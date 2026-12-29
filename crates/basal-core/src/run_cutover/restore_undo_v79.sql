@@ -58,12 +58,16 @@ CREATE TABLE undo_ended_attempts (
     flow_id TEXT NOT NULL CHECK (flow_id <> ''),
     version INTEGER NOT NULL CHECK (version BETWEEN 1 AND 4294967295),
     install_id TEXT NOT NULL CHECK (install_id <> ''),
+    catalog INTEGER NOT NULL CHECK (catalog IN (0,1)),
     consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed IN (0,1)),
     PRIMARY KEY (provider, dedup_key, attempt, binding_digest)
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX undo_ended_attempts_request ON undo_ended_attempts(provider, request_id, binding_digest)
     WHERE request_id IS NOT NULL;
+
+CREATE INDEX undo_ended_attempts_unknown ON undo_ended_attempts(provider)
+    WHERE request_id IS NULL AND consumed=0;
 
 CREATE TABLE undo_copied_installs (
     flow_id TEXT NOT NULL CHECK (flow_id <> ''),
