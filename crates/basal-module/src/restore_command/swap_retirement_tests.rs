@@ -101,11 +101,17 @@ async fn consume_retirement_cuts_retry_the_exact_receipt() {
     for (index, cut) in RETIREMENT_EDGES.into_iter().enumerate() {
         let mut run = matrix_run(true);
         if cut == (Operation::RemoveRetired, Edge::Before) {
-            let longest = run
-                .data
-                .with_file_name("x".repeat(255 - ".restore.lock".len() - 1));
-            fs::rename(&run.data, &longest).unwrap();
-            run.data = longest;
+            // SQLite on Windows limits the entire database path, not just the
+            // folder name. The file-only retirement test covers the longest
+            // lockable name even where SQLite cannot open the store under it.
+            let leaf_len = if cfg!(windows) {
+                64
+            } else {
+                255 - ".restore.lock".len() - 1
+            };
+            let folder = run.data.with_file_name("x".repeat(leaf_len));
+            fs::rename(&run.data, &folder).unwrap();
+            run.data = folder;
             run.reply["step"]["storage"] = storage_at(run.data.join(STORE_FILE));
         }
         let expected = completed(&run, true, AtPlace::Unspecified).await;
