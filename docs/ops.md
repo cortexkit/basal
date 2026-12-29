@@ -926,7 +926,11 @@ store snapshot and outside any write transaction.
 ## flow.overview_watch
 
 A management query with `watch` delivery, replacing polls of `flow.overview`.
-Like `flow.overview`, it is declared for paired phones.
+Like `flow.overview`, it is available to paired phones and separately paired
+Alfonso desktop apps. Connected Devices checks each app's own pairing and
+permissions. Pairing its computer alone does not give the app access.
+The same rule applies to `flow.details`, `flow.templates`, `flow.disable`,
+`flow.enable` and `flow.uninstall`.
 It accepts the params of `flow.overview` and `changes`, and validates them under
 the same caller admission, including the admitted desktop app. Its snapshots
 carry `removed_count` and, by default, omit removed rows. A request can still

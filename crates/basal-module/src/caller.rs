@@ -568,6 +568,8 @@ mod tests {
             ),
             // Federated harnesses keep their own authority.
             (direct.clone(), None, identity("fed-phone", "s")),
+            (direct.clone(), None, identity("fed-app:example", "s")),
+            (direct.clone(), None, identity("fed-computer:example", "s")),
             (direct.clone(), None, identity("fed-anything", "s")),
             // Both spellings of the OpenCode plugin's shared channel.
             (direct.clone(), None, identity("alfonso", "prefrontal-core")),
