@@ -369,6 +369,41 @@ fn restored_resume_handler_pins_reads_and_refuses_non_operator_or_removed() {
 }
 
 #[test]
+fn restored_resume_handler_agrees_with_both_views_while_the_owner_is_away() {
+    let (module, dir, _, _, provider) = restored_fixture("restored-handler-owner", false, true);
+    saved_row(&module, None, &["resume", "uninstall"]);
+    for stop in [
+        "INSERT INTO agent_move_holds VALUES ('ALF','frozen','moving',NULL,1)",
+        "INSERT INTO agent_move_holds VALUES ('ALF','archived','saved','archive',1)",
+        "INSERT INTO agent_move_holds VALUES ('ALF','moved','sent','other',1)",
+        "INSERT INTO retired_agent_confirmations(agent_id,status,confirmed_at_ms) VALUES('ALF','retired',1)",
+    ] {
+        let write = |sql: &str| {
+            module
+                .rt
+                .store()
+                .write(|tx| Ok(tx.execute_batch(sql)?))
+                .unwrap()
+        };
+        write(stop);
+        for row in [
+            overview(&module, json!({}))["flows"][0].clone(),
+            details(&module),
+        ] {
+            assert_eq!(row["flow_id"], FLOW);
+            let actions = row["allowed_actions"].as_array().unwrap();
+            assert!(!actions.contains(&json!("resume")), "{stop}: {row}");
+        }
+        assert!(enable(&module, &Caller::OperatorApp).is_err(), "{stop}");
+        assert!(provider.sends.lock().unwrap().is_empty(), "{stop}");
+        write("DELETE FROM agent_move_holds; DELETE FROM retired_agent_confirmations;");
+        saved_row(&module, None, &["resume", "uninstall"]);
+    }
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn restored_resume_handler_retains_revocation_and_masks_older_copied_approval() {
     let (module, dir, saved, _, provider) =
         restored_fixture_with_pin("restored-handler-old-versions", false, true, 2);
