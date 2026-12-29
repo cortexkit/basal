@@ -233,3 +233,37 @@ fn schedule_undo_apply_clock_repair_does_not_reclassify_earlier_legacy_debt() {
         assert_eq!(fire_times(rt, next_due), [next_due]);
     }
 }
+
+#[test]
+fn schedule_undo_apply_later_exchange_keeps_pre_anchor_legacy_debt() {
+    let f = runtime(600_000);
+    let rt = &f.rt;
+    approve(rt, "timer", json!({"interval":"1m","missed":"each"}));
+    rt.store()
+        .write(|tx| {
+            plan(tx, "timer", 540_000, 1, None)?;
+            crate::admission::set_draining(tx, true)
+        })
+        .unwrap();
+    let first = UndoEffects::never_started("first-restore", 600_000, 610_000).unwrap();
+    apply(rt, "first", &first.effects);
+    assert!(skips(rt, "timer").is_empty());
+
+    let repair = tick(rt, 1_000);
+    assert!(repair.new_runs().is_empty());
+    assert_eq!(repair.waiting, 1);
+
+    // Both possible anchors have a regular occurrence in this window. Only
+    // the original anchor still distinguishes the queued fire as earlier debt.
+    apply(rt, "second", &used("second-restore", 660_000, 661_000));
+    rt.store()
+        .write(|tx| crate::admission::set_draining(tx, false))
+        .unwrap();
+
+    assert_eq!(fire_times(rt, 661_000), [540_000]);
+    assert!(fire_times(rt, 661_000).is_empty());
+    let (row, _) = stored(rt, "timer");
+    assert_eq!(row.anchor, at(600_000));
+    assert_eq!(row.next_due, Some(at(720_000)));
+    assert_eq!(fire_times(rt, 720_000), [720_000]);
+}
