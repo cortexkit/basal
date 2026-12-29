@@ -184,7 +184,9 @@ fn catch_up_after_cutover_reasks_only_current_local_attempts() {
         store
             .write(|tx| {
                 tx.execute(
-                    "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
+                    // A sent grant request always has a key. Without it the
+                    // ended attempt cannot prove which late reply it owns.
+                    "UPDATE catalog_copy_cards SET had_statements=1,dedup_key=card_id WHERE card_id=?1",
                     [&update],
                 )?;
                 tx.execute(

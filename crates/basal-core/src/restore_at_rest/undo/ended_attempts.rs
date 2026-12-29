@@ -310,6 +310,17 @@ pub(crate) fn answer(
         identity.catalog,
         now,
     )?;
+    if identity.catalog {
+        // The retained attempt handles the reply before normal Catalog settlement.
+        // Record its outcome on the old card, never on a replacement request.
+        tx.execute(
+            "UPDATE catalog_copy_cards SET state=CASE WHEN state='superseded' THEN 'stale' ELSE state END,
+                 disposition='late_approval'
+             WHERE install_id=?1 AND flow_id=?2 AND version=?3 AND attempt=?4
+               AND state NOT IN ('pending','approved')",
+            params![identity.install_id, identity.flow, identity.version, identity.attempt],
+        )?;
+    }
     tx.execute(
         "UPDATE undo_ended_attempts SET consumed=1
          WHERE provider=?1 AND dedup_key=?2 AND attempt=?3 AND binding_digest=?4",
