@@ -442,11 +442,16 @@ impl<'a> Sender<'a> {
                 "clear" => Change::Clear,
                 _ => return Err(CoreError::Corrupt("invalid catalog use mutation".into())),
             };
+            // Restore and Undo can reuse a revision on the same computer.
+            // The claim is deleted before sending. A restart sends an inventory
+            // instead of retrying the claim, so each sender can use a fresh nonce.
+            let key = serde_json::to_vec(&(self.nonce, self.computer_id, "use", rev))
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
             let request = UseMutation {
                 owner: Owner::Basal,
                 computer_id: self.computer_id.into(),
                 use_rev: rev,
-                request_key: format!("{}:use:{rev}", self.computer_id),
+                request_key: catalog_consumer::sha256(key),
                 report: report(tx, &package, agent)?,
             };
             // Remove the claim before sending. If the process stops before

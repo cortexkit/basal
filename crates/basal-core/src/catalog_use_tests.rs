@@ -461,6 +461,24 @@ fn restart_collapses_a_churned_backlog_to_each_copys_newest_call() {
 }
 
 #[test]
+fn a_repeated_revision_after_exchange_has_a_new_request_key() {
+    let index = local_index();
+    let mut keys = std::collections::BTreeSet::new();
+    for (name, nonce) in [("original", 1), ("restored", 2), ("undone", 3)] {
+        let f = Fixture::new(name);
+        let store = f.open();
+        install(&store);
+        use_change(&store, "alice", Change::Set);
+        let mut sender = Sender::new(&store, &index, COMPUTER);
+        sender.nonce = [nonce; 16];
+        let (change, request) = sender.claim().unwrap().unwrap();
+        assert_eq!(change, Change::Set);
+        assert_eq!(request.use_rev, 1);
+        assert!(keys.insert(request.request_key), "reused key after {name}");
+    }
+}
+
+#[test]
 fn restart_after_claim_recovers_without_resending() {
     let f = Fixture::new("claim-crash");
     let store = f.open();
