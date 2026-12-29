@@ -174,8 +174,19 @@ fn pristine_install_proofs_allow_reopen_and_are_discarded_on_preparation() {
 fn only_a_new_committed_preparation_resets_install_origin_proofs() {
     let f = Fixture::new("prepare-install-origin");
     let store = f.store();
-    reserve(store, "legacy-attempt");
-    assert!(proofs(store).is_empty());
+    let original = reserve(store, "original-attempt");
+    assert_eq!(proofs(store), [original.as_str()]);
+    store
+        .read(|conn| {
+            let origin: String = conn.query_row(
+                "SELECT origin FROM local_install_ids WHERE install_id=?1",
+                [&original],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin, "pristine");
+            Ok(())
+        })
+        .unwrap();
     let cards = store
         .read(|conn| Ok(dump(conn, "catalog_copy_cards")))
         .unwrap();

@@ -57,10 +57,12 @@ mod tests {
             .create_new(true)
             .open(&path)
             .unwrap();
-        let owner = file.try_clone().unwrap();
-        let mut inherited = RestoreLockFile::try_lock(file).unwrap();
+        let owner = RestoreLockFile::try_lock(file).unwrap();
         // Simulate a guard inherited from another PID without forking the test harness.
-        inherited.owner_pid = 0;
+        let inherited = RestoreLockFile {
+            _file: owner._file.try_clone().unwrap(),
+            owner_pid: 0,
+        };
         drop(inherited);
 
         let blocked = RestoreLockFile::try_lock(File::open(&path).unwrap()).err();
