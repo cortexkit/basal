@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use basal_host::flow_scope::{catalog_flow_route_key, flow_route_key};
 use rusqlite::{Connection, OptionalExtension, Row, params, types};
 
-use crate::{CoreError, Result, install::Approved, model::digest};
+use crate::{
+    CoreError, Result, install::Approved, model::digest, restore_at_rest::undo::denial::denied,
+};
 
 // Share the source joins. Scopes can join an older pinned version for work;
 // the serving readers join at the approved version instead. Eligibility and
@@ -116,7 +118,7 @@ macro_rules! active_catalog_revoked {
 // Keep removed/denied installs out of the wait so ordinary refusal rules apply.
 fn waiting_catalog_pin(version: &str) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM catalog_installs i
+        concat!("EXISTS(SELECT 1 FROM catalog_installs i
          JOIN catalog_installs active ON active.package=i.package AND active.installed=1
          WHERE catalog_flow.removed=0 AND i.package=catalog_flow.package AND i.version={version}
            AND i.revoked_at IS NULL AND active.revoked_at IS NULL
@@ -125,11 +127,13 @@ fn waiting_catalog_pin(version: &str) -> String {
                           WHERE r.flow_id=catalog_flow.flow_id AND r.version=i.version)
            AND (EXISTS(SELECT 1 FROM catalog_copies c
                        WHERE c.flow_id=catalog_flow.flow_id AND c.package=catalog_flow.package
-                         AND c.agent_id=catalog_flow.owner)
+                          AND c.agent_id=catalog_flow.owner AND NOT ", denied!("c.serving_install_id", "i.version"), ")
                  OR (EXISTS(SELECT 1 FROM instance_install_ids p JOIN template_instances t USING(flow_id)
-                            WHERE p.flow_id=catalog_flow.flow_id AND p.version=i.version)
+                             WHERE p.flow_id=catalog_flow.flow_id AND p.version=i.version
+                               AND NOT ", denied!("p.install_id", "p.version"), ")
                      AND NOT EXISTS(SELECT 1 FROM package_versions p
-                                    WHERE p.package=catalog_flow.package AND p.version=i.version))))"
+                                     WHERE p.package=catalog_flow.package AND p.version=i.version))))"),
+        version = version
     )
 }
 
@@ -312,7 +316,8 @@ macro_rules! scope_facts {
     WHERE i.revoked_at IS NULL", $flow, "
       AND ", projected!($projection, "r.current", "r.required"), "
       AND NOT EXISTS(SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
- ) SELECT ", $columns, " FROM facts c WHERE NOT ", id_revoked!("c.install_id"))
+  ) SELECT ", $columns, " FROM facts c WHERE NOT ", id_revoked!("c.install_id"),
+            " AND NOT ", denied!("c.install_id", "c.version"))
     };
 }
 
@@ -355,7 +360,10 @@ pub(crate) const SCOPE_KEPT: &str = scope_facts!(kept, scope_columns!(), one flo
 // packaged source has a matching row. A registered package needs no approval
 // row or pin here; those affect scopes and recovery, not this lookup.
 pub(crate) const PACKAGED_KEY: &str = concat!(
-    "SELECT f.package,f.approved_version FROM flows f
+    "SELECT f.package,f.approved_version,",
+    denied!("p.install_id", "p.version"),
+    " FROM flows f
+     LEFT JOIN instance_install_ids p ON p.flow_id=f.flow_id AND p.version=f.approved_version
      WHERE f.flow_id=?1 AND f.package IS NOT NULL AND f.approved_version IS NOT NULL
        AND f.removed=0 AND NOT ",
     instance_revoked!("f.approved_version")
@@ -385,12 +393,14 @@ const STORED_TEMPLATE_APPROVAL: &str = template_approval!(active_catalog!());
 pub(crate) const LOCAL_APPROVAL: &str = concat!(
     "SELECT 'catalog_copy',i.version,i.code_hash,i.script,i.manifest,NOT (",
     checked_catalog!(),
-    ")",
+    "),",
+    denied!("c.serving_install_id", "i.version"),
     copy_rows!("flows f", "c.version"),
     " WHERE f.flow_id=?1 AND i.version=f.approved_version AND f.removed=0
         AND i.revoked_at IS NULL AND ",
     attached_copy!(),
-    " UNION ALL SELECT 'own',i.version,i.code_hash,i.script,i.manifest,0",
+    " UNION ALL SELECT 'own',i.version,i.code_hash,i.script,i.manifest,0,",
+    denied!("i.install_id", "i.version"),
     own_rows!("flows", " AND i.version=f.approved_version"),
     " WHERE f.flow_id=?1 AND i.state='approved'"
 );
@@ -422,7 +432,8 @@ macro_rules! current_sql {
      UNION ALL SELECT 3,'own',f.approved_version,i.code_hash,0,i.revoked_at IS NOT NULL,i.install_id,0,0",
     own_rows!("flow", " AND i.version=f.approved_version"),
     " WHERE f.package IS NULL AND i.state='approved'
- ) SELECT s.source,s.version,s.code_hash,", $held, ",", $revoked, " OR ", id_revoked!("s.install_id"), ",s.install_id
+  ) SELECT s.source,s.version,s.code_hash,", $held, ",", $revoked, " OR ", id_revoked!("s.install_id"), ",s.install_id,",
+       denied!("s.install_id", "s.version"), "
   FROM facts s ORDER BY s.priority LIMIT 1"
     ) };
 }
@@ -439,13 +450,13 @@ pub(crate) fn serving_packaged_approval(
 ) -> Result<Option<(Source, Approved)>> {
     Ok(match packaged_approval(conn, flow, false)? {
         PackagedApproval::Approved(source, approval) => Some((source, approval)),
-        PackagedApproval::Missing | PackagedApproval::Waiting => None,
+        PackagedApproval::Missing | PackagedApproval::Unavailable => None,
     })
 }
 
 enum PackagedApproval {
     Missing,
-    Waiting,
+    Unavailable,
     Approved(Source, Approved),
 }
 
@@ -453,12 +464,19 @@ fn packaged_approval(conn: &Connection, flow: &str, for_review: bool) -> Result<
     let key = conn
         .prepare_cached(PACKAGED_KEY)?
         .query_row([flow], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })
         .optional()?;
-    let Some((package, version)) = key else {
+    let Some((package, version, denied)) = key else {
         return Ok(PackagedApproval::Missing);
     };
+    if denied {
+        return Ok(PackagedApproval::Unavailable);
+    }
     if let Some(approval) = crate::packages::get(conn, &package, version)? {
         return Ok(PackagedApproval::Approved(Source::Package, approval));
     }
@@ -472,7 +490,7 @@ fn packaged_approval(conn: &Connection, flow: &str, for_review: bool) -> Result<
         }
     } else if !matches_template(TEMPLATE_APPROVAL)? {
         return Ok(if matches_template(STORED_TEMPLATE_APPROVAL)? {
-            PackagedApproval::Waiting
+            PackagedApproval::Unavailable
         } else {
             PackagedApproval::Missing
         });
@@ -504,13 +522,13 @@ pub(crate) fn approval_for_restore_review(
 fn approval(conn: &Connection, flow: &str, for_review: bool) -> Result<Option<(Source, Approved)>> {
     match packaged_approval(conn, flow, for_review)? {
         PackagedApproval::Approved(source, approval) => return Ok(Some((source, approval))),
-        PackagedApproval::Waiting => return Ok(None),
+        PackagedApproval::Unavailable => return Ok(None),
         PackagedApproval::Missing => {}
     }
     let row = conn
         .prepare_cached(LOCAL_APPROVAL)?
         .query_row([flow], |row| {
-            if !for_review && row.get::<_, bool>(5)? {
+            if row.get::<_, bool>(6)? || (!for_review && row.get::<_, bool>(5)?) {
                 return Ok(None);
             }
             Ok(Some((
@@ -545,6 +563,7 @@ pub(crate) struct CurrentRow {
     pub hash: [u8; 32],
     pub held: bool,
     pub revoked: bool,
+    pub denied: bool,
     pub install: Option<String>,
 }
 
@@ -570,16 +589,18 @@ fn current(conn: &Connection, flow: &str, for_review: bool) -> Result<Option<Cur
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get::<_, bool>(6)?,
             ))
         })
         .optional()?;
-    row.map(|(source, version, hash, held, revoked, install)| {
+    row.map(|(source, version, hash, held, revoked, install, denied)| {
         Ok(CurrentRow {
             source,
             version,
             hash: digest(hash)?,
-            held,
-            revoked,
+            held: held && !denied,
+            revoked: denied || revoked,
+            denied,
             install,
         })
     })

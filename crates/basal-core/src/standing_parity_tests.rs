@@ -4792,3 +4792,65 @@ fn unmanaged_route_retention_pins_todays_routes() {
         .unwrap();
     assert!(stats.accepted > 0 && stats.rejected > 0);
 }
+
+#[test]
+fn undo_denial_drops_routes_retained_by_live_or_unsettled_work() {
+    use crate::restore_at_rest::undo::denial::fixture_denial;
+
+    for managed in [false, true] {
+        for (old_version, selector, all_versions) in [
+            (1, 1, false),
+            (1, 1, true),
+            (2, 2, false),
+            (2, 1, false),
+            (2, 1, true),
+        ] {
+            let mut wire_slot = None;
+            let fixture = TestRuntime::with_host_factory(|_store| {
+                let wire = Arc::new(RetentionTransport::default());
+                wire_slot = Some(wire.clone());
+                let dyn_wire: Arc<dyn Transport> = wire;
+                let catalog =
+                    Arc::new(basal_host::subc_catalog::SubcCatalog::new(dyn_wire.clone()));
+                Arc::new(basal_host::routing::ModuleOpsHost::new(dyn_wire, catalog))
+            });
+            let wire = wire_slot.unwrap();
+            let rt = &fixture.rt;
+            if managed {
+                let transport: Arc<dyn Transport> = wire.clone();
+                rt.start_flow_scope_authority(&transport);
+            }
+            let flow = "undo-route";
+            rt.store()
+                .write(|tx| {
+                    let mut b = FixtureBuilder::new(tx);
+                    b.flow(flow, &flow_agent(flow), None, Some(3), false);
+                    b.own_row(flow, 1, OwnOpts::superseded(Some(5)));
+                    b.own_row(flow, 2, OwnOpts::superseded(Some(5)));
+                    b.own_row(flow, 3, OwnOpts::APPROVED);
+                    b.live_run("denied-live", flow, 1, None);
+                    b.history_run("denied-history", flow, 2, false);
+                    tx.execute(
+                        "UPDATE installs SET install_id='old-id' WHERE flow_id=?1 AND version=?2",
+                        params![flow, old_version],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let key = |version| flow_route_key(flow, version);
+            let retained = || {
+                rt.release_unused_flow_routes_for(flow).unwrap();
+                wire.live_sets.lock().unwrap()[flow].clone()
+            };
+            assert_eq!(retained(), BTreeSet::from([key(1), key(2), key(3)]));
+            rt.store()
+                .write(|tx| fixture_denial(tx, flow, "old-id", selector, all_versions))
+                .unwrap();
+            let mut expected = BTreeSet::from([key(1), key(2), key(3)]);
+            if all_versions || old_version == selector {
+                expected.remove(&key(old_version));
+            }
+            assert_eq!(retained(), expected);
+        }
+    }
+}

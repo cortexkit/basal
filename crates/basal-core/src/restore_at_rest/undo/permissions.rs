@@ -12,6 +12,15 @@ pub enum RemovalScope {
     OneVersion { version: NonZeroU32 },
 }
 
+impl RemovalScope {
+    pub(super) fn sql_fields(self) -> (&'static str, Option<NonZeroU32>) {
+        match self {
+            Self::AllVersions {} => ("all_versions", None),
+            Self::OneVersion { version } => ("one_version", Some(version)),
+        }
+    }
+}
+
 /// Identity in the outgoing store, not authority to address any job in the
 /// returning store. Variant and field order define the canonical record order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

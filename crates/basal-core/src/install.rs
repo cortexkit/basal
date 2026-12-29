@@ -3083,6 +3083,12 @@ fn enable_disabled(
         return Err(refusal.install(flow_id));
     }
     refuse_restored_enable(tx, flow_id)?;
+    if let Some(row) = crate::standing::serving_current(tx, flow_id)?.filter(|row| row.denied) {
+        return Err(InstallError::Revoked {
+            flow_id: flow_id.to_owned(),
+            version: row.version,
+        });
+    }
     if crate::persona_off::keeps_stopped(tx, flow_id, now_ms)? {
         return Ok(EnableChange::Unchanged);
     }
@@ -3125,7 +3131,9 @@ pub(crate) fn restore_enable_flag(
     now_ms: i64,
 ) -> Result<EnableChange> {
     // Permission recovery can call this without passing through explicit enable.
-    if crate::restore_at_rest::customs::pin(tx, flow_id)?.is_some() {
+    if crate::restore_at_rest::customs::pin(tx, flow_id)?.is_some()
+        || crate::standing::serving_current(tx, flow_id)?.is_some_and(|row| row.denied)
+    {
         return Ok(EnableChange::Unchanged);
     }
     if let Some(stop) = crate::replacement_stop::read(tx, flow_id)? {

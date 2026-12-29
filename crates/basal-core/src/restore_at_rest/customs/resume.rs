@@ -330,7 +330,12 @@ fn check(conn: &Connection, target: &RestoredResumeTarget) -> ResumeResult<()> {
         params![flow, target.version],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if revoked {
+    if revoked
+        || match &target.install_id {
+            Some(id) => super::super::undo::denial::is_denied(conn, id, target.version)?,
+            None => false,
+        }
+    {
         return Err(InstallError::Revoked {
             flow_id: flow.clone(),
             version: target.version,

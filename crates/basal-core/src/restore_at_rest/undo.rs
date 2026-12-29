@@ -1,6 +1,7 @@
 //! Evidence carried back to the original store by a stopped restore caller.
 
 mod capture;
+pub(crate) mod denial;
 mod encoding;
 pub(crate) mod ended_attempts;
 mod permissions;

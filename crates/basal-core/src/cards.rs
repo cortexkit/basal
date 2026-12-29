@@ -620,6 +620,12 @@ pub(crate) fn filing(
     if kind == InstallKind::Flow {
         install::refuse_restored_install(conn, id, version)?;
     }
+    if let Some(install_id) = &stored.install_id
+        && crate::restore_at_rest::undo::denial::is_denied(conn, install_id, version)?
+    {
+        // This identity can neither return a prior approval nor file a card.
+        return Ok(Filing::Idle);
+    }
     let record = card_for(conn, kind, id, version)?;
     if let Some(approval) = stored.approval {
         return Ok(Filing::Approved {

@@ -1143,3 +1143,92 @@ fn scope_target_lease_enforces_audience_and_prefrontal_window() {
     );
     assert!(!publisher.reconcile(rt, wire.as_ref()));
 }
+
+#[test]
+fn undo_denial_prevents_publishing_a_head_or_authorizing_a_target_lease() {
+    use crate::restore_at_rest::undo::denial::fixture_denial;
+    use basal_host::{CallRequest, flow_scope::flow_route_key, target_scope::TargetCall};
+
+    for all_versions in [false, true] {
+        let mut daemon_slot = None;
+        let fixture = TestRuntime::with_host_factory(|store| {
+            let daemon = ScopeDaemon::for_store(&store);
+            daemon_slot = Some(daemon.clone());
+            let wire: Arc<dyn Transport> = daemon;
+            let catalog = Arc::new(basal_host::subc_catalog::SubcCatalog::new(wire.clone()));
+            Arc::new(basal_host::routing::ModuleOpsHost::new(wire, catalog))
+        });
+        let rt = &fixture.rt;
+        let manifest = json!({"audience":{"kind":"agent","id":"ALF"},"deadline":"2m",
+            "ops":[{"module":"plexus","op":"send","for_target":"delegate"},{"module":"synapse","op":"read"}]})
+        .to_string();
+        seed(rt, "target-flow", &manifest, true);
+        let daemon = daemon_slot.unwrap();
+        let wire: Arc<dyn Transport> = daemon.clone();
+        rt.start_flow_scope_authority(&wire);
+        let mut publisher = ScopePublisher::default();
+        let head = |version| daemon.flow_head_configured(&flow_route_key("target-flow", version));
+        let authorize = |version| {
+            rt.authorize_target(
+                wire.as_ref(),
+                &CallRequest {
+                    flow_id: "target-flow".into(),
+                    flow_version: Some(version),
+                    run_id: "run".into(),
+                    position: 1,
+                    kind: basal_proto::CallKind::OpFor {
+                        module: "plexus".into(),
+                        op: "send".into(),
+                    },
+                    args: basal_proto::JsonText::new("{}").unwrap(),
+                    idempotency_key: "key".into(),
+                    attempt: 1,
+                },
+                &TargetCall {
+                    agent: "ALF".into(),
+                    version,
+                    expires_at_ms: rt.config.clock.now_ms() + 100_000,
+                    args: json!({}),
+                    replay: false,
+                },
+                daemon.flow_scope_session().unwrap(),
+                None,
+            )
+        };
+
+        assert!(!publisher.reconcile(rt, wire.as_ref()));
+        assert!(head(1));
+        let first = authorize(1).unwrap();
+        rt.store()
+            .write(|tx| fixture_denial(tx, "target-flow", "install-target-flow", 1, all_versions))
+            .unwrap();
+        assert!(authorize(1).is_err());
+        assert!((first.verify_current)().is_err());
+        assert!(!publisher.reconcile(rt, wire.as_ref()));
+        assert!(!head(1));
+
+        rt.store().write(|tx| Ok(tx.execute_batch(
+            "UPDATE installs SET install_id='successor',state='superseded' WHERE flow_id='target-flow' AND version=1;
+             INSERT INTO installs (flow_id,version,code_hash,manifest,script,author,approval_ref,state,installed_at,approved_at,install_id)
+             SELECT flow_id,2,code_hash,manifest,script,author,approval_ref,'approved',installed_at,approved_at,'install-target-flow'
+             FROM installs WHERE flow_id='target-flow' AND version=1;
+             UPDATE flows SET approved_version=2 WHERE flow_id='target-flow';",
+        )?)).unwrap();
+        assert!(!publisher.reconcile(rt, wire.as_ref()));
+        assert_eq!(head(2), !all_versions);
+        assert_eq!(authorize(2).is_ok(), !all_versions);
+
+        rt.store()
+            .write(|tx| {
+                Ok(tx.execute_batch(
+                    "UPDATE installs SET state='superseded' WHERE flow_id='target-flow' AND version=2;
+                     UPDATE installs SET state='approved' WHERE flow_id='target-flow' AND version=1;
+                     UPDATE flows SET approved_version=1 WHERE flow_id='target-flow';",
+                )?)
+            })
+            .unwrap();
+        assert!(!publisher.reconcile(rt, wire.as_ref()));
+        assert!(head(1));
+        assert!(authorize(1).is_ok());
+    }
+}
