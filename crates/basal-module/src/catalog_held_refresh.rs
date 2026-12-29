@@ -6,7 +6,65 @@ use basal_core::catalog_consumer::held::{
     EvidenceWrite, GenerationEvidence, HeldAckAction, HeldCommit, HeldProgress, HeldWriteRefusal,
     flow_incarnation,
 };
+use basal_core::restore_at_rest::{self, FinishDecision, FinishOutcome};
 use std::collections::BTreeMap;
+use std::sync::MutexGuard;
+
+#[derive(Default)]
+pub(crate) struct Handoff {
+    turn: Mutex<Turn>,
+    #[cfg(test)]
+    pub(super) on_contended_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(super) before_evidence: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[derive(Default)]
+struct Turn {
+    closed: bool,
+    // The serial reader retains the reply in Refresh::unsaved, even while the
+    // turn is free during backoff.
+    evidence_unsaved: bool,
+}
+
+impl Handoff {
+    fn reply_turn(&self) -> MutexGuard<'_, Turn> {
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.on_contended_reply).take() {
+            assert!(matches!(
+                self.turn.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            hook();
+        }
+        lock(&self.turn)
+    }
+
+    pub(super) fn finish(
+        &self,
+        store: &basal_core::Store,
+        run: &str,
+        decision: FinishDecision<'_>,
+    ) -> basal_core::Result<FinishOutcome> {
+        let busy = || {
+            basal_core::CoreError::Unavailable("Catalog restore refresh has not finished".into())
+        };
+        let Ok(mut turn) = self.turn.try_lock() else {
+            return Err(busy());
+        };
+        if turn.evidence_unsaved {
+            return Err(busy());
+        }
+        let outcome = restore_at_rest::finish(store, run, decision)?;
+        if matches!(
+            outcome,
+            FinishOutcome::Recorded { .. } | FinishOutcome::Repeat { .. }
+        ) {
+            turn.closed = true;
+        }
+        Ok(outcome)
+    }
+}
 
 struct Read {
     position: HeldProgress,
@@ -27,16 +85,20 @@ impl Refresh {
         transport: &dyn Transport,
         findings: &Mutex<Findings>,
         wake: &Wake,
+        handoff: &Handoff,
     ) -> Result<(), Retry> {
         let store = rt.store();
         loop {
             let status_revision = wake.begin_refresh();
             let retrying = self.unsaved.is_some();
-            let Read {
-                mut position,
-                reply,
-            } = if let Some(read) = self.unsaved.take() {
-                read
+            let (
+                mut turn,
+                Read {
+                    mut position,
+                    reply,
+                },
+            ) = if let Some(read) = self.unsaved.take() {
+                (lock(&handoff.turn), read)
             } else {
                 let Some(position) = store
                     .held_catalog_progress()
@@ -45,9 +107,19 @@ impl Refresh {
                     return Ok(());
                 };
                 let reply = wire::install_generation(transport);
+                // A slow lookup cannot hold up release. Once a reply arrives,
+                // keep the turn through evidence, installation and ack.
+                let turn = handoff.reply_turn();
+                if turn.closed {
+                    return Ok(());
+                }
                 store.mark_held_catalog_evidence_unsaved();
-                Read { position, reply }
+                (turn, Read { position, reply })
             };
+            #[cfg(test)]
+            if let Some(hook) = lock(&handoff.before_evidence).take() {
+                hook();
+            }
             let evidence = reply.as_ref().map_or_else(
                 |_| GenerationEvidence::default(),
                 GenerationEvidence::decode,
@@ -58,18 +130,25 @@ impl Refresh {
                 evidence
             };
             match store.record_held_catalog_evidence(&position, &evidence, wake.omissions_held()) {
-                Ok(EvidenceWrite::Saved { .. }) if retrying => {
-                    // A wake can be consumed during backoff. Get current
-                    // evidence before preparing or acknowledging any target.
-                    continue;
-                }
                 Ok(EvidenceWrite::Saved { omissions_held }) => {
+                    turn.evidence_unsaved = false;
+                    if retrying {
+                        // A wake can be consumed during backoff. Get current
+                        // evidence before preparing or acknowledging any target.
+                        continue;
+                    }
                     wake.hold_held_omissions(omissions_held)
                 }
-                Ok(EvidenceWrite::Refused(HeldWriteRefusal::Superseded)) => continue,
-                Ok(EvidenceWrite::Refused(HeldWriteRefusal::Unavailable)) => return Ok(()),
+                Ok(EvidenceWrite::Refused(refusal)) => {
+                    turn.evidence_unsaved = false;
+                    match refusal {
+                        HeldWriteRefusal::Superseded => continue,
+                        HeldWriteRefusal::Unavailable => return Ok(()),
+                    }
+                }
                 Err(error) => {
                     self.unsaved = Some(Read { position, reply });
+                    turn.evidence_unsaved = true;
                     return Err(Retry::new(None, error));
                 }
             }
