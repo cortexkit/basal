@@ -361,7 +361,8 @@ fn is_marker_temporary(name: &str) -> bool {
 
 fn open_proof(path: &Path) -> Result<File, RestoreError> {
     let file = open_regular(path, false).map_err(layout_error)?;
-    if file_location(&file).map_err(|_| swap_failed())?.1 != 1 {
+    let (_, links, _) = file_location(&file).map_err(|_| swap_failed())?;
+    if links != 1 {
         return Err(swap_unknown());
     }
     Ok(file)

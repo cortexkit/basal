@@ -1,0 +1,275 @@
+//! Filesystem bindings for the private Undo handoff, under the restore lock.
+
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use basal_core::restore_at_rest::undo::CapturedUndoEffects;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Error};
+
+use crate::restore_command::swap::ORIGINAL;
+use crate::restore_command::undo_handoff::{
+    CaptureWindow, DestinationDigest, FileIdentity, Fingerprint, HandoffRecord, Original,
+    OutgoingFingerprint, StepBinding, StoreId, WalFingerprint,
+};
+use crate::restore_lock::RestoreLock;
+
+use super::{
+    FileFingerprint, InventoryScratch, STORE_FILE, StoreFiles, check_connection, check_copy,
+    check_empty_scratch, copy_entry, directory_volume, file_location, fingerprint, open_immutable,
+    require_meta_table,
+};
+
+pub(crate) enum OriginalLocation<'a> {
+    Destination,
+    /// The run's Undo directory, after matching it to the service step and `intent.json`.
+    Saved(&'a Path),
+}
+
+pub(crate) enum AtPlace {
+    Unspecified,
+    /// The stopped caller positively established an empty directory at Place.
+    ProvenEmpty,
+}
+
+pub(crate) fn bind_original(
+    lock: &RestoreLock,
+    location: OriginalLocation<'_>,
+    original_present: bool,
+    at_place: AtPlace,
+) -> io::Result<Original> {
+    match (original_present, at_place) {
+        (false, AtPlace::ProvenEmpty) => Err(invalid()),
+        (false, AtPlace::Unspecified) => {
+            check_absent(&location.folder(lock))?;
+            Ok(Original::Absent {})
+        }
+        (true, AtPlace::ProvenEmpty) => {
+            let directory = empty_identity(lock, &location.folder(lock))?;
+            Ok(Original::Empty { directory })
+        }
+        (true, AtPlace::Unspecified) => {
+            let (store_id, main) = database_identity(lock, &location, None)?;
+            Ok(Original::Database { store_id, main })
+        }
+    }
+}
+
+pub(crate) fn check_original(
+    lock: &RestoreLock,
+    location: OriginalLocation<'_>,
+    expected: &Original,
+) -> io::Result<()> {
+    match expected {
+        Original::Absent {} => check_absent(&location.folder(lock)),
+        Original::Empty { directory } => {
+            require(&empty_identity(lock, &location.folder(lock))? == directory)
+        }
+        Original::Database { store_id, main } => {
+            let (actual, _) = database_identity(lock, &location, Some(main))?;
+            require(&actual == store_id)
+        }
+    }
+}
+
+impl<'a> OriginalLocation<'a> {
+    fn folder(&self, lock: &RestoreLock) -> PathBuf {
+        match self {
+            Self::Destination => lock.canonical_folder().to_owned(),
+            Self::Saved(undo) => undo.join(ORIGINAL),
+        }
+    }
+
+    fn undo(&self) -> Option<&'a Path> {
+        match self {
+            Self::Destination => None,
+            Self::Saved(undo) => Some(undo),
+        }
+    }
+}
+
+fn database_identity(
+    lock: &RestoreLock,
+    location: &OriginalLocation<'_>,
+    expected: Option<&FileIdentity>,
+) -> io::Result<(StoreId, FileIdentity)> {
+    let mut files = open_store(&location.folder(lock))?;
+    let main = main_identity(lock, &files)?;
+    require(expected.is_none_or(|expected| expected == &main))?;
+    let undo = location.undo();
+    let scratch = InventoryScratch::create(lock.canonical_folder(), undo).map_err(|_| invalid())?;
+    let (conn, _) = files
+        .snapshot(None, undo, scratch.path(), |_| Ok(()))
+        .map_err(|_| invalid())?;
+    let store_id = read_store_id(&conn).map_err(|_| invalid())?;
+    Ok((store_id, main))
+}
+
+fn read_store_id(conn: &Connection) -> rusqlite::Result<StoreId> {
+    require_meta_table(conn)?;
+    let mut statement =
+        conn.prepare("SELECT value FROM main.meta WHERE key COLLATE BINARY = ?1")?;
+    let mut rows = statement.query(["store_id"])?;
+    let row = rows.next()?.ok_or(Error::InvalidQuery)?;
+    let ValueRef::Text(bytes) = row.get_ref(0)? else {
+        return Err(Error::InvalidQuery);
+    };
+    if bytes.len() != 16 {
+        return Err(Error::InvalidQuery);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidQuery)?;
+    let id = StoreId::try_from(text.to_owned()).map_err(|_| Error::InvalidQuery)?;
+    if rows.next()?.is_some() {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(id)
+}
+
+fn check_absent(folder: &Path) -> io::Result<()> {
+    require(
+        matches!(fs::symlink_metadata(folder), Err(error) if error.kind() == ErrorKind::NotFound),
+    )
+}
+
+fn empty_identity(lock: &RestoreLock, folder: &Path) -> io::Result<FileIdentity> {
+    let directory = super::open_directory(folder).map_err(|error| error.kind())?;
+    let (volume, _, index) = file_location(&directory).map_err(|error| error.kind())?;
+    require(volume == destination_volume(lock)?)?;
+    require(
+        fs::read_dir(folder)
+            .map_err(|error| error.kind())?
+            .next()
+            .is_none(),
+    )?;
+    Ok(FileIdentity { volume, index })
+}
+
+fn main_identity(lock: &RestoreLock, files: &StoreFiles) -> io::Result<FileIdentity> {
+    let (volume, links, index) = file_location(&files.main).map_err(|error| error.kind())?;
+    require(links == 1 && volume == destination_volume(lock)?)?;
+    if let Some(wal) = &files.wal {
+        let (wal_volume, links, _) = file_location(wal).map_err(|error| error.kind())?;
+        require(links == 1 && wal_volume == volume)?;
+    }
+    Ok(FileIdentity { volume, index })
+}
+
+fn destination_volume(lock: &RestoreLock) -> io::Result<u64> {
+    directory_volume(lock.canonical_folder().parent().ok_or_else(invalid)?)
+        .map_err(|error| error.kind().into())
+}
+
+fn open_store(folder: &Path) -> io::Result<StoreFiles> {
+    StoreFiles::open(folder)
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)
+}
+
+/// Effects paired with the checked snapshot the callback read, under the same lock.
+pub(crate) struct CapturedOutgoing<'lock> {
+    lock: &'lock RestoreLock,
+    fingerprint: OutgoingFingerprint,
+    effects: CapturedUndoEffects,
+}
+
+impl CapturedOutgoing<'_> {
+    /// After confirming the service still authorizes the same Undo step, verify the
+    /// live files before creating the record that will be published as pending.
+    pub(crate) fn into_handoff_record(
+        self,
+        step: StepBinding<'_>,
+        window: CaptureWindow,
+        original: Original,
+    ) -> io::Result<HandoffRecord> {
+        require(
+            step.destination == DestinationDigest::of_canonical_path(self.lock.canonical_folder()),
+        )?;
+        require(self.fingerprint == live_outgoing(self.lock)?)?;
+        HandoffRecord::from_capture(step, window, original, self.fingerprint, self.effects)
+    }
+}
+
+pub(crate) fn capture_outgoing<'lock>(
+    lock: &'lock RestoreLock,
+    undo: &Path,
+    capture: impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>,
+) -> io::Result<CapturedOutgoing<'lock>> {
+    let destination = lock.canonical_folder();
+    let mut files = open_store(destination)?;
+    main_identity(lock, &files)?;
+    let scratch = InventoryScratch::create(destination, [undo]).map_err(|_| invalid())?;
+    let (conn, fingerprint) = if files.wal.is_some() {
+        let (conn, copied) = files
+            .snapshot(None, Some(undo), scratch.path(), |_| Ok(()))
+            .map_err(|_| invalid())?;
+        // These are the hashes compared with the private pair before SQLite opened it.
+        let (main, wal) = copied.ok_or_else(invalid)?;
+        (conn, outgoing(main, Some(wal))?)
+    } else {
+        // Immutable SQLite opens a path, not the handle we hash. Even without a
+        // WAL, capture reads a checked private copy, not the live path.
+        let path = scratch.path().join(STORE_FILE);
+        let main = fingerprint(&mut files.main).map_err(|error| error.kind())?;
+        check_empty_scratch(scratch.path()).map_err(|_| invalid())?;
+        copy_entry(files.main, &path, main.0).map_err(|_| invalid())?;
+        check_copy(&path, main).map_err(|_| invalid())?;
+        let conn = open_immutable(&path).map_err(|_| invalid())?;
+        check_connection(&conn).map_err(|_| invalid())?;
+        (conn, outgoing(main, None)?)
+    };
+    let effects = capture(&conn).map_err(|error| error.kind())?;
+    Ok(CapturedOutgoing {
+        lock,
+        fingerprint,
+        effects,
+    })
+}
+
+/// Read under the same lock, before first publication or before moving the outgoing store.
+pub(crate) fn live_outgoing(lock: &RestoreLock) -> io::Result<OutgoingFingerprint> {
+    let mut files = open_store(lock.canonical_folder())?;
+    main_identity(lock, &files)?;
+    let main = fingerprint(&mut files.main).map_err(|error| error.kind())?;
+    let wal = files
+        .wal
+        .as_mut()
+        .map(fingerprint)
+        .transpose()
+        .map_err(|error| error.kind())?;
+    outgoing(main, wal)
+}
+
+fn outgoing(
+    main: FileFingerprint,
+    wal: Option<FileFingerprint>,
+) -> io::Result<OutgoingFingerprint> {
+    let wal = match wal {
+        None => WalFingerprint::AbsentOrEmpty {},
+        Some((len, sha256)) => {
+            require(len != 0)?;
+            WalFingerprint::Nonempty {
+                file: Fingerprint { len, sha256 },
+            }
+        }
+    };
+    Ok(OutgoingFingerprint {
+        main: Fingerprint {
+            len: main.0,
+            sha256: main.1,
+        },
+        wal,
+    })
+}
+
+fn invalid() -> io::Error {
+    ErrorKind::InvalidData.into()
+}
+
+fn require(valid: bool) -> io::Result<()> {
+    if valid { Ok(()) } else { Err(invalid()) }
+}
+
+#[cfg(test)]
+#[path = "undo_bindings_tests.rs"]
+mod tests;
