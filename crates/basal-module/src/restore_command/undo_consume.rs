@@ -10,7 +10,7 @@ use super::undo_impl::HandoffBinding;
 use super::{STORE_FILE, disk, undo_pending};
 
 /// Apply with the independently supplied exchange binding and keep the lock
-/// through the inspection close. The ready name stays in place and blocks startup.
+/// through the inspection close and durable retirement of the ready record.
 pub(crate) fn consume_ready(
     lock: RestoreLock,
     expected: Option<&HandoffBinding>,
@@ -44,9 +44,8 @@ pub(crate) fn consume_ready(
             Ok(())
         })?;
         match applied? {
-            ApplyOutcome::Applied | ApplyOutcome::AlreadyApplied => {}
+            ApplyOutcome::Applied | ApplyOutcome::AlreadyApplied => ready.retire_ready(observer),
         }
-        Ok(())
     })()
     .map_err(|error: io::Error| io::Error::from(error.kind()))?;
     Ok(lock)

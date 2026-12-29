@@ -72,6 +72,28 @@ impl OpenedHandoff<'_> {
         })()
         .map_err(redact)
     }
+
+    pub(super) fn retire_ready(&self, observer: &mut impl disk::Observe) -> io::Result<()> {
+        (|| {
+            require(self.sibling == Sibling::Ready)?;
+            let ready = self.lock.ready_path()?;
+            let parent = ready.parent().ok_or(ErrorKind::InvalidInput)?;
+            let mut nonce = [0; 6];
+            getrandom::fill(&mut nonce).map_err(|_| ErrorKind::Other)?;
+            // The fixed 15-byte name fits even beside the shortest possible lock name.
+            let retired = parent.join(format!(".r-{}", hex(&nonce)));
+
+            self.check_current()?;
+            disk::publish(&ready, &retired, observer)?;
+            // The exclusive move and its parent sync retire the record. A leftover
+            // at the retired name is neither proof of application nor a startup block.
+            let _ = disk::observe(observer, disk::Operation::RemoveRetired, &retired, || {
+                fs::remove_file(&retired)
+            });
+            Ok(())
+        })()
+        .map_err(redact)
+    }
 }
 
 /// Publish only after the caller rechecks the service step. An existing name is never replaced.

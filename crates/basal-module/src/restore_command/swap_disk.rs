@@ -14,6 +14,8 @@ pub(super) enum Operation {
     OpenInspection,
     #[cfg(test)]
     CloseInspection,
+    #[cfg(test)]
+    RemoveRetired,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
