@@ -111,6 +111,11 @@ impl Runtime {
                 },
             )?;
             if cleared != 0 {
+                if let Err(error) = self.start_owed_creations() {
+                    // The confirmation is already committed. A restart can
+                    // retry the first runs without asking about their homes.
+                    tracing::warn!(%error, "starting the first runs that waited for home confirmation failed");
+                }
                 self.shared.signal.bump();
             }
         }

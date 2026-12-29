@@ -121,6 +121,11 @@ fn open(f: &Fixture, serving: bool) -> Runtime {
     )
 }
 
+fn open_with_log(f: &Fixture) -> Runtime {
+    let store = Store::open_serving(f.root().join("core.db"), Durability::throwaway()).unwrap();
+    runtime(Arc::new(store), true)
+}
+
 fn released(name: &str, owners: &[&str]) -> (Fixture, Runtime) {
     let f = staged(name, owners);
     commit_finish(&held_runtime(&f));
@@ -297,6 +302,223 @@ fn only_the_reopened_serving_handle_can_clear_without_enabling() {
     let writes = rt.store().write_transactions_for_test();
     run_page(&rt, &Script(no_reads), 0, false);
     assert_eq!(rt.store().write_transactions_for_test(), writes);
+}
+
+#[test]
+fn restored_home_wait_refresh_starts_owed_creation_once_without_restarting() {
+    let (f, rt) = released("refresh-owed-creation", &["owner"]);
+    drop(rt);
+    let rt = open_with_log(&f);
+    let manifest = json!({
+        "id":"setup-job","version":1,"purpose":"Set up a watch.",
+        "explanation":"Exercises the first run left to start for a live template instance.",
+        "trigger":{"on_create":true,"schedule":{"interval":"1h"}},"params":{},
+        "template":{"max_per_agent":4,"max_lifetime":"7d"},"sinks":[{"kind":"wait"}]
+    });
+    rt.register_approved_package_fixture("return true;", &manifest.to_string())
+        .unwrap();
+    rt.store().write(|tx| {
+        for (flow, owner) in [("setup", "owner"), ("other-setup", "other-owner")] {
+            tx.execute(
+                "INSERT INTO flows(flow_id,owner,package,approved_version,state,created_at)
+                 VALUES (?1,?2,'setup-job',1,'enabled',1)",
+                params![flow, owner],
+            )?;
+            tx.execute(
+                "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,current_version,incarnation)
+                 VALUES (?1,'{}','[]',1000000,1,1)",
+                [flow],
+            )?;
+            crate::packages::materialize_version(tx, flow, 1, 1)?;
+            tx.execute("INSERT INTO meta VALUES (?1,'1')", [crate::templates::missing_creation_key(flow)])?;
+        }
+        assert_eq!(rt.start_owed_creation(tx, "setup", rt.config().clock.now_ms())?, None);
+        Ok(())
+    }).unwrap();
+    let triggers = || {
+        rt.store()
+            .read(|c| {
+                Ok(
+                    c.prepare("SELECT flow_id,trigger_id FROM trigger_inbox ORDER BY flow_id")?
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                )
+            })
+            .unwrap()
+    };
+    let writes = rt.store().write_transactions_for_test();
+    let empty = answering(&["owner"], json!({"agents":[]}));
+    run_page(&rt, &empty, 0, true);
+    assert_eq!(rt.store().write_transactions_for_test(), writes);
+    assert!(
+        triggers().is_empty(),
+        "even the unrelated creation was not swept"
+    );
+    let wakes = wakes(&rt);
+
+    // The usual sweep can still start an unrelated creation during the wait.
+    rt.start_owed_creations().unwrap();
+    assert_eq!(triggers(), [("other-setup".into(), "created:1".into())]);
+    assert!(
+        rt.store()
+            .read(|c| crate::templates::creation_missing(c, "setup"))
+            .unwrap()
+    );
+    assert!(!rt.has_open_cards().unwrap());
+
+    let homes = answering(&["owner"], json!({"agents":[claim("owner", 1)]}));
+    let before = wakes.load(Ordering::SeqCst);
+    run_page(&rt, &homes, 1, false);
+    assert!(wakes.load(Ordering::SeqCst) > before);
+    run_page(&rt, &Script(no_reads), 0, false);
+    assert_eq!(
+        triggers(),
+        [
+            ("other-setup".into(), "created:1".into()),
+            ("setup".into(), "created:1".into())
+        ]
+    );
+    assert!(
+        !rt.store()
+            .read(|c| crate::templates::creation_missing(c, "setup"))
+            .unwrap()
+    );
+}
+
+#[test]
+fn restored_home_wait_does_not_resume_a_paused_schedule_or_change_resume_rules() {
+    use crate::restore_at_rest::{ReleaseChoice, review};
+    use jiff::Timestamp;
+
+    let mut f = Fixture::new("refresh-paused-timers");
+    let rt = runtime(f.take_reopened(), false);
+    let stamp = |ms| Timestamp::from_millisecond(ms).unwrap();
+    rt.config().clock.set(1_000);
+    for (id, trigger, params) in [
+        (
+            "remind-at",
+            json!({"at":"$params.at","missed":"once"}),
+            json!({"at":{"type":"timestamp","max_ahead":"7d"}}),
+        ),
+        (
+            "one-shot-watch",
+            json!({"at":"$params.at","missed":"once"}),
+            json!({"at":{"type":"timestamp","max_ahead":"7d"}}),
+        ),
+        (
+            "recurring-watch",
+            json!({"interval":"1m","missed":"once"}),
+            json!({}),
+        ),
+    ] {
+        let manifest = json!({
+            "id":id,"version":1,"purpose":"Test a timer.",
+            "explanation":"Exercises how a restored pause handles elapsed due times.",
+            "trigger":{"schedule":trigger},"params":params,
+            "template":{"max_per_agent":4,"max_lifetime":"7d"},"sinks":[{"kind":"wait"}]
+        });
+        rt.register_approved_package_fixture("return true;", &manifest.to_string())
+            .unwrap();
+    }
+    let instantiate = |template: &str, values: Value| {
+        rt.instantiate(template, 1, "BASAL", &values, "1h").unwrap()["flow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let due = stamp(30_000);
+    let missed = instantiate("remind-at", json!({"at":stamp(15_000).to_string()}));
+    let reminder = instantiate("remind-at", json!({"at":due.to_string()}));
+    let other_once = instantiate("one-shot-watch", json!({"at":due.to_string()}));
+    let recurring = instantiate("recurring-watch", json!({}));
+    prepare(rt.store(), INPUTS).unwrap();
+    drop(rt);
+    let held = held_runtime(&f);
+    held.store().set_clock(Clock::manual(INPUTS.read_at_ms));
+    let snapshot = review::read_store(held.store()).unwrap().unwrap();
+    let mut away = claim("BASAL", 1);
+    away["status"] = json!("held_elsewhere");
+    let findings = snapshot.gather(
+        &answering(&["BASAL"], json!({"agents":[away]})),
+        deadline(),
+        |_| review::Checks {
+            facts_digest: [1; 32],
+            permission: review::Permission::Cleared,
+            replacement: review::Replacement::NotRequired,
+        },
+    );
+    let review::Join::Review(review) = snapshot.join(&findings).unwrap() else {
+        panic!("expected a restore review")
+    };
+    assert!(matches!(
+        finish(
+            held.store(),
+            INPUTS.run_id,
+            FinishDecision::Reviewed {
+                review_id: review.review_id(),
+                choice: ReleaseChoice::KeepAllOff,
+                findings: &findings,
+            }
+        )
+        .unwrap(),
+        FinishOutcome::Recorded { .. }
+    ));
+    drop(held);
+
+    let rt = open_with_log(&f);
+    let now = stamp(182_000);
+    rt.config().clock.set(now.as_millisecond());
+    let scheduler = rt.scheduler().unwrap();
+    let assert_off = || {
+        for flow in [&reminder, &other_once, &recurring] {
+            let record = rt.flow(flow).unwrap().unwrap();
+            assert!(!record.enabled);
+            assert_eq!(record.disabled_by.as_deref(), Some("operator:restore"));
+        }
+        assert!(scheduler.tick().unwrap().new_runs().is_empty());
+    };
+    assert_off();
+    let homes = answering(&["BASAL"], json!({"agents":[claim("BASAL", 1)]}));
+    run_page(&rt, &homes, 1, false);
+    assert_off();
+
+    let operator = crate::Actor::Operator("operator".into());
+    for flow in [&reminder, &other_once, &recurring] {
+        assert!(rt.enable_flow_as(flow, &operator).unwrap());
+    }
+    let _ = rt.enable_flow_as(&missed, &operator).unwrap();
+    assert!(
+        rt.store()
+            .read(|c| crate::packages::removed(c, &missed))
+            .unwrap()
+    );
+    assert_eq!(
+        scheduler.schedule(&reminder).unwrap().unwrap().next_due,
+        Some(due)
+    );
+    assert_eq!(
+        scheduler.schedule(&other_once).unwrap().unwrap().next_due,
+        None
+    );
+    assert_eq!(
+        scheduler.schedule(&recurring).unwrap().unwrap().next_due,
+        Some(stamp(241_000))
+    );
+    let report = scheduler.tick().unwrap();
+    let [fire] = report.admitted.as_slice() else {
+        panic!("only the unconsumed reminder can run late")
+    };
+    assert_eq!(fire.flow_id, reminder);
+    assert_eq!(fire.due, due);
+    assert_eq!(report.new_runs().len(), 1);
+    assert!(scheduler.tick().unwrap().new_runs().is_empty());
+    rt.config().clock.set(241_000);
+    let report = scheduler.tick().unwrap();
+    let [fire] = report.admitted.as_slice() else {
+        panic!("only the new recurring due time can run")
+    };
+    assert_eq!(fire.flow_id, recurring);
+    assert_eq!(report.new_runs().len(), 1);
 }
 
 #[test]

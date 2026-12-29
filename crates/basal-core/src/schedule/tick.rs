@@ -147,7 +147,8 @@ pub struct Planned {
 
 /// Plans one schedule up to `now`, in the caller's transaction: stores its
 /// fires and advances it. Does nothing (returns `None`) when the schedule
-/// does not exist, is disabled, or is not due. Used where a new version is
+/// does not exist, is disabled, is not due, or is waiting for its owner's home
+/// to be confirmed. Used where a new version is
 /// about to replace the schedule, so the next due time it leaves behind is
 /// not announced.
 pub fn plan_flow(
@@ -156,6 +157,9 @@ pub fn plan_flow(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Option<Planned>> {
+    if crate::restore_at_rest::home_wait::blocks_execution(tx, flow_id)? {
+        return Ok(None);
+    }
     plan_flow_in(tx, flow_id, now, config, false)
 }
 

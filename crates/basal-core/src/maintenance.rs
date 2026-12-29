@@ -6,12 +6,11 @@
 
 use crate::{Result, Runtime, clock::timer_due};
 
-/// The earliest due time of a schedule. A flow frozen by a move waits without
-/// waking the engine.
+/// The earliest due time of a schedule that can plan its next fire.
 fn next_schedule_sql() -> String {
     format!(
         "SELECT MIN(next_due_ms) FROM schedules WHERE state='active' AND {}",
-        crate::agent_move::not_held("schedules.flow_id")
+        crate::admission::execution_ready_sql("schedules.flow_id")
     )
 }
 
@@ -417,5 +416,49 @@ mod tests {
             !plan.iter().any(|line| line.contains("SCAN schedules")),
             "{plan:?}"
         );
+    }
+
+    #[test]
+    fn restored_home_wait_is_not_a_due_wake_and_costs_one_key_lookup() {
+        use rusqlite::StatementStatus;
+
+        let c = crate::runtime_authorization_regressions::connection();
+        c.execute_batch(
+            "INSERT INTO flows(flow_id,created_at,state) VALUES ('due',1,'enabled');
+             INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+                 VALUES ('due',1,zeroblob(32),'{}','','sole-author','validated',1);
+             INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
+                 VALUES ('due',1,'{}','active',1,2,1);",
+        ).unwrap();
+        let steps = || {
+            let mut query = c.prepare(&next_schedule_sql()).unwrap();
+            assert_eq!(query.query_row([], |r| r.get::<_, i64>(0)).unwrap(), 2);
+            query.get_status(StatementStatus::VmStep)
+        };
+        let baseline = steps();
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<512)
+                 INSERT INTO meta SELECT 'restore.home.wait:agent-'||i,'restored' FROM n;",
+        )
+        .unwrap();
+        assert_eq!(steps(), baseline);
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4096)
+                 INSERT INTO meta SELECT 'history-'||i,'old' FROM n;",
+        )
+        .unwrap();
+        assert_eq!(steps(), baseline);
+        c.execute(
+            "INSERT INTO meta VALUES ('restore.home.wait:sole-author','restored')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(next_schedule(&c).unwrap(), None);
+        c.execute(
+            "UPDATE flows SET owner='explicit-wait-free' WHERE flow_id='due'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(next_schedule(&c).unwrap(), Some(2));
     }
 }

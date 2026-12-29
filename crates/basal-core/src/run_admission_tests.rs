@@ -2166,6 +2166,28 @@ fn planned_runs_that_can_no_longer_start_do_not_hold_a_move() {
 }
 
 #[test]
+fn restored_home_wait_alone_does_not_hold_a_cut() {
+    let f = Fixture::new("agent-move-home-wait-only");
+    f.scheduled("sched");
+    f.schema();
+    f.store
+        .write(|tx| {
+            tx.execute_batch(
+                "UPDATE flows SET owner='agent_a';
+             INSERT INTO meta VALUES ('restore.home.wait:agent_a','restored');",
+            )?;
+            assert_eq!(crate::agent_move::cut_busy(tx, "agent_a", 61_000)?, None);
+            crate::agent_move::freeze(tx, "agent_a", "restore-cut", 61_000)?.unwrap();
+            assert!(crate::restore_at_rest::home_wait::contains(tx, "agent_a")?);
+            crate::agent_move::lift(tx, "agent_a", "restore-cut", 61_001)?;
+            assert_eq!(crate::agent_move::hold(tx, "agent_a")?, None);
+            assert!(crate::restore_at_rest::home_wait::contains(tx, "agent_a")?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn a_frozen_agent_defers_fires_and_events_until_the_move_is_aborted() {
     let f = Fixture::new("agent-move-freeze");
     f.scheduled("sched");

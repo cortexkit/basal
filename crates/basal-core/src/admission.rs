@@ -122,6 +122,12 @@ pub(crate) fn execution_ready_sql(flow: &str) -> String {
     )
 }
 
+pub(crate) fn execution_ready(conn: &rusqlite::Connection, flow: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!("SELECT {}", execution_ready_sql("?1")))?
+        .query_row([flow], |row| row.get(0))?)
+}
+
 pub(crate) fn draining(conn: &rusqlite::Connection) -> Result<bool> {
     let v: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = 'draining'", [], |r| {
