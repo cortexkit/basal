@@ -50,16 +50,15 @@ pub(crate) struct Binding {
     restored_at_ms: i64,
 }
 
-pub(crate) fn binding(conn: &Connection) -> Result<Option<Binding>> {
-    Ok(conn
-        .prepare_cached("SELECT run_id, restored_at_ms FROM undo_tracking WHERE singleton=1")?
+pub(crate) fn binding(conn: &Connection) -> rusqlite::Result<Option<Binding>> {
+    conn.prepare_cached("SELECT run_id, restored_at_ms FROM undo_tracking WHERE singleton=1")?
         .query_row([], |row| {
             Ok(Binding {
                 run_id: row.get(0)?,
                 restored_at_ms: row.get(1)?,
             })
         })
-        .optional()?)
+        .optional()
 }
 
 fn scope_fields(scope: RemovalScope) -> (&'static str, Option<NonZeroU32>) {
@@ -154,7 +153,7 @@ pub(crate) fn check_job(
     seq: i64,
     flow: &str,
     body: &Value,
-) -> Result<Option<CheckedJob>> {
+) -> rusqlite::Result<Option<CheckedJob>> {
     with_waiting_removal(conn, seq, |removal, stored| {
         let digest = record_digest(
             binding,
@@ -202,7 +201,7 @@ fn with_waiting_removal<T>(
     conn: &Connection,
     seq: i64,
     read: impl FnOnce(&Removal<'_>, &[u8]) -> Option<T>,
-) -> Result<Option<T>> {
+) -> rusqlite::Result<Option<T>> {
     Ok(conn
         .prepare_cached(
             "SELECT flow_id,install_id,scope,scope_version,version,catalog,retirement,digest

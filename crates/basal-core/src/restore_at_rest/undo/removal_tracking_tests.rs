@@ -123,7 +123,11 @@ fn approved(tx: &Transaction<'_>, flow: &str, version: u32, id: &str) -> Result<
         [flow],
     )?;
     let manifest = json!({"id":flow,"version":version,"purpose":"Test grant cleanup",
-        "trigger":{"schedule":{"interval":"1h"}},"secrets":[]});
+        "explanation":"Exercises removal of a version's secret grants without contacting the vault.",
+        "trigger":{"schedule":{"interval":"1h"}},
+        "net":{"fetch":[{"host":"x.test","methods":["GET"]}]},
+        "secrets":[{"name":"key","target":{"scheme":"https","host":"x.test","path":"/"},"methods":["GET"]}]});
+    assert!(crate::manifest::Manifest::parse(&manifest.to_string()).is_ok());
     tx.execute(
         "INSERT INTO installs (flow_id,version,code_hash,manifest,script,author,state,installed_at,
           approval_ref,approved_at,approval_kind,install_id)
@@ -281,6 +285,20 @@ fn assert_pending(store: &Store, seq: i64, attempts: u32) {
     }).unwrap();
 }
 
+fn queue_version_cleanup(store: &Store, flow: &str) -> (String, i64) {
+    store
+        .write(|tx| {
+            let id = cards::mint_install_id(tx)?;
+            approved(tx, flow, 1, &id)?;
+            secret_revocation::enqueue(tx, flow, Some(1), false, NOW)?;
+            let seq = tx.query_row("SELECT seq FROM outbox WHERE flow_id=?1", [flow], |row| {
+                row.get(0)
+            })?;
+            Ok((id, seq))
+        })
+        .unwrap()
+}
+
 #[test]
 fn removal_tracking_missing_header_or_record_cannot_authorize_sending() {
     for sql in [
@@ -303,27 +321,37 @@ fn removal_tracking_missing_header_or_record_cannot_authorize_sending() {
 
 #[test]
 fn removal_tracking_damage_before_or_during_send_is_not_settled() {
-    for sql in [
-        "UPDATE outbox SET body=json_remove(body,'$.request.flow_version') WHERE seq=?1",
-        "UPDATE outbox SET body=json_set(body,'$.request.flow_version',2) WHERE seq=?1",
-        "UPDATE undo_removals SET digest=zeroblob(32) WHERE seq=?1",
+    for (damage_sql, persists_sql) in [
+        (
+            "UPDATE outbox SET body=json_remove(body,'$.request.flow_version') WHERE seq=?1",
+            "SELECT json_type(body,'$.request.flow_version') IS NULL FROM outbox WHERE seq=?1",
+        ),
+        (
+            "UPDATE outbox SET body=json_set(body,'$.request.flow_version',2) WHERE seq=?1",
+            "SELECT json_extract(body,'$.request.flow_version')=2 FROM outbox WHERE seq=?1",
+        ),
+        (
+            "UPDATE undo_removals SET digest=zeroblob(32) WHERE seq=?1",
+            "SELECT digest=zeroblob(32) FROM undo_removals WHERE seq=?1",
+        ),
+        (
+            "UPDATE undo_removals SET install_id=CAST(X'80' AS TEXT) WHERE seq=?1",
+            "SELECT hex(install_id)='80' FROM undo_removals WHERE seq=?1",
+        ),
+        (
+            "UPDATE outbox SET body=CAST(X'80' AS TEXT) WHERE seq=?1",
+            "SELECT hex(body)='80' FROM outbox WHERE seq=?1",
+        ),
     ] {
         for in_flight in [false, true] {
             let mut f = Fixture::new("tracking-damaged-job");
             let store = release(&mut f);
-            let (id, seq) = store
-                .write(|tx| {
-                    let id = cards::mint_install_id(tx)?;
-                    approved(tx, "keys", 1, &id)?;
-                    secret_revocation::enqueue(tx, "keys", Some(1), false, NOW)?;
-                    Ok((
-                        id,
-                        tx.query_row("SELECT seq FROM undo_removals", [], |r| r.get::<_, i64>(0))?,
-                    ))
-                })
-                .unwrap();
+            let (id, seq) = queue_version_cleanup(&store, "keys");
+            let (other, other_seq) = queue_version_cleanup(&store, "other-keys");
             let damage = move |store: &Store| {
-                store.write(|tx| Ok(tx.execute(sql, [seq])?)).unwrap();
+                store
+                    .write(|tx| Ok(tx.execute(damage_sql, [seq])?))
+                    .unwrap();
             };
             if !in_flight {
                 damage(&store);
@@ -340,28 +368,104 @@ fn removal_tracking_damage_before_or_during_send_is_not_settled() {
                 let store = store.clone();
                 *vault.during_send.lock().unwrap() = Some(Box::new(move || damage(&store)));
             }
+            vault.expect(
+                json!({"flow_install_id":other,"flow_version":1}),
+                Ok(json!({"status":"revoked","grants":1})),
+            );
             let rt = runtime(store, vault.clone(), clock.clone());
             rt.drain_secret_revocations().unwrap();
             vault.assert_done();
             assert_pending(rt.store(), seq, 1);
-            assert_eq!(records(rt.store())[0].5, "waiting");
-            if sql.starts_with("UPDATE undo_removals") {
-                rt.store()
-                    .read(|conn| {
-                        assert!(conn.query_row(
-                            "SELECT digest=zeroblob(32) FROM undo_removals WHERE seq=?1",
-                            [seq],
-                            |r| r.get::<_, bool>(0)
-                        )?);
-                        Ok(())
-                    })
-                    .unwrap();
-            }
+            rt.store().read(|conn| {
+                assert!(conn.query_row(persists_sql, [seq], |r| r.get::<_, bool>(0))?, "{damage_sql}");
+                assert!(conn.query_row(
+                    "SELECT disposition='waiting' AND retry_at=?2 FROM undo_removals JOIN outbox USING(seq) WHERE seq=?1",
+                    params![seq, NOW + 1000], |r| r.get::<_, bool>(0),
+                )?);
+                assert!(conn.query_row(
+                    "SELECT disposition='confirmed' AND delivered_at=?2 FROM undo_removals JOIN outbox USING(seq) WHERE seq=?1",
+                    params![other_seq, NOW], |r| r.get::<_, bool>(0),
+                )?);
+                Ok(())
+            }).unwrap();
             clock.advance(10_000);
             rt.drain_secret_revocations().unwrap();
             assert_pending(rt.store(), seq, 2);
         }
     }
+}
+
+#[test]
+fn removal_tracking_transfer_authority_never_falls_back_to_local_evidence() {
+    for tracking in [false, true] {
+        for in_flight in [false, true] {
+            let mut f = Fixture::new("tracking-misclassified-transfer");
+            let released = if tracking {
+                Some(release(&mut f))
+            } else {
+                None
+            };
+            let store = released.as_ref().unwrap_or_else(|| f.store());
+            let (id, seq) = queue_version_cleanup(store, "keys");
+            let request = json!({"flow_install_id":id,"flow_version":1});
+            let attach_authority = move |store: &Store| {
+                store.write(|tx| {
+                    // Presence identifies this as a transfer, even if its digest is damaged.
+                    tx.execute_batch("INSERT INTO undo_exchanges VALUES ('exchange','other-run',1,2,zeroblob(32));")?;
+                    tx.execute("INSERT INTO undo_denials VALUES ('exchange',0,'keys',?1,'one_version',1)", [&id])?;
+                    tx.execute("INSERT INTO undo_transfer_authority VALUES (?1,'exchange',0,'keys',?2,'one_version',1,1,0,0,zeroblob(32))", params![seq, id])?;
+                    Ok(())
+                }).unwrap();
+            };
+            if !in_flight {
+                attach_authority(store);
+            }
+            drop(released);
+            if !tracking {
+                drop(f.take_reopened());
+            }
+            let store = Arc::new(open(f.root()).unwrap());
+            let vault = Arc::new(Vault::default());
+            if in_flight {
+                vault.expect(request, Ok(json!({"status":"revoked","grants":1})));
+                let store = store.clone();
+                *vault.during_send.lock().unwrap() =
+                    Some(Box::new(move || attach_authority(&store)));
+            }
+            let rt = runtime(store, vault.clone(), Clock::manual(NOW));
+            rt.drain_secret_revocations().unwrap();
+            vault.assert_done();
+            assert_pending(rt.store(), seq, 1);
+            if tracking {
+                assert_eq!(records(rt.store())[0].5, "waiting");
+            }
+        }
+    }
+}
+
+#[test]
+fn removal_tracking_reply_recheck_propagates_database_failure() {
+    let mut f = Fixture::new("tracking-recheck-read-error");
+    let store = Arc::new(release(&mut f));
+    let (id, seq) = queue_version_cleanup(&store, "keys");
+    let vault = Arc::new(Vault::default());
+    vault.expect(
+        json!({"flow_install_id":id,"flow_version":1}),
+        Ok(json!({"status":"revoked","grants":1})),
+    );
+    let during_send = store.clone();
+    *vault.during_send.lock().unwrap() = Some(Box::new(move || {
+        during_send
+            .write(|tx| Ok(tx.execute_batch("DROP TABLE undo_removals")?))
+            .unwrap();
+    }));
+    let rt = runtime(store, vault.clone(), Clock::manual(NOW));
+    assert!(matches!(
+        rt.drain_secret_revocations(),
+        Err(crate::CoreError::Store(message)) if message.contains("no such table: undo_removals")
+    ));
+    vault.assert_done();
+    assert_pending(rt.store(), seq, 0);
 }
 
 #[test]

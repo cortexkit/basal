@@ -258,13 +258,35 @@ fn decode_body(text: &str) -> Option<(Value, u64)> {
     Some((body, version))
 }
 
+#[derive(PartialEq, Eq)]
 struct Job {
     body: Value,
     version: u64,
-    digest: Option<[u8; 32]>,
+    record: Option<(tracking::Binding, [u8; 32])>,
 }
 
 fn checked_job(conn: &Connection, seq: i64, flow: &str) -> Result<Option<Job>> {
+    use rusqlite::Error;
+    let job = match read_job(conn, seq, flow) {
+        Err(
+            Error::FromSqlConversionFailure(..)
+            | Error::IntegralValueOutOfRange(..)
+            | Error::InvalidColumnType(..)
+            | Error::Utf8Error(..),
+        ) => return Ok(None),
+        other => other?,
+    };
+    if job.as_ref().is_some_and(|job| job.record.is_none()) {
+        match crate::restore_at_rest::is_restored(conn) {
+            Ok(true) | Err(CoreError::Corrupt(_)) => return Ok(None),
+            Ok(false) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(job)
+}
+
+fn read_job(conn: &Connection, seq: i64, flow: &str) -> rusqlite::Result<Option<Job>> {
     let text = conn
         .prepare_cached(
             "SELECT body FROM outbox WHERE seq=?1 AND flow_id=?2 AND kind=?3
@@ -275,29 +297,44 @@ fn checked_job(conn: &Connection, seq: i64, flow: &str) -> Result<Option<Job>> {
     let Some((body, version)) = text.as_deref().and_then(decode_body) else {
         return Ok(None);
     };
+    // Transferred jobs require their own authority, even on a tracking store.
+    // A local record or a plain body cannot authorize a transferred send.
+    if conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM undo_transfer_authority WHERE seq=?1)")?
+        .query_row([seq], |row| row.get::<_, bool>(0))?
+    {
+        return Ok(None);
+    }
     if let Some(binding) = tracking::binding(conn)? {
         return Ok(
             tracking::check_job(conn, &binding, seq, flow, &body)?.map(|job| Job {
                 body: job.body,
                 version,
-                digest: Some(job.digest),
+                record: Some((binding, job.digest)),
             }),
         );
     }
     // Only a local job on a never-restored store can use its body alone.
     // Missing tracking evidence must not authorize any other vault call.
-    if crate::restore_at_rest::is_restored(conn)? || conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM undo_removals) OR EXISTS(SELECT 1 FROM undo_copied_installs)
-             OR EXISTS(SELECT 1 FROM undo_transfer_authority WHERE seq=?1)",
-        [seq], |row| row.get::<_, bool>(0),
-    )? {
+    if conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM undo_removals) OR EXISTS(SELECT 1 FROM undo_copied_installs)",
+        )?
+        .query_row([], |row| row.get::<_, bool>(0))?
+    {
         return Ok(None);
     }
     Ok(Some(Job {
         body,
         version,
-        digest: None,
+        record: None,
     }))
+}
+
+enum Settlement {
+    Unreadable,
+    PermanentlyRefused,
+    Other,
 }
 
 /// The longest wait before the vault is asked again.
@@ -359,24 +396,23 @@ impl Runtime {
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         for (seq, flow, attempts) in rows {
+            // The job stays queued, so `diagnostics.findings` reports it as
+            // waiting. It must not hold up the other revocations.
+            let warn_unreadable = || {
+                tracing::warn!(target: "consent", seq, flow_id = %flow, "a queued secret revocation cannot be read; trying again later");
+            };
             let checked = self.store().read(|connection| {
                 let tx = connection.unchecked_transaction()?;
                 let job = checked_job(&tx, seq, &flow)?;
                 tx.commit()?;
                 Ok(job)
-            });
-            let Ok(Some(Job {
-                body,
-                version,
-                digest,
-            })) = checked
-            else {
-                // The job stays queued, so the op `diagnostics.findings` reports
-                // it as waiting. It must not hold up the other revocations.
-                tracing::warn!(target: "consent", seq, flow_id = %flow, "a queued secret revocation cannot be read; trying again later");
+            })?;
+            let Some(job) = checked else {
+                warn_unreadable();
                 self.store().write(|tx| postpone(tx, seq, attempts, now))?;
                 continue;
             };
+            let body = &job.body;
             let mut busy = false;
             if body["retirement"] == true {
                 // RunStore::close_until drains all dispatch entrants before its
@@ -391,7 +427,7 @@ impl Runtime {
                         })?;
                         crate::run_readers::catalog_retirement_busy(connection, install)
                     } else {
-                        crate::run_readers::retirement_busy(connection, &flow, version)
+                        crate::run_readers::retirement_busy(connection, &flow, job.version)
                     }
                 })?;
                 if !busy && body["catalog"] == true {
@@ -425,29 +461,24 @@ impl Runtime {
                 }
                 _ => None,
             };
-            let warned = self.store().write(|tx| {
+            let settlement = self.store().write(|tx| {
                 if success || permanent.is_some() {
                     // The lock was released for the vault call. Settle only if
-                    // the still-pending body and its tracking digest still match.
-                    let Some(current) = checked_job(tx, seq, &flow)? else {
+                    // the still-pending body and its authority are unchanged.
+                    if checked_job(tx, seq, &flow)?.as_ref() != Some(&job) {
                         postpone(tx, seq, attempts, now)?;
-                        return Ok(false);
-                    };
-                    if current.body != body || current.digest != digest {
-                        postpone(tx, seq, attempts, now)?;
-                        return Ok(false);
+                        return Ok(Settlement::Unreadable);
                     }
-                    if let Some(digest) = digest {
-                        let Some(binding) = tracking::binding(tx)? else { return Ok(false); };
-                        if !tracking::settle_job(tx, &binding, seq, &digest, success)? {
-                            postpone(tx, seq, attempts, now)?;
-                            return Ok(false);
-                        }
+                    if let Some((binding, digest)) = &job.record
+                        && !tracking::settle_job(tx, binding, seq, digest, success)?
+                    {
+                        postpone(tx, seq, attempts, now)?;
+                        return Ok(Settlement::Unreadable);
                     }
                 }
                 if let Some(code) = &permanent {
                     let changed = tx.execute("UPDATE outbox SET failed_at=?2,failure_code=?3 WHERE seq=?1 AND delivered_at IS NULL AND failed_at IS NULL", params![seq, now, code])?;
-                    return Ok(changed != 0);
+                    return Ok(if changed != 0 { Settlement::PermanentlyRefused } else { Settlement::Other });
                 }
                 if success {
                     tx.execute(
@@ -460,10 +491,14 @@ impl Runtime {
                     // operator), and every retry is a store write.
                     postpone(tx, seq, attempts, now)?;
                 }
-                Ok(false)
+                Ok(Settlement::Other)
             })?;
-            if warned {
-                tracing::warn!(target:"consent", seq, "vault permanently refused secret cleanup; obligation marked failed");
+            match settlement {
+                Settlement::Unreadable => warn_unreadable(),
+                Settlement::PermanentlyRefused => {
+                    tracing::warn!(target:"consent", seq, "vault permanently refused secret cleanup; obligation marked failed");
+                }
+                Settlement::Other => {}
             }
             // The vault did not answer, which can take as long as a call may
             // take. The other rows are tried after the caller's other work.
