@@ -1,4 +1,7 @@
-use super::{UndoEffects, UndoEffectsDigest};
+#[cfg(test)]
+use super::UndoEffects;
+use super::UndoEffectsDigest;
+#[cfg(test)]
 use crate::{CoreError, Result};
 
 /// Binding and integrity inputs supplied independently of the decoded value.
@@ -21,7 +24,7 @@ pub enum ApplyOutcome {
 
 // The exchange id comes from the handoff, not from the effects. The writer
 // checks existing receipts by both exchange id and (run id, restored time).
-#[cfg_attr(not(test), expect(dead_code, reason = "No Undo writer yet"))]
+#[cfg(test)]
 pub(super) fn validate_handoff(inputs: ApplyInputs<'_>, effects: &UndoEffects) -> Result<()> {
     if inputs.exchange_id.is_empty() {
         return Err(CoreError::Invalid("Undo exchange id is empty".into()));
