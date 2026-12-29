@@ -109,7 +109,7 @@ impl InstallFiler {
             self.abandon_flow_preparation(attempt)?;
             return Ok(Filing::Idle);
         }
-        let (params, statements) = match self
+        let (params, mut statements) = match self
             .prepare_flow_card_from_versions(author, manifest, attempt, &catalog, names, &stored)
         {
             Ok(prepared) => prepared,
@@ -118,6 +118,15 @@ impl InstallFiler {
                 return Err(error);
             }
         };
+        for statement in &mut statements {
+            statement.fleet_key = statement.resume_key();
+        }
+        if !basal_core::restore_at_rest::restored_resume_tracks_keys(manifest, &statements) {
+            self.abandon_flow_preparation(attempt)?;
+            return Err(super::secret_card_unsupported(
+                "The vault cannot confirm every saved key. The automation is still paused.",
+            ));
+        }
         if !self
             .rt
             .store_install_request(attempt, &params, &statements)

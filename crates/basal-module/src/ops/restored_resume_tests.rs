@@ -20,6 +20,7 @@ struct Provider {
     bound: Mutex<Option<String>>,
     read: AtomicBool,
     offline: AtomicBool,
+    untracked: AtomicBool,
     sends: Mutex<Vec<Value>>,
     prepared: Mutex<Vec<Value>>,
     replies: Mutex<VecDeque<Result<String, WireError>>>,
@@ -45,6 +46,10 @@ impl Consent for Provider {
         true
     }
 
+    fn supports_entry_statement_cards(&self, _: &str) -> bool {
+        true
+    }
+
     fn answers_read(&self, _: &DecisionPath) -> bool {
         self.read.load(Ordering::SeqCst)
     }
@@ -57,14 +62,21 @@ impl Consent for Provider {
     ) -> Result<PreparedStatement, ConsentError> {
         assert_not_in_store_write();
         self.prepared.lock().unwrap().push(flow.clone());
+        let mut statement = json!({"member_id":"invented-vault","flow":flow,
+            "v":"ck-secret-flow-credential-statement/v1",
+            "credential":{"name":"saved-key","id":"key:report"}});
+        let untracked = self.untracked.load(Ordering::SeqCst);
+        if untracked {
+            statement["v"] = json!("ck-secret-flow-statement/v1");
+            statement.as_object_mut().unwrap().remove("credential");
+        }
         Ok(PreparedStatement {
             request_id: "saved-key-request".into(),
             carried: CarriedApproval::Statement {
-                statement_b64url: URL_SAFE_NO_PAD
-                    .encode(json!({"member_id":"invented-vault","flow":flow}).to_string()),
+                statement_b64url: URL_SAFE_NO_PAD.encode(statement.to_string()),
             },
             expires_at_ms: 2_000_000,
-            requires_entry_card: false,
+            requires_entry_card: !untracked,
             requires_fleet_statement_card: false,
             fleet_key: None,
         })
@@ -130,7 +142,7 @@ fn restored_fixture(
         "net": {"fetch":[{"host":"report.example","methods":["GET"]}]},
     });
     if keyed {
-        manifest["secrets"] = json!([{"name":"saved-key","methods":["GET"],
+        manifest["secrets"] = json!([{"name":"saved-key","credential":"key:report","methods":["GET"],
             "target":{"scheme":"https","host":"x.test","path":"/"}}]);
     }
     let mut request = InstallRequest {
@@ -291,6 +303,18 @@ fn restored_resume_filer_refuses_a_loop_without_the_saved_override() {
     assert!(error.message.contains("loop"), "{error:?}");
     assert!(provider.sends.lock().unwrap().is_empty());
     assert_eq!(module.rt.cards(FLOW).unwrap()[0].attempt, Some(4));
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restored_resume_filer_does_not_send_an_untrackable_key_request() {
+    let (module, dir, _, _, provider) = restored_fixture("restored-no-status", true, true);
+    provider.untracked.store(true, Ordering::SeqCst);
+    let error = module.install_filer.resume_restored(FLOW).unwrap_err();
+    assert_eq!(error.code, SECRET_CARD_UNSUPPORTED);
+    assert!(provider.sends.lock().unwrap().is_empty());
+    assert!(!module.rt.flow(FLOW).unwrap().unwrap().enabled);
     drop(module);
     std::fs::remove_dir_all(dir).unwrap();
 }

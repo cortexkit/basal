@@ -2,20 +2,22 @@
 
 use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind, PreparedStatement};
 use basal_host::core_consent::{FleetConnection, stored_fleet_connection};
-use basal_host::flow_install_keys::{Identity, Key, State, Status};
+use basal_host::flow_install_keys::{Identity, Key, Kind, State, Status};
 use basal_host::transport::WireError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cards::{CardRecord, CardState, table};
-use crate::{CoreError, Result, Runtime};
+use crate::restore_at_rest::{RestoredResumeTarget, customs::resume};
+use crate::{CoreError, Manifest, Result, Runtime};
 
 const JOB: &str = "secret.flow_install_status";
 pub const WAITING: &str = "waiting_on_keys";
 pub const ENDED: &str = "keys_ended";
 pub const DEADLINE: &str = "keys_deadline_elapsed";
+pub(crate) const UNSUPPORTED: &str = basal_host::flow_install_keys::UNSUPPORTED;
 
 /// The retry delays stay below this, so a longer time between two answers
 /// means that the computer slept or that the vault couldn't be asked.
@@ -31,11 +33,18 @@ pub(crate) struct KeyLook {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct RestoredKeyPoll<'a> {
+    pub target: &'a RestoredResumeTarget,
+    pub expected: Option<&'a RestoredKeys>,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum AnswerPhase<'a> {
     Person,
     Keys {
         install_id: &'a str,
         reason: Option<&'static str>,
+        restored: Option<RestoredKeyPoll<'a>>,
     },
 }
 
@@ -99,6 +108,101 @@ fn expected(conn: &Connection, kind: InstallKind, card: &CardRecord) -> Result<B
                 .map_err(|error| CoreError::Corrupt(format!("stored fleet key: {error}")))
         })
         .collect()
+}
+
+fn tracked_keys<'a>(
+    manifest: &Manifest,
+    keys: impl IntoIterator<Item = Option<&'a Key>>,
+) -> Option<BTreeSet<Key>> {
+    let secrets = manifest.secrets.as_deref().unwrap_or_default();
+    let keys: Vec<_> = keys.into_iter().collect::<Option<_>>()?;
+    if keys.len() != secrets.len()
+        || !secrets.iter().all(|secret| {
+            keys.iter()
+                .filter(|key| {
+                    key.name == secret.key()
+                        && match key.kind {
+                            Kind::Grant => true,
+                            Kind::Connect => secret.provider().is_some(),
+                            Kind::Credential => {
+                                secret.credential().is_some() || secret.provider().is_some()
+                            }
+                        }
+                })
+                .count()
+                == 1
+        })
+    {
+        return None;
+    }
+    Some(keys.into_iter().cloned().collect())
+}
+
+/// A restored version cannot serve until status confirms every required key.
+/// Check the prepared keys before showing an approval the vault cannot confirm.
+pub fn restored_resume_tracks_keys(manifest: &Manifest, statements: &[PreparedStatement]) -> bool {
+    tracked_keys(
+        manifest,
+        statements
+            .iter()
+            .map(|statement| statement.fleet_key.as_ref()),
+    )
+    .is_some()
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct RestoredKeys {
+    pub required: BTreeSet<Key>,
+    records: BTreeMap<String, String>,
+}
+
+impl RestoredKeys {
+    fn state(&self, status: &Status, key: &Key) -> State {
+        match self.records.get(&key.name) {
+            Some(id) if key.kind == Kind::Grant => status.grant_state(key, id),
+            _ => status.state(key),
+        }
+    }
+}
+
+/// Recheck persisted preparation, not the contents of the provider answer.
+pub(crate) fn restored_expected(
+    tx: &Connection,
+    target: &RestoredResumeTarget,
+    card: &CardRecord,
+) -> Result<Option<RestoredKeys>> {
+    let Ok(manifest) = Manifest::parse_stored(&target.request().manifest) else {
+        return Ok(None);
+    };
+    let (statements, deadline): (Option<String>, Option<i64>) = tx.query_row(
+        "SELECT statements,statements_expires_at_ms FROM install_cards WHERE card_id=?1 AND install_id=?2",
+        params![card.card_id, card.install_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let statements = match statements {
+        None => Vec::new(),
+        Some(rows) => match serde_json::from_str::<Vec<Value>>(&rows) {
+            Ok(rows) => rows,
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut keys = Vec::new();
+    let mut records = BTreeMap::new();
+    for row in &statements {
+        let Ok(key) = Key::deserialize(&row["fleet_key"]) else {
+            return Ok(None);
+        };
+        if key.kind == Kind::Grant {
+            let Some(record) = basal_host::flow_grant::stored_record_id(row) else {
+                return Ok(None);
+            };
+            records.insert(key.name.clone(), record);
+        }
+        keys.push(key);
+    }
+    Ok(tracked_keys(&manifest, keys.iter().map(Some))
+        .filter(|keys| keys.is_empty() || deadline.is_some())
+        .map(|required| RestoredKeys { required, records }))
 }
 
 impl Runtime {
@@ -349,37 +453,73 @@ impl Runtime {
                 }
             };
             let (table, _) = table(wait.kind);
-            let current = self.store().read(|c| {
-                Ok(c.query_row(
-                    &format!(
-                        "SELECT 1 FROM {table} WHERE card_id=?1 AND install_id=?2
+            let (current, restored) = self.store().read(|c| {
+                let current = c
+                    .query_row(
+                        &format!(
+                            "SELECT 1 FROM {table} WHERE card_id=?1 AND install_id=?2
                     AND state='pending' AND disposition=?3"
-                    ),
-                    params![wait.card_id, wait.identity.flow_install_id, WAITING],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some())
+                        ),
+                        params![wait.card_id, wait.identity.flow_install_id, WAITING],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                let restored = if current
+                    && wait.kind == InstallKind::Flow
+                    && let Some(card) = crate::cards::load(c, &wait.card_id)?
+                    && let Some(target) = resume::linked_target(c, &card)?
+                {
+                    let expected = restored_expected(c, &target, &card)?.filter(|expected| {
+                        expected.required == wait.expected
+                            && wait.identity.flow_version == card.version
+                            && wait.identity.flow_code_hash == crate::ids::hex(&card.code_hash)
+                    });
+                    Some((target, expected))
+                } else {
+                    None
+                };
+                Ok((current, restored))
             })?;
             if !current {
                 self.finish_key_poll(seq)?;
                 continue;
             }
-            let answer = self.shared.host.flow_install_key_status(&wait.identity);
-            let unsupported = matches!(&answer, Err(WireError::Refused { code, .. })
-                if code == basal_host::flow_install_keys::UNSUPPORTED);
-            let status = answer.ok();
+            let poll = restored.as_ref().map(|(target, keys)| RestoredKeyPoll {
+                target,
+                expected: keys.as_ref(),
+            });
+            let invalid = poll.is_some_and(|p| p.expected.is_none());
+            let answer =
+                (!invalid).then(|| self.shared.host.flow_install_key_status(&wait.identity));
+            let unsupported = matches!(&answer, Some(Err(WireError::Refused { code, .. }))
+                if code == UNSUPPORTED);
+            let restored_unsupported = poll.is_some()
+                && matches!(&answer, Some(Err(error)) if error.refusal_code() == Some(UNSUPPORTED));
+            let status = answer.and_then(|reply| reply.ok());
             let now = self.config().clock.now_ms();
             let answered = status.is_some();
+            let state = |status: &Status, key: &Key| match poll.and_then(|p| p.expected) {
+                Some(saved) => saved.state(status, key),
+                None => status.state(key),
+            };
             // Only an answer of the vault may decide. A key can have been given
             // in time although this computer can't read that yet. A vault that
             // can't answer at all ends the wait at its deadline.
             let (result, retry_by) = match status.as_ref() {
+                None if restored_unsupported || invalid => (Some(Some(UNSUPPORTED)), None),
+                None if poll.is_some() => {
+                    if now >= wait.deadline {
+                        (Some(Some(DEADLINE)), None)
+                    } else {
+                        (None, Some(wait.deadline))
+                    }
+                }
                 Some(status)
                     if wait
                         .expected
                         .iter()
-                        .any(|key| status.state(key) == State::Ended) =>
+                        .any(|key| state(status, key) == State::Ended) =>
                 {
                     (Some(Some(ENDED)), None)
                 }
@@ -387,7 +527,7 @@ impl Runtime {
                     if wait
                         .expected
                         .iter()
-                        .all(|key| status.state(key) == State::Granted) =>
+                        .all(|key| state(status, key) == State::Granted) =>
                 {
                     (Some(None), None)
                 }
@@ -412,6 +552,7 @@ impl Runtime {
                 let phase = AnswerPhase::Keys {
                     install_id: &wait.identity.flow_install_id,
                     reason,
+                    restored: poll,
                 };
                 match self.apply_install_answer(&path, &wait.answer, phase) {
                     Ok(_) => self.finish_key_poll(seq)?,

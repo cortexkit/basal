@@ -261,7 +261,18 @@ pub fn approve(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, true, false)
+    approve_inner(tx, flow, now, config, ApprovalMode::Install)
+}
+
+/// Starts a restored flow at its new boundary. A one-shot due at the boundary
+/// belongs to the stopped period, like one due before it.
+pub(crate) fn approve_restored(
+    tx: &Transaction,
+    flow: &ScheduledFlow,
+    boundary: Timestamp,
+    config: &SchedulerConfig,
+) -> Result<Approval> {
+    approve_inner(tx, flow, boundary, config, ApprovalMode::Restore)
 }
 
 /// Like `approve`, but a package instance may move to a lower version: core
@@ -273,7 +284,7 @@ pub(crate) fn approve_instance(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, false, false)
+    approve_inner(tx, flow, now, config, ApprovalMode::Instance)
 }
 
 /// Like `approve_instance`, but the spec may differ although the version is the
@@ -286,7 +297,7 @@ pub(crate) fn rebind_instance(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, false, true)
+    approve_inner(tx, flow, now, config, ApprovalMode::Rebind)
 }
 
 struct ApprovalSchedule<'a> {
@@ -333,18 +344,33 @@ pub(crate) fn check_new_approval(flow: &ScheduledFlow, now: Timestamp) -> Result
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalMode {
+    Install,
+    Restore,
+    Instance,
+    Rebind,
+}
+
 fn approve_inner(
     tx: &Transaction,
     flow: &ScheduledFlow,
     now: Timestamp,
     config: &SchedulerConfig,
-    monotonic: bool,
-    new_values: bool,
+    mode: ApprovalMode,
 ) -> Result<Approval> {
     let schedule = ApprovalSchedule::new(flow, now)?;
 
     let Some(old) = load(tx, &flow.flow_id)? else {
-        let next_due = schedule.next_due_after(now)?;
+        let next_due = if mode != ApprovalMode::Restore {
+            schedule.next_due_after(now)?
+        } else {
+            schedule
+                .compiled
+                .next_due_after(schedule.anchor, now)
+                .map_err(|e| due_error(&flow.flow_id, e))?
+                .map(to_ms)
+        };
         tx.execute(
             "INSERT INTO schedules (flow_id, version, spec, state, anchor_ms, next_due_ms, \
              last_fired_ms, updated_at) VALUES (?1, ?2, ?3, 'active', ?4, ?5, NULL, ?6)",
@@ -361,7 +387,7 @@ fn approve_inner(
         return Ok(Approval::Created);
     };
 
-    if monotonic && flow.version < old.version {
+    if matches!(mode, ApprovalMode::Install | ApprovalMode::Restore) && flow.version < old.version {
         return Err(CoreError::Invalid(format!(
             "{}: version {} is older than the approved version {}",
             flow.flow_id, flow.version, old.version
@@ -371,7 +397,7 @@ fn approve_inner(
         if old.spec == flow.spec {
             return Ok(Approval::Unchanged);
         }
-        if !new_values {
+        if mode != ApprovalMode::Rebind {
             return Err(CoreError::Invalid(format!(
                 "{}: version {} already has a different schedule",
                 flow.flow_id, flow.version

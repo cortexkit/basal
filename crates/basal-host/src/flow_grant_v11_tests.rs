@@ -88,7 +88,17 @@ fn one_key() {
 
 #[test]
 fn two_keys() {
-    replay_grant_case("two-keys", 2, true);
+    let entries = replay_grant_case("two-keys", 2, true);
+    for entry in &entries {
+        let id = crate::flow_grant::stored_record_id(entry).unwrap();
+        let (_, payload) =
+            crate::flow_grant::decode(entry["grant"]["payload_b64url"].as_str().unwrap()).unwrap();
+        assert_eq!(id, payload["grant_id"]);
+    }
+    assert_ne!(
+        crate::flow_grant::stored_record_id(&entries[0]),
+        crate::flow_grant::stored_record_id(&entries[1])
+    );
 }
 
 #[test]

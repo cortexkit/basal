@@ -17,6 +17,8 @@ use crate::runtime::Runtime;
 use crate::schedule::SchedulerConfig;
 use crate::secret_install_wait::{self, AnswerPhase};
 
+mod restored_resume;
+
 /// Where a card stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardState {
@@ -1790,28 +1792,26 @@ impl Runtime {
         }
         let (table, key) = table(answer.kind);
         let now = self.config().clock.now_ms();
-        let initial = self
-            .store()
-            .read(|conn| matched_card(conn, provider, answer))?;
-        let Some(initial) = initial else {
+        let initial = self.store().read(|conn| {
+            let Some(card) = matched_card(conn, provider, answer)? else {
+                return Ok(None);
+            };
+            let target = if answer.kind == InstallKind::Flow {
+                crate::restore_at_rest::customs::resume::linked_target(conn, &card)?
+            } else {
+                None
+            };
+            Ok(Some((card, target)))
+        })?;
+        let Some((initial, restored)) = initial else {
             return Ok(false);
         };
         if !phase.applies_to(&initial) {
             return Ok(true);
         }
-        let restored_resume = answer.kind == InstallKind::Flow
-            && if let Some(id) = &initial.install_id {
-                self.store().read(|conn| {
-                    crate::restore_at_rest::customs::is_linked(
-                        conn,
-                        &initial.flow_id,
-                        initial.version,
-                        id,
-                    )
-                })?
-            } else {
-                false
-            };
+        if let Some(target) = restored {
+            return self.answer_restored_resume(provider, answer, phase, &target);
+        }
         let bound_approval = answer.kind == InstallKind::Flow
             && answer.choice == InstallChoice::Approved
             && phase.decline_reason().is_none()
@@ -1829,12 +1829,6 @@ impl Runtime {
                         initial.version,
                     )?)
             })?;
-        // A linked Resume needs a settlement transaction that also checks and
-        // lifts its saved pause. Leave a valid approval for that path rather
-        // than acknowledging it as an ordinary install or starting key work.
-        if restored_resume && bound_approval {
-            return Ok(false);
-        }
         let gate_keys =
             bound_approval && self.gate_fleet_keys(phase, answer.kind, &initial, answer)?;
         let targets = if bound_approval && !gate_keys {
@@ -1857,9 +1851,7 @@ impl Runtime {
         };
         let resolved = crate::grant_loss::resolve_agents(self.catalog(), &targets);
         // An answer that was applied before tells nobody anything new.
-        let teller = (answer.kind == InstallKind::Flow
-            && initial.state == CardState::Pending
-            && !restored_resume)
+        let teller = (answer.kind == InstallKind::Flow && initial.state == CardState::Pending)
             .then(|| self.card_teller(&initial))
             .flatten();
         let (matched, changed, approved) = self.store().write(|tx| {
@@ -1869,11 +1861,12 @@ impl Runtime {
             };
             let Some(card) = matched_card(tx, provider, answer)? else { return Ok((false, false, false)); };
             if !phase.applies_to(&card) { return Ok((true, false, false)); }
+            if answer.kind == InstallKind::Flow && let Some(id) = &card.install_id
+                && crate::restore_at_rest::customs::is_linked(tx, &card.flow_id, card.version, id)? {
+                return Ok((true, false, false));
+            }
             let Some((binding, require_presence)) = matched_open_attempt(tx, provider, answer, &card)? else { return Ok((true, false, false)); };
             if !equal_binding(&binding, &card, answer)? {
-                if answer.kind == InstallKind::Flow && older_resume_answer(tx, &card, answer)? {
-                    return Ok((true, false, false));
-                }
                 finish_attempt(tx, answer.kind, &card, "refused", Some("binding_mismatch"), now)?;
                 return Ok((true, true, false));
             }
@@ -1952,21 +1945,30 @@ impl Runtime {
             tell(&card, CardOutcome::Approved)?;
             Ok((true, true, true))
         })?;
+        self.finish_install_answer(answer.kind, &initial.flow_id, changed, approved)?;
+        Ok(matched)
+    }
+
+    fn finish_install_answer(
+        &self,
+        kind: InstallKind,
+        flow: &str,
+        changed: bool,
+        approved: bool,
+    ) -> Result<()> {
         if changed {
             self.shared.signal.bump();
         }
         if approved {
-            match answer.kind {
+            match kind {
                 InstallKind::Flow => {
-                    self.recheck_moved_flows_after(Some(&initial.flow_id), None);
-                    self.release_unused_flow_routes_for(&initial.flow_id)?;
+                    self.recheck_moved_flows_after(Some(flow), None);
+                    self.release_unused_flow_routes_for(flow)?;
                 }
-                InstallKind::Package => {
-                    self.recheck_moved_flows_after(None, Some(&initial.flow_id))
-                }
+                InstallKind::Package => self.recheck_moved_flows_after(None, Some(flow)),
                 InstallKind::CatalogCopy => unreachable!(),
             }
         }
-        Ok(matched)
+        Ok(())
     }
 }

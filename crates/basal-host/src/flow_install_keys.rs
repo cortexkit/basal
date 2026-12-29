@@ -48,6 +48,8 @@ struct Item {
     bound: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -55,6 +57,17 @@ struct Item {
 pub struct Status(Vec<Item>);
 
 impl Status {
+    /// The vault reports one record per name and kind. It may show an
+    /// earlier grant while the signed record identified by `record_id` is
+    /// still being delivered. That tells us nothing about the new decision.
+    pub fn grant_state(&self, key: &Key, record_id: &str) -> State {
+        match self.item(key) {
+            None => State::Ended,
+            Some(item) if item.record_id.as_deref() == Some(record_id) => item.state,
+            Some(_) => State::Pending,
+        }
+    }
+
     pub fn state(&self, key: &Key) -> State {
         // The vault removes consumed or expired requests. A missing pair is
         // no longer approvable, just like an explicit ended item.
