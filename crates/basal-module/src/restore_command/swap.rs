@@ -31,7 +31,7 @@ pub use undo_impl::{UndoOutcome, undo};
 const INTENT: &str = "intent.json";
 const INSTALLED: &str = "installed";
 const READY: &str = "ready";
-const ORIGINAL: &str = "original";
+pub(super) const ORIGINAL: &str = "original";
 const RECORD_VERSION: u8 = 1;
 const RECORD_LIMIT: usize = 16 * 1024;
 
@@ -339,7 +339,8 @@ fn sync_record_temporary(
     bytes: &[u8],
     observer: &mut impl disk::Observe,
 ) -> io::Result<()> {
-    if file_location(&file)?.1 != 1 {
+    let (_, links, _) = file_location(&file)?;
+    if links != 1 {
         return Err(ErrorKind::InvalidData.into());
     }
     file.write_all(bytes)?;

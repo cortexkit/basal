@@ -312,64 +312,96 @@ fn read_checked_local_store<T>(
     after_copy: impl FnOnce(&Path) -> io::Result<()>,
     read: impl FnOnce(&Connection) -> Result<T, RestoreInventoryError>,
 ) -> Result<Option<T>, RestoreError> {
-    let checked_read = |conn: Connection| {
-        conn.pragma_update(None, "query_only", true)?;
-        conn.pragma_update(None, "trusted_schema", false)?;
-        check_schema(&conn)?;
-        read(&conn)
+    let Some(mut files) = StoreFiles::open(data)? else {
+        return Ok(None);
     };
-    let data: PathBuf = data.components().collect();
-    match fs::symlink_metadata(&data) {
-        Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        _ => return Err(unreadable()),
-    }
+    let (conn, _) = files.snapshot(handoff, undo, scratch, after_copy)?;
+    read(&conn).map(Some).map_err(inventory_refusal)
+}
 
-    let path = data.join(STORE_FILE);
-    let Some(main) = local_file(&path)? else {
-        return if fs::read_dir(&data)
-            .map_err(|_| unreadable())?
-            .next()
-            .is_none()
-        {
-            Ok(None)
-        } else {
-            Err(unreadable())
+struct StoreFiles {
+    folder: PathBuf,
+    main: File,
+    wal: Option<File>,
+}
+
+impl StoreFiles {
+    fn open(data: &Path) -> Result<Option<Self>, RestoreError> {
+        let folder: PathBuf = data.components().collect();
+        match fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            _ => return Err(unreadable()),
+        }
+
+        let Some(main) = local_file(&folder.join(STORE_FILE))? else {
+            return if fs::read_dir(&folder)
+                .map_err(|_| unreadable())?
+                .next()
+                .is_none()
+            {
+                Ok(None)
+            } else {
+                Err(unreadable())
+            };
         };
-    };
-    if nonempty_file(&data.join(JOURNAL_FILE))?.is_some() {
-        return Err(unreadable());
-    }
-    let wal = nonempty_file(&data.join(WAL_FILE))?;
-    // Validate the sidecar even though private SQLite must rebuild its own SHM.
-    let shm = nonempty_file(&data.join(SHM_FILE))?;
-
-    if let Some(wal) = wal {
-        let protected = [Some(data.as_path()), undo, handoff].into_iter().flatten();
-        let staged = copy_with_wal(scratch, protected, main, wal, after_copy)?;
-        let conn = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|_| unreadable())?;
-        conn.pragma_update(None, "temp_store", "MEMORY")
-            .map_err(|_| unreadable())?;
-        // SQLite can ignore even an intact WAL if the main file is in rollback
-        // mode. Refuse rather than treating the main file alone as current.
-        let journal_mode: String = conn
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .map_err(|_| unreadable())?;
-        if journal_mode != "wal" {
+        if nonempty_file(&folder.join(JOURNAL_FILE))?.is_some() {
             return Err(unreadable());
         }
-        checked_read(conn).map(Some).map_err(inventory_refusal)
-    } else if shm.is_some() {
-        // A nonempty index without its WAL leaves the original state in doubt.
-        Err(unreadable())
-    } else {
-        open_immutable(&path)
-            .map_err(Into::into)
-            .and_then(checked_read)
-            .map(Some)
-            .map_err(inventory_refusal)
+        let wal = nonempty_file(&folder.join(WAL_FILE))?;
+        // Validate the sidecar even though private SQLite must rebuild its own SHM.
+        let shm = nonempty_file(&folder.join(SHM_FILE))?;
+        if wal.is_none() && shm.is_some() {
+            // A nonempty index without its WAL leaves the original state in doubt.
+            return Err(unreadable());
+        }
+        Ok(Some(Self { folder, main, wal }))
     }
+
+    fn snapshot(
+        &mut self,
+        handoff: Option<&Path>,
+        undo: Option<&Path>,
+        scratch: &Path,
+        after_copy: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(Connection, Option<WalCopyFingerprint>), RestoreError> {
+        let (conn, copied) = if let Some(wal) = &mut self.wal {
+            let protected = [Some(self.folder.as_path()), undo, handoff]
+                .into_iter()
+                .flatten();
+            let (staged, copied) =
+                copy_with_wal(scratch, protected, &mut self.main, wal, after_copy)?;
+            let conn = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|_| unreadable())?;
+            conn.pragma_update(None, "temp_store", "MEMORY")
+                .map_err(|_| unreadable())?;
+            // SQLite can ignore even an intact WAL if the main file is in rollback
+            // mode. Refuse rather than treating the main file alone as current.
+            let journal_mode: String = conn
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .map_err(|_| unreadable())?;
+            if journal_mode != "wal" {
+                return Err(unreadable());
+            }
+            (conn, Some(copied))
+        } else {
+            (
+                open_immutable(&self.folder.join(STORE_FILE)).map_err(|_| unreadable())?,
+                None,
+            )
+        };
+        check_connection(&conn)?;
+        Ok((conn, copied))
+    }
+}
+
+fn check_connection(conn: &Connection) -> Result<(), RestoreError> {
+    (|| {
+        conn.pragma_update(None, "query_only", true)?;
+        conn.pragma_update(None, "trusted_schema", false)?;
+        check_schema(conn)
+    })()
+    .map_err(|_| unreadable())
 }
 
 fn inventory_refusal(error: RestoreInventoryError) -> RestoreError {
@@ -393,19 +425,7 @@ fn read_rows(conn: &Connection, now_ms: i64) -> Result<Vec<HereNow>, RestoreInve
 }
 
 fn read_install_settings(conn: &Connection) -> rusqlite::Result<LocalInstallSettings> {
-    // Virtual tables also have type 'table'. Require a CREATE TABLE declaration
-    // and a root page so the settings query only reads an ordinary table.
-    let is_table: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
-                       WHERE name = 'meta' AND type = 'table' AND rootpage > 0
-                         AND substr(sql, 1, 13) = 'CREATE TABLE ')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !is_table {
-        return Err(Error::InvalidQuery);
-    }
-
+    require_meta_table(conn)?;
     let mut statement = conn.prepare("SELECT value FROM main.meta WHERE key = ?1")?;
     let mut rows = statement.query([IMPORTED_INSTALL_SETTINGS_KEY])?;
     let Some(row) = rows.next()? else {
@@ -422,6 +442,19 @@ fn read_install_settings(conn: &Connection) -> rusqlite::Result<LocalInstallSett
         return Err(Error::InvalidQuery);
     }
     Ok(settings.map_or(LocalInstallSettings::Invalid, LocalInstallSettings::Valid))
+}
+
+fn require_meta_table(conn: &Connection) -> rusqlite::Result<()> {
+    // Virtual tables also have type 'table'. Require a CREATE TABLE declaration
+    // and a root page so the settings query only reads an ordinary table.
+    let is_table: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
+                       WHERE name = 'meta' AND type = 'table' AND rootpage > 0
+                         AND substr(sql, 1, 13) = 'CREATE TABLE ')",
+        [],
+        |row| row.get(0),
+    )?;
+    is_table.then_some(()).ok_or(Error::InvalidQuery)
 }
 
 fn check_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -491,7 +524,8 @@ fn local_file(path: &Path) -> Result<Option<File>, RestoreError> {
     let file = open_regular(path, false).map_err(|_| unreadable())?;
     // A hard-linked database can have a different set of sidecars at its other
     // name, so its committed contents cannot be inferred from this folder.
-    if file_location(&file).map_err(|_| unreadable())?.1 != 1 {
+    let (_, links, _) = file_location(&file).map_err(|_| unreadable())?;
+    if links != 1 {
         return Err(unreadable());
     }
     Ok(Some(file))
@@ -504,19 +538,23 @@ fn nonempty_file(path: &Path) -> Result<Option<File>, RestoreError> {
     Ok((file.metadata().map_err(|_| unreadable())?.len() > 0).then_some(file))
 }
 
+type FileFingerprint = (u64, [u8; 32]);
+type WalCopyFingerprint = (FileFingerprint, FileFingerprint);
+
 fn copy_with_wal<'a>(
     scratch: &Path,
     protected: impl IntoIterator<Item = &'a Path>,
-    mut main: File,
-    mut wal: File,
+    main: &mut File,
+    wal: &mut File,
     after_copy: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<PathBuf, RestoreError> {
-    check_wal_main_header(&mut main).map_err(|_| unreadable())?;
+) -> Result<(PathBuf, WalCopyFingerprint), RestoreError> {
+    check_wal_main_header(main).map_err(|_| unreadable())?;
     check_empty_scratch(scratch).map_err(|_| unreadable())?;
     check_disjoint(scratch, protected).map_err(|_| unreadable())?;
     let folder: PathBuf = scratch.components().collect();
-    let main_volume = file_location(&main).map_err(|_| unreadable())?.0;
-    if main_volume != file_location(&wal).map_err(|_| unreadable())?.0
+    let (main_volume, _, _) = file_location(main).map_err(|_| unreadable())?;
+    let (wal_volume, _, _) = file_location(wal).map_err(|_| unreadable())?;
+    if main_volume != wal_volume
         || main_volume != directory_volume(&folder).map_err(|_| unreadable())?
     {
         return Err(unreadable());
@@ -524,8 +562,8 @@ fn copy_with_wal<'a>(
 
     let main_path = folder.join(STORE_FILE);
     let wal_path = folder.join(WAL_FILE);
-    let main_expected = fingerprint(&mut main).map_err(|_| unreadable())?;
-    let wal_expected = fingerprint(&mut wal).map_err(|_| unreadable())?;
+    let main_expected = fingerprint(main).map_err(|_| unreadable())?;
+    let wal_expected = fingerprint(wal).map_err(|_| unreadable())?;
     let bytes = main_expected.0.saturating_add(wal_expected.0);
     copy_entry(main, &main_path, bytes).map_err(|_| unreadable())?;
     copy_entry(wal, &wal_path, bytes).map_err(|_| unreadable())?;
@@ -534,12 +572,17 @@ fn copy_with_wal<'a>(
     // SQLite can open a truncated WAL and skip its missing committed frames.
     // Verify both copies before letting SQLite read or recover the private pair.
     for (path, expected) in [(&main_path, main_expected), (&wal_path, wal_expected)] {
-        let mut file = local_file(path)?.ok_or_else(unreadable)?;
-        if fingerprint(&mut file).map_err(|_| unreadable())? != expected {
-            return Err(unreadable());
-        }
+        check_copy(path, expected)?;
     }
-    Ok(main_path)
+    Ok((main_path, (main_expected, wal_expected)))
+}
+
+fn check_copy(path: &Path, expected: FileFingerprint) -> Result<(), RestoreError> {
+    let mut file = local_file(path)?.ok_or_else(unreadable)?;
+    if fingerprint(&mut file).map_err(|_| unreadable())? != expected {
+        return Err(unreadable());
+    }
+    Ok(())
 }
 
 fn check_wal_main_header(main: &mut File) -> io::Result<()> {
@@ -553,7 +596,7 @@ fn check_wal_main_header(main: &mut File) -> io::Result<()> {
     main.rewind()
 }
 
-fn fingerprint(file: &mut File) -> io::Result<(u64, [u8; 32])> {
+fn fingerprint(file: &mut File) -> io::Result<FileFingerprint> {
     let expected_len = file.metadata()?.len();
     let mut hash = Sha256::new();
     let len = io::copy(file, &mut hash)?;
@@ -564,12 +607,13 @@ fn fingerprint(file: &mut File) -> io::Result<(u64, [u8; 32])> {
     Ok((len, hash.finalize().into()))
 }
 
+/// Returns the volume, hard-link count, and file index of the open handle.
 #[cfg(unix)]
-pub(super) fn file_location(file: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_location(file: &File) -> io::Result<(u64, u64, u64)> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file.metadata()?;
-    Ok((metadata.dev(), metadata.nlink()))
+    Ok((metadata.dev(), metadata.nlink(), metadata.ino()))
 }
 
 #[cfg(unix)]
@@ -579,8 +623,19 @@ fn directory_volume(path: &Path) -> io::Result<u64> {
     Ok(fs::metadata(path)?.dev())
 }
 
+#[cfg(all(test, unix))]
+fn open_directory(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Returns the volume, hard-link count, and file index of the open handle.
 #[cfg(windows)]
-pub(super) fn file_location(file: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_location(file: &File) -> io::Result<(u64, u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -591,11 +646,21 @@ pub(super) fn file_location(file: &File) -> io::Result<(u64, u64)> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((info.dwVolumeSerialNumber.into(), info.nNumberOfLinks.into()))
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((
+        info.dwVolumeSerialNumber.into(),
+        info.nNumberOfLinks.into(),
+        index,
+    ))
 }
 
 #[cfg(windows)]
 fn directory_volume(path: &Path) -> io::Result<u64> {
+    file_location(&open_directory(path)?).map(|(volume, _, _)| volume)
+}
+
+#[cfg(windows)]
+fn open_directory(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -609,7 +674,7 @@ fn directory_volume(path: &Path) -> io::Result<u64> {
     if !metadata.is_dir() || is_link_or_reparse(&metadata) {
         return Err(ErrorKind::InvalidInput.into());
     }
-    file_location(&dir).map(|(volume, _)| volume)
+    Ok(dir)
 }
 
 fn unreadable() -> RestoreError {
@@ -619,3 +684,7 @@ fn unreadable() -> RestoreError {
 #[cfg(test)]
 #[path = "inventory_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "undo_bindings.rs"]
+pub(crate) mod undo_bindings;

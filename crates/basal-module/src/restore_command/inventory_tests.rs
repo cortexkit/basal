@@ -28,7 +28,7 @@ fn scratch(run: &RunFixture) -> tempfile::TempDir {
     tempfile::tempdir_in(run.root.path()).unwrap()
 }
 
-fn seed_store(data: &Path) -> PathBuf {
+pub(super) fn seed_store(data: &Path) -> PathBuf {
     fs::create_dir(data).unwrap();
     let path = data.join(STORE_FILE);
     drop(Store::open(&path, Durability::default()).unwrap());
@@ -66,7 +66,7 @@ fn seed_wal(data: &Path) {
     });
 }
 
-fn seed_wal_with(data: &Path, write: impl FnOnce(&Connection)) {
+pub(super) fn seed_wal_with(data: &Path, write: impl FnOnce(&Connection)) {
     let producer = data.with_file_name("producer");
     let path = seed_store(&producer);
     let writer = Connection::open(path).unwrap();

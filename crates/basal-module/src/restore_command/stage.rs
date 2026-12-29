@@ -256,7 +256,11 @@ pub(super) fn open_regular(path: &Path, write: bool) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn copy_entry(source: File, path: &Path, needs_bytes: u64) -> Result<(), RestoreError> {
+pub(super) fn copy_entry(
+    source: impl Read,
+    path: &Path,
+    needs_bytes: u64,
+) -> Result<(), RestoreError> {
     let target = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -417,7 +421,8 @@ pub(super) fn check_staged_pair(scratch: &Path) -> io::Result<()> {
         }
         let file = open_regular(&item.path(), false)?;
         // A write to the installed pair must not reach an alias of the old data.
-        if file_location(&file)?.1 != 1 {
+        let (_, links, _) = file_location(&file)?;
+        if links != 1 {
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
