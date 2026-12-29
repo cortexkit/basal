@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use subc_client_rs::config::*;
 
 use crate::transport::Transport;
@@ -276,10 +277,52 @@ pub struct EntorhinalWorkspaceAuthority(pub Arc<dyn Transport>);
 impl WorkspaceAuthority for EntorhinalWorkspaceAuthority {
     fn verify(&self, installer: &str, workspace: &str) -> WorkspaceCheck {
         match read_fleet_identity(self.0.as_ref(), None) {
-            Ok(reply) => check_workspace(reply, installer, workspace),
+            Ok(reply) => match decode_fleet(reply) {
+                Ok(fleet) => check_workspace(&fleet, installer, workspace),
+                Err(_) => WorkspaceCheck::Refused(
+                    "workspace membership unavailable: invalid fleet identity reply".into(),
+                ),
+            },
             Err(_) => WorkspaceCheck::Unavailable(
                 "workspace membership unavailable: fleet identity read failed".into(),
             ),
+        }
+    }
+}
+
+/// A review can contain many automations in one workspace. Read the placements
+/// once for this review, never reuse them when the person submits a decision.
+pub struct ReviewWorkspaces<'a> {
+    transport: &'a dyn Transport,
+    deadline: Instant,
+    fleet: OnceLock<Option<Fleet>>,
+}
+
+impl<'a> ReviewWorkspaces<'a> {
+    pub fn new(transport: &'a dyn Transport, deadline: Instant) -> Self {
+        Self {
+            transport,
+            deadline,
+            fleet: OnceLock::new(),
+        }
+    }
+}
+
+impl WorkspaceAuthority for ReviewWorkspaces<'_> {
+    fn verify(&self, installer: &str, workspace: &str) -> WorkspaceCheck {
+        let fleet = self.fleet.get_or_init(|| {
+            let left = self.deadline.checked_duration_since(Instant::now())?;
+            if left.is_zero() {
+                return None;
+            }
+            let reply = read_fleet_identity(self.transport, Some(left)).ok()?;
+            decode_fleet(reply).ok()
+        });
+        match fleet {
+            Some(fleet) if Instant::now() < self.deadline => {
+                check_workspace(fleet, installer, workspace)
+            }
+            _ => WorkspaceCheck::Unavailable("workspace membership unavailable".into()),
         }
     }
 }
@@ -347,14 +390,11 @@ pub(crate) fn workspace_agents(
         .collect()
 }
 
-fn check_workspace(reply: Value, installer: &str, workspace: &str) -> WorkspaceCheck {
+fn check_workspace(fleet: &Fleet, installer: &str, workspace: &str) -> WorkspaceCheck {
     let refused = |reason: &str| WorkspaceCheck::Refused(reason.into());
-    let Ok(fleet) = decode_fleet(reply) else {
-        return refused("workspace membership unavailable: invalid fleet identity reply");
-    };
     let mut rows = fleet
         .agents
-        .into_iter()
+        .iter()
         .filter(|agent| agent.agent_id == installer);
     let Some(agent) = rows.next() else {
         return refused("installer is absent from the live agent list");
@@ -362,18 +402,29 @@ fn check_workspace(reply: Value, installer: &str, workspace: &str) -> WorkspaceC
     if rows.next().is_some() {
         return refused("workspace membership unavailable: duplicate installer rows");
     }
-    let Some(project) = agent.project.filter(|project| !project.id.is_empty()) else {
+    let Some(project) = agent
+        .project
+        .as_ref()
+        .filter(|project| !project.id.is_empty())
+    else {
         return refused("installer has no live project head placement");
     };
     if agent.role.as_deref() != Some("head")
-        || !agent.workspace.is_some_and(|entry| entry.id == workspace)
+        || !agent
+            .workspace
+            .as_ref()
+            .is_some_and(|entry| entry.id == workspace)
     {
         return refused("installer is not a live head of a project in this workspace");
     }
     WorkspaceCheck::Verified {
-        project: project.id,
+        project: project.id.clone(),
     }
 }
+
+#[cfg(test)]
+#[path = "install_settings_review_tests.rs"]
+mod review_tests;
 
 #[cfg(test)]
 mod tests {
