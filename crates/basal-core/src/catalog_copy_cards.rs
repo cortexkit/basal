@@ -76,6 +76,18 @@ pub(crate) fn may_file(conn: &Connection, card: &str) -> Result<bool> {
     )?)
 }
 
+pub(crate) fn current_update(conn: &Connection, flow: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT a.card_id {CURRENT} {AVAILABLE} AND a.flow_id=?1 AND a.origin='update'"
+            ),
+            [flow],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 impl Runtime {
     /// The card shows the same stored grants that were used to classify its update.
     pub fn catalog_copy_update_growth(&self, card_id: &str) -> Result<Option<Vec<Growth>>> {
@@ -671,7 +683,8 @@ impl Runtime {
                 InstallChoice::Declined => {
                     if copy.origin == "update" {
                         tx.execute("UPDATE catalog_copies SET update_version=NULL,update_code=NULL WHERE flow_id=?1", [&card.flow_id])?;
-                    } else {
+                    }
+                    if copy.origin != "update" || update_answers_ensure(tx, &card.card_id)? {
                         announce_first_use_decline(tx, &card.card_id, now)?;
                     }
                     finish(tx, &card, "declined", None, now)?;
@@ -736,6 +749,26 @@ impl Runtime {
         self.shared.signal.bump();
         Ok(true)
     }
+}
+
+// An ensure may be waiting on an update that was replaced after it replied.
+// Follow successors of that attempt within the same intent, not ordinary
+// updates of a copy whose ensure already served it.
+fn update_answers_ensure(conn: &Connection, card_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_copy_cards a JOIN catalog_copies c USING(flow_id)
+         JOIN catalog_ensure_generations g ON g.package=c.package AND g.agent_id=c.agent_id
+         JOIN catalog_copy_cards initial ON initial.card_id=json_extract(g.reply,'$.card_id')
+         WHERE a.card_id=?1 AND g.operation='ensure' AND json_extract(g.reply,'$.state')='pending'
+           AND c.declined_generation IS NOT g.generation
+           AND initial.origin='update' AND initial.flow_id=a.flow_id
+           AND initial.intent_seq=a.intent_seq AND initial.rowid<=a.rowid
+           AND NOT EXISTS(SELECT 1 FROM catalog_copy_cards served WHERE served.flow_id=a.flow_id
+               AND served.intent_seq=a.intent_seq AND served.rowid BETWEEN initial.rowid AND a.rowid
+               AND served.state='approved'))",
+        [card_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// Tell Agent Coordination that the person has declined the first use that this

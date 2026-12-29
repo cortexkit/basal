@@ -16,9 +16,10 @@ use super::{
 };
 use crate::bus_outbox::{CopyState, enqueue_copy_changed};
 use crate::catalog_copy_cards::{CopyApproval, ServingCopy};
+use crate::install::InstallError;
 use crate::{
     CoreError, Runtime, agent_move, agent_retirement as identity, catalog_consumer,
-    catalog_copy_cards, catalog_use,
+    catalog_copy_cards, catalog_templates, catalog_use,
     manifest::Manifest,
     restore_at_rest::{catalog::Marker, home_wait},
     schedule::SchedulerConfig,
@@ -60,16 +61,8 @@ impl Runtime {
         let ensure = |tx: &Transaction<'_>, reconfirmed: bool| {
             check_instance_owner(tx, package, caller)?;
             agent_move::refuse_held(tx, agent)?;
-            // A permanent denial takes precedence over a temporary location wait.
-            if home_wait::contains(tx, agent)? {
-                check_revocation(
-                    tx,
-                    package,
-                    agent,
-                    options.require_covered.unwrap_or_default(),
-                )?;
-                return Err(CoreError::RestoreHomePending.into());
-            }
+            let target = EnsureTarget::read(tx, package, agent, &options)?;
+            home_wait::refuse_owner(tx, agent)?;
             if !reconfirmed {
                 match &known {
                     Ok(id) if id.as_deref() == Some(agent) => {}
@@ -97,7 +90,7 @@ impl Runtime {
                 package,
                 agent,
                 generation,
-                options.require_covered.unwrap_or_default(),
+                target,
                 self.config().clock.now_ms(),
                 &self.config().schedule,
             )
@@ -129,13 +122,15 @@ struct CopyIntent {
     seq: i64,
     version: Option<u32>,
     first_use_code: Option<String>,
+    update_refusal: Option<(u32, String)>,
     declined: Option<(String, i64)>,
 }
 
 impl CopyIntent {
     fn read(conn: &Connection, package: &str, agent: &str) -> rusqlite::Result<Self> {
         Ok(conn.query_row(
-            "SELECT intent='on',intent_seq,version,first_use_code,declined_card_id,declined_generation
+            "SELECT intent='on',intent_seq,version,first_use_code,declined_card_id,declined_generation,
+                    update_version,update_code
              FROM catalog_copies WHERE package=?1 AND agent_id=?2",
             params![package, agent],
             |r| Ok(Self {
@@ -144,6 +139,7 @@ impl CopyIntent {
                 version: r.get(2)?,
                 first_use_code: r.get(3)?,
                 declined: r.get::<_, Option<String>>(4)?.zip(r.get(5)?),
+                update_refusal: r.get::<_, Option<u32>>(6)?.zip(r.get(7)?),
             }),
         ).optional()?.unwrap_or_default())
     }
@@ -1317,31 +1313,53 @@ fn record_intent(
     Ok(())
 }
 
-// The checked view hides revoked rows that also need a local check.
-fn check_revocation(
-    tx: &Transaction<'_>,
-    package: &str,
-    agent: &str,
+struct EnsureTarget {
+    intent: CopyIntent,
+    active: Option<catalog_templates::VersionStatus>,
+    pin: Option<catalog_templates::VersionStatus>,
     require_covered: bool,
-) -> EnsureResult<()> {
-    let revoked = tx
-        .prepare_cached(
-            "SELECT i.version FROM catalog_installs i WHERE i.package=?1 AND i.installed=1
-             AND (i.revoked_at IS NOT NULL OR EXISTS(
-                 SELECT 1 FROM catalog_copies c JOIN catalog_installs pin
-                   ON pin.package=c.package AND pin.version=c.version
-                 WHERE c.package=i.package AND c.agent_id=?2 AND pin.revoked_at IS NOT NULL))",
-        )?
-        .query_row(params![package, agent], |row| row.get::<_, u32>(0))
-        .optional()?;
-    match revoked {
-        Some(version) if require_covered => Err(PackageError::CatalogCopyNotCovered {
-            reason: "revoked",
-            package: package.to_owned(),
-            version: Some(version),
-        }),
-        Some(_) => Err(refused("version_revoked")),
-        None => Ok(()),
+}
+
+impl EnsureTarget {
+    // Read the underlying rows before checking location or replaying an answer.
+    // A revoked version is not a temporary wait, even if it is also unchecked.
+    fn read(
+        tx: &Transaction<'_>,
+        package: &str,
+        agent: &str,
+        options: &CatalogEnsureOptions,
+    ) -> EnsureResult<Self> {
+        let intent = CopyIntent::read(tx, package, agent)?;
+        let active = catalog_templates::version_status(tx, package, None)?;
+        let pin = match intent.version {
+            Some(version) => catalog_templates::version_status(tx, package, Some(version))?,
+            None => None,
+        };
+        let target = Self {
+            intent,
+            active,
+            pin,
+            require_covered: options.require_covered.unwrap_or_default(),
+        };
+        if active.is_some_and(|row| row.revoked) || pin.is_some_and(|row| row.revoked) {
+            return Err(target.revoked(package));
+        }
+        if active.is_some_and(|row| row.waiting) {
+            return Err(PackageError::Install(InstallError::CatalogCheckPending));
+        }
+        Ok(target)
+    }
+
+    fn revoked(&self, package: &str) -> PackageError {
+        if self.require_covered {
+            PackageError::CatalogCopyNotCovered {
+                reason: "revoked",
+                package: package.to_owned(),
+                version: self.active.map(|row| row.version),
+            }
+        } else {
+            refused("version_revoked")
+        }
     }
 }
 
@@ -1350,13 +1368,19 @@ fn ensure_copy(
     package: &str,
     agent: &str,
     generation: i64,
-    require_covered: bool,
+    target: EnsureTarget,
     now: i64,
     schedule: &SchedulerConfig,
 ) -> EnsureResult<Value> {
     let id = instance_id(package, agent);
     let id = id.as_str();
-    let intent = CopyIntent::read(tx, package, agent)?;
+    let active = target.active;
+    let require_covered = target.require_covered;
+    let not_covered = |reason| PackageError::CatalogCopyNotCovered {
+        reason,
+        package: package.to_owned(),
+        version: active.map(|active| active.version),
+    };
     if let Some(reply) = replay(
         tx,
         package,
@@ -1364,21 +1388,31 @@ fn ensure_copy(
         id,
         generation,
         "ensure",
-        intent.declined.as_ref(),
+        target.intent.declined.as_ref(),
     )? {
+        if reply["state"] == "ensured"
+            && let Some(active) = active
+            && let Some(version) = reply["version"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+            && let Some(saved) = catalog_templates::version_status(tx, package, Some(version))?
+        {
+            if saved.revoked {
+                return Err(target.revoked(package));
+            }
+            if saved.unchecked_history(active) {
+                return Err(PackageError::Install(InstallError::CatalogPinNotInstalled));
+            }
+        }
         // A flagless ensure may have consumed this generation without serving.
         if require_covered && reply["state"] != "ensured" {
             return Err(refused("generation_conflict"));
         }
         return Ok(reply);
     }
-    check_revocation(tx, package, agent, require_covered)?;
+    let intent = target.intent;
+    let pin = target.pin;
     let installed = Installed::read(tx, package)?;
-    let not_covered = |reason| PackageError::CatalogCopyNotCovered {
-        reason,
-        package: package.to_owned(),
-        version: installed.as_ref().map(|target| target.version),
-    };
     if require_covered && installed.is_none() {
         return Err(not_covered("not_installed"));
     }
@@ -1397,6 +1431,13 @@ fn ensure_copy(
     } else {
         None
     };
+    // The old flow still owns this copy, but its unchecked approval cannot
+    // satisfy ensure. Ask about the installed version, using an update attempt.
+    let replacing_unchecked = active_version.is_some()
+        && pin
+            .zip(active)
+            .is_some_and(|(pin, active)| pin.unchecked_history(active));
+    let active_version = active_version.filter(|_| !replacing_unchecked);
     let target_manifest = installed
         .as_ref()
         .map(|target| {
@@ -1466,7 +1507,7 @@ fn ensure_copy(
         }
         (Some(target), None) => {
             let covered = if require_covered {
-                Some(target_manifest.expect("an installed target has a manifest"))
+                target_manifest.clone()
             } else {
                 let covered = catalog_consumer::catalog_install_approval(
                     tx,
@@ -1475,10 +1516,17 @@ fn ensure_copy(
                     &target.hash,
                 )?;
                 if covered.is_none() {
-                    if let Some(code) = intent.first_use_code.filter(|_| intent.on) {
+                    let update_code = intent
+                        .update_refusal
+                        .filter(|(version, _)| replacing_unchecked && *version == target.version)
+                        .map(|(_, code)| code);
+                    if let Some(code) = update_code.or(intent.first_use_code.filter(|_| intent.on))
+                    {
                         return Err(PackageError::CatalogFirstUseRefused(code));
                     }
-                    let manifest = target_manifest.expect("an installed target has a manifest");
+                    let manifest = target_manifest
+                        .as_ref()
+                        .expect("an installed target has a manifest");
                     if manifest.has_provider_secrets() && !target.has_connect_ref {
                         return Err(refused("connect_ref_required"));
                     }
@@ -1486,18 +1534,41 @@ fn ensure_copy(
                 covered
             };
             check_instance_id(tx, id, package, agent)?;
-            let prepared = covered
-                .map(|manifest| catalog_copy_cards::prepare_params(tx, id, manifest, now))
-                .transpose()?;
-            record_intent(tx, id, package, agent, seq)?;
-            tx.execute("UPDATE catalog_copies SET removed_by=NULL WHERE flow_id=?1 AND removed_by='catalog'", [id])?;
-            if let Some(prepared) = prepared {
-                serve_catalog_install(tx, id, package, agent, prepared, now, schedule)?;
-                json!({"flow_id":id,"generation":generation,"state":"ensured","version":target.version,
-                    "approval":{"kind":"catalog_install"}})
+            if replacing_unchecked {
+                let manifest = covered
+                    .as_ref()
+                    .or(target_manifest.as_ref())
+                    .expect("an installed target has a manifest");
+                catalog_copy_cards::prepare_params(tx, id, manifest.clone(), now)?;
+                if covered.is_some() {
+                    reconcile_copy_version(tx, id, now, schedule)?;
+                    let served = CopyIntent::read(tx, package, agent)?.version;
+                    if served != Some(target.version) {
+                        return Err(CoreError::Corrupt(
+                            "Catalog replacement did not serve its covered version".into(),
+                        )
+                        .into());
+                    }
+                    json!({"flow_id":id,"generation":generation,"state":"ensured","version":target.version,
+                        "approval":{"kind":"catalog_install"}})
+                } else {
+                    let card = reserve_update_for_ensure(tx, id, agent, &target, seq, now)?;
+                    json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
+                }
             } else {
-                let card = reserve_card(tx, id, agent, &target, seq, generation, now)?;
-                json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
+                let prepared = covered
+                    .map(|manifest| catalog_copy_cards::prepare_params(tx, id, manifest, now))
+                    .transpose()?;
+                record_intent(tx, id, package, agent, seq)?;
+                tx.execute("UPDATE catalog_copies SET removed_by=NULL WHERE flow_id=?1 AND removed_by='catalog'", [id])?;
+                if let Some(prepared) = prepared {
+                    serve_catalog_install(tx, id, package, agent, prepared, now, schedule)?;
+                    json!({"flow_id":id,"generation":generation,"state":"ensured","version":target.version,
+                        "approval":{"kind":"catalog_install"}})
+                } else {
+                    let card = reserve_card(tx, id, agent, &target, seq, generation, now)?;
+                    json!({"flow_id":id,"generation":generation,"state":"pending","card_id":card})
+                }
             }
         }
     };
@@ -1521,6 +1592,37 @@ fn ensure_copy(
     reply["seq"] = json!(event_seq);
     record(tx, package, agent, generation, "ensure", &reply)?;
     Ok(reply)
+}
+
+fn reserve_update_for_ensure(
+    tx: &Transaction<'_>,
+    id: &str,
+    agent: &str,
+    target: &Installed,
+    seq: i64,
+    now: i64,
+) -> crate::Result<String> {
+    if let Some(card) = catalog_copy_cards::current_update(tx, id)? {
+        return Ok(card);
+    }
+    supersede_open(tx, id, now)?;
+    tx.execute(
+        "UPDATE catalog_copies SET update_version=?2,update_code=NULL WHERE flow_id=?1",
+        params![id, target.version],
+    )?;
+    catalog_copy_cards::reserve(
+        tx,
+        catalog_copy_cards::Reservation {
+            flow_id: id,
+            agent,
+            version: target.version,
+            hash: &target.hash,
+            intent_seq: seq,
+            origin: "update",
+            ensure_generation: None,
+            now,
+        },
+    )
 }
 
 fn reserve_card(

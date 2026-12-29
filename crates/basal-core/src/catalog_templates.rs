@@ -1,12 +1,17 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
-use crate::{Result, catalog_use, install::Approved, templates::Refusal};
+use crate::{
+    Result, catalog_use,
+    install::{Approved, InstallError},
+    templates::Refusal,
+};
 
 pub(crate) fn has_history(conn: &Connection, package: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1
-          AND json_type(manifest,'$.params')='object')",
+          AND CASE WHEN awaiting_local_check=1 AND NOT json_valid(manifest) THEN NULL
+                   ELSE json_type(manifest,'$.params') END='object')",
         [package],
         |r| r.get(0),
     )?)
@@ -14,20 +19,105 @@ pub(crate) fn has_history(conn: &Connection, package: &str) -> Result<bool> {
 
 pub(crate) fn installed(conn: &Connection, package: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM checked_catalog_installs WHERE package=?1 AND installed=1
-          AND revoked_at IS NULL AND json_type(manifest,'$.params')='object')",
+        "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND installed=1
+          AND revoked_at IS NULL AND awaiting_local_check=0 AND json_type(manifest,'$.params')='object')",
         [package],
         |r| r.get(0),
     )?)
 }
 
 pub(crate) fn installed_waits(conn: &Connection, package: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM catalog_installs
-          WHERE package=?1 AND installed=1 AND awaiting_local_check=1)",
-        [package],
-        |r| r.get(0),
-    )?)
+    Ok(version_status(conn, package, None)?.is_some_and(|active| active.waiting))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VersionStatus {
+    pub(crate) version: u32,
+    pub(crate) revoked: bool,
+    pub(crate) waiting: bool,
+}
+
+impl VersionStatus {
+    pub(crate) fn unchecked_history(self, active: Self) -> bool {
+        self.waiting && !active.waiting && self.version != active.version
+    }
+}
+
+/// Read state without opening a copied manifest. With no pin, read the installed row.
+pub(crate) fn version_status(
+    conn: &Connection,
+    package: &str,
+    pin: Option<u32>,
+) -> Result<Option<VersionStatus>> {
+    let read = |r: &rusqlite::Row<'_>| {
+        Ok(VersionStatus {
+            version: r.get(0)?,
+            revoked: r.get(1)?,
+            waiting: r.get(2)?,
+        })
+    };
+    Ok(match pin {
+        Some(version) => conn
+            .prepare_cached(
+                "SELECT version, revoked_at IS NOT NULL, awaiting_local_check
+             FROM catalog_installs WHERE package=?1 AND version=?2",
+            )?
+            .query_row(params![package, version], read)
+            .optional()?,
+        None => conn
+            .prepare_cached(
+                "SELECT version, revoked_at IS NOT NULL, awaiting_local_check
+             FROM catalog_installs WHERE package=?1 AND installed=1",
+            )?
+            .query_row([package], read)
+            .optional()?,
+    })
+}
+
+pub(crate) fn refuse_flow_version(
+    conn: &Connection,
+    flow: &str,
+) -> std::result::Result<(), InstallError> {
+    // Managed copies take precedence over local package instances. For a
+    // template, don't apply a Catalog hold to a registered local package pin.
+    let source = conn.prepare_cached(
+        "WITH pinned AS (
+            SELECT f.flow_id,f.package,f.owner,COALESCE(f.approved_version,m.version) AS version
+            FROM flows f LEFT JOIN agent_move_pending m USING(flow_id)
+            WHERE f.flow_id=?1 AND f.removed=0 AND f.package IS NOT NULL
+         )
+         SELECT f.package,i.version,i.revoked_at IS NOT NULL OR EXISTS(
+             SELECT 1 FROM instance_revocations r WHERE r.flow_id=f.flow_id AND r.version=i.version
+         ),i.awaiting_local_check
+         FROM pinned f JOIN catalog_installs i ON i.package=f.package AND i.version=f.version
+         WHERE EXISTS(SELECT 1 FROM catalog_copies c WHERE c.flow_id=f.flow_id
+                      AND c.package=f.package AND c.agent_id=f.owner)
+            OR (EXISTS(SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id AND t.current_version=f.version)
+                AND NOT EXISTS(SELECT 1 FROM package_versions p WHERE p.package=f.package AND p.version=f.version))",
+    )?.query_row([flow], |r| Ok((r.get::<_, String>(0)?, VersionStatus {
+        version: r.get(1)?, revoked: r.get(2)?, waiting: r.get(3)?,
+    }))).optional()?;
+    if let Some((package, pin)) = source {
+        let active = version_status(conn, &package, None)?;
+        if let Some(revoked) = Some(pin)
+            .filter(|row| row.revoked)
+            .or(active.filter(|row| row.revoked))
+        {
+            return Err(InstallError::Revoked {
+                flow_id: flow.into(),
+                version: revoked.version,
+            });
+        }
+        if let Some(active) = active {
+            if active.waiting {
+                return Err(InstallError::CatalogCheckPending);
+            }
+            if pin.unchecked_history(active) {
+                return Err(InstallError::CatalogPinNotInstalled);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn select(
@@ -36,35 +126,13 @@ pub(crate) fn select(
     version: Option<u32>,
     catalog_name: Option<&str>,
 ) -> Result<std::result::Result<u32, Refusal>> {
-    let active = conn
-        .query_row(
-            "SELECT version, revoked_at IS NOT NULL, json_type(manifest,'$.params') IS 'object',
-                    awaiting_local_check
-         FROM catalog_installs WHERE package=?1 AND installed=1",
-            [package],
-            |r| {
-                Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, bool>(1)?,
-                    r.get::<_, bool>(2)?,
-                    r.get::<_, bool>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    let named_pin = if let Some(version) =
-        version.filter(|version| active.is_none_or(|(installed, ..)| installed != *version))
-    {
-        conn.query_row(
-            "SELECT revoked_at IS NOT NULL FROM catalog_installs WHERE package=?1 AND version=?2",
-            params![package, version],
-            |r| r.get::<_, bool>(0),
-        )
-        .optional()?
+    let active = version_status(conn, package, None)?;
+    let named_pin = if let Some(version) = version {
+        version_status(conn, package, Some(version))?
     } else {
         None
     };
-    if active.is_some_and(|(_, revoked, ..)| revoked) || named_pin == Some(true) {
+    if active.is_some_and(|row| row.revoked) || named_pin.is_some_and(|row| row.revoked) {
         return Ok(Err(unavailable(
             package,
             version,
@@ -72,11 +140,12 @@ pub(crate) fn select(
             "revoked",
         )));
     }
-    if active.is_some_and(|(_, _, _, waiting)| waiting) {
+    if active.is_some_and(|row| row.waiting) {
         return Ok(Err(local_check_pending()));
     }
+    let template = active.is_some() && installed(conn, package)?;
     if let Some(name) = catalog_name
-        && !matches!(active, Some((_, _, true, _)))
+        && !template
     {
         return Ok(Err(Refusal {
             code: "not_found",
@@ -84,8 +153,8 @@ pub(crate) fn select(
             message: Some(not_installed(name)),
         }));
     }
-    if let Some((active, _, template, _)) = active
-        && version.is_none_or(|version| version == active)
+    if let Some(active) = active
+        && version.is_none_or(|version| version == active.version)
     {
         return Ok(if !template {
             Err(Refusal {
@@ -94,7 +163,7 @@ pub(crate) fn select(
                 message: None,
             })
         } else {
-            Ok(active)
+            Ok(active.version)
         });
     }
     let (code, reason) = match (version, named_pin, active) {
@@ -109,7 +178,7 @@ fn local_check_pending() -> Refusal {
     Refusal {
         code: "restore_pending",
         detail: json!({"retryable": true}),
-        message: Some("The Catalog has not confirmed this automation on this computer yet.".into()),
+        message: Some(InstallError::CatalogCheckPending.to_string()),
     }
 }
 

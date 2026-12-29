@@ -191,6 +191,8 @@ pub enum InstallError {
         flow_id: String,
         version: u32,
     },
+    CatalogCheckPending,
+    CatalogPinNotInstalled,
     /// An agent tried to enable a flow whose current disable it did not
     /// make itself (the operator's, or the runtime's auto-disable).
     NotYourDisable {
@@ -385,6 +387,16 @@ impl std::fmt::Display for InstallError {
             }
             Self::NoSuchFlow(id) => write!(f, "There is no flow {id}")?,
             Self::FlowRemoved(id) => write!(f, "The flow {id} is removed")?,
+            Self::CatalogCheckPending => {
+                return f.write_str(
+                    "The Catalog has not confirmed this automation on this computer yet.",
+                );
+            }
+            Self::CatalogPinNotInstalled => {
+                return f.write_str(
+                    "This automation uses a different version that is not installed here. Set it up again with the installed version.",
+                );
+            }
             Self::PersonaOff(id) => write!(f, "The persona for flow {id} is off")?,
             Self::ManagedByCore(id) => write!(f, "The flow {id} is managed by core")?,
             Self::NoSuchCard(id) => write!(f, "There is no consent card {id}")?,
@@ -2795,7 +2807,14 @@ fn enable_for(
     let Some(record) = flow(tx, flow_id)? else {
         return Err(InstallError::NoSuchFlow(flow_id.to_owned()));
     };
-    if let Some(refusal) = facts(tx, flow_id)?.enable_refusal() {
+    let facts = facts(tx, flow_id)?;
+    if !facts.removed
+        && (matches!(actor, Actor::Operator(_))
+            || matches!(actor, Actor::Agent(agent) if record.owner.as_ref() == Some(agent)))
+    {
+        crate::catalog_templates::refuse_flow_version(tx, flow_id)?;
+    }
+    if let Some(refusal) = facts.enable_refusal() {
         return Err(refusal.install(flow_id));
     }
     match actor {
@@ -2884,6 +2903,7 @@ pub fn enable(
     flow_id: &str,
     now_ms: i64,
 ) -> std::result::Result<bool, InstallError> {
+    crate::catalog_templates::refuse_flow_version(tx, flow_id)?;
     Ok(enable_disabled(tx, flow_id, now_ms, false)? == EnableChange::Enabled)
 }
 
