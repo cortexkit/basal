@@ -261,7 +261,18 @@ pub fn approve(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, true, false)
+    approve_inner(tx, flow, now, config, true, false, true)
+}
+
+/// Starts a restored flow at its new boundary. A one-shot due at the boundary
+/// belongs to the stopped period, like one due before it.
+pub(crate) fn approve_restored(
+    tx: &Transaction,
+    flow: &ScheduledFlow,
+    boundary: Timestamp,
+    config: &SchedulerConfig,
+) -> Result<Approval> {
+    approve_inner(tx, flow, boundary, config, true, false, false)
 }
 
 /// Like `approve`, but a package instance may move to a lower version: core
@@ -273,7 +284,7 @@ pub(crate) fn approve_instance(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, false, false)
+    approve_inner(tx, flow, now, config, false, false, true)
 }
 
 /// Like `approve_instance`, but the spec may differ although the version is the
@@ -286,7 +297,7 @@ pub(crate) fn rebind_instance(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Approval> {
-    approve_inner(tx, flow, now, config, false, true)
+    approve_inner(tx, flow, now, config, false, true, true)
 }
 
 struct ApprovalSchedule<'a> {
@@ -340,11 +351,20 @@ fn approve_inner(
     config: &SchedulerConfig,
     monotonic: bool,
     new_values: bool,
+    due_at_boundary: bool,
 ) -> Result<Approval> {
     let schedule = ApprovalSchedule::new(flow, now)?;
 
     let Some(old) = load(tx, &flow.flow_id)? else {
-        let next_due = schedule.next_due_after(now)?;
+        let next_due = if due_at_boundary {
+            schedule.next_due_after(now)?
+        } else {
+            schedule
+                .compiled
+                .next_due_after(schedule.anchor, now)
+                .map_err(|e| due_error(&flow.flow_id, e))?
+                .map(to_ms)
+        };
         tx.execute(
             "INSERT INTO schedules (flow_id, version, spec, state, anchor_ms, next_due_ms, \
              last_fired_ms, updated_at) VALUES (?1, ?2, ?3, 'active', ?4, ?5, NULL, ?6)",

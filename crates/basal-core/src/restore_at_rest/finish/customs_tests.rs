@@ -22,6 +22,8 @@ use serde_json::json;
 
 #[path = "floor_status_tests.rs"]
 mod floor_status;
+#[path = "resume_settlement_tests.rs"]
+mod resume_settlement;
 
 const SCRIPT: &str = "return 'saved code';";
 const MANIFEST: &str = r#"{"id":"paused","version":2,"trigger":{"schedule":{"interval":"1h"}}}"#;

@@ -1,9 +1,11 @@
 use basal_host::consent::InstallKind;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::cards::{self, Filing};
+use crate::cards::{self, CardRecord, Filing};
 use crate::flow_actions::FlowFacts;
-use crate::install::{InstallError, InstallRequest, Installed, Validation};
+use crate::install::{
+    self, ApprovalProvenance, InstallError, InstallRequest, Installed, Validation,
+};
 use crate::{CoreError, Manifest, Result, Runtime, agent_move, agent_retirement, replacement_stop};
 
 type ResumeResult<T> = std::result::Result<T, InstallError>;
@@ -36,6 +38,13 @@ impl RestoredResumeTarget {
 
     pub fn request(&self) -> &InstallRequest {
         &self.request
+    }
+
+    pub(crate) fn same_attempt(&self, other: &Self) -> bool {
+        self.flow_id == other.flow_id
+            && self.version == other.version
+            && self.linked_id.is_some()
+            && self.linked_id == other.linked_id
     }
 }
 
@@ -145,6 +154,72 @@ pub(crate) fn may_send(conn: &Connection, flow: &str, version: u32) -> Result<bo
         Err(InstallError::Store(error)) => Err(error),
         Err(_) => Ok(false),
     }
+}
+
+pub(crate) fn linked_target(
+    conn: &Connection,
+    card: &CardRecord,
+) -> Result<Option<RestoredResumeTarget>> {
+    if let Some(id) = &card.install_id
+        && super::is_linked(conn, &card.flow_id, card.version, id)?
+    {
+        return load(conn, &card.flow_id);
+    }
+    Ok(None)
+}
+
+/// A separate stop cannot be lifted by an answer. Reservation already cleared
+/// the old replacement stop, and a new one must win over the card.
+pub(crate) fn may_settle(conn: &Connection, target: &RestoredResumeTarget) -> Result<bool> {
+    if target.replacement.is_some()
+        || crate::ids::code_hash(&target.request.script, &target.request.manifest) != target.hash
+    {
+        return Ok(false);
+    }
+    match check(conn, target) {
+        Ok(()) => Ok(true),
+        Err(InstallError::Store(CoreError::AgentHeld(_) | CoreError::RestoreHomePending)) => {
+            Ok(false)
+        }
+        Err(InstallError::Store(error)) => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Commits the approval against a linked target rechecked under this writer.
+/// Ordinary approval refuses the saved version while its wait exists. Delete
+/// that wait here so a failed approval rolls back the deletion as well.
+pub(crate) fn settle(
+    tx: &Transaction<'_>,
+    target: &RestoredResumeTarget,
+    provenance: (&str, ApprovalProvenance<'_>),
+    now: i64,
+    schedule: &crate::schedule::SchedulerConfig,
+) -> Result<()> {
+    let flow = &target.flow_id;
+    let deleted = tx.execute(
+        "DELETE FROM restored_customs WHERE flow_id=?1 AND version=?2 AND install_id=?3 AND revision=?4",
+        params![flow, target.version, target.linked_id, target.revision],
+    )?;
+    if deleted != 1 {
+        return Err(CoreError::Corrupt(
+            "restored approval lost its linked wait".into(),
+        ));
+    }
+    let start = super::super::event_floor::advance(tx, flow, now)?;
+    install::approve_resuming(
+        tx,
+        (flow, target.version, &target.hash),
+        provenance,
+        now,
+        start,
+        schedule,
+    )
+    .map_err(|error| match error {
+        InstallError::Store(error) => error,
+        other => CoreError::Corrupt(other.to_string()),
+    })?;
+    Ok(())
 }
 
 /// Called only after the writer has re-read the exact target and found that

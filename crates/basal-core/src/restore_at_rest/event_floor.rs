@@ -11,16 +11,25 @@ mod tests;
 pub(super) fn record(tx: &Transaction<'_>, cutoff_ms: i64) -> Result<()> {
     let mut flows =
         tx.prepare_cached("SELECT flow_id FROM flows UNION SELECT flow_id FROM catalog_copies")?;
+    for flow in flows.query_map([], |row| row.get::<_, String>(0))? {
+        advance(tx, &flow?, cutoff_ms)?;
+    }
+    Ok(())
+}
+
+/// Advances only this flow's floor and returns the boundary even if the clock
+/// has moved back since the floor was recorded.
+pub(super) fn advance(tx: &Transaction<'_>, flow: &str, cutoff_ms: i64) -> Result<i64> {
+    let key = restore::key(flow);
+    if let Some(old) = restore::floor(tx, &key)?
+        && old >= cutoff_ms
+    {
+        return Ok(old);
+    }
     let mut upsert = tx.prepare_cached(
         "INSERT INTO meta(key,value) VALUES (?1,?2)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
     )?;
-    let cutoff = cutoff_ms.to_string();
-    for flow in flows.query_map([], |row| row.get::<_, String>(0))? {
-        let key = restore::key(&flow?);
-        if restore::floor(tx, &key)?.is_none_or(|old| old < cutoff_ms) {
-            upsert.execute(params![key, cutoff])?;
-        }
-    }
-    Ok(())
+    upsert.execute(params![key, cutoff_ms.to_string()])?;
+    Ok(cutoff_ms)
 }

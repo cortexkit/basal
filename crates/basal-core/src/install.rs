@@ -1558,6 +1558,47 @@ pub(crate) fn approve_with_resolved_agents(
     schedule: &SchedulerConfig,
     resolved_agents: &crate::grant_loss::ResolvedAgents,
 ) -> std::result::Result<Option<Approval>, InstallError> {
+    approve_version(
+        tx,
+        (flow_id, version, code_hash),
+        provenance,
+        proof,
+        (now_ms, None),
+        schedule,
+        resolved_agents,
+    )
+}
+
+/// Writes an exact card approval after settlement has checked and retired
+/// its wait in this transaction. The new schedule must not inherit old work.
+pub(crate) fn approve_resuming(
+    tx: &Transaction,
+    version: (&str, u32, &[u8; 32]),
+    provenance: (&str, ApprovalProvenance<'_>),
+    now_ms: i64,
+    start_ms: i64,
+    schedule: &SchedulerConfig,
+) -> std::result::Result<Option<Approval>, InstallError> {
+    approve_version(
+        tx,
+        version,
+        provenance,
+        ApprovalProof::Card,
+        (now_ms, Some(start_ms)),
+        schedule,
+        &crate::grant_loss::ResolvedAgents::new(),
+    )
+}
+
+fn approve_version(
+    tx: &Transaction,
+    (flow_id, version, code_hash): (&str, u32, &[u8; 32]),
+    provenance: (&str, ApprovalProvenance<'_>),
+    proof: ApprovalProof,
+    (now_ms, restored_start): (i64, Option<i64>),
+    schedule: &SchedulerConfig,
+    resolved_agents: &crate::grant_loss::ResolvedAgents,
+) -> std::result::Result<Option<Approval>, InstallError> {
     type VersionRow = (Vec<u8>, String, String, Option<i64>, String);
     let row: Option<VersionRow> = tx
         .query_row(
@@ -1658,7 +1699,22 @@ pub(crate) fn approve_with_resolved_agents(
         })?;
     write_flow_approval(tx, flow_id, version, &author, now_ms)?;
     crate::attribution::flow_approved(tx, flow_id, old_owner.as_deref() != Some(&author), now_ms)?;
-    let approval = schedule_approved(tx, flow_id, version, now_ms, schedule)?;
+    let approval = if let Some(start_ms) = restored_start {
+        schedule::table::remove(tx, flow_id)?;
+        if !enable(tx, flow_id, now_ms)? {
+            return Err(CoreError::Corrupt(
+                "restored approval could not lift its reserved pause".into(),
+            )
+            .into());
+        }
+        installed_schedule(tx, flow_id, version)?
+            .map(|flow| {
+                schedule::table::approve_restored(tx, &flow, timestamp(start_ms)?, schedule)
+            })
+            .transpose()?
+    } else {
+        schedule_approved(tx, flow_id, version, now_ms, schedule)?
+    };
     // Revocation stops the approved version, not its successor. Keep stops
     // the operator or owner made, or that Basal made after repeated rate limits.
     // A retirement stop Basal recorded lasts until the new owner and manifest
