@@ -11,8 +11,8 @@ use super::*;
 use crate::restore_command::handoff::STORE_FILE;
 use crate::restore_command::run::check_step;
 use crate::restore_command::test_support::{
-    HandoffFixture, RUN_ID, RunFixture, converted_store_pair, private_tempdir,
-    seed_pending_revocation, sign_plan, snapshot,
+    HandoffFixture, RUN_ID, RunFixture, converted_store_pair, seed_pending_revocation, sign_plan,
+    snapshot,
 };
 use crate::restore_lock::RestoreLock;
 
@@ -206,7 +206,7 @@ async fn undo_pending_precedes_a_changed_service_step_but_not_lock_contention() 
 #[cfg(unix)]
 #[test]
 fn an_error_probing_undo_names_refuses_under_the_lock() {
-    let root = private_tempdir();
+    let root = crate::restore_command::test_support::private_tempdir();
     let parent = root.path().join("parent");
     fs::create_dir(&parent).unwrap();
     let lock = RestoreLock::acquire(&parent.join("data")).unwrap();

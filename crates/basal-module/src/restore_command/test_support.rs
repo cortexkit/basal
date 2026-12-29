@@ -30,8 +30,8 @@ pub(super) fn private_tempdir() -> TempDir {
     builder.prefix("private-restore-").tempdir().unwrap()
 }
 
-/// Keep the fixture's run-log conversion and lease, but remove every addition
-/// from v79. Drop the regrant guard first: its trigger reads restored_customs.
+/// Older fixtures need the tables of their version, not just its number.
+/// Drop the regrant guard first: its trigger reads restored_customs.
 pub(super) fn set_layout(conn: &rusqlite::Connection, version: i64) {
     use basal_core::schema::NAMESPACE;
 
