@@ -16,6 +16,8 @@ use crate::{
     },
 };
 
+#[path = "customs_tests.rs"]
+mod customs;
 #[path = "cutoff.rs"]
 mod cutoff;
 #[path = "home_wait.rs"]

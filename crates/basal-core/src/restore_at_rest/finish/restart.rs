@@ -367,6 +367,16 @@ fn reviewed_choices_record_exact_selection_and_preserve_local_delivery_on_reopen
                     assert_eq!(enabled(conn)?, selection);
                     assert_timers_after_release(conn, resume)?;
                     assert_eq!(
+                        conn.prepare("SELECT flow_id FROM restored_customs ORDER BY flow_id")?
+                            .query_map([], |r| r.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?,
+                        if this_computer {
+                            vec![]
+                        } else {
+                            vec!["other-refused", "pending-move", "refused"]
+                        },
+                    );
+                    assert_eq!(
                         dump(conn, "flows")
                             .into_iter()
                             .find(|row| row[0] == prior_pause[0]),

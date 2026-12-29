@@ -4,6 +4,8 @@
 //! and leaves the flow's real `kv` and runs untouched.
 
 mod common;
+#[path = "dry_run/restored_customs.rs"]
+mod restored_customs;
 mod wire;
 
 use basal_core::RunState;

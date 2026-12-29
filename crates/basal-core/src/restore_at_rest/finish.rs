@@ -19,7 +19,7 @@ use super::{
     ReleaseChoice,
     binding::{self, Evidence, InitializationState},
     catalog::Marker,
-    detach, event_floor, home_wait, moved,
+    customs, detach, event_floor, home_wait, moved,
     programs::{ProgramExclusions, ReleaseResult},
     queues, rearm, retire_requests,
     review::{self, CatalogEpoch, Finding, Recompute},
@@ -128,6 +128,14 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         // waits. A current review confirms each eligible Fonso's location even
         // when the person chooses to keep all automations off.
         home_wait::record_in_tx(tx, run, &proven)?;
+
+        let now = clock::write_time()
+            .ok_or_else(|| CoreError::Store("finishing a restore requires a store write".into()))?;
+        let cutoff = binding.watermark.effective_cutoff(summary).max(now);
+        retire_requests::retire(tx, &binding)?;
+        moved::retire(tx)?;
+        customs::finish(tx, summary.replacement_checks_pending, &proven)?;
+
         let (selected, catalog_pins) = match result {
             ReleaseResult::Reviewed {
                 choice: ReleaseChoice::SwitchBackOn,
@@ -136,11 +144,6 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
             _ => (BTreeSet::new(), BTreeMap::new()),
         };
 
-        let now = clock::write_time()
-            .ok_or_else(|| CoreError::Store("finishing a restore requires a store write".into()))?;
-        let cutoff = binding.watermark.effective_cutoff(summary).max(now);
-        retire_requests::retire(tx, &binding)?;
-        moved::retire(tx)?;
         detach::finish(tx, &selected, now)?;
         retire_catalog::apply(tx, &marker, &selected, now)?;
         local_catalog::assign(tx, &marker, &confirmed)?;

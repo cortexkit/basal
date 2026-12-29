@@ -331,12 +331,18 @@ fn local_gate(conn: &Connection, live: &LiveRun) -> Result<Gate> {
             detail,
         });
     }
-    let (package, catalog): (Option<String>, bool) = conn.query_row(
+    let (package, catalog, waiting): (Option<String>, bool, bool) = conn.query_row(
         "SELECT f.package, EXISTS(SELECT 1 FROM catalog_copies c WHERE c.flow_id=f.flow_id
-             AND c.package=f.package AND c.agent_id=f.owner) FROM flows f WHERE f.flow_id=?1",
+             AND c.package=f.package AND c.agent_id=f.owner),
+             CASE WHEN f.approved_version IS NULL AND f.package IS NULL THEN EXISTS (
+                 SELECT 1 FROM restored_customs r WHERE r.flow_id=f.flow_id) ELSE 0 END
+         FROM flows f WHERE f.flow_id=?1",
         [flow],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    if waiting {
+        return Ok(Gate::Deferred);
+    }
     let mut copy = None;
     let stored = if let (true, Some(package)) = (catalog, package.as_deref()) {
         // Card approvals attest older versions in history. A run whose pinned

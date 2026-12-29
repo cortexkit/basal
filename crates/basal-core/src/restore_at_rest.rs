@@ -24,6 +24,7 @@
 
 pub(crate) mod binding;
 pub(crate) mod catalog;
+pub(crate) mod customs;
 mod detach;
 mod event_floor;
 mod finish;

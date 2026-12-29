@@ -48,17 +48,33 @@ pub(crate) fn own_status(
         concat!(
             "SELECT i.code_hash,i.state,i.approval_kind,i.approval_rule,c.state,c.rejected_reason,
                     i.revoked_at IS NOT NULL,c.disposition,",
-            own_previously_approved!(), ",i.approval_ref IS 'basal:superseded'
+            own_previously_approved!(), ",i.approval_ref IS 'basal:superseded',
+                    i.version IS w.version OR (i.version<w.version AND i.approved_at IS NOT NULL),
+                    i.version IS w.version AND EXISTS (
+                        SELECT 1 FROM local_install_ids l WHERE l.install_id=c.install_id)
              FROM installs i JOIN flows f USING(flow_id) LEFT JOIN install_cards c USING(flow_id,version)
+             LEFT JOIN restored_customs w USING(flow_id)
              WHERE i.flow_id=?1 AND (?2 IS NULL OR i.version=?2)
-             ORDER BY (i.revoked_at IS NULL AND i.version IS f.approved_version) DESC,i.version DESC LIMIT 1"
+             ORDER BY (i.version IS w.version) DESC,
+                (i.revoked_at IS NULL AND i.version IS f.approved_version) DESC,i.version DESC LIMIT 1"
         ),
         params![flow, version],
         |row| {
             let mut status = VersionStatus::read(row)?;
             let revoked = row.get(6)?;
-            let disposition = row.get(7)?;
-            if status.state == "superseded" {
+            let mut disposition = row.get(7)?;
+            if row.get::<_, Option<bool>>(10)?.unwrap_or(false) {
+                // A source approval is history. Only a card minted here can
+                // describe the outcome of an attempt to Resume the pin.
+                status.state = "validated".into();
+                status.approval_kind = None;
+                status.approval_rule = None;
+                if !row.get::<_, bool>(11)? {
+                    status.card_state = None;
+                    status.rejected_reason = None;
+                    disposition = None;
+                }
+            } else if status.state == "superseded" {
                 status.history = Some(match (row.get(8)?, row.get(9)?) {
                     (true, _) => History::Replaced,
                     (false, true) => History::Unanswered,
