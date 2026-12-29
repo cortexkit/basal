@@ -21,6 +21,10 @@ mod read_tests;
 #[path = "restore_request/submit_tests.rs"]
 mod submit_tests;
 
+#[cfg(test)]
+#[path = "restore_request/joined_tests.rs"]
+mod joined_tests;
+
 pub(crate) async fn handle(
     module: Arc<Module>,
     caller: &Caller,

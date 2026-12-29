@@ -115,7 +115,7 @@ async fn register(
 async fn run_script(
     mut socket: TcpStream,
     script: Vec<Step>,
-    mut on_request: impl FnMut(usize),
+    mut on_request: impl AsyncFnMut(usize),
     returned: oneshot::Receiver<()>,
 ) {
     let (mut reader, mut writer) = socket.split();
@@ -129,7 +129,7 @@ async fn run_script(
             serde_json::from_slice::<Value>(&request.body).unwrap(),
             expected
         );
-        on_request(index);
+        on_request(index).await;
 
         let (kind, body) = match reply {
             Reply::Response(body) => (FrameType::Response, body),
@@ -206,7 +206,26 @@ pub(crate) async fn exercise_at(
     supports_restore: bool,
     supports_restart: bool,
     script: Vec<Step>,
-    on_request: impl FnMut(usize),
+    mut on_request: impl FnMut(usize),
+    calls: impl AsyncFnOnce(&ModuleHandle),
+) {
+    exercise_at_with_barrier(
+        db,
+        supports_restore,
+        supports_restart,
+        script,
+        async |index| on_request(index),
+        calls,
+    )
+    .await;
+}
+
+pub(crate) async fn exercise_at_with_barrier(
+    db: Option<&Path>,
+    supports_restore: bool,
+    supports_restart: bool,
+    script: Vec<Step>,
+    on_request: impl AsyncFnMut(usize),
     calls: impl AsyncFnOnce(&ModuleHandle),
 ) {
     tokio::time::timeout(HANG_GUARD, async {
