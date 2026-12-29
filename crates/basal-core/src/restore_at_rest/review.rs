@@ -17,6 +17,7 @@ mod digest;
 pub(crate) mod findings;
 mod reason;
 mod residence;
+mod watches;
 
 use reason::Reason;
 
