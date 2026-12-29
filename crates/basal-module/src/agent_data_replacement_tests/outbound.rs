@@ -42,6 +42,99 @@ fn disable(on: &Computer, id: &str, actor: &str, reason: &str, at: i64) {
 }
 
 #[test]
+fn restored_wait_reopens_its_prebackup_archive_and_travels_in_a_later_archive() {
+    use basal_core::Store;
+    use basal_core::restore_at_rest::{self, FinishDecision, Inputs};
+
+    let door = FakeDoor::new();
+    let source = Computer::new("restored-wait-archive-source", &door);
+    let receiver = Computer::new("restored-wait-archive-receiver", &door);
+    let hash = source.flow("f-key-pause");
+    disable(&source, "f-key-pause", "basal", "grant_lost", 73);
+    let refs = json!([{"ref_kind":REF_KIND,"ref":AGENT}]);
+    let archive = |on: &Computer, cut: &str, reopen: &str| {
+        let prepared = on.sample("source", "agent_data.prepare", cut).unwrap();
+        on.sample("source", "agent_data.export", cut).unwrap();
+        seal(&door, cut, &prepared);
+        on.call(
+            "agent_data.release",
+            json!({"refs":refs,"cutId":cut,"archive":"fedcba9876543210fedcba9876543210"}),
+        )
+        .unwrap();
+        seal(&door, reopen, &prepared);
+    };
+    let activate = |on: &Computer, cut: &str, reopen: &str| {
+        for op in [Op::Import, Op::Activate] {
+            on.call(
+                op.method(),
+                json!({"refs":refs,"cutId":reopen,"sourceCutId":cut}),
+            )
+            .unwrap();
+        }
+    };
+    archive(&source, CUT, BACK);
+    let source = source.restart_with(&door, true, None, |dir| {
+        std::fs::remove_dir_all(dir.join("run-log")).unwrap();
+        let path = dir.join("store.db");
+        let staged = Store::open(&path, Durability::throwaway()).unwrap();
+        let inputs = Inputs {
+            run_id: "restored-archive",
+            this_computer: false,
+            restored_at_ms: 999_998,
+            read_at_ms: 999_999,
+        };
+        restore_at_rest::prepare(&staged, inputs).unwrap();
+        drop(staged);
+        let held = Store::open_serving(&path, Durability::throwaway()).unwrap();
+        restore_at_rest::finish(&held, inputs.run_id, FinishDecision::NoReview).unwrap();
+    });
+    let assert_wait = |on: &Computer| {
+        assert_eq!(
+            on.sql("SELECT flow_id||':'||version FROM restored_customs WHERE install_id IS NULL"),
+            ["f-key-pause:1"]
+        );
+        assert!(on.sql("SELECT card_id FROM install_cards").is_empty());
+        assert!(on.sql("SELECT CAST(approved_version AS TEXT) FROM flows WHERE approved_version IS NOT NULL").is_empty());
+        assert_stop(on, "f-key-pause", "basal", "grant_lost", 73);
+    };
+    assert_wait(&source);
+    activate(&source, CUT, BACK);
+    assert_wait(&source);
+
+    const AGAIN: &str = "dddddddddddddddddddddddddddddddd";
+    const REOPEN_AGAIN: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    archive(&source, AGAIN, REOPEN_AGAIN);
+    assert_wait(&source);
+    assert_frame(
+        &stream_flows(&door, AGAIN),
+        "f-key-pause",
+        "operator:restore",
+        "restored",
+        73,
+    );
+
+    activate(&receiver, AGAIN, REOPEN_AGAIN);
+    assert!(
+        receiver
+            .sql("SELECT flow_id FROM restored_customs")
+            .is_empty()
+    );
+    assert_eq!(receiver.sql("SELECT disabled_by FROM flows"), ["move"]);
+    assert_eq!(receiver.sql("SELECT state FROM schedules"), ["disabled"]);
+    receiver
+        .module
+        .rt
+        .approve("f-key-pause", 1, &hash, "receiver-card")
+        .unwrap();
+    assert_stop(&receiver, "f-key-pause", "operator:restore", "restored", 73);
+    assert_eq!(receiver.sql("SELECT state FROM schedules"), ["disabled"]);
+
+    let source = source.restart(&door);
+    activate(&source, AGAIN, REOPEN_AGAIN);
+    assert_wait(&source);
+}
+
+#[test]
 fn a_frozen_cut_reencodes_stopped_copies_as_ordinary_pauses_and_keeps_a_persons_stop() {
     let door = FakeDoor::new();
     let source = Computer::new("replacement-frozen-source", &door);
