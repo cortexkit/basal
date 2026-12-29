@@ -176,6 +176,8 @@ impl crate::runtime::Runtime {
 #[cfg(test)]
 #[path = "flow_scope_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::wake::assert_home_confirmation_publishes;
 
 pub(crate) fn health(tx: &Transaction, flow: &str, refusal: &FlowRefusal) -> Result<()> {
     let value = serde_json::json!({"reason":refusal.reason,"provider":refusal.provider,"action":refusal.action,"message":refusal.message(),"detail":refusal.detail});

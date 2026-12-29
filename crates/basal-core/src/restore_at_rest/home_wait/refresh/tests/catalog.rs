@@ -4,6 +4,8 @@ use crate::{
     ids, packages,
 };
 
+mod controls;
+
 const PACKAGE: &str = "shared-updates";
 const WAITING: &str = "a-waiting";
 const INTENT: &str = "b-first-use";
@@ -128,7 +130,9 @@ fn count(rt: &Runtime, sql: &str) -> i64 {
 
 #[test]
 fn mixed_catalog_replacement_waits_for_home_but_commits_and_revokes() {
-    let (_f, rt) = fixture("refresh-mixed-catalog", 1, true);
+    let (f, rt) = fixture("refresh-mixed-catalog", 1, true);
+    drop(rt);
+    let rt = open_with_log(&f);
     rt.store()
         .write(|tx| {
             tx.execute(
@@ -159,6 +163,7 @@ fn mixed_catalog_replacement_waits_for_home_but_commits_and_revokes() {
     ));
     assert_eq!(serving(&rt, WAITING), off(1));
     assert_eq!(serving(&rt, OTHER), (2, 2, "enabled".into(), None));
+    controls::assert_deferred(&rt);
     assert_eq!(
         count(
             &rt,
@@ -242,6 +247,7 @@ fn mixed_catalog_replacement_waits_for_home_but_commits_and_revokes() {
         false,
     );
     assert_eq!(serving(&rt, WAITING), off(2));
+    controls::assert_still_off(&rt);
     assert_eq!(count(&rt, denied), 1);
     assert_eq!(count(&rt, old_schedule), 0);
     assert_eq!(rt.catalog_progress().unwrap().committed, sequence);

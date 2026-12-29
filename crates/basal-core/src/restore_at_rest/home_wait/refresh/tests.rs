@@ -197,23 +197,24 @@ fn restored_home_wait_retires_copied_yes_and_allows_only_a_fresh_card() {
     let held = held_runtime(&f);
     let copied = held.decision_cards().unwrap().remove(0);
     let path = DecisionPath::Consent("approvals".into());
-    let yes = |id: &str, key: &str| DecisionAnswer {
+    let yes = |flow: &str, id: &str, key: &str| DecisionAnswer {
         grant_context: None,
         elicitation_id: id.into(),
         choice: Some(decisions::REENABLE.into()),
         presence_verified: true,
         dedup_key: Some(key.into()),
-        flow_id: OWNER.into(),
+        flow_id: flow.into(),
         version: 1,
         decision: DecisionKind::Reenable,
         run_id: None,
         call_key: None,
     };
-    let late = yes("copied-yes", &copied.dedup_key);
+    let late = yes(OWNER, "copied-yes", &copied.dedup_key);
     let assert_retired = |rt: &Runtime| {
         let all = rt.decision_cards().unwrap();
-        assert_eq!(all[0].state, CardState::Stale);
-        assert_eq!(all[0].consent_path, None);
+        let copied = all.iter().find(|card| card.seq == copied.seq).unwrap();
+        assert_eq!(copied.state, CardState::Stale);
+        assert_eq!(copied.consent_path, None);
     };
     commit_finish(&held);
     assert_retired(&held);
@@ -230,6 +231,37 @@ fn restored_home_wait_retires_copied_yes_and_allows_only_a_fresh_card() {
         .unwrap();
     assert_eq!(rt.decision_cards().unwrap().len(), 1);
     assert!(rt.decisions_due().unwrap().is_empty());
+
+    const LOCAL: &str = "local-card";
+    rt.store()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO flows(flow_id,owner,approved_version,state,disabled_by,disabled_reason,disabled_at,created_at)
+                 VALUES ('local-card','operator',1,'disabled','runtime','rate',5,1);
+                 INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,approval_ref,state,installed_at)
+                 VALUES ('local-card',1,zeroblob(32),'{\"id\":\"local-card\",\"version\":1,\"purpose\":\"test\",\"explanation\":\"Test an unrelated re-enable card.\",\"trigger\":{\"schedule\":{\"interval\":\"1h\"}}}',
+                         'return 1','operator','approved-local','approved',1);",
+            )?;
+            decisions::record_auto_disable(tx, LOCAL, &rule, 6)
+        })
+        .unwrap();
+    let due = rt.decisions_due().unwrap();
+    let [local] = due.as_slice() else {
+        panic!("only the unrelated card should be eligible for filing")
+    };
+    assert_eq!(local.flow_id, LOCAL);
+    rt.select_decision_path(local.seq, &path, false).unwrap();
+    rt.decision_raised(local.seq, local.revision, "local-yes")
+        .unwrap();
+    assert_eq!(
+        rt.answer_decision_on(&path, &yes(LOCAL, "local-yes", &local.dedup_key))
+            .unwrap(),
+        Answered::Now(CardState::Applied)
+    );
+    assert!(rt.flow(LOCAL).unwrap().unwrap().enabled);
+    assert_eq!(waits(&rt), [(OWNER.into(), INPUTS.run_id.into())]);
+    assert!(!rt.flow(OWNER).unwrap().unwrap().enabled);
+
     run_page(
         &rt,
         &answering(&[OWNER], json!({"agents":[claim(OWNER, 1)]})),
@@ -258,11 +290,12 @@ fn restored_home_wait_retires_copied_yes_and_allows_only_a_fresh_card() {
     rt.decision_raised(fresh.seq, fresh.revision, "fresh-yes")
         .unwrap();
     assert_eq!(
-        rt.answer_decision_on(&path, &yes("fresh-yes", &fresh.dedup_key))
+        rt.answer_decision_on(&path, &yes(OWNER, "fresh-yes", &fresh.dedup_key))
             .unwrap(),
         Answered::Now(CardState::Applied)
     );
     assert!(rt.flow(OWNER).unwrap().unwrap().enabled);
+    assert_retired(&rt);
 }
 
 #[test]
@@ -336,7 +369,10 @@ fn restored_home_wait_blocks_fresh_ensure_after_last_copy_is_detached() {
 fn a_pristine_runtime_returns_an_empty_page_without_store_work() {
     let mut f = Fixture::new("refresh-pristine");
     drop(f.take_reopened());
-    let rt = open(&f, true);
+    let rt = open_with_log(&f);
+    let due = 30_000;
+    rt.config().clock.set(1_000);
+    seed_ordinary_timer(&rt, "untouched-timer", "BASAL", due);
     let reads = rt.store().burst_reads_for_test();
     let writes = rt.store().write_transactions_for_test();
     let wakes = wakes(&rt);
@@ -345,7 +381,14 @@ fn a_pristine_runtime_returns_an_empty_page_without_store_work() {
     assert_eq!(rt.store().write_transactions_for_test(), writes);
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
+    rt.config().clock.set(due);
+    let report = rt.scheduler().unwrap().tick().unwrap();
+    assert_eq!(report.new_runs().len(), 1);
+    assert_eq!(report.admitted[0].flow_id, "untouched-timer");
+
     rt.stop_for_recovery();
+    let reads = rt.store().burst_reads_for_test();
+    let writes = rt.store().write_transactions_for_test();
     assert_eq!(
         rt.refresh_restored_homes(&Script(no_reads), deadline(), None)
             .unwrap(),
@@ -353,6 +396,33 @@ fn a_pristine_runtime_returns_an_empty_page_without_store_work() {
     );
     assert_eq!(rt.store().burst_reads_for_test(), reads);
     assert_eq!(rt.store().write_transactions_for_test(), writes);
+}
+
+fn seed_ordinary_timer(rt: &Runtime, flow: &str, owner: &str, due: i64) {
+    let manifest = json!({
+        "id":flow,"version":1,"purpose":"Test an ordinary timer.",
+        "explanation":"An unaffected timer runs without looking up its owner.",
+        "trigger":{"schedule":{"interval":"1h"}}
+    });
+    crate::test_support::seed_stored_version(rt, "return 1;", &manifest.to_string(), false)
+        .unwrap();
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET owner=?2 WHERE flow_id=?1",
+                params![flow, owner],
+            )?;
+            tx.execute(
+                "UPDATE installs SET author=?2 WHERE flow_id=?1",
+                params![flow, owner],
+            )?;
+            tx.execute(
+                "UPDATE schedules SET anchor_ms=?2,next_due_ms=?3 WHERE flow_id=?1",
+                params![flow, due - 3_600_000, due],
+            )?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -471,6 +541,39 @@ fn only_the_reopened_serving_handle_can_clear_without_enabling() {
 }
 
 #[test]
+fn restored_home_confirmation_wakes_publication_without_a_restart() {
+    use crate::{flow_scope::assert_home_confirmation_publishes, restore_at_rest::review};
+
+    let f = staged_with("refresh-scope-publication", &["owner"], |tx| {
+        tx.execute("UPDATE flows SET approved_version=2", [])?;
+        let manifest = json!({
+            "id":"owner","version":2,"audience":{"kind":"global"},
+            "purpose":"Test restored scope publication.",
+            "explanation":"An eligible flow should publish as soon as its home is confirmed.",
+            "trigger":{"schedule":{"interval":"1h"}}
+        });
+        review::own_payload(tx, "owner", "return 1;", &manifest.to_string())
+    });
+    commit_finish(&held_runtime(&f));
+    let rt = open(&f, true);
+    rt.store()
+        .write(|tx| {
+            // Make the unresolved home confirmation the only obstacle to publication.
+            tx.execute("UPDATE flows SET state='enabled',disabled_by=NULL", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let unresolved = answering(&["owner"], json!({"agents":[]}));
+    let confirmed = answering(&["owner"], json!({"agents":[claim("owner", 1)]}));
+    assert_home_confirmation_publishes(
+        &rt,
+        "owner",
+        || run_page(&rt, &unresolved, 0, true),
+        || run_page(&rt, &confirmed, 1, false),
+    );
+}
+
+#[test]
 fn restored_home_wait_refresh_starts_owed_creation_once_without_restarting() {
     let (f, rt) = released("refresh-owed-creation", &["owner"]);
     drop(rt);
@@ -586,17 +689,24 @@ fn restored_home_wait_does_not_resume_a_paused_schedule_or_change_resume_rules()
         rt.register_approved_package_fixture("return true;", &manifest.to_string())
             .unwrap();
     }
-    let instantiate = |template: &str, values: Value| {
-        rt.instantiate(template, 1, "BASAL", &values, "1h").unwrap()["flow_id"]
+    let instantiate = |owner: &str, template: &str, values: Value| {
+        rt.instantiate(template, 1, owner, &values, "1h").unwrap()["flow_id"]
             .as_str()
             .unwrap()
             .to_owned()
     };
     let due = stamp(30_000);
-    let missed = instantiate("remind-at", json!({"at":stamp(15_000).to_string()}));
-    let reminder = instantiate("remind-at", json!({"at":due.to_string()}));
-    let other_once = instantiate("one-shot-watch", json!({"at":due.to_string()}));
-    let recurring = instantiate("recurring-watch", json!({}));
+    let missed = instantiate(
+        "BASAL",
+        "remind-at",
+        json!({"at":stamp(15_000).to_string()}),
+    );
+    let reminder = instantiate("BASAL", "remind-at", json!({"at":due.to_string()}));
+    let other_once = instantiate("BASAL", "one-shot-watch", json!({"at":due.to_string()}));
+    let recurring = instantiate("BASAL", "recurring-watch", json!({}));
+    let verified = instantiate("ALF", "remind-at", json!({"at":due.to_string()}));
+    let local = "operator-timer";
+    seed_ordinary_timer(&rt, local, "operator", due.as_millisecond());
     prepare(rt.store(), INPUTS).unwrap();
     drop(rt);
     let held = held_runtime(&f);
@@ -605,7 +715,7 @@ fn restored_home_wait_does_not_resume_a_paused_schedule_or_change_resume_rules()
     let mut away = claim("BASAL", 1);
     away["status"] = json!("held_elsewhere");
     let findings = snapshot.gather(
-        &answering(&["BASAL"], json!({"agents":[away]})),
+        &answering(&["ALF", "BASAL"], json!({"agents":[claim("ALF", 1),away]})),
         deadline(),
         |_| review::Checks {
             facts_digest: [1; 32],
@@ -616,43 +726,102 @@ fn restored_home_wait_does_not_resume_a_paused_schedule_or_change_resume_rules()
     let review::Join::Review(review) = snapshot.join(&findings).unwrap() else {
         panic!("expected a restore review")
     };
+    assert_eq!(review.would_resume().len(), 2);
+    assert!(review.would_resume().contains(&verified));
+    assert!(review.would_resume().contains(local));
     assert!(matches!(
         finish(
             held.store(),
             INPUTS.run_id,
             FinishDecision::Reviewed {
                 review_id: review.review_id(),
-                choice: ReleaseChoice::KeepAllOff,
+                choice: ReleaseChoice::SwitchBackOn,
                 findings: &findings,
             }
         )
         .unwrap(),
         FinishOutcome::Recorded { .. }
     ));
+    let homes = answering(&["BASAL"], json!({"agents":[claim("BASAL", 1)]}));
+    assert_eq!(
+        held.refresh_restored_homes(&homes, deadline(), None)
+            .unwrap(),
+        HomeWaitRefresh::NotServing
+    );
     drop(held);
+
+    let offline = Script(|op: &str, params: Value| {
+        assert_eq!(op, "agent.where_many");
+        assert_eq!(params, json!({"agentIds":["BASAL"]}));
+        Err(WireError::TimedOut("offline".into()))
+    });
+    let rt = open_with_log(&f);
+    run_page(&rt, &offline, 0, true);
+    rt.config().clock.set(due.as_millisecond());
+    let scheduler = rt.scheduler().unwrap();
+    assert_eq!(
+        scheduler.schedule(local).unwrap().unwrap().next_due,
+        Some(due)
+    );
+    let report = scheduler.tick().unwrap();
+    let started: std::collections::BTreeSet<_> = report
+        .admitted
+        .iter()
+        .map(|fire| (fire.flow_id.as_str(), fire.due))
+        .collect();
+    assert_eq!(
+        started,
+        [(local, due), (verified.as_str(), due)].into(),
+        "tick: {report:?}"
+    );
+    assert_eq!(report.new_runs().len(), 2);
+    drop(scheduler);
+    drop(rt);
 
     let rt = open_with_log(&f);
     let now = stamp(182_000);
     rt.config().clock.set(now.as_millisecond());
-    let scheduler = rt.scheduler().unwrap();
-    let assert_off = || {
+    let assert_off = |rt: &Runtime| {
         for flow in [&reminder, &other_once, &recurring] {
             let record = rt.flow(flow).unwrap().unwrap();
             assert!(!record.enabled);
             assert_eq!(record.disabled_by.as_deref(), Some("operator:restore"));
         }
-        assert!(scheduler.tick().unwrap().new_runs().is_empty());
+        assert!(
+            rt.scheduler()
+                .unwrap()
+                .tick()
+                .unwrap()
+                .new_runs()
+                .is_empty()
+        );
     };
-    assert_off();
+    let mut stale = claim("BASAL", 1);
+    stale["stale"] = json!(true);
+    for reply in [
+        json!({"agents":[away]}),
+        json!({"agents":[stale]}),
+        json!({"agents":[{}]}),
+    ] {
+        run_page(&rt, &answering(&["BASAL"], reply), 0, true);
+    }
+    assert_eq!(waits(&rt), [("BASAL".into(), INPUTS.run_id.into())]);
+    assert_off(&rt);
     let operator = crate::Actor::Operator("operator".into());
     assert!(matches!(
         rt.enable_flow_as(&reminder, &operator),
         Err(crate::InstallError::Store(CoreError::RestoreHomePending))
     ));
-    assert_off();
-    let homes = answering(&["BASAL"], json!({"agents":[claim("BASAL", 1)]}));
+    assert_off(&rt);
     run_page(&rt, &homes, 1, false);
-    assert_off();
+    assert_off(&rt);
+    drop(rt);
+
+    let rt = open_with_log(&f);
+    rt.config().clock.set(now.as_millisecond());
+    run_page(&rt, &Script(no_reads), 0, false);
+    assert_off(&rt);
+    let scheduler = rt.scheduler().unwrap();
 
     for flow in [&reminder, &other_once, &recurring] {
         assert!(rt.enable_flow_as(flow, &operator).unwrap());
@@ -895,10 +1064,14 @@ fn retirement_during_a_positive_read_keeps_the_wait_without_a_wake() {
 
 #[test]
 fn a_positive_read_does_not_change_a_move_that_arrived_during_lookup() {
-    let (_f, rt) = released("refresh-move-race", &["owner"]);
+    let (f, rt) = released("refresh-move-race", &["archiving", "departing", "owner"]);
     let wakes = wakes(&rt);
-    let homes = Script(|op: &str, _: Value| {
+    let homes = Script(|op: &str, params: Value| {
         assert_eq!(op, "agent.where_many");
+        assert_eq!(
+            params,
+            json!({"agentIds":["archiving","departing","owner"]})
+        );
         rt.store()
             .write(|tx| {
                 let staged = agent_move::Staged {
@@ -919,10 +1092,21 @@ fn a_positive_read_does_not_change_a_move_that_arrived_during_lookup() {
                 Ok(())
             })
             .unwrap();
-        Ok(json!({"agents":[claim("owner", 1)]}))
+        let elsewhere = |agent| {
+            json!({
+                "agent_id":agent,"known":true,"stale":false,"status":"held_elsewhere","epoch":1
+            })
+        };
+        Ok(json!({"agents":[elsewhere("archiving"),elsewhere("departing"),claim("owner", 1)]}))
     });
-    run_page(&rt, &homes, 0, false);
-    assert!(waits(&rt).is_empty());
+    run_page(&rt, &homes, 0, true);
+    assert_eq!(
+        waits(&rt),
+        [
+            ("archiving".into(), INPUTS.run_id.into()),
+            ("departing".into(), INPUTS.run_id.into())
+        ]
+    );
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
     rt.store()
         .read(|c| {
@@ -937,6 +1121,28 @@ fn a_positive_read_does_not_change_a_move_that_arrived_during_lookup() {
             Ok(())
         })
         .unwrap();
+
+    rt.store()
+        .write(|tx| {
+            let now = INPUTS.read_at_ms;
+            agent_move::freeze(tx, "departing", "aborted", now)?.unwrap();
+            agent_move::lift(tx, "departing", "aborted", now)?;
+            assert!(super::super::contains(tx, "departing")?);
+
+            agent_move::freeze(tx, "departing", "completed", now)?.unwrap();
+            agent_move::release(tx, "departing", "completed", "other-computer", now)?;
+            assert!(!super::super::contains(tx, "departing")?);
+            assert!(super::super::contains(tx, "archiving")?);
+
+            agent_move::freeze(tx, "archiving", "completed-archive", now)?.unwrap();
+            agent_move::archive(tx, "archiving", "completed-archive", "archive", now)?;
+            assert!(!super::super::contains(tx, "archiving")?);
+            Ok(())
+        })
+        .unwrap();
+    drop(rt);
+    let reopened = open(&f, true);
+    run_page(&reopened, &Script(no_reads), 0, false);
 }
 
 #[test]
