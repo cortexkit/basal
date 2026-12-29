@@ -74,7 +74,8 @@ impl From<standing::ScopeRow> for Candidate {
 pub(super) fn all(conn: &Connection, now: i64) -> Result<Vec<Candidate>> {
     Ok(standing::scope_all(conn, now)?
         .into_iter()
-        // A waiting Catalog pin can still identify retained work, but cannot
+        // Retained Catalog work can keep its route when the package is missing,
+        // revoked, or awaiting local confirmation. It is not approval to
         // publish a head or authorize a new target lease.
         .filter(|row| {
             row.approved

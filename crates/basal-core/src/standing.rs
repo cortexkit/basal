@@ -102,6 +102,13 @@ macro_rules! catalog_waiting {
     };
 }
 
+macro_rules! active_catalog_revoked {
+    () => {
+        "EXISTS(SELECT 1 FROM catalog_installs active WHERE active.package=i.package
+          AND active.installed=1 AND active.revoked_at IS NOT NULL)"
+    };
+}
+
 macro_rules! attached_copy {
     () => {
         "c.intent='on' AND c.detach_generation IS NULL"
@@ -251,7 +258,7 @@ macro_rules! scope_facts {
       AND NOT ", instance_revoked!("pin.version"), "
     UNION ALL
     SELECT r.flow_id,i.version,i.code_hash,r.install_id,c.agent_id,i.manifest,
-         NULL,0,r.current,r.required,NOT ", catalog_waiting!(), ",0,0,'catalog_copy'",
+         NULL,0,r.current,r.required,(", checked_catalog!(), "),0,0,'catalog_copy'",
     copy_rows!("catalog_routes r JOIN flows f USING(flow_id)", "r.version"), "
     WHERE i.revoked_at IS NULL", $flow, "
       AND ", projected!($projection, "r.current", "r.required"), "
@@ -346,35 +353,39 @@ pub(crate) const LOCAL_APPROVAL: &str = concat!(
 // copy's install. Keep held and revoked rows here: the flags explain the state
 // of the route, but do not grant permission to run.
 macro_rules! current_sql {
-    ($held:literal) => { concat!(
+    ($held:literal, $revoked:literal) => { concat!(
     "WITH flow AS (
     SELECT flow_id,package,owner,approved_version FROM flows
     WHERE flow_id=?1 AND removed=0 AND approved_version IS NOT NULL
 ), facts AS (
     SELECT 0 AS priority,'catalog_copy' AS source,f.approved_version AS version,i.code_hash,
         0 AS held,i.revoked_at IS NOT NULL AS revoked,c.serving_install_id AS install_id,
-        ", catalog_waiting!(), " AS waiting",
+        ", catalog_waiting!(), " AS waiting,", active_catalog_revoked!(), " AS active_revoked",
     copy_rows!("flow f", "c.version"),
     " WHERE i.version=f.approved_version AND ", approved_copy!(), "
     UNION ALL SELECT 1,'package',f.approved_version,v.code_hash,a.catalog_held,
-        a.state='revoked' OR ", instance_revoked!("f.approved_version"), ",pin.install_id,0",
+        a.state='revoked' OR ", instance_revoked!("f.approved_version"), ",pin.install_id,0,0",
     package_rows!("flow f", " AND pin.version=f.approved_version"),
     " WHERE a.state IN ('approved','revoked')
     UNION ALL SELECT 2,'catalog_template',f.approved_version,i.code_hash,0,
-        i.revoked_at IS NOT NULL OR ", instance_revoked!("f.approved_version"), ",pin.install_id,", catalog_waiting!(),
+        i.revoked_at IS NOT NULL OR ", instance_revoked!("f.approved_version"), ",pin.install_id,",
+        catalog_waiting!(), ",", active_catalog_revoked!(),
     template_rows!("flow f", " AND pin.version=f.approved_version"),
     " WHERE t.current_version=f.approved_version AND json_type(i.manifest,'$.params')='object'
       AND ", active_catalog!(), "
-     UNION ALL SELECT 3,'own',f.approved_version,i.code_hash,0,i.revoked_at IS NOT NULL,i.install_id,0",
+     UNION ALL SELECT 3,'own',f.approved_version,i.code_hash,0,i.revoked_at IS NOT NULL,i.install_id,0,0",
     own_rows!("flow", " AND i.version=f.approved_version"),
     " WHERE f.package IS NULL AND i.state='approved'
- ) SELECT s.source,s.version,s.code_hash,", $held, ",s.revoked OR ", id_revoked!("s.install_id"), ",s.install_id
+ ) SELECT s.source,s.version,s.code_hash,", $held, ",", $revoked, " OR ", id_revoked!("s.install_id"), ",s.install_id
   FROM facts s ORDER BY s.priority LIMIT 1"
     ) };
 }
 
-pub(crate) const CURRENT: &str = current_sql!("s.held OR s.waiting");
-const STORED_CURRENT: &str = current_sql!("s.held");
+pub(crate) const CURRENT: &str = current_sql!(
+    "s.held OR (s.waiting AND NOT (s.revoked OR s.active_revoked))",
+    "s.revoked OR s.active_revoked"
+);
+const STORED_CURRENT: &str = current_sql!("s.held", "s.revoked");
 
 pub(crate) fn serving_packaged_approval(
     conn: &Connection,
