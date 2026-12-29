@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "execution_home_wait_tests.rs"]
 mod home_wait;
 
+#[path = "schedule_undo_tests.rs"]
+mod schedule_undo;
+
 struct Watermark(EpochLsn);
 impl AdmissionLog for Watermark {
     fn synced_lsn(&self) -> EpochLsn {

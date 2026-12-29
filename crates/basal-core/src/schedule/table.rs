@@ -16,6 +16,7 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::config::SchedulerConfig;
+use super::skips::{self, Windows};
 use super::spec::{CompiledSchedule, ScheduleSpec, validate};
 use super::tick;
 use crate::error::{CoreError, Result};
@@ -57,6 +58,7 @@ impl ScheduleState {
 pub struct ScheduleRow {
     pub flow_id: String,
     pub version: u64,
+    pub(crate) generation: i64,
     pub spec: ScheduleSpec,
     pub state: ScheduleState,
     /// When this version's schedule was created; intervals count from it.
@@ -167,6 +169,12 @@ fn version_sql(version: u64) -> Result<i64> {
     i64::try_from(version).map_err(|_| CoreError::Invalid(format!("version {version} too large")))
 }
 
+fn next_generation(flow_id: &str, prior: i64) -> Result<i64> {
+    prior
+        .checked_add(1)
+        .ok_or_else(|| CoreError::Corrupt(format!("schedule generation overflow for {flow_id}")))
+}
+
 /// The instant a new schedule counts from: the approval, to the whole
 /// second, so interval due times read cleanly in trigger ids.
 fn anchor_at(now: Timestamp) -> Result<Timestamp> {
@@ -180,11 +188,12 @@ fn anchor_at(now: Timestamp) -> Result<Timestamp> {
     Timestamp::from_second(secs).map_err(|e| CoreError::Invalid(format!("anchor {now}: {e}")))
 }
 
-fn due_error(flow_id: &str, e: super::due::DueError) -> CoreError {
+pub(super) fn due_error(flow_id: &str, e: super::due::DueError) -> CoreError {
     CoreError::Corrupt(format!("schedule of {flow_id}: {e}"))
 }
 
-const COLUMNS: &str = "flow_id, version, spec, state, anchor_ms, next_due_ms, last_fired_ms";
+const COLUMNS: &str =
+    "flow_id, version, spec, state, anchor_ms, next_due_ms, last_fired_ms, generation";
 
 fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ScheduleRow>> {
     let flow_id: String = row.get(0)?;
@@ -194,10 +203,12 @@ fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ScheduleRow>> 
     let anchor: i64 = row.get(4)?;
     let next_due: Option<i64> = row.get(5)?;
     let last_fired: Option<i64> = row.get(6)?;
+    let generation = row.get(7)?;
     Ok((|| {
         Ok(ScheduleRow {
             version: u64::try_from(version)
                 .map_err(|_| CoreError::Corrupt(format!("schedule version {version}")))?,
+            generation,
             spec: serde_json::from_str(&spec)
                 .map_err(|e| CoreError::Corrupt(format!("schedule spec of {flow_id}: {e}")))?,
             flow_id,
@@ -371,16 +382,26 @@ fn approve_inner(
                 .map_err(|e| due_error(&flow.flow_id, e))?
                 .map(to_ms)
         };
+        // A flow may have queued fires but no schedule when Undo is applied.
+        // Apply its records before a new schedule can be mistaken for old debt.
+        let prior = tx.query_row(
+            "SELECT COALESCE(MAX(COALESCE(generation, 1)), 0) FROM schedule_fires WHERE flow_id=?1",
+            [&flow.flow_id],
+            |r| r.get(0),
+        )?;
+        let generation = next_generation(&flow.flow_id, prior)?;
+        skips::retire_for_replacement(tx, &flow.flow_id, prior)?;
         tx.execute(
             "INSERT INTO schedules (flow_id, version, spec, state, anchor_ms, next_due_ms, \
-             last_fired_ms, updated_at) VALUES (?1, ?2, ?3, 'active', ?4, ?5, NULL, ?6)",
+             last_fired_ms, updated_at, generation) VALUES (?1, ?2, ?3, 'active', ?4, ?5, NULL, ?6, ?7)",
             params![
                 flow.flow_id,
                 schedule.version,
                 schedule.spec,
                 to_ms(schedule.anchor),
                 next_due,
-                to_ms(now)
+                to_ms(now),
+                generation
             ],
         )?;
         note_start();
@@ -412,6 +433,8 @@ fn approve_inner(
     if old.state == ScheduleState::Active {
         tick::plan_flow(tx, &flow.flow_id, now, config)?;
     }
+    let generation = next_generation(&flow.flow_id, old.generation)?;
+    skips::retire_for_replacement(tx, &flow.flow_id, old.generation)?;
     // The new version counts from its own approval. Its pattern's due times
     // between the old version's last fire and now were never its to fire,
     // so the swap itself creates no missed time.
@@ -419,14 +442,15 @@ fn approve_inner(
     let next_due = schedule.next_due_after(counted_from)?;
     tx.execute(
         "UPDATE schedules SET version = ?2, spec = ?3, anchor_ms = ?4, next_due_ms = ?5, \
-         updated_at = ?6 WHERE flow_id = ?1",
+         updated_at = ?6, generation = ?7 WHERE flow_id = ?1",
         params![
             flow.flow_id,
             schedule.version,
             schedule.spec,
             to_ms(schedule.anchor),
             next_due,
-            to_ms(now)
+            to_ms(now),
+            generation
         ],
     )?;
     Ok(Approval::Replaced {
@@ -462,10 +486,12 @@ pub fn enable(tx: &Transaction, flow_id: &str, now: Timestamp) -> Result<bool> {
     if row.state == ScheduleState::Active {
         return Ok(true);
     }
-    let next_due = row
-        .compiled()?
+    let compiled = row.compiled()?;
+    let next_due = compiled
         .next_due_after(row.anchor, now)
-        .map_err(|e| due_error(flow_id, e))?
+        .map_err(|e| due_error(flow_id, e))?;
+    let next_due = Windows::load(tx, &row)?
+        .first_allowed(&row, &compiled, row.anchor, next_due)?
         .map(to_ms);
     tx.execute(
         "UPDATE schedules SET state = ?2, next_due_ms = ?3, updated_at = ?4 WHERE flow_id = ?1",
@@ -510,16 +536,17 @@ pub(crate) fn resume_reminder(tx: &Transaction, flow_id: &str, now: Timestamp) -
     // queued fire. Only an admission (including a failed run) or its tombstone
     // means this due time was consumed.
     let trigger = tick::fire_trigger_id(at);
-    let consumed: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2)
+    let consumed: bool = skips::suppresses(tx, &row, at)?
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2)
              OR EXISTS(SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?3)",
-        params![
-            flow_id,
-            trigger,
-            crate::admission::trigger_key(flow_id, &trigger)
-        ],
-        |r| r.get(0),
-    )?;
+            params![
+                flow_id,
+                trigger,
+                crate::admission::trigger_key(flow_id, &trigger)
+            ],
+            |r| r.get(0),
+        )?;
     let next_due = (!consumed).then_some(at);
     if next_due != row.next_due {
         tx.execute(
@@ -541,15 +568,25 @@ pub(crate) fn resume_from(tx: &Transaction, flow_id: &str, now: Timestamp) -> Re
     let Some(row) = load(tx, flow_id)? else {
         return Ok(());
     };
-    let anchor = if row.anchor > now {
-        anchor_at(now)?
+    let windows = Windows::load(tx, &row)?;
+    let after = windows.repair_from(now)?;
+    let (anchor, next_due) = if windows.preserves_debt(row.next_due) {
+        (row.anchor, row.next_due)
     } else {
-        row.anchor
+        let anchor = if row.anchor > now && after == now {
+            anchor_at(now)?
+        } else {
+            row.anchor
+        };
+        let compiled = row.compiled()?;
+        let next_due = compiled
+            .next_due_after(anchor, after)
+            .map_err(|e| due_error(flow_id, e))?;
+        (
+            anchor,
+            windows.first_allowed(&row, &compiled, anchor, next_due)?,
+        )
     };
-    let next_due = row
-        .compiled()?
-        .next_due_after(anchor, now)
-        .map_err(|e| due_error(flow_id, e))?;
     tx.execute(
         "UPDATE schedules SET anchor_ms = ?2, next_due_ms = ?3, updated_at = ?4 WHERE flow_id = ?1",
         params![flow_id, to_ms(anchor), next_due.map(to_ms), to_ms(now)],
@@ -647,7 +684,11 @@ fn follow_rules(tx: &Transaction, flow_id: &str, updated_at: i64, now: Timestamp
     // written. Counted from there, a due time that the new rules put before
     // `now` isn't lost: it becomes the next one, and the next tick fires it.
     let written = from_ms(updated_at.min(to_ms(now)), "schedule written")?;
-    let mut next = next_after(written)?;
+    let windows = Windows::load(tx, &row)?;
+    if windows.preserves_debt(row.next_due) {
+        return Ok(false);
+    }
+    let mut next = next_after(windows.repair_from(written)?)?;
     // By the old rules this version may have fired a little early what the new
     // ones put later on the same day.
     if let (Some(fired), Some(again)) = (row.last_fired_due, next)
@@ -657,6 +698,7 @@ fn follow_rules(tx: &Transaction, flow_id: &str, updated_at: i64, now: Timestamp
     {
         next = next_after(again)?;
     }
+    let next = windows.first_allowed(&row, &compiled, row.anchor, next)?;
     if next == row.next_due {
         return Ok(false);
     }
@@ -675,5 +717,6 @@ fn follow_rules(tx: &Transaction, flow_id: &str, updated_at: i64, now: Timestamp
 pub fn remove(tx: &Transaction, flow_id: &str) -> Result<bool> {
     tx.execute("DELETE FROM schedule_fires WHERE flow_id = ?1", [flow_id])?;
     let removed = tx.execute("DELETE FROM schedules WHERE flow_id = ?1", [flow_id])?;
+    skips::retire(tx, flow_id)?;
     Ok(removed > 0)
 }

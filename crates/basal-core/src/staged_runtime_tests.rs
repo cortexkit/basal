@@ -30,6 +30,9 @@ mod readiness;
 #[path = "staged_undo_denial_tests.rs"]
 mod undo_denial;
 
+#[path = "schedule_undo_restart_tests.rs"]
+mod schedule_undo_restart;
+
 #[path = "staged_verification_tests.rs"]
 pub(crate) mod verification_matrix;
 

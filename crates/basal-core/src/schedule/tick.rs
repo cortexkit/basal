@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 
 use super::config::SchedulerConfig;
 use super::due::DueScan;
+use super::skips::{self, Windows};
 use super::spec::{DEFAULT_EACH_CAP, MAX_EACH_CAP, MissedPolicy};
 use super::table::{self, ScheduleState, from_ms, to_ms};
 use crate::admission::{Admission, AdmitContext};
@@ -176,7 +177,8 @@ fn plan_flow_in(
     config: &SchedulerConfig,
     announce_next_due: bool,
 ) -> Result<Option<Planned>> {
-    if crate::restore_at_rest::home_wait::blocks_execution(tx, flow_id)?
+    if (!announce_next_due && crate::agent_move::flow_held(tx, flow_id)?)
+        || crate::restore_at_rest::home_wait::blocks_execution(tx, flow_id)?
         || crate::standing::flow_catalog_wait(tx, flow_id)?
     {
         return Ok(None);
@@ -200,10 +202,12 @@ fn plan_flow_in(
         MissedPolicy::Each { cap } => usize::try_from(cap).unwrap_or(usize::MAX - 1) + 1,
         MissedPolicy::Once | MissedPolicy::Skip => 2,
     };
-    let scan = compiled
-        .scan(first, now, keep, config.count_limit)
-        .map_err(|e| CoreError::Corrupt(format!("schedule of {flow_id}: {e}")))?;
-    let fires = plan_fires(&scan, compiled.missed, now, config)?;
+    let (scan, next_due) =
+        Windows::load(tx, &row)?.scan(&row, &compiled, first, now, keep, config.count_limit)?;
+    let fires = match scan {
+        Some(scan) => plan_fires(&scan, compiled.missed, now, config)?,
+        None => Vec::new(),
+    };
     let at = to_ms(now);
     for fire in &fires {
         // Every fire takes its number from the shared counter. A number that
@@ -212,7 +216,7 @@ fn plan_flow_in(
         let seq = crate::run_admission::next_sequence(tx)?;
         tx.execute(
             "INSERT INTO schedule_fires (flow_id, trigger_id, version, due_ms, payload, \
-             planned_at, seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             planned_at, seq, generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT (flow_id, trigger_id) DO NOTHING",
             params![
                 flow_id,
@@ -222,7 +226,8 @@ fn plan_flow_in(
                 to_ms(fire.due),
                 fire.payload.to_string(),
                 at,
-                seq
+                seq,
+                row.generation
             ],
         )?;
     }
@@ -235,17 +240,17 @@ fn plan_flow_in(
     tx.execute(
         "UPDATE schedules SET next_due_ms = ?2, last_fired_ms = ?3, updated_at = ?4 \
          WHERE flow_id = ?1",
-        params![flow_id, scan.next.map(to_ms), last_fired, at],
+        params![flow_id, next_due.map(to_ms), last_fired, at],
     )?;
     // Version replacement reports its final schedule in the extended event,
     // rather than announcing the old version's intermediate due time.
-    if announce_next_due && scan.next != row.next_due {
+    if announce_next_due && next_due != row.next_due {
         crate::template_events::enqueue_rescheduled(tx, flow_id, at)?;
     }
     Ok(Some(Planned {
         flow_id: flow_id.to_owned(),
         fires,
-        next_due: scan.next,
+        next_due,
     }))
 }
 
@@ -307,6 +312,7 @@ pub struct CoalescedFire {
 pub(crate) enum FireOutcome {
     Admission(AdmittedFire),
     Coalesced(CoalescedFire),
+    Suppressed,
 }
 
 // Look only for the run that fills the cap, using its zero-based offset.
@@ -400,27 +406,33 @@ fn admit_oldest(
     eligible: &str,
     admit: &impl Fn(&str, &str, JsonText) -> Result<Admission>,
 ) -> Result<Option<FireOutcome>> {
+    let suppressed = skips::suppressed_plan_sql("schedule_fires");
     let row = tx
-        .query_row(
-            &format!(
-                "SELECT seq, flow_id, trigger_id, due_ms, payload, version \
-             FROM schedule_fires WHERE {eligible} ORDER BY seq LIMIT 1"
-            ),
-            [blocked],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            },
-        )
+        .prepare_cached(&format!(
+            "SELECT seq, flow_id, trigger_id, due_ms, payload, version, {suppressed}
+         FROM schedule_fires WHERE {eligible} ORDER BY seq LIMIT 1"
+        ))?
+        .query_row([blocked], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                if r.get::<_, bool>(6)? {
+                    None
+                } else {
+                    Some(r.get::<_, String>(4)?)
+                },
+                r.get::<_, i64>(5)?,
+            ))
+        })
         .optional()?;
     let Some((seq, flow_id, trigger_id, due_ms, payload, version)) = row else {
         return Ok(None);
+    };
+    let Some(payload) = payload else {
+        tx.execute("DELETE FROM schedule_fires WHERE seq = ?1", [seq])?;
+        return Ok(Some(FireOutcome::Suppressed));
     };
     let trigger = JsonText::new(payload.clone())
         .map_err(|e| CoreError::Corrupt(format!("planned fire {trigger_id}: {e:?}")))?;

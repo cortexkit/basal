@@ -2465,6 +2465,49 @@ fn reminder_resume_announces_its_date_after_a_manual_pause() {
 }
 
 #[test]
+fn schedule_undo_manual_resume_rings_only_the_reminder_before_placement() {
+    let operator = crate::Actor::Operator("operator".into());
+    for suppressed in [false, true] {
+        let f = runtime();
+        store_wait_reminder(&f);
+        let at = NOW + HOUR;
+        let first = wait_reminder(&f, at);
+        let flow = first["flow_id"].as_str().unwrap();
+        assert!(f.rt.disable_flow(flow, &operator, "manual stop").unwrap());
+        let floor = if suppressed { at } else { at + 1 };
+        f.rt.store()
+            .write(|tx| {
+                crate::schedule::skips::fixture_skip(
+                    tx,
+                    flow,
+                    "undo",
+                    Some(1),
+                    (Some(floor), Some(floor), at + 1),
+                )
+            })
+            .unwrap();
+        let before = lifecycle(&f);
+        f.rt.config().clock.set(at + 1);
+        assert!(f.rt.enable_flow_as(flow, &operator).unwrap());
+        let scheduler = f.rt.scheduler().unwrap();
+        let next = scheduler.schedule(flow).unwrap().unwrap().next_due;
+        assert_eq!(
+            next.map(|due| due.as_millisecond()),
+            (!suppressed).then_some(at)
+        );
+        if suppressed {
+            assert_eq!(lifecycle(&f), before);
+        } else {
+            assert_resume_event(&f, &before, flow, at);
+        }
+        assert_eq!(
+            scheduler.tick().unwrap().new_runs().len(),
+            usize::from(!suppressed)
+        );
+    }
+}
+
+#[test]
 fn reminder_resume_request_announces_the_date_missing_from_the_created_event() {
     use crate::decisions::{Answered, CardState, REENABLE};
     use basal_host::{DecisionAnswer, DecisionPath};
