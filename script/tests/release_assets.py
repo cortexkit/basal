@@ -23,9 +23,9 @@ from script.release import assets
 REVISION = "a" * 40
 VERSION = "0.1.0"
 BINARIES = ("ck-basal", "ck-basal-worker")
-UNIX_TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64")
+MACOS_TARGETS = ("darwin-arm64", "darwin-x64")
 WINDOWS_TARGETS = ("windows-x64", "windows-arm64")
-TARGETS = (*UNIX_TARGETS, *WINDOWS_TARGETS)
+TARGETS = (*MACOS_TARGETS, "linux-x64", "linux-arm64", *WINDOWS_TARGETS)
 CHECKOUT = Path(__file__).resolve().parents[2]
 WORKFLOW = CHECKOUT / ".github/workflows/release.yml"
 APP_PROGRAM = "CortexKit.app/Contents/MacOS/ck-basal"
@@ -109,7 +109,7 @@ class ReleaseAssets(unittest.TestCase):
         assets.pack(argparse.Namespace(source=self.source, directory=self.built, target=target,
                                        binary=binary, notices=self.notices))
 
-    def pack_app(self, change=lambda files: None):
+    def pack_app(self, target, change=lambda files: None):
         """Write the ZIP that commons' macos-module-app step makes, folder entries included.
 
         `change` edits the map from each file's name to its contents and mode.
@@ -125,7 +125,7 @@ class ReleaseAssets(unittest.TestCase):
         }
         change(files)
         self.built.mkdir(parents=True, exist_ok=True)
-        with ZipFile(self.built / "ck-basal-darwin-arm64.zip", "w") as archive:
+        with ZipFile(self.built / f"ck-basal-{target}.zip", "w") as archive:
             for folder in ("", "/Contents", "/Contents/MacOS", "/Contents/Resources", "/Contents/_CodeSignature"):
                 archive.writestr(ZipInfo(f"CortexKit.app{folder}/"), b"")
             for name, (data, mode) in files.items():
@@ -138,9 +138,9 @@ class ReleaseAssets(unittest.TestCase):
                                   version=VERSION, notices=self.notices, macos_app=macos_app)
 
     def build_pair(self, target, worker_revision=REVISION, dirty=False, confinement_ok=False, macos_app=False,
-                   revision=REVISION):
+                   revision=REVISION, manifest_revision=REVISION):
         parent = self.source / "ck-basal"
-        manifest = {"module_id": "basal", "module_version": VERSION, "provenance": {"build_git_sha": REVISION}}
+        manifest = {"module_id": "basal", "module_version": VERSION, "provenance": {"build_git_sha": manifest_revision}}
         parent.write_text(f'''#!/usr/bin/env python3
 import pathlib, sys
 self = pathlib.Path(sys.argv[0])
@@ -171,7 +171,7 @@ else:
         for binary in (parent, worker):
             binary.chmod(0o755)
             if macos_app and binary == parent:
-                self.pack_app()
+                self.pack_app(target)
             else:
                 self.pack(target, binary.name)
 
@@ -346,18 +346,19 @@ exec cat -- "$4"
 [ "$BASAL_WORKER_IDENTIFIER" = ck-basal-worker ]
 "$2" --gate-fixture
 ''')
-        for passes in (False, True):
-            with self.subTest(gate_passes=passes), patch.object(assets, "WORKER_GATE", gate):
-                self.built = self.root / f"built-{passes}"
-                self.build_pair("darwin-arm64", confinement_ok=passes)
-                if passes:
-                    assets.verify_target(self.args("darwin-arm64"))
-                    self.assertEqual(len(list(self.built.glob("*.sha256"))), 2)
-                else:
-                    with self.assertRaises(subprocess.CalledProcessError) as failure:
-                        assets.verify_target(self.args("darwin-arm64"))
-                    self.assertEqual(failure.exception.returncode, 3)
-                    self.assertEqual(list(self.built.glob("*.sha256")), [])
+        for target in MACOS_TARGETS:
+            for passes in (False, True):
+                with self.subTest(target=target, gate_passes=passes), patch.object(assets, "WORKER_GATE", gate):
+                    self.built = self.root / f"built-{target}-{passes}"
+                    self.build_pair(target, confinement_ok=passes)
+                    if passes:
+                        assets.verify_target(self.args(target))
+                        self.assertEqual(len(list(self.built.glob("*.sha256"))), 2)
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError) as failure:
+                            assets.verify_target(self.args(target))
+                        self.assertEqual(failure.exception.returncode, 3)
+                        self.assertEqual(list(self.built.glob("*.sha256")), [])
 
     def accept_worker(self):
         gate = self.root / "sign-worker.sh"
@@ -365,51 +366,60 @@ exec cat -- "$4"
         return patch.object(assets, "WORKER_GATE", gate)
 
     def test_macos_app_is_verified_whole_and_beside_the_worker(self):
-        self.build_pair("darwin-arm64", macos_app=True)
-        with self.accept_worker():
-            assets.verify_target(self.args("darwin-arm64", macos_app=True))
-        for binary in BINARIES:
-            archive = self.built / f"{binary}-darwin-arm64.zip"
-            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-            self.assertEqual(archive.with_suffix(".zip.sha256").read_text(), f"{digest}  {archive.name}\n")
+        for target in MACOS_TARGETS:
+            with self.subTest(target=target), self.accept_worker():
+                self.build_pair(target, macos_app=True)
+                assets.verify_target(self.args(target, macos_app=True))
+                for binary in BINARIES:
+                    archive = self.built / f"{binary}-{target}.zip"
+                    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    self.assertEqual(archive.with_suffix(".zip.sha256").read_text(), f"{digest}  {archive.name}\n")
 
     def test_macos_app_must_report_the_released_commit(self):
-        self.build_pair("darwin-arm64", macos_app=True, revision="b" * 40)
-        with self.accept_worker(), self.assertRaisesRegex(ValueError, "ck-basal-darwin-arm64.zip: unexpected --version"):
-            assets.verify_target(self.args("darwin-arm64", macos_app=True))
-        self.assertEqual(list(self.built.glob("*.sha256")), [])
+        stale = "b" * 40
+        for target in MACOS_TARGETS:
+            for revision, manifest_revision, message in ((stale, REVISION, "unexpected --version"),
+                                                         (REVISION, stale, "--manifest reports")):
+                with self.subTest(target=target, reason=message), self.accept_worker():
+                    self.built = self.root / f"built-{target}-{revision}"
+                    self.build_pair(target, macos_app=True, revision=revision, manifest_revision=manifest_revision)
+                    with self.assertRaisesRegex(ValueError, rf"ck-basal-{target}\.zip: {message}"):
+                        assets.verify_target(self.args(target, macos_app=True))
+                    self.assertEqual(list(self.built.glob("*.sha256")), [])
 
     def test_macos_app_with_wrong_contents_is_refused_before_it_runs(self):
         def put(name, data, mode=0o100644):
             return lambda files: files.update({name: (data, mode)})
 
-        self.build_pair("darwin-arm64", macos_app=True)
-        program = (self.source / "ck-basal").read_bytes()
-        for reason, change in (
-            ("expected exactly the files", lambda files: files.pop(APP_TICKET)),
-            ("expected exactly the files", put("CortexKit.app/Contents/MacOS/other", b"program", 0o100755)),
-            ("expected exactly the files", put("ck-basal", program, 0o100755)),
-            ("MacOS/ck-basal must be a nonempty regular file", put(APP_PROGRAM, b"", 0o100755)),
-            ("CodeResources must be a nonempty regular file", put(APP_TICKET, b"elsewhere", stat.S_IFLNK | 0o755)),
-            ("MacOS/ck-basal must be a regular executable", put(APP_PROGRAM, program)),
-            ("does not match the generated notices", put(APP_NOTICES, b"Stale notices\n")),
-            ("build machine paths found", put(APP_PROGRAM, program + b"# /Users/runner/work/lib.rs\n", 0o100755)),
-        ):
-            with self.subTest(reason=reason), patch.object(assets, "probe") as probe:
-                self.pack_app(change)
-                with self.assertRaisesRegex(ValueError, reason):
-                    assets.verify_target(self.args("darwin-arm64", macos_app=True))
-                probe.assert_not_called()
-                self.assertEqual(list(self.built.glob("*.sha256")), [])
+        for target in MACOS_TARGETS:
+            self.build_pair(target, macos_app=True)
+            program = (self.source / "ck-basal").read_bytes()
+            for reason, change in (
+                ("expected exactly the files", lambda files: files.pop(APP_TICKET)),
+                ("expected exactly the files", put("CortexKit.app/Contents/MacOS/other", b"program", 0o100755)),
+                ("expected exactly the files", put("ck-basal", program, 0o100755)),
+                ("MacOS/ck-basal must be a nonempty regular file", put(APP_PROGRAM, b"", 0o100755)),
+                ("CodeResources must be a nonempty regular file", put(APP_TICKET, b"elsewhere", stat.S_IFLNK | 0o755)),
+                ("MacOS/ck-basal must be a regular executable", put(APP_PROGRAM, program)),
+                ("does not match the generated notices", put(APP_NOTICES, b"Stale notices\n")),
+                ("build machine paths found", put(APP_PROGRAM, program + b"# /Users/runner/work/lib.rs\n", 0o100755)),
+            ):
+                with self.subTest(target=target, reason=reason), patch.object(assets, "probe") as probe:
+                    self.pack_app(target, change)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        assets.verify_target(self.args(target, macos_app=True))
+                    probe.assert_not_called()
+                    self.assertEqual(list(self.built.glob("*.sha256")), [])
 
     def test_the_macos_package_must_have_the_chosen_form(self):
-        for macos_app in (False, True):
-            with self.subTest(macos_app=macos_app), self.accept_worker():
-                self.built = self.root / f"built-{macos_app}"
-                self.build_pair("darwin-arm64", macos_app=macos_app)
-                with self.assertRaisesRegex(ValueError, "ck-basal-darwin-arm64.zip: expected"):
-                    assets.verify_target(self.args("darwin-arm64", macos_app=not macos_app))
-                self.assertEqual(list(self.built.glob("*.sha256")), [])
+        for target in MACOS_TARGETS:
+            for macos_app in (False, True):
+                with self.subTest(target=target, macos_app=macos_app), self.accept_worker():
+                    self.built = self.root / f"built-{target}-{macos_app}"
+                    self.build_pair(target, macos_app=macos_app)
+                    with self.assertRaisesRegex(ValueError, rf"ck-basal-{target}\.zip: expected"):
+                        assets.verify_target(self.args(target, macos_app=not macos_app))
+                    self.assertEqual(list(self.built.glob("*.sha256")), [])
 
     def write_program_bytes(self, contents):
         path = self.source / "program"
@@ -548,8 +558,8 @@ exec cat -- "$4"
         self.assertIn(str(assets.CHECKOUT), str(failure.exception))
         self.assertEqual(list(self.built.glob("*.sha256")), [])
 
-    def make_inventory(self):
-        for target in TARGETS:
+    def make_inventory(self, targets=TARGETS):
+        for target in targets:
             for binary in BINARIES:
                 name = binary + (".exe" if target in WINDOWS_TARGETS else "")
                 path = self.source / name
@@ -574,10 +584,14 @@ exec cat -- "$4"
             self.assemble(self.root / "plain")
             with self.assertRaisesRegex(ValueError, "ck-basal-darwin-arm64.zip: expected exactly the files"):
                 self.assemble(self.root / "plain-refused", macos_app=True)
-            (self.source / "ck-basal").write_text("fixture for the app's ck-basal\n")
-            self.pack_app()
-            archive = self.built / "ck-basal-darwin-arm64.zip"
-            archive.with_suffix(".zip.sha256").write_bytes(assets.checksum(archive))
+            for target in MACOS_TARGETS:
+                (self.source / "ck-basal").write_text(f"fixture for the {target} app's ck-basal\n")
+                self.pack_app(target)
+                archive = self.built / f"ck-basal-{target}.zip"
+                archive.with_suffix(".zip.sha256").write_bytes(assets.checksum(archive))
+                if target == "darwin-arm64":
+                    with self.assertRaisesRegex(ValueError, r"ck-basal-darwin-x64\.zip: expected exactly the files"):
+                        self.assemble(self.root / "mixed-refused", macos_app=True)
             self.assemble(self.root / "app", macos_app=True)
             with self.assertRaisesRegex(ValueError, "ck-basal-darwin-arm64.zip: expected only ck-basal"):
                 self.assemble(self.root / "app-refused")
@@ -585,9 +599,12 @@ exec cat -- "$4"
         self.assertEqual(plain, app)
         self.assertEqual((self.root / "plain/release-manifest.json").read_text(),
                          (self.root / "app/release-manifest.json").read_text())
-        self.assertEqual((self.root / "app/ck-basal-darwin-arm64.zip").read_bytes(), archive.read_bytes())
+        for target in MACOS_TARGETS:
+            for suffix in (".zip", ".zip.sha256"):
+                name = f"ck-basal-{target}{suffix}"
+                self.assertEqual((self.root / "app" / name).read_bytes(), (self.built / name).read_bytes())
 
-    def test_assembly_needs_a_core_floor_and_takes_all_five_targets(self):
+    def test_assembly_needs_a_core_floor_and_takes_all_six_targets(self):
         self.make_inventory()
         release = self.root / "release"
         with patch.dict(os.environ, {"BASAL_REQUIRES_CORE": ""}):
@@ -609,6 +626,16 @@ exec cat -- "$4"
             "release-manifest.json",
         })
 
+    def test_assembly_refuses_an_inventory_without_the_intel_archives_and_sidecars(self):
+        self.make_inventory(target for target in TARGETS if target != "darwin-x64")
+        release = self.root / "release"
+        missing = ["ck-basal-darwin-x64.zip", "ck-basal-darwin-x64.zip.sha256",
+                   "ck-basal-worker-darwin-x64.zip", "ck-basal-worker-darwin-x64.zip.sha256"]
+        with patch.dict(os.environ, {"BASAL_REQUIRES_CORE": "1.2.3"}):
+            with self.assertRaisesRegex(ValueError, re.escape(f"wrong asset inventory: missing {missing}; unexpected []")):
+                self.assemble(release)
+        self.assertFalse(release.exists())
+
     def test_a_tag_publishes_a_finished_folder_only_whole_and_unchanged(self):
         self.make_inventory()
         release = self.root / "release"
@@ -619,6 +646,9 @@ exec cat -- "$4"
             for name, contents, error in (
                 ("ck-basal-linux-x64.zip", b"another build", "checksum does not match the ZIP"),
                 ("ck-basal-linux-x64.zip", None, "wrong asset inventory: missing"),
+                ("ck-basal-darwin-x64.zip", None, r"wrong asset inventory: missing \['ck-basal-darwin-x64\.zip'\]"),
+                ("ck-basal-worker-darwin-x64.zip.sha256", None,
+                 r"wrong asset inventory: missing \['ck-basal-worker-darwin-x64\.zip\.sha256'\]"),
                 ("extra.txt", b"", "unexpected \\['extra.txt'\\]"),
                 ("module-basal.md", b"another page", "differs from"),
                 ("module-basal.md.sha256", b"wrong", "checksum does not match the page"),
@@ -735,6 +765,19 @@ exec cat -- "$4"
                 finally:
                     archive.write_bytes(original)
 
+    def test_assembly_refuses_a_corrupt_intel_archive_even_with_a_matching_checksum(self):
+        self.make_inventory()
+        path = self.built / "ck-basal-worker-darwin-x64.zip"
+        with ZipFile(path, "w") as archive:
+            archive.write(self.source / "ck-basal-worker", "ck-basal-worker")
+            archive.write(self.notices / "ck-basal-worker" / assets.NOTICE_NAME, assets.NOTICE_NAME)
+        # Change the stored worker bytes without updating the ZIP member's checksum.
+        path.write_bytes(path.read_bytes().replace(b"fixture for", b"corrupt for", 1))
+        path.with_suffix(".zip.sha256").write_bytes(assets.checksum(path))
+        with patch.dict(os.environ, {"BASAL_REQUIRES_CORE": "1.2.3"}):
+            with self.assertRaisesRegex(ValueError, r"ck-basal-worker-darwin-x64\.zip: ZIP integrity check failed"):
+                self.assemble(self.root / "release")
+
 
 class ReleaseWorkflowSwitch(unittest.TestCase):
     """Run the workflow's own shell blocks with and without the macOS app."""
@@ -770,7 +813,7 @@ class ReleaseWorkflowSwitch(unittest.TestCase):
             env={**os.environ, "PATH": f"{self.tools}{os.pathsep}{os.environ['PATH']}", "CALLS": str(self.calls),
                  "RUNNER_TEMP": str(self.root), "PYTHONDONTWRITEBYTECODE": "1", **environment})
 
-    def sign(self, macos_app):
+    def sign(self, target, macos_app):
         """Run the signing step with stand-ins for Apple's tools."""
         shutil.rmtree(self.root / "target", ignore_errors=True)
         self.calls.write_text("")
@@ -800,28 +843,29 @@ case "$1" in
 esac
 """)
         return self.run_step(
-            "Sign, package and notarize the plain macOS programs", RELEASE_TARGET="darwin-arm64",
+            "Sign, package and notarize the plain macOS programs", RELEASE_TARGET=target, RELEASE_DIR="target/release",
             RELEASE_NOTICES="target/release-notices", RELEASE_MACOS_APP=macos_app, EXPECTED_KEY="key material",
             APP_STORE_CONNECT_API_KEY="key material", APP_STORE_CONNECT_API_KEY_ID="id",
             APP_STORE_CONNECT_API_ISSUER_ID="issuer")
 
     def test_the_script_signs_the_module_only_when_it_ships_plain(self):
-        for macos_app, programs in (("false", BINARIES), ("true", ("ck-basal-worker",))):
-            with self.subTest(macos_app=macos_app):
-                result = self.sign(macos_app)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual({p.name for p in (self.root / "target/release-assets").iterdir()},
-                                 {f"{binary}-darwin-arm64.zip" for binary in programs})
-                identity = "Developer ID Application: Example (ABCDE12345)"
-                expected = []
-                for binary in programs:
-                    expected += [f"codesign --force --options runtime --timestamp --sign {identity}"
-                                 f" --identifier {binary} target/release/{binary}",
-                                 f"notarize {binary}-darwin-arm64.zip"]
-                self.assertEqual(self.calls.read_text().splitlines(), expected)
+        for target in MACOS_TARGETS:
+            for macos_app, programs in (("false", BINARIES), ("true", ("ck-basal-worker",))):
+                with self.subTest(target=target, macos_app=macos_app):
+                    result = self.sign(target, macos_app)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual({p.name for p in (self.root / "target/release-assets").iterdir()},
+                                     {f"{binary}-{target}.zip" for binary in programs})
+                    identity = "Developer ID Application: Example (ABCDE12345)"
+                    expected = []
+                    for binary in programs:
+                        expected += [f"codesign --force --options runtime --timestamp --sign {identity}"
+                                     f" --identifier {binary} target/release/{binary}",
+                                     f"notarize {binary}-{target}.zip"]
+                    self.assertEqual(self.calls.read_text().splitlines(), expected)
 
     def test_the_key_file_lasts_for_the_app_step_and_is_then_removed_in_every_case(self):
-        self.assertEqual(self.sign("true").returncode, 0)
+        self.assertEqual(self.sign("darwin-arm64", "true").returncode, 0)
         key = self.root / "notary-key.p8"
         self.assertEqual((key.read_text(), stat.S_IMODE(key.stat().st_mode)), ("key material", 0o600))
         removal = "Remove signing credentials"
@@ -848,6 +892,15 @@ esac
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(reason, result.stderr)
 
+    def test_the_signing_script_refuses_targets_outside_the_exact_macos_allowlist(self):
+        script = CHECKOUT / "script/release/macos-sign-notarize.sh"
+        for target in ("linux-x64", "darwin-amd64", "darwin-x64-extra"):
+            with self.subTest(target=target):
+                result = subprocess.run(["bash", str(script), "source", "assets", target, "notices", "ck-basal"],
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"only darwin-arm64 and darwin-x64 can be signed for release, got: {target}", result.stderr)
+
     def test_the_app_steps_run_only_with_the_switch(self):
         for name in ("Sign, package and notarize ck-basal as an app", "Put the app's ZIP beside the worker's",
                      "Check the app in the finished ZIP"):
@@ -862,9 +915,10 @@ esac
     def test_a_tag_builds_nothing_and_a_rehearsal_publishes_nothing(self):
         text = WORKFLOW.read_text()
         jobs = dict(re.findall(r"(?ms)^  (\w+):\n    name: [^\n]*\n(.*?)(?=^  \w+:\n|\Z)", text[text.index("\njobs:"):]))
-        self.assertEqual(list(jobs), ["verify", "build", "assemble", "publish"])
+        self.assertEqual(list(jobs), ["verify", "build", "intel", "assemble", "publish"])
         self.assertIn("    if: github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing\n", jobs["build"])
-        self.assertIn("    needs: [verify, build]\n", jobs["assemble"])
+        self.assertIn("    needs: [verify, build]\n", jobs["intel"])
+        self.assertIn("    needs: [verify, build, intel]\n", jobs["assemble"])
         tag = "github.event_name == 'push' && github.ref_type == 'tag'"
         self.assertIn(f"    if: {tag} || inputs.rehearse_publishing\n    needs: verify\n", jobs["publish"])
         self.assertIn(f"        if: {tag}\n", self.step("Upload to a draft, verify remote bytes, then publish"))
