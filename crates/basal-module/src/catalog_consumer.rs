@@ -1877,4 +1877,4 @@ impl Drop for Worker {
 
 #[cfg(test)]
 #[path = "catalog_consumer_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -1,13 +1,25 @@
 //! Operator requests for the pending review or the last saved answer.
 
 use super::{Caller, OpError, invalid_params, phone_flows};
+use basal_core::restore_at_rest::ReleaseChoice;
 use serde::Deserialize;
+
+mod evidence;
 
 #[derive(Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Choice {
     SwitchBackOn,
     KeepAllOff,
+}
+
+impl From<&Choice> for ReleaseChoice {
+    fn from(choice: &Choice) -> Self {
+        match choice {
+            Choice::SwitchBackOn => Self::SwitchBackOn,
+            Choice::KeepAllOff => Self::KeepAllOff,
+        }
+    }
 }
 
 #[derive(Deserialize, PartialEq, Eq, Debug)]
@@ -30,6 +42,13 @@ pub(crate) enum Request {
 }
 
 impl Request {
+    fn named_run(&self) -> Option<&str> {
+        match self {
+            Self::Status {} => None,
+            Self::Run { run } | Self::Page { run, .. } | Self::Submit { run, .. } => Some(run),
+        }
+    }
+
     /// Decode from the original frame. The generic management decoder stores
     /// params as a JSON value, which loses duplicate keys such as two choices.
     pub(crate) fn parse(
