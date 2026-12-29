@@ -91,6 +91,13 @@ fn flow_install_status_replays_every_vault_sample() {
         let status = status.unwrap();
         assert_eq!(status.state(&connect), connect_state, "{name}");
         assert_eq!(status.state(&grant), grant_state, "{name}");
+        if name == "all-granted" {
+            assert_eq!(
+                status.record_id(&grant),
+                Some("00000000000000000000000002020001")
+            );
+            assert_eq!(status.record_id(&connect), None);
+        }
         assert_eq!(
             status.can_connect(&connect),
             name == "connect-approved-unbound",
