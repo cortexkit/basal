@@ -61,7 +61,7 @@ pub struct PreparedConfirmation<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfirmationWrite {
-    Confirmed,
+    Confirmed { reserved_cards: bool },
     Stale,
 }
 
@@ -241,7 +241,7 @@ impl Runtime {
         prepared: PreparedConfirmation<'_>,
     ) -> Result<ConfirmationWrite> {
         let outcome = self.store().write(|tx| {
-            let Some(marker) = released_marker(tx, prepared.position)? else {
+            let Some(mut marker) = released_marker(tx, prepared.position)? else {
                 return Ok(ConfirmationWrite::Stale);
             };
             let current = progress(tx)?;
@@ -260,15 +260,24 @@ impl Runtime {
             if still_waiting.as_ref() != Some(&prepared.row) || marker.pin_denied(expected) {
                 return Ok(ConfirmationWrite::Stale);
             }
-            marker.release_sequence(current.committed)?;
+            let release_sequence = marker.release_sequence(current.committed)?;
             write_catalog_install(tx, &prepared.entry, prepared.row.generation, InstallWrite::RepairCopy)?;
             tx.execute(
                 "UPDATE catalog_installs SET awaiting_local_check=0 WHERE package=?1 AND version=?2",
                 params![expected.package, expected.version],
             )?;
-            Ok(ConfirmationWrite::Confirmed)
+            let replacement = marker.replacement_since_release(
+                &expected.package, expected.version, prepared.row.generation, release_sequence,
+            );
+            let reserved_cards = crate::packages::catalog_copies::catch_up_after_catalog_check(
+                tx, &expected.package, replacement, self.config().clock.now_ms(), &self.config().schedule,
+            )?;
+            if marker.settle_version(&expected.package, expected.version) {
+                marker.save(tx)?;
+            }
+            Ok(ConfirmationWrite::Confirmed { reserved_cards })
         })?;
-        if outcome == ConfirmationWrite::Confirmed {
+        if matches!(outcome, ConfirmationWrite::Confirmed { .. }) {
             self.shared.signal.bump();
         }
         Ok(outcome)

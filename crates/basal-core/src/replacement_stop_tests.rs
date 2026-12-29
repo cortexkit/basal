@@ -320,6 +320,7 @@ fn a_catalog_stop_survives_first_materialization_and_refresh() {
                         },
                         NOW,
                         &rt.config().schedule,
+                        crate::grant_loss::CopyReconciliation::Ordinary,
                     )
                 })
                 .unwrap();

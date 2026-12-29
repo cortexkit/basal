@@ -14,6 +14,7 @@ use super::{
 };
 use crate::bus_outbox::{CopyState, enqueue_copy_changed};
 use crate::catalog_copy_cards::{CopyApproval, ServingCopy};
+use crate::grant_loss::CopyReconciliation;
 use crate::install::InstallError;
 use crate::{
     CoreError, Runtime, agent_move, agent_retirement as identity, catalog_consumer,
@@ -619,38 +620,61 @@ pub(crate) fn ask_again(
     only_agent: Option<&str>,
     now: i64,
 ) -> crate::Result<()> {
+    ask_again_for(tx, only_agent, None, now).map(drop)
+}
+
+fn ask_again_for(
+    tx: &Transaction<'_>,
+    only_agent: Option<&str>,
+    cleared_package: Option<&str>,
+    now: i64,
+) -> crate::Result<bool> {
     // A copy that serves can only wait for an update, any other copy only for
     // its first use. Turning a copy off, detaching it and moving it away change
     // its intent or `intent_seq`, so their superseded cards don't match here.
     // The row id tells the last attempt even if the clock was put back.
-    // A superseded card has a successor or isn't wanted any more. Only a new
-    // version that was installed during a hold leaves one without a successor.
+    // A superseded card usually has a successor or isn't wanted any more.
+    // A hold or the installation of an unchecked Catalog version can end it
+    // without a successor. In the latter case the install id proves that the
+    // question was reserved on this computer.
     // A refused first use is asked again only for another version, which may not
     // have what it was refused for. If the agent is neither archived nor moving
     // when that version is installed, `replace_first_use` asks at once.
+    let scope = if cleared_package.is_some() {
+        "c.package=?2"
+    } else {
+        "(?1 IS NULL OR c.agent_id=?1)"
+    };
     let copies = tx
         .prepare(
-            "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update',a.version,a.disposition
+            &format!("SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update',a.version,a.disposition
              FROM catalog_copies c
               JOIN checked_catalog_installs i ON i.package=c.package AND i.installed=1 AND i.revoked_at IS NULL
              JOIN catalog_copy_cards a ON a.rowid=(SELECT MAX(n.rowid) FROM catalog_copy_cards n
                  WHERE n.flow_id=c.flow_id AND n.intent_seq=c.intent_seq)
              LEFT JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
                  AND f.removed=0 AND f.approved_version=c.version
-             WHERE (?1 IS NULL OR c.agent_id=?1) AND c.intent='on' AND c.removed_by IS NULL
+              WHERE {scope} AND c.intent='on' AND c.removed_by IS NULL
                AND c.detach_deferred IS NULL AND c.detach_generation IS NULL
-               AND (a.state IN ('withdrawn','stale')
-                    OR (a.state='superseded' AND ?1 IS NOT NULL)
-                    OR (a.state='refused' AND a.version<>i.version AND ?1 IS NOT NULL)
-                    OR (a.state='expired' AND a.had_statements=1))
+                AND (a.rejected_reason IS NOT ?3 OR (
+                     a.disposition IS NOT 'backup_restored'
+                     AND COALESCE(a.disposition,'') NOT GLOB 'backup_restored:*'
+                     AND EXISTS (SELECT 1 FROM local_install_ids l WHERE l.install_id=a.install_id)))
+                AND CASE WHEN ?2 IS NULL THEN
+                     a.state IN ('withdrawn','stale')
+                     OR (a.state='superseded' AND ?1 IS NOT NULL)
+                     OR (a.state='refused' AND a.version<>i.version AND ?1 IS NOT NULL)
+                     OR (a.state='expired' AND a.had_statements=1)
+                    ELSE a.rejected_reason=?3 AND a.state IN ('superseded','stale')
+                    END
                AND CASE WHEN f.flow_id IS NULL THEN a.origin<>'update'
                    ELSE a.origin='update' AND a.version=i.version
                         AND c.update_version=i.version AND c.version<>i.version END
                AND NOT EXISTS (SELECT 1 FROM catalog_installs r WHERE r.package=c.package
                    AND r.version=a.version AND r.revoked_at IS NOT NULL)
-             ORDER BY c.flow_id",
+              ORDER BY c.flow_id"),
         )?
-        .query_map([only_agent], |r| {
+        .query_map(params![only_agent, cleared_package, catalog_copy_cards::SUPERSEDED_FOR_CHECK], |r| {
             Ok((
                 WantedCopy {
                     flow: r.get(0)?,
@@ -664,6 +688,7 @@ pub(crate) fn ask_again(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut reserved = false;
     for (copy, update, attempted_version, disposition) in copies {
         let Some(target) = Installed::read(tx, &copy.package)? else {
             continue;
@@ -673,10 +698,33 @@ pub(crate) fn ask_again(
             && catalog_copy_cards::owns_flow_id(tx, &copy.flow, &copy.package, &copy.agent)?
         {
             let origin = if update { "update" } else { "replacement" };
-            reserve_without_ensure(tx, &copy, &target, origin, now)?;
+            reserved |= reserve_without_ensure(tx, &copy, &target, origin, now)?;
         }
     }
-    Ok(())
+    Ok(reserved)
+}
+
+pub(crate) fn catch_up_after_catalog_check(
+    tx: &Transaction<'_>,
+    package: &str,
+    replacement: bool,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> crate::Result<bool> {
+    let mut reserved = false;
+    if replacement {
+        reserved |= replace_first_use(tx, package, now)?;
+        reserved |= replace_approved_copies_for(
+            tx,
+            package,
+            now,
+            schedule,
+            CopyReconciliation::CatalogConfirmation,
+        )?;
+    }
+    reserved |= ask_again_for(tx, None, Some(package), now)?;
+    agent_move::recheck(tx, None, Some(package), now)?;
+    Ok(reserved)
 }
 
 struct WantedCopy {
@@ -985,6 +1033,16 @@ pub(crate) fn replace_approved_copies(
     now: i64,
     schedule: &SchedulerConfig,
 ) -> crate::Result<bool> {
+    replace_approved_copies_for(tx, package, now, schedule, CopyReconciliation::Ordinary)
+}
+
+fn replace_approved_copies_for(
+    tx: &Transaction<'_>,
+    package: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+    reason: CopyReconciliation,
+) -> crate::Result<bool> {
     let flows = tx
         .prepare(
             "SELECT flow_id FROM catalog_copies WHERE package=?1 AND version IS NOT NULL
@@ -994,7 +1052,7 @@ pub(crate) fn replace_approved_copies(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut reserved = false;
     for flow in flows {
-        reserved |= reconcile_copy_version(tx, &flow, now, schedule)?;
+        reserved |= reconcile_copy_version_for(tx, &flow, now, schedule, reason)?;
     }
     Ok(reserved)
 }
@@ -1006,6 +1064,16 @@ pub(crate) fn reconcile_copy_version(
     flow: &str,
     now: i64,
     schedule: &SchedulerConfig,
+) -> crate::Result<bool> {
+    reconcile_copy_version_for(tx, flow, now, schedule, CopyReconciliation::Ordinary)
+}
+
+fn reconcile_copy_version_for(
+    tx: &Transaction<'_>,
+    flow: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+    reason: CopyReconciliation,
 ) -> crate::Result<bool> {
     let copy = tx
         .query_row(
@@ -1042,7 +1110,15 @@ pub(crate) fn reconcile_copy_version(
             catalog_consumer::catalog_install_approval(tx, &package, target.version, &target.hash)?
     {
         if let Some(prepared) = prepare_update(tx, flow, manifest, now)? {
-            serve_catalog_install(tx, flow, &package, &agent, prepared, now, schedule)?;
+            serve_catalog_install(
+                tx,
+                flow,
+                (&package, &agent),
+                prepared,
+                now,
+                schedule,
+                reason,
+            )?;
         }
         return Ok(false);
     }
@@ -1131,7 +1207,7 @@ pub(crate) fn reconcile_copy_version(
         params![flow, target.hash.as_slice(), version, now],
     )?;
     catalog_copy_cards::arm_copy_schedule(tx, flow, prepared.manifest, now, schedule)?;
-    crate::grant_loss::resume_under_new_approval(tx, flow, now)?;
+    crate::grant_loss::copy_reconciled(tx, flow, now, reason)?;
     enqueue_copy_changed(tx, flow, CopyState::Ensured(target.version), now)?;
     Ok(false)
 }
@@ -1157,11 +1233,11 @@ fn prepare_update(
 fn serve_catalog_install(
     tx: &Transaction<'_>,
     flow: &str,
-    package: &str,
-    agent: &str,
+    (package, agent): (&str, &str),
     prepared: catalog_copy_cards::PreparedCopy,
     now: i64,
     schedule: &SchedulerConfig,
+    reason: CopyReconciliation,
 ) -> crate::Result<()> {
     let serving = tx.query_row(
         "SELECT serving_install_id FROM catalog_copies WHERE flow_id=?1 AND approved_via='catalog_install'",
@@ -1184,6 +1260,7 @@ fn serve_catalog_install(
         prepared,
         now,
         schedule,
+        reason,
     )
 }
 
@@ -1419,7 +1496,15 @@ fn ensure_copy(
                 record_intent(tx, id, package, agent, seq)?;
                 tx.execute("UPDATE catalog_copies SET removed_by=NULL WHERE flow_id=?1 AND removed_by='catalog'", [id])?;
                 if let Some(prepared) = prepared {
-                    serve_catalog_install(tx, id, package, agent, prepared, now, schedule)?;
+                    serve_catalog_install(
+                        tx,
+                        id,
+                        (package, agent),
+                        prepared,
+                        now,
+                        schedule,
+                        CopyReconciliation::Ordinary,
+                    )?;
                     json!({"flow_id":id,"generation":generation,"state":"ensured","version":target.version,
                         "approval":{"kind":"catalog_install"}})
                 } else {

@@ -72,6 +72,8 @@ pub(crate) struct Marker {
     version: u32,
     pub(crate) run_id: String,
     pub(crate) baseline: BTreeMap<String, PackageIdentity>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) settled_versions: BTreeMap<String, u32>,
     pub(crate) preparation_sequence: i64,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub(crate) selection: Option<Selection>,
@@ -120,6 +122,13 @@ impl Marker {
         }) {
             return Err(corrupt("invalid baseline identity"));
         }
+        if self
+            .settled_versions
+            .iter()
+            .any(|(name, version)| name.is_empty() || *version == 0)
+        {
+            return Err(corrupt("invalid settled version"));
+        }
         match &self.selection {
             Some(selection)
                 if selection.sequence <= self.preparation_sequence
@@ -130,6 +139,28 @@ impl Marker {
             Some(selection) => Ok(selection.sequence),
             None => Ok(self.preparation_sequence),
         }
+    }
+
+    pub(crate) fn replacement_since_release(
+        &self,
+        package: &str,
+        version: u32,
+        generation: i64,
+        release_sequence: i64,
+    ) -> bool {
+        generation > release_sequence
+            && self
+                .settled_versions
+                .get(package)
+                .is_some_and(|settled| *settled != version)
+    }
+
+    pub(crate) fn settle_version(&mut self, package: &str, version: u32) -> bool {
+        if self.settled_versions.get(package) == Some(&version) {
+            return false;
+        }
+        self.settled_versions.insert(package.into(), version);
+        true
     }
 
     fn decode(conn: &Connection) -> Result<Option<Self>> {
@@ -259,6 +290,11 @@ impl Marker {
     pub(super) fn save_released(mut self, tx: &Transaction<'_>) -> Result<()> {
         // The last held target can omit packages that are still installed.
         self.baseline = installed(tx)?;
+        self.settled_versions = self
+            .baseline
+            .iter()
+            .map(|(name, identity)| (name.clone(), identity.version))
+            .collect();
         self.save(tx)
     }
 }
@@ -357,6 +393,7 @@ impl Preparation {
             version: VERSION,
             run_id: run_id.to_owned(),
             baseline,
+            settled_versions: BTreeMap::new(),
             preparation_sequence: self.sequence,
             selection: None,
             confirmation: None,

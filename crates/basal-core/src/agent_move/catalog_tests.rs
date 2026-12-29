@@ -2081,6 +2081,48 @@ fn a_moved_catalog_reminder_goes_on_with_the_version_that_is_installed_here() {
     assert_eq!(runs_at(rt, DUE_MS), 1);
 }
 
+#[test]
+fn catch_up_moved_template_never_falls_back_from_unchecked_history() {
+    let (_source, id, staged) = moving_reminder();
+    let destination = clocked();
+    let rt = &destination.rt;
+    install_reminder(rt, 1);
+    install_reminder(rt, 2);
+    let set_wait = |both: bool| {
+        rt.store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE catalog_installs SET awaiting_local_check=(version=1 OR ?1)",
+                    [both],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    set_wait(true);
+    receive(rt, &staged);
+    assert_eq!(settled(rt), HELD);
+    let [moved] = rt.waiting_after_move().unwrap().try_into().unwrap();
+    assert_eq!(moved.due, waiting::Due::Never);
+    assert_eq!(
+        rt.resume_moved_instance(&moved).unwrap().unwrap().code,
+        waiting::NOT_READY
+    );
+    assert_eq!(count(rt, "SELECT count(*) FROM catalog_copy_cards"), 0);
+
+    set_wait(false);
+    rt.recheck_moved_flows(None, Some(REMINDER)).unwrap();
+    assert_eq!(look(rt), [waiting::PACKAGE_MISSING]);
+    assert_eq!(settled(rt), HELD);
+    assert_eq!(rt.waiting_after_move().unwrap()[0].due, waiting::Due::Never);
+    assert_eq!(text(rt, "SELECT flow_id FROM flows"), [id.as_str()]);
+    assert_eq!(
+        count(rt, "SELECT current_version FROM template_instances"),
+        1
+    );
+    assert_eq!(runs_at(rt, DUE_MS), 0);
+}
+
 /// The other computer can still have the released version, which took any
 /// lifetime. The reminder goes on here at once or, if this computer has another
 /// version of its template, after a look.

@@ -14,6 +14,7 @@ use crate::runtime_authorization_regressions::TestRuntime;
 use crate::{RestoreHold, Store};
 
 mod candidates;
+mod catch_up;
 mod explicit_refusals;
 mod finish_local_check;
 mod finish_revocations;

@@ -95,7 +95,9 @@ fn local_confirmation_repairs_waiting_bytes_without_progress_or_copy_work() {
     assert_eq!(snapshot(store, true), before);
     assert_eq!(
         rt.commit_catalog_confirmation(prepared).unwrap(),
-        ConfirmationWrite::Confirmed
+        ConfirmationWrite::Confirmed {
+            reserved_cards: false
+        }
     );
     assert_eq!(rt.catalog_progress().unwrap(), *pos.progress());
     assert_eq!(snapshot(store, false), untouched);
@@ -235,7 +237,9 @@ fn local_confirmation_validates_envelope_and_checks_each_flow_separately() {
         .unwrap();
     assert_eq!(
         rt.commit_catalog_confirmation(prepared).unwrap(),
-        ConfirmationWrite::Confirmed
+        ConfirmationWrite::Confirmed {
+            reserved_cards: false
+        }
     );
     check_flags(
         store,

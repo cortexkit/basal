@@ -1836,7 +1836,21 @@ impl crate::Runtime {
             {
                 return Ok(Ok(waiting.version));
             }
-            catalog_templates::select(conn, template, version, catalog_name)
+            let selected = catalog_templates::select(conn, template, version, catalog_name)?;
+            if let (Some(waiting), Ok(target)) = (waiting, &selected)
+                && waiting.version != *target
+                && catalog_templates::version_status(conn, template, Some(waiting.version))?
+                    .is_some_and(|pin| pin.waiting)
+            {
+                // A move may fall back when its version is missing, but not
+                // when that version is still known here and hasn't been checked.
+                return Ok(Err(Refusal {
+                    code: "version_not_approved",
+                    message: Some(crate::InstallError::CatalogPinNotInstalled.to_string()),
+                    detail: json!({"reason": "not_installed"}),
+                }));
+            }
+            Ok(selected)
         };
         let (version, package, from_catalog, moved_to) = self.store().read(|conn| {
             // A catalog name has no local-package fallback, even if its mapped

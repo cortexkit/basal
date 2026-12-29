@@ -360,7 +360,9 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
                          AND n.state='pending' AND n.send_result='filed'),
                 c.retry_at IS NOT NULL,p.since,
                 COALESCE(c.state='refused' AND c.rejected_reason='backup_restored' AND c.provider IS NULL,0),
-                {} AS copied_pending
+                 {} AS copied_pending,
+                 EXISTS(SELECT 1 FROM catalog_installs i WHERE i.package=f.package
+                    AND i.installed=1 AND i.revoked_at IS NULL AND i.awaiting_local_check=1) AS catalog_wait
          FROM agent_move_pending p JOIN flows f ON f.flow_id=p.flow_id
          LEFT JOIN template_instances t ON t.flow_id=p.flow_id
          LEFT JOIN install_cards c ON c.flow_id=p.flow_id AND c.version=p.version
@@ -411,16 +413,18 @@ pub fn list(conn: &Connection, flows: Option<&str>, now_ms: i64) -> Result<Vec<W
                 .unwrap_or_else(|| Reason::new(if fresh { NOT_CHECKED } else { NOT_READY }, None)),
         };
         let copied: bool = r.get("copied_pending")?;
-        let due = if copied || card.is_some() || held || checking {
-            Due::Never
-        } else if fresh {
-            Due::Now
-        } else if matches!(reason.code.as_str(), PACKAGE_MISSING | OTHER_CODE) {
-            // Installing or approving a package makes its instances due again.
-            Due::Never
-        } else {
-            Due::Later
-        };
+        // A later Catalog confirmation makes the arrival due again.
+        let due =
+            if copied || card.is_some() || held || checking || r.get::<_, bool>("catalog_wait")? {
+                Due::Never
+            } else if fresh {
+                Due::Now
+            } else if matches!(reason.code.as_str(), PACKAGE_MISSING | OTHER_CODE) {
+                // Installing or approving a package makes its instances due again.
+                Due::Never
+            } else {
+                Due::Later
+            };
         waiting.push(Waiting {
             flow_id: r.get(0)?,
             agent: r.get(1)?,
@@ -616,6 +620,7 @@ fn refused(package: &str, refusal: Refusal) -> Option<Reason> {
         // It was approved, ended or removed meanwhile.
         "not_waiting" => return None,
         "other_code" => Reason::new(OTHER_CODE, None),
+        "restore_pending" => Reason::new(NOT_READY, refusal.message),
         "not_found"
         | "package_not_template"
         | "template_moved"

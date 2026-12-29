@@ -105,7 +105,7 @@ fn released() -> TestRuntime {
     f
 }
 
-fn rows_in_store(store: &Store, sql: &str) -> Vec<Vec<SqlValue>> {
+pub(super) fn rows_in_store(store: &Store, sql: &str) -> Vec<Vec<SqlValue>> {
     store.read(|conn| rows(conn, sql)).unwrap()
 }
 

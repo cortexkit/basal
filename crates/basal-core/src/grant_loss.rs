@@ -396,10 +396,62 @@ fn read_losses(
 }
 
 pub(crate) fn clear(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
+    clear_catalog_check_pause(tx, flow_id)?;
     tx.execute("UPDATE flow_grant_losses SET state='cleared',revision=revision+1 WHERE flow_id=?1 AND state IN ('polling','stopped')", [flow_id])?;
     // Deferred calls belong to actors. staged_startable observes the enabled
     // flow and advances grant-absence retry times outside the SQLite lock.
     crate::decisions::close_stale_grants(tx, flow_id, now)?;
+    Ok(())
+}
+
+const CATALOG_CHECK_PAUSE: &str = "catalog.check.pause:";
+
+#[derive(Clone, Copy)]
+pub(crate) enum CopyReconciliation {
+    Ordinary,
+    CatalogConfirmation,
+}
+
+fn clear_catalog_check_pause(tx: &Transaction, flow_id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM meta WHERE key=?1 || ?2",
+        params![CATALOG_CHECK_PAUSE, flow_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn copy_reconciled(
+    tx: &Transaction,
+    flow: &str,
+    now: i64,
+    reason: CopyReconciliation,
+) -> Result<()> {
+    match reason {
+        CopyReconciliation::Ordinary => {
+            clear_catalog_check_pause(tx, flow)?;
+            resume_under_new_approval(tx, flow, now)?;
+        }
+        CopyReconciliation::CatalogConfirmation => {
+            // Confirmation can change the approved version without a new
+            // approval. Keep its old permission pause across a restart or the
+            // end of a move hold, but only for this exact replacement.
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key,value)
+                 SELECT ?2 || f.flow_id, f.approved_version || ':' || COALESCE((
+                    SELECT MAX(h.seq) FROM catalog_copy_history h WHERE h.flow_id=f.flow_id),0)
+                    || ':' || c.serving_install_id
+                 FROM flows f JOIN catalog_copies c USING(flow_id)
+                 WHERE f.flow_id=?1 AND f.state='disabled'
+                   AND f.disabled_by IN (?3,?4) AND f.disabled_reason='grant_lost'",
+                params![
+                    flow,
+                    CATALOG_CHECK_PAUSE,
+                    install::BASAL_ACTOR,
+                    install::CORE_ACTOR
+                ],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -460,6 +512,11 @@ fn stopped_for_a_replaced_version(
                    WHERE a.flow_id=l.flow_id AND a.agent_id=?4))
                AND NOT EXISTS(SELECT 1 FROM flow_grant_losses o WHERE o.flow_id=l.flow_id
                    AND (o.state='stopped' OR o.state='polling' AND o.version=f.approved_version))
+                AND NOT EXISTS(SELECT 1 FROM meta m JOIN catalog_copies c ON c.flow_id=f.flow_id
+                    WHERE m.key=?5 || f.flow_id
+                    AND m.value=f.approved_version || ':' || COALESCE((
+                       SELECT MAX(h.seq) FROM catalog_copy_history h WHERE h.flow_id=f.flow_id),0)
+                       || ':' || c.serving_install_id)
              ORDER BY l.flow_id",
             crate::agent_move::not_held("l.flow_id")
         ))?
@@ -468,7 +525,8 @@ fn stopped_for_a_replaced_version(
                 install::BASAL_ACTOR,
                 install::CORE_ACTOR,
                 only_flow,
-                only_agent
+                only_agent,
+                CATALOG_CHECK_PAUSE,
             ],
             |r| r.get(0),
         )?
