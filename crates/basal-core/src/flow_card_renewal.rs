@@ -69,8 +69,8 @@ pub(crate) fn is_renewal(conn: &Connection, flow: &str, version: u32) -> Result<
     exists(conn, RENEWAL, flow, version)
 }
 
-/// Whether the open card may still be prepared and sent. A card that an install
-/// asked for always may.
+/// All filings wait for confirmation of a restored owner's location. Automatic
+/// renewals also need a version that is still wanted and not held for a move.
 pub(crate) fn may_go_out(conn: &Connection, flow: &str, version: u32) -> Result<bool> {
     Ok(!home_wait::blocks_approval(conn, flow, version)?
         && (!is_renewal(conn, flow, version)?
