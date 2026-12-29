@@ -2,17 +2,17 @@ use basal_host::consent::{InstallAnswer, InstallChoice};
 
 use super::*;
 
-fn enable(module: &Module, caller: &Caller) -> OpResult {
+pub(super) fn enable(module: &Module, caller: &Caller) -> OpResult {
     module.handle(caller, "flow.enable", json!({"flow_id":FLOW}))
 }
 
-fn overview(module: &Module, params: Value) -> Value {
+pub(super) fn overview(module: &Module, params: Value) -> Value {
     module
         .handle(&Caller::OperatorApp, "flow.overview", params)
         .unwrap()
 }
 
-fn details(module: &Module) -> Value {
+pub(super) fn details(module: &Module) -> Value {
     module
         .handle(
             &Caller::OperatorApp,
@@ -28,23 +28,34 @@ fn saved_row(module: &Module, cause: Option<&str>, actions: &[&str]) {
         details(module),
     ];
     for row in rows {
-        assert_eq!(row["flow_id"], FLOW);
-        assert_eq!(row["title"], "Saved report");
-        assert_eq!(row["version"], 1);
-        assert_eq!(row["state"], "disabled");
-        assert_eq!(
-            row["disabled"],
-            json!({"by":"owner","reason":"pause for the report"})
+        assert_saved_row(
+            &row,
+            cause,
+            actions,
+            &json!({"by":"owner","reason":"pause for the report"}),
         );
-        assert_eq!(row["allowed_actions"], json!(actions));
-        assert_eq!(row["causes"][0]["code"].as_str(), cause);
-        for absent in ["approval", "projected", "update_pending"] {
-            assert!(row.get(absent).is_none(), "{row}");
-        }
     }
 }
 
-fn answer(rt: &basal_core::Runtime, request: &Value, id: &str, choice: InstallChoice) {
+pub(super) fn assert_saved_row(
+    row: &Value,
+    cause: Option<&str>,
+    actions: &[&str],
+    disabled: &Value,
+) {
+    assert_eq!(row["flow_id"], FLOW);
+    assert_eq!(row["title"], "Saved report");
+    assert_eq!(row["version"], 1);
+    assert_eq!(row["state"], "disabled");
+    assert_eq!(&row["disabled"], disabled);
+    assert_eq!(row["allowed_actions"], json!(actions));
+    assert_eq!(row["causes"][0]["code"].as_str(), cause);
+    for absent in ["approval", "projected", "update_pending"] {
+        assert!(row.get(absent).is_none(), "{row}");
+    }
+}
+
+pub(super) fn answer(rt: &basal_core::Runtime, request: &Value, id: &str, choice: InstallChoice) {
     let binding = &request["binding"];
     let answer = InstallAnswer {
         kind: InstallKind::Flow,

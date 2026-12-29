@@ -1,0 +1,87 @@
+{
+  "details": {
+    "allowed_actions": [
+      "resume",
+      "uninstall"
+    ],
+    "audience": null,
+    "causes": [
+      {
+        "code": "key_not_granted",
+        "group": "permission"
+      }
+    ],
+    "disabled": {
+      "by": "owner",
+      "reason": "pause for the report"
+    },
+    "flow_id": "saved-report",
+    "install_decline_reason": "keys_deadline_elapsed",
+    "installs": [
+      {
+        "approval": {
+          "kind": "card"
+        },
+        "code_hash": "7ac6ad1833d30c25dcd6a6eadaf2560ff9a2f8395fec7a870d53fb6e1d22f1f9",
+        "decided_at_ms": 2000000,
+        "reason": "keys_deadline_elapsed",
+        "requested_at_ms": 1000000,
+        "requested_by": "ALF",
+        "state": "declined",
+        "version": 1
+      }
+    ],
+    "last_run": null,
+    "owner": "ALF",
+    "purpose": "Produce a saved report.",
+    "runs": [],
+    "state": "disabled",
+    "title": "Saved report",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  },
+  "overview": {
+    "allowed_actions": [
+      "resume",
+      "uninstall"
+    ],
+    "audience": null,
+    "causes": [
+      {
+        "code": "key_not_granted",
+        "group": "permission"
+      }
+    ],
+    "disabled": {
+      "by": "owner",
+      "reason": "pause for the report"
+    },
+    "flow_id": "saved-report",
+    "install_decline_reason": "keys_deadline_elapsed",
+    "last_run": null,
+    "owner": "ALF",
+    "purpose": "Produce a saved report.",
+    "state": "disabled",
+    "title": "Saved report",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  }
+}

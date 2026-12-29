@@ -1,0 +1,113 @@
+{
+  "details": {
+    "allowed_actions": [
+      "uninstall"
+    ],
+    "audience": null,
+    "causes": [
+      {
+        "code": "waiting_for_card",
+        "group": "wait"
+      }
+    ],
+    "disabled": {
+      "by": "owner",
+      "reason": "pause for the report"
+    },
+    "flow_id": "saved-report",
+    "installs": [
+      {
+        "approval": {
+          "kind": "card"
+        },
+        "code_hash": "0364dc0f579faf8d844bca4a90ea845ef67a4bc1febc11d1496ccddcace65687",
+        "requested_at_ms": 1000000,
+        "requested_by": "ALF",
+        "state": "pending",
+        "version": 1
+      }
+    ],
+    "last_run": null,
+    "owner": "ALF",
+    "purpose": "Produce a saved report.",
+    "runs": [],
+    "state": "disabled",
+    "title": "Saved report",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  },
+  "enable": {
+    "error": {
+      "code": "waiting_for_card",
+      "detail": {
+        "card_filed": true,
+        "causes": [
+          {
+            "code": "waiting_for_card",
+            "group": "wait"
+          }
+        ],
+        "elicitation_id": "example-card"
+      },
+      "message": "The automation is still paused. Open Approvals to review it."
+    }
+  },
+  "enable_repeat": {
+    "error": {
+      "code": "waiting_for_card",
+      "detail": {
+        "card_filed": true,
+        "causes": [
+          {
+            "code": "waiting_for_card",
+            "group": "wait"
+          }
+        ],
+        "elicitation_id": "example-card"
+      },
+      "message": "The automation is still paused. Open Approvals to review it."
+    }
+  },
+  "overview": {
+    "allowed_actions": [
+      "uninstall"
+    ],
+    "audience": null,
+    "causes": [
+      {
+        "code": "waiting_for_card",
+        "group": "wait"
+      }
+    ],
+    "disabled": {
+      "by": "owner",
+      "reason": "pause for the report"
+    },
+    "flow_id": "saved-report",
+    "last_run": null,
+    "owner": "ALF",
+    "purpose": "Produce a saved report.",
+    "state": "disabled",
+    "title": "Saved report",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  }
+}

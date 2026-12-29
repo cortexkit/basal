@@ -1,0 +1,86 @@
+{
+  "details": {
+    "allowed_actions": [
+      "resume",
+      "uninstall"
+    ],
+    "audience": null,
+    "disabled": {
+      "by": "owner",
+      "reason": "pause for the report"
+    },
+    "flow_id": "saved-report",
+    "installs": [
+      {
+        "approval": {
+          "kind": "card"
+        },
+        "code_hash": "0364dc0f579faf8d844bca4a90ea845ef67a4bc1febc11d1496ccddcace65687",
+        "requested_at_ms": 1000000,
+        "requested_by": "ALF",
+        "state": "pending",
+        "version": 1
+      }
+    ],
+    "last_run": null,
+    "owner": "ALF",
+    "purpose": "Produce a saved report.",
+    "runs": [],
+    "state": "disabled",
+    "title": "Saved report",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  },
+  "enable": {
+    "error": {
+      "code": "approval_delivery_unknown",
+      "detail": {
+        "causes": [
+          {
+            "code": "waiting_for_card",
+            "group": "wait",
+            "started": "unknown"
+          }
+        ]
+      },
+      "message": "The automation is still paused. Check Approvals before trying again."
+    }
+  },
+  "overview": {
+    "allowed_actions": [
+      "resume",
+      "uninstall"
+    ],
+    "audience": null,
+    "disabled": {
+      "by": "owner",
+      "reason": "pause for the report"
+    },
+    "flow_id": "saved-report",
+    "last_run": null,
+    "owner": "ALF",
+    "purpose": "Produce a saved report.",
+    "state": "disabled",
+    "title": "Saved report",
+    "trigger": "on plexus pull_request_review",
+    "version": 1,
+    "when": {
+      "events": [
+        {
+          "module": "plexus",
+          "name": "pull_request_review"
+        }
+      ],
+      "repeats": true
+    }
+  }
+}
