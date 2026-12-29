@@ -164,8 +164,8 @@ async fn first_exchange_binds_v2_proofs_and_returns_all_original_layouts() {
             )
             .await
             .unwrap();
-            let PrivateUndoOutcome::Pending(binding) = outcome else {
-                panic!("a started replacement must leave a pending binding");
+            let PrivateUndoOutcome::Ready(binding) = outcome else {
+                panic!("a completed started Undo must return the ready binding");
             };
             let (op, temporary) = observed.remove(0);
             assert_eq!(op, Operation::SyncFile);
@@ -181,15 +181,20 @@ async fn first_exchange_binds_v2_proofs_and_returns_all_original_layouts() {
                     .into_iter()
                     .map(|(op, site)| (op, site.path(&run, &stage))),
             );
+            expected.extend([
+                (Operation::SyncParent, run.undo.join(UNDONE)),
+                (Operation::Rename, ready.clone()),
+                (Operation::SyncParent, ready.clone()),
+            ]);
             assert_eq!(observed, expected);
 
-            let pending_bytes = fs::read(&pending).unwrap();
-            let handoff_digest = format!("{:x}", Sha256::digest(&pending_bytes));
+            let ready_bytes = fs::read(&ready).unwrap();
+            let handoff_digest = format!("{:x}", Sha256::digest(&ready_bytes));
             assert_eq!(
                 serde_json::to_value(binding.handoff_digest).unwrap(),
                 handoff_digest
             );
-            let (record, _) = HandoffRecord::read(pending_bytes.as_slice()).unwrap();
+            let (record, _) = HandoffRecord::read(ready_bytes.as_slice()).unwrap();
             assert!(binding.exchange_id == *record.exchange_id());
             record.check_original(&expected_original).unwrap();
             check_original(lock, OriginalLocation::Destination, record.original()).unwrap();
@@ -215,7 +220,7 @@ async fn first_exchange_binds_v2_proofs_and_returns_all_original_layouts() {
                     "undoing_sha256": format!("{:x}", Sha256::digest(&undoing_bytes))
                 })
             );
-            assert!(!ready.exists());
+            assert!(!pending.exists());
             assert!(!run.undo.join(ORIGINAL).exists());
             assert_eq!(optional_tree(&run.data), original_tree);
             assert_eq!(snapshot(&run.undo.join(TAKEN_BACK)), replacement);
@@ -275,7 +280,7 @@ async fn installed_capture_accepts_a_prior_wal_only_edit() {
         &mut disk::unobserved,
     )
     .await;
-    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Pending(_)));
+    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Ready(_)));
     assert_eq!(snapshot(&run.undo.join(TAKEN_BACK)), replacement);
     assert!(!run.data.exists());
 }
@@ -362,7 +367,7 @@ async fn production_undo_refuses_the_v2_proof_even_without_the_sibling() {
     PlacementOrigin::Moved.cut(&run, false).await;
     let (call, reply) = undo_reply(&run);
     let held = hold_undo(&call, &reply).await;
-    let pending = held.restore_lock().pending_path().unwrap();
+    let ready = held.restore_lock().ready_path().unwrap();
     let result = undo_private(
         &held,
         &call,
@@ -372,12 +377,13 @@ async fn production_undo_refuses_the_v2_proof_even_without_the_sibling() {
         &mut disk::unobserved,
     )
     .await;
-    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Pending(_)));
+    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Ready(_)));
     drop(held);
 
-    for remove_pending in [false, true] {
-        if remove_pending {
-            fs::remove_file(&pending).unwrap();
+    for remove_ready in [false, true] {
+        if remove_ready {
+            fs::remove_file(&ready).unwrap();
+            assert_no_siblings(&run);
         }
         let before = snapshot(run.root.path());
         assert_refusal(

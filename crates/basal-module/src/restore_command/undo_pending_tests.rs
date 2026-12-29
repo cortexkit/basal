@@ -48,7 +48,7 @@ fn intent() -> IntentDigest {
 fn publish<'lock>(
     captured: CapturedOutgoing<'lock>,
     observer: &mut impl disk::Observe,
-) -> io::Result<PendingHandoff<'lock>> {
+) -> io::Result<OpenedHandoff<'lock>> {
     let step = binding(captured.lock(), intent());
     publish_pending(captured, step, window(), Original::Absent {}, observer)
 }

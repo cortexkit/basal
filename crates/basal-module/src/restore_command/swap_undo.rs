@@ -13,6 +13,8 @@ use super::super::undo_handoff::{
     Original, StepBinding,
 };
 #[cfg(test)]
+use super::undo_pending::Sibling;
+#[cfg(test)]
 use basal_core::restore_at_rest::undo::CapturedUndoEffects;
 #[cfg(test)]
 use rusqlite::Connection;
@@ -80,21 +82,22 @@ pub(super) enum ReplacementStart {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum PrivateUndoOutcome {
     NoHandoff(UndoOutcome),
-    Pending(PendingBinding),
+    Ready(HandoffBinding),
+    AlreadyConsumed,
 }
 
 #[cfg(test)]
 #[derive(Eq, PartialEq)]
-pub(super) struct PendingBinding {
-    pub(super) exchange_id: ExchangeId,
-    pub(super) handoff_digest: HandoffDigest,
+pub(crate) struct HandoffBinding {
+    pub(crate) exchange_id: ExchangeId,
+    pub(crate) handoff_digest: HandoffDigest,
 }
 
 #[cfg(test)]
-impl std::fmt::Debug for PendingBinding {
+impl std::fmt::Debug for HandoffBinding {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("PendingBinding")
+            .debug_struct("HandoffBinding")
             .finish_non_exhaustive()
     }
 }
@@ -116,10 +119,8 @@ pub(super) async fn undo_private(
     observer: &mut impl disk::Observe,
 ) -> Result<PrivateUndoOutcome, RestoreError> {
     let started = matches!(start, ReplacementStart::Started);
-    if locked
-        .restore_lock()
-        .handoff_present()
-        .map_err(|_| swap_unknown())?
+    if let Some(sibling) =
+        undo_pending::sibling(locked.restore_lock()).map_err(|_| swap_unknown())?
     {
         if !started {
             return Err(swap_unknown());
@@ -128,23 +129,42 @@ pub(super) async fn undo_private(
             .recheck_with(call, read)
             .await
             .map_err(|_| swap_unknown())?;
-        return UndoExchange::read(locked, call)?
-            .ok_or_else(swap_unknown)?
-            .retry_handoff(observer)
-            .map(PrivateUndoOutcome::Pending);
+        return match sibling {
+            Sibling::Pending => {
+                let exchange = UndoExchange::read(locked, call)?.ok_or_else(swap_unknown)?;
+                if !exchange.entries.undone {
+                    exchange.retry_handoff(observer)?;
+                }
+                promote_handoff(locked, call, observer).map(PrivateUndoOutcome::Ready)
+            }
+            Sibling::Ready => completed_handoff(locked, call, Sibling::Ready, observer)
+                .map(PrivateUndoOutcome::Ready),
+        };
     }
     let Some(exchange) = UndoExchange::read(locked, call)? else {
         return Ok(PrivateUndoOutcome::NoHandoff(UndoOutcome::Nothing));
     };
-    if !exchange.entries.undoing && started {
-        let origin = exchange
-            .entries
-            .starting_at(&exchange.intent, exchange.data)?;
-        if origin.takes_replacement() {
-            return exchange
-                .finish_first_handoff(origin, handoff, call, read, observer)
-                .await
-                .map(PrivateUndoOutcome::Pending);
+    if started {
+        if exchange.entries.undone
+            && let Ok(done) = decode::<BoundUndone>(&read_proof(&exchange.undo.join(UNDONE))?)
+        {
+            // A completed command receipt is not authorization to open the store.
+            exchange.check_completed(done.handoff_sha256)?;
+            exchange.recheck(call, read).await?;
+            require_no_sibling(locked)?;
+            disk::sync_parent(&exchange.undo.join(UNDONE), observer).map_err(|_| swap_failed())?;
+            return Ok(PrivateUndoOutcome::AlreadyConsumed);
+        }
+        if !exchange.entries.undoing {
+            let origin = exchange
+                .entries
+                .starting_at(&exchange.intent, exchange.data)?;
+            if origin.takes_replacement() {
+                exchange
+                    .finish_first_handoff(origin, handoff, call, read, observer)
+                    .await?;
+                return promote_handoff(locked, call, observer).map(PrivateUndoOutcome::Ready);
+            }
         }
     }
     let undo = V1Undo::read(exchange)?;
@@ -156,6 +176,51 @@ pub(super) async fn undo_private(
     undo.finish(call, read, observer)
         .await
         .map(PrivateUndoOutcome::NoHandoff)
+}
+
+/// Verify the completed exchange from disk and promote it while still holding the restore lock.
+#[cfg(test)]
+pub(crate) fn promote_handoff(
+    locked: &LockedStep,
+    call: &Call,
+    observer: &mut impl disk::Observe,
+) -> Result<HandoffBinding, RestoreError> {
+    completed_handoff(locked, call, Sibling::Pending, observer)
+}
+
+#[cfg(test)]
+fn completed_handoff(
+    locked: &LockedStep,
+    call: &Call,
+    sibling: Sibling,
+    observer: &mut impl disk::Observe,
+) -> Result<HandoffBinding, RestoreError> {
+    let lock = locked.restore_lock();
+    let exchange = UndoExchange::read(locked, call)?.ok_or_else(swap_unknown)?;
+    let opened = undo_pending::reopen(
+        lock,
+        sibling,
+        locked.checked_step().run_id(),
+        IntentDigest::of_bytes(&exchange.intent_bytes),
+    )
+    .map_err(layout_error)?;
+    let progress = exchange.check_completed(opened.digest())?;
+    exchange.check_bound_original(&progress, opened.record())?;
+    match sibling {
+        Sibling::Pending => {
+            // The Undone rename may be visible even when its parent sync did not run.
+            disk::sync_parent(&exchange.undo.join(UNDONE), observer).map_err(|_| swap_failed())?;
+            opened.check_current().map_err(layout_error)?;
+            let pending = lock.pending_path().map_err(layout_error)?;
+            let ready = lock.ready_path().map_err(layout_error)?;
+            disk::publish(&pending, &ready, observer).map_err(|_| swap_failed())?;
+        }
+        Sibling::Ready => opened.resync(observer).map_err(layout_error)?,
+    }
+    Ok(HandoffBinding {
+        exchange_id: opened.record().exchange_id().clone(),
+        handoff_digest: opened.digest(),
+    })
 }
 
 struct UndoExchange<'a> {
@@ -271,7 +336,7 @@ impl UndoExchange<'_> {
         call: &Call,
         read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
         observer: &mut impl disk::Observe,
-    ) -> Result<PendingBinding, RestoreError> {
+    ) -> Result<(), RestoreError> {
         let progress = self.check_layout(origin)?;
         let lock = self.locked.restore_lock();
         let original = bind_original(
@@ -303,10 +368,7 @@ impl UndoExchange<'_> {
         self.finish_handoff(progress, &receipt, &receipt_bytes, &pending, observer)
     }
 
-    fn retry_handoff(
-        &self,
-        observer: &mut impl disk::Observe,
-    ) -> Result<PendingBinding, RestoreError> {
+    fn retry_handoff(&self, observer: &mut impl disk::Observe) -> Result<(), RestoreError> {
         let lock = self.locked.restore_lock();
         let intent = IntentDigest::of_bytes(&self.intent_bytes);
         let pending =
@@ -327,17 +389,25 @@ impl UndoExchange<'_> {
         let progress = self.check_layout(receipt.origin)?;
         let record = pending.record();
         self.check_bound_original(&progress, record)?;
-        if self.entries.undone {
-            receipt.completion(&receipt_bytes).verify(self.undo)?;
-            disk::sync_parent(&self.undo.join(UNDONE), observer).map_err(|_| swap_failed())?;
-            return Ok(pending_binding(&pending));
-        }
-
         if progress.take {
             self.check_outgoing(record)?;
         }
         pending.resync(observer).map_err(layout_error)?;
         self.finish_handoff(progress, &receipt, &receipt_bytes, &pending, observer)
+    }
+
+    fn check_completed(&self, digest: HandoffDigest) -> Result<Progress, RestoreError> {
+        if !self.entries.undoing || !self.entries.undone {
+            return Err(swap_unknown());
+        }
+        let intent = IntentDigest::of_bytes(&self.intent_bytes);
+        let (receipt, bytes) = BoundUndoing::read(self.undo, intent, digest)?;
+        receipt.completion(&bytes).verify(self.undo)?;
+        // With Undone present, progress checks the Undo tree but not the destination.
+        // An already-consumed repeat must not inspect whatever is now at the destination.
+        receipt
+            .origin
+            .progress(&self.intent, self.entries, self.data)
     }
 
     fn check_bound_original(
@@ -370,9 +440,9 @@ impl UndoExchange<'_> {
         progress: Progress,
         receipt: &BoundUndoing,
         receipt_bytes: &[u8],
-        pending: &undo_pending::PendingHandoff<'_>,
+        pending: &undo_pending::OpenedHandoff<'_>,
         observer: &mut impl disk::Observe,
-    ) -> Result<PendingBinding, RestoreError> {
+    ) -> Result<(), RestoreError> {
         let done = receipt.completion(receipt_bytes);
         let done_bytes = record_bytes(&done).map_err(|_| swap_failed())?;
         if !self.entries.undoing {
@@ -394,16 +464,7 @@ impl UndoExchange<'_> {
             pending.record().original(),
         )
         .map_err(layout_error)?;
-        publish_proof(self.undo, UNDONE, &done_bytes, observer)?;
-        Ok(pending_binding(pending))
-    }
-}
-
-#[cfg(test)]
-fn pending_binding(pending: &undo_pending::PendingHandoff<'_>) -> PendingBinding {
-    PendingBinding {
-        exchange_id: pending.record().exchange_id().clone(),
-        handoff_digest: pending.digest(),
+        publish_proof(self.undo, UNDONE, &done_bytes, observer)
     }
 }
 
