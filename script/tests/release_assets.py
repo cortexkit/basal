@@ -100,6 +100,12 @@ class ReleaseAssets(unittest.TestCase):
         self.source.mkdir()
         self.built = self.root / "built"
         self.notices = self.root / "notices"
+        # These Mac programs are executable scripts, not Mach-O binaries.
+        linkage = patch.object(assets, "macos_linkage", return_value=(
+            "program:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+            "\t/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0)\n"))
+        self.linkage = linkage.start()
+        self.addCleanup(linkage.stop)
         for binary in BINARIES:
             path = self.notices / binary / assets.NOTICE_NAME
             path.parent.mkdir(parents=True)
@@ -338,6 +344,20 @@ exec cat -- "$4"
                         assets.verify_target(self.args(target))
                     probe.assert_not_called()
                     self.assertEqual(list(self.built.glob("*.sha256")), [])
+
+    def test_macos_requires_system_libraries_before_starting_either_program(self):
+        for target in MACOS_TARGETS:
+            self.build_pair(target, macos_app=True)
+            for blocked in BINARIES:
+                for bad in ("", "program:\n", "program:\n\t/usr/local/opt/openssl/lib/libssl.dylib\n",
+                            "program:\n\t/opt/homebrew/lib/libssl.dylib\n", "program:\n\t@rpath/libssl.dylib\n"):
+                    with self.subTest(target=target, binary=blocked, linkage=bad), patch.object(assets, "probe") as probe:
+                        self.linkage.side_effect = lambda path: (
+                            bad if path.name == blocked.replace("ck-", "ckdev-") else self.linkage.return_value)
+                        with self.assertRaisesRegex(ValueError, rf"{blocked}-{target}\.zip: .*macOS library"):
+                            assets.verify_target(self.args(target, macos_app=True))
+                        probe.assert_not_called()
+                        self.assertEqual(list(self.built.glob("*.sha256")), [])
 
     def test_macos_worker_gate_must_accept_the_extracted_worker(self):
         gate = self.root / "sign-worker.sh"

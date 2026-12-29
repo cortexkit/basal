@@ -10,11 +10,11 @@ The [Release workflow](../.github/workflows/release.yml) uses [`script/release-b
 
 Each release also includes one copy of `module-basal.md` and the Automations cause list, `causes-basal.json`, with a `.sha256` file for each. These are separate downloads, not files inside the program ZIPs or install targets in the release manifest. `ck-basal --causes` prints the exact bytes of `causes-basal.json` from that build, without a running daemon.
 
-The five targets are built and verified on native runners: `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64` and `windows-arm64`. There is no Intel Mac release.
+The release targets are `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64` and `windows-arm64`. Each pair of signed Mac packages is built on Apple silicon. An Intel Mac starts the programs from the `darwin-x64` ZIPs and checks the confined worker before those packages can enter the release. All other targets build and run on their own architecture.
 
 The Linux release binaries support glibc 2.28 or newer, and need a kernel with Landlock (5.13 or newer, see [docs/sandbox.md](sandbox.md#linux)). The release builds target that version and check the glibc requirements of both binaries before packaging.
 
-On macOS, both programs use Developer ID signing with the hardened runtime and no entitlements, and Apple notarizes both packages. The workflow runs the worker's confinement gate on the signed bytes extracted from its ZIP. `ck-basal-worker-darwin-arm64.zip` always holds the plain program, with the signing identifier `ck-basal-worker`, and its notices. `ck-basal-darwin-arm64.zip` has one of two forms, chosen by `BASAL_MACOS_APP` in the workflow:
+On macOS, both programs use Developer ID signing with the hardened runtime and no entitlements, and Apple notarizes both packages. The workflow runs the worker's confinement gate on the signed bytes extracted from its ZIP. On both architectures the worker ZIP always holds the plain program, with the signing identifier `ck-basal-worker`, and its notices. The `ck-basal` ZIP has one of two forms, chosen by `BASAL_MACOS_APP` in the workflow:
 
 - **Plain** (`false`): `ck-basal`, with the signing identifier `ck-basal`, and `THIRD-PARTY-NOTICES.md`.
 - **App** (`true`): only `CortexKit.app`, so that macOS shows the name CortexKit and a reason in its permission windows. The program is `CortexKit.app/Contents/MacOS/ck-basal`, the notices are in `CortexKit.app/Contents/Resources/`, and Apple's notarization ticket is in the app. The signing identifier is `io.cortexkit.projects`. The signature covers the whole app, so the program runs only from inside it: copy the app, never the program alone. The [shared app step](https://github.com/cortexkit/commons/tree/master/.github/actions/macos-module-app) makes the app and checks the finished ZIP.
@@ -28,7 +28,7 @@ A version is built once. To release one:
 3. **Rehearse (optional):** start the workflow on the same commit with `rehearse_publishing`. It does what a tag does and stops before it publishes.
 4. **Publish:** push the tag `v<version>` on the same commit. It builds nothing. It takes the packages of that run, verifies the ZIPs and checksums, and checks the module page, cause list and manifest against the commit before publishing.
 
-A tag publishes only when the push CI run for its commit passed the production worker suites on Linux (both architectures) and macOS, and all six native Windows jobs (two suites on each of `windows-latest`, `windows-2022` and `windows-11-arm`). `BASAL_REQUIRES_CORE` names the oldest public core version that the release works with.
+A tag publishes only when the push CI run for its commit passed the production worker suites on both architectures of Linux and macOS, and all six native Windows jobs (two suites on each of `windows-latest`, `windows-2022` and `windows-11-arm`). `BASAL_REQUIRES_CORE` names the oldest public core version that the release works with.
 
 ## Staging
 

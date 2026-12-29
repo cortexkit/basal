@@ -104,6 +104,8 @@ jobs:
             os: ubuntu-24.04-arm
           - platform: macos
             os: macos-latest
+          - platform: macos-intel
+            os: macos-15-intel
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -117,6 +119,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
+      - name: Require native Intel Mac tests
+        if: matrix.platform == 'macos-intel'
+        run: |
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
+          rustc -vV | grep -Fx 'host: x86_64-apple-darwin'
       - &install-nats
         name: Install pinned nats-server v2.15.0
         uses: ./.github/actions/install-nats-server
