@@ -135,10 +135,45 @@ pub(crate) fn record_unproven_removal(
     removal: &Removal<'_>,
     source: CopiedSource,
 ) -> Result<()> {
-    if !copied::contains(tx, removal, source)? {
-        insert(tx, binding, None, removal, "unclassified")?;
-    }
-    Ok(())
+    let disposition = if copied::contains(tx, removal, source)? {
+        "denial_only"
+    } else {
+        "unclassified"
+    };
+    insert(tx, binding, None, removal, disposition)
+}
+
+/// A flow or version removal also removes its saved copied identities.
+/// Reapproving a restored version gives it a new ID, so the current install
+/// and card rows may no longer name the copies.
+pub(crate) fn record_copied_removals(
+    tx: &Transaction<'_>,
+    binding: &Binding,
+    flow: &str,
+    target: Option<(u32, CopiedSource)>,
+) -> Result<()> {
+    copied::for_removal(tx, flow, target, |install_id, version, catalog| {
+        let version = self::version(version)?;
+        let scope = if target.is_some() {
+            RemovalScope::OneVersion { version }
+        } else {
+            RemovalScope::AllVersions {}
+        };
+        insert(
+            tx,
+            binding,
+            None,
+            &Removal {
+                flow,
+                install_id,
+                version,
+                scope,
+                catalog,
+                retirement: catalog,
+            },
+            "denial_only",
+        )
+    })
 }
 
 /// A checked waiting job. The digest is also the token rechecked after the remote call.
