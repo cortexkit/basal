@@ -101,8 +101,7 @@ fn replace(rt: &Runtime, version: u32, generation: &str) -> i64 {
     before.committed + 1
 }
 
-// Confirm the package before updating it so the replacement waits only for
-// proof that the Fonso that owns the automation lives on this computer.
+// Package identity and the location of the owning agent are independent.
 fn confirm_package(rt: &Runtime, version: u32) {
     use crate::catalog_consumer::{confirmation::ConfirmationWrite, held::GenerationEvidence};
 
@@ -111,7 +110,8 @@ fn confirm_package(rt: &Runtime, version: u32) {
     let entry = root(version);
     let reply = json!({
         "generation":42,"ready":[],"locked":[{"name":ITEM,"incarnation":entry.incarnation}],
-        "active":{"generation_id":"backup","state":"active","consumers":["basal"],
+        "active":{"generation_id":position.progress().committed_id.as_deref().unwrap_or("backup"),
+            "state":"active","consumers":["basal"],
             "closure":[{"name":ITEM,"version":entry.catalog_semver,"kind":"flow",
                 "root":true,"incarnation":entry.incarnation,"archive_sha256":ARCHIVE,
                 "manifest_sha256":"verified-by-transport"}]}
@@ -131,7 +131,9 @@ fn confirm_package(rt: &Runtime, version: u32) {
     let prepared = rt.prepare_catalog_confirmation(candidate, entry).unwrap();
     assert_eq!(
         rt.commit_catalog_confirmation(prepared).unwrap(),
-        ConfirmationWrite::Confirmed
+        ConfirmationWrite::Confirmed {
+            reserved_cards: false
+        }
     );
     assert_eq!(rt.catalog_progress().unwrap(), *position.progress());
 }
@@ -162,6 +164,42 @@ fn count(rt: &Runtime, sql: &str) -> i64 {
     rt.store()
         .read(|conn| Ok(conn.query_row(sql, [], |row| row.get(0))?))
         .unwrap()
+}
+
+#[test]
+fn a_deferred_update_waits_for_both_checks_in_either_order() {
+    for package_first in [true, false] {
+        let (_f, rt) = fixture("both-catalog-and-home", 1, false);
+        let here = || {
+            run_page(
+                &rt,
+                &answering(&[WAITING], json!({"agents":[claim(WAITING, 1)]})),
+                1,
+                false,
+            );
+        };
+        replace(&rt, 2, "replacement");
+        let changes =
+            "SELECT count(*) FROM outbox WHERE flow_id='a-waiting' AND kind='flow_copy_changed.v1'";
+        assert_eq!(serving(&rt, WAITING), off(1));
+        if package_first {
+            confirm_package(&rt, 2);
+        } else {
+            here();
+        }
+        assert_eq!(serving(&rt, WAITING), off(1));
+        assert_eq!(count(&rt, changes), 0);
+        if package_first {
+            here();
+        } else {
+            confirm_package(&rt, 2);
+        }
+        assert_eq!(serving(&rt, WAITING), off(2));
+        // The Catalog installation covers this update without an approval card.
+        assert_eq!(count(&rt, changes), 1);
+        assert_eq!(count(&rt, "SELECT count(*) FROM catalog_copy_history"), 0);
+        assert_eq!(count(&rt, "SELECT count(*) FROM catalog_copy_cards"), 0);
+    }
 }
 
 #[test]

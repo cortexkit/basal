@@ -29,7 +29,7 @@ fn ensure(
     )
 }
 
-fn unbounded(name: &str, version: u32) -> Root {
+pub(super) fn unbounded(name: &str, version: u32) -> Root {
     let mut root = root(name, version);
     let mut manifest: Value = serde_json::from_str(&root.manifest).unwrap();
     manifest.as_object_mut().unwrap().remove("audience");
@@ -38,7 +38,7 @@ fn unbounded(name: &str, version: u32) -> Root {
     root
 }
 
-fn release(f: TestRuntime, replacement: Option<Vec<Root>>) -> TestRuntime {
+pub(super) fn release(f: TestRuntime, replacement: Option<Vec<Root>>) -> TestRuntime {
     let summary = prepare(f.rt.store(), INPUTS).unwrap();
     let f = f.reopen_serving();
     if let Some(roots) = replacement {
@@ -81,7 +81,7 @@ fn check_installed(store: &Store) {
     );
 }
 
-fn confirm_owner(store: &Store) {
+pub(super) fn confirm_owner(store: &Store) {
     store
         .write(|tx| {
             assert!(home_wait::contains(tx, AGENT)?);
@@ -242,7 +242,7 @@ fn open_updates(store: &Store) -> Vec<(String, u32)> {
 }
 
 // Set up the reply binding; the decisions themselves take the real answer path.
-fn filed(rt: &Runtime, card: &str, choice: InstallChoice) -> InstallAnswer {
+pub(super) fn filed(rt: &Runtime, card: &str, choice: InstallChoice) -> InstallAnswer {
     rt.store().write(|tx| {
         let (subject, version, code_hash, attempt) = tx.query_row(
             "UPDATE catalog_copy_cards SET provider=?2,request_id=?1,binding='{}',send_result='filed'
@@ -257,7 +257,7 @@ fn filed(rt: &Runtime, card: &str, choice: InstallChoice) -> InstallAnswer {
     }).unwrap()
 }
 
-fn answer(rt: &Runtime, answer: &InstallAnswer) {
+pub(super) fn answer(rt: &Runtime, answer: &InstallAnswer) {
     assert!(
         rt.answer_install_on(&basal_host::DecisionPath::Consent(PROVIDER.into()), answer)
             .unwrap()

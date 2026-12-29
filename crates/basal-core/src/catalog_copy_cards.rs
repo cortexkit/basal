@@ -8,6 +8,7 @@ use crate::bus_outbox::{CopyState, enqueue_copy_changed};
 use crate::cards::{self, CardRecord, CardState, Filing, FilingAttempt};
 use crate::catalog_consumer::StoredGrants;
 use crate::grant_growth::Growth;
+use crate::grant_loss::CopyReconciliation;
 use crate::restore_at_rest::home_wait;
 use crate::{CoreError, Result, Runtime, agent_retirement as identity, catalog_use};
 
@@ -919,6 +920,7 @@ fn materialize(
         prepared,
         now,
         config,
+        CopyReconciliation::Ordinary,
     )?;
     tx.execute("INSERT INTO catalog_copy_history (flow_id,seq,version,code_hash,via,card_id,install_id,from_version,
          requested_by,requested_at,decided_at,state) VALUES (?1,(SELECT COALESCE(MAX(seq),0)+1 FROM catalog_copy_history WHERE flow_id=?1),
@@ -989,6 +991,7 @@ pub(crate) fn serve(
     prepared: PreparedCopy,
     now: i64,
     config: &crate::schedule::SchedulerConfig,
+    reconciliation: CopyReconciliation,
 ) -> Result<()> {
     let PreparedCopy {
         manifest,
@@ -1035,7 +1038,7 @@ pub(crate) fn serve(
     if !was_live {
         crate::events::refuse_waiting(tx, copy.flow)?;
     }
-    if replaced {
+    if replaced && matches!(reconciliation, CopyReconciliation::Ordinary) {
         // A move back can bring no copy of a package that ran here before. The
         // stop that the move gave the flow ends now that the copy is approved.
         crate::agent_move::lift_replaced(tx, copy.flow, now)?;
@@ -1056,7 +1059,7 @@ pub(crate) fn serve(
     }
     crate::attribution::flow_approved(tx, copy.flow, false, now)?;
     arm_copy_schedule(tx, copy.flow, manifest, now, config)?;
-    crate::grant_loss::resume_under_new_approval(tx, copy.flow, now)?;
+    crate::grant_loss::copy_reconciled(tx, copy.flow, now, reconciliation)?;
     if !was_live {
         catalog_use::append(
             tx,

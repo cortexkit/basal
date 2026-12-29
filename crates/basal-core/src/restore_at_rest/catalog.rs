@@ -72,6 +72,8 @@ pub(crate) struct Marker {
     version: u32,
     pub(crate) run_id: String,
     pub(crate) baseline: BTreeMap<String, PackageIdentity>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) settled_versions: BTreeMap<String, u32>,
     pub(crate) preparation_sequence: i64,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub(crate) selection: Option<Selection>,
@@ -121,6 +123,13 @@ impl Marker {
         {
             return Err(corrupt("marker does not match the released Catalog"));
         }
+        if marker
+            .settled_versions
+            .iter()
+            .any(|(name, version)| name.is_empty() || *version == 0)
+        {
+            return Err(corrupt("invalid settled version"));
+        }
         // A later denial prevents use now, but does not invalidate the
         // historical record of which version was installed at release.
         marker.validate_selection()?;
@@ -147,6 +156,29 @@ impl Marker {
                 .and_then(|selection| selection.packages.get(package))
                 .or_else(|| self.baseline.get(package))
                 .is_some_and(|at_release| at_release.version != version)
+    }
+
+    /// A package can change twice while its owner's location is unresolved.
+    /// Check the last settled version here, not the owner's release baseline.
+    pub(crate) fn replacement_since_settlement(
+        &self,
+        package: &str,
+        version: u32,
+        generation: i64,
+    ) -> bool {
+        generation > self.release_sequence()
+            && self
+                .settled_versions
+                .get(package)
+                .is_some_and(|settled| *settled != version)
+    }
+
+    pub(crate) fn settle_version(&mut self, package: &str, version: u32) -> bool {
+        if self.settled_versions.get(package) == Some(&version) {
+            return false;
+        }
+        self.settled_versions.insert(package.into(), version);
+        true
     }
 
     fn decode(conn: &Connection) -> Result<Option<Self>> {
@@ -286,6 +318,11 @@ impl Marker {
     pub(super) fn save_released(mut self, tx: &Transaction<'_>) -> Result<()> {
         // The last held target can omit packages that are still installed.
         self.baseline = installed(tx)?;
+        self.settled_versions = self
+            .baseline
+            .iter()
+            .map(|(name, identity)| (name.clone(), identity.version))
+            .collect();
         self.save(tx)
     }
 }
@@ -384,6 +421,7 @@ impl Preparation {
             version: VERSION,
             run_id: run_id.to_owned(),
             baseline,
+            settled_versions: BTreeMap::new(),
             preparation_sequence: self.sequence,
             selection: None,
             confirmation: None,

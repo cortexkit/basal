@@ -755,7 +755,7 @@ impl Runtime {
     ) -> Result<Commit, Error> {
         let mut revoked_runs = Vec::new();
         let result = self.store().write(|tx| {
-            let released_marker = Marker::load_released(tx)?;
+            let mut released_marker = Marker::load_released(tx)?;
             let progress = progress(tx)?;
             // A read started before another local commit must not replace it,
             // even if the stale ready id has never been committed before.
@@ -810,6 +810,7 @@ impl Runtime {
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
             let now = self.config().clock.now_ms();
             let mut reserved_cards = false;
+            let mut settled_changed = false;
             let mut kind_changes = Vec::new();
             for (entry, stored) in roots.iter().zip(existing) {
                 let root = &entry.root;
@@ -874,6 +875,17 @@ impl Runtime {
                 }
                 // Instances that moved here may wait for exactly this version.
                 crate::agent_move::recheck(tx, None, Some(&root.package), now)?;
+                // A revoked version is not a successful replacement. Keep the
+                // last usable version as the basis for the next comparison.
+                if let Some(marker) = released_marker.as_mut()
+                    && crate::catalog_templates::version_status(tx, &root.package, None)?
+                        .is_some_and(|row| row.version == root.version && !row.revoked)
+                {
+                    settled_changed |= marker.settle_version(&root.package, root.version);
+                }
+            }
+            if let Some(marker) = released_marker.filter(|_| settled_changed) {
+                marker.save(tx)?;
             }
             // With no flows in either the new or previous install set, nothing
             // needs an acknowledgement. Still advance the local sequence so an
@@ -939,6 +951,8 @@ impl Runtime {
             }
             let now = self.config().clock.now_ms();
             let mut detached = false;
+            let mut released_marker = Marker::load_released(tx)?;
+            let mut settled_changed = false;
             for package in &omitted {
                 if tx.execute(
                     "UPDATE catalog_installs SET installed=0 WHERE package=?1 AND installed=1",
@@ -946,6 +960,9 @@ impl Runtime {
                 )? == 0
                 {
                     continue;
+                }
+                if let Some(marker) = released_marker.as_mut() {
+                    settled_changed |= marker.settled_versions.remove(package).is_some();
                 }
                 packages::catalog_copies::detach_package(
                     tx,
@@ -963,6 +980,9 @@ impl Runtime {
                     now,
                 )?);
                 detached = true;
+            }
+            if let Some(marker) = released_marker.filter(|_| settled_changed) {
+                marker.save(tx)?;
             }
             Ok(Some(detached))
         })?;

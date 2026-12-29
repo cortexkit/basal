@@ -92,6 +92,7 @@ fn released() -> TestRuntime {
     // The released baseline contains the retained install, not the original
     // backup baseline or the withdrawn package.
     marker["baseline"] = marker["selection"]["packages"].clone();
+    marker["settled_versions"] = json!({"example--control":1});
     assert_eq!(
         finish(store, INPUTS.run_id, FinishDecision::NoReview).unwrap(),
         FinishOutcome::Recorded { receipt: None }
@@ -105,7 +106,7 @@ fn released() -> TestRuntime {
     f
 }
 
-fn rows_in_store(store: &Store, sql: &str) -> Vec<Vec<SqlValue>> {
+pub(super) fn rows_in_store(store: &Store, sql: &str) -> Vec<Vec<SqlValue>> {
     store.read(|conn| rows(conn, sql)).unwrap()
 }
 
@@ -114,7 +115,7 @@ fn released_denials_revoke_inserted_and_reused_pins() {
     let f = released();
     let rt = &f.rt;
     let store = rt.store();
-    let marker = marker_text(store);
+    let mut marker: Value = serde_json::from_str(&marker_text(store)).unwrap();
     let matching_rows = || {
         rows_in_store(
             store,
@@ -170,11 +171,19 @@ fn released_denials_revoke_inserted_and_reused_pins() {
             })
         ));
     }
+    assert_eq!(
+        serde_json::from_str::<Value>(&marker_text(store)).unwrap(),
+        marker
+    );
     let sequence = commit(rt, "ordinary-later", vec![root("insert", 2)]);
     let served = ensure("example--insert", sequence).unwrap();
     assert_eq!(served["state"], "ensured");
     assert_eq!(served["version"], 2);
-    assert_eq!(marker_text(store), marker);
+    marker["settled_versions"]["example--insert"] = json!(2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&marker_text(store)).unwrap(),
+        marker
+    );
 }
 
 #[test]
