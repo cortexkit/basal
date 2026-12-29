@@ -2130,8 +2130,7 @@ fn recurring_schedule_queues_one_run_behind_a_started_run() {
     assert_eq!(report.coalesced.len(), 1);
 }
 
-#[test]
-fn event_body_retry_deadline_and_engine_timers_read_registry_records() {
+fn waiting_for_event_body() -> (Fixture, crate::events::Notice, String, &'static str) {
     use sha2::{Digest, Sha256};
     let f = Fixture::new(false);
     f.catalog.set_op(
@@ -2157,30 +2156,40 @@ fn event_body_retry_deadline_and_engine_timers_read_registry_records() {
     );
     f.install("events",1,json!({"trigger":{"events":[{"module":"test","name":"tick","version":1}]},"ops":[{"module":"test","op":"events_get"}]}));
     let body = "{\"changed\":true}";
-    let mut notice = crate::events::Notice {
+    let notice = crate::events::Notice {
         subject: "ck.account.event.test.tick.v1".into(),
         event_key: format!("{:064x}", 1),
         digest: format!("{:x}", Sha256::digest(body.as_bytes())),
         headers: Default::default(),
         published_at_ms: f.clock.now_ms(),
     };
-    let refusal = || HostOutcome {
-        settlement: Settlement::Rejected,
-        value: JsonText::new(
-            "{\"error\":{\"code\":\"flow_audience_unavailable\",\"retryable\":true}}",
-        )
-        .unwrap(),
-        usage: None,
-    };
-    assert_eq!(f.rt.admit_events(&[notice.clone()]).unwrap().admitted, 1);
+    let admission = f.rt.admit_events(std::slice::from_ref(&notice)).unwrap();
+    assert_eq!(admission.admitted, 1);
     let id = f.rt.startable().unwrap()[0].0.clone();
-    f.host.replies.lock().unwrap().push_back(refusal());
+    f.host.replies.lock().unwrap().push_back(event_refusal());
     assert_eq!(
         f.rt.activate(&id, &mut ScriptedWorker::new(vec![]))
             .unwrap(),
         ActivationEnd::Requeued
     );
     assert!(f.rt.startable().unwrap().is_empty());
+    (f, notice, id, body)
+}
+
+fn event_refusal() -> HostOutcome {
+    HostOutcome {
+        settlement: Settlement::Rejected,
+        value: JsonText::new(
+            "{\"error\":{\"code\":\"flow_audience_unavailable\",\"retryable\":true}}",
+        )
+        .unwrap(),
+        usage: None,
+    }
+}
+
+#[test]
+fn event_body_retry_deadline_and_engine_timers_read_registry_records() {
+    let (f, mut notice, id, body) = waiting_for_event_body();
     *f.rt.shared.retention_next.lock().unwrap() = Some(f.clock.now_ms() + 100_000);
     let retry = f.clock.now_ms() + 10;
     assert_eq!(f.rt.next_wake_at(None).unwrap(), Some(retry));
@@ -2215,7 +2224,7 @@ fn event_body_retry_deadline_and_engine_timers_read_registry_records() {
     notice.published_at_ms = f.clock.now_ms();
     assert_eq!(f.rt.admit_events(&[notice]).unwrap().admitted, 1);
     let id = f.rt.startable().unwrap()[0].0.clone();
-    f.host.replies.lock().unwrap().push_back(refusal());
+    f.host.replies.lock().unwrap().push_back(event_refusal());
     assert_eq!(
         f.rt.activate(&id, &mut ScriptedWorker::new(vec![]))
             .unwrap(),
