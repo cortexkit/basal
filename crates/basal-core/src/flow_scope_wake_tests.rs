@@ -364,7 +364,7 @@ fn every_table_the_candidates_read_rings_or_is_left_out_on_purpose() {
         .chain(["meta"])
         // Undo records denials with the service stopped, before the first
         // publication reads them. They never change under a running publisher.
-        .chain(["undo_denials"])
+        .chain(["undo_denials", "undo_denied_runs"])
         .chain(delays_an_end_only)
         .map(str::to_owned)
         .collect();

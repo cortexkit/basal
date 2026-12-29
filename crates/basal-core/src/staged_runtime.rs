@@ -1826,11 +1826,11 @@ impl Runtime {
     ) -> ActivationEnd {
         let idle = std::cell::Cell::new(0);
         let result = (|| {
-            let live = self
-                .store()
-                .read(|c| sql::live(c, &lease.run_id))?
-                .ok_or_else(|| lease.lost())?;
-            if self.store().read(|c| Ok(is_run_denied(c, &live.run_id)?))? {
+            let (live, denied) = self.store().read(|c| {
+                let live = sql::live(c, &lease.run_id)?.ok_or_else(|| lease.lost())?;
+                Ok((live, is_run_denied(c, &lease.run_id)?))
+            })?;
+            if denied {
                 worker.kill();
                 return self.cancel_staged_revoked(
                     live,

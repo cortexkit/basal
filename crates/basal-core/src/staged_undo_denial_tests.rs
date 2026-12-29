@@ -149,6 +149,38 @@ fn saved_refusal(flow: &str, id: &str) -> String {
 }
 
 #[test]
+fn undo_denial_closes_event_retries_before_and_after_the_deadline() {
+    for expired in [false, true] {
+        let (f, _, old, _) = waiting_for_event_body();
+        let sent = f.host.sent.lock().unwrap().len();
+        assert_eq!(sent, 1);
+        f.rt.store()
+            .write(|tx| {
+                let install: String = tx.query_row(
+                    "SELECT install_id FROM installs WHERE flow_id='events' AND version=1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                fixture_denial(tx, "events", &install, 1, false)?;
+                tx.execute(
+                    "UPDATE installs SET install_id='new-id' WHERE flow_id='events'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        if expired {
+            f.clock.advance(600_001);
+        }
+        let f = f.restart();
+        assert_eq!(f.rt.run(&old).unwrap().state, RunState::Cancelled);
+        assert_eq!(f.host.sent.lock().unwrap().len(), sent);
+        let new = f.admit("events", "successor");
+        assert_eq!(f.rt.startable().unwrap(), [(new, "events".into())]);
+    }
+}
+
+#[test]
 fn undo_denial_recovery_closes_blocked_runs_and_preserves_unknown_effects() {
     let f = Fixture::new(false);
     flow_with_identity(&f, json!({}));
