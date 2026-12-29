@@ -45,7 +45,7 @@ mod routes;
 #[path = "standing_parity_tests.rs"]
 pub(super) mod standing_parity_tests;
 #[path = "flow_scope_wake_tests.rs"]
-mod wake;
+pub(super) mod wake;
 
 struct Published {
     full: bool,

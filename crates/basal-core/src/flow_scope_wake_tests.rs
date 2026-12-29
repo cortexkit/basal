@@ -111,6 +111,26 @@ fn published(sent: &[Published]) -> Vec<&str> {
         .collect()
 }
 
+pub(crate) fn assert_home_confirmation_publishes(
+    rt: &Runtime,
+    flow: &str,
+    unresolved: impl FnOnce(),
+    confirmed: impl FnOnce(),
+) {
+    let daemon = ScopeDaemon::new(rt);
+    let running = Running::start(rt, &daemon);
+    let now = rt.config().clock.now_ms();
+    assert!(rt.store().read(|c| source::all(c, now)).unwrap().is_empty());
+
+    let (passes, sent) = running.after(unresolved);
+    assert_eq!(passes, 0);
+    assert!(sent.is_empty());
+
+    let (passes, sent) = running.after(confirmed);
+    assert_eq!(passes, 1, "confirmation must wake the sleeping publisher");
+    assert_eq!(published(&sent), [flow]);
+}
+
 fn ended(sent: &[Published]) -> usize {
     sent.iter().map(|batch| batch.ends.len()).sum()
 }
