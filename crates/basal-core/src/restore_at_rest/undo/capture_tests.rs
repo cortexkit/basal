@@ -5,9 +5,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::tracking::{self, Removal, transfer};
+use super::transaction::validate_handoff;
 use super::{
-    CapturedUndoEffects, RemovalDisposition, RemovalScope, RemovalSource, ReplacementUse, capture,
-    use_mark,
+    ApplyInputs, CapturedUndoEffects, RemovalDisposition, RemovalScope, RemovalSource,
+    ReplacementUse, UndoEffects, capture, use_mark,
 };
 use crate::clock::Clock;
 use crate::restore_at_rest::interrupted::tests::Fixture;
@@ -109,12 +110,15 @@ fn history_sweep(store: &Store) {
 }
 
 fn permission_error(f: &Fixture, reason: &str) {
-    let error = read(f).unwrap_err();
+    let conn = read_only(f);
+    let error = capture(&conn, INPUTS.run_id, INPUTS.restored_at_ms, NOW).unwrap_err();
     assert!(
         matches!(error, CoreError::Corrupt(ref error)
         if error.starts_with("Undo permission evidence:") && error.contains(reason)),
         "{error}"
     );
+    assert!(conn.is_autocommit());
+    assert_eq!(conn.total_changes(), 0);
 }
 
 fn sql(store: &Store, sql: &str) {
@@ -271,6 +275,52 @@ fn confirmed_local_record_survives_delivery_retention() {
 }
 
 #[test]
+fn first_apply_refuses_decodable_edits_against_captured_digest() {
+    let f = staged();
+    let seq = queue(f.store());
+    settle(f.store(), seq, true);
+    f.store().write(use_mark::mark_used_in_tx).unwrap();
+    let captured = read(&f).unwrap();
+    assert_eq!(captured.effects.replacement_use(), ReplacementUse::Used);
+    assert_eq!(captured.effects.removals().len(), 1);
+    assert_eq!(
+        captured.effects.removals()[0].disposition,
+        RemovalDisposition::Confirmed
+    );
+    assert_eq!(captured.effects.removals()[0].scope, removal().scope);
+    let inputs = ApplyInputs {
+        exchange_id: "first-apply",
+        run_id: INPUTS.run_id,
+        restored_at_ms: INPUTS.restored_at_ms,
+        undone_at_ms: NOW,
+        effects_digest: captured.digest,
+    };
+    let encoded = captured.effects.canonical_json();
+    let exact: UndoEffects = serde_json::from_slice(&encoded).unwrap();
+    validate_handoff(inputs, &exact).unwrap();
+
+    let original: Value = serde_json::from_slice(&encoded).unwrap();
+    let mut removed = original.clone();
+    removed["removals"] = json!([]);
+    let mut widened = original.clone();
+    widened["removals"][0]["scope"] = json!({"kind": "all_versions"});
+    let mut unused = original;
+    unused["replacement_use"] = json!("unused");
+    for (edit, encoded) in [
+        ("removed", removed),
+        ("widened", widened),
+        ("unused", unused),
+    ] {
+        let changed: UndoEffects = serde_json::from_value(encoded).unwrap();
+        let result = validate_handoff(inputs, &changed);
+        assert!(
+            matches!(result, Err(CoreError::Invalid(ref reason)) if reason.contains("digest does not match")),
+            "{edit}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn definite_failure_stays_failed_without_outbox_history() {
     let f = staged();
     let seq = queue(f.store());
@@ -366,6 +416,35 @@ fn decodable_job_with_missing_zero_other_or_duplicate_selector_is_an_error() {
         );
         permission_error(&f, "disagrees");
     }
+}
+
+#[test]
+fn tracked_removal_with_missing_zero_or_mismatched_selector_is_an_error() {
+    let f = staged();
+    queue(f.store());
+    for selector in ["NULL", "0", "5"] {
+        sql(
+            f.store(),
+            &format!(
+                "PRAGMA ignore_check_constraints=ON;
+                 UPDATE undo_removals SET scope_version={selector};
+                 PRAGMA ignore_check_constraints=OFF;"
+            ),
+        );
+        permission_error(&f, "invalid removal fields");
+    }
+}
+
+#[test]
+fn pending_job_with_conflicting_confirmed_disposition_is_an_error() {
+    let f = staged();
+    let seq = queue(f.store());
+    settle(f.store(), seq, true);
+    sql(
+        f.store(),
+        "UPDATE outbox SET delivered_at=NULL WHERE kind='secret.revoke_flow_grants'",
+    );
+    permission_error(&f, "outstanding removal job disagrees with its record");
 }
 
 #[test]
@@ -593,6 +672,24 @@ fn wrong_run_or_held_restore_time_is_a_binding_error() {
             Err(CoreError::Invalid(reason)) if reason.contains("does not match the held restore")));
     }
     assert!(conn.is_autocommit());
+    assert_eq!(conn.total_changes(), 0);
+}
+
+#[test]
+fn capture_accepts_matching_reverse_window_but_not_invalid_times() {
+    let f = staged();
+    let conn = read_only(&f);
+    let before_restore = INPUTS.restored_at_ms - 1;
+    let captured = capture(&conn, INPUTS.run_id, INPUTS.restored_at_ms, before_restore).unwrap();
+    assert_eq!(captured.effects.undone_at_ms(), before_restore);
+    for time in [-1, i64::MAX] {
+        for (restored_at_ms, undone_at_ms) in [(time, NOW), (INPUTS.restored_at_ms, time)] {
+            assert!(matches!(
+                capture(&conn, INPUTS.run_id, restored_at_ms, undone_at_ms),
+                Err(CoreError::Invalid(reason)) if reason.contains("outside the scheduler's range")
+            ));
+        }
+    }
     assert_eq!(conn.total_changes(), 0);
 }
 
