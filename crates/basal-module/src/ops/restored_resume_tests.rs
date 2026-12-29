@@ -12,8 +12,12 @@ use base64::Engine as _;
 
 use super::*;
 
+mod handlers;
+
 const FLOW: &str = "saved-report";
 const PROVIDER: &str = "approvals";
+
+type DuringSend = Box<dyn FnOnce(&Value) + Send>;
 
 #[derive(Default)]
 struct Provider {
@@ -21,9 +25,11 @@ struct Provider {
     read: AtomicBool,
     offline: AtomicBool,
     untracked: AtomicBool,
+    locked: AtomicBool,
     sends: Mutex<Vec<Value>>,
     prepared: Mutex<Vec<Value>>,
     replies: Mutex<VecDeque<Result<String, WireError>>>,
+    during_send: Mutex<Option<DuringSend>>,
 }
 
 impl Consent for Provider {
@@ -62,6 +68,14 @@ impl Consent for Provider {
     ) -> Result<PreparedStatement, ConsentError> {
         assert_not_in_store_write();
         self.prepared.lock().unwrap().push(flow.clone());
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(ConsentError::Secret {
+                code: "vault_locked".into(),
+                retryable: true,
+                vault_message: None,
+                vault_detail: None,
+            });
+        }
         let mut statement = json!({"member_id":"invented-vault","flow":flow,
             "v":"ck-secret-flow-credential-statement/v1",
             "credential":{"name":"saved-key","id":"key:report"}});
@@ -91,6 +105,9 @@ impl Consent for Provider {
         assert_not_in_store_write();
         assert_eq!(provider, PROVIDER);
         self.sends.lock().unwrap().push(request.clone());
+        if let Some(hook) = self.during_send.lock().unwrap().take() {
+            hook(request);
+        }
         self.replies
             .lock()
             .unwrap()
@@ -134,8 +151,17 @@ fn restored_fixture(
     keyed: bool,
     loop_override: bool,
 ) -> (Module, PathBuf, InstallRequest, String, Arc<Provider>) {
+    restored_fixture_with_pin(name, keyed, loop_override, 1)
+}
+
+fn restored_fixture_with_pin(
+    name: &str,
+    keyed: bool,
+    loop_override: bool,
+    pin: u32,
+) -> (Module, PathBuf, InstallRequest, String, Arc<Provider>) {
     let mut manifest = json!({
-        "id": FLOW, "version": 1, "purpose": "Produce a saved report.",
+        "id": FLOW, "version": 1, "title":"Saved report", "purpose": "Produce a saved report.",
         "explanation": "Collects changes and records the report.",
         "trigger": {"events":[{"module":"plexus","name":"pull_request_review","version":1}]},
         "ops": [{"module":"plexus","op":"pr.comment"}],
@@ -156,19 +182,29 @@ fn restored_fixture(
         ..Default::default()
     };
     let (donor, dir) = super::catalog_status_tests::fixture_with_config(name, config.clone());
+    if pin > 1 {
+        let older = donor.rt.install(&request).unwrap();
+        donor
+            .rt
+            .approve(FLOW, 1, &older.code_hash, "older-copied-approval")
+            .unwrap();
+        manifest["version"] = json!(pin);
+        manifest["changes"] = json!("Change the report inputs.");
+        request.manifest = serde_json::to_string_pretty(&manifest).unwrap();
+    }
     let installed = donor.rt.install(&request).unwrap();
     donor
         .rt
-        .approve(FLOW, 1, &installed.code_hash, "copied-approval")
+        .approve(FLOW, pin, &installed.code_hash, "copied-approval")
         .unwrap();
     let copied_id = donor.rt.store().write(|tx| {
-        let copied_id: String = tx.query_row("SELECT install_id FROM installs WHERE flow_id=?1 AND version=1", [FLOW], |r| r.get(0))?;
-        tx.execute("UPDATE installs SET loop_override=?2 WHERE flow_id=?1 AND version=1", rusqlite::params![FLOW,loop_override])?;
+        let copied_id: String = tx.query_row("SELECT install_id FROM installs WHERE flow_id=?1 AND version=?2", rusqlite::params![FLOW,pin], |r| r.get(0))?;
+        tx.execute("UPDATE installs SET loop_override=?2 WHERE flow_id=?1 AND version=?3", rusqlite::params![FLOW,loop_override,pin])?;
         tx.execute("UPDATE flows SET state='disabled',disabled_by='agent:ALF',
             disabled_reason='pause for the report',disabled_at=77 WHERE flow_id=?1", [FLOW])?;
         tx.execute("INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,created_at,attempt,install_id,decided_by,decided_at)
-            VALUES('old-card',?1,1,?2,'ALF','{}','approved',0,4,?3,'basal',1)",
-            rusqlite::params![FLOW, installed.code_hash.as_slice(), copied_id])?;
+             VALUES('old-card',?1,?4,?2,'ALF','{}','approved',0,4,?3,'basal',1)",
+             rusqlite::params![FLOW, installed.code_hash.as_slice(), copied_id,pin])?;
         Ok(copied_id)
     }).unwrap();
     drop(donor);
@@ -230,38 +266,34 @@ fn restored_resume_filer_keeps_the_saved_bytes_author_and_loop_warning() {
     ]
     .into();
     let filer = &module.install_filer;
-    assert_eq!(
-        filer.resume_restored(FLOW).unwrap_err().code,
-        "consent_unavailable"
-    );
-    assert_eq!(
-        filer.resume_restored(FLOW).unwrap_err().code,
-        "consent_unavailable"
-    );
+    for _ in 0..2 {
+        assert_eq!(
+            filer.resume_restored(FLOW).unwrap(),
+            Some(restored_resume::ResumeReply::DeliveryUnknown)
+        );
+    }
     assert_eq!(provider.sends.lock().unwrap().len(), 1);
     provider.read.store(true, Ordering::SeqCst);
-    let Some(Filing::Filed(first)) = filer.resume_restored(FLOW).unwrap() else {
-        panic!("a confirmed request");
-    };
+    let confirmed = Some(restored_resume::ResumeReply::Card("new-provider-id".into()));
+    assert_eq!(filer.resume_restored(FLOW).unwrap(), confirmed);
     provider.offline.store(true, Ordering::SeqCst);
-    let Some(Filing::Filed(repeat)) = filer.resume_restored(FLOW).unwrap() else {
-        panic!("the same confirmed request");
-    };
-    assert_eq!(first.install_id, repeat.install_id);
-    assert_ne!(first.install_id, copied_id);
-    assert_eq!(first.attempt, 5);
+    assert_eq!(filer.resume_restored(FLOW).unwrap(), confirmed);
+    let first = module.rt.cards(FLOW).unwrap().pop().unwrap();
+    let install_id = first.install_id.unwrap();
+    assert_ne!(install_id, copied_id);
+    assert_eq!(first.attempt, Some(5));
     let sends = provider.sends.lock().unwrap();
     assert_eq!(sends.len(), 2);
     assert_eq!(sends[0], sends[1]);
     let sent = &sends[0];
     let card = &sent["flow_install"];
     assert_eq!(sent["kind"], "flow_install");
-    assert_eq!(sent["binding"]["install_id"], first.install_id);
+    assert_eq!(sent["binding"]["install_id"], install_id);
     assert_eq!(
         sent["binding"]["restore_store"],
         module.rt.store().store_id()
     );
-    assert_eq!(card["code_hash"], code_hash_hex(&first.card.code_hash));
+    assert_eq!(card["code_hash"], code_hash_hex(&first.code_hash));
     assert_eq!(card["script"], saved.script);
     assert_eq!(card["manifest_json"], saved.manifest);
     assert_eq!(card["author"], json!({"agent_id":"ALF"}));
@@ -343,10 +375,13 @@ fn restored_resume_filer_prepares_keys_for_each_fresh_attempt_only() {
         filer.resume_restored(FLOW).unwrap_err().code,
         "consent_refused"
     );
-    let Some(Filing::Filed(attempt)) = filer.resume_restored(FLOW).unwrap() else {
-        panic!("a new attempt filed");
-    };
-    assert_eq!(attempt.attempt, 6);
+    assert_eq!(
+        filer.resume_restored(FLOW).unwrap(),
+        Some(restored_resume::ResumeReply::Card(
+            "local-keyed-card".into()
+        ))
+    );
+    assert_eq!(module.rt.cards(FLOW).unwrap()[0].attempt, Some(6));
     let prepared = provider.prepared.lock().unwrap();
     let sends = provider.sends.lock().unwrap();
     assert_eq!(prepared.len(), 2);

@@ -514,8 +514,9 @@ impl Module {
             Ok(c.query_row(
                 &format!("SELECT COALESCE(i.manifest,p.manifest,ct.manifest),
                          CASE WHEN ?2 IS NULL THEN {PENDING_DISPLAY_MANIFEST} END,
-                         f.approved_version IS NOT NULL,f.package,{BOUND_PARAMS}
+                          f.approved_version IS NOT NULL OR pin.version IS NOT NULL,f.package,{BOUND_PARAMS}
                      FROM flows f
+                      {RESTORED_PIN_JOIN}
                      LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version=COALESCE(?2,{DEFAULT_DISPLAY_VERSION})
                       LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
                           AND (?2 IS NULL OR p.version=?2)
@@ -692,11 +693,16 @@ fn display_icon(manifest: &Manifest) -> Option<&str> {
     manifest.display.as_ref()?.icon.as_deref()
 }
 
-const DEFAULT_DISPLAY_VERSION: &str = "COALESCE(f.approved_version,
+const DEFAULT_DISPLAY_VERSION: &str = "COALESCE(f.approved_version,pin.version,
     (SELECT MAX(version) FROM installs WHERE flow_id=f.flow_id))";
 
+const RESTORED_PIN_JOIN: &str = "LEFT JOIN restored_customs w ON w.flow_id=f.flow_id
+    LEFT JOIN installs pin ON pin.flow_id=w.flow_id AND pin.version=w.version
+    AND f.removed=0 AND pin.revoked_at IS NULL AND NOT EXISTS (
+        SELECT 1 FROM revoked_install_ids revoked WHERE revoked.install_id=pin.install_id)";
+
 const PENDING_DISPLAY_MANIFEST: &str = "(SELECT manifest FROM installs pending
-    WHERE pending.flow_id=f.flow_id AND pending.version>COALESCE(f.approved_version,0)
+    WHERE pin.version IS NULL AND pending.flow_id=f.flow_id AND pending.version>COALESCE(f.approved_version,0)
     AND pending.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards
         WHERE flow_id=pending.flow_id AND version=pending.version AND state<>'pending')
     ORDER BY version DESC LIMIT 1)";
@@ -955,6 +961,7 @@ fn removed_reach(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<R
         "SELECT {GONE_AT} AS gone_at,f.flow_id,COALESCE(i.author,f.owner),i.version,
                 f.package,f.approved_version,t.current_version
          FROM flows f
+         {RESTORED_PIN_JOIN}
          LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
          LEFT JOIN template_instances t ON t.flow_id=f.flow_id
          WHERE {} ORDER BY gone_at DESC,f.flow_id DESC",
@@ -1009,6 +1016,8 @@ fn entries(
     now: i64,
     held: bool,
 ) -> basal_core::Result<Vec<Entry>> {
+    use super::restored_resume::read::{CARD_COLUMNS, CARD_JOIN, Card, Phase};
+
     let (scope, flows) = match rows {
         Rows::Current => ("removed=0", None),
         Rows::Flows([]) => return Ok(Vec::new()),
@@ -1021,6 +1030,7 @@ fn entries(
     let gone = gone();
     let reconcile_sql = { "0" };
     let action_facts = basal_core::flow_actions::columns();
+    let resume_blocked = basal_core::install::restored_resume_blocked_sql();
     // An agent can also instantiate its own copies of the package. Only the
     // flow id in the current ensure reply identifies the reconciled copy.
     // `first_use` holds the copies whose approved card still waits for keys, or
@@ -1061,7 +1071,9 @@ fn entries(
                   p.version IS NOT NULL,{action_facts},{BOUND_PARAMS} AS bound_params,
                    {gone} AS gone,
                    COALESCE(local_card.state='pending' AND local_card.disposition IS NULL
-                     AND local_card.sending=0 AND local_card.send_result='filed',0) AS card_waiting
+                      AND local_card.sending=0 AND local_card.send_result='filed',0) AS card_waiting,
+                    pin.version IS NOT NULL AS restored, {resume_blocked} AS resume_blocked,
+                    {CARD_COLUMNS}
           FROM flow_rows f
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
@@ -1078,10 +1090,12 @@ fn entries(
                 WHERE n.flow_id=cc.flow_id AND n.intent_seq=cc.intent_seq AND n.version>=COALESCE(cc.version,0)
                 AND (n.sending=1 OR n.send_result IN ('filed','unknown'))
                 ORDER BY n.created_at DESC,n.version DESC,n.attempt DESC LIMIT 1)
-           LEFT JOIN install_cards local_card ON local_card.card_id=(
-                SELECT n.card_id FROM install_cards n WHERE n.flow_id=f.flow_id AND n.version>=COALESCE(f.approved_version,0)
+           {RESTORED_PIN_JOIN}
+           LEFT JOIN install_cards local_card ON pin.version IS NULL AND local_card.card_id=(
+                 SELECT n.card_id FROM install_cards n WHERE n.flow_id=f.flow_id AND n.version>=COALESCE(f.approved_version,0)
                 AND (n.sending=1 OR n.send_result IN ('filed','unknown'))
                 ORDER BY n.created_at DESC,n.version DESC,n.attempt DESC LIMIT 1)
+           {CARD_JOIN}
           LEFT JOIN installs i ON i.flow_id=f.flow_id AND i.version={DEFAULT_DISPLAY_VERSION}
           LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
           LEFT JOIN template_instances t ON t.flow_id=f.flow_id
@@ -1103,6 +1117,7 @@ fn entries(
         let approved: Option<u32> = r.get(1)?;
         let state: String = r.get(2)?;
         let removed: bool = r.get("gone")?;
+        let restored: bool = r.get("restored")?;
         let author: Option<String> = r.get::<_, Option<String>>(8)?.or(r.get(4)?);
         let owner = author.filter(|a| a != "operator" && a != LOCAL_AUTHOR);
         let disabled_by: Option<String> = r.get(5)?;
@@ -1110,9 +1125,9 @@ fn entries(
         let reconcile: bool = log_reconcile.contains(&flow_id);
         // The released apps look for the stored code to say that the flow waits for
         // the person's approval. They get it only where that is the reason.
-        let moved = moved.get(&flow_id);
+        let moved = if restored { None } else { moved.get(&flow_id) };
         let waits = moved.filter(|reason| !reason.waits_for_approval());
-        let state = if removed { "removed" } else if approved.is_none() { "pending_approval" } else if state == "disabled" { "disabled" } else if reconcile { "needs_reconcile" } else { "enabled" };
+        let state = if removed { "removed" } else if restored { "disabled" } else if approved.is_none() { "pending_approval" } else if state == "disabled" { "disabled" } else if reconcile { "needs_reconcile" } else { "enabled" };
         let package: Option<String> = r.get(10)?;
         let move_stop = disabled_by.as_deref() == Some(basal_core::agent_move::MOVE_ACTOR);
         let disabled = if let Some(by) = disabled_by {
@@ -1141,11 +1156,11 @@ fn entries(
         if projected {
             value["projected"] = json!(true);
         }
-        if held || projected || removed {
-            value["allowed_actions"] = json!([]);
+        let mut actions = if held || projected || removed {
+            Vec::new()
         } else {
-            value["allowed_actions"] = json!(FlowFacts::read(r, 44)?.allowed(now));
-        }
+            FlowFacts::read(r, 44)?.allowed(now)
+        };
         let mut waiting_attempt = None;
         if let Some(version) = r.get::<_, Option<u32>>(27)? {
             if let Some(code) = r.get::<_, Option<String>>(28)? {
@@ -1161,7 +1176,36 @@ fn entries(
         let waiting = |state: Option<String>, disposition: Option<String>| {
             state.as_deref() == Some("pending") && disposition.as_deref() == Some(basal_core::cards::WAITING_ON_KEYS)
         };
-        if !removed {
+        if restored {
+            let card = Card::read(r)?;
+            let fact = match card.phase() {
+                Phase::Paused | Phase::Unconfirmed => None,
+                Phase::Confirmed(_) => Some(Fact::WaitingForCard),
+                Phase::Keys => {
+                    value["waiting_on"] = json!("keys");
+                    waiting_attempt = card.card_id.zip(card.install_id).map(|(card, install)| (card, install, false));
+                    Some(Fact::WaitingForKey)
+                }
+                Phase::Declined(Some(reason)) => {
+                    value["install_decline_reason"] = json!(reason);
+                    Some(Fact::KeyNotGranted)
+                }
+                Phase::Declined(None) => Some(Fact::ApprovalDeclined),
+                Phase::Expired => Some(Fact::ApprovalExpired),
+            };
+            if let Some(fact) = fact {
+                if let Some(disabled) = value["disabled"].as_object_mut() {
+                    disabled.remove("causes");
+                }
+                flow_causes::row(&mut value, fact);
+            }
+            if actions.contains(&basal_core::flow_actions::UNINSTALL)
+                && !matches!(fact, Some(Fact::WaitingForCard | Fact::WaitingForKey))
+                && !r.get::<_, bool>("resume_blocked")?
+            {
+                actions.insert(0, basal_core::flow_actions::RESUME);
+            }
+        } else if !removed {
             let mut first_key_waiting = false;
             if waiting(r.get(33)?, r.get(34)?) {
                 let card_id: String = r.get(32)?;
@@ -1189,6 +1233,7 @@ fn entries(
                 flow_causes::row(&mut value, Fact::NeedsReconcile);
             }
         }
+        value["allowed_actions"] = json!(actions);
         let persona_title: Option<String> = r.get(22)?;
         if let Some(id) = r.get::<_, Option<String>>(15)? {
             let source_kind: String = r.get(16)?;
@@ -1211,7 +1256,7 @@ fn entries(
         } else {
             None
         };
-        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?,r.get::<_,Option<String>>("bound_params")?))
+        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),restored,r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?,r.get::<_,Option<String>>("bound_params")?))
     })?.collect::<basal_core::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
@@ -1224,6 +1269,7 @@ fn entries(
         expires_at,
         pending,
         approved,
+        restored,
         maker,
         manager,
         catalog_approved_card,
@@ -1307,7 +1353,7 @@ fn entries(
             value["title"] = json!(display_title(
                 family_title.as_deref().unwrap_or(&flow_id),
                 m,
-                approved,
+                approved || restored,
                 pending.as_deref(),
             )?);
             value["purpose"] = json!(m.purpose);

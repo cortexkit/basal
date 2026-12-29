@@ -93,7 +93,6 @@ pub(crate) mod moved_flows;
 mod phone_flows;
 #[cfg(test)]
 pub(crate) mod restore_request;
-#[cfg(test)]
 mod restored_resume;
 #[cfg(test)]
 mod restored_resume_tests;
@@ -3275,7 +3274,7 @@ impl Module {
             .store()
             .read(|c| {
                 let sql = "SELECT i.version,i.script,i.manifest,i.author,i.loop_override,
-                        i.version IS w.version OR COALESCE(i.version<w.version AND i.approved_at IS NOT NULL,0)
+                        i.version IS w.version OR COALESCE(i.version<w.version AND (i.state='approved' OR i.approved_at IS NOT NULL),0)
                     FROM installs i LEFT JOIN restored_customs w USING(flow_id)
                     WHERE i.flow_id=?1 AND (?2 IS NULL OR i.version=?2)
                     ORDER BY (i.version IS w.version) DESC,(i.state='approved') DESC,i.version DESC LIMIT 1";
@@ -3976,6 +3975,11 @@ impl Module {
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
         let actor = self.switch_actor(caller, "flow.enable", &p.flow_id)?;
         self.refuse_moving_flow_for(&p.flow_id, Some(caller))?;
+        if matches!(actor, Actor::Operator(_))
+            && let Some(reply) = self.install_filer.resume_restored(&p.flow_id)?
+        {
+            return reply.into_op_result(caller, &p.flow_id);
+        }
         let changed = self
             .rt
             .enable_flow_as(&p.flow_id, &actor)

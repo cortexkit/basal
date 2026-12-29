@@ -600,6 +600,17 @@ with the version at intake and includes
 
 A manifest carrying `params` or `template` is refused with `params_require_package`, naming the field. Those fields belong to [templates](templates.md), registered as packages, rather than ordinary installs. A manifest containing `$self` in any agent field is refused with `self_requires_package`: `$self` is available only in [package manifests](packages.md).
 
+While a restored automation awaits a local Resume, a caller otherwise allowed
+to install its saved version or an older version with a copied approval gets
+`not_permitted`:
+“This automation came from another computer. The operator has to resume it in
+Automations.” No request is filed, resent, or renewed. An uninstalled version
+instead keeps the existing removed-version refusal, and a revoked version
+keeps its revocation refusal. An older version that was never approved gets
+the ordinary stale-version refusal: it must be newer than the saved version.
+A newer version follows the ordinary install rules; only its approval ends
+the wait, not filing, declining, or expiring its card.
+
 An agent-owned flow may name only its author in static `sinks[].agent`, `status[]`, `board_read[]`, `claims[].agent` and `facts.targets[]`, even if the operator installs it in that agent's name. Manifest agents resolve through the catalog from display names or stable ids; each must resolve to the author's stable `agent_id`. A foreign target is refused with code `foreign_agent_target` and a message naming the field, target agent and author; no version or card is recorded or raised. Operator-authored flows and local installs may name any known agent. Audience-based sinks use `$audience` instead of static recipients and may request broader reach regardless of author. Ids ending in `_` and exactly 16 lowercase hex characters are refused with `flow_id_reserved` before basal records a version or asks core to raise its install card, because that namespace is reserved for package instances.
 
 ## flow.install_status
@@ -620,6 +631,19 @@ held, with `approval: {kind, rule?}`. A persona approval reports
 replaces by itself stays `pending`. A legacy rejection with a
 provider refusal reason stays `pending`; one without a reason is `declined`.
 Revoked versions return `revoked` without approval provenance.
+
+While a restored automation awaits Resume, the default is its saved version
+and hash, even if a newer version is recorded. Neither that version nor an
+older version with a copied approval reports `approval`. A revoked version
+still reports `revoked`. The saved version reports `pending` before a request,
+while one is open, and after cancellation, an unsent request, or a provider
+refusal. It reports `pending` with `waiting_on: "keys"` while awaiting grants,
+`declined` (with the existing `reason` for a denied key), or `expired` for the
+corresponding local outcome. Other older copied approvals report `pending`.
+All other versions retain their ordinary results.
+
+Outside the wait, `active` may describe a replaced version. It is not approval
+to run that version; only the current approved version can serve.
 
 An instance reflects its parent's version, except that its own revocation
 also makes it `revoked`. Catalog versions include `catalog` if a report
@@ -676,6 +700,12 @@ Params:
 {"flow_id":"string","version?":"integer|null","params?":"object","mode?":"capture|live|null","trigger?":"any","window?":"string|null"}
 ```
 Absent mode means capture. Absent version selects the approved version, otherwise the newest installed version. Absent trigger replays schedule fires over the time window ending now; `window` is its duration, such as `6h`. Capture is available to the operator and owning agent; live only to the operator. Local callers are refused.
+
+While a restored automation awaits Resume, capture defaults to the saved
+version. It treats that version and older versions with copied approvals like
+unapproved versions. Live mode for any of those versions returns
+`not_permitted` before dispatch. Explicitly selecting any other version keeps
+its ordinary behavior.
 
 A registered template accepts `params`, validated and canonicalized exactly as `flow.instantiate` (`param_missing`, `param_unknown`, `param_out_of_bounds`, with the same detail). Omitting values returns `template_values_required`. Only an agent may dry-run a template package: activation `self` is its route-stamped identity and activation `params` contains the canonical values. Operators have no agent identity and cannot use this package-template request; no `agent_id` override is accepted. The template name defaults to the version installed from the catalog, otherwise to the newest registered version.
 
@@ -828,6 +858,31 @@ Future reminders keep their date. Repeating schedules and event triggers do
 not catch up on work missed while paused. Other re-enables, such as a restore
 or routine approval, do not catch up an overdue reminder.
 
+A restored automation with no approval on this computer stays paused. After
+home confirmation, an operator's `flow.enable` asks for a fresh approval of
+the saved version. There is no version parameter and no automatic request.
+The owning agent is refused with `not_permitted` and “This automation came
+from another computer. The operator has to resume it in Automations.”
+Retirement, removal, an archive or move freeze, and revocation also prevent
+Resume. Once the approval and any required keys are confirmed, the automation
+resumes from that time or its saved restore cutoff, whichever is later.
+Earlier reminders and events are not replayed.
+
+| Outcome | Reply |
+|---|---|
+| Card confirmed | `waiting_for_card` with its cause (no `started` member) and `detail: {card_filed: true, elicitation_id}`. “The automation is still paused. Open Approvals to review it.” |
+| Delivery unconfirmed | `approval_delivery_unknown`, with `started: "unknown"` on the cause, no provider id or filed claim, and no automatic retry hint. “The automation is still paused. Check Approvals before trying again.” |
+| Waiting for keys | `waiting_for_key` with its cause, without an open-card claim. “The automation is still paused. It needs a saved key.” |
+| Certainly unsent for a temporary reason | `consent_unavailable` or `agent_registry_unavailable` with `detail.retryable: true`. |
+| Proven refusal | The ordinary typed failure. |
+| Decision before reply | `state: "enabled", changed: true` if enabled; otherwise `state: "disabled", changed: false`. |
+
+A repeated press on a confirmed card returns the same provider id, and a key
+wait returns the same wait. Neither calls the provider. A press after uncertain
+delivery can resend only the same stored request, after Basal has read the
+provider's answers at least once since startup. A press after a terminal
+outcome can start a new attempt.
+
 Reply:
 ```json
 {"flow_id":"string","state":"enabled","changed":"boolean"}
@@ -950,6 +1005,31 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   was declined (`install_decline_reason`). This includes a copy that moved here
   from another computer. `allowed_actions` is empty then, and `flow.details`
   answers `not_found`.
+- A restored automation awaiting Resume appears as `disabled` in overview,
+  its watch, and details, with the saved version and title rather than a
+  newer pending version. `disabled` keeps its own `by` and `reason`; the row
+  has neither `disabled.code` nor `projected`. The phase determines the
+  location of the cause and which actions are offered:
+
+  | Phase | Cause | Actions |
+  |---|---|---|
+  | No request, cancelled, unsent, or finally refused | The pause's own cause in `disabled`, if any | `resume`, `uninstall` |
+  | Delivery unconfirmed | The pause's own cause in `disabled`, if any | `resume`, `uninstall` |
+  | Card confirmed | `waiting_for_card` on the row | `uninstall` |
+  | Waiting for keys | `waiting_for_key` on the row | `uninstall` |
+  | Declined | `approval_declined`, or `key_not_granted`, on the row | `resume`, `uninstall` |
+  | Expired | `approval_expired` on the row | `resume`, `uninstall` |
+
+  A row cause replaces any cause in `disabled`. Key waits include
+  `waiting_on: "keys"` and `connect_needed` when cached connection targets are
+  available; a denied key includes
+  `install_decline_reason`. Only a request created on this computer counts.
+  Other standing refusals suppress `resume`; ordinary uninstall rules still
+  apply. Removal and revocation take precedence over these phases. For these
+  rows `flow.list` and `flow.health` report `unapproved`, with
+  `approved_version: null`. Old approvals are history in `flow.details`, not
+  current approval. `flow.display` without a version uses the saved title;
+  an explicit version uses its own title.
 - `trigger`: one plain line. Intervals render as `every 5 minutes`, cron as
   `cron */5 * * * *, Europe/Madrid` (UTC when no zone is given), one-shot
   template times as `at 2026-10-24 09:00:00 UTC`, and events as
