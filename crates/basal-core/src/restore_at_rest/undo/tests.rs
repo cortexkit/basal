@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::*;
+use super::{transaction::validate_handoff, *};
 
 fn record() -> Value {
     json!({
@@ -44,6 +44,97 @@ fn undo_effects_never_started_validates_binding_and_clock_range() {
     assert!(UndoEffects::never_started("restore", -1, 9).is_err());
     assert!(UndoEffects::never_started("restore", 10, -1).is_err());
     assert!(UndoEffects::never_started("restore", 10, i64::MAX).is_err());
+}
+
+fn handoff(digest: UndoEffectsDigest) -> ApplyInputs<'static> {
+    ApplyInputs {
+        exchange_id: "exchange-1",
+        run_id: "restore",
+        restored_at_ms: 10,
+        undone_at_ms: 20,
+        effects_digest: digest,
+    }
+}
+
+#[test]
+fn handoff_rejects_empty_exchange_id_and_mismatched_binding() {
+    let captured = UndoEffects::never_started("restore", 10, 20).unwrap();
+    let inputs = handoff(captured.digest);
+    validate_handoff(inputs, &captured.effects).unwrap();
+    assert!(matches!(
+        validate_handoff(ApplyInputs { exchange_id: "", ..inputs }, &captured.effects),
+        Err(CoreError::Invalid(reason)) if reason.contains("exchange id is empty")
+    ));
+    for wrong in [
+        ApplyInputs {
+            run_id: "other-run",
+            ..inputs
+        },
+        ApplyInputs {
+            restored_at_ms: 11,
+            ..inputs
+        },
+        ApplyInputs {
+            undone_at_ms: 9,
+            ..inputs
+        },
+    ] {
+        assert!(matches!(
+            validate_handoff(wrong, &captured.effects),
+            Err(CoreError::Invalid(reason)) if reason.contains("binding does not match")
+        ));
+    }
+}
+
+#[test]
+fn handoff_accepts_matching_reverse_window_but_not_invalid_times() {
+    let captured = UndoEffects::never_started("restore", 10, 9).unwrap();
+    let inputs = ApplyInputs {
+        undone_at_ms: 9,
+        ..handoff(captured.digest)
+    };
+    validate_handoff(inputs, &captured.effects).unwrap();
+
+    for time in [-1, i64::MAX] {
+        for (restored_at_ms, undone_at_ms) in [(time, 9), (10, time)] {
+            let mut effects = captured.effects.clone();
+            effects.restored_at_ms = restored_at_ms;
+            effects.undone_at_ms = undone_at_ms;
+            let invalid = ApplyInputs {
+                restored_at_ms,
+                undone_at_ms,
+                effects_digest: effects.digest(),
+                ..inputs
+            };
+            assert!(matches!(
+                validate_handoff(invalid, &effects),
+                Err(CoreError::Invalid(reason)) if reason.contains("outside the scheduler's range")
+            ));
+        }
+    }
+}
+
+#[test]
+fn handoff_revalidates_typed_removals_even_if_the_digest_matches() {
+    let valid: UndoEffects = serde_json::from_value(effects(vec![record()])).unwrap();
+    let mut mismatched = valid.clone();
+    mismatched.removals[0].scope = RemovalScope::OneVersion {
+        version: std::num::NonZeroU32::new(3).unwrap(),
+    };
+    let mut conflicting = valid;
+    let mut duplicate = conflicting.removals[0].clone();
+    duplicate.disposition = RemovalDisposition::DefiniteFailure;
+    conflicting.removals.push(duplicate);
+
+    for (effects, expected) in [
+        (mismatched, "selector does not match"),
+        (conflicting, "duplicate"),
+    ] {
+        assert!(matches!(
+            validate_handoff(handoff(effects.digest()), &effects),
+            Err(CoreError::Invalid(reason)) if reason.contains(expected)
+        ));
+    }
 }
 
 #[test]

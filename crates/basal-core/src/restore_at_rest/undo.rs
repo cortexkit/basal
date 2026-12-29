@@ -54,8 +54,9 @@ pub struct UndoEffects {
 }
 
 impl UndoEffects {
-    /// Only when the caller has proven the staged replacement store and run
-    /// log were never put into service. A failed capture is not that proof.
+    /// Only for a caller that has independently proven the staged store and run
+    /// log were never put into service. If the caller captures, that result
+    /// governs; do not substitute a never-started value for a capture error.
     pub fn never_started(
         run_id: &str,
         restored_at_ms: i64,
@@ -112,27 +113,34 @@ impl UndoEffects {
         replacement_use: ReplacementUse,
         removals: Vec<RemovalRecord>,
     ) -> std::result::Result<Self, &'static str> {
-        if run_id.is_empty() {
-            return Err("Undo run id is empty");
-        }
-        timing::validate_times(restored_at_ms, undone_at_ms)?;
-        for record in &removals {
-            record.validate()?;
-        }
-        if removals
-            .windows(2)
-            .any(|pair| pair[0].source >= pair[1].source)
-        {
-            return Err("duplicate or out-of-order Undo removal identities");
-        }
-        Ok(Self {
+        let effects = Self {
             version: VERSION,
             run_id,
             restored_at_ms,
             undone_at_ms,
             replacement_use,
             removals,
-        })
+        };
+        effects.validate()?;
+        Ok(effects)
+    }
+
+    fn validate(&self) -> std::result::Result<(), &'static str> {
+        if self.run_id.is_empty() {
+            return Err("Undo run id is empty");
+        }
+        timing::validate_times(self.restored_at_ms, self.undone_at_ms)?;
+        for record in &self.removals {
+            record.validate()?;
+        }
+        if self
+            .removals
+            .windows(2)
+            .any(|pair| pair[0].source >= pair[1].source)
+        {
+            return Err("duplicate or out-of-order Undo removal identities");
+        }
+        Ok(())
     }
 }
 
