@@ -2053,6 +2053,9 @@ pub fn revoke(
          WHERE flow_id = ?1 AND version = ?2",
         params![flow_id, version_i64(version), now_ms, reason],
     )?;
+    if crate::restore_at_rest::customs::pin(tx, flow_id)? == Some(version) {
+        crate::restore_at_rest::customs::displace_attempt(tx, flow_id, now_ms)?;
+    }
     if state == "approved" {
         tx.execute(
             "UPDATE flows SET approved_version = NULL WHERE flow_id = ?1",
@@ -2307,6 +2310,24 @@ pub fn disable(
     reason: &str,
     now_ms: i64,
 ) -> std::result::Result<bool, InstallError> {
+    disable_with_intent(
+        tx,
+        flow_id,
+        actor,
+        reason,
+        now_ms,
+        matches!(actor, Actor::Operator(_)),
+    )
+}
+
+fn disable_with_intent(
+    tx: &Transaction,
+    flow_id: &str,
+    actor: &Actor,
+    reason: &str,
+    now_ms: i64,
+    displace_if_unchanged: bool,
+) -> std::result::Result<bool, InstallError> {
     let Some(record) = flow(tx, flow_id)? else {
         return Err(InstallError::NoSuchFlow(flow_id.to_owned()));
     };
@@ -2340,6 +2361,11 @@ pub fn disable(
             && !record.enabled
             && !by.is_some_and(|by| by.starts_with(OPERATOR_ACTOR_PREFIX));
         if !takes_over {
+            // An operator can stop a pending Resume without changing an
+            // existing pause or its attribution.
+            if displace_if_unchanged {
+                crate::restore_at_rest::customs::displace_attempt(tx, flow_id, now_ms)?;
+            }
             return Ok(false);
         }
         let taken = tx.execute(
@@ -2351,6 +2377,7 @@ pub fn disable(
             return Ok(false);
         }
     }
+    crate::restore_at_rest::customs::displace_attempt(tx, flow_id, now_ms)?;
     if matches!(actor, Actor::Operator(_)) {
         crate::decisions::close_stale_reenable(tx, flow_id, now_ms)?;
     }
@@ -2779,8 +2806,7 @@ impl Runtime {
                 return Ok(false);
             }
             let owner = crate::agent_move::restored_use::flow_owner(tx, flow_id)?;
-            crate::restore_at_rest::customs::displace_attempt(tx, flow_id, now)?;
-            disable(tx, flow_id, actor, "uninstalled", now)?;
+            disable_with_intent(tx, flow_id, actor, "uninstalled", now, true)?;
             if facts.is_instance() {
                 crate::templates::end(tx, flow_id, now)?;
             }

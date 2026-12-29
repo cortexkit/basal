@@ -92,10 +92,15 @@ fn needs_statements(conn: &Connection, flow: &str, version: u32) -> Result<bool>
 }
 
 /// The card expired without a decision. It gets a successor in the same commit
-/// if it carried statements of the vault. Returns true if the version still has
-/// no decision and is still wanted, but Basal files no other card for it.
+/// if it carried statements of the vault and was not a request to resume a
+/// restored automation. Returns true if the version still has no decision and
+/// is still wanted, but Basal files no other card for it.
 pub(crate) fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<bool> {
+    let resume = is_restored_resume(tx, card)?;
     cards::finish_attempt(tx, InstallKind::Flow, card, "expired", None, now)?;
+    if resume {
+        return Ok(false);
+    }
     if needs_statements(tx, &card.flow_id, card.version)? {
         renew(tx, &card.flow_id, card.version, now)?;
         return Ok(false);
@@ -232,6 +237,7 @@ pub(crate) fn ask_again(tx: &Transaction<'_>, only_agent: Option<&str>, now: i64
         .prepare(
             "SELECT c.flow_id,c.version FROM install_cards c
              WHERE c.provider IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM restored_customs w WHERE w.flow_id=c.flow_id AND w.version=c.version)
                AND ((c.state='expired' AND c.decided_at>=?2)
                     OR (c.state IN ('expired','withdrawn') AND c.retry_at IS NOT NULL))
                AND (?1 IS NULL OR c.flow_id IN
