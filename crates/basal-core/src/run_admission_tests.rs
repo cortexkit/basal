@@ -314,8 +314,9 @@ fn waiting_catalog_pin_checks_use_indexed_package_and_version() {
         .store
         .read(|conn| {
             let sql = format!(
-                "EXPLAIN QUERY PLAN SELECT {}",
-                crate::standing::not_waiting_catalog("?1")
+                "EXPLAIN QUERY PLAN SELECT f.flow_id FROM flows f
+                 WHERE f.flow_id=?1 AND {}",
+                crate::standing::not_waiting_catalog("f.flow_id")
             );
             Ok(conn
                 .prepare(&sql)?
@@ -325,6 +326,8 @@ fn waiting_catalog_pin_checks_use_indexed_package_and_version() {
         .unwrap();
     let active = "SEARCH active USING INDEX catalog_installs_active (package=?)";
     let pin = "SEARCH i USING INDEX sqlite_autoindex_catalog_installs_1 (package=? AND version=?)";
+    let flow = "SEARCH catalog_flow USING INDEX sqlite_autoindex_flows_1 (flow_id=?)";
+    assert!(plan.iter().any(|row| row.contains(flow)), "{plan:?}");
     assert!(plan.iter().any(|row| row.contains(active)), "{plan:?}");
     assert!(plan.iter().any(|row| row.contains(pin)), "{plan:?}");
 }
@@ -333,23 +336,40 @@ fn waiting_catalog_pin_checks_use_indexed_package_and_version() {
 fn waiting_catalog_events_queue_until_confirmation() {
     let f = Fixture::new("catalog-waiting-event");
     f.event("waiting");
+    f.event("unrelated");
     f.schema();
     f.catalog_copy("waiting");
     f.catalog_wait(true);
     let path = f.path(Arc::new(NoHooks));
     let ctx = ctx(100);
+    let draining = |on| f.store.write(|tx| admission::set_draining(tx, on)).unwrap();
+    draining(true);
     let report = path
         .admit_events(&[notice(1), notice(2)], &ctx, || Ok(()))
         .unwrap();
-    assert_eq!(report.queued, 2);
+    assert_eq!(report.queued, 4);
     assert_eq!(report.admitted, 0);
+    draining(false);
+    let receipts = |flow| {
+        f.store
+            .read(|conn| {
+                Ok(conn
+                    .prepare("SELECT state FROM event_receipts WHERE flow_id=?1 ORDER BY rowid")?
+                    .query_map([flow], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+    assert_eq!(path.drain_event_backlog(&ctx).unwrap(), 2);
     assert_eq!(path.drain_event_backlog(&ctx).unwrap(), 0);
-    assert_eq!(f.count("trigger_inbox"), 0);
-    assert_eq!(f.count("event_receipts"), 2);
+    assert_eq!(receipts("unrelated"), ["admitted", "admitted"]);
+    assert_eq!(receipts("waiting"), ["backlog", "backlog"]);
+    assert_eq!(f.count("trigger_inbox"), 2);
     f.catalog_wait(false);
     assert_eq!(path.drain_event_backlog(&ctx).unwrap(), 2);
     assert_eq!(path.drain_event_backlog(&ctx).unwrap(), 0);
-    assert_eq!(f.count("trigger_inbox"), 2);
+    assert_eq!(receipts("waiting"), ["admitted", "admitted"]);
+    assert_eq!(f.count("trigger_inbox"), 4);
 }
 
 #[test]

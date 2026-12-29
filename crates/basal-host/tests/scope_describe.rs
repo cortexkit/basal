@@ -436,6 +436,16 @@ fn targeted_flow_uses_module_scope_apply_and_leaves_other_slots_on_refusal() {
             let key = transport.target_flow(&request, &call).unwrap();
             assert_eq!(key, "target:agent-a");
             assert_eq!(transport.provider_ready(&key, "plexus", "echo"), Ok(()));
+            let synced = transport.flow_scope_session().unwrap();
+            let pin =
+                |session, run, agent, now| transport.retained_target_pin(session, run, agent, now);
+            let live = pin(synced, "run-x", "agent-a", call.expires_at_ms - 1).unwrap();
+            assert_eq!(live.scope_ref, "agent-a");
+            assert_eq!(live.epoch, 1);
+            assert!(pin(session, "run-x", "agent-a", 0).is_none());
+            assert!(pin(synced, "run-x", "agent-a", call.expires_at_ms).is_none());
+            assert!(pin(synced, "run-other", "agent-a", 0).is_none());
+            assert!(pin(synced, "run-x", "agent-other", 0).is_none());
             call.agent = "agent-b".into();
             let refused = transport.target_flow(&request, &call).unwrap_err();
             assert_eq!(
@@ -483,9 +493,12 @@ fn targeted_flow_uses_module_scope_apply_and_leaves_other_slots_on_refusal() {
                     "carriers":[{"principal":{"kind":"reserved","module_id":"basal"},"targets":["plexus"]}]
                 })
             );
+            transport.configure_flow(&key, None);
+            assert!(pin(synced, "run-x", "agent-a", 0).is_none());
             transport.attach_flow_authority(handle, runtime);
             assert!(!transport.flow_scope_session().unwrap().synced);
             assert!(transport.provider_ready(&key, "plexus", "echo").is_err());
+            assert!(pin(synced, "run-x", "agent-a", 0).is_none());
         },
     );
 }

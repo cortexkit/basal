@@ -77,6 +77,12 @@ pub struct TargetScopes {
 }
 
 impl TargetScopes {
+    pub(crate) fn live_pin(&self, run: &str, agent: &str, now: i64) -> Option<&TargetScope> {
+        self.pins
+            .get(&(run.into(), agent.into()))
+            .filter(|pin| pin.expires_at_ms > now)
+    }
+
     pub(crate) fn pinned(&self, run: &str, agent: &str) -> Option<&str> {
         self.pins
             .get(&(run.into(), agent.into()))

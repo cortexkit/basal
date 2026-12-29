@@ -115,25 +115,26 @@ fn waiting_catalog_pin(version: &str) -> String {
     format!(
         "EXISTS(SELECT 1 FROM catalog_installs i
          JOIN catalog_installs active ON active.package=i.package AND active.installed=1
-         WHERE f.removed=0 AND i.package=f.package AND i.version={version}
+         WHERE catalog_flow.removed=0 AND i.package=catalog_flow.package AND i.version={version}
            AND i.revoked_at IS NULL AND active.revoked_at IS NULL
            AND (i.awaiting_local_check=1 OR active.awaiting_local_check=1)
            AND NOT EXISTS(SELECT 1 FROM instance_revocations r
-                          WHERE r.flow_id=f.flow_id AND r.version=i.version)
+                          WHERE r.flow_id=catalog_flow.flow_id AND r.version=i.version)
            AND (EXISTS(SELECT 1 FROM catalog_copies c
-                       WHERE c.flow_id=f.flow_id AND c.package=f.package AND c.agent_id=f.owner)
+                       WHERE c.flow_id=catalog_flow.flow_id AND c.package=catalog_flow.package
+                         AND c.agent_id=catalog_flow.owner)
                  OR (EXISTS(SELECT 1 FROM instance_install_ids p JOIN template_instances t USING(flow_id)
-                            WHERE p.flow_id=f.flow_id AND p.version=i.version)
+                            WHERE p.flow_id=catalog_flow.flow_id AND p.version=i.version)
                      AND NOT EXISTS(SELECT 1 FROM package_versions p
-                                    WHERE p.package=f.package AND p.version=i.version))))"
+                                    WHERE p.package=catalog_flow.package AND p.version=i.version))))"
     )
 }
 
 /// A scheduler uses the flow's approved pin even while replacing an older schedule.
 pub(crate) fn not_waiting_catalog(flow: &str) -> String {
     format!(
-        "NOT EXISTS(SELECT 1 FROM flows f WHERE f.flow_id={flow} AND {})",
-        waiting_catalog_pin("f.approved_version")
+        "NOT EXISTS(SELECT 1 FROM flows catalog_flow WHERE catalog_flow.flow_id={flow} AND {})",
+        waiting_catalog_pin("catalog_flow.approved_version")
     )
 }
 
@@ -146,7 +147,7 @@ pub(crate) fn flow_catalog_wait(conn: &Connection, flow: &str) -> Result<bool> {
 pub(crate) fn pin_catalog_wait(conn: &Connection, flow: &str, version: u32) -> Result<bool> {
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT EXISTS(SELECT 1 FROM flows f WHERE f.flow_id=?1 AND {})",
+            "SELECT EXISTS(SELECT 1 FROM flows catalog_flow WHERE catalog_flow.flow_id=?1 AND {})",
             waiting_catalog_pin("?2")
         ))?
         .query_row(params![flow, version], |r| r.get(0))?)

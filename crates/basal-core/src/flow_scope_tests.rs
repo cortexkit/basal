@@ -30,6 +30,7 @@ use crate::{Runtime, Store, run_driver::Gate, runtime_authorization_regressions:
 use basal_host::{
     flow_refusal::FlowRefusal,
     flow_scope::{RegisteredScope, ScopeSession, ScopedRoutes},
+    target_scope::TargetScope,
     transport::{Transport, WireError},
 };
 use serde_json::{Value, json};
@@ -73,6 +74,7 @@ struct ScopeDaemon {
     epochs: Mutex<BTreeMap<String, u64>>,
     sent: Mutex<Vec<Published>>,
     routes: Mutex<ScopedRoutes<u64>>,
+    target_pins: Mutex<BTreeMap<(String, String), TargetScope>>,
     event_fetches: Mutex<Vec<(String, Value)>>,
 }
 
@@ -96,6 +98,7 @@ impl ScopeDaemon {
             catalog_edit: Default::default(),
             synced: false.into(),
             connection: 1.into(),
+            target_pins: Default::default(),
             refused_flow: Default::default(),
             epochs: Default::default(),
             sent: Default::default(),
@@ -210,6 +213,24 @@ impl Transport for ScopeDaemon {
     }
     fn configure_flow(&self, key: &str, scope: Option<RegisteredScope>) {
         self.routes.lock().unwrap().configure(key, scope);
+    }
+    fn retained_target_pin(
+        &self,
+        session: ScopeSession,
+        run: &str,
+        agent: &str,
+        now: i64,
+    ) -> Option<TargetScope> {
+        let current = self.flow_scope_session()?;
+        if !current.synced || !session.synced || session.connection != current.connection {
+            return None;
+        }
+        self.target_pins
+            .lock()
+            .unwrap()
+            .get(&(run.into(), agent.into()))
+            .filter(|pin| pin.expires_at_ms > now)
+            .cloned()
     }
     fn provider_ready(&self, key: &str, module: &str, action: &str) -> Result<(), FlowRefusal> {
         self.routes.lock().unwrap().ready(key, module, action)

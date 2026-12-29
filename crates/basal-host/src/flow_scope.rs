@@ -373,6 +373,12 @@ impl<H: Copy + Eq> ScopedRoutes<H> {
         self.flows.contains_key(key) && !self.ended(key)
     }
 
+    pub(crate) fn configured_scope(&self, key: &str, selector: &FlowScope) -> bool {
+        self.flows
+            .get(key)
+            .is_some_and(|(scope, _)| &scope.selector == selector && !self.ended(key))
+    }
+
     pub fn retain_flow_routes_for(
         &mut self,
         flow_id: &str,

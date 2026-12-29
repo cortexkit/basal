@@ -288,7 +288,7 @@ impl Runtime {
         let retire_ref = scope_ref.clone();
         let pinned = pin == Some(scope_ref.as_str());
         let target_agent = call.agent.clone();
-        let target_pin = (request.run_id.clone(), target_agent.clone());
+        let report_agent = target_agent.clone();
         let dispatch = (request.run_id.clone(), request.position);
         let request = request.clone();
         let accepted_identity = candidate.clone();
@@ -349,18 +349,10 @@ impl Runtime {
                                 .get_mut(&dispatch)
                             && active.connection == session.connection
                             && active.candidate.same_identity(&accepted_identity)
-                            && active.target.as_deref() == Some(target_pin.1.as_str())
+                            && active.target.as_deref() == Some(report_agent.as_str())
                         {
-                            active.target_lease = Some(key.clone());
+                            active.target_lease = Some(key);
                         }
-                        progress.accepted_targets.insert(
-                            target_pin,
-                            publisher::AcceptedTarget {
-                                key,
-                                source: accepted_identity,
-                                expires_at: expires_at_ms,
-                            },
-                        );
                     }
                 }
             }),

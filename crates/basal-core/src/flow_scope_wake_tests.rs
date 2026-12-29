@@ -206,7 +206,19 @@ fn waiting_catalog_scope_keeps_only_the_published_head_of_authorized_work() {
 
 #[test]
 fn waiting_catalog_scope_keeps_only_the_authorized_calls_target_pin() {
-    use crate::flow_scope::publisher::{self, AcceptedTarget};
+    for outcome in [PinProof::Live, PinProof::Missing, PinProof::StaleEpoch] {
+        check_target_pin(outcome);
+    }
+}
+
+enum PinProof {
+    Live,
+    Missing,
+    StaleEpoch,
+}
+
+fn check_target_pin(outcome: PinProof) {
+    use crate::flow_scope::publisher;
 
     let (fixture, daemon, copy) = three_kinds();
     let rt = &fixture.rt;
@@ -237,16 +249,22 @@ fn waiting_catalog_scope_keeps_only_the_authorized_calls_target_pin() {
                 reference, crate::store::sqlite_integer(epoch)?, copy, run.flow_version,
                 source.install, crate::store::sqlite_integer(source.incarnation)?, agent, expiry,
             ])?;
-            pins.push(((run_id.to_string(), agent.to_string()), AcceptedTarget {
-                key: (reference.to_string(), epoch), source: source.clone(), expires_at: expiry,
+            if reference == "target-wanted" && matches!(outcome, PinProof::Missing) {
+                continue;
+            }
+            let epoch = if reference == "target-wanted" && matches!(outcome, PinProof::StaleEpoch) {
+                epoch - 1
+            } else {
+                epoch
+            };
+            pins.push(((run_id.to_string(), agent.to_string()), TargetScope {
+                scope_ref: reference.to_string(), epoch, expires_at_ms: expiry, delegates: false,
             }));
         }
         let held = rt.retain_dispatch_scope(tx, &run, 0, Some("wanted".into()))?.unwrap();
         Ok((held, pins))
     }).unwrap();
-    basal_proto::util::lock(&rt.shared.flow_scope_progress)
-        .accepted_targets
-        .extend(pins);
+    daemon.target_pins.lock().unwrap().extend(pins);
     write(
         rt,
         "UPDATE catalog_installs SET awaiting_local_check=1 WHERE package='example--flow-event'",
@@ -261,7 +279,11 @@ fn waiting_catalog_scope_keeps_only_the_authorized_calls_target_pin() {
             })
             .unwrap()
     };
-    assert_eq!(open(), ["target-wanted"]);
+    if matches!(outcome, PinProof::Live) {
+        assert_eq!(open(), ["target-wanted"]);
+    } else {
+        assert!(open().is_empty());
+    }
     drop(held);
     assert!(!publisher.reconcile(rt, wire.as_ref()));
     assert!(open().is_empty());

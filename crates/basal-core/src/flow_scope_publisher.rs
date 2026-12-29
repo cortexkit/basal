@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use basal_host::{
     flow_scope::{HeadScope, ScopeSession, registered},
+    target_scope::TargetScope,
     transport::{Transport, WireError},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -37,15 +38,10 @@ pub(crate) struct ScopeProgress {
     pub connection: Option<u64>,
     pub issues: Vec<ScopeIssue>,
     pub target_issues: BTreeMap<(String, u32, String), (i64, ScopeIssue)>,
-    pub(super) accepted_targets: BTreeMap<(String, String), AcceptedTarget>,
     transport: Option<std::sync::Weak<dyn Transport>>,
 }
 
-pub(super) struct AcceptedTarget {
-    pub(super) key: (String, u64),
-    pub(super) source: Candidate,
-    pub(super) expires_at: i64,
-}
+type TargetPins = BTreeMap<(String, String), Option<TargetScope>>;
 
 #[derive(Default)]
 pub struct ScopePublisher {
@@ -558,6 +554,26 @@ impl ScopePublisher {
                 return Ok(Attempt::Stable(issues));
             }
         }
+        // Snapshot transport pins outside the writer. Calls that have already
+        // selected a lease retain its exact identity in their dispatch state.
+        let pins = if same_connection {
+            let keys = basal_proto::util::lock(&rt.shared.scope_dispatches)
+                .active
+                .iter()
+                .filter(|(_, active)| {
+                    active.connection == session.connection && active.target_lease.is_none()
+                })
+                .filter_map(|((run, _), active)| Some((run.clone(), active.target.clone()?)))
+                .collect::<BTreeSet<_>>();
+            keys.into_iter()
+                .map(|(run, agent)| {
+                    let pin = transport.retained_target_pin(session, &run, &agent, now);
+                    ((run, agent), pin)
+                })
+                .collect()
+        } else {
+            TargetPins::new()
+        };
         let attempt = rt
             .store()
             .write(|tx| {
@@ -575,7 +591,13 @@ impl ScopePublisher {
                     }
                 }
                 let keep = if same_connection {
-                    self.keep_waiting_dispatches(rt, tx, now, session, &progress)?
+                    let checked_at = rt.config.clock.now_ms();
+                    let Some(keep) =
+                        self.keep_waiting_dispatches(rt, tx, checked_at, session, &pins)?
+                    else {
+                        return Ok(Attempt::InputsChanged("target_dispatch"));
+                    };
+                    keep
                 } else {
                     BTreeSet::new()
                 };
@@ -590,18 +612,9 @@ impl ScopePublisher {
             self.connection = Some(session.connection);
             self.published.clear();
             progress.target_issues.clear();
-            progress.accepted_targets.clear();
             basal_proto::util::lock(&rt.shared.scope_dispatches).connection = None;
         }
         retain_target_issues(&mut progress, &stored, now);
-        let ends = plan
-            .ends
-            .iter()
-            .map(|end| (end.scope_ref.as_str(), end.scope_epoch))
-            .collect::<BTreeSet<_>>();
-        progress.accepted_targets.retain(|_, target| {
-            target.expires_at > now && !ends.contains(&(target.key.0.as_str(), target.key.1))
-        });
         progress.connection = Some(session.connection);
         drop(progress);
         self.send(rt, transport, session, &mut plan)?;
@@ -614,8 +627,8 @@ impl ScopePublisher {
         conn: &Connection,
         now: i64,
         session: ScopeSession,
-        progress: &ScopeProgress,
-    ) -> Result<BTreeSet<(String, u64)>> {
+        pins: &TargetPins,
+    ) -> Result<Option<BTreeSet<(String, u64)>>> {
         let mut dispatches = basal_proto::util::lock(&rt.shared.scope_dispatches);
         let mut keep = BTreeSet::new();
         for ((run, _), active) in dispatches
@@ -636,14 +649,43 @@ impl ScopePublisher {
             {
                 continue;
             }
-            if let Some(lease) = &active.target_lease {
-                keep.insert(lease.clone());
-            } else if let Some(agent) = &active.target {
-                if let Some(target) = progress.accepted_targets.get(&(run.clone(), agent.clone()))
-                    && target.expires_at > now
-                    && source.same_identity(&target.source)
+            if let Some(agent) = &active.target {
+                let lease = if let Some((reference, epoch)) = &active.target_lease {
+                    Some((reference.as_str(), *epoch, None))
+                } else {
+                    // A dispatch registered after the snapshot needs one of
+                    // its own before any session can be ended by this pass.
+                    let Some(pin) = pins.get(&(run.clone(), agent.clone())) else {
+                        return Ok(None);
+                    };
+                    pin.as_ref()
+                        .map(|pin| (pin.scope_ref.as_str(), pin.epoch, Some(pin.expires_at_ms)))
+                };
+                if let Some((reference, epoch, expiry)) = lease
+                    && conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM flow_scope_sessions
+                           WHERE ref=?1 AND epoch=?2 AND flow_id=?3 AND version=?4
+                             AND install_id=?5 AND incarnation=?6 AND agent_id=?7
+                             AND ended_at_ms IS NULL AND expires_at_ms>?8
+                             AND (?9 IS NULL OR expires_at_ms=?9))",
+                        )?
+                        .query_row(
+                            params![
+                                reference,
+                                crate::store::sqlite_integer(epoch)?,
+                                source.flow,
+                                source.version,
+                                source.install,
+                                crate::store::sqlite_integer(source.incarnation)?,
+                                agent,
+                                now,
+                                expiry
+                            ],
+                            |row| row.get::<_, bool>(0),
+                        )?
                 {
-                    keep.insert(target.key.clone());
+                    keep.insert((reference.to_owned(), epoch));
                 }
             } else {
                 for (reference, published) in &self.published {
@@ -654,7 +696,7 @@ impl ScopePublisher {
             }
             active.retained = true;
         }
-        Ok(keep)
+        Ok(Some(keep))
     }
 
     /// Which agent each of these authors names, if any. Asks the registry,

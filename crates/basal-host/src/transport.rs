@@ -146,6 +146,16 @@ pub trait Transport: Send + Sync {
         ))
     }
     fn set_target_authorizer(&self, _authorize: Arc<crate::target_scope::TargetAuthorizer>) {}
+    /// Reads an accepted, configured target pin on this connection without I/O.
+    fn retained_target_pin(
+        &self,
+        _session: ScopeSession,
+        _run: &str,
+        _agent: &str,
+        _now: i64,
+    ) -> Option<crate::target_scope::TargetScope> {
+        None
+    }
     fn flow_head_configured(&self, _key: &str) -> bool {
         true
     }
@@ -1418,6 +1428,40 @@ impl Transport for SubcTransport {
             .target_authorizer
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(authorize);
+    }
+
+    fn retained_target_pin(
+        &self,
+        session: ScopeSession,
+        run: &str,
+        agent: &str,
+        now: i64,
+    ) -> Option<crate::target_scope::TargetScope> {
+        let state = self
+            .flow_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let current = state.authority.session();
+        if state.control.is_none()
+            || !session.synced
+            || !current.synced
+            || current.connection != session.connection
+        {
+            return None;
+        }
+        let pin = self
+            .target_scopes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .live_pin(run, agent, now)?
+            .clone();
+        let selector = pin.selector();
+        let configured = self
+            .routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .configured_scope(&pin.route_key(), &selector);
+        (configured && state.authority.accepted(&selector)).then_some(pin)
     }
 
     fn flow_head_configured(&self, key: &str) -> bool {
