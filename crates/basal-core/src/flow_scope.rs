@@ -1,5 +1,6 @@
 //! Scope publication and readiness for persisted flow versions.
 use crate::error::Result;
+use crate::restore_at_rest::undo::denial::denied;
 use basal_host::flow_refusal::FlowRefusal;
 use basal_host::flow_scope::{catalog_flow_route_key, flow_route_key, route_key};
 use rusqlite::{Transaction, params};
@@ -49,8 +50,48 @@ impl Drop for ScopeDispatch {
     }
 }
 
-const LIVE_RUN_VERSIONS_SQL: &str = "SELECT DISTINCT flow_version FROM live_runs WHERE flow_id=?1";
-const OPEN_OBLIGATION_VERSIONS_SQL: &str = "SELECT DISTINCT h.flow_version FROM run_history h JOIN obligations o USING(run_id) WHERE h.flow_id=?1 AND o.state<>'settled'";
+// Unmanaged scopes also retain work without an approval row. Only exclude
+// denied identities here, not work whose installation cannot be resolved.
+macro_rules! retained_versions {
+    ($run:literal, $from:literal, $where:literal) => {
+        concat!(
+            "SELECT DISTINCT ",
+            $run,
+            ".flow_version FROM ",
+            $from,
+            " LEFT JOIN catalog_run_installs c ON c.run_id=",
+            $run,
+            ".run_id AND c.flow_id=",
+            $run,
+            ".flow_id
+              LEFT JOIN instance_install_ids p ON p.flow_id=",
+            $run,
+            ".flow_id AND p.version=",
+            $run,
+            ".flow_version
+              LEFT JOIN installs i ON i.flow_id=",
+            $run,
+            ".flow_id AND i.version=",
+            $run,
+            ".flow_version
+              WHERE ",
+            $run,
+            ".flow_id=?1",
+            $where,
+            " AND NOT ",
+            denied!(
+                "COALESCE(c.install_id,p.install_id,i.install_id)",
+                concat!($run, ".flow_version")
+            )
+        )
+    };
+}
+const LIVE_RUN_VERSIONS_SQL: &str = retained_versions!("live_runs", "live_runs", "");
+const OPEN_OBLIGATION_VERSIONS_SQL: &str = retained_versions!(
+    "run_history",
+    "run_history JOIN obligations o USING(run_id)",
+    " AND o.state<>'settled'"
+);
 
 impl crate::runtime::Runtime {
     pub(crate) fn retain_dispatch_scope(

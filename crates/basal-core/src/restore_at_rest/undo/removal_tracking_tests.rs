@@ -22,6 +22,8 @@ use crate::{Config, Result, Runtime, Store, cards, install, secret_revocation};
 
 #[path = "copied_denial_tests.rs"]
 mod copied_denials;
+#[path = "denial_serving_tests.rs"]
+mod denial_serving;
 
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "track-removals",

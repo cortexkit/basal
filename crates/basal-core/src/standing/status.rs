@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::Result;
+use crate::{Result, restore_at_rest::undo::denial::denied};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum History {
@@ -53,7 +53,8 @@ pub(crate) fn own_status(
                     i.version IS w.version OR (i.version<w.version AND (i.state='approved' OR i.approved_at IS NOT NULL)),
                     i.version IS w.version AND EXISTS (
                         SELECT 1 FROM local_install_ids l WHERE l.install_id=c.install_id),
-                    c.install_id IS w.install_id
+                    c.install_id IS w.install_id,",
+             denied!("i.install_id", "i.version"), "
              FROM installs i JOIN flows f USING(flow_id) LEFT JOIN install_cards c USING(flow_id,version)
              LEFT JOIN restored_customs w USING(flow_id)
              WHERE i.flow_id=?1 AND (?2 IS NULL OR i.version=?2)
@@ -80,6 +81,12 @@ pub(crate) fn own_status(
                 if status.card_state.as_deref() != Some("pending") || !row.get::<_, bool>(12)? {
                     disposition = None;
                 }
+            } else if row.get::<_, bool>(13)? && status.state != "revoked" {
+                // Denying an installation identity does not permanently revoke the version.
+                status.state = "validated".into();
+                status.card_state = None;
+                status.rejected_reason = None;
+                disposition = None;
             } else if status.state == "superseded" {
                 status.history = Some(match (row.get(8)?, row.get(9)?) {
                     (true, _) => History::Replaced,
@@ -138,7 +145,7 @@ pub(crate) fn instance_version(
     Ok(conn
         .query_row(
             concat!(
-            "SELECT i.version,", instance_revoked!("i.version"), " AS revoked
+            "SELECT i.version,", instance_revoked!("i.version"), " OR ", denied!("i.install_id", "i.version"), " AS revoked
              FROM instance_install_ids i JOIN flows f USING(flow_id)
              WHERE i.flow_id=?1 AND (?2 IS NULL OR i.version=?2)
              ORDER BY (NOT revoked AND i.version IS f.approved_version) DESC,i.version DESC LIMIT 1"

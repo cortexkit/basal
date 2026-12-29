@@ -398,11 +398,20 @@ pub(crate) fn materialize_version(
     version: u32,
     now: i64,
 ) -> crate::Result<()> {
-    if !tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM instance_install_ids WHERE flow_id=?1 AND version=?2)",
-        params![id, version],
-        |r| r.get::<_, bool>(0),
-    )? {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT install_id FROM instance_install_ids WHERE flow_id=?1 AND version=?2",
+            params![id, version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(install_id) = existing {
+        if crate::restore_at_rest::undo::denial::is_denied(tx, &install_id, version)? {
+            return Err(CoreError::Invalid(format!(
+                "installation for {id} v{version} was revoked"
+            )));
+        }
+    } else {
         let install_id = cards::mint_install_id(tx)?;
         tx.execute(
             "INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES (?1,?2,?3)",

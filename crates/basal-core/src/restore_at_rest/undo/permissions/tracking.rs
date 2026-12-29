@@ -64,13 +64,6 @@ pub(crate) fn binding(conn: &Connection) -> rusqlite::Result<Option<Binding>> {
         .optional()
 }
 
-fn scope_fields(scope: RemovalScope) -> (&'static str, Option<NonZeroU32>) {
-    match scope {
-        RemovalScope::AllVersions {} => ("all_versions", None),
-        RemovalScope::OneVersion { version } => ("one_version", Some(version)),
-    }
-}
-
 fn record_digest(
     binding: &Binding,
     identity: &RemovalSource,
@@ -105,7 +98,7 @@ fn insert(
             scope: removal.scope,
         },
     };
-    let (scope, scope_version) = scope_fields(removal.scope);
+    let (scope, scope_version) = removal.scope.sql_fields();
     let digest = record_digest(binding, &identity, removal, disposition);
     let added = tx.execute(
         "INSERT INTO undo_removals(seq,flow_id,install_id,scope,scope_version,version,catalog,retirement,disposition,digest)
