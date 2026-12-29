@@ -784,7 +784,7 @@ async fn second_restore_keeps_the_original_differences_and_denials() {
 }
 
 #[tokio::test]
-async fn ordinary_startup_ignores_catalog_marker_but_invalid_restore_cannot_start() {
+async fn ordinary_startup_serves_catalog_but_incomplete_restore_cannot_start() {
     let fixture = Fixture::new();
     echo_kind(&fixture.catalog, OpKind::Query);
     let a1 = query_version(&fixture, 1);
@@ -795,14 +795,6 @@ async fn ordinary_startup_ignores_catalog_marker_but_invalid_restore_cannot_star
         transport,
         _dir: dir,
     };
-    let db = Connection::open(backup.db()).unwrap();
-    db.execute(
-        "INSERT INTO meta(key,value) VALUES('restore.catalog','{}')",
-        [],
-    )
-    .unwrap();
-    drop(db);
-
     let mut reads = Reads::arm(&backup);
     let mut ordinary = Service::start(&backup, Clock::manual(FIXTURE_START_MS), true, true).await;
     assert!(matches!(ordinary.store.restore_hold(), RestoreHold::Absent));
@@ -818,22 +810,30 @@ async fn ordinary_startup_ignores_catalog_marker_but_invalid_restore_cannot_star
     assert_eq!(asks(&body["result"], false), Some(&json!(false)));
     reads.finish(permit, ordinary).await;
 
-    let db = Connection::open(backup.db()).unwrap();
-    db.execute(
-        "INSERT INTO meta(key,value) VALUES('restore.at_rest','{}')",
-        [],
-    )
-    .unwrap();
-    drop(db);
-    let staged = Store::open(backup.db(), Durability::throwaway()).unwrap();
-    assert!(matches!(staged.restore_hold(), RestoreHold::Invalid(_)));
-    drop(staged);
-
     // The real service exits when preparation fails. Exercise the same opening
     // path without terminating the test process or starting any adapters.
     let read_count = backup.reads();
-    let config = service_config(backup.db().to_owned(), Fixture::config());
-    assert!(Module::prepare(&config, None, Arc::new(NoHooks)).is_err());
-    assert_eq!(backup.reads(), read_count);
-    assert_eq!(backup.ack_ids(), [G]);
+    // The Catalog marker survives a completed review. Without the saved outcome
+    // of that review, startup cannot treat the database as never restored.
+    for key in ["restore.catalog", "restore.at_rest"] {
+        let db = Connection::open(backup.db()).unwrap();
+        db.execute("INSERT INTO meta(key,value) VALUES(?1,'{}')", [key])
+            .unwrap();
+        drop(db);
+        let staged = Store::open(backup.db(), Durability::throwaway()).unwrap();
+        assert!(
+            matches!(staged.restore_hold(), RestoreHold::Invalid(_)),
+            "{key}"
+        );
+        drop(staged);
+
+        let config = service_config(backup.db().to_owned(), Fixture::config());
+        assert!(Module::prepare(&config, None, Arc::new(NoHooks)).is_err());
+        assert_eq!(backup.reads(), read_count);
+        assert_eq!(backup.ack_ids(), [G]);
+        Connection::open(backup.db())
+            .unwrap()
+            .execute("DELETE FROM meta WHERE key=?1", [key])
+            .unwrap();
+    }
 }
