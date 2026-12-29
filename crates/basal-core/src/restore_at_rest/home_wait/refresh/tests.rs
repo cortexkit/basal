@@ -167,6 +167,102 @@ fn run_page(rt: &Runtime, homes: &dyn Transport, cleared: usize, remaining: bool
 }
 
 #[test]
+fn restored_home_wait_retires_copied_yes_and_allows_only_a_fresh_card() {
+    use basal_host::{DecisionAnswer, DecisionContext, DecisionKind, DecisionPath, DisabledReason};
+
+    use crate::decisions::{self, Answered, CardState};
+
+    const OWNER: &str = "agent-cards";
+    let rule = DecisionContext::Reenable {
+        disabled_at_ms: 5,
+        disabled_reason: DisabledReason::RunLimitSaturated,
+        limit: 1,
+        window_ms: 60_000,
+        saturated_windows: 2,
+    };
+    let f = staged_with("refresh-copied-yes", &[OWNER], |tx| {
+        tx.execute_batch(
+            "UPDATE flows SET approved_version=1,disabled_by='runtime',disabled_reason='rate',disabled_at=5;
+             INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,approval_ref,state,installed_at)
+               SELECT flow_id,1,zeroblob(32),'{\"id\":\"agent-cards\",\"version\":1,\"purpose\":\"test\",\"explanation\":\"Test a re-enable card through a restore.\",\"trigger\":{\"schedule\":{\"interval\":\"1h\"}}}',
+                      'return 1',owner,'approved-copy','approved',1 FROM flows;",
+        )?;
+        decisions::record_auto_disable(tx, OWNER, &rule, 5)?;
+        tx.execute_batch("UPDATE decision_cards SET consent_path='consent:approvals',elicitation_id='copied-yes',raised_revision=revision")?;
+        Ok(())
+    });
+    let held = held_runtime(&f);
+    let copied = held.decision_cards().unwrap().remove(0);
+    let path = DecisionPath::Consent("approvals".into());
+    let yes = |id: &str, key: &str| DecisionAnswer {
+        grant_context: None,
+        elicitation_id: id.into(),
+        choice: Some(decisions::REENABLE.into()),
+        presence_verified: true,
+        dedup_key: Some(key.into()),
+        flow_id: OWNER.into(),
+        version: 1,
+        decision: DecisionKind::Reenable,
+        run_id: None,
+        call_key: None,
+    };
+    let late = yes("copied-yes", &copied.dedup_key);
+    let assert_retired = |rt: &Runtime| {
+        let all = rt.decision_cards().unwrap();
+        assert_eq!(all[0].state, CardState::Stale);
+        assert_eq!(all[0].consent_path, None);
+    };
+    commit_finish(&held);
+    assert_retired(&held);
+    drop(held);
+
+    let rt = open_with_log(&f);
+    assert_retired(&rt);
+    assert_eq!(
+        rt.answer_decision_on(&path, &late).unwrap(),
+        Answered::NoSuchCard
+    );
+    rt.store()
+        .write(|tx| decisions::record_auto_disable(tx, OWNER, &rule, 6))
+        .unwrap();
+    assert_eq!(rt.decision_cards().unwrap().len(), 1);
+    assert!(rt.decisions_due().unwrap().is_empty());
+    run_page(
+        &rt,
+        &answering(&[OWNER], json!({"agents":[claim(OWNER, 1)]})),
+        1,
+        false,
+    );
+    assert_eq!(
+        rt.answer_decision_on(&path, &late).unwrap(),
+        Answered::NoSuchCard
+    );
+    assert!(!rt.flow(OWNER).unwrap().unwrap().enabled);
+
+    rt.store()
+        .write(|tx| {
+            // A fresh saturation belongs to the running computer, not the backup.
+            tx.execute(
+                "UPDATE flows SET disabled_by='runtime',disabled_reason='rate' WHERE flow_id=?1",
+                [OWNER],
+            )?;
+            decisions::record_auto_disable(tx, OWNER, &rule, 7)
+        })
+        .unwrap();
+    let fresh = rt.decisions_due().unwrap().remove(0);
+    assert_ne!(fresh.dedup_key, copied.dedup_key);
+    rt.select_decision_path(fresh.seq, &path, false).unwrap();
+    rt.decision_raised(fresh.seq, fresh.revision, "fresh-yes")
+        .unwrap();
+    assert_eq!(
+        rt.answer_decision_on(&path, &yes("fresh-yes", &fresh.dedup_key))
+            .unwrap(),
+        Answered::Now(CardState::Applied)
+    );
+    assert!(rt.flow(OWNER).unwrap().unwrap().enabled);
+}
+
+#[test]
 fn restored_home_wait_blocks_fresh_ensure_after_last_copy_is_detached() {
     use crate::packages::{PackageError, PackageReconciler};
 

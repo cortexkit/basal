@@ -153,6 +153,38 @@ pub(super) fn replay(card: &DecisionRecord, id: &str) -> DecisionAnswer {
 }
 
 #[test]
+fn restored_home_wait_rejects_an_inconsistent_resume_yes_before_settlement() {
+    let f = Fixture::new("restored-home-resume-yes");
+    f.store()
+        .write(|tx| {
+            seed(tx)?;
+            let watch = watch_flow();
+            let card = decisions::open_cards(tx)?
+                .into_iter()
+                .find(|c| c.flow_id == watch)
+                .unwrap();
+            let mut yes = replay(&card, card.elicitation_id.as_deref().unwrap());
+            yes.choice = Some(decisions::REENABLE.into());
+            yes.grant_context = Some(card.context()?);
+            // Release normally retires the card and detaches its provider before the
+            // wait can be seen. Pair them here to exercise the answer-side guard.
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES (?1,'fixture')",
+                [format!("restore.home.wait:{AGENT}")],
+            )?;
+            let path = DecisionPath::Consent("approvals".into());
+            assert_eq!(
+                decisions::answer_on(tx, &path, &yes, NOW)?,
+                (Answered::NoSuchCard, None)
+            );
+            assert!(crate::install::is_disabled(tx, &watch)?);
+            assert_eq!(decisions::find(tx, &path, &yes)?, Some(card));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn retires_decision_transport_without_changing_history_or_applying_old_answers() {
     let (_f, store) = copied_store("retire-decision-transport");
     let before = dump_entire_store(&store);

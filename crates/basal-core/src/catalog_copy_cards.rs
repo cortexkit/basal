@@ -8,6 +8,7 @@ use crate::bus_outbox::{CopyState, enqueue_copy_changed};
 use crate::cards::{self, CardRecord, CardState, Filing, FilingAttempt};
 use crate::catalog_consumer::StoredGrants;
 use crate::grant_growth::Growth;
+use crate::restore_at_rest::home_wait;
 use crate::{CoreError, Result, Runtime, agent_retirement as identity, catalog_use};
 
 pub(crate) struct Reservation<'a> {
@@ -64,6 +65,17 @@ pub(crate) fn current(conn: &Connection, card: &str) -> Result<bool> {
     )?)
 }
 
+pub(crate) fn may_file(conn: &Connection, card: &str) -> Result<bool> {
+    let waiting = home_wait::contains_sql("c.agent_id");
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 {CURRENT} {AVAILABLE} AND a.card_id=?1 AND NOT {waiting})"
+        ),
+        [card],
+        |r| r.get(0),
+    )?)
+}
+
 impl Runtime {
     /// The card shows the same stored grants that were used to classify its update.
     pub fn catalog_copy_update_growth(&self, card_id: &str) -> Result<Option<Vec<Growth>>> {
@@ -90,9 +102,10 @@ impl Runtime {
     /// key, so a card that did arrive is not raised twice.
     pub fn catalog_cards_to_file(&self) -> Result<Vec<(String, u32, String)>> {
         self.store().read(|conn| {
+            let waiting = home_wait::contains_sql("c.agent_id");
             Ok(conn.prepare(&format!("SELECT a.flow_id,a.version,a.card_id {CURRENT} {AVAILABLE}
                 AND (a.request IS NOT NULL OR a.statements_requested=0)
-                AND a.send_result IS NOT 'filed'
+                AND a.send_result IS NOT 'filed' AND NOT {waiting}
                 AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=c.agent_id)
                 ORDER BY a.created_at,a.card_id"))?
                 .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
@@ -150,7 +163,7 @@ impl Runtime {
     /// Claim vault preparation in a committed write before the first request.
     pub fn mark_catalog_statements_requested(&self, attempt: &FilingAttempt) -> Result<bool> {
         self.store().write(|tx| {
-            if !current(tx, &attempt.card.card_id)? {
+            if !may_file(tx, &attempt.card.card_id)? {
                 return Ok(false);
             }
             Ok(tx.execute(
@@ -238,7 +251,7 @@ pub(crate) fn filing(conn: &Connection, card: CardRecord) -> Result<Filing> {
         "SELECT provider,request,statements_requested,send_result FROM catalog_copy_cards WHERE card_id=?1", [&card.card_id],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
     )?;
-    if (started && request.is_none()) || !current(conn, &card.card_id)? {
+    if (started && request.is_none()) || !may_file(conn, &card.card_id)? {
         return Ok(Filing::Idle);
     }
     let attempt = FilingAttempt {
@@ -427,7 +440,9 @@ fn finish_and_renew(tx: &Transaction<'_>, card: &CardRecord, state: &str, now: i
             ))
         },
     )?;
-    let renew = current(tx, &card.card_id)? && identity::for_agent(tx, &card.author)?.is_none();
+    let renew = current(tx, &card.card_id)?
+        && identity::for_agent(tx, &card.author)?.is_none()
+        && !home_wait::contains(tx, &card.author)?;
     finish(tx, card, state, None, now)?;
     if renew {
         let origin = if origin == "update" {
@@ -520,6 +535,17 @@ impl Runtime {
         if !phase.applies_to(&card) {
             return Ok(true);
         }
+        let approval = answer.choice == InstallChoice::Approved && phase.decline_reason().is_none();
+        // A waiting copy cannot have a new approval card. Do not query another
+        // module about an inconsistent answer and hold up the provider's page.
+        if approval
+            && card.state == CardState::Pending
+            && self
+                .store()
+                .read(|conn| home_wait::contains(conn, &card.author))?
+        {
+            return Ok(true);
+        }
         let gate_keys = self.gate_fleet_keys(phase, InstallKind::CatalogCopy, &card, answer)?;
         let now = self.config().clock.now_ms();
         let apply = |tx: &Transaction<'_>, refusal: Option<&str>| {
@@ -561,6 +587,9 @@ impl Runtime {
             }
             if refusal == Some("agent_retired") {
                 return finish(tx, &card, "refused", refusal, now);
+            }
+            if approval && home_wait::contains(tx, &card.author)? {
+                return Ok(());
             }
             let choice = match phase.decline_reason() {
                 Some(reason) => {
@@ -652,10 +681,7 @@ impl Runtime {
                 InstallChoice::Expired => lapse(tx, &card, now),
             }
         };
-        if answer.choice == InstallChoice::Approved
-            && phase.decline_reason().is_none()
-            && card.state == CardState::Pending
-        {
+        if approval && card.state == CardState::Pending {
             let seen = identity::before_read(self, &card.author)?;
             if self
                 .store()

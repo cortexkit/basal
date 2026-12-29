@@ -39,7 +39,12 @@ impl Runtime {
     /// while a module does not answer, the work stays due.
     pub fn next_contact_at(&self) -> Result<Option<i64>> {
         let grant: Option<i64> = self.store().read(|c| {
-            Ok(c.query_row("SELECT MIN(next_poll_at) FROM flow_grant_losses WHERE state='polling' AND echoable=1", [], |r| r.get(0))?)
+            let waiting = crate::restore_at_rest::home_wait::blocks_execution_sql("l.flow_id");
+            Ok(c.query_row(
+                &format!("SELECT MIN(next_poll_at) FROM flow_grant_losses l WHERE state='polling' AND echoable=1 AND NOT {waiting}"),
+                [],
+                |r| r.get(0),
+            )?)
         })?;
         Ok([
             grant,

@@ -16,6 +16,7 @@ use crate::{
     decisions::{self, Answered, CardState, DecisionRecord},
     model::RunState,
     reconcile::Resolution,
+    restore_at_rest::home_wait,
     run_driver::{Terminal, TerminalEffects},
     run_host::RecoveredHosts,
     run_records::{Arrival, ArrivalDurability, Body, Records, State, Usage},
@@ -250,6 +251,12 @@ impl RecoveredHosts {
             .collect::<Result<Vec<_>>>()?;
         let mut due = Vec::new();
         for card in candidates {
+            if self
+                .store
+                .read(|c| home_wait::blocks_execution(c, &card.flow_id))?
+            {
+                continue;
+            }
             if card.kind == DecisionKind::Reconcile {
                 let old = before.iter().find(|s| Some(&s.id) == card.run_id.as_ref());
                 let new = after.iter().find(|s| Some(&s.id) == card.run_id.as_ref());
@@ -412,6 +419,16 @@ impl RecoveredHosts {
             Some(decisions::CANCEL) => Resolution::Cancel,
             _ => return Err(CoreError::Invalid("unknown reconcile choice".into())),
         };
+        // Cancel only closes a run. The other answers can make it runnable.
+        // The wait cannot be added on this serving handle, and an attribution
+        // change cannot make a version serve under an owner who is waiting.
+        if resolution != Resolution::Cancel
+            && self
+                .store
+                .read(|c| home_wait::blocks_execution(c, &card.flow_id))?
+        {
+            return Ok((Answered::NoSuchCard, None));
+        }
         match self.resolve(
             id,
             position,
@@ -947,6 +964,9 @@ fn upsert(
     now: i64,
     apply: bool,
 ) -> Result<bool> {
+    if home_wait::blocks_execution(tx, flow)? {
+        return Ok(false);
+    }
     let dedup = decisions::reconcile_key(flow, id, position);
     let position = crate::store::sqlite_integer(position)?;
     let instance = crate::store::sqlite_integer(instance)?;

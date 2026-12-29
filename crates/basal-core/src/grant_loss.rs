@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::restore_at_rest::home_wait;
 use crate::serving_install::{self, ServingInstall};
 use crate::{CoreError, Result, Runtime, install};
 
@@ -411,6 +412,9 @@ pub(crate) fn clear(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
 /// again. The flow stays off if a person stopped it, or answered "Keep
 /// disabled" about the loss.
 pub(crate) fn resume_under_new_approval(tx: &Transaction, flow_id: &str, now: i64) -> Result<()> {
+    if home_wait::blocks_execution(tx, flow_id)? {
+        return Ok(());
+    }
     let paused_by_loss: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM flows WHERE flow_id=?1 AND state='disabled'
                 AND disabled_by IN (?2,?3) AND disabled_reason='grant_lost' AND agent_retirement IS NULL)
@@ -446,13 +450,14 @@ fn stopped_for_a_replaced_version(
              WHERE l.version<>f.approved_version AND f.state='disabled'
                AND f.disabled_by IN (?1,?2) AND f.disabled_reason='grant_lost'
                AND f.agent_retirement IS NULL AND f.removed=0
-               AND (?3 IS NULL OR l.flow_id=?3) AND {}
+                AND (?3 IS NULL OR l.flow_id=?3) AND {} AND NOT {}
                AND (?4 IS NULL OR EXISTS(SELECT 1 FROM agent_move_flow_agents a
                    WHERE a.flow_id=l.flow_id AND a.agent_id=?4))
-               AND NOT EXISTS(SELECT 1 FROM flow_grant_losses o WHERE o.flow_id=l.flow_id
-                   AND (o.state='stopped' OR o.state='polling' AND o.version=f.approved_version))
-             ORDER BY l.flow_id",
-            crate::agent_move::not_held("l.flow_id")
+                AND NOT EXISTS(SELECT 1 FROM flow_grant_losses o WHERE o.flow_id=l.flow_id
+                    AND (o.state='stopped' OR o.state='polling' AND o.version=f.approved_version))
+              ORDER BY l.flow_id",
+            crate::agent_move::not_held("l.flow_id"),
+            home_wait::blocks_execution_sql("l.flow_id")
         ))?
         .query_map(
             params![
@@ -664,7 +669,11 @@ impl Runtime {
         let now = self.config.clock.now_ms();
         let pending = self.store().read(|c| {
             for loss in polling_losses(c)? {
-                if !eligible(c, &loss)? || (loss.echoable && loss.poll_due(now)) {
+                if !eligible(c, &loss)?
+                    || (loss.echoable
+                        && loss.poll_due(now)
+                        && !home_wait::blocks_execution(c, &loss.flow_id)?)
+                {
                     return Ok(true);
                 }
             }
@@ -683,7 +692,8 @@ impl Runtime {
                     resumed |= resume_replaced_versions(tx, Some(&loss.flow_id), None, now)?;
                     continue;
                 }
-                if !loss.echoable || !loss.poll_due(now) { continue; }
+                if !loss.echoable || !loss.poll_due(now)
+                    || home_wait::blocks_execution(tx, &loss.flow_id)? { continue; }
                 let delay = RETRY_MS.saturating_mul(1i64 << loss.failures.min(16)).min(RETRY_MAX_MS);
                 tx.execute("UPDATE flow_grant_losses SET failures=MIN(failures+1,4294967295),next_poll_at=?4 WHERE flow_id=?1 AND provider=?2 AND grant_key=?3", params![loss.flow_id,loss.provider,loss.grant,now.saturating_add(delay)])?;
                 due.push(loss);
@@ -698,7 +708,7 @@ impl Runtime {
                 continue;
             };
             self.store().write(|tx| {
-                if !eligible(tx, loss)? { return Ok(()); }
+                if !eligible(tx, loss)? || home_wait::blocks_execution(tx, &loss.flow_id)? { return Ok(()); }
                 // The answer covers only the install it was asked for. Another
                 // one can have replaced it meanwhile, even at the same version.
                 if serving_install::current(tx, &loss.flow_id)?.as_ref() != Some(&asked) { return Ok(()); }
