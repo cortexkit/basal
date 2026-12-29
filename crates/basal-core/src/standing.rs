@@ -6,7 +6,10 @@ use basal_host::flow_scope::{catalog_flow_route_key, flow_route_key};
 use rusqlite::{Connection, OptionalExtension, Row, params, types};
 
 use crate::{
-    CoreError, Result, install::Approved, model::digest, restore_at_rest::undo::denial::denied,
+    CoreError, Result,
+    install::Approved,
+    model::digest,
+    restore_at_rest::undo::denial::{denied, run_denied},
 };
 
 // Share the source joins. Scopes can join an older pinned version for work;
@@ -205,12 +208,12 @@ macro_rules! own_previously_approved {
 }
 
 macro_rules! retained_work {
-    ($live:literal, $history:literal) => {
+    ($live:expr, $history:expr) => {
         concat!(
             "SELECT flow_id,flow_version AS version FROM live_runs l",
             $live,
             " UNION SELECT h.flow_id,h.flow_version FROM run_history h JOIN obligations o USING(run_id)
-    WHERE o.state<>'settled'",
+     WHERE o.state<>'settled'",
             $history
         )
     };
@@ -229,10 +232,14 @@ macro_rules! work_ctes {
     ($projection:ident, $live:literal, $history:literal) => {
         concat!(
             "work AS (",
-            retained_work!($live, $history),
+            retained_work!(
+                concat!(" WHERE NOT ", run_denied!("l.run_id"), $live),
+                concat!(" AND NOT ", run_denied!("h.run_id"), $history)
+            ),
             "), catalog_work AS (
     SELECT l.flow_id,l.flow_version AS version,p.install_id
-    FROM live_runs l JOIN catalog_run_installs p USING(run_id,flow_id)",
+     FROM live_runs l JOIN catalog_run_installs p USING(run_id,flow_id) WHERE NOT ",
+            run_denied!("l.run_id"),
             $live,
             "
 )"
@@ -260,7 +267,7 @@ macro_rules! scope_facts {
     ($projection:ident, $columns:expr, one flow) => {
         scope_facts!(
             $projection, $columns,
-            live: " WHERE l.flow_id=?2", history: " AND +h.flow_id=?2", flow: " AND f.flow_id=?2"
+            live: " AND l.flow_id=?2", history: " AND +h.flow_id=?2", flow: " AND f.flow_id=?2"
         )
     };
     ($projection:ident, $columns:expr, every flow) => {

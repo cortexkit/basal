@@ -27,13 +27,15 @@ mod tests;
 /// the vault's own ops, so a closed run cannot use a grant again: its
 /// unsettled obligations only wait to record an outcome, and its decision
 /// cards only settle that record. Neither is checked here.
-const RETIREMENT_WORK: &str = "EXISTS(SELECT 1 FROM live_runs l WHERE l.run_id=r.run_id)
-        OR EXISTS(SELECT 1 FROM classify_costs c WHERE c.kind='flow' AND c.run_id=r.run_id AND c.charged IS NULL)
+pub(crate) const RETIREMENT_PENDING: &str =
+    "EXISTS(SELECT 1 FROM classify_costs c WHERE c.kind='flow' AND c.run_id=r.run_id AND c.charged IS NULL)
         OR EXISTS(SELECT 1 FROM outbox o WHERE o.kind='refusal_committed' AND CAST(json_extract(o.body,'$.run_id') AS TEXT)=r.run_id)";
+
+const RETIREMENT_LIVE: &str = "EXISTS(SELECT 1 FROM live_runs l WHERE l.run_id=r.run_id)";
 
 pub(crate) fn retirement_busy(conn: &Connection, flow: &str, version: u64) -> Result<bool> {
     Ok(conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM run_identities r WHERE r.flow_id=?1 AND r.flow_version=?2 AND ({RETIREMENT_WORK}))"),
+        &format!("SELECT EXISTS(SELECT 1 FROM run_identities r WHERE r.flow_id=?1 AND r.flow_version=?2 AND ({RETIREMENT_LIVE} OR {RETIREMENT_PENDING}))"),
         rusqlite::params![flow, crate::store::sqlite_integer(version)?],
         |r| r.get(0),
     )?)
@@ -41,10 +43,24 @@ pub(crate) fn retirement_busy(conn: &Connection, flow: &str, version: u64) -> Re
 
 pub(crate) fn catalog_retirement_busy(conn: &Connection, install: &str) -> Result<bool> {
     Ok(conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM catalog_run_installs r WHERE r.install_id=?1 AND ({RETIREMENT_WORK}))"),
+        &format!("SELECT EXISTS(SELECT 1 FROM catalog_run_installs r WHERE r.install_id=?1 AND ({RETIREMENT_LIVE} OR {RETIREMENT_PENDING}))"),
         [install],
         |r| r.get(0),
     )?)
+}
+
+#[cfg(test)]
+pub(crate) fn undo_retirement_busy(
+    conn: &Connection,
+    exchange_id: &str,
+    position: i64,
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM undo_denied_runs r WHERE r.exchange_id=?1 AND r.position=?2
+           AND ({RETIREMENT_LIVE} OR {RETIREMENT_PENDING}))"
+    ))?
+        .query_row(rusqlite::params![exchange_id, position], |r| r.get(0))?)
 }
 
 pub(crate) fn lifecycle(state: &State, active: bool) -> RunState {

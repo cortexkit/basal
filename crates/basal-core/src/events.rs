@@ -860,6 +860,10 @@ impl Runtime {
         let (waiting, _scope) = self.store().write(|tx| {
             let live = crate::run_store_sql::live(tx, &run.run_id)?
                 .ok_or_else(|| CoreError::NoSuchRun(run.run_id.clone()))?;
+            use crate::restore_at_rest::undo::denial::{RUN_DENIED, is_run_denied};
+            if is_run_denied(tx, &live.run_id)? {
+                return Err(CoreError::Invalid(RUN_DENIED.into()));
+            }
             if crate::standing::pin_catalog_wait(tx, &live.flow_id, live.flow_version)? {
                 Ok((true, None))
             } else {

@@ -15,6 +15,7 @@ use crate::{
     manifest::Manifest,
     model::{Run, RunState, StoredClass},
     preparation::CallPreparation,
+    restore_at_rest::undo::denial::{RUN_DENIED, is_run_denied},
     run_admission::RunAdmission,
     run_driver::{self, Driver, Gate, PrepareView, Prepared, Reply, Terminal, TerminalEffects},
     run_records::{
@@ -326,7 +327,8 @@ impl TerminalWrite for Effects {
                 params![self.now, self.live.flow_id, body],
             )?;
         }
-        if owns && self.end_instance {
+        // A terminal denied run must not end the successor's instance.
+        if owns && self.end_instance && !is_run_denied(tx, &self.live.run_id)? {
             let current: Option<i64> = tx
                 .query_row(
                     "SELECT incarnation FROM template_instances WHERE flow_id=?1",
@@ -572,7 +574,9 @@ impl run_driver::Services for Services {
     ) -> Result<Prepared> {
         let rt = self.runtime()?;
         if let Some(reason) = rt.store().read(|c| {
-            if crate::run_removal::removed(c, live)? {
+            if is_run_denied(c, &live.run_id)? {
+                Ok(Some(RUN_DENIED.into()))
+            } else if crate::run_removal::removed(c, live)? {
                 Ok(Some("the flow instance was removed".into()))
             } else {
                 crate::install::revocation(c, &live.flow_id, live.flow_version)
@@ -1308,6 +1312,9 @@ impl run_driver::Services for Services {
                 "runtime stopped for recovery".into(),
             ));
         }
+        if is_run_denied(tx, &live.run_id)? {
+            return Err(CoreError::Invalid(RUN_DENIED.into()));
+        }
         if crate::run_removal::removed(tx, live)? {
             return Err(CoreError::Invalid("the flow instance was removed".into()));
         }
@@ -1371,7 +1378,13 @@ impl Runtime {
     pub(crate) fn flush_staged_live_refusals(&self) -> Result<()> {
         let snapshots = self.log_states();
         for (id, state) in snapshots {
-            let Some(live) = self.store().read(|c| sql::live(c, &id))? else {
+            let Some(live) = self.store().read(|c| {
+                if is_run_denied(c, &id)? {
+                    return Ok(None);
+                }
+                sql::live(c, &id)
+            })?
+            else {
                 continue;
             };
             for call in state.calls.values().filter(|c| c.arrival.is_some()) {
@@ -1753,34 +1766,7 @@ impl Runtime {
                             ),
                             _ => unreachable!(),
                         };
-                        let mut terminal = Terminal::new(
-                            live.clone(),
-                            RunState::Cancelled,
-                            self.config.clock.now_ms(),
-                            self.shared.staged_hosts.as_ref().unwrap().budgets_for(id)?,
-                            Arc::new(Services {
-                                shared: Arc::downgrade(&self.shared),
-                                config: self.config.clone(),
-                                acknowledgements: Default::default(),
-                                audit_actor: None,
-                                pinned: Default::default(),
-                                uncaught: Default::default(),
-                            }),
-                        );
-                        terminal.error_kind = match cause {
-                            crate::gate::RevokeCause::Removed => Some("removed".into()),
-                            crate::gate::RevokeCause::PersonaBound => {
-                                Some("persona_bound_violation".into())
-                            }
-                            _ => None,
-                        };
-                        terminal.error_detail = Some(detail.clone());
-                        self.staged_driver(id)?.cancel(terminal)?;
-                        Ok(Err(ActivationEnd::Revoked {
-                            version: live.flow_version,
-                            cause,
-                            detail,
-                        }))
+                        Ok(Err(self.cancel_staged_revoked(live, cause, detail)?))
                     }
                     Err(CoreError::OwnerLost { .. }) => Ok(Err(ActivationEnd::OwnerLost)),
                     Err(CoreError::NoSuchRun(_)) => Ok(Err(ActivationEnd::NotRunnable {
@@ -1792,6 +1778,47 @@ impl Runtime {
             }
         }
     }
+
+    fn cancel_staged_revoked(
+        &self,
+        live: LiveRun,
+        cause: crate::gate::RevokeCause,
+        detail: String,
+    ) -> Result<ActivationEnd> {
+        let version = live.flow_version;
+        let id = live.run_id.clone();
+        let mut terminal = Terminal::new(
+            live,
+            RunState::Cancelled,
+            self.config.clock.now_ms(),
+            self.shared
+                .staged_hosts
+                .as_ref()
+                .unwrap()
+                .budgets_for(&id)?,
+            Arc::new(Services {
+                shared: Arc::downgrade(&self.shared),
+                config: self.config.clone(),
+                acknowledgements: Default::default(),
+                audit_actor: None,
+                pinned: Default::default(),
+                uncaught: Default::default(),
+            }),
+        );
+        terminal.error_kind = match cause {
+            crate::gate::RevokeCause::Removed => Some("removed".into()),
+            crate::gate::RevokeCause::PersonaBound => Some("persona_bound_violation".into()),
+            _ => None,
+        };
+        terminal.error_detail = Some(detail.clone());
+        self.staged_driver(&id)?.cancel(terminal)?;
+        Ok(ActivationEnd::Revoked {
+            version,
+            cause,
+            detail,
+        })
+    }
+
     pub(crate) fn staged_drive(
         &self,
         lease: Lease,
@@ -1803,6 +1830,14 @@ impl Runtime {
                 .store()
                 .read(|c| sql::live(c, &lease.run_id))?
                 .ok_or_else(|| lease.lost())?;
+            if self.store().read(|c| Ok(is_run_denied(c, &live.run_id)?))? {
+                worker.kill();
+                return self.cancel_staged_revoked(
+                    live,
+                    crate::gate::RevokeCause::AlreadyRevoked,
+                    RUN_DENIED.into(),
+                );
+            }
             self.shared.staged_workers.lock().unwrap().insert(
                 (lease.run_id.clone(), lease.generation),
                 std::thread::current().id(),
@@ -1982,6 +2017,52 @@ impl Runtime {
         }
     }
 
+    // A denied run that cannot reach the claim gate must not keep the flow's
+    // slot while it waits on reconciliation, a reply, or a stale retry timer.
+    fn recover_denied_run(&self, id: &str, state: &State, retired_model: bool) -> Result<bool> {
+        use crate::restore_at_rest::home_wait;
+
+        let Some((live, held, home_waiting)) = self.store().read(|c| {
+            if !is_run_denied(c, id)? {
+                return Ok(None);
+            }
+            let live = sql::live(c, id)?.ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
+            let held = crate::agent_move::flow_held(c, &live.flow_id)?;
+            let home_waiting = home_wait::blocks_execution(c, &live.flow_id)?;
+            Ok(Some((live, held, home_waiting)))
+        })?
+        else {
+            return Ok(false);
+        };
+        if held {
+            // A cut copy may still be compared with the frozen source rows.
+            return Ok(true);
+        }
+        // A ready denied run does not need a route at all. Let it claim even
+        // if a previous local gate had put it on a route's retry list.
+        self.clear_backoff(id);
+        let timer = crate::run_readers::RunTimer::of(state, None, false, false);
+        let now = self.config.clock.now_ms();
+        if retired_model
+            || home_waiting
+            || timer.lifecycle != RunState::Pending
+            || timer
+                .body_retry_at
+                .is_some_and(|at| !self.body_retry_due(at, now))
+            || timer
+                .deadline_at
+                .is_some_and(|at| self.run_deadline(id, at) <= now)
+        {
+            self.cancel_staged_revoked(
+                live,
+                crate::gate::RevokeCause::AlreadyRevoked,
+                RUN_DENIED.into(),
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(crate) fn staged_recover(&self) -> Result<Vec<String>> {
         let hosts = self.shared.staged_hosts.as_ref().expect("staged runtime");
         let mut ids = Vec::new();
@@ -1990,11 +2071,14 @@ impl Runtime {
                 continue;
             }
             let (id, _, _, state) = run.reader_snapshot();
-            if state
+            let retired_model = state
                 .calls
                 .values()
-                .any(|call| matches!(call.identity.kind, CallKind::RetiredModel(_)))
-            {
+                .any(|call| matches!(call.identity.kind, CallKind::RetiredModel(_)));
+            if self.recover_denied_run(&id, &state, retired_model)? {
+                continue;
+            }
+            if retired_model {
                 self.staged_finish(
                     &id,
                     RunState::EngineMismatch,
