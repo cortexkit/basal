@@ -161,7 +161,7 @@ fn assert_refusal(error: RestoreError, expected: RestoreErrorKind) -> Value {
         Undelivered => (
             "undelivered",
             false,
-            "A vault grant revocation has not been delivered. The original data is unchanged.",
+            "The vault has not confirmed that it removed access to a saved key. No data was replaced.",
         ),
         InUse => (
             "in_use",

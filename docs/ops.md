@@ -160,28 +160,26 @@ computer, retired flows (including flows whose resolved Fonso owner is in
 `retired_agent_confirmations`), and expired or revoked template instances.
 Frozen or archived agents still have local flow rows and are kept for review.
 
-With no such automations, the reply is exactly `{"here_now":[]}`. Failure and
-limit outcomes are four distinct, non-overlapping cases and are never partial
-lists or guessed answers:
+When all checks pass and no automations are present, the reply is exactly
+`{"here_now":[]}`. Failures never return a partial list:
 
-- Confirmed damaged local store — and only SQLite's typed error codes
-  `DatabaseCorrupt` (`SQLITE_CORRUPT`) or `NotADatabase` (`SQLITE_NOTADB`), never
-  matched from message text — is a bare success object:
+- A request to revoke access to a saved key must reach the vault before
+  Automations can replace the local store. A scheduled retry still counts as
+  pending. The running module and the stopped command both check this queue,
+  including a final check under the folder lock before placement:
 
   ```json
-  {"here_now":[{"what":"unreadable"}]}
+  {"here_now":[],"refused":{"code":"undelivered","values":{"module":{"id":"claustrum"}}}}
   ```
 
-  `{"what":"unreadable"}` is the **only** element of `here_now` and carries no
-  `count`, `ids`, `refused` or any other field. It reports that the store file
-  itself is damaged. It is not an ownerless automation, does not name or retire
-  any Fonso, and is never permission to retire an unnamed Fonso, bypass identity
-  checks or proceed with an unconfirmed restore.
+  A request in the backup belongs to the source vault. Automations keeps
+  that request for inspection without sending it from the restored store.
+  It refuses a backup that still uses the installation named by that request.
 - `{"here_now":[],"refused":{"code":"here_unreadable"}}` (a bare success body,
-  not an error frame) when rows are readable but a current automation's owner
-  is unknown, missing, malformed or conflicting (including disagreement with
-  unresolved pending installs). An indeterminate owner is never guessed to be
-  ownerless, and this refusal never authorizes replacement.
+  not an error frame) when the local database is damaged, the revocation queue
+  cannot be read, or a current automation's owner is unknown or conflicts
+  with pending installs. A confirmed `unreadable` row cannot override this
+  refusal. Repeating a forgotten request could run a command or spend money.
 - `{"here_now":[],"refused":{"code":"here_too_large"}}` (also a bare success
   body) when there are more than 1000 local automations or the complete encoded
   management line would exceed 64 KiB (65,536 bytes), counting the bare reply
@@ -189,15 +187,13 @@ lists or guessed answers:
   inclusive; a reply of exactly 65,536 bytes including that newline is allowed.
 - Ordinary management **Error frame** with code `store_failure` and fixed
   message `restore.here could not read local automation records` (no SQLite
-  error text, paths, ids or other private data) for every other failure: I/O
-  errors, `SQLITE_SCHEMA`, missing or dropped tables/views, busy/lock/timeout,
-  a cut or unreachable store, or wrapper errors whose SQLite code provenance is
-  unavailable. None of these raises basal's store-failure fatal latch, so a
+  error text, paths, ids or other private data) for other failures reading
+  the inventory after the queue check. None raises the fatal store error, so a
   temporary busy does not stop the module; none of them authorizes replacement.
 
 All `{"here_now":…}` bodies are bare objects on the wire (no `{"result":…}`
 wrapper), including `here_unreadable`, `here_too_large` and
-`{"what":"unreadable"}`. `store_failure`, `invalid_params` and `not_permitted`
+`undelivered`. `store_failure`, `invalid_params` and `not_permitted`
 are standard error frames.
 Refusals never carry partial `ids`.
 The reply contains no automation names or titles, notes, parameters, paths,

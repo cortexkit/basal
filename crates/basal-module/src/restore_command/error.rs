@@ -119,7 +119,7 @@ impl RestoreError {
                 "Could not read the local automation records. The original data is unchanged."
             }
             RestoreErrorKind::Undelivered => {
-                "A vault grant revocation has not been delivered. The original data is unchanged."
+                "The vault has not confirmed that it removed access to a saved key. No data was replaced."
             }
             RestoreErrorKind::PlanChanged => {
                 "What would be deleted on this computer changed since the plan was confirmed."
