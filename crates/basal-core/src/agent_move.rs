@@ -46,7 +46,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use self::restored_use::State as RestoreUse;
-use crate::restore_at_rest::home_wait;
+use crate::restore_at_rest::{RESTORE_HOLD, customs, home_wait};
 use crate::standing::{self, UNKNOWN_HASH};
 use crate::{CoreError, Result, catalog_use, packages::catalog_copies, schedule::SchedulerConfig};
 pub use stream::{DecodeError, FORMAT, STREAM_CAP, Staged};
@@ -321,11 +321,13 @@ fn waiting_card(conn: &Connection, agent: &str) -> Result<Option<Busy>> {
                        (w.install_id IS NOT NULL AND EXISTS (SELECT 1 FROM installs i
                             WHERE i.flow_id=w.flow_id AND i.version=w.version AND i.author=?1)))
                    AND CASE WHEN w.install_id IS NOT NULL THEN
-                       (c.sending=1 OR c.send_result IS 'unknown' OR c.send_result IS 'filed')
+                        (c.sending=1 OR c.send_result IS 'unknown' OR c.send_result IS 'filed'
+                         OR c.disposition='{keys}')
                    ELSE NOT {} AND NOT EXISTS (SELECT 1 FROM agent_move_pending p
                                         WHERE p.flow_id=c.flow_id AND p.version=c.version) END
                  ORDER BY c.flow_id,c.version LIMIT 1",
-                crate::flow_card_renewal::NOT_OUT
+                crate::flow_card_renewal::NOT_OUT,
+                keys = crate::secret_install_wait::WAITING,
             ),
             [agent],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -835,7 +837,7 @@ pub fn freeze(
                 .query_map([agent], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for flow in waiting {
-                crate::restore_at_rest::customs::displace_attempt(tx, &flow, now_ms)?;
+                customs::displace_attempt(tx, &flow, now_ms)?;
             }
             tx.execute(
                 "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES (?1,'frozen',?2,NULL,?3)
@@ -1133,7 +1135,37 @@ fn write_flow_frames(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((version, restore, _)) = &waiting {
+    let restored_pin = conn
+        .query_row(
+            "SELECT w.version FROM restored_customs w JOIN installs i USING(flow_id,version)
+             JOIN flows f USING(flow_id)
+             WHERE w.flow_id=?1 AND f.removed=0 AND i.revoked_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM revoked_install_ids r WHERE r.install_id=i.install_id)",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?;
+    let restored_grant_pause = restored_pin.is_some() && flow["disabled_reason"] == "grant_lost";
+    if let Some(version) = restored_pin {
+        // Carry the saved version as a paused source flow. The receiver
+        // discards the approval fields and asks for its own approval.
+        flow.insert("approved_version".into(), json!(version));
+        if restored_grant_pause {
+            // A new approval can lift a grant-loss pause, but must not lift
+            // the pause of a restored automation carried to another store.
+            flow.insert("disabled_by".into(), json!(RESTORE_HOLD));
+            flow.insert("disabled_reason".into(), json!("restored"));
+        }
+        for v in &mut versions {
+            if v["version"].as_i64() == Some(version) && v["state"] == "validated" {
+                v.insert("state".into(), json!("approved"));
+                v.insert("approval_ref".into(), json!("basal:moved"));
+                for field in ["approved_at", "approval_kind", "approval_rule"] {
+                    v.insert(field.into(), Value::Null);
+                }
+            }
+        }
+    } else if let Some((version, restore, _)) = &waiting {
         let version = *version;
         let restore = replacement::decode_restore(id, restore)?;
         for key in ["state", "disabled_by", "disabled_reason", "disabled_at"] {
@@ -1155,7 +1187,9 @@ fn write_flow_frames(
             }
         }
     }
-    if let Some(stop) = stop {
+    if let Some(stop) = stop
+        && !restored_grant_pause
+    {
         // A person's stop on the live copy takes precedence over a person's
         // stop saved while waiting for move approval.
         let fields = person.or_else(|| replacement::person_stop(&flow));
@@ -1281,6 +1315,8 @@ pub fn release(
     let at =
         jiff::Timestamp::from_millisecond(now_ms).map_err(|e| CoreError::Invalid(e.to_string()))?;
     for flow in &flows {
+        customs::displace_attempt(tx, flow, now_ms)?;
+        tx.execute("DELETE FROM restored_customs WHERE flow_id=?1", [flow])?;
         let pending: Vec<u32> = {
             let mut stmt = tx.prepare(
                 "SELECT version FROM install_cards WHERE flow_id=?1 AND state='pending'",
@@ -1334,7 +1370,8 @@ pub fn release(
 /// they wait on this computer's event providers, and a restore elsewhere
 /// can't carry them. The open card of a flow that came with a move is
 /// withdrawn, because answering it would do nothing now. The flow still waits,
-/// so Basal asks again after a reopen.
+/// so Basal asks again after a reopen. A restored automation keeps its wait
+/// too, but only the operator can ask for its approval after a reopen.
 pub fn archive(
     tx: &Transaction,
     agent: &str,
@@ -1349,6 +1386,7 @@ pub fn archive(
             .collect::<rusqlite::Result<_>>()?
     };
     for flow in &flows {
+        customs::displace_attempt(tx, flow, now_ms)?;
         tx.execute(
             "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
             [flow],
@@ -1479,6 +1517,9 @@ fn clear_old_copy(tx: &Transaction, flow_id: &str, now_ms: i64) -> Result<()> {
         "DELETE FROM instance_revocations WHERE flow_id=?1",
         [flow_id],
     )?;
+    // Queue cleanup while the old card and its local install identity still
+    // exist. Deleting the installs below then removes the wait by cascade.
+    customs::displace_attempt(tx, flow_id, now_ms)?;
     crate::cards::enqueue_withdrawals(
         tx,
         basal_host::consent::InstallKind::Flow,

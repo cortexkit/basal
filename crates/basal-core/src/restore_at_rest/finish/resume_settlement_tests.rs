@@ -22,6 +22,8 @@ use serde_json::Value;
 
 #[path = "resume_displacement_tests.rs"]
 mod resume_displacement;
+#[path = "resume_move_tests.rs"]
+mod resume_move;
 
 const FLOW: &str = "paused";
 const PIN: u32 = 2;
