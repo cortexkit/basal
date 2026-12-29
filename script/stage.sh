@@ -185,8 +185,13 @@ if [ -n "$PACKAGES" ]; then
   say "=== release packages from $PACKAGES"
   BUILT="$CONTROL_DIR/packages"
   mkdir "$BUILT"
+  case "$(uname -m)" in
+    arm64) mac_target=darwin-arm64 ;;
+    x86_64) mac_target=darwin-x64 ;;
+    *) die 'unsupported Mac processor; nothing staged' ;;
+  esac
   for bin in $BINARIES; do
-    zip="$bin-darwin-arm64.zip"
+    zip="$bin-$mac_target.zip"
     [ -f "$PACKAGES/$zip.sha256" ] || die "$PACKAGES has no $zip.sha256; nothing staged"
     want=$(awk '{ print $1; exit }' "$PACKAGES/$zip.sha256")
     [ "$(shasum -a 256 "$PACKAGES/$zip" | awk '{ print $1 }')" = "$want" ] \
