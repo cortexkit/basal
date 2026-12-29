@@ -457,3 +457,63 @@ fn schedule_undo_apply_cron_advances_across_dst_and_notifies_next_due() {
     assert!(fire_times(rt, cutoff).is_empty());
     assert_eq!(fire_times(rt, next), [next]);
 }
+
+#[test]
+fn schedule_undo_apply_repeating_advance_respects_an_earlier_exchange() {
+    let f = runtime(1_000);
+    let rt = &f.rt;
+    let manifest = json!({
+        "id":"repeating","version":1,"purpose":"Test ongoing copies.",
+        "explanation":"Runs once a minute for the assigned Fonso.",
+        "trigger":{"schedule":{"interval":"1m"}},
+        "params":{},"template":{"max_per_agent":10,"max_lifetime":"7d"},
+        "sinks":[{"kind":"wait"}]
+    });
+    rt.register_approved_package_fixture("return true;", &manifest.to_string())
+        .unwrap();
+    let reply = rt
+        .instantiate("repeating", 1, "BASAL", &json!({}), "7d")
+        .unwrap();
+    let flow = reply["flow_id"].as_str().unwrap();
+    let before = stored(rt, flow);
+    assert_eq!(before.0.next_due, Some(at(61_000)));
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at)
+                 SELECT owner,'frozen','cut',NULL,1000 FROM flows WHERE flow_id=?1",
+                [flow],
+            )?;
+            assert!(crate::agent_move::flow_held(tx, flow)?);
+            Ok(())
+        })
+        .unwrap();
+
+    rt.config().clock.set(181_000);
+    apply(rt, "first", &used("first-restore", 181_000, 181_000));
+    assert_eq!(stored(rt, flow), before);
+    assert_eq!(lifecycle(rt).len(), 1);
+    rt.store()
+        .write(|tx| Ok(tx.execute("DELETE FROM agent_move_holds", [])?))
+        .unwrap();
+
+    rt.config().clock.set(61_000);
+    apply(rt, "second", &used("second-restore", 61_000, 61_000));
+    let (schedule, written) = stored(rt, flow);
+    let notices = lifecycle(rt);
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[1].0, "flow_instance_rescheduled");
+    assert_eq!(
+        (
+            schedule.next_due.map(|due| due.as_millisecond()),
+            written,
+            &notices[1].1["next_fire_at_ms"],
+        ),
+        (Some(241_000), 61_000, &json!(241_000)),
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|(_, body)| body["next_fire_at_ms"] != 121_000)
+    );
+}

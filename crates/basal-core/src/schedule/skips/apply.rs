@@ -1,7 +1,7 @@
 use jiff::Timestamp;
 use rusqlite::{Transaction, params};
 
-use super::suppressed_plan_sql;
+use super::{Windows, suppressed_plan_sql};
 use crate::Result;
 use crate::schedule::When;
 use crate::schedule::table::{self, ScheduleRow, due_error, from_ms, to_ms};
@@ -96,10 +96,15 @@ fn skip_schedule(
     if skip_next && !crate::agent_move::flow_held(tx, &row.flow_id)? {
         // A one-shot is cleared, not fired or ended. The durable skip keeps
         // a paused reminder from getting this due time back on Resume.
-        let next = next_after(through)?.map(to_ms);
+        let mut next = next_after(through)?;
+        if next.is_some() {
+            // A previous exchange may also cover the first candidate after this
+            // cutoff. Use exact membership so an uncovered date stays due.
+            next = Windows::load(tx, row)?.first_allowed(row, &compiled, row.anchor, next)?;
+        }
         tx.execute(
             "UPDATE schedules SET next_due_ms=?2, updated_at=?3 WHERE flow_id=?1",
-            params![row.flow_id, next, cutoff],
+            params![row.flow_id, next.map(to_ms), cutoff],
         )?;
         crate::template_events::enqueue_rescheduled(tx, &row.flow_id, cutoff)?;
     }
