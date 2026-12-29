@@ -16,26 +16,27 @@ use std::io::{self, BufWriter};
 use std::process::ExitCode;
 
 use basal_worker::{confinement, probe, serve};
+use cortexkit_cli_output::outln;
 
 /// Prints the worker usage to stdout. Help returns before confinement and
 /// before any frame is read, and it never falls through to serving, so it
 /// cannot be used to skip confinement for a run that then executes scripts.
 fn print_help() {
-    println!(
+    outln!(
         "usage: ck-basal-worker (--landlock=required|--landlock=optional | --package-sid=<SID>) | ck-basal-worker --confinement-probe [...] | ck-basal-worker --version | ck-basal-worker --help"
     );
-    println!("  started only by ck-basal; do not run directly");
-    println!(
+    outln!("  started only by ck-basal; do not run directly");
+    outln!(
         "  --landlock=required|--landlock=optional  confine the engine with Linux Landlock (Linux)"
     );
-    println!(
+    outln!(
         "  --package-sid=<SID>                     confine the engine under the AppContainer package (Windows)"
     );
-    println!("  --confinement-probe [...]               run the confinement probe and exit");
-    println!(
+    outln!("  --confinement-probe [...]               run the confinement probe and exit");
+    outln!(
         "  --version                               print the version and build revision and exit"
     );
-    println!("  --help, -h                              print this help and exit");
+    outln!("  --help, -h                              print this help and exit");
 }
 
 fn main() -> ExitCode {
@@ -51,7 +52,7 @@ fn main() -> ExitCode {
         None => {}
         Some("--confinement-probe") => return ExitCode::from(probe::run(&args[1..])),
         Some("--version") if args.len() == 1 => {
-            println!(
+            outln!(
                 "ck-basal-worker {} ({}{})",
                 env!("CARGO_PKG_VERSION"),
                 env!("BASAL_BUILD_GIT_SHA"),

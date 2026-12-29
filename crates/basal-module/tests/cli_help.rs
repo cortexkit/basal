@@ -58,6 +58,25 @@ fn assert_help_lists_every_option(text: &str, flag: &str) {
 }
 
 #[test]
+fn closed_reader_is_quiet_only_for_ordinary_output() {
+    for (args, expected) in [
+        (&["--help"][..], 0),
+        (&["-h"], 0),
+        (&["--version"], 0),
+        (&["doctor", "--help"], 0),
+        (&["--manifest"], 1),
+        (&["--causes"], 1),
+    ] {
+        // Close before spawning so even a short line cannot win the race.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = command().args(args).stdout(writer).output().unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{args:?}: {out:?}");
+        assert_eq!(out.stderr.is_empty(), expected == 0, "{args:?}: {out:?}");
+    }
+}
+
+#[test]
 fn help_flag_prints_usage() {
     assert_help_lists_every_option(&help_output("--help"), "--help");
 }
