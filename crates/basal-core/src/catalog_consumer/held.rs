@@ -353,6 +353,71 @@ impl<'a> GenerationEvidence<'a> {
         self.journal_position.is_some()
     }
 
+    pub(super) fn raw_denials(&self) -> (Option<&'a str>, BTreeSet<DeniedPin>) {
+        let mut denials = BTreeSet::new();
+        let active_id = self.active.as_ref().and_then(|active| {
+            active.record_denials(&mut denials);
+            active.target.id
+        });
+        (active_id, denials)
+    }
+
+    /// Validate the complete envelope before yielding independent active flow
+    /// pins. A ready target can veto a different pin but cannot confirm one.
+    pub(super) fn confirmation_flows(&self) -> Option<BTreeMap<String, ResolvedFlow<'a>>> {
+        self.has_readable_journal_position().then_some(())?;
+        let active = self.active.as_ref().filter(|active| active.in_force())?;
+        let locks = self.locked.as_ref()?;
+        if locks
+            .values()
+            .any(|incarnations| incarnations.windows(2).any(|pair| pair[0] != pair[1]))
+        {
+            return None;
+        }
+        if active
+            .pins
+            .as_ref()?
+            .iter()
+            .any(|pin| pin.state.is_none_or(str::is_empty))
+        {
+            return None;
+        }
+        let withheld = active.confirmation_pins()?;
+        let ready = match self.ready.as_deref()? {
+            [] => BTreeMap::new(),
+            [target] => target
+                .confirmation_entries()?
+                .into_iter()
+                .map(|(name, flow)| {
+                    let incarnation = flow.resolve_incarnation(locks)?;
+                    Some((name, ResolvedFlow { flow, incarnation }))
+                })
+                .collect::<Option<_>>()?,
+            _ => return None,
+        };
+        let mut flows = BTreeMap::new();
+        for (name, flow) in active.target.confirmation_entries()? {
+            // A ready replacement's lock can name its new incarnation. It is
+            // not evidence for the old active pin, but other pins can still
+            // agree with their own locks.
+            if ready.get(&name).is_some_and(|target| {
+                flow.name != target.flow.name
+                    || flow.version != target.flow.version
+                    || flow.archive_sha256 != target.flow.archive_sha256
+                    || flow
+                        .incarnation
+                        .is_some_and(|incarnation| incarnation != target.incarnation)
+            }) {
+                continue;
+            }
+            let incarnation = flow.resolve_incarnation(locks)?;
+            if !withheld.contains(&(flow.name, flow.version)) {
+                flows.insert(name, ResolvedFlow { flow, incarnation });
+            }
+        }
+        Some(flows)
+    }
+
     pub(super) fn ready_matches_selection(&self, selection: &Selection) -> bool {
         if !self.has_readable_journal_position() {
             return false;
@@ -407,19 +472,22 @@ fn revoked_state(state: Option<&str>) -> bool {
 }
 
 #[derive(Deserialize)]
-struct Flow<'a> {
-    name: &'a str,
-    version: &'a str,
-    archive_sha256: &'a str,
-    #[serde(rename = "manifest_sha256")]
-    _manifest_sha256: &'a str,
-    #[serde(rename = "connect_ref")]
-    _connect_ref: Option<&'a str>,
+pub(super) struct Flow<'a> {
+    pub(super) name: &'a str,
+    pub(super) version: &'a str,
+    pub(super) archive_sha256: &'a str,
+    pub(super) manifest_sha256: &'a str,
+    pub(super) connect_ref: Option<&'a str>,
     incarnation: Option<&'a str>,
     root: bool,
 }
 
-impl Target<'_> {
+pub(super) struct ResolvedFlow<'a> {
+    pub(super) flow: Flow<'a>,
+    pub(super) incarnation: &'a str,
+}
+
+impl<'a> Target<'a> {
     fn matches_selection(&self, locked: &Locks<'_>, selection: &Selection) -> bool {
         self.id == Some(&selection.id)
             && self.flows().is_some_and(|flows| {
@@ -430,7 +498,7 @@ impl Target<'_> {
             })
     }
 
-    fn flows(&self) -> Option<BTreeMap<String, Flow<'_>>> {
+    fn flows(&self) -> Option<BTreeMap<String, Flow<'a>>> {
         self.id?;
         let mut flows = BTreeMap::new();
         for entry in self.closure? {
@@ -445,6 +513,20 @@ impl Target<'_> {
             }
         }
         Some(flows)
+    }
+
+    fn confirmation_entries(&self) -> Option<BTreeMap<String, Flow<'a>>> {
+        let flows = self.flows()?;
+        flows
+            .values()
+            .all(|flow| {
+                !flow.version.is_empty()
+                    && !flow.archive_sha256.is_empty()
+                    && !flow.manifest_sha256.is_empty()
+                    && flow.incarnation.is_none_or(|value| !value.is_empty())
+                    && (!flow.root || flow.incarnation.is_some())
+            })
+            .then_some(flows)
     }
 }
 
@@ -472,10 +554,14 @@ pub fn flow_incarnation<'a>(
 
 type Locks<'a> = BTreeMap<&'a str, Vec<&'a str>>;
 
-impl Flow<'_> {
-    fn matches_incarnation(&self, locked: &Locks<'_>, identity: &PackageIdentity) -> bool {
+impl<'a> Flow<'a> {
+    fn resolve_incarnation(&self, locked: &Locks<'a>) -> Option<&'a str> {
         let locks = locked.get(self.name).into_iter().flatten().copied();
-        flow_incarnation(self.root, self.incarnation, locks) == Some(identity.incarnation.as_str())
+        flow_incarnation(self.root, self.incarnation, locks)
+    }
+
+    fn matches_incarnation(&self, locked: &Locks<'a>, identity: &PackageIdentity) -> bool {
+        self.resolve_incarnation(locked) == Some(identity.incarnation.as_str())
     }
 }
 

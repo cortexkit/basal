@@ -49,7 +49,7 @@ fn current_review(store: &Store) -> (review::Review, Vec<review::Finding>) {
     (review, findings)
 }
 
-fn finish_keep_off(store: &Store) {
+pub(super) fn finish_keep_off(store: &Store) {
     let (review, findings) = current_review(store);
     assert!(matches!(
         finish(

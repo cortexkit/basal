@@ -108,6 +108,30 @@ impl Marker {
         Ok(Some(marker))
     }
 
+    /// Validate the cutoff used for work deferred after release. Negative
+    /// evidence is still useful if the cutoff or identities in the marker's
+    /// baseline are invalid.
+    pub(crate) fn release_sequence(&self, committed: i64) -> Result<i64> {
+        if self.preparation_sequence < 0 || self.preparation_sequence > committed {
+            return Err(corrupt("invalid preparation sequence"));
+        }
+        if self.baseline.iter().any(|(name, identity)| {
+            name != &identity.package || name.is_empty() || identity.version == 0
+        }) {
+            return Err(corrupt("invalid baseline identity"));
+        }
+        match &self.selection {
+            Some(selection)
+                if selection.sequence <= self.preparation_sequence
+                    || selection.sequence > committed =>
+            {
+                Err(corrupt("invalid released selection sequence"))
+            }
+            Some(selection) => Ok(selection.sequence),
+            None => Ok(self.preparation_sequence),
+        }
+    }
+
     fn decode(conn: &Connection) -> Result<Option<Self>> {
         // SQLite's TEXT affinity does not exclude blobs. A wrong value type
         // is invalid evidence, not an operational error opening the store.

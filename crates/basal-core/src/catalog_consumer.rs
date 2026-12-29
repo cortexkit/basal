@@ -15,6 +15,7 @@ use crate::persona::{BoundViolation, OpKinds, OpObservation};
 use crate::restore_at_rest::catalog::{DeniedPin, Marker};
 use crate::{CoreError, InstallError, Manifest, RestoreHold, Runtime, install, packages};
 
+pub mod confirmation;
 pub mod held;
 
 #[derive(Debug)]
@@ -990,17 +991,27 @@ impl Runtime {
         active_id: &str,
         pins: &[RevokedPin<'_>],
     ) -> crate::Result<bool> {
-        let now = self.config().clock.now_ms();
-        let mut removed_runs = Vec::new();
-        let revocations = self.store().write(|tx| {
+        self.revoke_catalog_pins_with(active_id, pins, |tx| {
             let progress = progress(tx)?;
             if progress.committed != expected_committed {
                 return Ok(None);
             }
-            // A pre-upgrade row has no catalog identity beyond its name. Only
-            // the same activation can confirm the version for such a row.
-            let legacy_generation = (progress.committed_id.as_deref() == Some(active_id))
-                .then_some(progress.committed);
+            Ok(Some(legacy_revocation_generation(&progress, active_id)))
+        })
+    }
+
+    fn revoke_catalog_pins_with(
+        &self,
+        active_id: &str,
+        pins: &[RevokedPin<'_>],
+        guard: impl FnOnce(&Transaction<'_>) -> crate::Result<Option<Option<i64>>>,
+    ) -> crate::Result<bool> {
+        let now = self.config().clock.now_ms();
+        let mut removed_runs = Vec::new();
+        let revocations = self.store().write(|tx| {
+            let Some(legacy_generation) = guard(tx)? else {
+                return Ok(None);
+            };
             let mut changed = false;
             let mut legacy_matches = Vec::new();
             let mut lookup = tx.prepare(
@@ -1059,6 +1070,12 @@ impl Runtime {
             Ok(())
         })
     }
+}
+
+fn legacy_revocation_generation(progress: &Progress, active_id: &str) -> Option<i64> {
+    // A pre-upgrade row has no catalog identity beyond its name. Only
+    // the same activation can confirm the version for such a row.
+    (progress.committed_id.as_deref() == Some(active_id)).then_some(progress.committed)
 }
 
 #[derive(Clone, Copy)]
