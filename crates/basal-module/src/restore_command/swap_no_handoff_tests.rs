@@ -1,11 +1,19 @@
-use super::super::super::undo_impl::{PrivateUndoOutcome, ReplacementStart, undo_private};
+use basal_core::restore_at_rest::undo::CapturedUndoEffects;
+use rusqlite::Connection;
+
+use crate::restore_command::inventory::undo_bindings::AtPlace;
+use crate::restore_command::undo_handoff::CaptureWindow;
+
+use super::super::super::undo_impl::{
+    HandoffCapture, PrivateUndoOutcome, ReplacementStart, undo_private,
+};
 use super::*;
 
-use PrivateUndoOutcome::{HandoffRequired, NoHandoff};
+use PrivateUndoOutcome::NoHandoff;
 use ReplacementStart::{ProvenNeverStarted, Started};
 
 #[derive(Clone, Copy, Debug)]
-enum PlacementOrigin {
+pub(super) enum PlacementOrigin {
     Intent,
     Ready,
     Saved,
@@ -14,7 +22,7 @@ enum PlacementOrigin {
 }
 
 impl PlacementOrigin {
-    async fn cut(self, run: &RunFixture, original_present: bool) -> (PathBuf, Tree) {
+    pub(super) async fn cut(self, run: &RunFixture, original_present: bool) -> (PathBuf, Tree) {
         let timeline = Timeline::place(original_present);
         let (op, site) = match self {
             Self::Intent => (Operation::Rename, Site::Undo(INTENT)),
@@ -32,12 +40,29 @@ async fn run_private(
     start: ReplacementStart,
     observer: &mut impl disk::Observe,
 ) -> Result<PrivateUndoOutcome, RestoreError> {
+    run_private_with_capture(run, start, |_| panic!("unexpected capture"), observer).await
+}
+
+async fn run_private_with_capture(
+    run: &RunFixture,
+    start: ReplacementStart,
+    capture: impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>,
+    observer: &mut impl disk::Observe,
+) -> Result<PrivateUndoOutcome, RestoreError> {
     let (call, reply) = undo_reply(run);
     let held = hold_undo(&call, &reply).await;
     undo_private(
         &held,
         &call,
         start,
+        HandoffCapture {
+            at_place: AtPlace::Unspecified,
+            window: CaptureWindow {
+                restored_at_ms: 10,
+                undone_at_ms: 20,
+            },
+            capture,
+        },
         &async |call| {
             assert_locked(run);
             check_step(call, reply.clone())
@@ -47,7 +72,7 @@ async fn run_private(
     .await
 }
 
-fn assert_no_siblings(run: &RunFixture) {
+pub(super) fn assert_no_siblings(run: &RunFixture) {
     let held = RestoreLock::acquire(&run.data).unwrap();
     for path in [held.pending_path().unwrap(), held.ready_path().unwrap()] {
         assert_eq!(
@@ -87,13 +112,23 @@ async fn selects_routes_for_all_origins_and_original_presence() {
 
                 if replacement_at_data && matches!(start, Started) {
                     let before = snapshot(run.root.path());
-                    assert_eq!(
-                        run_private(&run, start, &mut no_disk_operation)
-                            .await
-                            .unwrap(),
-                        HandoffRequired,
+                    let captured = Cell::new(false);
+                    let result = run_private_with_capture(
+                        &run,
+                        start,
+                        |_| {
+                            assert_locked(&run);
+                            captured.set(true);
+                            Err(ErrorKind::Interrupted.into())
+                        },
+                        &mut no_disk_operation,
+                    )
+                    .await;
+                    assert!(
+                        captured.get(),
                         "{origin:?} with original={original_present}"
                     );
+                    assert_refusal(result.unwrap_err(), RestoreErrorKind::SwapFailed);
                     assert_eq!(snapshot(run.root.path()), before);
                 } else {
                     let expected = if matches!(origin, Intent | Ready) {

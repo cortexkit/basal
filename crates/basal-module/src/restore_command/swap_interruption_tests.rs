@@ -6,6 +6,8 @@ use super::disk::{Edge, Operation};
 use super::undo_tests::{hold_undo, optional_tree, run_undo, undo_reply};
 use super::*;
 
+#[path = "swap_first_handoff_tests.rs"]
+mod first_handoff_tests;
 #[path = "swap_no_handoff_tests.rs"]
 mod no_handoff_tests;
 
