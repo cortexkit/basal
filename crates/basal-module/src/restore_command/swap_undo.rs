@@ -3,9 +3,24 @@ use std::io::Read;
 use super::super::stage::open_regular;
 use super::*;
 
+#[cfg(test)]
+use super::super::inventory::undo_bindings::{
+    AtPlace, OriginalLocation, bind_original, capture_outgoing, check_original, live_outgoing,
+};
+#[cfg(test)]
+use super::super::undo_handoff::{
+    CaptureWindow, DestinationDigest, ExchangeId, HandoffDigest, IntentDigest, StepBinding,
+};
+#[cfg(test)]
+use basal_core::restore_at_rest::undo::CapturedUndoEffects;
+#[cfg(test)]
+use rusqlite::Connection;
+
 const TAKEN_BACK: &str = "taken-back";
 const UNDOING: &str = "undoing";
 const UNDONE: &str = "undone";
+#[cfg(test)]
+const HANDOFF_PROOF_VERSION: u8 = 2;
 
 /// The result of taking back a placement, including an exact repeat.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,9 +50,21 @@ pub(super) async fn undo_observed(
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
     observer: &mut impl disk::Observe,
 ) -> Result<UndoOutcome, RestoreError> {
-    match V1Undo::read(locked, call)? {
+    require_no_sibling(locked)?;
+    match UndoExchange::read(locked, call)?
+        .map(V1Undo::read)
+        .transpose()?
+    {
         Some(undo) => undo.finish(call, read, observer).await,
         None => Ok(UndoOutcome::Nothing),
+    }
+}
+
+fn require_no_sibling(locked: &LockedStep) -> Result<(), RestoreError> {
+    if matches!(locked.restore_lock().handoff_present(), Ok(false)) {
+        Ok(())
+    } else {
+        Err(swap_unknown())
     }
 }
 
@@ -52,7 +79,30 @@ pub(super) enum ReplacementStart {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum PrivateUndoOutcome {
     NoHandoff(UndoOutcome),
-    HandoffRequired,
+    Pending(PendingBinding),
+}
+
+#[cfg(test)]
+#[derive(Eq, PartialEq)]
+pub(super) struct PendingBinding {
+    pub(super) exchange_id: ExchangeId,
+    pub(super) handoff_digest: HandoffDigest,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for PendingBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingBinding")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+pub(super) struct HandoffCapture<F> {
+    pub(super) at_place: AtPlace,
+    pub(super) window: CaptureWindow,
+    pub(super) capture: F,
 }
 
 #[cfg(test)]
@@ -60,41 +110,47 @@ pub(super) async fn undo_private(
     locked: &LockedStep,
     call: &Call,
     start: ReplacementStart,
+    handoff: HandoffCapture<impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>>,
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
     observer: &mut impl disk::Observe,
 ) -> Result<PrivateUndoOutcome, RestoreError> {
-    let Some(undo) = V1Undo::read(locked, call)? else {
+    require_no_sibling(locked)?;
+    let Some(exchange) = UndoExchange::read(locked, call)? else {
         return Ok(PrivateUndoOutcome::NoHandoff(UndoOutcome::Nothing));
     };
-    if undo.receipt.origin.takes_replacement() && matches!(start, ReplacementStart::Started) {
-        // A version 1 receipt cannot authorize switching to a handoff, even
-        // if no directory has moved since that receipt was published.
-        if undo.entries.undoing || undo.entries.undone {
-            return Err(swap_unknown());
+    if !exchange.entries.undoing && matches!(start, ReplacementStart::Started) {
+        let origin = exchange
+            .entries
+            .starting_at(&exchange.intent, exchange.data)?;
+        if origin.takes_replacement() {
+            return exchange
+                .finish_first_handoff(origin, handoff, call, read, observer)
+                .await
+                .map(PrivateUndoOutcome::Pending);
         }
-        undo.check_layout()?;
-        return Ok(PrivateUndoOutcome::HandoffRequired);
+    }
+    let undo = V1Undo::read(exchange)?;
+    // A version 1 receipt cannot authorize switching to a handoff, even
+    // if no directory has moved since that receipt was published.
+    if undo.receipt.origin.takes_replacement() && matches!(start, ReplacementStart::Started) {
+        return Err(swap_unknown());
     }
     undo.finish(call, read, observer)
         .await
         .map(PrivateUndoOutcome::NoHandoff)
 }
 
-struct V1Undo<'a> {
+struct UndoExchange<'a> {
     locked: &'a LockedStep,
     undo: &'a Path,
     data: &'a Path,
     entries: Entries,
     intent: Intent,
-    receipt: Undoing,
-    receipt_bytes: Vec<u8>,
+    intent_bytes: Vec<u8>,
 }
 
-impl<'a> V1Undo<'a> {
+impl<'a> UndoExchange<'a> {
     fn read(locked: &'a LockedStep, call: &Call) -> Result<Option<Self>, RestoreError> {
-        if !matches!(locked.restore_lock().handoff_present(), Ok(false)) {
-            return Err(swap_unknown());
-        }
         let step = locked.checked_step();
         let undo = step.undo_folder().ok_or_else(swap_unknown)?;
         if step.phase() != Phase::Undo
@@ -117,44 +173,25 @@ impl<'a> V1Undo<'a> {
         let bytes = read_proof(&undo.join(INTENT))?;
         let intent: Intent = decode(&bytes)?;
         intent.check_binding(step, &bytes)?;
-        let intent_sha256 = format!("{:x}", Sha256::digest(&bytes));
-
         if entries.installed {
+            let intent_sha256 = format!("{:x}", Sha256::digest(&bytes));
             let installed: Installed = decode(&read_proof(&undo.join(INSTALLED))?)?;
             if installed.version != RECORD_VERSION || installed.intent_sha256 != intent_sha256 {
                 return Err(swap_unknown());
             }
         }
 
-        let (receipt, receipt_bytes) = if entries.undoing {
-            let bytes = read_proof(&undo.join(UNDOING))?;
-            let receipt: Undoing = decode(&bytes)?;
-            if receipt.version != RECORD_VERSION || receipt.intent_sha256 != intent_sha256 {
-                return Err(swap_unknown());
-            }
-            (receipt, bytes)
-        } else {
-            let receipt = Undoing {
-                version: RECORD_VERSION,
-                origin: entries.starting_at(&intent, data)?,
-                intent_sha256,
-            };
-            let bytes = record_bytes(&receipt).map_err(|_| swap_failed())?;
-            (receipt, bytes)
-        };
         Ok(Some(Self {
             locked,
             undo,
             data,
             entries,
             intent,
-            receipt,
-            receipt_bytes,
+            intent_bytes: bytes,
         }))
     }
 
-    fn check_layout(&self) -> Result<Progress, RestoreError> {
-        let origin = self.receipt.origin;
+    fn check_layout(&self, origin: Origin) -> Result<Progress, RestoreError> {
         let progress = origin.progress(&self.intent, self.entries, self.data)?;
         if self.entries.ready {
             self.intent
@@ -172,29 +209,169 @@ impl<'a> V1Undo<'a> {
         Ok(progress)
     }
 
+    async fn recheck(
+        &self,
+        call: &Call,
+        read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+    ) -> Result<(), RestoreError> {
+        self.locked
+            .recheck_with(call, read)
+            .await
+            .map_err(|_| swap_unknown())
+    }
+
+    fn sync_move_parents(&self, observer: &mut impl disk::Observe) -> Result<(), RestoreError> {
+        // An observed rename does not prove its parent syncs ran. Stabilize the
+        // layout before using it, including an undoing receipt visible on retry.
+        disk::sync_parent(&self.undo.join(INTENT), observer).map_err(|_| swap_failed())?;
+        disk::sync_parent(self.data, observer).map_err(|_| swap_failed())
+    }
+
+    fn move_directories(
+        &self,
+        progress: Progress,
+        observer: &mut impl disk::Observe,
+    ) -> Result<(), RestoreError> {
+        if progress.take {
+            disk::move_directory(self.data, &self.undo.join(TAKEN_BACK), observer)
+                .map_err(|_| swap_failed())?;
+        }
+        if progress.return_original {
+            disk::move_directory(&self.undo.join(ORIGINAL), self.data, observer)
+                .map_err(|_| swap_failed())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl UndoExchange<'_> {
+    async fn finish_first_handoff(
+        self,
+        origin: Origin,
+        handoff: HandoffCapture<impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>>,
+        call: &Call,
+        read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+        observer: &mut impl disk::Observe,
+    ) -> Result<PendingBinding, RestoreError> {
+        let progress = self.check_layout(origin)?;
+        let lock = self.locked.restore_lock();
+        let original = bind_original(
+            lock,
+            OriginalLocation::Saved(self.undo),
+            self.intent.original_present,
+            handoff.at_place,
+        )
+        .map_err(layout_error)?;
+        let captured = capture_outgoing(lock, self.undo, handoff.capture).map_err(layout_error)?;
+        self.recheck(call, read).await?;
+
+        let intent_sha256 = IntentDigest::of_bytes(&self.intent_bytes);
+        let pending = undo_pending::publish_pending(
+            captured,
+            StepBinding {
+                run_id: self.locked.checked_step().run_id(),
+                intent: intent_sha256,
+                destination: DestinationDigest::of_canonical_path(lock.canonical_folder()),
+            },
+            handoff.window,
+            original,
+            observer,
+        )
+        .map_err(layout_error)?;
+
+        let handoff_sha256 = pending.digest();
+        let receipt = BoundUndoing {
+            version: HANDOFF_PROOF_VERSION,
+            origin,
+            intent_sha256,
+            handoff_sha256,
+        };
+        let receipt_bytes = record_bytes(&receipt).map_err(|_| swap_failed())?;
+        let done = BoundUndone {
+            version: HANDOFF_PROOF_VERSION,
+            intent_sha256,
+            undoing_sha256: format!("{:x}", Sha256::digest(&receipt_bytes)),
+            handoff_sha256,
+        };
+        let done_bytes = record_bytes(&done).map_err(|_| swap_failed())?;
+        publish_proof(self.undo, UNDOING, &receipt_bytes, observer)?;
+        self.sync_move_parents(observer)?;
+
+        // The fingerprint treats an empty WAL like no WAL. A Moved replacement
+        // must still match the exact staged pair, which has no sidecars at all.
+        if origin == Origin::Moved {
+            self.intent.check_pair(self.data).map_err(layout_error)?;
+        }
+        let record = pending.record();
+        record
+            .check_outgoing(&live_outgoing(lock).map_err(layout_error)?)
+            .map_err(layout_error)?;
+        self.move_directories(progress, observer)?;
+        check_original(lock, OriginalLocation::Destination, record.original())
+            .map_err(layout_error)?;
+        publish_proof(self.undo, UNDONE, &done_bytes, observer)?;
+        Ok(PendingBinding {
+            exchange_id: record.exchange_id().clone(),
+            handoff_digest: handoff_sha256,
+        })
+    }
+}
+
+struct V1Undo<'a> {
+    exchange: UndoExchange<'a>,
+    receipt: Undoing,
+    receipt_bytes: Vec<u8>,
+}
+
+impl<'a> V1Undo<'a> {
+    fn read(exchange: UndoExchange<'a>) -> Result<Self, RestoreError> {
+        let intent_sha256 = format!("{:x}", Sha256::digest(&exchange.intent_bytes));
+        let (receipt, receipt_bytes) = if exchange.entries.undoing {
+            let bytes = read_proof(&exchange.undo.join(UNDOING))?;
+            let receipt: Undoing = decode(&bytes)?;
+            if receipt.version != RECORD_VERSION || receipt.intent_sha256 != intent_sha256 {
+                return Err(swap_unknown());
+            }
+            (receipt, bytes)
+        } else {
+            let receipt = Undoing {
+                version: RECORD_VERSION,
+                origin: exchange
+                    .entries
+                    .starting_at(&exchange.intent, exchange.data)?,
+                intent_sha256,
+            };
+            let bytes = record_bytes(&receipt).map_err(|_| swap_failed())?;
+            (receipt, bytes)
+        };
+        Ok(Self {
+            exchange,
+            receipt,
+            receipt_bytes,
+        })
+    }
+
     async fn finish(
         self,
         call: &Call,
         read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
         observer: &mut impl disk::Observe,
     ) -> Result<UndoOutcome, RestoreError> {
-        let progress = self.check_layout()?;
         let Self {
-            locked,
-            undo,
-            data,
-            entries,
+            exchange,
             receipt,
             receipt_bytes,
-            ..
         } = self;
+        let progress = exchange.check_layout(receipt.origin)?;
+        let undo = exchange.undo;
         let done = Undone {
             version: RECORD_VERSION,
             intent_sha256: receipt.intent_sha256,
             undoing_sha256: format!("{:x}", Sha256::digest(&receipt_bytes)),
         };
         let outcome = receipt.origin.outcome();
-        if entries.undone {
+        if exchange.entries.undone {
             let recorded: Undone = decode(&read_proof(&undo.join(UNDONE))?)?;
             if recorded != done {
                 return Err(swap_unknown());
@@ -205,26 +382,12 @@ impl<'a> V1Undo<'a> {
         }
 
         let done_bytes = record_bytes(&done).map_err(|_| swap_failed())?;
-        locked
-            .recheck_with(call, read)
-            .await
-            .map_err(|_| swap_unknown())?;
-        if !entries.undoing {
+        exchange.recheck(call, read).await?;
+        if !exchange.entries.undoing {
             publish_proof(undo, UNDOING, &receipt_bytes, observer)?;
         }
-        // An observed rename does not prove its parent syncs ran. Stabilize the
-        // layout before using it, including an undoing receipt visible on retry.
-        // Each subsequent directory move also syncs both parents.
-        disk::sync_parent(&undo.join(INTENT), observer).map_err(|_| swap_failed())?;
-        disk::sync_parent(data, observer).map_err(|_| swap_failed())?;
-        if progress.take {
-            disk::move_directory(data, &undo.join(TAKEN_BACK), observer)
-                .map_err(|_| swap_failed())?;
-        }
-        if progress.return_original {
-            disk::move_directory(&undo.join(ORIGINAL), data, observer)
-                .map_err(|_| swap_failed())?;
-        }
+        exchange.sync_move_parents(observer)?;
+        exchange.move_directories(progress, observer)?;
         publish_proof(undo, UNDONE, &done_bytes, observer)?;
         Ok(outcome)
     }
@@ -380,6 +543,24 @@ struct Undone {
     version: u8,
     intent_sha256: String,
     undoing_sha256: String,
+}
+
+#[cfg(test)]
+#[derive(Serialize)]
+struct BoundUndoing {
+    version: u8,
+    origin: Origin,
+    intent_sha256: IntentDigest,
+    handoff_sha256: HandoffDigest,
+}
+
+#[cfg(test)]
+#[derive(Serialize)]
+struct BoundUndone {
+    version: u8,
+    intent_sha256: IntentDigest,
+    undoing_sha256: String,
+    handoff_sha256: HandoffDigest,
 }
 
 impl Intent {

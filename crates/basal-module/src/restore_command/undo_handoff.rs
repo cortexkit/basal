@@ -41,7 +41,7 @@ pub(crate) struct HandoffDigest(#[serde(with = "hex_digest")] [u8; 32]);
 #[serde(transparent)]
 struct FieldDigest(#[serde(with = "hex_digest")] [u8; 32]);
 
-#[derive(PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 struct LowerHex<const N: usize>(String);
 
@@ -69,9 +69,9 @@ impl TryFrom<String> for StoreId {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
-struct ExchangeId(LowerHex<32>);
+pub(crate) struct ExchangeId(LowerHex<32>);
 
 impl ExchangeId {
     fn generate() -> io::Result<Self> {
@@ -268,6 +268,10 @@ impl HandoffRecord {
             undone_at_ms: self.fields.undone_at_ms,
             effects_digest: self.fields.effects_sha256,
         }
+    }
+
+    pub(crate) fn exchange_id(&self) -> &ExchangeId {
+        &self.fields.exchange_id
     }
 }
 
