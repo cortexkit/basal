@@ -6,7 +6,9 @@ use std::io::{self, ErrorKind, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY;
-use basal_core::restore_inventory::{RestoreInventoryError, read_restore_loss_inventory};
+use basal_core::restore_inventory::{
+    RestoreInventoryError, check_pending_revocations, read_restore_loss_inventory,
+};
 use basal_core::schema;
 use basal_host::install_settings::InstallSettings;
 use cortexkit_restore::answer::HereNow;
@@ -14,7 +16,7 @@ use cortexkit_restore::call::{Call, CallKind};
 use cortexkit_restore::run::Phase;
 use cortexkit_store_types::module_store_path;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Error, ErrorCode, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, Error, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use super::handoff::STORE_FILE;
@@ -205,18 +207,14 @@ impl LockedStep {
         if step.phase() != Phase::Place {
             return Err(RestoreError::new(RestoreErrorKind::RunUnknown));
         }
-        match read_checked_local_store(
+        read_checked_local_store(
             step.data_folder(),
             step.handoff_folder(),
             step.undo_folder(),
             scratch,
             |_| Ok(()),
             read,
-        )? {
-            LocalRead::Absent => Ok(None),
-            LocalRead::Present(value) => Ok(Some(value)),
-            LocalRead::ImmutableDamage => Err(unreadable()),
-        }
+        )
     }
 
     /// Takes a fresh local inventory and checks it against the service-confirmed
@@ -258,20 +256,12 @@ fn read_local_inventory(
     scratch: &Path,
     after_copy: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<Vec<HereNow>, RestoreError> {
-    match read_checked_local_store(data, handoff, undo, scratch, after_copy, |conn| {
-        read_rows(conn, now_ms)
-    })? {
-        LocalRead::Absent => Ok(Vec::new()),
-        LocalRead::Present(rows) => Ok(rows),
-        LocalRead::ImmutableDamage => Ok(vec![HereNow::unreadable_store()]),
-    }
-}
-
-enum LocalRead<T> {
-    Absent,
-    Present(T),
-    // Only the original immutable path can supply the inventory's damage marker.
-    ImmutableDamage,
+    Ok(
+        read_checked_local_store(data, handoff, undo, scratch, after_copy, |conn| {
+            read_rows(conn, now_ms)
+        })?
+        .unwrap_or_default(),
+    )
 }
 
 fn read_checked_local_store<T>(
@@ -281,7 +271,7 @@ fn read_checked_local_store<T>(
     scratch: &Path,
     after_copy: impl FnOnce(&Path) -> io::Result<()>,
     read: impl FnOnce(&Connection) -> Result<T, RestoreInventoryError>,
-) -> Result<LocalRead<T>, RestoreError> {
+) -> Result<Option<T>, RestoreError> {
     let checked_read = |conn: Connection| {
         conn.pragma_update(None, "query_only", true)?;
         conn.pragma_update(None, "trusted_schema", false)?;
@@ -291,7 +281,7 @@ fn read_checked_local_store<T>(
     let data: PathBuf = data.components().collect();
     match fs::symlink_metadata(&data) {
         Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(LocalRead::Absent),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         _ => return Err(unreadable()),
     }
 
@@ -302,7 +292,7 @@ fn read_checked_local_store<T>(
             .next()
             .is_none()
         {
-            Ok(LocalRead::Absent)
+            Ok(None)
         } else {
             Err(unreadable())
         };
@@ -329,31 +319,30 @@ fn read_checked_local_store<T>(
         if journal_mode != "wal" {
             return Err(unreadable());
         }
-        checked_read(conn)
-            .map(LocalRead::Present)
-            .map_err(|_| unreadable())
+        checked_read(conn).map(Some).map_err(inventory_refusal)
     } else if shm.is_some() {
         // A nonempty index without its WAL leaves the original state in doubt.
         Err(unreadable())
     } else {
-        match open_immutable(&path)
+        open_immutable(&path)
             .map_err(Into::into)
             .and_then(checked_read)
-        {
-            Err(RestoreInventoryError::Sqlite(Error::SqliteFailure(code, _)))
-                if matches!(
-                    code.code,
-                    ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
-                ) =>
-            {
-                Ok(LocalRead::ImmutableDamage)
-            }
-            result => result.map(LocalRead::Present).map_err(|_| unreadable()),
-        }
+            .map(Some)
+            .map_err(inventory_refusal)
+    }
+}
+
+fn inventory_refusal(error: RestoreInventoryError) -> RestoreError {
+    match error {
+        RestoreInventoryError::PendingRevocation => RestoreError::pending_revocation(),
+        // An unreadable outgoing store can't be replaced: it may have already
+        // sent a request that could run a command or spend money.
+        _ => unreadable(),
     }
 }
 
 fn read_rows(conn: &Connection, now_ms: i64) -> Result<Vec<HereNow>, RestoreInventoryError> {
+    check_pending_revocations(conn)?;
     let inventory = read_restore_loss_inventory(conn, now_ms)?;
     if inventory.ids.is_empty() {
         return Ok(Vec::new());

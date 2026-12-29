@@ -358,6 +358,31 @@ fn ownership_indeterminate_and_store_errors_stay_separate_and_recover() {
 }
 
 #[test]
+fn live_here_refuses_a_missing_outgoing_queue() {
+    let f = common::fixture("restore-here-missing-queue", common::Options::default());
+    let store = f.module.rt.store();
+    for sql in [
+        "ALTER TABLE outbox RENAME COLUMN delivered_at TO unknown",
+        "DROP TABLE outbox",
+    ] {
+        store
+            .write(|tx| {
+                tx.execute_batch(sql)?;
+                Ok(())
+            })
+            .unwrap();
+        let reply = f
+            .module
+            .handle(&Caller::Local, "restore.here", json!({}))
+            .unwrap();
+        assert_eq!(
+            reply,
+            json!({"here_now":[],"refused":{"code":"here_unreadable"}})
+        );
+    }
+}
+
+#[test]
 fn replies_and_logs_never_disclose_fonso_or_flow_details() {
     let f = common::fixture("restore-here-privacy", common::Options::default());
     f.module
@@ -863,6 +888,35 @@ async fn wire_replies_are_bare_objects_and_route_stamps_gate_access() {
             assert!(raw_len < 65_536);
 
             let store = slot_for_daemon.lock().unwrap().as_ref().unwrap().clone();
+            store
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES
+                         (1,'secret.revoke_flow_grants','private flow','private grant',9223372036854775807)",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let (ty, refused, _) = call_wire(&mut stream, 10, &plain, next_corr(&mut corr)).await;
+            assert_eq!(ty, FrameType::Response);
+            assert_eq!(refused, json!({
+                "here_now": [],
+                "refused": {"code": "undelivered", "values": {"module": {"id": "claustrum"}}}
+            }));
+            store
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE outbox SET delivered_at=2 WHERE kind='secret.revoke_flow_grants'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let (ty, settled, _) = call_wire(&mut stream, 10, &plain, next_corr(&mut corr)).await;
+            assert_eq!(ty, FrameType::Response);
+            assert_eq!(settled, value);
+
             store
                 .write(|tx| {
                     tx.execute(

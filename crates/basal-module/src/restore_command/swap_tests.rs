@@ -10,7 +10,7 @@ use super::super::run::check_step;
 use super::super::stage::stage_restore;
 use super::super::test_support::{
     HandoffFixture, PRIVATE_NOTE, RUN_ID, RunFixture, Tree, converted_store_pair, run_call,
-    sign_plan, snapshot, storage_at,
+    seed_pending_revocation, sign_plan, snapshot, storage_at,
 };
 use super::*;
 use crate::restore_lock::RestoreLock;
@@ -158,6 +158,11 @@ fn assert_refusal(error: RestoreError, expected: RestoreErrorKind) -> Value {
             false,
             "Could not read the local automation records. The original data is unchanged.",
         ),
+        Undelivered => (
+            "undelivered",
+            false,
+            "A vault grant revocation has not been delivered. The original data is unchanged.",
+        ),
         InUse => (
             "in_use",
             false,
@@ -266,6 +271,58 @@ async fn fresh_place_switches_only_when_the_plan_names_current_local_losses() {
     assert_locked(run);
     drop(held);
     drop(RestoreLock::acquire(&run.data).unwrap());
+}
+
+#[tokio::test]
+async fn fresh_place_refuses_revocation_queued_after_check() {
+    let mut fixture = fixture();
+    let run = &mut fixture.run;
+    seed_local(run);
+    allow_local_loss(run);
+    let scratch = inventory(run);
+
+    let check_call = run_call(Phase::Check, &run.handoff, &run.undo);
+    let mut check_reply = run.reply.clone();
+    check_reply["step"]["phase"] = json!(Phase::Check);
+    let checked = LockedStep::acquire_with(&check_call, async |call| {
+        check_step(call, check_reply.clone())
+    })
+    .await
+    .unwrap();
+    let checked_inventory = checked.local_inventory(123, &scratch).unwrap();
+    assert_eq!(checked_inventory[0].count, Some(1));
+    drop(checked);
+
+    seed_pending_revocation(&rusqlite::Connection::open(run.data.join(STORE_FILE)).unwrap());
+    let held = lock(run).await;
+    let staged = stage(run, &held);
+    let before = trees(run, &staged);
+    let error = run_place(run, &held, &staged, &scratch).await.unwrap_err();
+    let refusal = assert_refusal(error, RestoreErrorKind::Undelivered);
+    assert_eq!(refusal["values"], json!({"module":{"id":"claustrum"}}));
+    assert!(refusal.get("here_now").is_none());
+    assert_locked(run);
+    assert_eq!(trees(run, &staged), before);
+}
+
+#[tokio::test]
+async fn fresh_place_refuses_confirmed_unreadable_store_before_exchange() {
+    let mut fixture = fixture();
+    let run = &mut fixture.run;
+    fs::create_dir(&run.data).unwrap();
+    fs::write(run.data.join(STORE_FILE), b"not an SQLite store").unwrap();
+    run.reply["plan"]["modules"][0]["lost_here"] = json!([LostHere::unreadable_store()]);
+    sign_plan(&mut run.reply);
+    let scratch = inventory(run);
+    let held = lock(run).await;
+    let staged = stage(run, &held);
+    let before = trees(run, &staged);
+
+    let error = run_place(run, &held, &staged, &scratch).await.unwrap_err();
+    let refusal = assert_refusal(error, RestoreErrorKind::HereUnreadable);
+    assert!(refusal.get("here_now").is_none());
+    assert_locked(run);
+    assert_eq!(trees(run, &staged), before);
 }
 
 #[tokio::test]

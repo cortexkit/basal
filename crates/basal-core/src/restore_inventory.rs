@@ -28,7 +28,7 @@ fn restore_id(flow_id: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
-/// Why [`read_restore_loss_inventory`] could not return an inventory.
+/// Why a restore inventory check could not complete.
 /// SQLite errors keep their typed `rusqlite::Error` (and its error code) so a
 /// caller never has to classify a database failure from message text.
 #[derive(Debug)]
@@ -38,6 +38,8 @@ pub enum RestoreInventoryError {
     /// Rows were read, but a current automation's owner is missing, malformed
     /// or conflicts with its unresolved pending installs.
     IndeterminateOwnership,
+    /// The outgoing store has a vault grant revocation that is still pending.
+    PendingRevocation,
 }
 
 impl fmt::Display for RestoreInventoryError {
@@ -47,6 +49,7 @@ impl fmt::Display for RestoreInventoryError {
             Self::IndeterminateOwnership => {
                 f.write_str("current automation ownership is indeterminate")
             }
+            Self::PendingRevocation => f.write_str("a vault grant revocation is still pending"),
         }
     }
 }
@@ -55,7 +58,7 @@ impl std::error::Error for RestoreInventoryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(error) => Some(error),
-            Self::IndeterminateOwnership => None,
+            Self::IndeterminateOwnership | Self::PendingRevocation => None,
         }
     }
 }
@@ -68,6 +71,32 @@ impl From<rusqlite::Error> for RestoreInventoryError {
 
 fn indeterminate_ownership() -> RestoreInventoryError {
     RestoreInventoryError::IndeterminateOwnership
+}
+
+/// Checks the outgoing store before replacement. Backoff does not settle a
+/// revocation, and a copied row is not exempt merely because of its sequence.
+pub fn check_pending_revocations(conn: &Connection) -> Result<(), RestoreInventoryError> {
+    let is_table: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
+                       WHERE name = 'outbox' AND type = 'table' AND rootpage > 0)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !is_table {
+        return Err(rusqlite::Error::InvalidQuery.into());
+    }
+    let pending = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.outbox
+                        WHERE kind = 'secret.revoke_flow_grants'
+                          AND delivered_at IS NULL AND failed_at IS NULL
+                          AND bus_published_at IS NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if pending {
+        return Err(RestoreInventoryError::PendingRevocation);
+    }
+    Ok(())
 }
 
 /// Reads an owner/author column without coercing numbers or blobs to text.
@@ -329,6 +358,72 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn pending_revocation_does_not_depend_on_retry_time_or_payload() {
+        let f = Fixture::new("pending-revocation");
+        f.seed(|tx| {
+            tx.execute_batch(
+                "INSERT INTO outbox(at,kind,flow_id,body,retry_at,delivered_at,failed_at,bus_published_at)
+                 VALUES (1,'secret.revoke_flow_grants','private','not json',0,1,NULL,NULL),
+                        (2,'secret.revoke_flow_grants','private','not json',0,NULL,1,NULL),
+                        (3,'secret.revoke_flow_grants','private','not json',0,NULL,NULL,1),
+                        (4,'flow.owner_notice','private','not json',0,NULL,NULL,NULL)",
+            )
+            .unwrap();
+        });
+        f.store()
+            .read(|conn| {
+                check_pending_revocations(conn).unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        f.seed(|tx| {
+            tx.execute_batch(
+                "INSERT INTO outbox(at,kind,flow_id,body,retry_at,bus_retry_at)
+                 VALUES (5,'secret.revoke_flow_grants','private','not json',9223372036854775807,9223372036854775807)",
+            )
+            .unwrap();
+        });
+        f.store()
+            .read(|conn| {
+                let before = conn.total_changes();
+                let error = check_pending_revocations(conn).unwrap_err();
+                assert!(matches!(error, RestoreInventoryError::PendingRevocation));
+                assert!(!error.to_string().contains("private"));
+                assert_eq!(conn.total_changes(), before);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn pending_revocation_check_cannot_clear_a_missing_or_malformed_queue() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(matches!(
+            check_pending_revocations(&conn),
+            Err(RestoreInventoryError::Sqlite(_))
+        ));
+        conn.execute_batch(
+            "CREATE TABLE outbox(kind TEXT, delivered_at INTEGER, failed_at INTEGER)",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_pending_revocations(&conn),
+            Err(RestoreInventoryError::Sqlite(_))
+        ));
+        conn.execute_batch(
+            "DROP TABLE outbox;
+             CREATE VIEW outbox AS SELECT 'unrelated' AS kind, NULL AS delivered_at,
+                NULL AS failed_at, NULL AS bus_published_at",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_pending_revocations(&conn),
+            Err(RestoreInventoryError::Sqlite(_))
+        ));
     }
 
     #[test]

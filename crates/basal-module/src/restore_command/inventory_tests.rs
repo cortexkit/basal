@@ -3,11 +3,14 @@ use std::io::{Read, SeekFrom, Write};
 use basal_core::{Durability, Store};
 use cortexkit_restore::answer::{MAX_LINE_BYTES, codes, read_lines};
 use cortexkit_restore::plan::LostHere;
+use rusqlite::ErrorCode;
 use serde_json::json;
 
 use super::*;
 use crate::restore_command::run::check_step;
-use crate::restore_command::test_support::{RUN_ID, RunFixture, run_call, sign_plan, snapshot};
+use crate::restore_command::test_support::{
+    RUN_ID, RunFixture, run_call, seed_pending_revocation, sign_plan, snapshot,
+};
 
 #[path = "inventory/install_settings_tests.rs"]
 mod install_settings_tests;
@@ -91,6 +94,12 @@ fn opaque_id(flow: &str) -> String {
 }
 
 fn seed_wal(data: &Path) {
+    seed_wal_with(data, |writer| {
+        flow(writer, PRIVATE_FLOW, Some("local:owner"))
+    });
+}
+
+fn seed_wal_with(data: &Path, write: impl FnOnce(&Connection)) {
     let producer = data.with_file_name("producer");
     let path = seed_store(&producer);
     let writer = Connection::open(path).unwrap();
@@ -102,7 +111,7 @@ fn seed_wal(data: &Path) {
         })
         .unwrap();
     assert_eq!(busy, 0);
-    flow(&writer, PRIVATE_FLOW, Some("local:owner"));
+    write(&writer);
 
     // Take the crash-shaped snapshot before closing its only writer, which
     // would otherwise checkpoint the committed row and remove the WAL.
@@ -275,6 +284,60 @@ fn here_before_plan_reads_a_wal_only_commit_under_lock_without_mutating_the_stor
     drop(RestoreLock::acquire(&data).unwrap());
 }
 
+#[test]
+fn here_before_plan_refuses_a_pending_revocation_committed_only_in_wal() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("basal");
+    seed_wal_with(&data, seed_pending_revocation);
+    check_pending_revocations(&open_immutable(&data.join(STORE_FILE)).unwrap()).unwrap();
+    let before = snapshot(&data);
+    let scratch = tempfile::tempdir_in(root.path()).unwrap();
+    let call = Call::parse(["--here", "--json"]).unwrap();
+    let error = here_before_plan_with(
+        &call,
+        NOW,
+        scratch.path(),
+        || data.join(STORE_FILE),
+        |_| {
+            assert_eq!(
+                RestoreLock::acquire(&data).err().unwrap().kind(),
+                ErrorKind::WouldBlock
+            );
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), codes::UNDELIVERED);
+    assert_eq!(
+        error.refusal().extra["values"],
+        json!({"module":{"id":"claustrum"}})
+    );
+    assert_eq!(snapshot(&data), before);
+    drop(RestoreLock::acquire(&data).unwrap());
+}
+
+#[test]
+fn here_before_plan_refuses_an_unreadable_outgoing_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("basal");
+    let path = seed_store(&data);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE outbox")
+        .unwrap();
+    let before = snapshot(&data);
+    let scratch = tempfile::tempdir_in(root.path()).unwrap();
+    let call = Call::parse(["--here", "--json"]).unwrap();
+    assert_unreadable(here_before_plan_with(
+        &call,
+        NOW,
+        scratch.path(),
+        || path,
+        |_| Ok(()),
+    ));
+    assert_eq!(snapshot(&data), before);
+}
+
 #[tokio::test]
 async fn phases_and_absent_empty_or_incomplete_data() {
     for phase in [Phase::Here, Phase::Check, Phase::Place, Phase::Undo] {
@@ -319,7 +382,7 @@ async fn immutable_inventory_supports_the_three_local_layouts_and_counts_ongoing
     for version in [77, 78, 79] {
         let run = RunFixture::new(Phase::Check);
         let path = seed_store(&run.data);
-        let writer = Connection::open(path).unwrap();
+        let writer = Connection::open(&path).unwrap();
         set_layout(&writer, version);
         instance(
             &writer,
@@ -327,10 +390,30 @@ async fn immutable_inventory_supports_the_three_local_layouts_and_counts_ongoing
             if version == 77 { NOW + 1 } else { i64::MAX },
         );
         instance(&writer, "expired-private-instance", NOW);
+        seed_pending_revocation(&writer);
         drop(writer);
 
         let before = snapshot(&run.data);
         let scratch = scratch(&run);
+        let locked = lock(&run).await;
+        assert_eq!(
+            locked
+                .local_inventory(NOW, scratch.path())
+                .unwrap_err()
+                .code(),
+            codes::UNDELIVERED,
+            "ledger version {version}"
+        );
+        assert_eq!(snapshot(&run.data), before);
+        drop(locked);
+
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE outbox SET failed_at = 2 WHERE kind = 'secret.revoke_flow_grants'",
+            )
+            .unwrap();
+        let before = snapshot(&run.data);
         let locked = lock(&run).await;
         assert_eq!(
             locked.local_inventory(NOW, scratch.path()).unwrap(),
@@ -357,6 +440,8 @@ async fn malformed_foreign_unsupported_or_indeterminate_store_never_counts_as_em
         "DELETE FROM cortexkit_schema_needed",
         "UPDATE cortexkit_schema_needed SET version = 78 WHERE namespace = 'basal_core'",
         "DROP VIEW agent_move_flow_agents",
+        "DROP TABLE outbox",
+        "ALTER TABLE outbox RENAME COLUMN bus_published_at TO unknown",
         "ALTER TABLE template_instances RENAME COLUMN expires_at TO unknown",
         "INSERT INTO flows(flow_id, state, created_at) VALUES ('missing-owner', 'enabled', 1)",
     ] {
@@ -382,7 +467,7 @@ async fn malformed_foreign_unsupported_or_indeterminate_store_never_counts_as_em
 }
 
 #[tokio::test]
-async fn typed_damage_counts_only_on_the_original_immutable_path() {
+async fn typed_database_damage_refuses_even_if_the_plan_confirms_unreadable() {
     let mut run = RunFixture::new(Phase::Place);
     let path = seed_store(&run.data);
     let pristine = fs::read(&path).unwrap();
@@ -412,15 +497,8 @@ async fn typed_damage_counts_only_on_the_original_immutable_path() {
             unused_scratch.path(),
             &LocalInstallSettings::Absent,
         ));
-        assert_eq!(
-            locked.local_inventory(NOW, unused_scratch.path()).unwrap(),
-            vec![HereNow::unreadable_store()]
-        );
-        let error = locked
-            .check_local_loss(NOW, unused_scratch.path())
-            .unwrap_err();
-        assert_eq!(error.code(), codes::PLAN_CHANGED);
-        assert_eq!(error.refusal().here_now, vec![HereNow::unreadable_store()]);
+        assert_unreadable(locked.local_inventory(NOW, unused_scratch.path()));
+        assert_unreadable(locked.check_local_loss(NOW, unused_scratch.path()));
         assert_eq!(snapshot(&run.data), before);
     }
 
@@ -428,7 +506,7 @@ async fn typed_damage_counts_only_on_the_original_immutable_path() {
     run.reply["plan"]["modules"][0]["lost_here"] = json!([LostHere::unreadable_store()]);
     sign_plan(&mut run.reply);
     let locked = lock(&run).await;
-    locked.check_local_loss(NOW, unused_scratch.path()).unwrap();
+    assert_unreadable(locked.check_local_loss(NOW, unused_scratch.path()));
 
     fs::write(&path, vec![b'x'; 4096]).unwrap();
     fs::write(run.data.join(WAL_FILE), b"Not a WAL but not empty").unwrap();

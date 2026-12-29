@@ -1047,24 +1047,26 @@ impl Module {
                 "restore.here takes an empty object",
             ));
         }
+        use basal_core::restore_inventory::{
+            RestoreInventoryError, check_pending_revocations, read_restore_loss_inventory,
+        };
+
         let now_ms = self.rt.config().clock.now_ms();
-        // Classify inside the closure while SQLite's typed error is intact:
-        // `Store::read` itself only carries `CoreError`, which would erase
-        // SQLite's codes. Never go through `core_error` (which latches a fatal
-        // store failure and formats database error text into an error frame).
-        let read: basal_core::Result<RestoreHereRead> = self.rt.store().read(|conn| {
-            Ok(
-                match basal_core::restore_inventory::read_restore_loss_inventory(conn, now_ms) {
-                    Ok(inventory) => RestoreHereRead::Inventory(inventory),
-                    Err(error) => RestoreHereRead::Failed(restore_here_read_failure(error)),
-                },
-            )
+        // Check the queue and inventory under one store lock. Keep these read
+        // failures out of the store's fatal-error path and SQLite text out of the reply.
+        let read = self.rt.store().read(|conn| {
+            Ok(check_pending_revocations(conn)
+                .map_err(|error| match error {
+                    RestoreInventoryError::PendingRevocation => RestoreHereReadFailure::Pending,
+                    _ => RestoreHereReadFailure::Unreadable,
+                })
+                .and_then(|()| {
+                    read_restore_loss_inventory(conn, now_ms).map_err(restore_here_read_failure)
+                }))
         });
-        let inventory = match read.unwrap_or(RestoreHereRead::Failed(
-            RestoreHereReadFailure::StoreFailure,
-        )) {
-            RestoreHereRead::Inventory(inventory) => inventory,
-            RestoreHereRead::Failed(failure) => return restore_here_failure_result(failure),
+        let inventory = match read.unwrap_or(Err(RestoreHereReadFailure::Unreadable)) {
+            Ok(inventory) => inventory,
+            Err(failure) => return restore_here_failure_result(failure),
         };
         restore_here_rows(inventory.ids)
     }
@@ -4030,21 +4032,15 @@ fn restore_here_refusal(code: &str) -> Value {
     json!({"here_now":[],"refused":{"code":code}})
 }
 
-enum RestoreHereRead {
-    Inventory(basal_core::restore_inventory::RestoreLossInventory),
-    Failed(RestoreHereReadFailure),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestoreHereReadFailure {
-    DamagedStore,
-    IndeterminateOwnership,
+    Unreadable,
+    Pending,
     StoreFailure,
 }
 
-/// Only SQLite's own `SQLITE_CORRUPT` and `SQLITE_NOTADB` codes count as a
-/// confirmed damaged database. Busy, locked, schema, I/O and other errors do
-/// not, and message text is never inspected.
+/// Distinguishes confirmed database damage from other errors reading automation
+/// records after the outgoing queue was checked.
 fn is_damaged_store_error(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -4061,11 +4057,10 @@ fn restore_here_read_failure(
 ) -> RestoreHereReadFailure {
     use basal_core::restore_inventory::RestoreInventoryError;
     match error {
-        RestoreInventoryError::IndeterminateOwnership => {
-            RestoreHereReadFailure::IndeterminateOwnership
-        }
+        RestoreInventoryError::IndeterminateOwnership => RestoreHereReadFailure::Unreadable,
+        RestoreInventoryError::PendingRevocation => RestoreHereReadFailure::Pending,
         RestoreInventoryError::Sqlite(error) if is_damaged_store_error(&error) => {
-            RestoreHereReadFailure::DamagedStore
+            RestoreHereReadFailure::Unreadable
         }
         RestoreInventoryError::Sqlite(_) => RestoreHereReadFailure::StoreFailure,
     }
@@ -4073,12 +4068,13 @@ fn restore_here_read_failure(
 
 fn restore_here_failure_result(failure: RestoreHereReadFailure) -> OpResult {
     match failure {
-        // The local store file is damaged; this is not an ownerless flow and
-        // says nothing about any Fonso's retirement or identity.
-        RestoreHereReadFailure::DamagedStore => Ok(json!({"here_now":[{"what":"unreadable"}]})),
-        RestoreHereReadFailure::IndeterminateOwnership => {
-            Ok(restore_here_refusal("here_unreadable"))
-        }
+        RestoreHereReadFailure::Unreadable => Ok(restore_here_refusal(
+            cortexkit_restore::answer::codes::HERE_UNREADABLE,
+        )),
+        RestoreHereReadFailure::Pending => serde_json::to_value(
+            crate::restore_command::RestoreError::pending_revocation_here_reply(),
+        )
+        .map_err(|_| OpError::new("internal", "restore.here could not encode its reply")),
         RestoreHereReadFailure::StoreFailure => Err(OpError::new(
             "store_failure",
             "restore.here could not read local automation records",
@@ -4544,16 +4540,16 @@ mod restore_here_failure_tests {
     fn assert_damaged_reply(error: rusqlite::Error) {
         assert!(is_damaged_store_error(&error));
         let failure = restore_here_read_failure(RestoreInventoryError::Sqlite(error));
-        assert_eq!(failure, RestoreHereReadFailure::DamagedStore);
+        assert_eq!(failure, RestoreHereReadFailure::Unreadable);
         let reply = restore_here_failure_result(failure).unwrap();
-        assert_eq!(reply, json!({"here_now":[{"what":"unreadable"}]}));
-        let row = reply["here_now"][0].as_object().unwrap();
-        assert_eq!(row.len(), 1);
-        assert_eq!(row.get("what"), Some(&json!("unreadable")));
+        assert_eq!(
+            reply,
+            json!({"here_now":[],"refused":{"code":"here_unreadable"}})
+        );
     }
 
     #[test]
-    fn only_sqlite_corrupt_and_notadb_codes_report_a_damaged_store() {
+    fn sqlite_damage_refuses_without_a_confirmable_unreadable_row() {
         let dir = basal_testkit::harness::scratch("restore-here-sqlite-codes");
         let junk = dir.join("not-a-database.db");
         std::fs::write(&junk, b"definitely not a sqlite database header").unwrap();
