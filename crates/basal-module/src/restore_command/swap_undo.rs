@@ -16,9 +16,7 @@ pub enum UndoOutcome {
     Undone,
 }
 
-/// Takes back a placement using only the locked Undo step and its disk records.
-/// Move both directories whole. Only an installed replacement could have
-/// admitted work, so only that outgoing database needs a read before the move.
+/// Takes back a placement using only the locked Undo step and version 1 proofs.
 pub async fn undo(locked: &LockedStep, call: &Call) -> Result<UndoOutcome, RestoreError> {
     undo_with(locked, call, &current_step).await
 }
@@ -37,107 +35,199 @@ pub(super) async fn undo_observed(
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
     observer: &mut impl disk::Observe,
 ) -> Result<UndoOutcome, RestoreError> {
-    if !matches!(locked.restore_lock().handoff_present(), Ok(false)) {
-        return Err(swap_unknown());
+    match V1Undo::read(locked, call)? {
+        Some(undo) => undo.finish(call, read, observer).await,
+        None => Ok(UndoOutcome::Nothing),
     }
-    let step = locked.checked_step();
-    let undo = step.undo_folder().ok_or_else(swap_unknown)?;
-    if step.phase() != Phase::Undo
-        || call.run.as_deref() != Some(step.run_id())
-        || call.undo_folder().map(Path::as_os_str) != Some(undo.as_os_str())
-    {
-        return Err(swap_unknown());
-    }
+}
 
-    let entries = Entries::read(undo)?;
-    if !entries.intent {
-        return if entries == Entries::default() {
-            Ok(UndoOutcome::Nothing)
-        } else {
-            Err(swap_unknown())
-        };
-    }
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum ReplacementStart {
+    ProvenNeverStarted,
+    Started,
+}
 
-    let data = step.data_folder();
-    let bytes = read_proof(&undo.join(INTENT))?;
-    let intent: Intent = decode(&bytes)?;
-    intent.check_binding(step, &bytes)?;
-    let intent_sha256 = format!("{:x}", Sha256::digest(&bytes));
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum PrivateUndoOutcome {
+    NoHandoff(UndoOutcome),
+    HandoffRequired,
+}
 
-    if entries.installed {
-        let installed: Installed = decode(&read_proof(&undo.join(INSTALLED))?)?;
-        if installed.version != RECORD_VERSION || installed.intent_sha256 != intent_sha256 {
-            return Err(swap_unknown());
-        }
-    }
-
-    let (receipt, receipt_bytes) = if entries.undoing {
-        let bytes = read_proof(&undo.join(UNDOING))?;
-        let receipt: Undoing = decode(&bytes)?;
-        if receipt.version != RECORD_VERSION || receipt.intent_sha256 != intent_sha256 {
-            return Err(swap_unknown());
-        }
-        (receipt, bytes)
-    } else {
-        let receipt = Undoing {
-            version: RECORD_VERSION,
-            origin: entries.starting_at(&intent, data)?,
-            intent_sha256,
-        };
-        let bytes = record_bytes(&receipt).map_err(|_| swap_failed())?;
-        (receipt, bytes)
+#[cfg(test)]
+pub(super) async fn undo_private(
+    locked: &LockedStep,
+    call: &Call,
+    start: ReplacementStart,
+    read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+    observer: &mut impl disk::Observe,
+) -> Result<PrivateUndoOutcome, RestoreError> {
+    let Some(undo) = V1Undo::read(locked, call)? else {
+        return Ok(PrivateUndoOutcome::NoHandoff(UndoOutcome::Nothing));
     };
-
-    let progress = receipt.origin.progress(&intent, entries, data)?;
-    if entries.ready {
-        intent.check_pair(&undo.join(READY)).map_err(layout_error)?;
-    }
-    if progress.take && receipt.origin == Origin::Moved {
-        // Without installed, only the exact, still-stopped replacement may
-        // be taken back. A completed install may have gained new data.
-        intent.check_pair(data).map_err(layout_error)?;
-    }
-    if progress.take && receipt.origin == Origin::Installed {
-        locked.check_undo_store()?;
-    }
-
-    let done = Undone {
-        version: RECORD_VERSION,
-        intent_sha256: receipt.intent_sha256,
-        undoing_sha256: format!("{:x}", Sha256::digest(&receipt_bytes)),
-    };
-    let outcome = receipt.origin.outcome();
-    if entries.undone {
-        let recorded: Undone = decode(&read_proof(&undo.join(UNDONE))?)?;
-        if recorded != done {
+    if undo.receipt.origin.takes_replacement() && matches!(start, ReplacementStart::Started) {
+        // A version 1 receipt cannot authorize switching to a handoff, even
+        // if no directory has moved since that receipt was published.
+        if undo.entries.undoing || undo.entries.undone {
             return Err(swap_unknown());
         }
-        // The last publication may have stopped after rename but before sync.
-        disk::sync_parent(&undo.join(UNDONE), observer).map_err(|_| swap_failed())?;
-        return Ok(outcome);
+        undo.check_layout()?;
+        return Ok(PrivateUndoOutcome::HandoffRequired);
     }
-
-    let done_bytes = record_bytes(&done).map_err(|_| swap_failed())?;
-    locked
-        .recheck_with(call, read)
+    undo.finish(call, read, observer)
         .await
-        .map_err(|_| swap_unknown())?;
-    if !entries.undoing {
-        publish_proof(undo, UNDOING, &receipt_bytes, observer)?;
+        .map(PrivateUndoOutcome::NoHandoff)
+}
+
+struct V1Undo<'a> {
+    locked: &'a LockedStep,
+    undo: &'a Path,
+    data: &'a Path,
+    entries: Entries,
+    intent: Intent,
+    receipt: Undoing,
+    receipt_bytes: Vec<u8>,
+}
+
+impl<'a> V1Undo<'a> {
+    fn read(locked: &'a LockedStep, call: &Call) -> Result<Option<Self>, RestoreError> {
+        if !matches!(locked.restore_lock().handoff_present(), Ok(false)) {
+            return Err(swap_unknown());
+        }
+        let step = locked.checked_step();
+        let undo = step.undo_folder().ok_or_else(swap_unknown)?;
+        if step.phase() != Phase::Undo
+            || call.run.as_deref() != Some(step.run_id())
+            || call.undo_folder().map(Path::as_os_str) != Some(undo.as_os_str())
+        {
+            return Err(swap_unknown());
+        }
+
+        let entries = Entries::read(undo)?;
+        if !entries.intent {
+            return if entries == Entries::default() {
+                Ok(None)
+            } else {
+                Err(swap_unknown())
+            };
+        }
+
+        let data = step.data_folder();
+        let bytes = read_proof(&undo.join(INTENT))?;
+        let intent: Intent = decode(&bytes)?;
+        intent.check_binding(step, &bytes)?;
+        let intent_sha256 = format!("{:x}", Sha256::digest(&bytes));
+
+        if entries.installed {
+            let installed: Installed = decode(&read_proof(&undo.join(INSTALLED))?)?;
+            if installed.version != RECORD_VERSION || installed.intent_sha256 != intent_sha256 {
+                return Err(swap_unknown());
+            }
+        }
+
+        let (receipt, receipt_bytes) = if entries.undoing {
+            let bytes = read_proof(&undo.join(UNDOING))?;
+            let receipt: Undoing = decode(&bytes)?;
+            if receipt.version != RECORD_VERSION || receipt.intent_sha256 != intent_sha256 {
+                return Err(swap_unknown());
+            }
+            (receipt, bytes)
+        } else {
+            let receipt = Undoing {
+                version: RECORD_VERSION,
+                origin: entries.starting_at(&intent, data)?,
+                intent_sha256,
+            };
+            let bytes = record_bytes(&receipt).map_err(|_| swap_failed())?;
+            (receipt, bytes)
+        };
+        Ok(Some(Self {
+            locked,
+            undo,
+            data,
+            entries,
+            intent,
+            receipt,
+            receipt_bytes,
+        }))
     }
-    // An observed rename does not prove its parent syncs ran. Stabilize the
-    // layout before using it, including an undoing receipt visible on retry.
-    // Each subsequent directory move also syncs both parents.
-    disk::sync_parent(&undo.join(INTENT), observer).map_err(|_| swap_failed())?;
-    disk::sync_parent(data, observer).map_err(|_| swap_failed())?;
-    if progress.take {
-        disk::move_directory(data, &undo.join(TAKEN_BACK), observer).map_err(|_| swap_failed())?;
+
+    fn check_layout(&self) -> Result<Progress, RestoreError> {
+        let origin = self.receipt.origin;
+        let progress = origin.progress(&self.intent, self.entries, self.data)?;
+        if self.entries.ready {
+            self.intent
+                .check_pair(&self.undo.join(READY))
+                .map_err(layout_error)?;
+        }
+        if progress.take && origin == Origin::Moved {
+            // Without installed, only the exact staged pair may be taken back.
+            // A completed install may have gained new data.
+            self.intent.check_pair(self.data).map_err(layout_error)?;
+        }
+        if progress.take && origin == Origin::Installed {
+            self.locked.check_undo_store()?;
+        }
+        Ok(progress)
     }
-    if progress.return_original {
-        disk::move_directory(&undo.join(ORIGINAL), data, observer).map_err(|_| swap_failed())?;
+
+    async fn finish(
+        self,
+        call: &Call,
+        read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+        observer: &mut impl disk::Observe,
+    ) -> Result<UndoOutcome, RestoreError> {
+        let progress = self.check_layout()?;
+        let Self {
+            locked,
+            undo,
+            data,
+            entries,
+            receipt,
+            receipt_bytes,
+            ..
+        } = self;
+        let done = Undone {
+            version: RECORD_VERSION,
+            intent_sha256: receipt.intent_sha256,
+            undoing_sha256: format!("{:x}", Sha256::digest(&receipt_bytes)),
+        };
+        let outcome = receipt.origin.outcome();
+        if entries.undone {
+            let recorded: Undone = decode(&read_proof(&undo.join(UNDONE))?)?;
+            if recorded != done {
+                return Err(swap_unknown());
+            }
+            // The last publication may have stopped after rename but before sync.
+            disk::sync_parent(&undo.join(UNDONE), observer).map_err(|_| swap_failed())?;
+            return Ok(outcome);
+        }
+
+        let done_bytes = record_bytes(&done).map_err(|_| swap_failed())?;
+        locked
+            .recheck_with(call, read)
+            .await
+            .map_err(|_| swap_unknown())?;
+        if !entries.undoing {
+            publish_proof(undo, UNDOING, &receipt_bytes, observer)?;
+        }
+        // An observed rename does not prove its parent syncs ran. Stabilize the
+        // layout before using it, including an undoing receipt visible on retry.
+        // Each subsequent directory move also syncs both parents.
+        disk::sync_parent(&undo.join(INTENT), observer).map_err(|_| swap_failed())?;
+        disk::sync_parent(data, observer).map_err(|_| swap_failed())?;
+        if progress.take {
+            disk::move_directory(data, &undo.join(TAKEN_BACK), observer)
+                .map_err(|_| swap_failed())?;
+        }
+        if progress.return_original {
+            disk::move_directory(&undo.join(ORIGINAL), data, observer)
+                .map_err(|_| swap_failed())?;
+        }
+        publish_proof(undo, UNDONE, &done_bytes, observer)?;
+        Ok(outcome)
     }
-    publish_proof(undo, UNDONE, &done_bytes, observer)?;
-    Ok(outcome)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -222,6 +312,10 @@ struct Progress {
 }
 
 impl Origin {
+    fn takes_replacement(self) -> bool {
+        matches!(self, Self::Moved | Self::Installed)
+    }
+
     fn outcome(self) -> UndoOutcome {
         match self {
             Self::Intent | Self::Ready => UndoOutcome::Nothing,
@@ -236,7 +330,7 @@ impl Origin {
         data: &Path,
     ) -> Result<Progress, RestoreError> {
         let before = intent.original_present;
-        let must_take = matches!(self, Self::Moved | Self::Installed);
+        let must_take = self.takes_replacement();
         let must_return = before && self.outcome() == UndoOutcome::Undone;
         if (self == Self::Saved && !before)
             || entries.ready != matches!(self, Self::Ready | Self::Saved)
