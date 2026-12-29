@@ -962,6 +962,25 @@ pub fn project_folders_unavailable() -> Refusal {
     }
 }
 
+/// A backup has the values that the original computer already resolved.
+/// Treat a past timestamp as an existing setting, as for a moved instance.
+pub(crate) fn check_saved_values(
+    manifest: &Manifest,
+    values: &Value,
+    now: i64,
+    projects: &ProjectFolders,
+) -> Result<Value, Refusal> {
+    resolve_values(
+        manifest,
+        values,
+        now,
+        true,
+        projects,
+        schedule_spec::system_zone_name,
+    )
+    .map(|(values, _)| values)
+}
+
 fn resolve_values(
     manifest: &Manifest,
     values: &Value,

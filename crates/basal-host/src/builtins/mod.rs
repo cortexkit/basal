@@ -296,6 +296,22 @@ pub fn resolved_path_soon(text: &str) -> Option<Option<PathBuf>> {
     soon(text, resolved_path)
 }
 
+/// A restore review may need to resolve paths on a disconnected drive. Use
+/// the same limits as built-ins, without putting a saved path in a timeout log.
+pub fn review_folders_until<T: Send + 'static>(
+    deadline: std::time::Instant,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let place = limit::Place::new("restored project folders", &[]);
+    if std::time::Instant::now() >= deadline || !limit::HELPERS.answers(&place) {
+        return None;
+    }
+    let job = limit::HELPERS.start(&place, move |_| read()).ok()?;
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let answer = limit::HELPERS.wait(&job, &place, left.min(limit::short_limit()))?;
+    (std::time::Instant::now() < deadline).then_some(answer)
+}
+
 /// [`canonical_root`], or `None` if the file system doesn't answer soon.
 pub(crate) fn canonical_root_soon(text: &str) -> Option<Option<PathBuf>> {
     soon(text, canonical_root)

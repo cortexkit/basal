@@ -86,7 +86,7 @@ impl Destination<'_> {
         {
             return Ok(Permission::Refused);
         }
-        let Some(text) = &saved.manifest else {
+        let Some(text) = &row.manifest else {
             return Ok(Permission::Unavailable);
         };
         let Ok(manifest) = Manifest::parse_stored(text) else {

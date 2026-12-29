@@ -349,7 +349,7 @@ fn unconfirmed_catalog_fixture(name: &str) -> Fixture {
     fixture
 }
 
-fn confirm_copied_catalog(store: &Store) {
+pub(in crate::restore_at_rest::review) fn confirm_copied_catalog(store: &Store) {
     store
         .write(|tx| {
             let Evidence::Held(binding) = binding::load_binding(tx)? else {

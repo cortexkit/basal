@@ -33,6 +33,8 @@ pub enum Kind {
 
 pub(crate) struct Candidate {
     pub(crate) flow_id: String,
+    pub(super) manifest: Option<String>,
+    pub(super) instance_settings: Option<time::InstanceSettings>,
     pub(super) custom: Option<CustomInstall>,
     pub(crate) kind: Kind,
     pub(crate) package: Option<String>,
@@ -64,6 +66,7 @@ impl fmt::Debug for Candidates {
 
 pub(super) struct LocalCandidate {
     pub(super) flow_id: String,
+    pub(super) manifest: Option<String>,
     pub(super) custom: Option<CustomInstall>,
     pub(super) kind: Kind,
     pub(super) package: Option<String>,
@@ -82,7 +85,6 @@ pub(super) struct LocalCandidate {
 pub(super) struct CustomInstall {
     pub(super) author: String,
     pub(super) loop_override: bool,
-    pub(super) manifest: Option<String>,
 }
 
 impl fmt::Debug for LocalCandidate {
@@ -107,6 +109,8 @@ impl LocalCandidate {
         let digest = digest::candidate(binding, &self, catalog.as_ref(), locally_eligible);
         Candidate {
             flow_id: self.flow_id,
+            manifest: self.manifest,
+            instance_settings: self.instance_settings,
             custom: self.custom,
             kind: self.kind,
             package: self.package,
@@ -233,12 +237,12 @@ fn candidate(
         Some(author) => Some(CustomInstall {
             author,
             loop_override: decode_field(row, 10, "invalid restore loop override")?,
-            manifest,
         }),
         None => None,
     };
     Ok(LocalCandidate {
         flow_id: flow_id.into(),
+        manifest,
         custom,
         kind,
         package,
