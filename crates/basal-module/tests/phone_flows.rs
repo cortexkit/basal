@@ -2864,6 +2864,22 @@ fn catalog_vectors() -> BTreeMap<String, Value> {
         f.clock.set(T0 + i as i64 + 1);
         op(&f, "flow.uninstall", json!({"flow_id":id}));
     }
+    // A reader that treats all limits as numbers can lose the entire list.
+    // Record a duration and an integer together in the same reply.
+    register_interval_template(&f);
+    let templates = op(&f, "flow.templates", json!({}));
+    let limits = |kind: &str| {
+        let param = templates["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row["params"].as_array().unwrap())
+            .find(|param| param["type"] == kind)
+            .unwrap();
+        json!([param["min"], param["max"]])
+    };
+    assert_eq!(limits("integer"), json!([1, 5]));
+    assert_eq!(limits("duration"), json!(["5m", "1d"]));
     BTreeMap::from([
         ("details-copy-no-display.json".into(), no_display),
         ("details-copy-display.json".into(), timed_detail),
@@ -2875,7 +2891,7 @@ fn catalog_vectors() -> BTreeMap<String, Value> {
                 json!({"include_removed":true,"removed_limit":1}),
             ),
         ),
-        ("templates.json".into(), op(&f, "flow.templates", json!({}))),
+        ("templates.json".into(), templates),
     ])
 }
 
@@ -3434,18 +3450,22 @@ fn phone_operator_app_is_refused_other_operator_only_ops() {
     }
 }
 
+fn register_interval_template(f: &Fixture) {
+    let mut m = manifest("synthetic-self", Some(json!({"kind":"agent","id":"$self"})));
+    m["sinks"][0]["agent"] = json!("$audience");
+    m["trigger"] = json!({"schedule":{"interval":"$params.every"}});
+    m["params"] = json!({"every":{"type":"duration","min":"5m","max":"1d","title":"Check every"}});
+    m["template"] = json!({"max_per_agent":2,"max_live":3,"max_lifetime":"1d"});
+    common::register_approved_package(f, "return 1;", &m);
+}
+
 #[test]
 fn phone_self_audience_template_instance_shows_owner_agent() {
     // A template whose manifest addresses its own agent as `$self` reaches
     // the app with the instance's agent id, never the placeholder. The
     // stored manifest keeps `$self`; only the projected audience changes.
     let f = setup("phone-self-audience");
-    let mut m = manifest("synthetic-self", Some(json!({"kind":"agent","id":"$self"})));
-    m["sinks"][0]["agent"] = json!("$audience");
-    m["trigger"] = json!({"schedule":{"interval":"$params.every"}});
-    m["params"] = json!({"every":{"type":"duration","min":"5m","max":"1d"}});
-    m["template"] = json!({"max_per_agent":2,"max_live":3,"max_lifetime":"1d"});
-    common::register_approved_package(&f, "return 1;", &m);
+    register_interval_template(&f);
     let flow_id = f
         .module
         .handle(

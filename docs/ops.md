@@ -1009,14 +1009,16 @@ other requests.
 
 ## flow.templates
 
-Uses the same admission and refusals as `flow.overview`, and also admits Core (`reserved:prefrontal`) with the same reply as the operator. Pass `{}` or `null`.
+Uses the same admission and refusals as `flow.overview`, and also admits Agent Coordination (`reserved:prefrontal`) with the same reply as the operator. Pass `{}` or `null`.
 The reply is `{templates: [...]}`, ordered by `name`, one row per template
 or package that has an approved version. There is no paging. Each row gives
 the newest approved `version`, `name`, `title` (null if not declared), `purpose`,
 and `params` in the order declared in that version's manifest. The row also
 has `icon` when declared. Each parameter
 has `name`, `type`, `required` (true for all current declarations), and its
-declared bounds or enum values. A parameter includes `title` and an enum
+declared bounds or enum values. The type determines how to read `min` and
+`max`: numbers for `integer`, strings such as `"5m"` and `"1d"` for `duration`.
+A parameter includes `title` and an enum
 includes a `labels` map from values to display text when declared. Packages
 without parameters have `params: []`.
 

@@ -139,7 +139,9 @@ with `{"include_removed":true,"removed_limit":1}`. It includes two template
 copies created by prefrontal for an agent, a persona package copy, and a removed
 page with a cursor. The older template copy uses the later name pattern because
 it has no `at` parameter. `templates.json` is `flow.templates {}` over the same
-store and shows a declared icon, parameter titles and enum labels.
+store and shows a declared icon, parameter titles and enum labels. In that
+reply `limit` has numeric bounds (`1`, `5`) and `every` has duration strings
+(`"5m"`, `"1d"`). Readers must accept both in one list.
 
 `details-copy-no-display.json` shows the older copy before the template had a
 `display` block; `icon` and `name` are absent. `details-copy-display.json` shows
