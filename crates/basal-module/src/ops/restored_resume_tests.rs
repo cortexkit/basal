@@ -265,19 +265,19 @@ fn restored_resume_filer_keeps_the_saved_bytes_author_and_loop_warning() {
         Ok("new-provider-id".into()),
     ]
     .into();
-    let filer = &module.install_filer;
+    let resume = || module.resume_restored(&Caller::Operator, FLOW);
     for _ in 0..2 {
         assert_eq!(
-            filer.resume_restored(FLOW).unwrap(),
+            resume().unwrap(),
             Some(restored_resume::ResumeReply::DeliveryUnknown)
         );
     }
     assert_eq!(provider.sends.lock().unwrap().len(), 1);
     provider.read.store(true, Ordering::SeqCst);
     let confirmed = Some(restored_resume::ResumeReply::Card("new-provider-id".into()));
-    assert_eq!(filer.resume_restored(FLOW).unwrap(), confirmed);
+    assert_eq!(resume().unwrap(), confirmed);
     provider.offline.store(true, Ordering::SeqCst);
-    assert_eq!(filer.resume_restored(FLOW).unwrap(), confirmed);
+    assert_eq!(resume().unwrap(), confirmed);
     let first = module.rt.cards(FLOW).unwrap().pop().unwrap();
     let install_id = first.install_id.unwrap();
     assert_ne!(install_id, copied_id);
@@ -329,8 +329,7 @@ fn restored_resume_filer_keeps_the_saved_bytes_author_and_loop_warning() {
 fn restored_resume_filer_refuses_a_loop_without_the_saved_override() {
     let (module, dir, _, _, provider) =
         restored_fixture("restored-resume-loop-refusal", false, false);
-    let filer = &module.install_filer;
-    let error = filer.resume_restored(FLOW).unwrap_err();
+    let error = module.resume_restored(&Caller::Operator, FLOW).unwrap_err();
     assert_eq!(error.code, "install_refused");
     assert!(error.message.contains("loop"), "{error:?}");
     assert!(provider.sends.lock().unwrap().is_empty());
@@ -343,7 +342,7 @@ fn restored_resume_filer_refuses_a_loop_without_the_saved_override() {
 fn restored_resume_filer_does_not_send_an_untrackable_key_request() {
     let (module, dir, _, _, provider) = restored_fixture("restored-no-status", true, true);
     provider.untracked.store(true, Ordering::SeqCst);
-    let error = module.install_filer.resume_restored(FLOW).unwrap_err();
+    let error = module.resume_restored(&Caller::Operator, FLOW).unwrap_err();
     assert_eq!(error.code, SECRET_CARD_UNSUPPORTED);
     assert!(provider.sends.lock().unwrap().is_empty());
     assert!(!module.rt.flow(FLOW).unwrap().unwrap().enabled);
@@ -364,19 +363,13 @@ fn restored_resume_filer_prepares_keys_for_each_fresh_attempt_only() {
         Ok("local-keyed-card".into()),
     ]
     .into();
-    let filer = &module.install_filer;
-    assert_eq!(
-        filer.resume_restored(FLOW).unwrap_err().code,
-        "consent_unavailable"
-    );
+    let resume = || module.resume_restored(&Caller::Operator, FLOW);
+    assert_eq!(resume().unwrap_err().code, "consent_unavailable");
     assert_eq!(module.rt.cards(FLOW).unwrap()[0].attempt, Some(4));
     provider.offline.store(false, Ordering::SeqCst);
+    assert_eq!(resume().unwrap_err().code, "consent_refused");
     assert_eq!(
-        filer.resume_restored(FLOW).unwrap_err().code,
-        "consent_refused"
-    );
-    assert_eq!(
-        filer.resume_restored(FLOW).unwrap(),
+        resume().unwrap(),
         Some(restored_resume::ResumeReply::Card(
             "local-keyed-card".into()
         ))

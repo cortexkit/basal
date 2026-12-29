@@ -3978,7 +3978,7 @@ impl Module {
         let actor = self.switch_actor(caller, "flow.enable", &p.flow_id)?;
         self.refuse_moving_flow_for(&p.flow_id, Some(caller))?;
         if matches!(actor, Actor::Operator(_))
-            && let Some(reply) = self.install_filer.resume_restored(&p.flow_id)?
+            && let Some(reply) = self.resume_restored(caller, &p.flow_id)?
         {
             return reply.into_op_result(caller, &p.flow_id);
         }

@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::dryrun::{DryRunRequest, DryTrigger, Mode};
 
-use super::{InstallError, InstallFiler, OpError, OpResult, consent_refusal};
+use super::{InstallFiler, Module, OpError, OpResult, consent_refusal};
 use crate::caller::Caller;
 use crate::flow_causes::{self, Fact, Stage};
 
@@ -57,38 +57,42 @@ impl ResumeReply {
     }
 }
 
-impl InstallFiler {
-    pub(super) fn resume_restored(&self, flow: &str) -> Result<Option<ResumeReply>, OpError> {
-        let Some(target) = self
-            .rt
-            .restored_resume_target(flow)
-            .map_err(|e| self.resume_check_error(e))?
-        else {
+impl Module {
+    pub(super) fn resume_restored(
+        &self,
+        caller: &Caller,
+        flow: &str,
+    ) -> Result<Option<ResumeReply>, OpError> {
+        // Even an ordinary Resume checks for a saved version first. The app
+        // needs the same error details whether this check or enabling fails.
+        let change_error = |e| self.flow_change_error(caller, e);
+        let Some(target) = self.rt.restored_resume_target(flow).map_err(change_error)? else {
             return Ok(None);
         };
+        let filer = &self.install_filer;
         let names = match self
             .rt
             .restored_resume_preflight(&target)
-            .map_err(|e| self.resume_check_error(e))?
+            .map_err(change_error)?
         {
-            Filing::New => self
+            Filing::New => filer
                 .recipient_names(flow, target.version(), Some(&target.request().author))
                 .map_err(resume_retry)?,
             _ => AgentNames::default(),
         };
-        let _serial = basal_proto::util::lock(&self.serial);
+        let _serial = basal_proto::util::lock(&filer.serial);
         let filing = match self
             .rt
             .restored_resume_preflight(&target)
-            .map_err(|e| self.resume_check_error(e))?
+            .map_err(change_error)?
         {
-            Filing::New => self
+            Filing::New => filer
                 .prepare_restored_resume(&target, &names)
                 .map_err(resume_retry)?,
             other => other,
         };
         let failure = match &filing {
-            Filing::Send(attempt) => self
+            Filing::Send(attempt) => filer
                 .send_install_attempt(attempt)
                 .err()
                 .map(|error| (attempt, error)),
@@ -101,7 +105,7 @@ impl InstallFiler {
             .rt
             .store()
             .read(|c| read::outcome(c, flow))
-            .map_err(|e| self.core_error(e))?;
+            .map_err(|e| change_error(e.into()))?;
         if let Some((attempt, error)) = failure
             && (card.failed_send(&attempt.install_id)
                 || !matches!(
@@ -122,14 +126,9 @@ impl InstallFiler {
             }
         }))
     }
+}
 
-    fn resume_check_error(&self, error: InstallError) -> OpError {
-        match error {
-            InstallError::Revoked { .. } => OpError::new("version_revoked", error.to_string()),
-            other => self.install_error(other),
-        }
-    }
-
+impl InstallFiler {
     fn prepare_restored_resume(
         &self,
         target: &basal_core::restore_at_rest::RestoredResumeTarget,
