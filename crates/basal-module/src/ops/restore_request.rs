@@ -11,10 +11,15 @@ use crate::{module::Module, restore_service, serve::WireRequest};
 
 mod evidence;
 mod read;
+mod submit;
 
 #[cfg(test)]
 #[path = "restore_request/read_tests.rs"]
 mod read_tests;
+
+#[cfg(test)]
+#[path = "restore_request/submit_tests.rs"]
+mod submit_tests;
 
 pub(crate) async fn handle(
     module: Arc<Module>,
@@ -29,10 +34,6 @@ pub(crate) async fn handle(
     match evidence::prepare(module.clone(), caller, wire, frame, check).await? {
         Prepared::Answer(answer) => Ok(answer),
         Prepared::Held {
-            request: Request::Submit { .. },
-            ..
-        } => Err(OpError::restore_pending()),
-        Prepared::Held {
             request,
             run,
             findings,
@@ -41,10 +42,27 @@ pub(crate) async fn handle(
             restore_service::check_finished(service, &run)
                 .await
                 .map_err(|_| OpError::restore_pending())?;
-            evidence::blocking(move || {
-                read::answer(&module, &request, &run, review.review_id(), &findings)
-            })
-            .await
+            match request {
+                Request::Submit {
+                    review_id, choice, ..
+                } => {
+                    submit::record(
+                        module,
+                        service.clone(),
+                        run,
+                        review_id,
+                        (&choice).into(),
+                        findings,
+                    )
+                    .await
+                }
+                request => {
+                    evidence::blocking(move || {
+                        read::answer(&module, &request, &run, review.review_id(), &findings)
+                    })
+                    .await
+                }
+            }
         }
     }
 }

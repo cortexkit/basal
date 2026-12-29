@@ -22,17 +22,17 @@ use crate::{
 
 const STATUS: &str = "flow.restore_status";
 const SUBMIT: &str = "flow.restore_resume";
-const FLOW: &str = "invented-held-flow";
+pub(super) const FLOW: &str = "invented-held-flow";
 const OTHER: &str = "invented-other-run";
-const STALE: &str = "invented-stale-review";
+pub(super) const STALE: &str = "invented-stale-review";
 const NOTE: &str = "invented-private-note";
 const REMINDER_DUE: i64 = 25_000;
 
-fn fixture(run: Option<&str>, flows: &[&str]) -> RestoreEvidenceFixture {
+pub(super) fn fixture(run: Option<&str>, flows: &[&str]) -> RestoreEvidenceFixture {
     RestoreEvidenceFixture::new(run, flows, Box::new(|_, _, _, _| Ok(json!({"agents": []}))))
 }
 
-fn checks(snapshot: &Snapshot, _: Instant) -> CheckBatch {
+pub(super) fn checks(snapshot: &Snapshot, _: Instant) -> CheckBatch {
     Ok(snapshot
         .candidates()
         .map(|candidate| (candidate.digest, unavailable()))
@@ -47,11 +47,11 @@ fn unavailable() -> Checks {
     }
 }
 
-fn no_checks(_: &Snapshot, _: Instant) -> CheckBatch {
+pub(super) fn no_checks(_: &Snapshot, _: Instant) -> CheckBatch {
     panic!("a local answer must not gather evidence")
 }
 
-async fn request(
+pub(super) async fn request(
     fixture: &RestoreEvidenceFixture,
     service: &ModuleHandle,
     params: Value,
@@ -68,7 +68,7 @@ async fn request(
     .await
 }
 
-async fn send(
+pub(super) async fn send(
     fixture: &RestoreEvidenceFixture,
     service: &ModuleHandle,
     caller: &Caller,
@@ -89,7 +89,7 @@ async fn send(
     .await
 }
 
-fn assert_error(result: OpResult, code: &str, private: &[&str]) {
+pub(super) fn assert_error(result: OpResult, code: &str, private: &[&str]) {
     let error = result.unwrap_err();
     assert_eq!(error.code, code);
     let detail = (code == "restore_pending").then(|| json!({"retryable": true}));
@@ -102,20 +102,27 @@ fn assert_error(result: OpResult, code: &str, private: &[&str]) {
     }
 }
 
-fn finished(run_reply: Reply) -> Vec<Step> {
+pub(super) fn finished(run_reply: Reply) -> Vec<Step> {
     vec![
         get_run(run_reply),
         get_active(Reply::Response(json!({"op":"restore.active"}))),
     ]
 }
 
-fn projection(fixture: &RestoreEvidenceFixture) -> (Review, Vec<Finding>) {
+pub(super) fn projection(fixture: &RestoreEvidenceFixture) -> (Review, Vec<Finding>) {
+    projection_with(fixture, |_| unavailable())
+}
+
+pub(super) fn projection_with(
+    fixture: &RestoreEvidenceFixture,
+    check: impl FnMut(&review::CandidateDescriptor<'_>) -> Checks,
+) -> (Review, Vec<Finding>) {
     let module = fixture.module();
     let snapshot = review::read_store(module.rt.store()).unwrap().unwrap();
     let findings = snapshot.gather(
         module.flow_transport.as_ref(),
         Instant::now() + Duration::from_secs(5),
-        |_| unavailable(),
+        check,
     );
     let Join::Review(review) = snapshot.join(&findings).unwrap() else {
         panic!("expected a core review");
@@ -123,7 +130,7 @@ fn projection(fixture: &RestoreEvidenceFixture) -> (Review, Vec<Finding>) {
     (review, findings)
 }
 
-fn release(module: &Module, review: &Review, findings: &[Finding]) -> Value {
+pub(super) fn release(module: &Module, review: &Review, findings: &[Finding]) -> Value {
     let expected = json!({"restore":null, "released":true, "run":RUN,
                           "review_id":review.review_id(), "choice":"keep_all_off"});
     assert_eq!(
@@ -231,9 +238,18 @@ async fn local_answers_send_no_controls_and_replay_still_requires_authority() {
                 "restore_changed",
                 &[],
             );
+            let other = json!({"run":OTHER,"review_id":review_id,"choice":"keep_all_off"});
             assert_error(
-                send(&held, service, &Caller::Operator, SUBMIT, &submit, checks).await,
-                "restore_pending",
+                send(
+                    &held,
+                    service,
+                    &Caller::Operator,
+                    SUBMIT,
+                    &other.to_string(),
+                    no_checks,
+                )
+                .await,
+                "restore_changed",
                 &[review_id],
             );
         },
