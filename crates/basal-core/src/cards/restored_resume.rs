@@ -28,13 +28,17 @@ impl Runtime {
             let Some(card) = matched_card(tx, provider, answer)? else {
                 return Ok((false, false));
             };
-            if !phase.applies_to(&card) {
-                return Ok((false, false));
-            }
             let Some(current) = resume::linked_target(tx, &card)? else {
                 return Ok((false, false));
             };
             if !observed.same_attempt(&current) {
+                return Ok((false, false));
+            }
+            if super::retire_denied_card(tx, &card, now)? {
+                ended_attempts::answer(tx, provider, answer, phase, now)?;
+                return Ok((true, false));
+            }
+            if !phase.applies_to(&card) {
                 return Ok((false, false));
             }
             let Some((binding, require_presence)) =

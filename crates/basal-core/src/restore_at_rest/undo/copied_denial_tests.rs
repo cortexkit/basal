@@ -18,6 +18,84 @@ const OLDER_ID: &str = "older-copied-keys";
 const GRANT_RECORD: &str =
     "eyJpZCI6ImZpeHR1cmUtZ3JhbnQtcmVjb3JkIiwia2luZCI6ImZsZWV0LWdyYW50L3YxIn0";
 
+#[test]
+fn undo_denied_card_ends_a_restored_resume_without_approving_the_pin() {
+    let mut f = donor_flow("denied-resume-card");
+    let inputs = super::Inputs {
+        this_computer: false,
+        ..INPUTS
+    };
+    prepare(f.store(), inputs).unwrap();
+    drop(f.take_reopened());
+    let vault = Arc::new(Vault::default());
+    let rt = runtime(
+        Arc::new(finish_and_reopen(&f, inputs.run_id)),
+        vault.clone(),
+        Clock::manual(NOW),
+    );
+    let target = rt.restored_resume_target(FLOW).unwrap().unwrap();
+    let validated = rt.validate_restored_resume(&target).unwrap();
+    let cards::Filing::Send(attempt) = rt
+        .begin_install_filing(
+            InstallKind::Flow,
+            FLOW,
+            2,
+            PROVIDER,
+            &json!({}),
+            cards::FilingOrigin::RestoredResume(&validated),
+        )
+        .unwrap()
+    else {
+        panic!("expected a Resume card");
+    };
+    let hash = crate::ids::hex(&attempt.card.code_hash);
+    let request = json!({"dedup_key":"resume", "require_presence":true,
+        "binding":{"flow_id":FLOW,"version":2,"attempt":attempt.attempt,"code_hash":hash}});
+    assert!(rt.store_install_request(&attempt, &request, &[]).unwrap());
+    let sent = rt.mark_install_sending(&attempt).unwrap().unwrap();
+    assert!(
+        !rt.finish_install_send(&attempt, &Ok("denied-resume".into()))
+            .unwrap()
+    );
+    rt.store()
+        .write(|tx| {
+            crate::restore_at_rest::undo::denial::fixture_denial(
+                tx,
+                FLOW,
+                &attempt.install_id,
+                2,
+                false,
+            )
+        })
+        .unwrap();
+    let answer = InstallAnswer {
+        kind: InstallKind::Flow,
+        elicitation_id: "denied-resume".into(),
+        dedup_key: sent["dedup_key"].as_str().map(str::to_owned),
+        subject: FLOW.into(),
+        version: 2,
+        code_hash: hash,
+        binding: sent["binding"].clone(),
+        attempt: attempt.attempt,
+        choice: InstallChoice::Approved,
+        presence_verified: true,
+    };
+    assert!(deliver(&rt, &answer));
+    assert!(deliver(&rt, &answer));
+    assert_eq!(rt.flow(FLOW).unwrap().unwrap().approved_version, None);
+    assert!(matches!(
+        rt.recover_install_filing(InstallKind::Flow, FLOW, 2)
+            .unwrap(),
+        cards::Filing::New
+    ));
+    vault.expect(
+        json!({"flow_install_id":attempt.install_id,"flow_version":2}),
+        Ok(json!({"status":"revoked","grants":1})),
+    );
+    rt.drain_secret_revocations().unwrap();
+    vault.assert_done();
+}
+
 fn denial(id: &str, version: Option<u32>, catalog: bool) -> Record {
     let scope = if version.is_some() {
         "one_version"

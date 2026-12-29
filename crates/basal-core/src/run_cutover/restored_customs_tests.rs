@@ -151,6 +151,8 @@ fn restored_customs_layout_refuses_incomplete_undo_layout() {
         "ALTER TABLE undo_removals RENAME COLUMN digest TO other",
         "ALTER TABLE schedules DROP COLUMN generation",
         "ALTER TABLE schedule_fires DROP COLUMN generation",
+        "DROP INDEX local_install_ids_restored; ALTER TABLE local_install_ids DROP COLUMN origin",
+        "DROP INDEX local_install_ids_restored",
         "DROP INDEX undo_denials_install_scope; CREATE INDEX undo_denials_install_scope ON undo_denials(scope)",
         "DROP INDEX undo_removals_seq",
         "DROP INDEX undo_denied_runs_run",

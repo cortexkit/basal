@@ -579,7 +579,9 @@ pub(crate) fn end_attempt(
         params![flow, version, install_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if crate::stored_secret::has_secrets(&manifest, flow, version) {
+    if crate::stored_secret::has_secrets(&manifest, flow, version)
+        && !crate::restore_at_rest::undo::denial::is_denied(tx, install_id, version)?
+    {
         let version = tracking::version(version)?;
         let removal = Removal {
             flow,
@@ -592,9 +594,13 @@ pub(crate) fn end_attempt(
         enqueue_install(tx, &removal, None, false, now)?;
     }
     if rotate {
+        let fresh = crate::cards::mint_proven_install_id(tx)?;
         tx.execute(
             "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
-            params![flow, version, crate::cards::mint_install_id(tx)?],
+            params![flow, version, fresh],
+        )?;
+        crate::restore_at_rest::undo::regrant::rotate_attempt(
+            tx, flow, version, install_id, &fresh,
         )?;
     }
     Ok(())

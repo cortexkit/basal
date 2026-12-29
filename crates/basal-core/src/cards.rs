@@ -18,8 +18,11 @@ use crate::schedule::SchedulerConfig;
 use crate::secret_install_wait::{self, AnswerPhase};
 
 mod restored_resume;
+mod undo_denial;
 
-use crate::restore_at_rest::undo::ended_attempts;
+use crate::restore_at_rest::undo::{ended_attempts, regrant};
+use undo_denial::denied_card;
+pub(crate) use undo_denial::{retire_denied_card, retire_denied_flow_card, retire_denied_send};
 
 /// Where a card stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +207,7 @@ pub fn record(
         if let Some(current) = current {
             return Ok(current);
         }
-        let minted = mint_install_id(tx)?;
+        let minted = mint_proven_install_id(tx)?;
         tx.execute(
             "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
             params![flow_id, version, minted],
@@ -246,11 +249,21 @@ pub fn record(
 }
 
 pub(crate) fn mint_install_id(tx: &Transaction<'_>) -> Result<String> {
+    mint_with_proof(tx, false)
+}
+
+/// A fresh installation ID can prove local issuance even before any restore.
+pub(crate) fn mint_proven_install_id(tx: &Transaction<'_>) -> Result<String> {
+    mint_with_proof(tx, true)
+}
+
+fn mint_with_proof(tx: &Transaction<'_>, prove_pristine: bool) -> Result<String> {
+    let restored = crate::restore_at_rest::is_restored(tx)?;
     let id = random_identifier()?;
-    if crate::restore_at_rest::is_restored(tx)? {
+    if restored || prove_pristine {
         tx.execute(
-            "INSERT INTO local_install_ids (install_id) VALUES (?1)",
-            [&id],
+            "INSERT INTO local_install_ids(install_id,origin) VALUES (?1,?2)",
+            params![id, if restored { "restored" } else { "pristine" }],
         )?;
     }
     Ok(id)
@@ -297,6 +310,18 @@ pub fn decide(
     };
     if card.state != CardState::Pending {
         return Ok(Decided::AlreadyDecided(card.state));
+    }
+    if retire_denied_card(tx, &card, now_ms)? {
+        return Ok(Decided::AlreadyDecided(
+            load(tx, card_id)?.map_or(CardState::Withdrawn, |current| current.state),
+        ));
+    }
+    if regrant::has_guard(tx, &card.flow_id, card.version)? {
+        return Err(InstallError::StaleVersion {
+            flow_id: card.flow_id,
+            version: card.version,
+            approved: card.version,
+        });
     }
     // This older decision path has no provider or binding proof. It must not
     // apply even a rejection to a waiting pin's local Resume attempt.
@@ -633,7 +658,22 @@ pub(crate) fn filing(
             approval,
         });
     }
-    if let Some(approved) = stored.head.filter(|head| *head >= version) {
+    let floor = if kind == InstallKind::Flow {
+        install::version_floor(conn, id)?.max(stored.head)
+    } else {
+        stored.head
+    };
+    if let Some(approved) = floor.filter(|head| *head >= version)
+        && !(approved == version
+            && kind == InstallKind::Flow
+            && regrant::permits_filing(
+                conn,
+                id,
+                version,
+                &stored.hash,
+                stored.install_id.as_deref(),
+            )?)
+    {
         return Err(InstallError::StaleVersion {
             flow_id: id.into(),
             version,
@@ -730,6 +770,9 @@ pub(crate) fn restored_resume_filing(
     let Some(id) = link else {
         return Ok(Filing::New);
     };
+    if crate::restore_at_rest::undo::denial::is_denied(conn, &id, version)? {
+        return Ok(Filing::Idle);
+    }
     let Some(card) = card_for(conn, InstallKind::Flow, flow, version)?.filter(|card| {
         card.install_id.as_deref() == Some(id.as_str()) && card.state == CardState::Pending
     }) else {
@@ -993,6 +1036,9 @@ impl Runtime {
         version: u32,
     ) -> std::result::Result<Filing, InstallError> {
         let now = self.config().clock.now_ms();
+        if kind == InstallKind::Flow {
+            self.retire_denied_card_before_filing(id, version, now)?;
+        }
         self.store().read(|conn| {
             let current = if kind == InstallKind::Flow
                 && crate::restore_at_rest::customs::pin(conn, id)? == Some(version)
@@ -1022,6 +1068,17 @@ impl Runtime {
                 }),
             )
         })?
+    }
+
+    fn retire_denied_card_before_filing(&self, id: &str, version: u32, now: i64) -> Result<()> {
+        if self
+            .store()
+            .read(|conn| undo_denial::pending_denied(conn, id, version))?
+        {
+            self.store()
+                .write(|tx| retire_denied_flow_card(tx, id, version, now))?;
+        }
+        Ok(())
     }
 
     /// Reserve the attempt before work that could prepare a vault grant. A
@@ -1081,6 +1138,9 @@ impl Runtime {
             return filing;
         }
         self.store().write(|tx| {
+            if kind == InstallKind::Flow {
+                retire_denied_flow_card(tx, id, version, now)?;
+            }
             let current = match filing_at(tx, kind, id, version, now) {
                 Ok(current) => current,
                 Err(InstallError::Store(error)) => return Err(error),
@@ -1114,8 +1174,15 @@ impl Runtime {
                 return Ok(Ok(current));
             }
             // A move waits for open cards, so none may open once it has begun.
-            if kind == InstallKind::Flow {
+            let regrant = if kind == InstallKind::Flow {
                 crate::agent_move::refuse_held_flow(tx, id)?;
+                // Recovery and background filing don't open a regrant card.
+                regrant::has_guard(tx, id, version)?
+            } else {
+                false
+            };
+            if regrant && local_author.is_none() {
+                return Ok(Ok(Filing::Idle));
             }
             let owner = if local_author.is_some() {
                 crate::agent_move::restored_use::flow_owner(tx, id)?
@@ -1159,7 +1226,11 @@ fn reserve_install_attempt(
     let install_id = match stored.install_id {
         Some(id) if !resume && !lacks_install_id_proof(tx, &id)? => id,
         _ => {
-            let install_id = mint_install_id(tx)?;
+            let install_id = match kind {
+                InstallKind::Flow => mint_proven_install_id(tx)?,
+                InstallKind::Package => mint_install_id(tx)?,
+                InstallKind::CatalogCopy => unreachable!(),
+            };
             let sql = match kind {
                 InstallKind::Flow => {
                     "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2"
@@ -1251,7 +1322,7 @@ impl Runtime {
         let had_statements = !statements.is_empty();
         let statements = crate::secret_install_wait::store_statements(statements)?;
         self.store().write(|tx| {
-            if !current_attempt(tx, attempt)? {
+            if retire_denied_send(tx, attempt, self.config().clock.now_ms())? || !current_attempt(tx, attempt)? {
                 return Ok(false);
             }
             let stamped;
@@ -1290,7 +1361,7 @@ impl Runtime {
         let restore_store = self.store().consent_restore_store()?;
         let now = self.config().clock.now_ms();
         self.store().write(|tx| {
-            if !current_attempt(tx, attempt)? {
+            if retire_denied_send(tx, attempt, now)? || !current_attempt(tx, attempt)? {
                 return Ok(None);
             }
             if attempt.kind == InstallKind::Flow
@@ -1342,7 +1413,7 @@ impl Runtime {
         };
         let ended = self.store().write(|tx| {
             // A send marked before the persona was switched off still settles.
-            if !current_card_attempt(tx, attempt)? {
+            if retire_denied_send(tx, attempt, now)? || !current_card_attempt(tx, attempt)? {
                 if let Some(id) = request_id {
                     note_late_receipt(tx, attempt, id)?;
                 }
@@ -1479,6 +1550,13 @@ pub(crate) fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Res
         return Ok(false);
     }
     if attempt.kind == InstallKind::Flow {
+        if crate::restore_at_rest::undo::denial::is_denied(
+            conn,
+            &attempt.install_id,
+            attempt.card.version,
+        )? {
+            return Ok(false);
+        }
         let id = &attempt.card.flow_id;
         let version = attempt.card.version;
         use crate::restore_at_rest::customs;
@@ -1533,6 +1611,9 @@ pub(crate) fn finish_attempt(
         return crate::catalog_copy_cards::finish(tx, card, state, answer_error, now);
     }
     if kind == InstallKind::Flow {
+        if retire_denied_card(tx, card, now)? {
+            return Ok(());
+        }
         ended_attempts::retain_flow(tx, &card.flow_id, Some(card.version))?;
     }
     if state == "withdrawn" {
@@ -1728,6 +1809,7 @@ impl Runtime {
     pub fn recover_unprepared_install_attempts(&self) -> Result<()> {
         self.store().write(|tx| {
             let now = self.config().clock.now_ms();
+            undo_denial::recover(tx, now)?;
             for kind in [InstallKind::Flow, InstallKind::Package] {
                 let (table, key) = table(kind);
                 let columns = COLUMNS.replace("flow_id", key);
@@ -1836,7 +1918,10 @@ impl Runtime {
         let Some((initial, restored)) = initial else {
             return self.handle_ended_install_answer(provider, answer, phase, now);
         };
-        if !phase.applies_to(&initial) {
+        if !(phase.applies_to(&initial)
+            || (answer.kind == InstallKind::Flow
+                && self.store().read(|conn| denied_card(conn, &initial))?))
+        {
             return Ok(true);
         }
         if let Some(target) = restored {
@@ -1853,6 +1938,7 @@ impl Runtime {
                 };
                 Ok((!require_presence || answer.presence_verified)
                     && equal_binding(&binding, &initial, answer)?
+                    && !denied_card(conn, &initial)?
                     && !crate::restore_at_rest::home_wait::blocks_approval(
                         conn,
                         &initial.flow_id,
@@ -1892,6 +1978,10 @@ impl Runtime {
                 None => Ok(()),
             };
             let Some(card) = matched_card(tx, provider, answer)? else { return Ok((false, false, false)); };
+            if answer.kind == InstallKind::Flow && retire_denied_card(tx, &card, now)? {
+                ended_attempts::answer(tx, provider, answer, phase, now)?;
+                return Ok((true, true, false));
+            }
             if !phase.applies_to(&card) { return Ok((true, false, false)); }
             if answer.kind == InstallKind::Flow && let Some(id) = &card.install_id
                 && crate::restore_at_rest::customs::is_linked(tx, &card.flow_id, card.version, id)? {
@@ -1957,7 +2047,7 @@ impl Runtime {
                 },
             );
             match answer.kind {
-                InstallKind::Flow => match install::approve_with_resolved_agents(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card, now, &self.config().schedule, &resolved) {
+                InstallKind::Flow => match install::approve_bound_answer(tx, &card, provenance, now, &self.config().schedule, &resolved) {
                     Ok(_) => {}
                     Err(InstallError::StaleVersion { .. } | InstallError::Revoked { .. }) => {
                         ended_attempts::retain_flow(tx, &card.flow_id, Some(card.version))?;

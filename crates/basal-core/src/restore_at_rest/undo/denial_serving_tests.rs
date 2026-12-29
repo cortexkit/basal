@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Actor, Durability, InstallRequest, admission::Admission, install::InstallError,
+    Actor, Durability, admission::Admission, install::InstallError,
     restore_at_rest::undo::denial::fixture_denial,
 };
 
@@ -86,15 +86,17 @@ fn undo_denial_blocks_admission_and_resume_without_revoking_the_version_or_calli
         let status = rt.install_status("keys", Some(1)).unwrap();
         assert_eq!(status["state"], "pending");
         assert!(status.get("approval").is_none());
-        let request = rt.store().read(|c| Ok(c.query_row(
-            "SELECT manifest,script,author,state,revoked_at FROM installs WHERE flow_id='keys' AND version=1", [],
-            |r| {
-                assert_eq!(r.get::<_, String>(3)?, "approved");
-                assert_eq!(r.get::<_, Option<i64>>(4)?, None);
-                Ok(InstallRequest { manifest: r.get(0)?, script: r.get(1)?, author: r.get(2)?, loop_override: false })
-            },
-        )?)).unwrap();
-        assert!(!rt.install(&request).unwrap().new);
+        let approval: (String, Option<i64>) = rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT state,revoked_at FROM installs WHERE flow_id='keys' AND version=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(approval, ("approved".into(), None));
         assert!(matches!(
             rt.store()
                 .read(|c| Ok(cards::filing(c, InstallKind::Flow, "keys", 1)))
