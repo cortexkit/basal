@@ -19,6 +19,15 @@ use super::handoff::{LEASE_FILE, LEASE_ID, STORE_FILE, STORE_ID};
 pub(super) const RUN_ID: &str = "Private Run: not a backup id";
 pub(super) const PRIVATE_NOTE: &str = "private note about the copied automations";
 
+pub(super) fn seed_pending_revocation(conn: &rusqlite::Connection) {
+    conn.execute(
+        "INSERT INTO outbox(at,kind,flow_id,body,retry_at)
+         VALUES (1,'secret.revoke_flow_grants','private flow',?1,9223372036854775807)",
+        [PRIVATE_NOTE],
+    )
+    .unwrap();
+}
+
 pub(super) struct RunFixture {
     pub root: TempDir,
     pub data: PathBuf,

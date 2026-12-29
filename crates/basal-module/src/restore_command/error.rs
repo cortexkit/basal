@@ -1,8 +1,10 @@
 use std::fmt;
 
 use cortexkit_causes::{Cause, Causes};
-use cortexkit_restore::answer::{Answer, codes};
+use cortexkit_restore::answer::{Answer, WaitsFor, codes};
 use cortexkit_restore::plan::NotInPlan;
+use cortexkit_restore::run::HereReply;
+use serde_json::Value;
 
 const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
 const RESTORE_SWAP_FAILED: &str = "restore_swap_failed";
@@ -23,6 +25,7 @@ pub enum RestoreErrorKind {
     StageFailed,
     SwapFailed,
     HereUnreadable,
+    Undelivered,
     PlanChanged,
 }
 
@@ -40,6 +43,18 @@ impl RestoreError {
 
     pub(super) fn plan_changed(denied: NotInPlan) -> Self {
         Self(RestoreErrorKind::PlanChanged, None, Some(Box::new(denied)))
+    }
+
+    pub(crate) const fn pending_revocation() -> Self {
+        Self::new(RestoreErrorKind::Undelivered)
+    }
+
+    pub(crate) fn pending_revocation_here_reply() -> HereReply {
+        let mut answer = Self::pending_revocation().refusal();
+        let Some(Value::Object(values)) = answer.extra.remove("values") else {
+            unreachable!("undelivered with a recipient has values");
+        };
+        HereReply::refused(answer.code, values.into_iter().collect())
     }
 
     pub const fn kind(&self) -> RestoreErrorKind {
@@ -63,6 +78,7 @@ impl RestoreError {
             RestoreErrorKind::StageFailed => RESTORE_STAGE_FAILED,
             RestoreErrorKind::SwapFailed => RESTORE_SWAP_FAILED,
             RestoreErrorKind::HereUnreadable => codes::HERE_UNREADABLE,
+            RestoreErrorKind::Undelivered => codes::UNDELIVERED,
             RestoreErrorKind::PlanChanged => codes::PLAN_CHANGED,
         }
     }
@@ -102,6 +118,9 @@ impl RestoreError {
             RestoreErrorKind::HereUnreadable => {
                 "Could not read the local automation records. The original data is unchanged."
             }
+            RestoreErrorKind::Undelivered => {
+                "A vault grant revocation has not been delivered. The original data is unchanged."
+            }
             RestoreErrorKind::PlanChanged => {
                 "What would be deleted on this computer changed since the plan was confirmed."
             }
@@ -114,6 +133,12 @@ impl RestoreError {
         }
         match self.0 {
             RestoreErrorKind::NoRoom => Answer::no_room(self.sentence(), self.needs_bytes(), None),
+            RestoreErrorKind::Undelivered => Answer::undelivered(
+                self.sentence(),
+                Some(WaitsFor::Module {
+                    id: "claustrum".into(),
+                }),
+            ),
             RestoreErrorKind::StageFailed | RestoreErrorKind::SwapFailed => {
                 let causes = Causes::new(vec![Cause::new(self.code(), "disk")])
                     .expect("one fixed restore cause");

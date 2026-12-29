@@ -11,7 +11,8 @@ use super::*;
 use crate::restore_command::handoff::STORE_FILE;
 use crate::restore_command::run::check_step;
 use crate::restore_command::test_support::{
-    HandoffFixture, RUN_ID, RunFixture, converted_store_pair, sign_plan, snapshot,
+    HandoffFixture, RUN_ID, RunFixture, converted_store_pair, seed_pending_revocation, sign_plan,
+    snapshot,
 };
 use crate::restore_lock::RestoreLock;
 
@@ -98,6 +99,25 @@ async fn here_returns_opaque_inventory_and_cleans_the_wal_scratch() {
     assert_eq!(snapshot(run.root.path()), before);
 }
 
+#[tokio::test]
+async fn here_during_plan_refuses_pending_revocation_without_inventory() {
+    let run = RunFixture::new(Phase::Here);
+    fs::create_dir(&run.data).unwrap();
+    let path = run.data.join(STORE_FILE);
+    drop(Store::open(&path, Durability::default()).unwrap());
+    seed_pending_revocation(&Connection::open(path).unwrap());
+    let locked = lock(&run).await;
+    let before = snapshot(run.root.path());
+
+    let answer = refusal(read_here(&locked, NOW).unwrap_err());
+    assert_eq!(answer.result, AnswerResult::Refused);
+    assert_eq!(answer.code, codes::UNDELIVERED);
+    assert_eq!(answer.extra["values"], json!({"module":{"id":"claustrum"}}));
+    assert!(answer.here_now.is_empty());
+    assert_private(&answer, run.root.path());
+    assert_eq!(snapshot(run.root.path()), before);
+}
+
 fn check_fixture() -> (HandoffFixture, u64) {
     let (store, lease) = converted_store_pair(|_| {});
     let bytes = (store.len() + lease.len()) as u64;
@@ -133,6 +153,41 @@ async fn check_reports_verified_bytes_and_local_inventory_without_staging() {
     assert!(answer.comes_back.is_empty() && answer.undo.is_none() && answer.todo.is_empty());
     assert_private(&answer, run.root.path());
     assert_eq!(snapshot(run.root.path()), before);
+}
+
+#[tokio::test]
+async fn check_refuses_pending_revocation_or_unreadable_local_queue() {
+    let (fixture, _) = check_fixture();
+    let run = &fixture.run;
+    fs::create_dir(&run.data).unwrap();
+    let path = run.data.join(STORE_FILE);
+    drop(Store::open(&path, Durability::default()).unwrap());
+    seed_pending_revocation(&Connection::open(&path).unwrap());
+
+    for code in [codes::UNDELIVERED, codes::HERE_UNREADABLE] {
+        if code == codes::HERE_UNREADABLE {
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TABLE outbox")
+                .unwrap();
+        }
+        let locked = lock(run).await;
+        let before = snapshot(run.root.path());
+        let error = check(&locked, NOW, async {
+            panic!("a local refusal must stop before service recheck")
+        })
+        .await
+        .unwrap_err();
+        let answer = refusal(error);
+        assert_eq!(answer.result, AnswerResult::Refused);
+        assert_eq!(answer.code, code);
+        assert!(answer.here_now.is_empty() && answer.needs_bytes.is_none());
+        if code == codes::UNDELIVERED {
+            assert_eq!(answer.extra["values"], json!({"module":{"id":"claustrum"}}));
+        }
+        assert_private(&answer, run.root.path());
+        assert_eq!(snapshot(run.root.path()), before);
+    }
 }
 
 #[tokio::test]
