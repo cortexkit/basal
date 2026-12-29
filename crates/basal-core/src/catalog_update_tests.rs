@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "catalog_regrant_tests.rs"]
+mod undo_regrant;
+
 #[test]
 fn durable_use_catalog_ignores_generation_only_ensures_and_removals() {
     use crate::CoreError;
