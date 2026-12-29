@@ -3,7 +3,8 @@
 //! package.
 
 use basal_core::catalog_consumer::{
-    ActiveReconcile, Commit, Error as CoreError, PreparedRoot, Progress, RevokedPin, Root,
+    ActiveReconcile, Commit, Error as CoreError, PreparedRoot, Progress, ReleasedCatalogTarget,
+    RevokedPin, Root,
 };
 use basal_core::{Clock, RestoreHold, Runtime, card_render, clock::Watcher};
 use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
@@ -26,6 +27,8 @@ use crate::ops::{ManagementAccess, OpError, OpResult};
 
 #[path = "catalog_held_refresh.rs"]
 mod held_refresh;
+#[path = "catalog_released_refresh.rs"]
+mod released_refresh;
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 /// How many bytes of archives stay in memory between two checks.
@@ -814,6 +817,7 @@ fn unseen_active<'a>(
     rt: &Runtime,
     read: &'a GenerationRead,
     progress: &Progress,
+    waiting: bool,
 ) -> Result<Option<&'a Target>, Failure> {
     let Some(active) = &read.active else {
         return Ok(None);
@@ -842,7 +846,12 @@ fn unseen_active<'a>(
             ))
         })
         .collect();
-    Ok(rt.catalog_lacks_any(&flows)?.then_some(target))
+    let lacks = if waiting {
+        rt.catalog_lacks_checked_or_absent(&flows)?
+    } else {
+        rt.catalog_lacks_any(&flows)?
+    };
+    Ok(lacks.then_some(target))
 }
 
 fn prepare_generation(
@@ -851,57 +860,102 @@ fn prepare_generation(
     read: &GenerationRead,
     target: &Target,
 ) -> Result<Vec<PreparedRoot>, Failure> {
-    let mut roots = Vec::new();
-    for value in target.entries()? {
-        if value["kind"] != "flow" {
-            continue;
-        }
-        let package = Package::decode(value.clone())?;
-        let is_root = value["root"].as_bool().ok_or_else(|| {
-            content(
-                &package.name,
-                "packages",
-                "a flow entry must name whether it is a root",
-            )
-        })?;
-        let from_lock = read
-            .locked
-            .iter()
-            .find(|lock| lock["name"] == package.name)
-            .and_then(|lock| lock["incarnation"].as_str())
-            .filter(|inc| !inc.is_empty());
-        let from_closure = package.incarnation.as_deref().filter(|inc| !inc.is_empty());
-        let incarnation = if is_root {
-            from_lock
-                .filter(|inc| from_closure == Some(*inc))
-                .ok_or_else(|| {
-                    content(
-                        &package.name,
-                        "incarnation",
-                        "flow root does not match the install lock",
-                    )
-                })?
-        } else {
-            // A dependency can appear in the closure without a lock entry.
-            from_lock.or(from_closure).ok_or_else(|| {
+    target
+        .entries()?
+        .iter()
+        .filter(|value| value["kind"] == "flow")
+        .map(|value| prepare_generation_package(rt, transport, read, value))
+        .collect()
+}
+
+fn prepare_generation_package(
+    rt: &Runtime,
+    transport: &dyn Transport,
+    read: &GenerationRead,
+    value: &Value,
+) -> Result<PreparedRoot, Failure> {
+    let package = Package::deserialize(value).map_err(|error| {
+        content(
+            value["name"].as_str().unwrap_or(""),
+            "packages",
+            error.to_string(),
+        )
+    })?;
+    let is_root = value["root"].as_bool().ok_or_else(|| {
+        content(
+            &package.name,
+            "packages",
+            "a flow entry must name whether it is a root",
+        )
+    })?;
+    let from_lock = read
+        .locked
+        .iter()
+        .find(|lock| lock["name"] == package.name)
+        .and_then(|lock| lock["incarnation"].as_str())
+        .filter(|inc| !inc.is_empty());
+    let from_closure = package.incarnation.as_deref().filter(|inc| !inc.is_empty());
+    let incarnation = if is_root {
+        from_lock
+            .filter(|inc| from_closure == Some(*inc))
+            .ok_or_else(|| {
                 content(
                     &package.name,
                     "incarnation",
-                    "flow dependency has no incarnation",
+                    "flow root does not match the install lock",
                 )
             })?
-        };
-        let (root, _) = package.fetch(
-            |sha256| wire::read_blob(transport, sha256, MAX_ARCHIVE_BYTES).map(Arc::new),
-            incarnation.to_owned(),
-        )?;
-        roots.push(
-            rt.prepare_catalog_root(root)
-                .map_err(|error| core_failure(&package.name, error))?
-                .with_generation_connect_ref(package.connect_ref),
-        );
+    } else {
+        // A dependency can appear in the closure without a lock entry.
+        from_lock.or(from_closure).ok_or_else(|| {
+            content(
+                &package.name,
+                "incarnation",
+                "flow dependency has no incarnation",
+            )
+        })?
+    };
+    let (root, _) = package.fetch(
+        |sha256| wire::read_blob(transport, sha256, MAX_ARCHIVE_BYTES).map(Arc::new),
+        incarnation.to_owned(),
+    )?;
+    Ok(rt
+        .prepare_catalog_root(root)
+        .map_err(|error| core_failure(&package.name, error))?
+        .with_generation_connect_ref(package.connect_ref))
+}
+
+fn prepare_active_while_waiting(
+    rt: &Runtime,
+    transport: &dyn Transport,
+    findings: &Mutex<Findings>,
+    reply: &GenerationRead,
+    target: &Target,
+    retry: &mut Option<Retry>,
+) -> Result<Option<Vec<PreparedRoot>>, Failure> {
+    let mut roots = Vec::new();
+    let mut failed = false;
+    for value in target
+        .entries()?
+        .iter()
+        .filter(|value| value["kind"] == "flow")
+    {
+        match prepare_generation_package(rt, transport, reply, value) {
+            Ok(root) => roots.push(root),
+            Err(error) => {
+                failed = true;
+                match error {
+                    Failure::Content(refusal) => {
+                        released_refresh::record_package_content(rt, findings, reply, refusal)
+                    }
+                    other => {
+                        retry.get_or_insert_with(|| Retry::new(Some(&target.generation_id), other));
+                    }
+                }
+            }
+        }
     }
-    Ok(roots)
+    Ok((!failed).then_some(roots))
 }
 
 #[derive(Clone)]
@@ -914,15 +968,21 @@ pub(crate) struct Finding {
 
 #[derive(Clone)]
 pub(crate) enum FindingKind {
-    BadGeneration { field: String },
+    BadGeneration {
+        field: String,
+        package: Option<String>,
+    },
     ObservationChanged,
-    ActivationBlocked { generation_id: String },
+    ActivationBlocked {
+        generation_id: String,
+    },
     PackageKindChanged(Vec<basal_core::catalog_consumer::KindChange>),
 }
 
 #[derive(Default)]
 pub(crate) struct Findings {
     bad_generation: Option<(Finding, Option<String>)>,
+    package_content: std::collections::BTreeMap<String, released_refresh::PackageFinding>,
     observation_changed: Option<Finding>,
     activation_blocked: Option<(Finding, u64)>,
     kind_changed: Option<Finding>,
@@ -935,6 +995,11 @@ impl Findings {
         self.bad_generation
             .iter()
             .map(|(finding, _)| finding)
+            .chain(
+                self.package_content
+                    .values()
+                    .map(|package| &package.finding),
+            )
             .chain(self.observation_changed.iter())
             .chain(self.activation_blocked.iter().map(|(finding, _)| finding))
             .chain(self.kind_changed.iter())
@@ -1083,6 +1148,7 @@ fn clear_settled_block(findings: &Mutex<Findings>, settled: i64) {
     }
 }
 
+#[cfg(test)]
 fn refresh(
     rt: &Runtime,
     transport: &dyn Transport,
@@ -1090,14 +1156,53 @@ fn refresh(
     wake: &Wake,
     wake_filer: impl Fn(),
 ) -> Result<(), Retry> {
+    refresh_serial(
+        rt,
+        transport,
+        findings,
+        wake,
+        &mut released_refresh::Refresh::default(),
+        wake_filer,
+    )
+}
+
+fn refresh_serial(
+    rt: &Runtime,
+    transport: &dyn Transport,
+    findings: &Mutex<Findings>,
+    wake: &Wake,
+    released_refresh: &mut released_refresh::Refresh,
+    wake_filer: impl Fn(),
+) -> Result<(), Retry> {
+    use basal_core::catalog_consumer::held::GenerationEvidence;
+
     let status_revision = wake.begin_refresh();
+    released_refresh.save_retained_denials(rt)?;
     // On restart (or a lost reply), retry the same id from the committed
     // row. Do not fetch the old root bytes or reapply the transaction.
     // If activation was blocked, look for a replacement generation before retrying the ack.
     ack_pending(rt, transport, findings, status_revision, true)?;
+    let mut retry = None;
+    let mut followed_adoption = false;
     loop {
-        let progress = rt.catalog_progress().map_err(|e| Retry::new(None, e))?;
+        let position = rt
+            .released_catalog_position()
+            .map_err(|e| Retry::new(None, e))?;
+        let progress = match &position {
+            Some(position) => position.progress().clone(),
+            None => rt.catalog_progress().map_err(|e| Retry::new(None, e))?,
+        };
         let raw = wire::install_generation(transport).map_err(|e| Retry::new(None, e))?;
+        let evidence = position.as_ref().map(|_| GenerationEvidence::decode(&raw));
+        let position = if let Some((position, evidence)) = position.zip(evidence.as_ref()) {
+            let Some(position) = released_refresh.save_raw_denials(rt, position, &raw, evidence)?
+            else {
+                return Ok(());
+            };
+            Some(position)
+        } else {
+            None
+        };
         // Avoid fetching obsolete archives if a commit landed during the read.
         // The store checks again under its write lock after preparation.
         if rt
@@ -1108,23 +1213,50 @@ fn refresh(
         {
             continue;
         }
-        let reply: GenerationRead = serde_json::from_value(raw).map_err(|e| {
+        let reply = GenerationRead::deserialize(&raw).map_err(|e| {
             Retry::new(
                 None,
                 WireError::Unreadable(format!("install generation reply: {e}")),
             )
         })?;
-        match apply_generation(
+        let released = position
+            .as_ref()
+            .zip(evidence)
+            .map(|(position, evidence)| released_refresh::Read { position, evidence });
+        released_refresh::prune_package_content(rt, findings, &reply);
+        if let Some(released) = &released
+            && released.position.awaiting_local_check()
+            && !released.confirm(rt, transport, findings, &reply, &wake_filer, &mut retry)?
+        {
+            continue;
+        }
+        let applied = apply_generation(
             rt,
             transport,
             findings,
-            &reply,
-            &progress,
+            Read {
+                reply: &reply,
+                progress: &progress,
+                released: released.as_ref(),
+            },
             wake,
             &wake_filer,
-        ) {
-            Ok(true) => continue,
-            Ok(false) => {}
+            &mut retry,
+        );
+        released_refresh::prune_package_content(rt, findings, &reply);
+        match applied {
+            Ok(Applied::Reread) => continue,
+            Ok(Applied::Adopted)
+                if !followed_adoption
+                    && rt
+                        .released_catalog_position()
+                        .map_err(|error| Retry::new(reply.target_id(), error))?
+                        .is_some_and(|position| position.awaiting_local_check()) =>
+            {
+                followed_adoption = true;
+                continue;
+            }
+            Ok(_) => {}
             Err(Failure::Content(refusal)) => {
                 let mut health = findings.lock().unwrap_or_else(|p| p.into_inner());
                 health.bad_generation = Some((
@@ -1133,32 +1265,54 @@ fn refresh(
                         at_ms: rt.config().clock.now_ms(),
                         kind: FindingKind::BadGeneration {
                             field: refusal.field,
+                            package: None,
                         },
                     },
                     reply.target_id().map(str::to_owned),
                 ));
-                return Ok(());
+                return retry.map_or(Ok(()), Err);
             }
             Err(error) => return Err(Retry::new(reply.target_id(), error)),
         }
         if !ack_pending(rt, transport, findings, status_revision, false)? {
-            return Ok(());
+            return retry.map_or(Ok(()), Err);
         }
     }
 }
 
-// Returns true if another local commit superseded the read and we need another.
+struct Read<'a> {
+    reply: &'a GenerationRead,
+    progress: &'a Progress,
+    released: Option<&'a released_refresh::Read<'a>>,
+}
+
+enum Applied {
+    Complete,
+    Reread,
+    Adopted,
+}
+
 fn apply_generation(
     rt: &Runtime,
     transport: &dyn Transport,
     findings: &Mutex<Findings>,
-    reply: &GenerationRead,
-    progress: &Progress,
+    Read {
+        reply,
+        progress,
+        released,
+    }: Read<'_>,
     wake: &Wake,
     wake_filer: impl FnOnce(),
-) -> Result<bool, Failure> {
-    let Some(revoked) = apply_pinned_status(rt, reply, progress.committed)? else {
-        return Ok(true);
+    retry: &mut Option<Retry>,
+) -> Result<Applied, Failure> {
+    let revoked = if released.is_some() {
+        // Released reads have already saved exact denials from the raw reply.
+        Vec::new()
+    } else {
+        let Some(revoked) = apply_pinned_status(rt, reply, progress.committed)? else {
+            return Ok(Applied::Reread);
+        };
+        revoked
     };
     // Entorhinal bumps the catalog.install marker on activation, so the watch
     // wakes a fresh read even when the install selection itself hasn't changed.
@@ -1189,15 +1343,27 @@ fn apply_generation(
             // committed one if it is still listed. A replacement proposal can
             // retain a flow from a superseded proposal before Basal commits it.
             match retained_flow_ids(&active.target, &reply.ready) {
-                Ok(retained) => match rt.reconcile_active_catalog(
-                    progress.committed,
-                    &retained,
-                    wake.hold_until_ms,
-                )? {
-                    ActiveReconcile::Complete => {}
-                    ActiveReconcile::SupersededRead => return Ok(true),
-                    ActiveReconcile::Held(packages) => wake.hold_omissions(&packages),
-                },
+                Ok(retained) => {
+                    let result = if let Some(released) = released {
+                        rt.reconcile_released_active_catalog(
+                            released.position,
+                            &released.evidence,
+                            &retained,
+                            wake.hold_until_ms,
+                        )
+                    } else {
+                        rt.reconcile_active_catalog(
+                            progress.committed,
+                            &retained,
+                            wake.hold_until_ms,
+                        )
+                    }?;
+                    match result {
+                        ActiveReconcile::Complete => {}
+                        ActiveReconcile::SupersededRead => return Ok(Applied::Reread),
+                        ActiveReconcile::Held(packages) => wake.hold_omissions(&packages),
+                    }
+                }
                 Err((generation_id, error)) => {
                     // Without every package list, Basal cannot establish which
                     // flows to remove. The ready proposal is checked separately.
@@ -1213,11 +1379,25 @@ fn apply_generation(
             }
         }
     }
-    let (target, acknowledged) = match target(reply)? {
-        Some(ready) => (ready, false),
-        None => match unseen_active(rt, reply, progress)? {
-            Some(active) => (active, true),
-            None => return Ok(false),
+    let waiting = released.is_some_and(|read| read.position.awaiting_local_check());
+    let (target, kind) = match target(reply)? {
+        Some(ready) => (ready, ReleasedCatalogTarget::Ready),
+        None => match unseen_active(rt, reply, progress, waiting)? {
+            Some(active) => (active, ReleasedCatalogTarget::Active),
+            None => {
+                if let (Some(read), Some(active)) = (released, &reply.active)
+                    && waiting
+                    && progress.committed_id.as_deref() != Some(&active.target.generation_id)
+                    && rt.waiting_catalog_lacks_active(&read.evidence)?
+                {
+                    (
+                        &active.target,
+                        ReleasedCatalogTarget::ActiveForWaitingInstall,
+                    )
+                } else {
+                    return Ok(Applied::Complete);
+                }
+            }
         },
     };
     let id = target.generation_id.as_str();
@@ -1228,19 +1408,33 @@ fn apply_generation(
         .as_ref()
         .is_some_and(|(_, bad_id)| bad_id.as_deref() == Some(id));
     if already_bad || progress.committed_id.as_deref() == Some(id) {
-        return Ok(false);
+        return Ok(Applied::Complete);
     }
-    let roots = prepare_generation(rt, transport, reply, target)?;
+    let acknowledged = !matches!(kind, ReleasedCatalogTarget::Ready);
+    let roots = if waiting && acknowledged {
+        let Some(roots) =
+            prepare_active_while_waiting(rt, transport, findings, reply, target, retry)?
+        else {
+            return Ok(Applied::Complete);
+        };
+        roots
+    } else {
+        prepare_generation(rt, transport, reply, target)?
+    };
     let at_ms = rt.config().clock.now_ms();
-    let commit = if acknowledged {
+    if acknowledged {
         tracing::info!(target: "catalog_consumer", generation_id = id, "installing an active generation that this store doesn't have");
+    }
+    let commit = if let Some(read) = released {
+        rt.commit_released_catalog_generation(read.position, id, &roots, kind)
+    } else if acknowledged {
         rt.commit_active_catalog_generation(progress.committed, id, &roots, &revoked)
     } else {
         rt.commit_catalog_generation(progress.committed, id, &roots, &revoked)
     };
     match commit.map_err(|error| core_failure("", error))? {
         Commit::Ignored => {}
-        Commit::SupersededRead => return Ok(true),
+        Commit::SupersededRead => return Ok(Applied::Reread),
         Commit::Applied {
             observation_changed,
             reserved_cards,
@@ -1265,9 +1459,12 @@ fn apply_generation(
                     kind: FindingKind::PackageKindChanged(kind_changes),
                 });
             }
+            if acknowledged && released.is_some() {
+                return Ok(Applied::Adopted);
+            }
         }
     }
-    Ok(false)
+    Ok(Applied::Complete)
 }
 
 #[derive(Default)]
@@ -1591,6 +1788,7 @@ impl Worker {
             thread_wake.clock.watch(&clock_watcher);
             let mut warnings = RetryWarnings::default();
             let mut held_refresh = held_refresh::Refresh::default();
+            let mut released_refresh = released_refresh::Refresh::default();
             while thread_wake.wait() {
                 let mut delay = Duration::from_millis(250);
                 loop {
@@ -1602,11 +1800,18 @@ impl Worker {
                             &thread_wake,
                         )
                     } else {
-                        refresh(&rt, transport.as_ref(), &findings, &thread_wake, || {
-                            if let Some(filer) = &filer {
-                                let _ = filer.try_send(());
-                            }
-                        })
+                        refresh_serial(
+                            &rt,
+                            transport.as_ref(),
+                            &findings,
+                            &thread_wake,
+                            &mut released_refresh,
+                            || {
+                                if let Some(filer) = &filer {
+                                    let _ = filer.try_send(());
+                                }
+                            },
+                        )
                     };
                     let Err(retry) = result else { break };
                     if held {

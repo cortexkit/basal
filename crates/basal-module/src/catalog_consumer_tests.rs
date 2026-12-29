@@ -3158,8 +3158,9 @@ fn catalog_ensure_records_real_handler_replies() {
         "operator"
     ));
     assert_eq!(ensure(&f.module, ensure_params(3)).unwrap(), next);
+    let accepted = ensure_sample(&f, "ensure-ensured.json", 4).unwrap();
     assert_eq!(
-        ensure_sample(&f, "ensure-ensured.json", 4).unwrap(),
+        accepted,
         json!({"flow_id":id,"generation":4,"state":"ensured","version":1,"seq":copy_cards::event_number(4)})
     );
     // Keep v1 serving so its revocation is distinct from revoking the target.
@@ -3184,10 +3185,10 @@ fn catalog_ensure_records_real_handler_replies() {
             .code,
         "version_revoked"
     );
-    assert_eq!(
-        ensure(&f.module, ensure_params(4)).unwrap()["state"],
-        "ensured"
-    );
+    assert_eq!(ensure(&f.module, ensure_params(4)).unwrap(), accepted);
+    let mut covered = ensure_params(4);
+    covered["require_covered"] = json!(true);
+    assert_eq!(ensure(&f.module, covered).unwrap(), accepted);
     f.module.rt.store().read(|c| {
         let row: (i64, i64) = c.query_row("SELECT generation,(SELECT count(*) FROM catalog_copy_cards) FROM catalog_ensure_generations", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         assert_eq!(row, (4, 3));

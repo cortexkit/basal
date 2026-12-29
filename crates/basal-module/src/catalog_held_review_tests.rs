@@ -11,6 +11,8 @@ use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
 #[path = "catalog_held_refresh_tests.rs"]
 mod refresh_cases;
+#[path = "catalog_released_refresh_tests.rs"]
+mod released_reader;
 #[path = "catalog_held_service_tests.rs"]
 mod service;
 

@@ -63,7 +63,10 @@ impl Runtime {
             check_instance_owner(tx, package, caller)?;
             agent_move::refuse_held(tx, agent)?;
             let target = EnsureTarget::read(tx, package, agent, &options)?;
-            home_wait::refuse_owner(tx, agent)?;
+            if home_wait::contains(tx, agent)? {
+                target.check_revocation(package)?;
+                return Err(CoreError::RestoreHomePending.into());
+            }
             if !reconfirmed {
                 match &known {
                     Ok(id) if id.as_deref() == Some(agent) => {}
@@ -1401,8 +1404,8 @@ struct EnsureTarget {
 }
 
 impl EnsureTarget {
-    // Read the underlying rows before checking location or replaying an answer.
-    // A revoked version is not a temporary wait, even if it is also unchecked.
+    // A restore wait blocks even a cached success. A revoked version must
+    // still give its permanent refusal instead of asking the caller to wait.
     fn read(
         tx: &Transaction<'_>,
         package: &str,
@@ -1421,13 +1424,21 @@ impl EnsureTarget {
             pin,
             require_covered: options.require_covered.unwrap_or_default(),
         };
-        if active.is_some_and(|row| row.revoked) || pin.is_some_and(|row| row.revoked) {
-            return Err(target.revoked(package));
-        }
         if active.is_some_and(|row| row.waiting) {
+            target.check_revocation(package)?;
             return Err(PackageError::Install(InstallError::CatalogCheckPending));
         }
         Ok(target)
+    }
+
+    fn check_revocation(&self, package: &str) -> EnsureResult<()> {
+        if self
+            .active
+            .is_some_and(|row| row.revoked || self.pin.is_some_and(|pin| pin.revoked))
+        {
+            return Err(self.revoked(package));
+        }
+        Ok(())
     }
 
     fn revoked(&self, package: &str) -> PackageError {
@@ -1476,13 +1487,13 @@ fn ensure_copy(
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
             && let Some(saved) = catalog_templates::version_status(tx, package, Some(version))?
+            && saved.unchecked_history(active)
         {
+            target.check_revocation(package)?;
             if saved.revoked {
                 return Err(target.revoked(package));
             }
-            if saved.unchecked_history(active) {
-                return Err(PackageError::Install(InstallError::CatalogPinNotInstalled));
-            }
+            return Err(PackageError::Install(InstallError::CatalogPinNotInstalled));
         }
         // A flagless ensure may have consumed this generation without serving.
         if require_covered && reply["state"] != "ensured" {
@@ -1490,6 +1501,9 @@ fn ensure_copy(
         }
         return Ok(reply);
     }
+    // A repeat reports the original answer without granting access again.
+    // Only a new request reaches this check of the current permissions.
+    target.check_revocation(package)?;
     let intent = target.intent;
     let pin = target.pin;
     let installed = Installed::read(tx, package)?;
