@@ -2,21 +2,23 @@
 //! replace the data directory, but both callers must keep locking the same file.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+
+use basal_core::store::RestoreLockFile;
 
 /// Exclusive ownership of the restore lock until this guard is dropped.
 #[must_use = "dropping the guard releases the restore lock"]
 pub struct RestoreLock {
-    file: File,
+    file: RestoreLockFile,
     folder: PathBuf,
     #[cfg(test)]
     canonical_leaf_supplied: bool,
 }
 
 impl RestoreLock {
-    pub(crate) fn into_file(self) -> File {
+    pub(crate) fn into_file(self) -> RestoreLockFile {
         self.file
     }
 
@@ -52,21 +54,17 @@ impl RestoreLock {
     ///
     /// The caller supplies an absolute, clean directory path whose parent is
     /// trusted, stable, and already exists. The data directory may be absent.
-    /// Contention returns [`ErrorKind::WouldBlock`]. Dropping the guard closes
-    /// the file without removing it.
+    /// Contention returns [`ErrorKind::WouldBlock`]. Dropping the guard releases
+    /// the lock without removing the file.
     pub fn acquire(data_folder: &Path) -> io::Result<Self> {
         let folder = canonical_folder(data_folder)?;
         let file = open_private(&sibling_path(&folder, ".restore.lock")?)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                file,
-                #[cfg(test)]
-                canonical_leaf_supplied: data_folder.file_name() == folder.file_name(),
-                folder,
-            }),
-            Err(TryLockError::WouldBlock) => Err(ErrorKind::WouldBlock.into()),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
+        Ok(Self {
+            file: RestoreLockFile::try_lock(file)?,
+            #[cfg(test)]
+            canonical_leaf_supplied: data_folder.file_name() == folder.file_name(),
+            folder,
+        })
     }
 }
 

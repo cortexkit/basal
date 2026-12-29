@@ -49,6 +49,65 @@ fn stays_locked_through_absence_and_swap_until_drop() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn releases_while_a_duplicate_descriptor_is_still_open() {
+    let root = private_tempdir();
+    let data = root.path().join("basal");
+    let held = RestoreLock::acquire(&data).unwrap();
+    // Like a descriptor inherited through fork, this shares the open file description.
+    let duplicate = held.file.try_clone_file_for_test().unwrap();
+    assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+
+    drop(held);
+    let reacquired = RestoreLock::acquire(&data)
+        .expect("dropping the restore lock must unlock despite a duplicate descriptor");
+    drop(duplicate);
+    assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+    drop(reacquired);
+}
+
+#[cfg(unix)]
+#[test]
+fn store_keeps_the_lock_through_handover_and_releases_it_on_close() {
+    use basal_core::{Durability, Store};
+
+    let root = private_tempdir();
+    let data = root.path().join("basal");
+    let held = RestoreLock::acquire(&data).unwrap();
+    let duplicate = held.file.try_clone_file_for_test().unwrap();
+    let file = held.into_file();
+    assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+
+    let store = Store::open_locked(&data.join("store.db"), Durability::throwaway(), file).unwrap();
+    assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+    drop(store);
+    let reacquired = RestoreLock::acquire(&data)
+        .expect("closing the store must unlock despite a duplicate descriptor");
+    drop(duplicate);
+    drop(reacquired);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_store_open_releases_the_lock_with_a_duplicate_descriptor() {
+    use basal_core::{Durability, Store};
+
+    let root = private_tempdir();
+    let data = root.path().join("basal");
+    fs::create_dir(&data).unwrap();
+    let path = data.join("store.db");
+    fs::write(&path, b"not a SQLite database").unwrap();
+    let held = RestoreLock::acquire(&data).unwrap();
+    let duplicate = held.file.try_clone_file_for_test().unwrap();
+
+    assert!(Store::open_locked(&path, Durability::throwaway(), held.into_file()).is_err());
+    let reacquired = RestoreLock::acquire(&data)
+        .expect("a failed store open must unlock despite a duplicate descriptor");
+    drop(duplicate);
+    drop(reacquired);
+}
+
 #[test]
 fn unrelated_folders_have_distinct_locks_and_keep_their_names() {
     let root = tempfile::tempdir().unwrap();
