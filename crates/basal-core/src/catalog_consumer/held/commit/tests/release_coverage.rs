@@ -155,7 +155,8 @@ fn assert_installs(store: &Store, released: bool) {
     assert_eq!(
         query(
             store,
-            "SELECT package,version,installed,revoked_at IS NOT NULL,item_id,catalog_semver,archive_sha256
+            "SELECT package,version,installed,revoked_at IS NOT NULL,item_id,catalog_semver,archive_sha256,
+                    awaiting_local_check
              FROM catalog_installs ORDER BY package,version",
         ),
         [
@@ -174,6 +175,7 @@ fn assert_installs(store: &Store, released: bool) {
                 SqlValue::Text(format!("@example/{name}")),
                 SqlValue::Text(format!("{version}.0.0")),
                 SqlValue::Text(format!("digest-{name}-{version}")),
+                SqlValue::Integer(i64::from(released && name != "unrelated")),
             ]
         })
     );

@@ -5,12 +5,18 @@ use std::sync::atomic::Ordering;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{Marker, PackageIdentity, Qualification, is_withdrawn, qualify, usable_confirmation};
+use super::{Marker, PackageIdentity, Qualification, ReleaseEvidence, is_withdrawn, qualify};
 use crate::restore_at_rest::binding::Binding;
 use crate::{CoreError, Result, Store};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CatalogEvidenceEpoch(u64);
+
+impl CatalogEvidenceEpoch {
+    pub(crate) fn allows_confirmation(self, store: &Store) -> bool {
+        store.release_evidence_is_current(self.0)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CatalogPackageEvidence {
@@ -41,31 +47,32 @@ impl Store {
     /// Read all requested Catalog pins using a held binding already validated
     /// in this same transaction. An absent approved version still gets the
     /// package's marker facts, but cannot select a newer installed version.
-    /// If supplied, the marker must have been loaded in this same transaction.
+    /// If supplied, the evidence must have been loaded in this same transaction.
     pub(crate) fn held_catalog_set<'a>(
         &self,
         tx: &Transaction<'_>,
         binding: &Binding,
         epoch: CatalogEvidenceEpoch,
-        marker: Option<&Marker>,
+        evidence: Option<ReleaseEvidence<'_>>,
         pins: impl IntoIterator<Item = (&'a str, Option<u32>)>,
     ) -> Result<CatalogSet> {
         let loaded;
-        let marker = match marker {
-            Some(marker) => Some(marker),
+        let evidence = match evidence {
+            Some(evidence) => Some(evidence),
             None => {
                 loaded = match Marker::load_held(tx, binding) {
                     Ok(marker) => Some(marker),
                     Err(CoreError::Corrupt(_)) => None,
                     Err(error) => return Err(error),
                 };
-                loaded.as_ref()
+                loaded
+                    .as_ref()
+                    .map(|marker| ReleaseEvidence::read(tx, marker))
+                    .transpose()?
             }
         };
-        let confirmation = match marker {
-            Some(marker) => usable_confirmation(tx, marker)?,
-            None => None,
-        };
+        let marker = evidence.map(|evidence| evidence.marker);
+        let confirmation = evidence.and_then(|evidence| evidence.confirmation);
         let mut packages = BTreeMap::new();
         for (package, version) in pins {
             let Entry::Vacant(entry) = packages.entry((package.to_owned(), version)) else {
@@ -104,7 +111,7 @@ impl Store {
         }
         // A complete confirmation write can race an older read snapshot.
         // If the epoch changed or was unsaved, no pin may qualify from it.
-        if !self.release_evidence_is_current(epoch.0) {
+        if !epoch.allows_confirmation(self) {
             for package in packages.values_mut() {
                 package.qualified = false;
             }

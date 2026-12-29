@@ -88,14 +88,20 @@ fn released() -> TestRuntime {
             Ok(())
         })
         .unwrap();
-    let marker = marker_text(store);
+    let mut marker: Value = serde_json::from_str(&marker_text(store)).unwrap();
+    // The released baseline contains the retained install, not the original
+    // backup baseline or the withdrawn package.
+    marker["baseline"] = marker["selection"]["packages"].clone();
     assert_eq!(
         finish(store, INPUTS.run_id, FinishDecision::NoReview).unwrap(),
         FinishOutcome::Recorded { receipt: None }
     );
     let f = f.reopen_serving();
     assert!(matches!(f.rt.store().restore_hold(), RestoreHold::Absent));
-    assert_eq!(marker_text(f.rt.store()), marker);
+    assert_eq!(
+        serde_json::from_str::<Value>(&marker_text(f.rt.store())).unwrap(),
+        marker
+    );
     f
 }
 

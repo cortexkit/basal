@@ -1,4 +1,4 @@
-//! Read-only Catalog evidence for a future restore release transaction.
+//! Catalog evidence for restore review and release.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -109,7 +109,46 @@ fn usable_confirmation<'a>(
     Ok(None)
 }
 
-fn is_withdrawn(marker: &Marker, package: &str) -> bool {
+/// A marker and its usable confirmation from the same SQLite snapshot.
+#[derive(Clone, Copy)]
+pub(crate) struct ReleaseEvidence<'a> {
+    marker: &'a Marker,
+    confirmation: Option<&'a Confirmation>,
+}
+
+impl<'a> ReleaseEvidence<'a> {
+    pub(crate) fn read(conn: &Connection, marker: &'a Marker) -> Result<Self> {
+        Ok(Self {
+            marker,
+            confirmation: usable_confirmation(conn, marker)?,
+        })
+    }
+
+    pub(crate) fn confirmed_installs(
+        self,
+        conn: &Connection,
+    ) -> Result<Vec<(&'a PackageIdentity, i64)>> {
+        let mut installs = Vec::new();
+        if let Some(confirmation) = self.confirmation {
+            for identity in confirmation.packages.values() {
+                if matches!(
+                    qualify(
+                        self.marker,
+                        identity,
+                        self.marker.identity_denied(conn, identity)?,
+                        || { Ok(self.confirmation) }
+                    )?,
+                    Qualification::Qualified(_)
+                ) {
+                    installs.push((identity, confirmation.sequence));
+                }
+            }
+        }
+        Ok(installs)
+    }
+}
+
+pub(crate) fn is_withdrawn(marker: &Marker, package: &str) -> bool {
     marker
         .selection
         .as_ref()

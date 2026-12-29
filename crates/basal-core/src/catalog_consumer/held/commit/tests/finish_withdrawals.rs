@@ -1,6 +1,9 @@
-use super::{finish_revocations::record_denial, ordinary_denials::commit, *};
+use super::{
+    finish_local_check::check_flags, finish_revocations::record_denial, ordinary_denials::commit, *,
+};
 use crate::clock::Clock;
 use crate::packages::PackageError;
+use crate::restore_at_rest::catalog::Marker;
 use crate::restore_at_rest::{FinishDecision, FinishOutcome, ReleaseChoice, finish, review};
 use crate::{CoreError, agent_move};
 
@@ -200,6 +203,15 @@ fn finish_withdrawals_detaches_and_retires_quietly_after_reopen() {
         )
         .is_empty()
     );
+    check_flags(
+        store,
+        &[
+            ("gone", 1, false, true),
+            ("keep", 1, true, false),
+            ("new", 1, false, true),
+            ("watch", 1, false, true),
+        ],
+    );
     let after = snapshot(store, true);
     assert!(after["schedule_fires"].is_empty());
     for table in [
@@ -319,9 +331,50 @@ fn finish_withdrawals_leaves_unconfirmed_omissions_and_version_changes_installed
             FinishOutcome::Recorded { receipt: None }
         );
         let after = snapshot(store, true);
-        for table in ["catalog_installs", "catalog_copies", "flows"] {
+        for table in ["catalog_copies", "flows"] {
             assert_eq!(after[table], before[table], "{mode}: {table}");
         }
+        // The flag is the only column that may change on these retained rows.
+        let payloads = |snapshot: &BTreeMap<String, Vec<Vec<SqlValue>>>| {
+            snapshot["catalog_installs"]
+                .iter()
+                .map(|row| row[..row.len() - 1].to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            payloads(&after),
+            payloads(&before),
+            "{mode}: install payloads"
+        );
+        let mut flags = vec![("kept", 1, true, true)];
+        if mode == "no-selection" {
+            flags.push(("versioned", 1, true, true));
+        } else {
+            flags.extend([
+                ("versioned", 1, false, true),
+                ("versioned", 2, true, mode == "ready-only"),
+            ]);
+        }
+        check_flags(store, &flags);
+        store
+            .read(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                let marker = Marker::load_released(&tx)?.unwrap();
+                assert_eq!(
+                    marker
+                        .baseline
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    ["example--kept", "example--versioned"]
+                );
+                assert_eq!(
+                    marker.baseline["example--versioned"].version,
+                    flags.last().unwrap().1
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 }
 

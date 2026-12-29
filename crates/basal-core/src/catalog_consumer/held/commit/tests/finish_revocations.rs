@@ -1,4 +1,4 @@
-use super::{ordinary_denials::commit, *};
+use super::{finish_local_check::check_flags, ordinary_denials::commit, *};
 use crate::CoreError;
 use crate::clock::Clock;
 use crate::restore_at_rest::catalog::HELD_MARKER_LOADS;
@@ -137,6 +137,16 @@ fn finish_revocations_reopen_exact_denials_and_legacy_rows_quietly() {
     let f = f.reopen_serving();
     let store = f.rt.store();
     assert!(matches!(store.restore_hold(), RestoreHold::Absent));
+    check_flags(
+        store,
+        &[
+            ("deny", 1, true, true),
+            ("deny", 2, false, true),
+            ("deny", 3, false, true),
+            ("deny", 4, false, true),
+            ("legacy", 1, true, true),
+        ],
+    );
     assert_eq!(
         store.read(pins).unwrap(),
         [
@@ -219,6 +229,8 @@ fn finish_revocations_reject_invalid_marker_even_for_stale_review() {
         ("UPDATE meta SET value='{' WHERE key='restore.catalog'", "restore.catalog:"),
         ("UPDATE meta SET value=json_set(value,'$.selection.sequence',99) WHERE key='restore.catalog'",
          "selection does not match"),
+        ("UPDATE meta SET value=json_set(value,'$.baseline.\"example--copy\".version',0) WHERE key='restore.catalog'",
+         "invalid baseline identity"),
         ("UPDATE meta SET value=json_set(value,'$.denials',json('[{\"item_id\":\"\",\"catalog_semver\":\"1.0.0\",\"archive_sha256\":\"digest\"}]'))
           WHERE key='restore.catalog'", "incomplete denied pin"),
         ("UPDATE meta SET value=json_set(value,'$.selection.pending_withdrawals',json('[\"\"]'))

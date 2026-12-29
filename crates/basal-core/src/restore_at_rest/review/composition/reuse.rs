@@ -5,7 +5,7 @@ use std::fmt;
 use rusqlite::Transaction;
 
 use super::{CatalogEpoch, advance, compose};
-use crate::restore_at_rest::catalog::Marker;
+use crate::catalog_consumer::held::release::ReleaseEvidence;
 use crate::restore_at_rest::review::{Finding, Rejection, Review, findings};
 use crate::{Result, Store};
 
@@ -43,14 +43,14 @@ pub fn recompute(
     recompute_inner(tx, epoch, old_review_id, findings, None)
 }
 
-pub(in crate::restore_at_rest) fn recompute_with_marker(
+pub(in crate::restore_at_rest) fn recompute_with_evidence(
     tx: &Transaction<'_>,
     epoch: CatalogEpoch<'_>,
     old_review_id: &str,
     findings: &[Finding],
-    marker: &Marker,
+    evidence: ReleaseEvidence<'_>,
 ) -> Result<Recompute> {
-    recompute_inner(tx, epoch, old_review_id, findings, Some(marker))
+    recompute_inner(tx, epoch, old_review_id, findings, Some(evidence))
 }
 
 fn recompute_inner(
@@ -58,7 +58,7 @@ fn recompute_inner(
     epoch: CatalogEpoch<'_>,
     old_review_id: &str,
     findings: &[Finding],
-    marker: Option<&Marker>,
+    evidence: Option<ReleaseEvidence<'_>>,
 ) -> Result<Recompute> {
     let advance::Outcome::Ready {
         binding,
@@ -70,7 +70,7 @@ fn recompute_inner(
         return Ok(Recompute::Stale);
     };
 
-    let snapshot = compose(tx, epoch, binding, effective_cutoff, next_due_ms, marker)?;
+    let snapshot = compose(tx, epoch, binding, effective_cutoff, next_due_ms, evidence)?;
     let validated = match findings::validate(&snapshot.candidates, findings) {
         Ok(validated) => validated,
         Err(Rejection::DigestMismatch) => return Ok(Recompute::Stale),

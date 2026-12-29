@@ -4,13 +4,12 @@ use std::fmt;
 
 use rusqlite::Transaction;
 
-use crate::catalog_consumer::held::release::set::CatalogEvidenceEpoch;
+use crate::catalog_consumer::held::release::{ReleaseEvidence, set::CatalogEvidenceEpoch};
 use crate::replacement::veto_for_run;
 use crate::{Result, Store};
 
 use super::super::{
     binding::Binding,
-    catalog::Marker,
     watermark::{advance, read},
 };
 use super::{
@@ -20,10 +19,11 @@ use super::{
 
 mod reuse;
 
-pub(in crate::restore_at_rest) use reuse::recompute_with_marker;
+pub(in crate::restore_at_rest) use reuse::recompute_with_evidence;
 pub use reuse::{Recompute, recompute};
 
 /// Capture this for the same store before establishing the read snapshot.
+#[derive(Clone, Copy)]
 pub struct CatalogEpoch<'a> {
     store: &'a Store,
     epoch: CatalogEvidenceEpoch,
@@ -35,6 +35,14 @@ impl<'a> CatalogEpoch<'a> {
             store,
             epoch: store.capture_held_catalog_epoch(),
         }
+    }
+
+    pub(in crate::restore_at_rest) fn unchanged(self) -> bool {
+        self.epoch == self.store.capture_held_catalog_epoch()
+    }
+
+    pub(in crate::restore_at_rest) fn allows_confirmation(self) -> bool {
+        self.epoch.allows_confirmation(self.store)
     }
 }
 
@@ -210,9 +218,9 @@ pub(super) fn compose(
     binding: Box<Binding>,
     effective_cutoff: i64,
     next_due_ms: Option<i64>,
-    marker: Option<&Marker>,
+    evidence: Option<ReleaseEvidence<'_>>,
 ) -> Result<Snapshot> {
-    let candidates = candidates::read_bound(epoch.store, tx, epoch.epoch, binding, marker)?;
+    let candidates = candidates::read_bound(epoch.store, tx, epoch.epoch, binding, evidence)?;
     Ok(Snapshot {
         candidates,
         effective_cutoff,

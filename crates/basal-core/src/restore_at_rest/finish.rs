@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use rusqlite::Transaction;
 use serde_json::Value;
@@ -6,6 +9,7 @@ use serde_json::Value;
 use crate::{
     CoreError, Result, Store,
     agent_move::restored_use::mark_flow_used_in_tx,
+    catalog_consumer::held::release::ReleaseEvidence,
     clock,
     replacement::{consume_replacement_veto, veto_for_run},
     store::sqlite_integer,
@@ -22,6 +26,7 @@ use super::{
     validate_serving,
 };
 
+mod local_catalog;
 mod retire_catalog;
 
 /// A decision for a stored restore run.
@@ -64,6 +69,7 @@ impl fmt::Debug for FinishOutcome {
 /// must authenticate the operator and gather fresh findings outside locks.
 pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<FinishOutcome> {
     store.write(|tx| {
+        let epoch = CatalogEpoch::capture(store);
         let binding = match binding::load_binding(tx)? {
             Evidence::Released(record) => return Ok(record.repeat_finish(run, decision)),
             Evidence::Held(binding) if binding.summary.run_id == run => binding,
@@ -75,16 +81,20 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
             ));
         };
         validate_serving(tx, &binding)?;
-        let epoch = CatalogEpoch::capture(store);
         let marker = Marker::load_held(tx, &binding)?;
         marker.validate_negative_sets()?;
+        let evidence = ReleaseEvidence::read(tx, &marker)?;
 
         let summary = &binding.summary;
         let empty = summary.held_flow_ids.is_empty();
-        let (result, selected) = match decision {
+        let (result, selected, catalog_pins) = match decision {
             FinishDecision::NoReview if empty => {
                 veto_for_run(tx, &summary.run_id)?;
-                (ReleaseResult::NoReviewNeeded {}, BTreeSet::new())
+                (
+                    ReleaseResult::NoReviewNeeded {},
+                    BTreeSet::new(),
+                    BTreeMap::new(),
+                )
             }
             FinishDecision::Reviewed {
                 review_id,
@@ -92,21 +102,33 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
                 findings,
             } if !empty => {
                 let Recompute::Current(review) =
-                    review::recompute_with_marker(tx, epoch, review_id, findings, &marker)?
+                    review::recompute_with_evidence(tx, epoch, review_id, findings, evidence)?
                 else {
                     return Ok(FinishOutcome::Changed);
                 };
-                let selected = match choice {
-                    ReleaseChoice::SwitchBackOn => review.would_resume().clone(),
-                    ReleaseChoice::KeepAllOff => BTreeSet::new(),
+                let (selected, catalog_pins) = match choice {
+                    ReleaseChoice::SwitchBackOn => {
+                        (review.would_resume().clone(), review.catalog_pins)
+                    }
+                    ReleaseChoice::KeepAllOff => (BTreeSet::new(), BTreeMap::new()),
                 };
                 (
                     ReleaseResult::reviewed(summary, review_id, choice)?,
                     selected,
+                    catalog_pins,
                 )
             }
             _ => return Ok(FinishOutcome::Changed),
         };
+
+        let confirmed = if epoch.allows_confirmation() {
+            evidence.confirmed_installs(tx)?
+        } else {
+            Vec::new()
+        };
+        if !epoch.unchanged() {
+            return Ok(FinishOutcome::Changed);
+        }
 
         let now = clock::write_time()
             .ok_or_else(|| CoreError::Store("finishing a restore requires a store write".into()))?;
@@ -115,8 +137,11 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         moved::retire(tx)?;
         detach::finish(tx, &selected, now)?;
         retire_catalog::apply(tx, &marker, &selected, now)?;
+        local_catalog::assign(tx, &marker, &confirmed)?;
+        marker.save_released(tx)?;
         queues::retire(tx, &binding)?;
         event_floor::record(tx, cutoff)?;
+        local_catalog::check_selected(tx, &selected, &catalog_pins)?;
         rearm::apply(tx, &binding, &selected)?;
         if consume_replacement_veto(tx, &summary.run_id, now)? && !selected.is_empty() {
             return Err(CoreError::Corrupt(

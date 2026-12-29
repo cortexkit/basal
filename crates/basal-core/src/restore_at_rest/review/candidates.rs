@@ -4,12 +4,15 @@ use std::fmt;
 
 use rusqlite::{Row, Transaction, types::FromSql};
 
-use crate::catalog_consumer::held::release::set::{CatalogEvidenceEpoch, CatalogPackageEvidence};
+use crate::catalog_consumer::held::release::{
+    ReleaseEvidence,
+    set::{CatalogEvidenceEpoch, CatalogPackageEvidence},
+};
 use crate::{CoreError, Result, Store};
 
 #[cfg(test)]
 use super::super::binding::{self, Evidence};
-use super::super::{binding::Binding, catalog::Marker, serving::validate_serving};
+use super::super::{binding::Binding, serving::validate_serving};
 use super::digest;
 
 mod catalog;
@@ -127,7 +130,7 @@ pub(super) fn read_bound(
     tx: &Transaction<'_>,
     epoch: CatalogEvidenceEpoch,
     binding: Box<Binding>,
-    marker: Option<&Marker>,
+    evidence: Option<ReleaseEvidence<'_>>,
 ) -> Result<Candidates> {
     validate_serving(tx, &binding)?;
     let replacement_veto = crate::replacement::veto_for_run(tx, &binding.summary.run_id)?;
@@ -151,7 +154,7 @@ pub(super) fn read_bound(
             .ok_or_else(|| CoreError::Corrupt("missing restore candidate flow".into()))?;
         rows.push(candidate(tx, flow_id, row, &times)?);
     }
-    let evidence = catalog::read(store, tx, &binding, epoch, marker, &rows)?;
+    let evidence = catalog::read(store, tx, &binding, epoch, evidence, &rows)?;
     let rows = rows
         .into_iter()
         .map(|row| {
