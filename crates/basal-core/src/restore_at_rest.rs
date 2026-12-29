@@ -65,6 +65,7 @@ use serde::{Deserialize, Serialize};
 use self::binding::Evidence;
 use crate::{CoreError, Result, Store};
 
+pub use crate::secret_install_wait::restored_resume_tracks_keys;
 pub(crate) use binding::load_binding;
 pub use binding::released_receipt;
 pub use customs::resume::{RestoredResumeTarget, ValidatedRestoredResume};
