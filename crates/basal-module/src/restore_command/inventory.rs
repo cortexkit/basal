@@ -5,12 +5,15 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek};
 use std::path::{Path, PathBuf};
 
+use basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY;
 use basal_core::restore_inventory::{RestoreInventoryError, read_restore_loss_inventory};
 use basal_core::schema;
+use basal_host::install_settings::InstallSettings;
 use cortexkit_restore::answer::HereNow;
 use cortexkit_restore::call::{Call, CallKind};
 use cortexkit_restore::run::Phase;
 use cortexkit_store_types::module_store_path;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Error, ErrorCode, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
@@ -23,6 +26,15 @@ use crate::restore_lock::RestoreLock;
 const WAL_FILE: &str = "store.db-wal";
 const SHM_FILE: &str = "store.db-shm";
 const JOURNAL_FILE: &str = "store.db-journal";
+
+/// The destination's imported approval settings, if a record exists.
+#[derive(Clone, PartialEq, Eq)]
+pub enum LocalInstallSettings {
+    Absent,
+    Valid(InstallSettings),
+    /// The stored value did not decode; store and query failures are errors instead.
+    Invalid,
+}
 
 /// A private, uniquely named sibling reserved only for inventory, never for a swap.
 pub(super) struct InventoryScratch(PathBuf);
@@ -151,6 +163,62 @@ impl LockedStep {
         local_inventory(self.checked_step(), now_ms, scratch, |_| Ok(()))
     }
 
+    /// Reads the stopped destination's imported approval settings during Place.
+    /// Requires the same scratch and path conditions as [`Self::local_inventory`].
+    pub fn local_install_settings(
+        &self,
+        scratch: &Path,
+    ) -> Result<LocalInstallSettings, RestoreError> {
+        Ok(self
+            .read_place_local_store(scratch, |conn| {
+                read_install_settings(conn).map_err(Into::into)
+            })?
+            .unwrap_or(LocalInstallSettings::Absent))
+    }
+
+    /// Checks the confirmed loss plan and the staged approval settings against
+    /// one fresh read of the stopped destination. Requires the same scratch and
+    /// path conditions as [`Self::local_inventory`].
+    pub fn check_local_loss_and_settings(
+        &self,
+        now_ms: i64,
+        scratch: &Path,
+        expected: &LocalInstallSettings,
+    ) -> Result<(), RestoreError> {
+        let (here, settings) = self
+            .read_place_local_store(scratch, |conn| {
+                Ok((read_rows(conn, now_ms)?, read_install_settings(conn)?))
+            })?
+            .unwrap_or_else(|| (Vec::new(), LocalInstallSettings::Absent));
+        if &settings != expected {
+            return Err(unreadable());
+        }
+        self.checked_step().check_loss(&here)
+    }
+
+    fn read_place_local_store<T>(
+        &self,
+        scratch: &Path,
+        read: impl FnOnce(&Connection) -> Result<T, RestoreInventoryError>,
+    ) -> Result<Option<T>, RestoreError> {
+        let step = self.checked_step();
+        if step.phase() != Phase::Place {
+            return Err(RestoreError::new(RestoreErrorKind::RunUnknown));
+        }
+        match read_checked_local_store(
+            step.data_folder(),
+            step.handoff_folder(),
+            step.undo_folder(),
+            scratch,
+            |_| Ok(()),
+            read,
+        )? {
+            LocalRead::Absent => Ok(None),
+            LocalRead::Present(value) => Ok(Some(value)),
+            LocalRead::ImmutableDamage => Err(unreadable()),
+        }
+    }
+
     /// Takes a fresh local inventory and checks it against the service-confirmed
     /// Place plan. Requires the same scratch and path conditions as
     /// [`Self::local_inventory`]. Does not recheck the service step or release the lock.
@@ -190,10 +258,40 @@ fn read_local_inventory(
     scratch: &Path,
     after_copy: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<Vec<HereNow>, RestoreError> {
+    match read_checked_local_store(data, handoff, undo, scratch, after_copy, |conn| {
+        read_rows(conn, now_ms)
+    })? {
+        LocalRead::Absent => Ok(Vec::new()),
+        LocalRead::Present(rows) => Ok(rows),
+        LocalRead::ImmutableDamage => Ok(vec![HereNow::unreadable_store()]),
+    }
+}
+
+enum LocalRead<T> {
+    Absent,
+    Present(T),
+    // Only the original immutable path can supply the inventory's damage marker.
+    ImmutableDamage,
+}
+
+fn read_checked_local_store<T>(
+    data: &Path,
+    handoff: Option<&Path>,
+    undo: Option<&Path>,
+    scratch: &Path,
+    after_copy: impl FnOnce(&Path) -> io::Result<()>,
+    read: impl FnOnce(&Connection) -> Result<T, RestoreInventoryError>,
+) -> Result<LocalRead<T>, RestoreError> {
+    let checked_read = |conn: Connection| {
+        conn.pragma_update(None, "query_only", true)?;
+        conn.pragma_update(None, "trusted_schema", false)?;
+        check_schema(&conn)?;
+        read(&conn)
+    };
     let data: PathBuf = data.components().collect();
     match fs::symlink_metadata(&data) {
         Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(LocalRead::Absent),
         _ => return Err(unreadable()),
     }
 
@@ -204,7 +302,7 @@ fn read_local_inventory(
             .next()
             .is_none()
         {
-            Ok(Vec::new())
+            Ok(LocalRead::Absent)
         } else {
             Err(unreadable())
         };
@@ -224,21 +322,23 @@ fn read_local_inventory(
         conn.pragma_update(None, "temp_store", "MEMORY")
             .map_err(|_| unreadable())?;
         // SQLite can ignore even an intact WAL if the main file is in rollback
-        // mode. Refuse rather than mistaking a main-only read for the inventory.
+        // mode. Refuse rather than treating the main file alone as current.
         let journal_mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .map_err(|_| unreadable())?;
         if journal_mode != "wal" {
             return Err(unreadable());
         }
-        read_rows(conn, now_ms).map_err(|_| unreadable())
+        checked_read(conn)
+            .map(LocalRead::Present)
+            .map_err(|_| unreadable())
     } else if shm.is_some() {
         // A nonempty index without its WAL leaves the original state in doubt.
         Err(unreadable())
     } else {
         match open_immutable(&path)
             .map_err(Into::into)
-            .and_then(|conn| read_rows(conn, now_ms))
+            .and_then(checked_read)
         {
             Err(RestoreInventoryError::Sqlite(Error::SqliteFailure(code, _)))
                 if matches!(
@@ -246,24 +346,53 @@ fn read_local_inventory(
                     ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
                 ) =>
             {
-                Ok(vec![HereNow::unreadable_store()])
+                Ok(LocalRead::ImmutableDamage)
             }
-            result => result.map_err(|_| unreadable()),
+            result => result.map(LocalRead::Present).map_err(|_| unreadable()),
         }
     }
 }
 
-fn read_rows(conn: Connection, now_ms: i64) -> Result<Vec<HereNow>, RestoreInventoryError> {
-    conn.pragma_update(None, "query_only", true)?;
-    conn.pragma_update(None, "trusted_schema", false)?;
-    check_schema(&conn)?;
-    let inventory = read_restore_loss_inventory(&conn, now_ms)?;
+fn read_rows(conn: &Connection, now_ms: i64) -> Result<Vec<HereNow>, RestoreInventoryError> {
+    let inventory = read_restore_loss_inventory(conn, now_ms)?;
     if inventory.ids.is_empty() {
         return Ok(Vec::new());
     }
     HereNow::from_all("automations", inventory.ids, None)
         .map(|row| vec![row])
         .map_err(|_| Error::InvalidQuery.into())
+}
+
+fn read_install_settings(conn: &Connection) -> rusqlite::Result<LocalInstallSettings> {
+    // Virtual tables also have type 'table'. Require a CREATE TABLE declaration
+    // and a root page so the settings query only reads an ordinary table.
+    let is_table: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
+                       WHERE name = 'meta' AND type = 'table' AND rootpage > 0
+                         AND substr(sql, 1, 13) = 'CREATE TABLE ')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !is_table {
+        return Err(Error::InvalidQuery);
+    }
+
+    let mut statement = conn.prepare("SELECT value FROM main.meta WHERE key = ?1")?;
+    let mut rows = statement.query([IMPORTED_INSTALL_SETTINGS_KEY])?;
+    let Some(row) = rows.next()? else {
+        return Ok(LocalInstallSettings::Absent);
+    };
+    let settings = match row.get_ref(0)? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .filter(|text| text.trim_start().starts_with('{'))
+            .and_then(|text| serde_json::from_str(text).ok()),
+        _ => None,
+    };
+    if rows.next()?.is_some() {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(settings.map_or(LocalInstallSettings::Invalid, LocalInstallSettings::Valid))
 }
 
 fn check_schema(conn: &Connection) -> rusqlite::Result<()> {

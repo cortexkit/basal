@@ -9,6 +9,9 @@ use super::*;
 use crate::restore_command::run::check_step;
 use crate::restore_command::test_support::{RUN_ID, RunFixture, run_call, sign_plan, snapshot};
 
+#[path = "inventory/install_settings_tests.rs"]
+mod install_settings_tests;
+
 const NOW: i64 = 123;
 const PRIVATE_FLOW: &str = "PRIVATE / Raw automation name and path";
 
@@ -27,6 +30,39 @@ fn seed_store(data: &Path) -> PathBuf {
     let path = data.join(STORE_FILE);
     drop(Store::open(&path, Durability::default()).unwrap());
     path
+}
+
+fn set_layout(writer: &Connection, version: i64) {
+    writer
+        .execute(
+            "DELETE FROM cortexkit_schema_version WHERE namespace = ?1 AND version > ?2",
+            (schema::NAMESPACE, version),
+        )
+        .unwrap();
+    if version < 79 {
+        writer
+            .execute_batch(
+                "DROP TABLE restored_programs;
+                 DROP TABLE local_install_ids;
+                 DROP TABLE restored_customs;
+                 DROP VIEW checked_catalog_installs;
+                 DROP INDEX catalog_installs_waiting;
+                 ALTER TABLE catalog_installs DROP COLUMN awaiting_local_check;",
+            )
+            .unwrap();
+    }
+    if version == 77 {
+        writer
+            .execute_batch("DROP TABLE cortexkit_schema_needed")
+            .unwrap();
+    } else {
+        writer
+            .execute(
+                "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = ?2",
+                (version, schema::NAMESPACE),
+            )
+            .unwrap();
+    }
 }
 
 fn flow(conn: &Connection, id: &str, owner: Option<&str>) {
@@ -85,8 +121,10 @@ fn seed_wal(data: &Path) {
     );
 }
 
-fn assert_unreadable(result: Result<Vec<HereNow>, RestoreError>) {
-    let error = result.unwrap_err();
+fn assert_unreadable<T>(result: Result<T, RestoreError>) {
+    let Err(error) = result else {
+        panic!("expected a here_unreadable refusal");
+    };
     assert_eq!(error.kind(), RestoreErrorKind::HereUnreadable);
     assert_eq!(error.code(), codes::HERE_UNREADABLE);
     assert!(error.refusal().here_now.is_empty());
@@ -282,36 +320,7 @@ async fn immutable_inventory_supports_the_three_local_layouts_and_counts_ongoing
         let run = RunFixture::new(Phase::Check);
         let path = seed_store(&run.data);
         let writer = Connection::open(path).unwrap();
-        writer
-            .execute(
-                "DELETE FROM cortexkit_schema_version WHERE namespace = ?1 AND version > ?2",
-                (schema::NAMESPACE, version),
-            )
-            .unwrap();
-        if version < 79 {
-            writer
-                .execute_batch(
-                    "DROP TABLE restored_programs;
-                     DROP TABLE local_install_ids;
-                     DROP TABLE restored_customs;
-                     DROP VIEW checked_catalog_installs;
-                     DROP INDEX catalog_installs_waiting;
-                     ALTER TABLE catalog_installs DROP COLUMN awaiting_local_check;",
-                )
-                .unwrap();
-        }
-        if version == 77 {
-            writer
-                .execute_batch("DROP TABLE cortexkit_schema_needed")
-                .unwrap();
-        } else {
-            writer
-                .execute(
-                    "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = ?2",
-                    (version, schema::NAMESPACE),
-                )
-                .unwrap();
-        }
+        set_layout(&writer, version);
         instance(
             &writer,
             PRIVATE_FLOW,
@@ -397,6 +406,12 @@ async fn typed_damage_counts_only_on_the_original_immutable_path() {
         drop(conn);
 
         let before = snapshot(&run.data);
+        assert_unreadable(locked.local_install_settings(unused_scratch.path()));
+        assert_unreadable(locked.check_local_loss_and_settings(
+            NOW,
+            unused_scratch.path(),
+            &LocalInstallSettings::Absent,
+        ));
         assert_eq!(
             locked.local_inventory(NOW, unused_scratch.path()).unwrap(),
             vec![HereNow::unreadable_store()]
@@ -485,7 +500,8 @@ async fn nonempty_wal_with_rollback_main_is_indeterminate() {
     writer
         .pragma_update(None, "journal_mode", "DELETE")
         .unwrap();
-    assert!(read_rows(writer, NOW).unwrap().is_empty());
+    check_schema(&writer).unwrap();
+    assert!(read_rows(&writer, NOW).unwrap().is_empty());
     assert_eq!(&fs::read(&other).unwrap()[18..20], &[1, 1]);
     fs::copy(other, run.data.join(STORE_FILE)).unwrap();
 
@@ -512,6 +528,7 @@ async fn wal_requires_existing_empty_disjoint_scratch_and_no_rollback_journal() 
     for folder in [&run.data, &run.handoff, &run.undo] {
         let inside = tempfile::tempdir_in(folder).unwrap();
         assert_unreadable(locked.local_inventory(NOW, inside.path()));
+        assert_unreadable(locked.local_install_settings(inside.path()));
         assert!(fs::read_dir(inside.path()).unwrap().next().is_none());
     }
     let missing = run.root.path().join("missing-scratch");
@@ -528,6 +545,7 @@ async fn wal_requires_existing_empty_disjoint_scratch_and_no_rollback_journal() 
     fs::write(run.data.join(JOURNAL_FILE), b"Nonempty rollback journal").unwrap();
     let before = snapshot(&run.data);
     assert_unreadable(locked.local_inventory(NOW, scratch.path()));
+    assert_unreadable(locked.local_install_settings(scratch.path()));
     assert_eq!(snapshot(&run.data), before);
     assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
 }
