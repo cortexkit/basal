@@ -123,12 +123,19 @@ fn check_pending(
 ) -> Result<BTreeSet<i64>> {
     let mut pending = BTreeSet::new();
     let mut statement = conn.prepare(
-        "SELECT seq,flow_id,body FROM outbox WHERE kind='secret.revoke_flow_grants'
-         AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL
-         AND failure_code IS NOT 'restore_source_only'",
+        "SELECT seq,flow_id,body,failure_code IS 'restore_source_only'
+         FROM outbox WHERE kind='secret.revoke_flow_grants'
+         AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL",
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
+        // Quarantine sets failed_at with the code. A code on its own must not
+        // hide a job that the delivery path still considers outstanding.
+        if row.get::<_, bool>(3).map_err(read_error)? {
+            return Err(permission_evidence(
+                "outstanding removal job has a source-only failure code",
+            ));
+        }
         let seq: i64 = row.get(0).map_err(read_error)?;
         let flow: String = row.get(1).map_err(read_error)?;
         let record = records

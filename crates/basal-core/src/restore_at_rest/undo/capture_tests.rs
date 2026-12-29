@@ -122,6 +122,25 @@ fn sql(store: &Store, sql: &str) {
 }
 
 #[test]
+fn pristine_store_with_matching_undo_evidence_is_a_binding_error() {
+    let f = Fixture::new("pristine-undo-evidence");
+    f.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO undo_tracking(singleton,run_id,restored_at_ms,record_count)
+                 VALUES(1,?1,?2,0)",
+                params![INPUTS.run_id, INPUTS.restored_at_ms],
+            )?;
+            use_mark::prepare_in_tx(tx, INPUTS.run_id, INPUTS.restored_at_ms)
+        })
+        .unwrap();
+    assert!(matches!(
+        read(&f).unwrap_err(),
+        CoreError::Invalid(reason) if reason.contains("no restore binding")
+    ));
+}
+
+#[test]
 fn empty_header_survives_full_history_retention_and_donor_jobs_are_ignored() {
     let f = Fixture::new("capture-donor-history");
     f.store()
@@ -173,6 +192,17 @@ fn outstanding_job_is_waiting_with_exact_scope() {
     );
     assert_eq!(record.install_id, "removed-install");
     assert_eq!(captured.digest, captured.effects.digest());
+}
+
+#[test]
+fn pending_job_with_source_only_failure_code_is_a_permission_evidence_error() {
+    let f = staged();
+    queue(f.store());
+    sql(
+        f.store(),
+        "UPDATE outbox SET failure_code='restore_source_only' WHERE kind='secret.revoke_flow_grants'",
+    );
+    permission_error(&f, "source-only failure code");
 }
 
 #[test]

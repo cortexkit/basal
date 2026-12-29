@@ -29,6 +29,11 @@ pub fn capture(
     let snapshot = tx.as_deref().unwrap_or(conn);
     crate::schema::check_restored_customs_layout(snapshot)?;
     match load_binding(snapshot)? {
+        Evidence::Pristine => {
+            return Err(CoreError::Invalid(
+                "Undo outgoing store has no restore binding".into(),
+            ));
+        }
         Evidence::Held(held)
             if held.summary.run_id != run_id || held.summary.restored_at_ms != restored_at_ms =>
         {
@@ -41,7 +46,7 @@ pub fn capture(
                 "Undo does not match the released restore".into(),
             ));
         }
-        _ => {}
+        Evidence::Held(_) | Evidence::Released(_) => {}
     }
     let removals = tracking::capture_records(snapshot, run_id, restored_at_ms)?;
     let replacement_use = match use_mark::read_unused(snapshot)? {
