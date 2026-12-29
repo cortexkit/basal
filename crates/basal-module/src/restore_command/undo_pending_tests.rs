@@ -131,6 +131,50 @@ fn longest_lockable_leaf_publishes_beside_stale_temporaries() {
 }
 
 #[test]
+fn longest_lockable_leaf_allows_retirement_even_if_cleanup_stops() {
+    // The file names must fit even when the full path would exceed SQLite's
+    // Windows limit. Open the database before moving it to the long path.
+    for stop_cleanup in [false, true] {
+        let root = private_tempdir();
+        let data = root
+            .path()
+            .join("x".repeat(255 - ".restore.lock".len() - 1));
+        let short = root.path().join("short");
+        seed(&short);
+        fs::rename(short, &data).unwrap();
+        let lock = RestoreLock::acquire(&data).unwrap();
+        let pending = lock.pending_path().unwrap();
+        let ready = lock.ready_path().unwrap();
+        let digest = publish(capture_store(&lock, 0, 0), &mut unobserved)
+            .unwrap()
+            .digest();
+        disk::publish(&pending, &ready, &mut unobserved).unwrap();
+        let mut retired = None;
+        let opened = reopen_ready(&lock).unwrap();
+        assert!(opened.digest() == digest);
+        opened
+            .retire_ready(&mut |op, edge, path: &Path| {
+                if op == Operation::RemoveRetired && edge == Edge::Before {
+                    assert_eq!(path.parent(), ready.parent());
+                    assert!(path.file_name().unwrap().len() <= ".restore.lock".len() + 2);
+                    retired = Some(path.to_owned());
+                    if stop_cleanup {
+                        return Err(ErrorKind::Interrupted.into());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(opened);
+        assert_eq!(retired.unwrap().try_exists().unwrap(), stop_cleanup);
+        assert!(!lock.handoff_present().unwrap());
+        drop(lock);
+        let reopened = RestoreLock::acquire(&data).unwrap();
+        assert!(!reopened.handoff_present().unwrap());
+    }
+}
+
+#[test]
 fn publication_enforces_inclusive_limit_before_creating_a_name() {
     let root = private_tempdir();
     let data = root.path().join("data");
