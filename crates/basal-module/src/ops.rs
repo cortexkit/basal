@@ -1984,10 +1984,13 @@ impl InstallFiler {
         let id = &installed.flow_id;
         let version = installed.version;
         let kind = InstallKind::Flow;
-        let mut filing = self
-            .rt
-            .install_filing(kind, id, version)
-            .map_err(|e| self.install_error(e))?;
+        let mut filing = match origin {
+            FilingOrigin::LocalRequest { author } => {
+                self.rt.local_flow_install_filing(id, version, author)
+            }
+            _ => self.rt.install_filing(kind, id, version),
+        }
+        .map_err(|e| self.install_error(e))?;
         // Only a renewal that Basal has reserved is returned without its request.
         let mut renewal = matches!(&filing, Filing::Send(attempt) if attempt.request.is_none());
         if matches!(filing, Filing::New) {
@@ -3824,7 +3827,13 @@ impl Module {
         let (changed, instances) = self
             .rt
             .switch_persona(&p.package, &p.persona_id, p.on, &caller.label())
-            .map_err(|e| unexpected(self.core_error(e)))?
+            .map_err(|e| {
+                if matches!(e, CoreError::RestoreHomePending) {
+                    self.core_error(e)
+                } else {
+                    unexpected(self.core_error(e))
+                }
+            })?
             .ok_or_else(|| {
                 flow_causes::error(
                     caller,

@@ -95,6 +95,56 @@ fn pending(rt: &Runtime, generation: i64) -> String {
     reply["card_id"].as_str().unwrap().into()
 }
 
+#[test]
+fn restored_home_wait_blocks_catalog_ensure_before_first_use() {
+    let f = runtime();
+    let rt = &f.rt;
+    roots(rt, 1, Some((1, 1, false)));
+    let flow = instance_id(PACKAGE, AGENT);
+    let no_reservation = || {
+        assert!(rt.flow(&flow).unwrap().is_none());
+        assert!(
+            rt.store()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM catalog_copy_cards WHERE flow_id=?1)
+                    AND NOT EXISTS(SELECT 1 FROM catalog_copies WHERE flow_id=?1)
+                    AND NOT EXISTS(SELECT 1 FROM catalog_ensure_generations
+                                   WHERE package=?2 AND agent_id=?3)",
+                        params![flow, PACKAGE, AGENT],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .unwrap()
+        );
+    };
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta VALUES (?1,'restore')",
+                [format!("restore.home.wait:{AGENT}")],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        ensure(rt, 1),
+        Err(PackageError::Store(CoreError::RestoreHomePending))
+    ));
+    no_reservation();
+
+    rt.store()
+        .write(|tx| crate::restore_at_rest::home_wait::clear_in_tx(tx, AGENT))
+        .unwrap();
+    no_reservation();
+    let card = pending(rt, 1);
+    assert!(!card.is_empty());
+    assert!(
+        rt.flow(&flow).unwrap().is_none(),
+        "first use still needs an answer"
+    );
+}
+
 // Set up the recorded reply binding without a real card provider; the answer
 // itself takes the same decision path as a provider's answer.
 fn filed(rt: &Runtime, id: &str, choice: InstallChoice, statements: bool) -> InstallAnswer {

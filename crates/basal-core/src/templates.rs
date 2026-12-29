@@ -2004,6 +2004,9 @@ impl crate::Runtime {
             |r| version_refused(r.code()),
             |tx, reconfirmed| {
                 crate::agent_move::refuse_held(tx, agent)?;
+                if waiting.is_none() {
+                    crate::restore_at_rest::home_wait::refuse_owner(tx, agent)?;
+                }
                 if catalog_name.is_none()
                     && let Some(target) = packages::superseded_by(tx, template)?
                 {
@@ -2405,7 +2408,11 @@ impl crate::Runtime {
         })?;
         let manifest = match copy {
             EnsuredCopy::Missing => return Ok(None),
-            EnsuredCopy::Waits => return Err(copy_waits(package)),
+            EnsuredCopy::Waits => {
+                self.store()
+                    .read(|conn| crate::restore_at_rest::home_wait::refuse_owner(conn, agent))?;
+                return Err(copy_waits(package));
+            }
             EnsuredCopy::Serves(manifest) => manifest,
         };
         // The agent list and the project folders come from other modules, so they
@@ -2426,6 +2433,7 @@ impl crate::Runtime {
             |r| version_refused(r.code()),
             |tx, reconfirmed| {
                 crate::agent_move::refuse_held(tx, agent)?;
+                crate::restore_at_rest::home_wait::refuse_owner(tx, agent)?;
                 if !reconfirmed && let Some(error) = agent_refusal(&known_agent, agent) {
                     refusal = Some(error);
                     return Ok(None);

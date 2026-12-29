@@ -55,6 +55,8 @@ impl Runtime {
         let ensure = |tx: &Transaction<'_>, reconfirmed: bool| {
             check_instance_owner(tx, package, caller)?;
             agent_move::refuse_held(tx, agent)?;
+            // A Catalog copy can be requested before it has a flow row.
+            crate::restore_at_rest::home_wait::refuse_owner(tx, agent)?;
             if !reconfirmed {
                 match &known {
                     Ok(id) if id.as_deref() == Some(agent) => {}

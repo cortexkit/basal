@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, Transaction, params};
 
-use crate::{Result, agent_move::restored_use, agent_retirement::is_agent};
+use crate::{CoreError, Result, agent_move::restored_use, agent_retirement::is_agent};
 
 pub(crate) const PREFIX: &str = "restore.home.wait:";
 // Exclusive upper bound of the prefix in the meta key's binary order.
@@ -20,6 +20,22 @@ pub(crate) fn contains(conn: &Connection, agent: &str) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT EXISTS (SELECT 1 FROM meta WHERE key=?1)")?
         .query_row([key(agent)], |row| row.get(0))?)
+}
+
+pub(crate) fn refuse_owner(conn: &Connection, agent: &str) -> Result<()> {
+    if contains(conn, agent)? {
+        return Err(CoreError::RestoreHomePending);
+    }
+    Ok(())
+}
+
+/// Without an explicit owner, a flow belongs to its only author. Installing a
+/// version can change that, and approval gives ownership to the version's author.
+pub(crate) fn refuse_flow_install(conn: &Connection, flow: &str, author: &str) -> Result<()> {
+    if blocks_execution(conn, flow)? {
+        return Err(CoreError::RestoreHomePending);
+    }
+    refuse_owner(conn, author)
 }
 
 /// A SQL condition on a flow id. Find the effective owner before probing its
