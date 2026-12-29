@@ -134,7 +134,7 @@ fn restored_fixture(
             "target":{"scheme":"https","host":"x.test","path":"/"}}]);
     }
     let mut request = InstallRequest {
-        script: "// Invented report — no live calls\nreturn 1;\n".into(),
+        script: "// Invented report: no live calls\nreturn 1;\n".into(),
         manifest: serde_json::to_string_pretty(&manifest).unwrap(),
         author: "ALF".into(),
         loop_override: true,
