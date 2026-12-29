@@ -30,6 +30,61 @@ pub(super) fn private_tempdir() -> TempDir {
     builder.prefix("private-restore-").tempdir().unwrap()
 }
 
+/// Keep the fixture's run-log conversion and lease, but remove every addition
+/// from v79. Drop the regrant guard first: its trigger reads restored_customs.
+pub(super) fn set_layout(conn: &rusqlite::Connection, version: i64) {
+    use basal_core::schema::NAMESPACE;
+
+    assert!(matches!(version, 77..=79));
+    let tx = conn.unchecked_transaction().unwrap();
+    if version < 79 {
+        tx.execute_batch(
+            "DROP TABLE undo_regrant_guards;
+             DROP TABLE undo_schedule_skips;
+             DROP TABLE undo_transfer_authority;
+             DROP TABLE undo_denied_runs;
+             DROP TABLE undo_denials;
+             DROP TABLE undo_exchanges;
+             DROP TABLE undo_copied_installs;
+             DROP TABLE undo_ended_attempts;
+             DROP TABLE undo_removals;
+             DROP TABLE undo_tracking;
+             DROP TABLE undo_use;
+             ALTER TABLE schedules DROP COLUMN generation;
+             ALTER TABLE schedule_fires DROP COLUMN generation;
+             DROP TABLE restored_programs;
+             DROP TABLE local_install_ids;
+             DROP TABLE restored_customs;
+             DROP VIEW checked_catalog_installs;
+             DROP INDEX catalog_installs_waiting;
+             ALTER TABLE catalog_installs DROP COLUMN awaiting_local_check;",
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        tx.execute(
+            "DELETE FROM cortexkit_schema_version WHERE namespace=?1 AND version>?2",
+            (NAMESPACE, version),
+        )
+        .unwrap(),
+        (79 - version) as usize
+    );
+    if version == 77 {
+        tx.execute_batch("DROP TABLE cortexkit_schema_needed")
+            .unwrap();
+    } else {
+        assert_eq!(
+            tx.execute(
+                "UPDATE cortexkit_schema_needed SET version=?1 WHERE namespace=?2",
+                (version, NAMESPACE),
+            )
+            .unwrap(),
+            1
+        );
+    }
+    tx.commit().unwrap();
+}
+
 pub(super) fn seed_pending_revocation(conn: &rusqlite::Connection) {
     conn.execute(
         "INSERT INTO outbox(at,kind,flow_id,body,retry_at)
