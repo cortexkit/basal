@@ -26,6 +26,8 @@ mod copied_denials;
 mod denial_serving;
 #[path = "denied_card_tests.rs"]
 mod denied_cards;
+#[path = "transferred_removal_tests.rs"]
+mod transfers;
 
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "track-removals",

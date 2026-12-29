@@ -5,6 +5,11 @@ use sha2::{Digest, Sha256};
 
 use super::{Binding, Removal, StoredRemoval, check_job};
 
+#[cfg(test)]
+mod apply;
+#[cfg(test)]
+pub(in crate::restore_at_rest::undo) use apply::apply_in_tx;
+
 const MARKER: &str = "undo_transfer";
 
 pub(crate) fn envelope(exchange_id: &str, position: u64, removal: &Removal<'_>) -> Value {
@@ -44,8 +49,21 @@ pub(crate) enum TransferCheck {
     /// path must still check its own evidence before acting on the body.
     Ordinary,
     Damaged,
-    /// The ordinary-shaped body reconstructed from authority, not the envelope.
-    Verified(Value),
+    Verified(Verified),
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Authority {
+    pub exchange_id: String,
+    pub position: i64,
+    pub digest: [u8; 32],
+}
+
+pub(crate) struct Verified {
+    /// The vault job body reconstructed from evidence, without the transfer envelope.
+    pub body: Value,
+    pub authority: Authority,
+    pub record_digest: Option<[u8; 32]>,
 }
 
 /// Checks the transfer marker and authority row together, without allowing either one to
@@ -76,25 +94,37 @@ pub(crate) fn check(
             };
             let removal = stored.as_removal();
             let exchange_id: String = row.get(0)?;
-            let Ok(position) = u64::try_from(row.get::<_, i64>(1)?) else {
+            let position = row.get::<_, i64>(1)?;
+            let Ok(index) = u64::try_from(position) else {
                 return Ok(TransferCheck::Damaged);
             };
+            let digest = authority_digest(seq, &exchange_id, index, &removal);
             if exchange_id.is_empty()
                 || !row.get::<_, bool>(10)?
                 || removal.flow != flow
-                || row.get_ref(9)?.as_blob()?
-                    != authority_digest(seq, &exchange_id, position, &removal)
-                || *queued != envelope(&exchange_id, position, &removal)
+                || row.get_ref(9)?.as_blob()? != digest
+                || *queued != envelope(&exchange_id, index, &removal)
             {
                 return Ok(TransferCheck::Damaged);
             }
             let body = removal.body();
-            if let Some(binding) = tracking
-                && check_job(conn, binding, seq, flow, &body)?.is_none()
-            {
-                return Ok(TransferCheck::Damaged);
-            }
-            Ok(TransferCheck::Verified(body))
+            let (body, record_digest) = if let Some(binding) = tracking {
+                let Some(job) = check_job(conn, binding, seq, flow, &body)? else {
+                    return Ok(TransferCheck::Damaged);
+                };
+                (job.body, Some(job.digest))
+            } else {
+                (body, None)
+            };
+            Ok(TransferCheck::Verified(Verified {
+                body,
+                authority: Authority {
+                    exchange_id,
+                    position,
+                    digest,
+                },
+                record_digest,
+            }))
         })
         .optional()?;
     Ok(authority.unwrap_or_else(|| match queued {

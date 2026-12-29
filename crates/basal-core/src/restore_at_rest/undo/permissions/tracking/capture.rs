@@ -162,7 +162,7 @@ fn check_pending(
         };
         let matches =
             match transfer::check(conn, seq, &flow, &queued, Some(binding)).map_err(read_error)? {
-                transfer::TransferCheck::Verified(body) => body == expected.body(),
+                transfer::TransferCheck::Verified(job) => job.body == expected.body(),
                 transfer::TransferCheck::Damaged => false,
                 transfer::TransferCheck::Ordinary => match queued {
                     transfer::QueuedBody::Decoded(body) => body == expected.body(),
