@@ -37,6 +37,7 @@ croner = { version = "4.0", default-features = false, features = ["jiff"] }
 jiff = { version = "0.2.37", default-features = false, features = ["std", "tzdb-bundle-always"] }
 # The database that jiff bundles, only to read which release it is.
 jiff-tzdb = "0.1.8"
+cortexkit-cli-output = "=0.1.0"
 # Shared test-binary staging keeps test executables off removable build volumes.
 cortexkit-test-support = "=0.1.19"
 # The fleet's storage mechanics: open with the single-writer lease, WAL and a

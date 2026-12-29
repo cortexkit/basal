@@ -38,7 +38,8 @@ cortexkit-bus-naming.workspace = true
 cortexkit-bus-trait.workspace = true
 cortexkit-bus-nats.workspace = true
 cortexkit-causes = "=0.1.1"
-cortexkit-doctor = "=0.7.7"
+cortexkit-cli-output.workspace = true
+cortexkit-doctor = "=0.7.8"
 cortexkit-log.workspace = true
 cortexkit-role-tool-provider.workspace = true
 cortexkit-role-tool-display.workspace = true
@@ -86,7 +87,7 @@ basal-testkit = { workspace = true, features = ["test-support"] }
 cortexkit-role-tool-provider = { workspace = true, features = ["test-vectors"] }
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 cortexkit-role-tool-provider-conformance.workspace = true
-cortexkit-doctor-conformance = "=0.7.7"
+cortexkit-doctor-conformance = "=0.7.8"
 cortexkit-log-manifest = "=0.3.5"
 cortexkit-role-harness = "=0.1.0"
 subc-client-rs = { workspace = true, features = ["test-support"] }

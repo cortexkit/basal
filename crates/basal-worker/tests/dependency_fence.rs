@@ -1,6 +1,5 @@
-//! The worker links the protocol and the engine only. A compromised worker
-//! must have no code path to a store, to subc, or to basal-core, so none of
-//! them may appear anywhere in its dependency tree.
+//! The worker must not reach a store, subc or basal-core, even through its
+//! command-line helpers. Check the entire dependency tree, not just direct links.
 
 use std::process::Command;
 

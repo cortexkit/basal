@@ -14,7 +14,6 @@
 mod doctor;
 mod engram_catalog;
 
-use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -25,6 +24,7 @@ use basal_module::manifest::{manifest, version_line};
 use basal_module::module::{Hosts, ModuleConfig};
 use basal_module::pool::PoolConfig;
 use basal_module::serve::BasalHandler;
+use cortexkit_cli_output::{errln, outln, write_all};
 #[cfg(target_os = "macos")]
 use subc_os::privacy_identity;
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, registry::Registry};
@@ -33,15 +33,26 @@ use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, registry::Regist
 /// privacy trampoline, the store, the daemon connection and any worker
 /// startup, so offline `--help` never needs a daemon connection.
 fn print_help() {
-    println!(
+    outln!(
         "usage: ck-basal --manifest | ck-basal --causes | ck-basal --version | ck-basal --subc <connection file> | ck-basal --help"
     );
-    println!("  --subc <connection file>  started by the daemon; serve over the connection file");
-    println!("  --manifest                print the module manifest as JSON and exit");
-    println!("  --causes                  print the Automations cause list as JSON and exit");
-    println!("  --version                 print the version and build revision and exit");
-    println!("  doctor --help             show offline diagnostics commands");
-    println!("  --help, -h                print this help and exit");
+    outln!("  --subc <connection file>  started by the daemon; serve over the connection file");
+    outln!("  --manifest                print the module manifest as JSON and exit");
+    outln!("  --causes                  print the Automations cause list as JSON and exit");
+    outln!("  --version                 print the version and build revision and exit");
+    outln!("  doctor --help             show offline diagnostics commands");
+    outln!("  --help, -h                print this help and exit");
+}
+
+// Other programs need the entire document, even if the reader closed the pipe.
+fn write_document(name: &str, bytes: &[u8]) -> ExitCode {
+    match write_all(bytes) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            errln!("ck-basal: cannot write the {name}: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -61,13 +72,7 @@ fn main() -> ExitCode {
     }
     if args == ["--causes"] {
         // Keep the output byte-for-byte identical to the standalone release asset.
-        return match io::stdout().write_all(include_bytes!("../causes-basal.json")) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("ck-basal: cannot write the cause list: {error}");
-                ExitCode::FAILURE
-            }
-        };
+        return write_document("cause list", include_bytes!("../causes-basal.json"));
     }
     #[cfg(target_os = "macos")]
     {
@@ -78,18 +83,18 @@ fn main() -> ExitCode {
         .iter()
         .any(|a| a == "--subc" || a.starts_with("--subc="));
     match args.as_slice() {
-        [flag] if flag == "--manifest" => match serde_json::to_string(&manifest()) {
-            Ok(json) => {
-                println!("{json}");
-                ExitCode::SUCCESS
+        [flag] if flag == "--manifest" => match serde_json::to_vec(&manifest()) {
+            Ok(mut json) => {
+                json.push(b'\n');
+                write_document("manifest", &json)
             }
             Err(e) => {
-                eprintln!("ck-basal: cannot serialise the manifest: {e}");
+                errln!("ck-basal: cannot serialise the manifest: {e}");
                 ExitCode::FAILURE
             }
         },
         [flag] if flag == "--version" => {
-            println!("{}", version_line());
+            outln!("{}", version_line());
             ExitCode::SUCCESS
         }
         _ if serving => serve(),
@@ -97,9 +102,9 @@ fn main() -> ExitCode {
             // Name the offending flag so a mistyped option is actionable.
             // `--json` is not a ck-basal option and is refused the same way.
             if let Some(unknown) = args.iter().find(|a| a.starts_with('-')) {
-                eprintln!("ck-basal: unknown option {unknown}; see ck-basal --help");
+                errln!("ck-basal: unknown option {unknown}; see ck-basal --help");
             } else {
-                eprintln!(
+                errln!(
                     "usage: ck-basal --manifest | ck-basal --causes | ck-basal --version | ck-basal --subc <connection file>"
                 );
             }

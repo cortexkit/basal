@@ -46,6 +46,21 @@ fn assert_help_lists_every_option(text: &str, flag: &str) {
 }
 
 #[test]
+fn closed_reader_does_not_change_help_or_version_status() {
+    for flag in ["--help", "-h", "--version"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(basal_testkit::worker_binary())
+            .arg(flag)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{flag}: {out:?}");
+        assert!(out.stderr.is_empty(), "{flag}: {out:?}");
+    }
+}
+
+#[test]
 fn help_flag_prints_usage() {
     assert_help_lists_every_option(&help_output("--help"), "--help");
 }
