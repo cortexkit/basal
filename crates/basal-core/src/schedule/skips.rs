@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction, params};
 
 use super::due::DueScan;
 use super::spec::CompiledSchedule;
-use super::table::{ScheduleRow, due_error, from_ms, to_ms};
+use super::table::{ScheduleRow, due_error, from_ms, to_ms, version_sql};
 use crate::Result;
 
 #[cfg(test)]
@@ -54,6 +54,33 @@ pub(super) fn suppresses(c: &Connection, row: &ScheduleRow, due: Timestamp) -> R
                 r.get(0)
             })?,
     )
+}
+
+/// A fire without a stored generation can move from an earlier generation to
+/// the current one when the anchor moves back past it. Preserve an owed fire's
+/// generation even if only a later Undo would suppress it.
+pub(super) fn preserves_legacy_debt(
+    c: &Connection,
+    row: &ScheduleRow,
+    proposed_anchor: Timestamp,
+) -> Result<bool> {
+    let earlier = suppressed_sql("fire.flow_id", "NULL", "fire.due_ms");
+    let crosses_owed_fire = c
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM schedule_fires fire
+             WHERE fire.flow_id=?1 AND fire.version=?2 AND fire.generation IS NULL
+             AND fire.due_ms>?3 AND fire.due_ms<=?4 AND NOT {earlier})"
+        ))?
+        .query_row(
+            params![
+                row.flow_id,
+                version_sql(row.version)?,
+                to_ms(proposed_anchor),
+                to_ms(row.anchor)
+            ],
+            |r| r.get::<_, bool>(0),
+        )?;
+    Ok(!crosses_owed_fire)
 }
 
 /// Drop skipped queued debt against the old generation, before deleting its

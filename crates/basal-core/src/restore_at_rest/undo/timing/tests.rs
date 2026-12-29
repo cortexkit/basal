@@ -11,6 +11,9 @@ use crate::runtime_authorization_regressions::TestRuntime;
 use crate::schedule::{self, ScheduleRow, table};
 use crate::{Actor, Clock, InstallGate, InstallRequest, Result, Runtime};
 
+mod held;
+mod lifecycle;
+
 fn at(ms: i64) -> Timestamp {
     Timestamp::from_millisecond(ms).unwrap()
 }
@@ -28,20 +31,27 @@ fn runtime(now: i64) -> TestRuntime {
 }
 
 fn approve(rt: &Runtime, flow: &str, schedule: Value) {
+    approve_version(rt, flow, 1, schedule);
+}
+
+fn approve_version(rt: &Runtime, flow: &str, version: u32, schedule: Value) {
+    let mut manifest = json!({
+        "id":flow,"version":version,"purpose":"Test a timer.",
+        "explanation":"Exercises the timer's stored schedule.",
+        "trigger":{"schedule":schedule}
+    });
+    if version > 1 {
+        manifest["changes"] = json!("Runs on the new schedule.");
+    }
     let installed = rt
         .install(&InstallRequest {
             script: "return true;".into(),
-            manifest: json!({
-                "id":flow,"version":1,"purpose":"Test a timer.",
-                "explanation":"Exercises the timer's stored schedule.",
-                "trigger":{"schedule":schedule}
-            })
-            .to_string(),
+            manifest: manifest.to_string(),
             author: "operator".into(),
             loop_override: false,
         })
         .unwrap();
-    rt.approve(flow, 1, &installed.code_hash, "approval")
+    rt.approve(flow, version, &installed.code_hash, "approval")
         .unwrap();
 }
 
@@ -114,15 +124,18 @@ fn skips(rt: &Runtime, flow: &str) -> Vec<Skip> {
 }
 
 fn fire_times(rt: &Runtime, now: i64) -> Vec<i64> {
-    rt.config().clock.set(now);
-    rt.scheduler()
-        .unwrap()
-        .tick()
-        .unwrap()
+    let report = tick(rt, now);
+    assert_eq!(report.new_runs().len(), report.admitted.len());
+    report
         .admitted
         .iter()
         .map(|fire| fire.due.as_millisecond())
         .collect()
+}
+
+fn tick(rt: &Runtime, now: i64) -> schedule::TickReport {
+    rt.config().clock.set(now);
+    rt.scheduler().unwrap().tick().unwrap()
 }
 
 #[test]
@@ -281,7 +294,8 @@ fn schedule_undo_apply_clock_reversal_skips_old_debt_but_not_after_cutoff() {
     let (row, written) = stored(&f.rt, "timer");
     assert_eq!((row.next_due, written), (Some(at(181_000)), 121_000));
 
-    let f = f.restart().restart();
+    f.rt.config().clock.set(181_000);
+    let f = f.reopen_serving().reopen_serving();
     assert_eq!(fire_times(&f.rt, 181_000), [122_000, 181_000]);
 }
 
