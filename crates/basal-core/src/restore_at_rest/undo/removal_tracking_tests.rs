@@ -20,6 +20,8 @@ use crate::restore_at_rest::programs_tests::open;
 use crate::restore_at_rest::{FinishDecision, FinishOutcome, Inputs, finish, prepare};
 use crate::{Config, Result, Runtime, Store, cards, install, secret_revocation};
 
+#[path = "apply_tests.rs"]
+mod apply_api;
 #[path = "copied_denial_tests.rs"]
 mod copied_denials;
 #[path = "denial_serving_tests.rs"]
