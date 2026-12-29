@@ -153,6 +153,32 @@ fn fleet_entry_statement(kind: Option<&str>) -> bool {
     matches!(kind, Some(CONNECT_STATEMENT_V2 | CREDENTIAL_STATEMENT_V2))
 }
 
+impl PreparedStatement {
+    /// Resume needs confirmation even on a single computer. The vault can
+    /// report connection and credential requests, but not requests that
+    /// identify a secret only by name (`ck-secret-flow-statement/v1` to `/v3`).
+    /// Ordinary installs keep their existing choice of when to wait.
+    pub fn resume_key(&self) -> Option<crate::flow_install_keys::Key> {
+        use crate::flow_install_keys::{Key, Kind};
+        if let Some(key) = &self.fleet_key {
+            return Some(key.clone());
+        }
+        let statement = decode_flow_statement(self.statement_b64url()?)?;
+        let (kind, entry) = match statement["v"].as_str()? {
+            CONNECT_STATEMENT_V1 => (Kind::Connect, "connect"),
+            CREDENTIAL_STATEMENT_V1 => (Kind::Credential, "credential"),
+            _ => return None,
+        };
+        let name = statement[entry]["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())?;
+        Some(Key {
+            kind,
+            name: name.into(),
+        })
+    }
+}
+
 /// Recognize a stored entry's format for diagnostics, not as proof of approval.
 pub fn is_fleet_approval_entry(entry: &Value) -> bool {
     entry["grant"].is_object()

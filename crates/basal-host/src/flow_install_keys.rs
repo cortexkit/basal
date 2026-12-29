@@ -47,6 +47,8 @@ struct Item {
     bound: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -54,6 +56,18 @@ struct Item {
 pub struct Status(Vec<Item>);
 
 impl Status {
+    /// Only signed grants have a record id. A connection or credential is
+    /// identified by the fresh install identity and the key on that request.
+    pub fn record_id(&self, key: &Key) -> Option<&str> {
+        if key.kind != Kind::Grant {
+            return None;
+        }
+        self.item(key)?
+            .record_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    }
+
     pub fn state(&self, key: &Key) -> State {
         // The vault removes consumed or expired requests. A missing pair is
         // no longer approvable, just like an explicit ended item.
