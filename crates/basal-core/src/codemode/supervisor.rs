@@ -3547,6 +3547,11 @@ fn input_error(error: &jsonschema::ValidationError<'_>, schema: &InputSchema) ->
 
     let path = diagnostic_text(&error.instance_path().to_string(), 32);
     match error.kind() {
+        ValidationErrorKind::AnyOf { .. } | ValidationErrorKind::OneOfNotValid { .. }
+            if path.is_empty() =>
+        {
+            json!({"path":path,"message":"no input form matches; check the fields for this operation"})
+        }
         ValidationErrorKind::Enum { options } => {
             let options = options.as_array().expect("enum options are an array");
             let mut allowed = Vec::new();
@@ -3612,6 +3617,9 @@ fn input_error(error: &jsonschema::ValidationError<'_>, schema: &InputSchema) ->
     }
 }
 
+#[path = "input_form.rs"]
+mod input_form;
+
 /// `input` is the parsed arguments, or why they could not be parsed.
 fn invalid_input(
     name: &str,
@@ -3619,16 +3627,31 @@ fn invalid_input(
     input: std::result::Result<&Value, &str>,
 ) -> Mapped {
     let tool = name;
-    let errors: Vec<Value> = match input {
-        Ok(input) => schema
-            .iter_errors(input)
-            .take(INPUT_ERRORS)
-            .map(|error| input_error(&error, schema))
-            .collect(),
-        Err(problem) => vec![json!({"path":"", "message":problem})],
+    let (form, errors): (_, Vec<Value>) = match input {
+        Ok(input) => {
+            let failures: Vec<_> = schema.iter_errors(input).take(INPUT_ERRORS).collect();
+            if let [failure] = failures.as_slice()
+                && let Some((selected, errors)) = input_form::select(schema, input, failure)
+            {
+                (Some(selected), errors)
+            } else {
+                (
+                    None,
+                    failures
+                        .iter()
+                        .map(|error| input_error(error, schema))
+                        .collect(),
+                )
+            }
+        }
+        Err(problem) => (None, vec![json!({"path":"", "message":problem})]),
     };
-    let properties = diagnostic_names(&schema.properties);
-    let required = diagnostic_names(&schema.required);
+    let (all_properties, all_required) = match &form {
+        Some(selected) => (&selected.properties, &selected.required),
+        None => (&schema.properties, &schema.required),
+    };
+    let properties = diagnostic_names(all_properties);
+    let required = diagnostic_names(all_required);
     let message = if let Err(problem) = input {
         format!("{tool}: {problem}")
     } else {
@@ -3648,22 +3671,31 @@ fn invalid_input(
         let mut names = properties
             .iter()
             .map(|property| {
-                if schema.required.contains(property) {
+                if all_required.contains(property) {
                     format!("{property} (required)")
                 } else {
                     property.clone()
                 }
             })
             .collect::<Vec<_>>();
-        if properties.len() < schema.properties.len() {
+        if properties.len() < all_properties.len() {
             names.push("…".into());
-        } else if names.is_empty() {
-            names.push("(no top-level properties declared)".into());
         }
-        format!(
-            "{tool}: invalid input: {errors}. {tool} takes: {}.",
-            names.join(", ")
-        )
+        let context = form
+            .as_ref()
+            .map(|f| format!("{}: ", f.selector))
+            .unwrap_or_default();
+        let mut message = format!("{tool}: invalid input: {context}{errors}.");
+        // A form can serve several actions. Its fields describe the schema,
+        // not a promise that every action uses each one.
+        if !names.is_empty() {
+            if form.is_some() {
+                message.push_str(&format!(" Form fields: {}.", names.join(", ")));
+            } else {
+                message.push_str(&format!(" {tool} takes: {}.", names.join(", ")));
+            }
+        }
+        message
     };
     let mut mapped = Mapped::rejected(
         Outcome::Refused,
