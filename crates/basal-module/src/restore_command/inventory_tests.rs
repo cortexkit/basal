@@ -9,7 +9,7 @@ use serde_json::json;
 use super::*;
 use crate::restore_command::run::check_step;
 use crate::restore_command::test_support::{
-    RUN_ID, RunFixture, run_call, seed_pending_revocation, sign_plan, snapshot,
+    RUN_ID, RunFixture, run_call, seed_pending_revocation, set_layout, sign_plan, snapshot,
 };
 
 #[path = "inventory/install_settings_tests.rs"]
@@ -33,39 +33,6 @@ fn seed_store(data: &Path) -> PathBuf {
     let path = data.join(STORE_FILE);
     drop(Store::open(&path, Durability::default()).unwrap());
     path
-}
-
-fn set_layout(writer: &Connection, version: i64) {
-    writer
-        .execute(
-            "DELETE FROM cortexkit_schema_version WHERE namespace = ?1 AND version > ?2",
-            (schema::NAMESPACE, version),
-        )
-        .unwrap();
-    if version < 79 {
-        writer
-            .execute_batch(
-                "DROP TABLE restored_programs;
-                 DROP TABLE local_install_ids;
-                 DROP TABLE restored_customs;
-                 DROP VIEW checked_catalog_installs;
-                 DROP INDEX catalog_installs_waiting;
-                 ALTER TABLE catalog_installs DROP COLUMN awaiting_local_check;",
-            )
-            .unwrap();
-    }
-    if version == 77 {
-        writer
-            .execute_batch("DROP TABLE cortexkit_schema_needed")
-            .unwrap();
-    } else {
-        writer
-            .execute(
-                "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = ?2",
-                (version, schema::NAMESPACE),
-            )
-            .unwrap();
-    }
 }
 
 fn flow(conn: &Connection, id: &str, owner: Option<&str>) {

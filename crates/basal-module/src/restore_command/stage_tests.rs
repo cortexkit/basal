@@ -10,7 +10,7 @@ use super::super::handoff::verify_handoff;
 use super::super::run::check_step;
 use super::super::test_support::{
     HandoffFixture, LEASE_CONTENTS, LEASE_SOURCE, RUN_ID, STORE_CONTENTS, STORE_READ_AT_MS,
-    STORE_SOURCE, storage_at,
+    STORE_SOURCE, set_layout, storage_at,
 };
 use super::*;
 
@@ -84,45 +84,17 @@ fn ledger(conn: &Connection) -> i64 {
     .unwrap()
 }
 
-fn roll_back_fixture(conn: &mut Connection, version: i64) {
+fn roll_back_fixture(conn: &Connection, version: i64) {
     assert_eq!(ledger(conn), 79);
-    let tx = conn.transaction().unwrap();
+    assert!(matches!(version, 77 | 78));
     assert_eq!(
-        tx.query_row("SELECT count(*) FROM restored_programs", [], |r| r
+        conn.query_row("SELECT count(*) FROM restored_programs", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
         0
     );
-    tx.execute("DROP TABLE restored_programs", []).unwrap();
-    tx.execute("DROP TABLE local_install_ids", []).unwrap();
-    tx.execute_batch(
-        "DROP TABLE restored_customs;
-         DROP VIEW checked_catalog_installs;
-         DROP INDEX catalog_installs_waiting;
-         ALTER TABLE catalog_installs DROP COLUMN awaiting_local_check;",
-    )
-    .unwrap();
-    assert_eq!(
-        tx.execute(
-            "DELETE FROM cortexkit_schema_version WHERE namespace=?1 AND version>?2",
-            rusqlite::params![schema::NAMESPACE, version],
-        )
-        .unwrap(),
-        (79 - version) as usize
-    );
-    if version == 77 {
-        tx.execute_batch("DROP TABLE cortexkit_schema_needed")
-            .unwrap();
-    } else {
-        assert_eq!(version, 78);
-        tx.execute(
-            "UPDATE cortexkit_schema_needed SET version=?1 WHERE namespace=?2",
-            rusqlite::params![version, schema::NAMESPACE],
-        )
-        .unwrap();
-    }
-    assert_eq!(ledger(&tx), version);
-    tx.commit().unwrap();
+    set_layout(conn, version);
+    assert_eq!(ledger(conn), version);
 }
 
 fn read_saved(path: &Path) -> Summary {
