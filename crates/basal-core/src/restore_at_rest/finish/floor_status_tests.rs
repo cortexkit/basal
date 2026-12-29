@@ -15,6 +15,9 @@ use crate::{
 const FLOW: &str = "paused";
 const PIN: u32 = 2;
 
+#[path = "resume_reservation_tests.rs"]
+mod resume_reservation;
+
 fn request(version: u32) -> InstallRequest {
     let mut manifest = json!({
         "id": FLOW, "version": version,

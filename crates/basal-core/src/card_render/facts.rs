@@ -203,7 +203,7 @@ pub(super) fn manifest_facts(
             Author::Operator => "You".into(),
             Author::Local => "unverified local caller".into(),
             Author::Scope { verified_name, .. } => format!("{verified_name} (verified)"),
-            Author::Moved { name, .. } => (*name).to_owned(),
+            Author::Moved { name, .. } | Author::Restored { name, .. } => (*name).to_owned(),
         };
         push(&mut facts, "Author", author);
         push(&mut facts, "Warnings", fact_text::warnings(flow.warnings));

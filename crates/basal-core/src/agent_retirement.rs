@@ -72,7 +72,7 @@ pub(crate) fn for_agent(conn: &Connection, agent: &str) -> Result<Option<String>
 }
 
 pub(crate) fn check_author(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     flow_id: &str,
     author: &str,
 ) -> std::result::Result<(), InstallError> {

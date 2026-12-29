@@ -93,6 +93,8 @@ pub(crate) mod moved_flows;
 mod phone_flows;
 #[cfg(test)]
 pub(crate) mod restore_request;
+#[cfg(test)]
+mod restored_resume_tests;
 
 #[derive(Default)]
 pub(crate) struct FlowListText {
@@ -2026,21 +2028,8 @@ impl InstallFiler {
                     self.rt.config().clock.now_ms(),
                 )
                 .unwrap_or_else(|e| json!({"error": e.to_string()}));
-            let mut fields = card::fields(&CardInput {
-                manifest,
-                script: &request.script,
-                manifest_text: &request.manifest,
-                author: &request.author,
-                installed,
-                catalog: self.catalog.as_ref(),
-                dry_run,
-            });
-            // The request format for prefrontal, which reads this record, takes
-            // only `scope` for an agent, so the agent's id is left out here.
-            fields["wire_author"] = author.wire();
-            if !policy_facts.is_empty() {
-                fields["policy_facts"] = json!(policy_facts);
-            }
+            let fields =
+                self.flow_card_fields(author, manifest, request, installed, policy_facts, dry_run);
             filing = self.begin_filing(kind, id, version, &provider, &fields, origin)?;
             if let Filing::Send(attempt) = &filing {
                 // The old card can have ended during the trial run.
@@ -2076,6 +2065,154 @@ impl InstallFiler {
                 self.prepare_flow_renewal(attempt, names)
                     .map_err(|failure| failure.error)?,
             );
+        }
+        Ok(filing)
+    }
+
+    fn flow_card_fields(
+        &self,
+        author: card_render::Author<'_>,
+        manifest: &Manifest,
+        request: &InstallRequest,
+        installed: &basal_core::Installed,
+        policy_facts: Vec<Value>,
+        dry_run: Value,
+    ) -> Value {
+        let mut fields = card::fields(&CardInput {
+            manifest,
+            script: &request.script,
+            manifest_text: &request.manifest,
+            author: &request.author,
+            installed,
+            catalog: self.catalog.as_ref(),
+            dry_run,
+        });
+        fields["wire_author"] = author.wire();
+        if !policy_facts.is_empty() {
+            fields["policy_facts"] = json!(policy_facts);
+        }
+        fields
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resume_restored(&self, flow: &str) -> Result<Option<Filing>, OpError> {
+        let Some(target) = self
+            .rt
+            .restored_resume_target(flow)
+            .map_err(|e| self.install_error(e))?
+        else {
+            return Ok(None);
+        };
+        let names = match self
+            .rt
+            .restored_resume_preflight(&target)
+            .map_err(|e| self.install_error(e))?
+        {
+            Filing::New => {
+                self.recipient_names(flow, target.version(), Some(&target.request().author))?
+            }
+            _ => AgentNames::default(),
+        };
+        let _serial = basal_proto::util::lock(&self.serial);
+        let filing = match self
+            .rt
+            .restored_resume_preflight(&target)
+            .map_err(|e| self.install_error(e))?
+        {
+            Filing::New => self.prepare_restored_resume(&target, &names)?,
+            other => other,
+        };
+        let Filing::Send(attempt) = &filing else {
+            return Ok(Some(filing));
+        };
+        self.send_install_attempt(attempt)?;
+        self.rt
+            .recover_install_filing(InstallKind::Flow, flow, target.version())
+            .map(Some)
+            .map_err(|e| self.install_error(e))
+    }
+
+    #[cfg(test)]
+    fn prepare_restored_resume(
+        &self,
+        target: &basal_core::restore_at_rest::RestoredResumeTarget,
+        names: &AgentNames,
+    ) -> Result<Filing, OpError> {
+        let validated = self
+            .rt
+            .validate_restored_resume(target)
+            .map_err(|e| self.install_error(e))?;
+        let request = target.request();
+        let manifest = validated.manifest();
+        let agent_name;
+        let author = match request.author.as_str() {
+            basal_core::decisions::OPERATOR_ACTOR => card_render::Author::Operator,
+            author if author.starts_with("local:") => card_render::Author::Local,
+            agent_id => {
+                agent_name = self.agent_name(agent_id)?;
+                card_render::Author::Restored {
+                    agent_id,
+                    name: &agent_name,
+                }
+            }
+        };
+        let (provider, mut catalog) = self.consent.install_catalog().map_err(consent_refusal)?;
+        card_render::add_dynamic_tools(&mut catalog, &request.manifest, self.catalog.as_ref());
+        let dry_run = self
+            .dry
+            .run_stored(&DryRunRequest {
+                script: request.script.clone(),
+                manifest: request.manifest.clone(),
+                author: request.author.clone(),
+                loop_override: request.loop_override,
+                mode: Mode::Capture,
+                trigger: DryTrigger::Schedule { window: None },
+                now_ms: self.rt.config().clock.now_ms(),
+            })
+            .unwrap_or_else(|e| json!({"error":e.to_string()}));
+        let fields = self.flow_card_fields(author, manifest, request, &validated.installed(), vec![json!({
+            "label":"Why you're asked",
+            "value":"This automation came from another computer. Approve it before it can run here."
+        })], dry_run);
+        let filing = self.begin_filing(
+            InstallKind::Flow,
+            target.flow_id(),
+            target.version(),
+            &provider,
+            &fields,
+            FilingOrigin::RestoredResume(&validated),
+        )?;
+        let Filing::Send(attempt) = &filing else {
+            return Ok(filing);
+        };
+        let stored = match self.card_versions(InstallKind::Flow, target.flow_id(), target.version())
+        {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.abandon_flow_preparation(attempt)?;
+                return Err(error);
+            }
+        };
+        if stored.manifest != request.manifest || stored.script != request.script {
+            self.abandon_flow_preparation(attempt)?;
+            return Ok(Filing::Idle);
+        }
+        let (params, statements) = match self
+            .prepare_flow_card_from_versions(author, manifest, attempt, &catalog, names, &stored)
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.abandon_flow_preparation(attempt)?;
+                return Err(error);
+            }
+        };
+        if !self
+            .rt
+            .store_install_request(attempt, &params, &statements)
+            .map_err(|e| self.core_error(e))?
+        {
+            self.abandon_flow_preparation(attempt)?;
+            return Ok(Filing::Idle);
         }
         Ok(filing)
     }
@@ -2260,8 +2397,20 @@ impl InstallFiler {
     ) -> Result<(Value, Vec<PreparedStatement>), OpError> {
         let card = &attempt.card;
         let stored = self.card_versions(attempt.kind, &card.flow_id, card.version)?;
+        self.prepare_flow_card_from_versions(author, manifest, attempt, catalog, names, &stored)
+    }
+
+    fn prepare_flow_card_from_versions(
+        &self,
+        author: card_render::Author<'_>,
+        manifest: &Manifest,
+        attempt: &FilingAttempt,
+        catalog: &[Value],
+        names: &AgentNames,
+        stored: &CardVersions,
+    ) -> Result<(Value, Vec<PreparedStatement>), OpError> {
         let mut statements = Vec::new();
-        self.prepare_statements(attempt, &stored, &mut statements)
+        self.prepare_statements(attempt, stored, &mut statements)
             .map_err(consent_refusal)?;
         let request = self.render_flow_card(
             &stored.render(attempt, catalog),
@@ -2526,6 +2675,19 @@ impl InstallFiler {
         if kind == InstallKind::CatalogCopy {
             return self.file_catalog_copy(id, version, card_id);
         }
+        if let Some(identity) = card_id.strip_prefix("resume:") {
+            let _serial = basal_proto::util::lock(&self.serial);
+            if let Filing::Send(attempt) = self
+                .rt
+                .recover_install_filing(kind, id, version)
+                .map_err(|e| self.filing_error(kind, e))?
+                && attempt.request.is_some()
+                && attempt.install_id == identity
+            {
+                self.send_install_attempt(&attempt)?;
+            }
+            return Ok(());
+        }
         // Only a renewal is rendered here, and the names it shows are read before
         // the lock is taken.
         let names = match self.rt.install_filing(kind, id, version) {
@@ -2538,7 +2700,7 @@ impl InstallFiler {
         match self.rt.install_filing(kind, id, version) {
             // Only the stored request goes out again. An install does the rest.
             Ok(Filing::Send(attempt)) if attempt.request.is_some() => {
-                self.send_filing(Filing::Send(attempt))?;
+                self.send_install_attempt(&attempt)?;
                 Ok(())
             }
             // An automation's card without a request is a reserved renewal.
@@ -2804,68 +2966,73 @@ impl InstallFiler {
     fn send_filing(&self, mut filing: Filing) -> Result<(Filing, bool), OpError> {
         let mut sent_here = false;
         if let Filing::Send(attempt) = &filing {
-            let kind = attempt.kind;
-            let id = &attempt.card.flow_id;
-            let version = attempt.card.version;
-            self.check_may_send(kind, id, version)?;
-            let request = self
-                .rt
-                .mark_install_sending(attempt)
-                .map_err(|e| self.core_error(e))?;
-            if let Some(request) = request {
-                let local_card = InstallCard {
-                    card_id: attempt.card.card_id.clone(),
-                    flow_id: id.into(),
-                    version,
-                    fields: serde_json::from_str(&attempt.card.card)
-                        .map_err(|error| self.core_error(CoreError::Corrupt(error.to_string())))?,
-                };
-                let sent = self
-                    .consent
-                    .file_install(&attempt.provider, &request, &local_card);
-                let ended = self
-                    .rt
-                    .finish_install_send(attempt, &sent)
-                    .map_err(|e| self.core_error(e))?;
-                if let Err(error) = sent {
-                    if ended && kind != InstallKind::CatalogCopy {
-                        self.rt
-                            .drain_secret_revocations()
-                            .map_err(|e| self.core_error(e))?;
-                    }
-                    if error.refusal_code() == Some(SECRET_CARD_UNSUPPORTED) {
-                        let message = match error {
-                            WireError::Refused { message, .. }
-                                if message == FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE =>
-                            {
-                                FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE
-                            }
-                            _ => SECRET_CARD_UNSUPPORTED_MESSAGE,
-                        };
-                        return Err(secret_card_unsupported(message));
-                    }
-                    return Err(
-                        if let Some(code) = error
-                            .refusal_code()
-                            .filter(|_| ended && kind == InstallKind::Flow)
-                        {
-                            OpError::new(
-                                "consent_refused",
-                                format!("Cingulate refused the install card: {code}"),
-                            )
-                        } else {
-                            consent_unavailable("Cingulate did not confirm the install card")
-                        },
-                    );
-                }
-                sent_here = true;
-            }
+            sent_here = self.send_install_attempt(attempt)?;
             filing = self
                 .rt
-                .install_filing(kind, id, version)
-                .map_err(|e| self.filing_error(kind, e))?;
+                .install_filing(attempt.kind, &attempt.card.flow_id, attempt.card.version)
+                .map_err(|e| self.filing_error(attempt.kind, e))?;
         }
         Ok((filing, sent_here))
+    }
+
+    fn send_install_attempt(&self, attempt: &FilingAttempt) -> Result<bool, OpError> {
+        let kind = attempt.kind;
+        let id = &attempt.card.flow_id;
+        let version = attempt.card.version;
+        self.check_may_send(kind, id, version)?;
+        let request = self
+            .rt
+            .mark_install_sending(attempt)
+            .map_err(|e| self.core_error(e))?;
+        if let Some(request) = request {
+            let local_card = InstallCard {
+                card_id: attempt.card.card_id.clone(),
+                flow_id: id.into(),
+                version,
+                fields: serde_json::from_str(&attempt.card.card)
+                    .map_err(|error| self.core_error(CoreError::Corrupt(error.to_string())))?,
+            };
+            let sent = self
+                .consent
+                .file_install(&attempt.provider, &request, &local_card);
+            let ended = self
+                .rt
+                .finish_install_send(attempt, &sent)
+                .map_err(|e| self.core_error(e))?;
+            if let Err(error) = sent {
+                if ended && kind != InstallKind::CatalogCopy {
+                    self.rt
+                        .drain_secret_revocations()
+                        .map_err(|e| self.core_error(e))?;
+                }
+                if error.refusal_code() == Some(SECRET_CARD_UNSUPPORTED) {
+                    let message = match error {
+                        WireError::Refused { message, .. }
+                            if message == FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE =>
+                        {
+                            FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE
+                        }
+                        _ => SECRET_CARD_UNSUPPORTED_MESSAGE,
+                    };
+                    return Err(secret_card_unsupported(message));
+                }
+                return Err(
+                    if let Some(code) = error
+                        .refusal_code()
+                        .filter(|_| ended && kind == InstallKind::Flow)
+                    {
+                        OpError::new(
+                            "consent_refused",
+                            format!("Cingulate refused the install card: {code}"),
+                        )
+                    } else {
+                        consent_unavailable("Cingulate did not confirm the install card")
+                    },
+                );
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn finish_filing(
@@ -4220,10 +4387,18 @@ mod catalog_status_tests {
 
     pub(super) fn fixture_with_config(name: &str, runtime: Config) -> (Module, std::path::PathBuf) {
         let dir = basal_testkit::harness::scratch(name);
+        (fixture_at(&dir, runtime, Arc::new(MockConsent::new())), dir)
+    }
+
+    pub(super) fn fixture_at(
+        dir: &std::path::Path,
+        runtime: Config,
+        consent: Arc<dyn basal_host::Consent>,
+    ) -> Module {
         let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
         pool.warm_spares = 0;
         let spawner = Arc::new(ProcessSpawner::new(&pool));
-        let module = Module::start(
+        Module::start(
             ModuleConfig {
                 store_path: dir.join("store.db"),
                 durability: Durability::throwaway(),
@@ -4236,13 +4411,12 @@ mod catalog_status_tests {
                 host: Arc::new(MockHost::new()),
                 transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
                 catalog: Arc::new(MockCatalog::standard()),
-                consent: Arc::new(MockConsent::new()),
+                consent,
                 hooks: Arc::new(NoHooks),
             },
             spawner,
         )
-        .unwrap();
-        (module, dir)
+        .unwrap()
     }
 
     #[test]

@@ -5,11 +5,32 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::{Result, cards};
 
+pub(crate) mod resume;
+
 pub(crate) fn pin(conn: &Connection, flow: &str) -> Result<Option<u32>> {
     Ok(conn
         .prepare_cached("SELECT version FROM restored_customs WHERE flow_id=?1")?
         .query_row([flow], |row| row.get(0))
         .optional()?)
+}
+
+/// Distinguish this store's open Resume from historical cards for the pin.
+pub(crate) fn is_linked(conn: &Connection, flow: &str, version: u32, id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM restored_customs w JOIN local_install_ids l USING(install_id)
+         WHERE w.flow_id=?1 AND w.version=?2 AND w.install_id=?3)",
+        rusqlite::params![flow, version, id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn end_link(tx: &Transaction<'_>, flow: &str, version: u32, id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE restored_customs SET install_id=NULL, revision=revision+1
+         WHERE flow_id=?1 AND version=?2 AND install_id=?3",
+        rusqlite::params![flow, version, id],
+    )?;
+    Ok(())
 }
 
 /// End only the attempt linked to this wait. Advance the revision even when
@@ -28,6 +49,7 @@ pub(crate) fn displace_attempt(tx: &Transaction<'_>, flow: &str, now: i64) -> Re
     {
         cards::enqueue_withdrawals(tx, InstallKind::Flow, "card_id=?1", [&card_id])?;
         cards::finish_attempt(tx, InstallKind::Flow, &card, "stale", None, now)?;
+        return Ok(());
     }
     tx.execute(
         "UPDATE restored_customs SET install_id=NULL,revision=revision+1 WHERE flow_id=?1",
