@@ -4,6 +4,247 @@ use crate::{
     run_records::Body, run_store_sql::ObligationState,
 };
 
+fn exact_request(f: &Fixture, flow: &str, version: u32) -> crate::InstallRequest {
+    f.rt.store()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT script,manifest,author FROM installs WHERE flow_id=?1 AND version=?2",
+                rusqlite::params![flow, version],
+                |r| {
+                    Ok(crate::InstallRequest {
+                        script: r.get(0)?,
+                        manifest: r.get(1)?,
+                        author: r.get(2)?,
+                        loop_override: false,
+                    })
+                },
+            )?)
+        })
+        .unwrap()
+}
+
+fn regrant_card(
+    f: &Fixture,
+    version: u32,
+) -> (
+    crate::cards::FilingAttempt,
+    basal_host::consent::InstallAnswer,
+) {
+    use crate::cards::{Filing, FilingOrigin};
+    use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
+    let Filing::Send(attempt) =
+        f.rt.begin_install_filing(
+            InstallKind::Flow,
+            "undo-flow",
+            version,
+            "approvals",
+            &json!({}),
+            FilingOrigin::LocalRequest { author: "operator" },
+        )
+        .unwrap()
+    else {
+        panic!("the exact request must require a fresh card");
+    };
+    let hash = crate::ids::hex(&attempt.card.code_hash);
+    assert!(f.rt.store_install_request(&attempt, &json!({
+        "dedup_key":format!("undo-flow/{}/{}", version, attempt.attempt),
+        "binding":{"flow_id":"undo-flow","version":version,"code_hash":hash,"attempt":attempt.attempt},
+        "require_presence":true,
+    }), &[]).unwrap());
+    let sent = f.rt.mark_install_sending(&attempt).unwrap().unwrap();
+    assert!(
+        !f.rt
+            .finish_install_send(&attempt, &Ok("regrant".into()))
+            .unwrap()
+    );
+    let answer = InstallAnswer {
+        kind: InstallKind::Flow,
+        elicitation_id: "regrant".into(),
+        dedup_key: sent["dedup_key"].as_str().map(str::to_owned),
+        subject: "undo-flow".into(),
+        version,
+        code_hash: hash,
+        binding: sent["binding"].clone(),
+        attempt: attempt.attempt,
+        choice: InstallChoice::Approved,
+        presence_verified: true,
+    };
+    (attempt, answer)
+}
+
+#[test]
+fn undo_denial_same_version_regrant_requires_exact_local_intake_and_a_fresh_card() {
+    use crate::cards::{Filing, FilingOrigin};
+    use basal_host::{DecisionPath, consent::InstallKind};
+    let f = Fixture::new(false);
+    flow_with_identity(&f, json!({}));
+    let old = f.admit("undo-flow", "old-before-undo");
+    f.rt.store()
+        .write(|tx| fixture_denial(tx, "undo-flow", "old-id", 1, false))
+        .unwrap();
+    let req = exact_request(&f, "undo-flow", 1);
+    let begin = || {
+        f.rt.begin_install_filing(
+            InstallKind::Flow,
+            "undo-flow",
+            1,
+            "approvals",
+            &json!({}),
+            FilingOrigin::LocalRequest { author: "operator" },
+        )
+    };
+    assert!(matches!(begin().unwrap(), Filing::Idle));
+    let mut altered = req.clone();
+    altered.script = "return 8;".into();
+    assert!(matches!(
+        f.rt.install(&altered),
+        Err(crate::InstallError::VersionExists { .. })
+    ));
+    let mut unowned = req.clone();
+    unowned.author = "agent_reader".into();
+    assert!(matches!(
+        f.rt.install_for_owner(&unowned),
+        Err(crate::InstallError::NotOwner { .. })
+    ));
+    assert_eq!(
+        f.rt.flow("undo-flow").unwrap().unwrap().approved_version,
+        Some(1)
+    );
+    let installed = f.rt.install_for_owner(&req).unwrap();
+    assert_eq!(
+        f.rt.flow("undo-flow").unwrap().unwrap().approved_version,
+        None
+    );
+    assert!(matches!(
+        f.rt.begin_install_filing(
+            InstallKind::Flow,
+            "undo-flow",
+            1,
+            "approvals",
+            &json!({}),
+            FilingOrigin::Basal
+        )
+        .unwrap(),
+        Filing::Idle
+    ));
+    let (fresh, answer) = regrant_card(&f, 1);
+    assert_ne!(fresh.install_id, "old-id");
+    assert!(matches!(
+        f.rt.admit_trigger("undo-flow", "during-regrant", JsonText::new("{}").unwrap())
+            .unwrap(),
+        Admission::NotApproved
+    ));
+    assert!(matches!(
+        f.rt.approve("undo-flow", 1, &installed.code_hash, "unbound"),
+        Err(crate::InstallError::StaleVersion { .. })
+    ));
+    assert!(
+        f.rt.answer_install_on(&DecisionPath::Consent("approvals".into()), &answer)
+            .unwrap()
+    );
+    let new = f.admit("undo-flow", "fresh-after-card");
+    let mut worker = ScriptedWorker::new(vec![op(0, "query", json!({})), finished()]);
+    assert!(matches!(
+        f.rt.activate(&old, &mut worker).unwrap(),
+        ActivationEnd::Revoked {
+            cause: RevokeCause::AlreadyRevoked,
+            ..
+        }
+    ));
+    assert!(f.host.sent.lock().unwrap().is_empty());
+    assert!(matches!(
+        f.rt.activate(&new, &mut worker).unwrap(),
+        ActivationEnd::Succeeded { .. }
+    ));
+    assert_eq!(f.host.sent.lock().unwrap()[0].run_id, new);
+    assert!(
+        f.rt.store()
+            .read(|c| Ok(crate::restore_at_rest::undo::denial::is_denied(
+                c, "old-id", 1
+            )?))
+            .unwrap()
+    );
+}
+
+#[test]
+fn undo_denial_regrant_preserves_the_version_floor_before_and_after_decline() {
+    use basal_host::{
+        DecisionPath,
+        consent::{InstallChoice, InstallKind},
+    };
+    let f = Fixture::new(false);
+    f.install("undo-flow", 3, json!({}));
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE installs SET install_id='old-id' WHERE flow_id='undo-flow'",
+                [],
+            )?;
+            fixture_denial(tx, "undo-flow", "old-id", 3, false)
+        })
+        .unwrap();
+    let exact = exact_request(&f, "undo-flow", 3);
+    f.rt.install(&exact).unwrap();
+    let mut older = exact.clone();
+    let mut manifest: Value = serde_json::from_str(&older.manifest).unwrap();
+    manifest["version"] = json!(2);
+    older.manifest = manifest.to_string();
+    let assert_stale = || {
+        assert!(matches!(
+            f.rt.install(&older),
+            Err(crate::InstallError::StaleVersion { approved: 3, .. })
+        ))
+    };
+    let (_, mut answer) = regrant_card(&f, 3);
+    assert_stale();
+    answer.choice = InstallChoice::Declined;
+    assert!(
+        f.rt.answer_install_on(&DecisionPath::Consent("approvals".into()), &answer)
+            .unwrap()
+    );
+    assert_stale();
+    assert!(matches!(
+        f.rt.install_filing(InstallKind::Flow, "undo-flow", 3)
+            .unwrap(),
+        crate::cards::Filing::Declined(_)
+    ));
+}
+
+#[test]
+fn undo_denial_regrant_cannot_reopen_after_a_newer_approval_is_revoked() {
+    use basal_host::{DecisionPath, consent::InstallKind};
+    let f = Fixture::new(false);
+    flow_with_identity(&f, json!({}));
+    f.rt.store()
+        .write(|tx| fixture_denial(tx, "undo-flow", "old-id", 1, false))
+        .unwrap();
+    let original = exact_request(&f, "undo-flow", 1);
+    f.rt.install(&original).unwrap();
+    let (_, late) = regrant_card(&f, 1);
+    f.install("undo-flow", 2, json!({}));
+    assert_eq!(
+        f.rt.flow("undo-flow").unwrap().unwrap().approved_version,
+        Some(2)
+    );
+    f.rt.store()
+        .write(|tx| crate::install::revoke(tx, "undo-flow", 2, "revoked", f.clock.now_ms()))
+        .unwrap();
+
+    let f = f.restart();
+    let _ =
+        f.rt.answer_install_on(&DecisionPath::Consent("approvals".into()), &late)
+            .unwrap();
+    f.rt.install(&original).unwrap();
+    assert!(matches!(
+        f.rt.install_filing(InstallKind::Flow, "undo-flow", 1),
+        Err(crate::InstallError::StaleVersion { approved: 1, .. })
+    ));
+    assert_eq!(
+        f.rt.flow("undo-flow").unwrap().unwrap().approved_version,
+        None
+    );
+}
+
 fn flow_with_identity(f: &Fixture, extra: Value) {
     f.install("undo-flow", 1, extra);
     f.rt.store()

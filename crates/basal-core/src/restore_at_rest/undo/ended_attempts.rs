@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::tracking;
+use super::{denial, tracking};
 use crate::{
     CoreError, Result,
     cards::{self, FilingAttempt},
@@ -67,12 +67,14 @@ fn retain_ordinary(
     version: Option<u32>,
     uninstall: bool,
 ) -> Result<Vec<String>> {
-    if tracking::binding(tx)?.is_none() {
+    let tracking = tracking::binding(tx)?.is_some();
+    if uninstall && !tracking {
         return Ok(Vec::new());
     }
     retain(
         tx,
-        "SELECT c.provider,c.request_id,c.dedup_key,c.attempt,c.flow_id,c.version,c.install_id,
+        concat!(
+            "SELECT c.provider,c.request_id,c.dedup_key,c.attempt,c.flow_id,c.version,c.install_id,
                 c.code_hash,c.binding,i.manifest,c.card_id,c.disposition,
                 json_type(c.request,'$.require_presence') IS 'true'
          FROM install_cards c JOIN installs i USING(flow_id,version)
@@ -81,9 +83,13 @@ fn retain_ordinary(
            AND c.state='pending' AND c.provider IS NOT NULL
            AND c.dedup_key IS NOT NULL AND c.binding IS NOT NULL AND c.attempt IS NOT NULL
            AND (c.sending=1 OR c.send_result IN ('filed','unknown'))
+           AND (?4 OR ",
+            denial::denied!("c.install_id", "c.version"),
+            ")
            AND (NOT ?3 OR NOT EXISTS(SELECT 1 FROM restored_customs w
-                                    WHERE w.flow_id=c.flow_id AND w.version=c.version))",
-        params![flow, version, uninstall],
+                                     WHERE w.flow_id=c.flow_id AND w.version=c.version))"
+        ),
+        params![flow, version, uninstall, tracking],
         false,
     )
 }
@@ -200,9 +206,10 @@ struct Ended {
 }
 
 fn matched(conn: &Connection, provider: &str, answer: &InstallAnswer) -> Result<Option<Ended>> {
-    if answer.kind == InstallKind::Package || tracking::binding(conn)?.is_none() {
+    if answer.kind == InstallKind::Package {
         return Ok(None);
     }
+    let tracking = tracking::binding(conn)?.is_some();
     const FIELDS: &str = "dedup_key,install_id,catalog,binding_digest,request_id,consumed";
     let mut statement = conn.prepare_cached(&format!(
         "SELECT {FIELDS} FROM undo_ended_attempts WHERE provider=?1 AND request_id=?2
@@ -230,6 +237,12 @@ fn matched(conn: &Connection, provider: &str, answer: &InstallAnswer) -> Result<
             catalog: row.get(2)?,
         };
         if answer.kind == InstallKind::CatalogCopy && !identity.catalog {
+            continue;
+        }
+        if !tracking
+            && (identity.catalog
+                || !denial::is_denied(conn, &identity.install_id, identity.version)?)
+        {
             continue;
         }
         let digest: [u8; 32] = row.get(3)?;
@@ -265,17 +278,17 @@ pub(crate) fn matches(conn: &Connection, provider: &str, answer: &InstallAnswer)
 }
 
 pub(crate) fn may_need_cleanup(conn: &Connection, provider: &str, id: &str) -> Result<bool> {
-    if tracking::binding(conn)?.is_none() {
-        return Ok(false);
-    }
+    let tracking = tracking::binding(conn)?.is_some();
     // Settled notices contain only a request id. An unconfirmed send may have
     // received any id, so wake the provider and check the fetched answer instead.
-    Ok(conn.prepare_cached(
+    Ok(conn.prepare_cached(concat!(
         "SELECT EXISTS(SELECT 1 FROM undo_ended_attempts e JOIN local_install_ids l USING(install_id)
-                       WHERE e.provider=?1 AND e.request_id=?2 AND e.consumed=0)
+                       WHERE e.provider=?1 AND e.request_id=?2 AND e.consumed=0 AND
+                        (?3 OR (e.catalog=0 AND ", denial::denied!("e.install_id", "e.version"), ")))
              OR EXISTS(SELECT 1 FROM undo_ended_attempts e JOIN local_install_ids l USING(install_id)
-                       WHERE e.provider=?1 AND e.request_id IS NULL AND e.consumed=0)"
-    )?.query_row(params![provider, id], |r| r.get(0))?)
+                        WHERE e.provider=?1 AND e.request_id IS NULL AND e.consumed=0 AND
+                         (?3 OR (e.catalog=0 AND ", denial::denied!("e.install_id", "e.version"), ")))"
+    ))?.query_row(params![provider, id, tracking], |r| r.get(0))?)
 }
 
 /// A matched answer is handled here even on a repeat, so it cannot fall
@@ -335,7 +348,11 @@ pub(crate) fn answer(
 }
 
 pub(crate) fn note_receipt(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str) -> Result<()> {
-    if attempt.kind == InstallKind::Package || tracking::binding(tx)?.is_none() {
+    if attempt.kind == InstallKind::Package
+        || (tracking::binding(tx)?.is_none()
+            && (attempt.kind != InstallKind::Flow
+                || !denial::is_denied(tx, &attempt.install_id, attempt.card.version)?))
+    {
         return Ok(());
     }
     let mut statement = tx.prepare_cached(

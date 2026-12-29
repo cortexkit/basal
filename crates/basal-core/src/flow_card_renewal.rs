@@ -52,6 +52,7 @@ const WANTED: &str = "(i.state='validated' AND i.revoked_at IS NULL AND i.code_h
      AND (NOT EXISTS (SELECT 1 FROM installs n WHERE n.flow_id=c.flow_id AND n.version>c.version)
           OR EXISTS (SELECT 1 FROM agent_move_pending p WHERE p.flow_id=c.flow_id AND p.version=c.version))
      AND NOT EXISTS (SELECT 1 FROM restored_customs w WHERE w.flow_id=c.flow_id AND w.version=c.version)
+     AND NOT EXISTS (SELECT 1 FROM undo_regrant_guards g WHERE g.flow_id=c.flow_id AND g.version=c.version)
      AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=i.author))";
 
 fn exists(conn: &Connection, condition: &str, flow: &str, version: u32) -> Result<bool> {
@@ -96,6 +97,9 @@ fn needs_statements(conn: &Connection, flow: &str, version: u32) -> Result<bool>
 /// restored automation. Returns true if the version still has no decision and
 /// is still wanted, but Basal files no other card for it.
 pub(crate) fn lapse(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<bool> {
+    if cards::retire_denied_card(tx, card, now)? {
+        return Ok(false);
+    }
     let resume = is_restored_resume(tx, card)?;
     cards::finish_attempt(tx, InstallKind::Flow, card, "expired", None, now)?;
     if resume {
@@ -131,6 +135,9 @@ pub(crate) fn lapse_forgotten(
     let Some(card) = cards::load(tx, &id)? else {
         return Ok(false);
     };
+    if cards::retire_denied_card(tx, &card, now)? {
+        return Ok(true);
+    }
     // The person has approved a card that waits for its keys, and the vault
     // decides how that ends.
     if card.waiting_on_keys()
@@ -145,6 +152,9 @@ pub(crate) fn lapse_forgotten(
 /// End an open attempt that can no longer be approved, revoke what the vault may
 /// have prepared for it, and reserve the next one while the version is wanted.
 pub(crate) fn replace(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
+    if cards::retire_denied_card(tx, card, now)? {
+        return Ok(());
+    }
     if is_restored_resume(tx, card)? {
         cards::enqueue_withdrawals(tx, InstallKind::Flow, "card_id=?1", [&card.card_id])?;
         return cards::finish_attempt(tx, InstallKind::Flow, card, "expired", None, now);
@@ -174,7 +184,7 @@ fn renew(tx: &Transaction<'_>, flow: &str, version: u32, now: i64) -> Result<()>
         )?;
         return Ok(());
     }
-    let install_id = cards::mint_install_id(tx)?;
+    let install_id = cards::mint_proven_install_id(tx)?;
     tx.execute(
         "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
         params![flow, version, install_id],
@@ -362,7 +372,8 @@ impl Runtime {
     ) -> Result<Option<FilingAttempt>> {
         let now = self.config().clock.now_ms();
         let claimed = self.store().write(|tx| {
-            Ok(cards::current_attempt(tx, attempt)?
+            Ok(!cards::retire_denied_send(tx, attempt, now)?
+                && cards::current_attempt(tx, attempt)?
                 && tx.execute(
                     "UPDATE install_cards SET provider=?3,checked_at=?4
                      WHERE flow_id=?1 AND version=?2 AND retry_at IS NOT NULL
@@ -435,6 +446,9 @@ impl Runtime {
 /// Otherwise something else ended it, maybe before the vault had prepared the
 /// statements, so revoke them now.
 fn give_up(tx: &Transaction<'_>, attempt: &FilingAttempt, now: i64) -> Result<()> {
+    if cards::retire_denied_send(tx, attempt, now)? {
+        return Ok(());
+    }
     if cards::current_card_attempt(tx, attempt)? {
         return replace(tx, &attempt.card, now);
     }

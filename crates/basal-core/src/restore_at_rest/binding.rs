@@ -62,7 +62,7 @@ impl LocalInitialization {
 pub(super) fn check_pristine(conn: &Connection) -> Result<()> {
     let (copied, other) = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM restored_programs),
-                EXISTS (SELECT 1 FROM local_install_ids) OR
+                EXISTS (SELECT 1 FROM local_install_ids WHERE origin='restored') OR
                 EXISTS (SELECT 1 FROM restored_customs) OR
                 EXISTS (SELECT 1 FROM meta WHERE key=?1)",
         [super::catalog::KEY],

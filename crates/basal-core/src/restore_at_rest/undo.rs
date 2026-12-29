@@ -5,6 +5,7 @@ pub(crate) mod denial;
 mod encoding;
 pub(crate) mod ended_attempts;
 mod permissions;
+pub(crate) mod regrant;
 mod timing;
 mod transaction;
 pub(in crate::restore_at_rest) mod use_mark;

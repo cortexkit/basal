@@ -1305,11 +1305,12 @@ fn check_install(
     Ok(())
 }
 
-fn version_floor(conn: &Connection, flow_id: &str) -> Result<Option<u32>> {
+pub(crate) fn version_floor(conn: &Connection, flow_id: &str) -> Result<Option<u32>> {
     Ok(conn
         .prepare_cached(
-            "SELECT COALESCE(w.version,f.approved_version)
-             FROM flows f LEFT JOIN restored_customs w USING(flow_id) WHERE f.flow_id=?1",
+            "SELECT COALESCE(w.version, NULLIF(MAX(COALESCE(f.approved_version,0),COALESCE(g.version,0)),0))
+             FROM flows f LEFT JOIN restored_customs w USING(flow_id)
+             LEFT JOIN undo_regrant_guards g USING(flow_id) WHERE f.flow_id=?1",
         )?
         .query_row([flow_id], |r| r.get(0))
         .optional()?
@@ -1424,7 +1425,7 @@ pub fn record(
             request.author,
             i64::from(request.loop_override),
             now_ms,
-            crate::cards::mint_install_id(tx)?,
+            crate::cards::mint_proven_install_id(tx)?,
         ],
     )?;
     crate::classify_cost::record_install(tx, &flow_id, version, &tool_policies)?;
@@ -1570,7 +1571,7 @@ pub(crate) fn approve_with_resolved_agents(
         (flow_id, version, code_hash),
         provenance,
         proof,
-        (now_ms, None),
+        (now_ms, ApprovalPath::Ordinary),
         schedule,
         resolved_agents,
     )
@@ -1591,9 +1592,39 @@ pub(crate) fn approve_resuming(
         version,
         provenance,
         ApprovalProof::Card,
-        (now_ms, Some(start_ms)),
+        (now_ms, ApprovalPath::Restored(start_ms)),
         schedule,
         &crate::grant_loss::ResolvedAgents::new(),
+    )
+}
+
+enum ApprovalPath<'a> {
+    Ordinary,
+    Restored(i64),
+    BoundAnswer(&'a str),
+}
+
+/// Only the provider answer path may settle the exact card pinned by a regrant.
+pub(crate) fn approve_bound_answer(
+    tx: &Transaction<'_>,
+    card: &crate::cards::CardRecord,
+    provenance: (&str, ApprovalProvenance<'_>),
+    now_ms: i64,
+    schedule: &SchedulerConfig,
+    resolved_agents: &crate::grant_loss::ResolvedAgents,
+) -> std::result::Result<Option<Approval>, InstallError> {
+    let install_id = card
+        .install_id
+        .as_deref()
+        .ok_or_else(|| CoreError::Corrupt("bound install answer has no install id".into()))?;
+    approve_version(
+        tx,
+        (&card.flow_id, card.version, &card.code_hash),
+        provenance,
+        ApprovalProof::Card,
+        (now_ms, ApprovalPath::BoundAnswer(install_id)),
+        schedule,
+        resolved_agents,
     )
 }
 
@@ -1602,7 +1633,7 @@ fn approve_version(
     (flow_id, version, code_hash): (&str, u32, &[u8; 32]),
     provenance: (&str, ApprovalProvenance<'_>),
     proof: ApprovalProof,
-    (now_ms, restored_start): (i64, Option<i64>),
+    (now_ms, path): (i64, ApprovalPath<'_>),
     schedule: &SchedulerConfig,
     resolved_agents: &crate::grant_loss::ResolvedAgents,
 ) -> std::result::Result<Option<Approval>, InstallError> {
@@ -1628,7 +1659,8 @@ fn approve_version(
         });
     }
     crate::agent_retirement::check_author(tx, flow_id, &author)?;
-    if revoked_at.is_some() {
+    use crate::restore_at_rest::undo::regrant;
+    if revoked_at.is_some() || regrant::install_is_denied(tx, flow_id, version)? {
         return Err(InstallError::Revoked {
             flow_id: flow_id.to_owned(),
             version,
@@ -1642,7 +1674,13 @@ fn approve_version(
         return Ok(has_schedule.then_some(Approval::Unchanged));
     }
     let approved = version_floor(tx, flow_id)?;
-    if state == "superseded" || approved.is_some_and(|a| a >= version) {
+    let exact_regrant = match path {
+        ApprovalPath::BoundAnswer(id) if approved == Some(version) => {
+            regrant::permits_filing(tx, flow_id, version, code_hash, Some(id))?
+        }
+        _ => false,
+    };
+    if state == "superseded" || (approved.is_some_and(|a| a >= version) && !exact_regrant) {
         return Err(InstallError::StaleVersion {
             flow_id: flow_id.to_owned(),
             version,
@@ -1689,6 +1727,7 @@ fn approve_version(
     }
     supersede_older_pending_cards(tx, flow_id, version, now_ms)?;
     crate::secret_revocation::retire_approved(tx, flow_id, now_ms)?;
+    regrant::finish(tx, flow_id, version)?;
     tx.execute(
         "UPDATE installs SET state = 'superseded' WHERE flow_id = ?1 AND state = 'approved'",
         [flow_id],
@@ -1706,7 +1745,7 @@ fn approve_version(
         })?;
     write_flow_approval(tx, flow_id, version, &author, now_ms)?;
     crate::attribution::flow_approved(tx, flow_id, old_owner.as_deref() != Some(&author), now_ms)?;
-    let approval = if let Some(start_ms) = restored_start {
+    let approval = if let ApprovalPath::Restored(start_ms) = path {
         schedule::table::remove(tx, flow_id)?;
         if !enable(tx, flow_id, now_ms)? {
             return Err(CoreError::Corrupt(
@@ -1989,7 +2028,10 @@ pub(crate) fn record_version_change(
         Some(id) => id,
         None => {
             // A legacy flow or parent may not have been assigned an identity yet.
-            let id = crate::cards::mint_install_id(tx)?;
+            let id = match source {
+                VersionSource::Install => crate::cards::mint_proven_install_id(tx)?,
+                _ => crate::cards::mint_install_id(tx)?,
+            };
             tx.execute(assign, params![flow, version, id])?;
             id
         }
@@ -2645,6 +2687,31 @@ impl Runtime {
                     Some(policy) => policy.decide(tx, &manifest, &request.author, false)?.facts,
                     None => Vec::new(),
                 };
+                if local_request {
+                    if crate::restore_at_rest::undo::regrant::open(
+                        tx,
+                        &manifest.id,
+                        manifest.version,
+                        &code_hash,
+                        &request.author,
+                        now,
+                    )? {
+                        mark_replacement_used(tx)?;
+                        let owner = crate::agent_move::restored_use::flow_owner(tx, &manifest.id)?;
+                        crate::agent_move::restored_use::mark_owners_in_tx(
+                            tx,
+                            owner.as_deref(),
+                            Some(&request.author),
+                        )?;
+                    } else {
+                        crate::cards::retire_denied_flow_card(
+                            tx,
+                            &manifest.id,
+                            manifest.version,
+                            now,
+                        )?;
+                    }
+                }
                 return Ok((
                     Installed {
                         flow_id: manifest.id.clone(),

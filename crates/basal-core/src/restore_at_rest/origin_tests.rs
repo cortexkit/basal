@@ -127,6 +127,50 @@ fn a_copied_revoke_is_never_delivered_on_restart_after_release() {
 }
 
 #[test]
+fn pristine_install_proofs_allow_reopen_and_are_discarded_on_preparation() {
+    let mut f = Fixture::new("pristine-install-origin");
+    let first = f
+        .store()
+        .write(crate::cards::mint_proven_install_id)
+        .unwrap();
+    drop(f.take_reopened());
+    let store = super::programs_tests::open(f.root()).unwrap();
+    let second = store.write(crate::cards::mint_proven_install_id).unwrap();
+    assert_ne!(first, second);
+    let local = proofs(&store);
+    assert!(local.contains(&first));
+    assert!(local.contains(&second));
+    store
+        .read(|conn| {
+            assert!(!super::is_restored(conn)?);
+            let detail: String = conn.query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM local_install_ids WHERE origin='restored'",
+                [],
+                |r| r.get(3),
+            )?;
+            assert!(detail.starts_with("SEARCH local_install_ids"), "{detail}");
+            assert!(detail.contains("local_install_ids_restored"), "{detail}");
+            Ok(())
+        })
+        .unwrap();
+
+    prepare(&store, INPUTS).unwrap();
+    assert!(proofs(&store).is_empty());
+    let restored = store.write(crate::cards::mint_proven_install_id).unwrap();
+    store
+        .read(|conn| {
+            let origin: String = conn.query_row(
+                "SELECT origin FROM local_install_ids WHERE install_id=?1",
+                [&restored],
+                |r| r.get(0),
+            )?;
+            assert_eq!(origin, "restored");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn only_a_new_committed_preparation_resets_install_origin_proofs() {
     let f = Fixture::new("prepare-install-origin");
     let store = f.store();

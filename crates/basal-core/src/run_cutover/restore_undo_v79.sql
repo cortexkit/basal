@@ -172,3 +172,7 @@ BEGIN SELECT RAISE(ABORT, 'undo regrant guard is immutable'); END;
 ALTER TABLE schedules ADD COLUMN generation INTEGER NOT NULL DEFAULT 1 CHECK (typeof(generation) = 'integer' AND generation > 0);
 
 ALTER TABLE schedule_fires ADD COLUMN generation INTEGER CHECK (generation IS NULL OR (typeof(generation) = 'integer' AND generation > 0));
+
+ALTER TABLE local_install_ids ADD COLUMN origin TEXT NOT NULL DEFAULT 'restored' CHECK (origin IN ('restored', 'pristine'));
+
+CREATE INDEX local_install_ids_restored ON local_install_ids(origin) WHERE origin='restored';
