@@ -1,5 +1,6 @@
 use super::*;
 use crate::cards::{FilingAttempt, FilingOrigin};
+use crate::restore_at_rest::home_wait::refresh::tests::confirm_only_owner;
 use crate::restore_at_rest::origin_tests::{proofs, revokes};
 use crate::restore_at_rest::{FinishDecision, FinishOutcome, finish};
 use crate::secret_revocation;
@@ -106,6 +107,24 @@ fn card(store: &Store, kind: InstallKind, id: &str, version: u32) -> Option<Row>
         .find(|row| row[key] == text(id) && row["version"] == SqlValue::Integer(version.into()))
 }
 
+fn confirm_before_filing(rt: &Runtime, flow: &str) {
+    let before = dump_entire_store(rt.store());
+    assert!(matches!(
+        rt.begin_install_filing(
+            InstallKind::Flow,
+            flow,
+            VERSION,
+            PROVIDER,
+            &json!({}),
+            FilingOrigin::Basal,
+        )
+        .unwrap(),
+        Filing::Idle
+    ));
+    assert_unchanged(&before, &dump_entire_store(rt.store()), &[]);
+    confirm_only_owner(rt, AGENT);
+}
+
 fn begin(rt: &Runtime, kind: InstallKind, id: &str) -> FilingAttempt {
     let Filing::Send(attempt) = rt
         .begin_install_filing(kind, id, VERSION, PROVIDER, &json!({}), FilingOrigin::Basal)
@@ -173,6 +192,7 @@ fn new_filing_rotates_retained_ids_without_changing_approval_history() {
     }
     let prior_flows = snapshot(store, "flows");
 
+    confirm_before_filing(&rt, "flow-no-card");
     let mut minted = Vec::new();
     for ((kind, id, copied), mut prior_target) in CASES.into_iter().zip(original_targets) {
         assert_eq!(prior_target["install_id"], text(copied));
@@ -290,7 +310,15 @@ fn recording_a_card_keeps_a_copied_target_and_mints_only_a_missing_id() {
         })
         .unwrap();
     restore(&mut f);
-    let store = open(&f);
+    let rt = runtime(&f, Arc::new(MockHost::new()));
+    let store = rt.store();
+    assert!(matches!(
+        store.write(|tx| cards::record(tx, id, VERSION, &[0; 32], AGENT, "{}", NOW)),
+        Err(crate::CoreError::RestoreHomePending)
+    ));
+    assert!(card(store, kind, id, VERSION).is_none());
+    assert!(proofs(store).is_empty());
+    confirm_only_owner(&rt, AGENT);
     let record = |id| {
         store
             .write(|tx| cards::record(tx, id, VERSION, &[0; 32], AGENT, "{}", NOW))
@@ -298,22 +326,19 @@ fn recording_a_card_keeps_a_copied_target_and_mints_only_a_missing_id() {
     };
     let recorded = record(id);
     assert_eq!(recorded.install_id.as_deref(), Some(copied));
-    assert_eq!(
-        target(&store, kind, id, VERSION)["install_id"],
-        text(copied)
-    );
-    assert!(proofs(&store).is_empty());
+    assert_eq!(target(store, kind, id, VERSION)["install_id"], text(copied));
+    assert!(proofs(store).is_empty());
 
     let minted = record("flow-no-id").install_id.unwrap();
     assert_eq!(
-        target(&store, kind, "flow-no-id", VERSION)["install_id"],
+        target(store, kind, "flow-no-id", VERSION)["install_id"],
         text(&minted)
     );
     assert_eq!(
         record("flow-no-id").install_id.as_deref(),
         Some(minted.as_str())
     );
-    assert_eq!(proofs(&store), [minted]);
+    assert_eq!(proofs(store), [minted]);
 }
 
 fn fork(f: &Fixture, store: &Store, dir: &str) -> PathBuf {
@@ -424,6 +449,7 @@ fn release_mints_a_cleanup_id_that_survives_restart_but_not_another_restore() {
         card(store, kind, flow, VERSION).unwrap()["install_id"],
         text("old-flow-filed")
     );
+    confirm_before_filing(&rt, flow);
     assert_eq!(begin(&rt, kind, flow).install_id, release_id);
     assert_eq!(proofs(store), [release_id.as_str()]);
     assert_eq!(target(store, kind, flow, 1)["install_id"], text(historical));

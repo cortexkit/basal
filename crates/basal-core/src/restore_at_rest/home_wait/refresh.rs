@@ -11,7 +11,7 @@ use crate::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(in crate::restore_at_rest) mod tests;
 
 const PAGE_LIMIT: u8 = 64;
 const PAGE_SQL: &str = "SELECT m.key,m.value,

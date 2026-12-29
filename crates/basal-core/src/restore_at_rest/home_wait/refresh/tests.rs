@@ -166,6 +166,12 @@ fn run_page(rt: &Runtime, homes: &dyn Transport, cleared: usize, remaining: bool
     );
 }
 
+pub(in crate::restore_at_rest) fn confirm_only_owner(rt: &Runtime, owner: &str) {
+    let owners = [owner];
+    let homes = answering(&owners, json!({"agents":[claim(owner, 1)]}));
+    run_page(rt, &homes, 1, false);
+}
+
 #[test]
 fn restored_home_wait_retires_copied_yes_and_allows_only_a_fresh_card() {
     use basal_host::{DecisionAnswer, DecisionContext, DecisionKind, DecisionPath, DisabledReason};
