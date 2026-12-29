@@ -6,6 +6,7 @@ use crate::install::ApprovalProvenance;
 use crate::restore_at_rest::{
     RestoredResumeTarget,
     customs::{self, resume},
+    undo::ended_attempts,
 };
 use crate::{CoreError, Result};
 use rusqlite::params;
@@ -18,7 +19,12 @@ impl Runtime {
         phase: AnswerPhase<'_>,
         observed: &RestoredResumeTarget,
     ) -> Result<bool> {
+        let now = self.config().clock.now_ms();
         let (changed, approved) = self.store().write(|tx| {
+            let (ended, queued) = ended_attempts::answer(tx, provider, answer, phase, now)?;
+            if ended {
+                return Ok((queued, false));
+            }
             let Some(card) = matched_card(tx, provider, answer)? else {
                 return Ok((false, false));
             };
@@ -36,7 +42,6 @@ impl Runtime {
             else {
                 return Ok((false, false));
             };
-            let now = self.config().clock.now_ms();
             let finish =
                 |state, error| finish_attempt(tx, InstallKind::Flow, &card, state, error, now);
             if !equal_binding(&binding, &card, answer)? {
@@ -56,6 +61,7 @@ impl Runtime {
             };
             if &current != before_poll || !resume::may_settle(tx, &current)? {
                 customs::displace_attempt(tx, &card.flow_id, now)?;
+                ended_attempts::answer(tx, provider, answer, phase, now)?;
                 return Ok((true, false));
             }
             if answer.choice != InstallChoice::Approved {

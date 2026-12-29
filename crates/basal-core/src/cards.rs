@@ -19,6 +19,8 @@ use crate::secret_install_wait::{self, AnswerPhase};
 
 mod restored_resume;
 
+use crate::restore_at_rest::undo::ended_attempts;
+
 /// Where a card stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardState {
@@ -319,6 +321,9 @@ pub fn decide(
             Err(e) => return Err(e),
         },
     };
+    if matches!(state, CardState::Rejected | CardState::Stale) {
+        ended_attempts::retain_flow(tx, &card.flow_id, Some(card.version))?;
+    }
     if state == CardState::Stale {
         enqueue_withdrawals(
             tx,
@@ -1131,6 +1136,9 @@ fn reserve_install_attempt(
 ) -> Result<FilingAttempt> {
     let (table, key) = table(kind);
     let old = card_for(tx, kind, id, version)?;
+    if kind == InstallKind::Flow && old.is_some() {
+        ended_attempts::retain_flow(tx, id, Some(version))?;
+    }
     let mut stored =
         version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
     if !resume
@@ -1398,6 +1406,7 @@ impl Runtime {
 /// or moving, stays open and keeps the id, so that it isn't sent again. An
 /// attempt that got its answer meanwhile keeps that answer and its id.
 fn note_late_receipt(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str) -> Result<()> {
+    ended_attempts::note_receipt(tx, attempt, id)?;
     let (table, key) = table(attempt.kind);
     let exact = format!("{key}=?1 AND version=?2 AND attempt=?3 AND install_id=?4");
     let card = &attempt.card;
@@ -1491,7 +1500,9 @@ pub(crate) fn current_card_attempt(conn: &Connection, attempt: &FilingAttempt) -
     let restored = if attempt.kind == InstallKind::Flow {
         "AND NOT EXISTS(SELECT 1 FROM restored_customs w WHERE w.flow_id=c.flow_id AND w.version=c.version
             AND (w.install_id IS NOT c.install_id OR w.code_hash IS NOT c.code_hash
-                 OR NOT EXISTS(SELECT 1 FROM local_install_ids l WHERE l.install_id=c.install_id)))"
+                 OR NOT EXISTS(SELECT 1 FROM local_install_ids l WHERE l.install_id=c.install_id)))
+         AND NOT EXISTS(SELECT 1 FROM undo_ended_attempts e WHERE e.provider=c.provider
+             AND e.dedup_key=c.dedup_key AND e.attempt=c.attempt AND e.install_id=c.install_id)"
     } else {
         ""
     };
@@ -1514,6 +1525,9 @@ pub(crate) fn finish_attempt(
 ) -> Result<()> {
     if kind == InstallKind::CatalogCopy {
         return crate::catalog_copy_cards::finish(tx, card, state, answer_error, now);
+    }
+    if kind == InstallKind::Flow {
+        ended_attempts::retain_flow(tx, &card.flow_id, Some(card.version))?;
     }
     if state == "withdrawn" {
         enqueue_withdrawals(tx, kind, "card_id=?1 AND state='pending'", [&card.card_id])?;
@@ -1789,6 +1803,10 @@ impl Runtime {
         phase: AnswerPhase<'_>,
     ) -> Result<bool> {
         let basal_host::DecisionPath::Consent(provider) = path;
+        let now = self.config().clock.now_ms();
+        if self.handle_ended_install_answer(provider, answer, phase, now)? {
+            return Ok(true);
+        }
         // Standalone flows and catalog copies both use flow_install. Resolve
         // the retained catalog attempt before trying the standalone table.
         if matches!(answer.kind, InstallKind::Flow | InstallKind::CatalogCopy) {
@@ -1798,7 +1816,6 @@ impl Runtime {
             }
         }
         let (table, key) = table(answer.kind);
-        let now = self.config().clock.now_ms();
         let initial = self.store().read(|conn| {
             let Some(card) = matched_card(conn, provider, answer)? else {
                 return Ok(None);
@@ -1811,7 +1828,7 @@ impl Runtime {
             Ok(Some((card, target)))
         })?;
         let Some((initial, restored)) = initial else {
-            return Ok(false);
+            return self.handle_ended_install_answer(provider, answer, phase, now);
         };
         if !phase.applies_to(&initial) {
             return Ok(true);
@@ -1862,6 +1879,8 @@ impl Runtime {
             .then(|| self.card_teller(&initial))
             .flatten();
         let (matched, changed, approved) = self.store().write(|tx| {
+            let (ended, queued) = ended_attempts::answer(tx, provider, answer, phase, now)?;
+            if ended { return Ok((true, queued, false)); }
             let tell = |card: &CardRecord, outcome| match &teller {
                 Some(teller) => teller.tell(tx, card, outcome, now),
                 None => Ok(()),
@@ -1934,7 +1953,14 @@ impl Runtime {
             match answer.kind {
                 InstallKind::Flow => match install::approve_with_resolved_agents(tx, &card.flow_id, card.version, &card.code_hash, provenance, install::ApprovalProof::Card, now, &self.config().schedule, &resolved) {
                     Ok(_) => {}
-                    Err(InstallError::StaleVersion { .. } | InstallError::Revoked { .. }) => return Ok((true, false, false)),
+                    Err(InstallError::StaleVersion { .. } | InstallError::Revoked { .. }) => {
+                        ended_attempts::retain_flow(tx, &card.flow_id, Some(card.version))?;
+                        let (ended, _) = ended_attempts::answer(tx, provider, answer, phase, now)?;
+                        if ended {
+                            finish_attempt(tx, answer.kind, &card, "stale", None, now)?;
+                        }
+                        return Ok((true, ended, false));
+                    }
                     Err(InstallError::AgentRetired { .. }) => {
                         finish_attempt(tx, answer.kind, &card, "refused", Some("agent_retired"), now)?;
                         return Ok((true, true, false));
@@ -1956,6 +1982,28 @@ impl Runtime {
             Ok((true, true, true))
         })?;
         self.finish_install_answer(answer.kind, &initial.flow_id, changed, approved)?;
+        Ok(matched)
+    }
+
+    pub(crate) fn handle_ended_install_answer(
+        &self,
+        provider: &str,
+        answer: &InstallAnswer,
+        phase: AnswerPhase<'_>,
+        now: i64,
+    ) -> Result<bool> {
+        if !self
+            .store()
+            .read(|conn| ended_attempts::matches(conn, provider, answer))?
+        {
+            return Ok(false);
+        }
+        let (matched, queued) = self
+            .store()
+            .write(|tx| ended_attempts::answer(tx, provider, answer, phase, now))?;
+        if queued {
+            self.shared.signal.bump();
+        }
         Ok(matched)
     }
 

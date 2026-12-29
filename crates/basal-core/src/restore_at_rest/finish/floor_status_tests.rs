@@ -304,6 +304,18 @@ fn restored_undemoted_pin_is_superseded_by_card_or_policy_without_lifting_the_pa
 }
 
 fn assert_displaced(rt: &Runtime, id: &str, answer: &InstallAnswer) {
+    let job_count = || {
+        rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM outbox WHERE kind='secret.revoke_flow_grants'",
+                    [],
+                    |r| r.get::<_, u32>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(job_count(), 1);
     assert!(
         rt.answer_install_on(&DecisionPath::Consent("approvals".into()), answer)
             .unwrap()
@@ -323,7 +335,8 @@ fn assert_displaced(rt: &Runtime, id: &str, answer: &InstallAnswer) {
                 |r| r.get::<_, bool>(0)
             )?);
             assert!(c.query_row(
-                "SELECT count(*)=1 AND max(json_extract(body,'$.request.flow_install_id'))=?1
+                "SELECT count(*)=2 AND count(CASE WHEN json_extract(body,'$.request.flow_install_id')=?1
+                    AND json_extract(body,'$.request.flow_version')=2 THEN 1 END)=2
              FROM outbox WHERE kind='secret.revoke_flow_grants'",
                 [id],
                 |r| r.get::<_, bool>(0)

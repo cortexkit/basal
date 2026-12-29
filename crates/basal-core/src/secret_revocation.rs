@@ -1,6 +1,6 @@
 //! Durable vault cleanup. A failed remote revoke never discards its obligation.
 use crate::restore_at_rest::undo::{
-    RemovalScope,
+    RemovalScope, ended_attempts,
     tracking::{self, CopiedSource, Removal},
 };
 use crate::{CoreError, Result, Runtime};
@@ -21,7 +21,8 @@ pub(crate) fn enqueue(
 }
 
 pub(crate) fn uninstall(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<()> {
-    enqueue_ordinary(tx, flow, None, false, tracking::binding(tx)?.is_some(), now)
+    enqueue_ordinary(tx, flow, None, false, tracking::binding(tx)?.is_some(), now)?;
+    ended_attempts::withdraw_uninstalled(tx, flow, now)
 }
 
 pub(crate) fn revoke_version(
@@ -31,6 +32,7 @@ pub(crate) fn revoke_version(
     now: i64,
 ) -> Result<()> {
     if tracking::binding(tx)?.is_some() {
+        ended_attempts::retain_flow(tx, flow, Some(version))?;
         enqueue_ordinary(tx, flow, Some(version), false, true, now)?;
     }
     Ok(())
@@ -166,6 +168,29 @@ pub(crate) fn enqueue_catalog_attempt(
 ) -> Result<()> {
     let removal = catalog_removal(flow, id, version, false)?;
     enqueue_install(tx, &removal, None, late_approval, now)
+}
+
+pub(crate) fn enqueue_late_attempt(
+    tx: &Transaction<'_>,
+    flow: &str,
+    id: &str,
+    version: u32,
+    catalog: bool,
+    now: i64,
+) -> Result<()> {
+    if catalog {
+        return enqueue_catalog_attempt(tx, flow, id, version, now, true);
+    }
+    let version = tracking::version(version)?;
+    let removal = Removal {
+        flow,
+        install_id: id,
+        version,
+        scope: RemovalScope::OneVersion { version },
+        catalog: false,
+        retirement: false,
+    };
+    enqueue_install(tx, &removal, None, true, now)
 }
 
 pub(crate) fn retire_catalog_install(
