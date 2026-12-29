@@ -255,10 +255,6 @@ impl Module {
     /// Record a restore decision after the caller verifies completion with the
     /// restore service and, for a reviewed decision, authenticates the operator
     /// and gathers fresh permission and replacement findings for the candidate flows.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the restore review handler is not wired yet")
-    )]
     pub(crate) fn finish_restore(
         &self,
         run: &str,

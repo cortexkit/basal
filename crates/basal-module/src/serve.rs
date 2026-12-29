@@ -927,7 +927,13 @@ fn start(registration: Registration, handler: &BasalHandler) {
                     }
                 }
                 tracing::info!(target: "engine", "basal is serving");
+                let held = (!ordinary).then(|| Arc::downgrade(&module));
                 *phase = Phase::Ready(module);
+                if let Some(module) = held
+                    && let Some(service) = restore_service.get()
+                {
+                    service.start_no_review(module);
+                }
             }
             Err(e) => {
                 let mut phase = lock(&phase);
@@ -2026,6 +2032,7 @@ mod reader_health_tests {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+    use crate::restore_service::tests as restore_peer;
     use basal_core::{Store, restore_at_rest};
     use basal_host::catalog_consumer::StatusSubscription;
     use basal_host::transport::{Transport, WireError};
@@ -2134,6 +2141,16 @@ mod startup_tests {
             self.record("consent attach");
         }
 
+        fn bind_restore_store(
+            &self,
+            store_id: Option<&str>,
+        ) -> Result<(), basal_host::ConsentError> {
+            if store_id.is_some() {
+                self.record("consent restore bind");
+            }
+            Ok(())
+        }
+
         fn set_machine_id(&self, _: &str) {
             self.record("consent machine setup");
         }
@@ -2187,6 +2204,311 @@ mod startup_tests {
             },
         )
         .unwrap();
+    }
+
+    fn prepare_service_restore(config: &ModuleConfig, expired: bool) {
+        let store = backup_store(config, config.store_path.parent().unwrap());
+        if expired {
+            store
+                .write(|tx| {
+                    tx.execute_batch(
+                        "INSERT INTO flows(flow_id,created_at,owner) VALUES('expired',1,'agent-a');
+                         INSERT INTO template_instances(flow_id,params,grant_guards,expires_at)
+                           VALUES('expired','{}','[]',110000);",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        restore_at_rest::prepare(
+            &store,
+            restore_at_rest::Inputs {
+                run_id: restore_peer::RUN,
+                this_computer: false,
+                restored_at_ms: 100_000,
+                read_at_ms: 120_000,
+            },
+        )
+        .unwrap();
+    }
+
+    fn restore_handler() -> BasalHandler {
+        BasalHandler::new(
+            Box::new(startup_config),
+            Box::new(|| Arc::new(StartupProbe::default()).hosts()),
+        )
+    }
+
+    fn restore_module(handler: &BasalHandler) -> Arc<Module> {
+        let Phase::Ready(module) = &*lock(&handler.phase) else {
+            panic!("the registered module was not ready");
+        };
+        module.clone()
+    }
+
+    fn start_restore_handler(handler: &BasalHandler, handle: &ModuleHandle) {
+        handler.start_registered(handle);
+        lock(&handler.startup).take().unwrap().join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_review_starts_no_job_on_pristine_or_unsupported_stores_and_keeps_expired_holds() {
+        for (pristine, supported, expired) in [
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = startup_config(dir.path().join("store.db"));
+            if !pristine {
+                prepare_service_restore(&config, expired);
+            }
+            let handler = restore_handler();
+            restore_peer::exercise_at(
+                Some(&config.store_path),
+                supported,
+                true,
+                vec![],
+                |_| unreachable!(),
+                async |handle| {
+                    start_restore_handler(&handler, handle);
+                    let module = restore_module(&handler);
+                    let snapshot = restore_at_rest::review::read_store(module.rt.store()).unwrap();
+                    assert_eq!(snapshot.is_none(), pristine);
+                    if expired {
+                        let snapshot = snapshot.unwrap();
+                        assert_eq!(snapshot.held_count(), 1);
+                        assert!(
+                            snapshot
+                                .candidates()
+                                .all(|row| row.expired && !row.locally_eligible)
+                        );
+                    }
+                    assert_eq!(
+                        restore_peer::join_job(handler.restore_service.get().unwrap()).await,
+                        expired
+                    );
+                    assert_eq!(
+                        restore_at_rest::review::read_store(module.rt.store())
+                            .unwrap()
+                            .is_none(),
+                        pristine
+                    );
+                    drop(module);
+                    handler.shutdown().await;
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn no_review_waits_for_service_and_catalog_then_survives_a_lost_restart_answer() {
+        use restore_peer::{RUN, Reply, error, get_active, get_run, restart, run_report};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = startup_config(dir.path().join("store.db"));
+        prepare_service_restore(&config, false);
+        let handler = restore_handler();
+        let idle = || Reply::Response(json!({"op":"restore.active"}));
+        let mut busy: Option<(std::sync::mpsc::Sender<()>, crate::catalog_consumer::Worker)> = None;
+        restore_peer::exercise_at(
+            Some(&config.store_path),
+            true,
+            true,
+            vec![
+                get_run(error("unknown_control_op")),
+                get_run(run_report(RUN, "finished")),
+                get_active(Reply::Response(json!({"op":"restore.active", "run":RUN}))),
+                get_run(error("run_unknown")),
+                get_active(idle()),
+                get_run(run_report(RUN, "finished")),
+                get_active(idle()),
+                restart(Reply::Disconnect),
+            ],
+            |index| {
+                if index == 5 {
+                    let (resume, worker) = busy.take().unwrap();
+                    resume.send(()).unwrap();
+                    drop(worker);
+                }
+                let module = restore_module(&handler);
+                let store = module.rt.store();
+                assert!(matches!(
+                    store.restore_hold(),
+                    basal_core::RestoreHold::Held(_)
+                ));
+                assert!(
+                    store
+                        .read(restore_at_rest::pending_tasks)
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    restore_at_rest::review::read_store(store)
+                        .unwrap()
+                        .is_none(),
+                    index == 7
+                );
+                if index == 4 {
+                    // The held Catalog worker owns its handoff while this write is parked.
+                    let (entered, entered_write) = std::sync::mpsc::channel();
+                    let (resume, resume_write) = std::sync::mpsc::channel();
+                    store.on_next_write_for_test(move || {
+                        entered.send(()).unwrap();
+                        resume_write.recv_timeout(Duration::from_secs(10)).unwrap();
+                    });
+                    let worker = crate::catalog_consumer::Worker::start(
+                        &module,
+                        Arc::new(StartupProbe::default()),
+                        None,
+                    );
+                    entered_write.recv_timeout(Duration::from_secs(10)).unwrap();
+                    busy = Some((resume, worker));
+                }
+            },
+            async |handle| {
+                start_restore_handler(&handler, handle);
+                assert!(restore_peer::join_job(handler.restore_service.get().unwrap()).await);
+                handler.shutdown().await;
+            },
+        )
+        .await;
+
+        let reopened = restore_handler();
+        restore_peer::exercise_at(
+            Some(&config.store_path),
+            true,
+            true,
+            vec![],
+            |_| unreachable!(),
+            async |handle| {
+                start_restore_handler(&reopened, handle);
+                let module = restore_module(&reopened);
+                let store = module.rt.store();
+                assert!(matches!(
+                    store.restore_hold(),
+                    basal_core::RestoreHold::Absent
+                ));
+                assert!(store.opened_after_restore_release());
+                assert!(
+                    store
+                        .read(restore_at_rest::pending_tasks)
+                        .unwrap()
+                        .is_empty()
+                );
+                drop(module);
+                reopened.shutdown().await;
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn no_review_shutdown_joins_a_local_finish_without_requesting_restart() {
+        use restore_peer::{RUN, Reply, get_active, get_run, run_report};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = startup_config(dir.path().join("store.db"));
+        prepare_service_restore(&config, false);
+        let handler = restore_handler();
+        let (entered, entered_write) = tokio::sync::oneshot::channel();
+        let (resume, resume_write) = std::sync::mpsc::channel();
+        let mut park = Some(move || {
+            entered.send(()).unwrap();
+            resume_write.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        restore_peer::exercise_at(
+            Some(&config.store_path),
+            true,
+            true,
+            vec![
+                get_run(run_report(RUN, "finished")),
+                get_active(Reply::Response(json!({"op":"restore.active"}))),
+            ],
+            |index| {
+                if index == 1 {
+                    restore_module(&handler)
+                        .rt
+                        .store()
+                        .on_next_write_for_test(park.take().unwrap());
+                }
+            },
+            async |handle| {
+                start_restore_handler(&handler, handle);
+                let module = restore_module(&handler);
+                entered_write.await.unwrap();
+                let mut shutdown = std::pin::pin!(handler.shutdown());
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => panic!("shutdown did not join the restore write"),
+                    _ = std::future::ready(()) => {},
+                }
+                resume.send(()).unwrap();
+                shutdown.await;
+                assert!(
+                    restore_at_rest::review::read_store(module.rt.store())
+                        .unwrap()
+                        .is_none()
+                );
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn no_review_write_failure_keeps_the_hold_without_requesting_restart() {
+        use restore_peer::{RUN, Reply, get_active, get_run, run_report};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = startup_config(dir.path().join("store.db"));
+        prepare_service_restore(&config, false);
+        let handler = restore_handler();
+        let (entered, mut entered_write) = tokio::sync::oneshot::channel();
+        let mut entered = Some(entered);
+        restore_peer::exercise_at(
+            Some(&config.store_path),
+            true,
+            true,
+            vec![
+                get_run(run_report(RUN, "finished")),
+                get_active(Reply::Response(json!({"op":"restore.active"}))),
+            ],
+            |index| {
+                if index == 1 {
+                    let module = restore_module(&handler);
+                    let store = module.rt.store();
+                    store
+                        .write(|tx| {
+                            tx.execute_batch(
+                                "CREATE TRIGGER refuse_release BEFORE UPDATE ON meta
+                                 WHEN NEW.key = 'restore.program_exclusions'
+                                 BEGIN SELECT RAISE(ABORT, 'fixture rejects restore release'); END;",
+                            )?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    let entered = entered.take().unwrap();
+                    store.on_next_write_for_test(move || entered.send(()).unwrap());
+                }
+            },
+            async |handle| {
+                start_restore_handler(&handler, handle);
+                assert!(restore_peer::join_job(handler.restore_service.get().unwrap()).await);
+                entered_write.try_recv().expect("the job attempted a write");
+                let module = restore_module(&handler);
+                assert_eq!(
+                    restore_at_rest::review::read_store(module.rt.store())
+                        .unwrap()
+                        .unwrap()
+                        .run_id(),
+                    RUN
+                );
+                drop(module);
+                handler.shutdown().await;
+            },
+        )
+        .await;
     }
 
     fn seed_startup_work(store: &Store, copied_work: bool) {

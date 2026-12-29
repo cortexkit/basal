@@ -1,13 +1,16 @@
-use std::{sync::Weak, time::Duration};
+use std::{future::Future, sync::Weak, time::Duration};
 
 use basal_core::{
     Store,
     restore_at_rest::{PendingTask, confirm_pending_task, pending_tasks},
 };
-#[cfg(test)]
 use cortexkit_restore::run::{RestoreRunReply, RunState};
 use subc_client_rs::ModuleHandle;
 use tokio::{sync::oneshot, task::spawn_blocking};
+
+use crate::module::Module;
+
+mod no_review;
 
 const CAPABILITY: &str = "restore-run/v1";
 
@@ -26,12 +29,23 @@ impl Connection {
         }
     }
 
-    // Called at most once while the handler owns the transition to Ready.
+    // The handler starts at most one job while it owns the transition to Ready.
     pub(crate) fn start(&self, store: Weak<Store>) {
+        self.start_job(|stopped| acknowledge(self.handle.clone(), store, stopped));
+    }
+
+    pub(crate) fn start_no_review(&self, module: Weak<Module>) {
+        if self.handle.daemon_supports(CAPABILITY) {
+            self.start_job(|stopped| no_review::run(self.handle.clone(), module, stopped));
+        }
+    }
+
+    fn start_job<F>(&self, job: impl FnOnce(oneshot::Receiver<()>) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let (stop, stopped) = oneshot::channel();
-        let task = self
-            .runtime
-            .spawn(acknowledge(self.handle.clone(), store, stopped));
+        let task = self.runtime.spawn(job(stopped));
         *basal_proto::util::lock(&self.running) = Some((stop, task));
     }
 
@@ -40,7 +54,7 @@ impl Connection {
         let running = basal_proto::util::lock(&self.running).take();
         if let Some((stop, task)) = running {
             let _ = stop.send(());
-            task.await.expect("restore acknowledgement task panicked");
+            task.await.expect("restore service task panicked");
         }
     }
 }
@@ -50,7 +64,6 @@ pub(crate) struct Unavailable;
 
 /// Checks the run before the caller lifts the local pause on restored Automations.
 /// The caller must take `stored_run` from the validated pause record, not from a request.
-#[cfg(test)]
 pub(crate) async fn check_finished(
     handle: &ModuleHandle,
     stored_run: &str,
@@ -195,7 +208,6 @@ fn confirm(store: &Weak<Store>, task: &PendingTask) -> Confirmation {
     }
 }
 
-#[cfg(test)]
 pub(crate) async fn request_restart(handle: &ModuleHandle) -> Result<(), Unavailable> {
     if !handle.daemon_supports(CAPABILITY) {
         return Err(Unavailable);
@@ -208,4 +220,4 @@ pub(crate) async fn request_restart(handle: &ModuleHandle) -> Result<(), Unavail
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

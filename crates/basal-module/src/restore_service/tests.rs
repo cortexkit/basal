@@ -1,6 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use basal_core::{Durability, Store, restore_at_rest::pending_tasks};
+use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde_json::{Value, json};
 use subc_client_rs::{HandlerOutcome, ModuleHandle, ModuleHandler, RequestCtx, serve_with_handle};
 use subc_protocol::{Flags, Frame, FrameType, PROTOCOL_VERSION, Priority};
@@ -17,7 +18,7 @@ async fn acknowledge(handle: ModuleHandle, store: std::sync::Weak<Store>) {
     super::acknowledge(handle, store, stopped).await;
 }
 
-const RUN: &str = "rr_9da95001c17845e88500869270afb3aa";
+pub(crate) const RUN: &str = "rr_9da95001c17845e88500869270afb3aa";
 const OTHER_RUN: &str = "rr_c9d7fe29c88d47dea687fd82c7df3369";
 const PAUSED: &str = "restore_automations_paused";
 const DUE: &str = "restore_reminders_due";
@@ -33,14 +34,14 @@ impl ModuleHandler for NoRoutes {
     }
 }
 
-enum Reply {
+pub(crate) enum Reply {
     Response(Value),
     Error(Value),
     Silent,
     Disconnect,
 }
 
-type Step = (Value, Reply);
+pub(crate) type Step = (Value, Reply);
 
 fn frame(kind: FrameType, corr: u64, body: Vec<u8>) -> Frame {
     Frame::build(
@@ -59,6 +60,7 @@ async fn register(
     info: ConnectionInfo,
     supports_restore: bool,
     supports_restart: bool,
+    db: Option<&Path>,
 ) -> TcpStream {
     let (mut socket, _) = listener.accept().await.unwrap();
     authenticate_server(
@@ -82,11 +84,19 @@ async fn register(
     } else {
         &[]
     };
+    let storage = db.map(|db| StorageDescriptor {
+        module_id: "basal".into(),
+        storage_namespace: "core".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: db.to_str().unwrap().into(),
+        },
+    });
     let ack = json!({
         "negotiated_ver": PROTOCOL_VERSION,
         "subc_ops": ops,
         "subc_capabilities": capabilities,
-        "storage": null,
+        "storage": storage,
         "machine_id": null,
     });
     write_frame(
@@ -102,11 +112,16 @@ async fn register(
     socket
 }
 
-async fn run_script(mut socket: TcpStream, script: Vec<Step>, returned: oneshot::Receiver<()>) {
+async fn run_script(
+    mut socket: TcpStream,
+    script: Vec<Step>,
+    mut on_request: impl FnMut(usize),
+    returned: oneshot::Receiver<()>,
+) {
     let (mut reader, mut writer) = socket.split();
     let mut disconnected = false;
     let mut unanswered = None;
-    for (expected, reply) in script {
+    for (index, (expected, reply)) in script.into_iter().enumerate() {
         let request = read_frame(&mut reader).await.unwrap().unwrap();
         assert_eq!(request.header.ty, FrameType::Request);
         assert_eq!(request.header.channel, 0);
@@ -114,6 +129,7 @@ async fn run_script(mut socket: TcpStream, script: Vec<Step>, returned: oneshot:
             serde_json::from_slice::<Value>(&request.body).unwrap(),
             expected
         );
+        on_request(index);
 
         let (kind, body) = match reply {
             Reply::Response(body) => (FrameType::Response, body),
@@ -174,6 +190,25 @@ async fn exercise(
     script: Vec<Step>,
     calls: impl AsyncFnOnce(&ModuleHandle),
 ) {
+    exercise_at(
+        None,
+        supports_restore,
+        supports_restart,
+        script,
+        |_| {},
+        calls,
+    )
+    .await;
+}
+
+pub(crate) async fn exercise_at(
+    db: Option<&Path>,
+    supports_restore: bool,
+    supports_restart: bool,
+    script: Vec<Step>,
+    on_request: impl FnMut(usize),
+    calls: impl AsyncFnOnce(&ModuleHandle),
+) {
     tokio::time::timeout(HANG_GUARD, async {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let temp = tempfile::tempdir().unwrap();
@@ -192,7 +227,7 @@ async fn exercise(
         };
         write_atomic(&connection_file, &info).unwrap();
         let (socket, registered) = tokio::join!(
-            register(listener, info, supports_restore, supports_restart),
+            register(listener, info, supports_restore, supports_restart, db),
             serve_with_handle(&connection_file, crate::manifest::manifest(), NoRoutes),
         );
         let (handle, serving) = registered.unwrap();
@@ -200,12 +235,15 @@ async fn exercise(
             .iter()
             .any(|(_, reply)| matches!(reply, Reply::Disconnect));
         let (finished, returned) = oneshot::channel();
-        let (served, _, ()) =
-            tokio::join!(serving, run_script(socket, script, returned), async move {
+        let (served, _, ()) = tokio::join!(
+            serving,
+            run_script(socket, script, on_request, returned),
+            async move {
                 calls(&handle).await;
                 drop(handle);
                 finished.send(()).unwrap();
-            },);
+            },
+        );
         if expect_goodbye {
             served.unwrap();
         }
@@ -214,15 +252,15 @@ async fn exercise(
     .expect("registered client and scripted peer did not finish");
 }
 
-fn get_run(reply: Reply) -> Step {
+pub(crate) fn get_run(reply: Reply) -> Step {
     (json!({"op":"restore.run", "run":RUN}), reply)
 }
 
-fn run_report(run: &str, state: &str) -> Reply {
+pub(crate) fn run_report(run: &str, state: &str) -> Reply {
     Reply::Response(json!({"op":"restore.run", "run":run, "state":state}))
 }
 
-fn get_active(reply: Reply) -> Step {
+pub(crate) fn get_active(reply: Reply) -> Step {
     (json!({"op":"restore.active"}), reply)
 }
 
@@ -233,15 +271,25 @@ fn todo(code: &str, reply: Reply) -> Step {
     )
 }
 
-fn restart(reply: Reply) -> Step {
+pub(crate) fn restart(reply: Reply) -> Step {
     (
         json!({"op":"module.restart_self", "reason":"restore_released"}),
         reply,
     )
 }
 
-fn error(code: &str) -> Reply {
+pub(crate) fn error(code: &str) -> Reply {
     Reply::Error(json!({"code":code, "message":"synthetic refusal"}))
+}
+
+pub(crate) async fn join_job(connection: &Connection) -> bool {
+    let running = basal_proto::util::lock(&connection.running).take();
+    if let Some((_stop, task)) = running {
+        task.await.unwrap();
+        true
+    } else {
+        false
+    }
 }
 
 fn released_store(dir: &tempfile::TempDir, codes: &[&str]) -> Arc<Store> {
