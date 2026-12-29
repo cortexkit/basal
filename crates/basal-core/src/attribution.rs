@@ -20,7 +20,7 @@ fn flow_identity(conn: &Connection, flow_id: &str) -> Result<(Option<String>, St
     ))
 }
 
-fn insert(tx: &Transaction<'_>, fact: Value) -> Result<()> {
+fn insert(tx: &Transaction<'_>, mut fact: Value) -> Result<()> {
     for (name, max, dots) in [("workload", 64, false), ("task", 128, true)] {
         let value = fact[name].as_str().unwrap_or_default();
         if value.is_empty()
@@ -38,14 +38,31 @@ fn insert(tx: &Transaction<'_>, fact: Value) -> Result<()> {
             )));
         }
     }
+    // A restored version or instance can be approved again for another owner.
+    // Keep existing facts intact and distinguish only the new approvals.
+    let restored = crate::restore_at_rest::notice_store_id(tx)?;
+    if let Some(store_id) = &restored
+        && fact["subject"]["kind"] == "flow"
+    {
+        let id = fact["fact_id"]
+            .as_str()
+            .ok_or_else(|| CoreError::Invalid("missing flow fact id".into()))?;
+        fact["fact_id"] = json!(format!("{id}:{store_id}"));
+    }
     let body = fact.to_string();
     if body.len() >= 4096 {
         return Err(CoreError::Invalid(
             "attribution fact must be under 4 KiB".into(),
         ));
     }
-    tx.execute("INSERT INTO attribution_facts(fact_id,body,recorded_at) VALUES(?1,?2,?3) ON CONFLICT(fact_id) DO NOTHING",
-        params![fact["fact_id"].as_str(), body, fact["recorded_at_ms"].as_i64()])?;
+    // After a restore, a reader may still hold a cursor from the previous
+    // store. It cannot detect a rollback if new rows pass it before the next read.
+    tx.execute(
+        "INSERT INTO attribution_facts(seq,fact_id,body,recorded_at)
+         VALUES(CASE WHEN ?4 THEN MAX(?3, (SELECT COALESCE(MAX(seq),0)+1 FROM attribution_facts)) END,
+                ?1,?2,?3) ON CONFLICT(fact_id) DO NOTHING",
+        params![fact["fact_id"].as_str(), body, fact["recorded_at_ms"].as_i64(), restored.is_some()],
+    )?;
     Ok(())
 }
 

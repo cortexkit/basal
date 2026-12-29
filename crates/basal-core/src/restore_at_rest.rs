@@ -58,7 +58,7 @@ mod serving_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use self::binding::Evidence;
@@ -270,6 +270,18 @@ fn end_unfinished_moves(tx: &Transaction<'_>, now: i64) -> Result<()> {
     // The restored copy must stay quiet until its owner's review instead.
     tx.execute("DELETE FROM agent_move_holds WHERE kind='frozen'", [])?;
     Ok(())
+}
+
+/// The first open that serves requests after a restore assigns a fresh store
+/// ID for new notices. This is not a permission check: it reads only metadata
+/// so that earlier schemas can still record ownership during migration.
+pub(crate) fn notice_store_id(tx: &Transaction<'_>) -> Result<Option<String>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT (SELECT value FROM meta WHERE key='store_id') FROM meta WHERE key=?1",
+        )?
+        .query_row([programs::KEY], |row| row.get(0))
+        .optional()?)
 }
 
 pub(crate) fn is_restored(tx: &Transaction<'_>) -> Result<bool> {

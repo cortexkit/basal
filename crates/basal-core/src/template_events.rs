@@ -55,10 +55,17 @@ pub(crate) fn enqueue_version(
     let (flow_id, version) = id;
     let (kind, install_id, hash) = identity;
     let hash = crate::model::digest(hash.to_vec())?;
+    // An earlier approval of this version may already have reached the bus
+    // from a newer copy of the database. Keep its event key distinct.
+    let floor = if crate::restore_at_rest::notice_store_id(tx)?.is_some() {
+        now.max(1)
+    } else {
+        1
+    };
     let seq: i64 = tx.query_row(
-        "INSERT INTO flow_version_event_sequences(flow_id,version,seq) VALUES(?1,?2,1)
-         ON CONFLICT(flow_id,version) DO UPDATE SET seq=seq+1 RETURNING seq",
-        params![flow_id, version],
+        "INSERT INTO flow_version_event_sequences(flow_id,version,seq) VALUES(?1,?2,?3)
+         ON CONFLICT(flow_id,version) DO UPDATE SET seq=MAX(seq+1,excluded.seq) RETURNING seq",
+        params![flow_id, version, floor],
         |r| r.get(0),
     )?;
     let body = json!({
