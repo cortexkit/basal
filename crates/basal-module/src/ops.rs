@@ -702,7 +702,8 @@ impl InstallFiler {
             .with_detail(Some(json!({"module":module,"op":op}))),
             InstallError::NotOwner { .. }
             | InstallError::NotYourDisable { .. }
-            | InstallError::WaitsAfterMove { .. } => {
+            | InstallError::WaitsAfterMove { .. }
+            | InstallError::RestoredApprovalRequired => {
                 OpError::new("not_permitted", e.to_string())
             }
             InstallError::ForeignAgentTarget {
@@ -839,7 +840,9 @@ impl Module {
             InstallError::Revoked { .. } => {
                 return OpError::new("version_revoked", error.to_string());
             }
-            InstallError::CatalogCheckPending | InstallError::CatalogPinNotInstalled => {
+            InstallError::CatalogCheckPending
+            | InstallError::CatalogPinNotInstalled
+            | InstallError::RestoredApprovalRequired => {
                 return self.install_error(error);
             }
             _ => {}
@@ -3156,7 +3159,7 @@ impl Module {
                     ));
                 }
             }
-            (self.pick_version(&p.flow_id, p.version)?, None, false)
+            (self.pick_version(&p.flow_id, p.version, mode)?, None, false)
         };
         let trigger = match p.trigger {
             Some(payload) => DryTrigger::Synthetic(payload),
@@ -3211,20 +3214,24 @@ impl Module {
         }))
     }
 
-    /// The version a dry run runs: the one named, else the approved one,
-    /// else the newest installed.
+    /// An unnamed preview uses the restored pin, the approved version, or the
+    /// newest installed version, in that order. Copied approval permits capture
+    /// but cannot authorize live queries.
     fn pick_version(
         &self,
         flow_id: &str,
         version: Option<u32>,
+        mode: Mode,
     ) -> Result<InstalledVersion, OpError> {
         let found = self
             .rt
             .store()
             .read(|c| {
-                let sql = "SELECT version, script, manifest, author, loop_override
-                    FROM installs WHERE flow_id=?1 AND (?2 IS NULL OR version=?2)
-                    ORDER BY (state='approved') DESC, version DESC LIMIT 1";
+                let sql = "SELECT i.version,i.script,i.manifest,i.author,i.loop_override,
+                        i.version IS w.version OR COALESCE(i.version<w.version AND i.approved_at IS NOT NULL,0)
+                    FROM installs i LEFT JOIN restored_customs w USING(flow_id)
+                    WHERE i.flow_id=?1 AND (?2 IS NULL OR i.version=?2)
+                    ORDER BY (i.version IS w.version) DESC,(i.state='approved') DESC,i.version DESC LIMIT 1";
                 Ok(c.query_row(
                     sql,
                     rusqlite::params![flow_id, version.map(i64::from)],
@@ -3235,18 +3242,22 @@ impl Module {
                             r.get::<_, String>(2)?,
                             r.get::<_, String>(3)?,
                             r.get::<_, i64>(4)?,
+                            r.get::<_, bool>(5)?,
                         ))
                     },
                 )
                 .optional()?)
             })
             .map_err(|e| self.core_error(e))?;
-        let Some((v, script, manifest, author, loop_override)) = found else {
+        let Some((v, script, manifest, author, loop_override, copied_approval)) = found else {
             return Err(OpError::new(
                 "not_found",
                 format!("no installed version of {flow_id}"),
             ));
         };
+        if mode == Mode::Live && copied_approval {
+            return Err(self.install_error(InstallError::RestoredApprovalRequired));
+        }
         Ok(InstalledVersion {
             version: u32::try_from(v).map_err(|_| OpError::new("internal", "bad version"))?,
             script,

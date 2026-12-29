@@ -189,6 +189,34 @@ fn hold(rt: &Runtime) {
 }
 
 #[test]
+fn a_restored_pin_with_an_expired_card_is_not_renewed() {
+    let f = runtime();
+    let rt = &f.rt;
+    let old = filed(rt, 1, true);
+    rt.config().clock.advance(DAY);
+    expired_in_an_earlier_build(rt, &old);
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO restored_customs (flow_id,version,code_hash,revision)
+                 SELECT flow_id,version,code_hash,2 FROM installs WHERE flow_id=?1",
+                [FLOW],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rt.store()
+        .write(|tx| crate::flow_card_renewal::ask_again(tx, None, rt.config().clock.now_ms()))
+        .unwrap();
+    let expired = card(rt, 1);
+    assert_eq!(
+        (expired.state, expired.install_id),
+        (CardState::Expired, old.install_id)
+    );
+    assert!(to_file(rt).is_empty());
+}
+
+#[test]
 fn an_expired_card_with_keys_is_followed_by_a_new_attempt() {
     use crate::agent_move::restored_use::{
         State,

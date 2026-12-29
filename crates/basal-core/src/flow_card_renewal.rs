@@ -51,6 +51,7 @@ const WANTED: &str = "(i.state='validated' AND i.revoked_at IS NULL AND i.code_h
      AND f.package IS NULL AND (f.removed=0 OR f.removed_at<c.created_at)
      AND (NOT EXISTS (SELECT 1 FROM installs n WHERE n.flow_id=c.flow_id AND n.version>c.version)
           OR EXISTS (SELECT 1 FROM agent_move_pending p WHERE p.flow_id=c.flow_id AND p.version=c.version))
+     AND NOT EXISTS (SELECT 1 FROM restored_customs w WHERE w.flow_id=c.flow_id AND w.version=c.version)
      AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=i.author))";
 
 fn exists(conn: &Connection, condition: &str, flow: &str, version: u32) -> Result<bool> {

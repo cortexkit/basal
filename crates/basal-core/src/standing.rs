@@ -280,6 +280,8 @@ macro_rules! scope_facts {
     WHERE f.removed=0", $flow, " AND f.package IS NULL AND i.revoked_at IS NULL AND i.install_id IS NOT NULL
       AND (i.state='approved' OR (i.state='superseded' AND ", own_previously_approved!(), "))
       AND ", projected!($projection, "f.approved_version=i.version", "w.version IS NOT NULL"), "
+      AND (f.approved_version IS NOT NULL OR NOT EXISTS (
+           SELECT 1 FROM restored_customs r WHERE r.flow_id=f.flow_id))
     UNION ALL
     SELECT f.flow_id,pin.version,v.code_hash,pin.install_id,f.owner,v.manifest,t.params,
         COALESCE(t.incarnation,0),COALESCE(f.approved_version=pin.version,0),

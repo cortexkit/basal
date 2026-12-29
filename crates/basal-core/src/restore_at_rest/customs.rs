@@ -1,0 +1,58 @@
+use std::collections::BTreeSet;
+
+use rusqlite::{Connection, OptionalExtension, Transaction};
+
+use crate::Result;
+
+pub(crate) fn pin(conn: &Connection, flow: &str) -> Result<Option<u32>> {
+    Ok(conn
+        .prepare_cached("SELECT version FROM restored_customs WHERE flow_id=?1")?
+        .query_row([flow], |row| row.get(0))
+        .optional()?)
+}
+
+pub(super) fn finish(
+    tx: &Transaction<'_>,
+    replacement_checks_pending: bool,
+    proven: &BTreeSet<String>,
+) -> Result<()> {
+    // Restore release has already closed copied approval cards and cleared
+    // their providers. Keep each wait, but detach its attempt without adding
+    // a withdrawal in the new store.
+    tx.execute(
+        "UPDATE restored_customs SET install_id=NULL, revision=revision+1",
+        [],
+    )?;
+    if !replacement_checks_pending {
+        return Ok(());
+    }
+
+    // Restore preparation has already disabled the flows. Read each approved
+    // version, not the newest version or just the flows paused by the restore.
+    let candidates = tx
+        .prepare(
+            "SELECT f.flow_id FROM flows f
+             JOIN installs i ON i.flow_id=f.flow_id AND i.version=f.approved_version
+             WHERE f.package IS NULL AND f.removed=0 AND i.state='approved' AND i.revoked_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM revoked_install_ids r WHERE r.install_id=i.install_id)
+               AND NOT EXISTS (SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id)
+               AND NOT EXISTS (SELECT 1 FROM catalog_copies c WHERE c.flow_id=f.flow_id)",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut save = tx.prepare(
+        "INSERT INTO restored_customs (flow_id,version,code_hash)
+         SELECT flow_id,version,code_hash FROM installs
+         WHERE flow_id=?1 AND version=(SELECT approved_version FROM flows WHERE flow_id=?1)",
+    )?;
+    let mut clear_head = tx.prepare("UPDATE flows SET approved_version=NULL WHERE flow_id=?1")?;
+    for flow in candidates {
+        // The restore review's findings stay the same even if the operator
+        // chooses to keep cleared flows off.
+        if !proven.contains(&flow) {
+            save.execute([&flow])?;
+            clear_head.execute([&flow])?;
+        }
+    }
+    Ok(())
+}

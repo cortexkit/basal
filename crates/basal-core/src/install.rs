@@ -193,6 +193,7 @@ pub enum InstallError {
     },
     CatalogCheckPending,
     CatalogPinNotInstalled,
+    RestoredApprovalRequired,
     /// An agent tried to enable a flow whose current disable it did not
     /// make itself (the operator's, or the runtime's auto-disable).
     NotYourDisable {
@@ -363,6 +364,9 @@ impl std::fmt::Display for InstallError {
             Self::Revoked { flow_id, version } => write!(
                 f,
                 "{flow_id} v{version} was revoked and can't be approved again; install a new version"
+            )?,
+            Self::RestoredApprovalRequired => f.write_str(
+                "This automation came from another computer. The operator has to resume it in Automations.",
             )?,
             Self::NotYourDisable {
                 flow_id,
@@ -1542,6 +1546,19 @@ pub(crate) fn approve_with_resolved_agents(
         return Err(InstallError::Revoked {
             flow_id: flow_id.to_owned(),
             version,
+        });
+    }
+    if let Some(pin) = crate::restore_at_rest::customs::pin(tx, flow_id)?
+        && version <= pin
+    {
+        return Err(if version == pin || state == "approved" {
+            InstallError::RestoredApprovalRequired
+        } else {
+            InstallError::StaleVersion {
+                flow_id: flow_id.to_owned(),
+                version,
+                approved: pin,
+            }
         });
     }
     if state == "approved" {
@@ -2832,6 +2849,7 @@ fn enable_for(
                     agent: agent.clone(),
                 });
             }
+            refuse_restored_enable(tx, flow_id)?;
             if record.enabled {
                 return Ok(false);
             }
@@ -2916,6 +2934,7 @@ fn enable_disabled(
     if let Some(refusal) = facts(tx, flow_id)?.standing_refusal() {
         return Err(refusal.install(flow_id));
     }
+    refuse_restored_enable(tx, flow_id)?;
     if crate::persona_off::keeps_stopped(tx, flow_id, now_ms)? {
         return Ok(EnableChange::Unchanged);
     }
@@ -2925,6 +2944,23 @@ fn enable_disabled(
         crate::replacement_stop::clear(tx, flow_id)?;
     }
     Ok(resume_disabled(tx, flow_id, now_ms)?)
+}
+
+fn refuse_restored_enable(
+    conn: &Connection,
+    flow_id: &str,
+) -> std::result::Result<(), InstallError> {
+    if let Some(version) = crate::restore_at_rest::customs::pin(conn, flow_id)? {
+        return Err(if revocation(conn, flow_id, version)?.is_some() {
+            InstallError::Revoked {
+                flow_id: flow_id.to_owned(),
+                version,
+            }
+        } else {
+            InstallError::RestoredApprovalRequired
+        });
+    }
+    Ok(())
 }
 
 #[derive(PartialEq, Eq)]
@@ -2940,6 +2976,10 @@ pub(crate) fn restore_enable_flag(
     flow_id: &str,
     now_ms: i64,
 ) -> Result<EnableChange> {
+    // Permission recovery can call this without passing through explicit enable.
+    if crate::restore_at_rest::customs::pin(tx, flow_id)?.is_some() {
+        return Ok(EnableChange::Unchanged);
+    }
     if let Some(stop) = crate::replacement_stop::read(tx, flow_id)? {
         let prior: Option<(Option<String>, Option<String>)> = tx
             .query_row(
