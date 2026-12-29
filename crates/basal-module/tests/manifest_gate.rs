@@ -88,13 +88,13 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
             "callosum": {
                 "version": 1,
                 "phone_operations": [
-                    {"surface": "management", "name": "flow.details", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.disable", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.enable", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.overview", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.overview_watch", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.templates", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.uninstall", "audience": ["phone"]}
+                    {"surface": "management", "name": "flow.details", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.disable", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.enable", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.overview", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.overview_watch", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.templates", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.uninstall", "audience": ["phone", "app"]}
                 ]
             }
         },
@@ -107,7 +107,7 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
     let actual = serde_json::to_value(&manifest).expect("manifest serializes");
     assert_eq!(
         actual["provider_declarations"], expected["provider_declarations"],
-        "callosum phone declarations differ"
+        "Callosum declarations for paired phones and desktop apps differ"
     );
     assert_eq!(
         actual["hosts_third_party_code"],
@@ -115,7 +115,7 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
     );
     // A person sees a title for each of them, never a technical name.
     assert_eq!(actual["operation_titles"], expected["operation_titles"]);
-    // Every declared phone operation is a management operation basal serves.
+    // Both clients get exactly the same operations, never the host computer.
     let served: BTreeSet<&str> = OPERATIONS.iter().map(|(name, _, _)| *name).collect();
     let phone_operations = actual["provider_declarations"]["callosum"]["phone_operations"]
         .as_array()
@@ -123,7 +123,7 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
     assert_eq!(phone_operations.len(), 7);
     for operation in phone_operations {
         assert_eq!(operation["surface"], "management");
-        assert_eq!(operation["audience"], serde_json::json!(["phone"]));
+        assert_eq!(operation["audience"], serde_json::json!(["phone", "app"]));
         let name = operation["name"]
             .as_str()
             .expect("phone operation has a name");
