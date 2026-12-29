@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
 
-use rusqlite::params;
-
 use super::{
     GenerationEvidence, HeldProgress, HeldState, HeldWriteRefusal, apply_evidence,
     guard_held_catalog_position, guard_held_catalog_write,
@@ -96,7 +94,10 @@ impl Runtime {
         source: Source,
     ) -> Result<HeldCommit, Error> {
         self.store().write(|tx| {
-            let HeldState { position, mut marker } = match guard_held_catalog_write(tx, expected)? {
+            let HeldState {
+                position,
+                mut marker,
+            } = match guard_held_catalog_write(tx, expected)? {
                 Ok(state) => state,
                 Err(refusal) => return Ok(Ok(HeldCommit::Refused(refusal))),
             };
@@ -124,17 +125,18 @@ impl Runtime {
             let mut observation_changed = false;
             for entry in roots {
                 let write = match check_identity(tx, &entry.root, &entry.hash) {
-                    Ok(Some(generation)) if generation <= copied_through => InstallWrite::RepairCopy,
+                    Ok(Some(generation)) if generation <= copied_through => {
+                        InstallWrite::RepairCopy
+                    }
                     Ok(Some(_)) => InstallWrite::Reuse,
                     Ok(None) => InstallWrite::Insert,
                     Err(Error::Store(error)) => return Err(error),
                     Err(error) => return Ok(Err(error)),
                 };
                 writes.push(write);
-                if !observation_changed
-                    && let Some(observed) = &entry.observed
-                {
-                    observation_changed = observation_disagrees(tx, observed, Some(copied_through))?;
+                if !observation_changed && let Some(observed) = &entry.observed {
+                    observation_changed =
+                        observation_disagrees(tx, observed, Some(copied_through))?;
                 }
             }
             // Copied installed rows count for the empty-ready acknowledgement
@@ -146,10 +148,6 @@ impl Runtime {
                     |row| row.get::<_, bool>(0),
                 )?;
             for (entry, write) in roots.iter().zip(writes) {
-                tx.execute(
-                    "UPDATE catalog_installs SET installed=0 WHERE package=?1 AND version<>?2 AND installed=1",
-                    params![entry.root.package, entry.root.version],
-                )?;
                 write_catalog_install(tx, entry, sequence, write)?;
             }
             let no_ack_needed =

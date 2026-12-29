@@ -4,10 +4,10 @@ use basal_host::{
     flow_refusal::{FlowRefusal, RefusalReason},
 };
 
-fn catalog_copy(f: &Fixture) {
+fn catalog_copy(f: &Fixture, version: u32) {
     f.install(
         "cutover",
-        1,
+        version,
         json!({"ops":[{"module":"test","op":"keyed"}]}),
     );
     f.rt.store().write(|tx| {
@@ -15,7 +15,8 @@ fn catalog_copy(f: &Fixture) {
             SELECT 'catalog',version,'item','incarnation',code_hash,script,manifest,1,'[]',1,1 FROM installs WHERE flow_id='cutover';
             UPDATE flows SET package='catalog',owner='agent_reader' WHERE flow_id='cutover';
             INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,version,approved_via,serving_install_id)
-            VALUES('cutover','catalog','agent_reader','on',1,1,'catalog_install','catalog-install');")?;
+            SELECT 'cutover','catalog','agent_reader','on',1,version,'catalog_install','catalog-install'
+            FROM catalog_installs WHERE package='catalog' AND installed=1;")?;
         Ok(())
     }).unwrap();
 }
@@ -48,7 +49,7 @@ fn waiting_catalog_dispatch_records_unsent_through_restart() {
     for prior_send in [false, true] {
         let hooks = Arc::new(CutBeforeSend(Mutex::new(None)));
         let f = Fixture::with_hooks(true, hooks.clone());
-        catalog_copy(&f);
+        catalog_copy(&f, 1);
         let id = f.admit("cutover", "first");
         let blocked = WorkerMessage::Blocked { awaiting: vec![0] };
         let first = || {
@@ -126,8 +127,34 @@ fn waiting_catalog_dispatch_records_unsent_through_restart() {
 
 #[test]
 fn waiting_catalog_dispatch_already_authorized_settles_after_cutover() {
+    use crate::catalog_consumer::{Commit, Root};
+
     let f = Fixture::new(true);
-    catalog_copy(&f);
+    let old =
+        f.rt.prepare_catalog_root(Root {
+            package: "catalog".into(),
+            version: 1,
+            item_id: "@example/catalog".into(),
+            incarnation: "test".into(),
+            catalog_semver: "1.0.0".into(),
+            archive_sha256: "old-archive".into(),
+            manifest: json!({"id":"catalog","version":1,"purpose":"Test ready cutover",
+            "explanation":"An older version used to test a return to a waiting pin.",
+            "trigger":{"schedule":{"interval":"1h"}}})
+            .to_string(),
+            script: "return 1;".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        f.rt.commit_catalog_generation(0, "old", std::slice::from_ref(&old), &[])
+            .unwrap(),
+        Commit::Applied { .. }
+    ));
+    f.rt.store().write(|tx| {
+        tx.execute("UPDATE catalog_installs SET awaiting_local_check=1,installed=0 WHERE package='catalog' AND version=1", [])?;
+        Ok(())
+    }).unwrap();
+    catalog_copy(&f, 2);
     let id = f.admit("cutover", "first");
     let (entered, at) = std::sync::mpsc::channel();
     let (release, paused) = std::sync::mpsc::channel();
@@ -145,9 +172,27 @@ fn waiting_catalog_dispatch_already_authorized_settles_after_cutover() {
             f.rt.activate(&id, &mut worker).unwrap()
         });
         at.recv_timeout(Duration::from_secs(10)).unwrap();
-        // These both finish while transport waits: no actor or SQLite lock
-        // can be held by the earlier dispatch.
-        catalog_wait(f.rt.store(), true);
+        // The commit and the subsequent reads finish while transport waits:
+        // the earlier dispatch holds neither the actor nor SQLite lock.
+        assert!(matches!(
+            f.rt.commit_catalog_generation(1, "cutover", &[old], &[])
+                .unwrap(),
+            Commit::Applied {
+                reserved_cards: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            f.rt.admit_trigger("cutover", "after-cutover", JsonText::new("{}").unwrap())
+                .unwrap(),
+            Admission::Frozen
+        );
+        assert!(
+            f.rt.store()
+                .read(|conn| crate::standing::serving_approval(conn, "cutover"))
+                .unwrap()
+                .is_none()
+        );
         assert!(f.rt.fixture_call_state(&id, 0).unwrap().intent.is_some());
         release.send(()).unwrap();
         assert!(matches!(

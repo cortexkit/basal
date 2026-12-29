@@ -1,6 +1,13 @@
 use rusqlite::Transaction;
 
 pub(super) fn mark_retired_attempts(tx: &Transaction<'_>) -> crate::Result<()> {
+    // A cut-off attempt copied from a backup is no longer evidence that this
+    // computer should ask again. A late answer may already have made it stale.
+    tx.execute(
+        "UPDATE catalog_copy_cards SET rejected_reason=NULL
+         WHERE state IN ('superseded','stale') AND rejected_reason=?1",
+        [crate::catalog_copy_cards::SUPERSEDED_FOR_CHECK],
+    )?;
     // Keep the installed version even if the last attempt was for an older one.
     // Recovery can otherwise file for the installed version without a provider.
     tx.execute(

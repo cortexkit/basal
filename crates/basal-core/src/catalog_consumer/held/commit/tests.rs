@@ -1,5 +1,6 @@
 use basal_host::{OpDecl, OpKind, core_identity::CORE_MODULE};
 use rusqlite::Connection;
+use rusqlite::params;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
 
@@ -18,6 +19,7 @@ mod finish_local_check;
 mod finish_revocations;
 mod finish_withdrawals;
 mod ordinary_denials;
+mod ready_updates;
 mod release_coverage;
 mod review;
 
