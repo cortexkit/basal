@@ -1145,12 +1145,16 @@ fn write_flow_frames(
             |r| r.get::<_, i64>(0),
         )
         .optional()?;
-    let restored_grant_pause = restored_pin.is_some() && flow["disabled_reason"] == "grant_lost";
     if let Some(version) = restored_pin {
         // Carry the saved version as a paused source flow. The receiver
         // discards the approval fields and asks for its own approval.
         flow.insert("approved_version".into(), json!(version));
-        if restored_grant_pause {
+        if stop.is_none()
+            && flow["disabled_by"]
+                .as_str()
+                .is_some_and(crate::install::basal_disable)
+            && flow["disabled_reason"] == "grant_lost"
+        {
             // A new approval can lift a grant-loss pause, but must not lift
             // the pause of a restored automation carried to another store.
             flow.insert("disabled_by".into(), json!(RESTORE_HOLD));
@@ -1187,9 +1191,7 @@ fn write_flow_frames(
             }
         }
     }
-    if let Some(stop) = stop
-        && !restored_grant_pause
-    {
+    if let Some(stop) = stop {
         // A person's stop on the live copy takes precedence over a person's
         // stop saved while waiting for move approval.
         let fields = person.or_else(|| replacement::person_stop(&flow));

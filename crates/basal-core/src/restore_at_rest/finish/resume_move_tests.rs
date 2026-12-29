@@ -141,6 +141,33 @@ fn restored_wait_exports_the_same_saved_version_before_resume_and_after_decline_
 }
 
 #[test]
+fn a_pause_reason_alone_does_not_replace_a_persons_stop_on_export() {
+    let f = fixture("move-user-reason", interval(), json!([]), "operator:person");
+    let rt = move_runtime(&f);
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET disabled_reason='grant_lost' WHERE flow_id=?1",
+                [FLOW],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for replacement in [false, true] {
+        if replacement {
+            rt.store()
+                .write(|tx| crate::replacement::mark_copy(tx, FLOW, 42))
+                .unwrap();
+        }
+        let export = staged(&rt, CUT);
+        let frame = export.of_kind("flow").next().unwrap();
+        assert_eq!(frame["disabled_by"], "operator:person");
+        assert_eq!(frame["disabled_reason"], "grant_lost");
+        assert_eq!(frame["state"], "disabled");
+    }
+}
+
+#[test]
 fn restored_removed_or_revoked_pins_export_without_a_head() {
     for removed in [true, false] {
         let f = fixture(
