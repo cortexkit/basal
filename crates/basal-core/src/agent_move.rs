@@ -2524,8 +2524,9 @@ fn still_stopped_as_replaced(conn: &Connection, now_ms: i64) -> Result<Vec<(Stri
                AND f.removed=0 AND f.agent_retirement IS NULL
                AND NOT EXISTS(SELECT 1 FROM agent_move_pending p WHERE p.flow_id=f.flow_id)
                AND NOT EXISTS(SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=f.owner)
-               AND {} ORDER BY f.flow_id",
-            not_held("f.flow_id")
+               AND {} AND NOT {} ORDER BY f.flow_id",
+            not_held("f.flow_id"),
+            crate::restore_at_rest::home_wait::blocks_execution_sql("f.flow_id")
         ))?
         .query_map(params![MOVE_ACTOR, REPLACED_REASON, now_ms], |r| {
             Ok((r.get(0)?, r.get(1)?))

@@ -24,6 +24,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::cards::{self, CardRecord, FilingAttempt};
 use crate::owner_cards::CardOutcome;
+use crate::restore_at_rest::home_wait;
 use crate::{Result, Runtime, agent_move};
 
 /// How far back the start looks for cards that ended before this build.
@@ -71,8 +72,9 @@ pub(crate) fn is_renewal(conn: &Connection, flow: &str, version: u32) -> Result<
 /// Whether the open card may still be prepared and sent. A card that an install
 /// asked for always may.
 pub(crate) fn may_go_out(conn: &Connection, flow: &str, version: u32) -> Result<bool> {
-    Ok(!is_renewal(conn, flow, version)?
-        || (exists(conn, WANTED, flow, version)? && !agent_move::flow_held(conn, flow)?))
+    Ok(!home_wait::blocks_approval(conn, flow, version)?
+        && (!is_renewal(conn, flow, version)?
+            || (exists(conn, WANTED, flow, version)? && !agent_move::flow_held(conn, flow)?)))
 }
 
 /// Whether the vault prepares statements for the card of this version. A
@@ -142,6 +144,9 @@ pub(crate) fn replace(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Resu
 /// Reserve the next attempt for a version whose last one has ended. While its
 /// agent is archived or moving, only note that the version waits for it.
 fn renew(tx: &Transaction<'_>, flow: &str, version: u32, now: i64) -> Result<()> {
+    if home_wait::blocks_approval(tx, flow, version)? {
+        return Ok(());
+    }
     let wanted = exists(tx, WANTED, flow, version)?;
     if !wanted || agent_move::flow_held(tx, flow)? {
         tx.execute(
@@ -252,9 +257,11 @@ impl Runtime {
                        AND (c.request IS NOT NULL OR c.checked_at IS NULL)
                        AND (c.statements_expires_at_ms IS NULL OR c.statements_expires_at_ms>?1)
                        AND NOT (c.send_result IS 'unknown' AND c.request_id IS NOT NULL)
-                       AND {}
+                       AND {} AND NOT {} AND NOT {}
                      ORDER BY c.created_at,c.card_id",
-                    agent_move::not_held("c.flow_id")
+                    agent_move::not_held("c.flow_id"),
+                    home_wait::blocks_execution_sql("c.flow_id"),
+                    home_wait::contains_sql("i.author")
                 ))?
                 .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<_>>()?)

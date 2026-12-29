@@ -218,6 +218,10 @@ pub fn record(
         }
         return Ok(existing);
     }
+    crate::restore_at_rest::home_wait::refuse_owner(tx, author)?;
+    if crate::restore_at_rest::home_wait::blocks_approval(tx, flow_id, version)? {
+        return Err(CoreError::RestoreHomePending);
+    }
     let install_id = install_id()?;
     tx.execute(
         "INSERT INTO install_cards (card_id, flow_id, version, code_hash, author, card, state, \
@@ -857,7 +861,13 @@ impl Runtime {
                     Ok((kind, row.get(0)?, row.get(1)?, row.get(2)?))
                 })?;
                 for row in rows {
-                    cards.push(row?);
+                    let (kind, flow, version, card): (InstallKind, String, u32, String) = row?;
+                    if kind == InstallKind::Flow
+                        && crate::restore_at_rest::home_wait::blocks_approval(conn, &flow, version)?
+                    {
+                        continue;
+                    }
+                    cards.push((kind, flow, version, card));
                 }
             }
             Ok(cards)
@@ -929,6 +939,10 @@ impl Runtime {
             };
             if let Some(author) = local_author {
                 refuse_waiting_flow_filing(tx, id, version, author, &current)?;
+            } else if kind == InstallKind::Flow && matches!(current, Filing::New | Filing::Send(_))
+                && crate::restore_at_rest::home_wait::blocks_approval(tx, id, version)?
+            {
+                return Ok(Ok(Filing::Idle));
             }
             if !matches!(current, Filing::New) {
                 return Ok(Ok(current));
@@ -1211,6 +1225,9 @@ fn withdraw_second_card(tx: &Transaction<'_>, attempt: &FilingAttempt, id: &str)
 }
 
 pub(crate) fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Result<bool> {
+    if attempt.kind == InstallKind::CatalogCopy {
+        return crate::catalog_copy_cards::may_file(conn, &attempt.card.card_id);
+    }
     if attempt.kind == InstallKind::Package
         && crate::persona_off::version_is_off(conn, &attempt.card.flow_id, attempt.card.version)?
             == Some(true)
@@ -1531,7 +1548,12 @@ impl Runtime {
                     return Ok(false);
                 };
                 Ok((!require_presence || answer.presence_verified)
-                    && equal_binding(&binding, &initial, answer)?)
+                    && equal_binding(&binding, &initial, answer)?
+                    && !crate::restore_at_rest::home_wait::blocks_approval(
+                        conn,
+                        &initial.flow_id,
+                        initial.version,
+                    )?)
             })?;
         let gate_keys =
             bound_approval && self.gate_fleet_keys(phase, answer.kind, &initial, answer)?;
@@ -1598,6 +1620,14 @@ impl Runtime {
             }
             if require_presence && !answer.presence_verified {
                 tracing::warn!(target: "consent", elicitation = %answer.elicitation_id, "install answer refused: approval lacks verified presence");
+                return Ok((false, false, false));
+            }
+            // Release detached all copied bindings, and a waiting version cannot
+            // get a new card. Don't settle an inconsistent approval or queue it
+            // for keys, and let the provider's other answers proceed.
+            if answer.kind == InstallKind::Flow
+                && crate::restore_at_rest::home_wait::blocks_approval(tx, &card.flow_id, card.version)?
+            {
                 return Ok((false, false, false));
             }
             if gate_keys {

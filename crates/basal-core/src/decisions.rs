@@ -714,6 +714,9 @@ pub fn record_auto_disable(
             "an auto-disable records a re-enable context".into(),
         ));
     }
+    if crate::restore_at_rest::home_wait::blocks_execution(tx, flow_id)? {
+        return Ok(());
+    }
     let episode: i64 = tx.query_row(
         "SELECT COALESCE(MAX(instance), 0) + 1 FROM decision_cards \
          WHERE kind = 'reenable' AND flow_id = ?1",
@@ -916,11 +919,11 @@ pub fn answer_on(
             Some(&answer.elicitation_id),
         )
     };
-    if card
+    let replaced_id = card
         .elicitation_id
         .as_deref()
-        .is_some_and(|id| id != answer.elicitation_id)
-    {
+        .is_some_and(|id| id != answer.elicitation_id);
+    if replaced_id {
         let known_superseded: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM decision_superseded_ids WHERE card_seq=?1 AND elicitation_id=?2)", params![card.seq,answer.elicitation_id], |r| r.get(0))?;
         // Cingulate replaces a pending card when its grant-loss body changes.
         // A lost replacement reply can leave the previous id here. The answer
@@ -933,7 +936,6 @@ pub fn answer_on(
             audit("decision.superseded", &card.dedup_key)?;
             return Ok((Answered::Superseded, None));
         }
-        mark_raised(tx, card.seq, card.revision, &answer.elicitation_id)?;
     }
     let options = options(card.kind);
     let declined = options
@@ -997,6 +999,23 @@ pub fn answer_on(
         Ok(())
     };
     card.check_choice_presence(answer)?;
+    let positive = matches!(
+        (card.kind, answer.choice.as_deref()),
+        (DecisionKind::Reenable, Some(REENABLE)) | (DecisionKind::GrantLost, Some(CHECK_NOW))
+    );
+    // A card that still stands cannot have been raised for an owner waiting
+    // after release. Treat the inconsistent answer as unmatched, without
+    // settling the card or preventing the rest of the answer page from applying.
+    // A genuinely obsolete card still takes the ordinary stale path below.
+    if positive
+        && crate::restore_at_rest::home_wait::blocks_execution(tx, &card.flow_id)?
+        && stands_at(tx, &card, now_ms)?
+    {
+        return Ok((Answered::NoSuchCard, None));
+    }
+    if replaced_id {
+        mark_raised(tx, card.seq, card.revision, &answer.elicitation_id)?;
+    }
     let state = match answer.choice.as_deref() {
         None => {
             audit("decision.expired", &card.dedup_key)?;
@@ -1488,7 +1507,7 @@ pub(crate) fn record_grant_loss(
     tx: &Transaction,
     loss: &crate::grant_loss::GrantLoss,
 ) -> Result<()> {
-    if !loss.echoable {
+    if !loss.echoable || crate::restore_at_rest::home_wait::blocks_execution(tx, &loss.flow_id)? {
         return Ok(());
     }
     let key = grant_lost_key(&loss.flow_id, &loss.provider, &loss.grant);

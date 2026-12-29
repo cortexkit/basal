@@ -149,6 +149,9 @@ pub(crate) fn request(tx: &Transaction<'_>, flow: &str, now: i64, new_request: b
     if !new_request && !replace {
         return Ok(());
     }
+    if crate::restore_at_rest::home_wait::blocks_execution(tx, flow)? {
+        return Ok(());
+    }
     let Some((version, context)) = subject(tx, flow, now)? else {
         return Ok(());
     };

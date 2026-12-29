@@ -1551,6 +1551,9 @@ pub(crate) fn approve_with_resolved_agents(
                 .unwrap_or(version),
         });
     }
+    // An approval both replaces attribution and makes a version serve. Check
+    // the effective old owner and the new, explicit owner before either change.
+    crate::restore_at_rest::home_wait::refuse_flow_install(tx, flow_id, &author)?;
     if proof != ApprovalProof::Card {
         let parsed = Manifest::parse_stored(&manifest).map_err(InstallError::Manifest)?;
         let reason = if parsed

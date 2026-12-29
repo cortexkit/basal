@@ -29,6 +29,11 @@ pub(crate) fn refuse_owner(conn: &Connection, agent: &str) -> Result<()> {
     Ok(())
 }
 
+/// A SQL condition on an already resolved owner.
+pub(crate) fn contains_sql(owner: &str) -> String {
+    format!("EXISTS(SELECT 1 FROM meta AS home_wait WHERE home_wait.key='{PREFIX}' || {owner})")
+}
+
 /// Without an explicit owner, a flow belongs to its only author. Installing a
 /// version can change that, and approval gives ownership to the version's author.
 pub(crate) fn refuse_flow_install(conn: &Connection, flow: &str, author: &str) -> Result<()> {
@@ -36,6 +41,19 @@ pub(crate) fn refuse_flow_install(conn: &Connection, flow: &str, author: &str) -
         return Err(CoreError::RestoreHomePending);
     }
     refuse_owner(conn, author)
+}
+
+/// A version approval assigns the flow to its stored author, even when the
+/// flow used to have no owner. Both the old and prospective owner matter.
+pub(crate) fn blocks_approval(conn: &Connection, flow: &str, version: u32) -> Result<bool> {
+    if blocks_execution(conn, flow)? {
+        return Ok(true);
+    }
+    let author_waits =
+        contains_sql("(SELECT author FROM installs WHERE flow_id=?1 AND version=?2)");
+    Ok(conn
+        .prepare_cached(&format!("SELECT {author_waits}"))?
+        .query_row(params![flow, version], |row| row.get(0))?)
 }
 
 /// A SQL condition on a flow id. Find the effective owner before probing its

@@ -352,6 +352,66 @@ fn an_unreadable_card_stops_neither_the_engine_nor_the_other_cards() {
 }
 
 #[test]
+fn restored_home_wait_answer_does_not_hold_up_a_later_page() {
+    let rig = Rig::new("decision-waiting-then-unrelated", None);
+    rig.install("return 1;");
+    let rt = &rig.m().rt;
+    let path = DecisionPath::Consent(wire::CONSENT.into());
+    let rule = DecisionContext::Reenable {
+        disabled_at_ms: common::T0,
+        disabled_reason: DisabledReason::RunLimitSaturated,
+        limit: 1,
+        window_ms: 60_000,
+        saturated_windows: 2,
+    };
+    rt.store().write(|tx| {
+        tx.execute("UPDATE flows SET state='disabled',disabled_by='runtime',disabled_reason='rate' WHERE flow_id=?1", [FLOW])?;
+        decisions::record_auto_disable(tx, FLOW, &rule, common::T0)?;
+        // Pairing a bound open card with a wait is inconsistent: release
+        // detaches the card before any wait is visible on the serving store.
+        tx.execute_batch(
+            "INSERT INTO flows(flow_id,owner,approved_version,state,disabled_by,disabled_reason,created_at)
+               VALUES ('waiting','waiting-agent',1,'disabled','runtime','rate',1);
+             INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,approval_ref,state,installed_at)
+               SELECT 'waiting',version,code_hash,json_set(manifest,'$.id','waiting'),script,'waiting-agent',approval_ref,state,installed_at
+               FROM installs WHERE flow_id='host-flow';
+             INSERT INTO decision_cards(dedup_key,kind,flow_id,version,instance,card,state,created_at,consent_path,elicitation_id)
+               SELECT 'inconsistent','reenable','waiting',version,instance,card,'open',created_at,'consent:cingulate','inconsistent-id'
+               FROM decision_cards WHERE flow_id='host-flow';
+             INSERT INTO meta(key,value) VALUES ('restore.home.wait:waiting-agent','fixture');",
+        )?;
+        Ok(())
+    }).unwrap();
+    rig.pass();
+    let filed = rig.fake.all_decision_cards();
+    assert_eq!(filed.len(), 1);
+    let ordinary_key = &filed[0].1;
+    let ordinary = rig
+        .fake
+        .answer_decision(ordinary_key, Some(decisions::REENABLE));
+    let waiting = json!({"elicitation_id":"inconsistent-id","state":"answered",
+        "answered_choice_id":decisions::REENABLE,"dedup_key":"inconsistent",
+        "flow_decision":{"flow_id":"waiting","version":1,"decision":"reenable"}});
+    let since = rt.decision_answer_cursor(&path).unwrap();
+    rig.fake.enqueue(
+        "consent.answers",
+        vec![
+            Ok(json!({"cursor":since+1,"continuation":since+1,"records":[waiting]})),
+            Ok(json!({"cursor":since+2,"records":[ordinary]})),
+        ],
+    );
+    rig.poll();
+    assert_eq!(rt.decision_answer_cursor(&path).unwrap(), since + 2);
+    assert!(!rt.flow("waiting").unwrap().unwrap().enabled);
+    let inconsistent = rig.card("inconsistent");
+    assert_eq!(inconsistent.state, CardState::Open);
+    assert_eq!(inconsistent.choice, None);
+    assert!(rig.audit("inconsistent-id").is_empty());
+    assert_eq!(rig.card(ordinary_key).state, CardState::Applied);
+    assert!(rt.flow(FLOW).unwrap().unwrap().enabled);
+}
+
+#[test]
 fn a_run_in_needs_reconcile_raises_one_card_per_unknown_call_to_the_operator_only() {
     let rig = Rig::new("decision-reconcile-card", None);
     let run = rig.lost_post(POST);

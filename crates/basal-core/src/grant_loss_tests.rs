@@ -884,6 +884,41 @@ fn a_flow_that_an_earlier_build_paused_for_a_replaced_version_goes_on() {
     assert_eq!(f.rt.grant_losses().unwrap()[0].state, "cleared");
 }
 
+#[test]
+fn restored_home_wait_defers_passive_permission_recovery_but_not_disabling() {
+    let f = paused_for_the_replaced_version("polling");
+    let store = f.rt.store();
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES ('restore.home.wait:old-agent','fixture')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let writes = store.write_transactions_for_test();
+    f.rt.resume_replaced_versions_after_update().unwrap();
+    assert_eq!(store.write_transactions_for_test(), writes);
+    assert!(!f.rt.flow("flow").unwrap().unwrap().enabled);
+    // Checks for the superseded version no longer stand, even if its owner waits.
+    assert_eq!(f.rt.poll_lost_grants().unwrap(), 0);
+    assert_eq!(f.rt.grant_losses().unwrap()[0].state, "cleared");
+    assert!(!f.rt.flow("flow").unwrap().unwrap().enabled);
+    assert!(f.rt.decisions_due().unwrap().is_empty());
+
+    let operator = crate::Actor::Operator("operator".into());
+    f.rt.disable_flow("flow", &operator, "operator_stop")
+        .unwrap();
+    store
+        .write(|tx| crate::restore_at_rest::home_wait::clear_in_tx(tx, "old-agent"))
+        .unwrap();
+    f.rt.resume_replaced_versions_after_update().unwrap();
+    let stopped = f.rt.flow("flow").unwrap().unwrap();
+    assert!(!stopped.enabled);
+    assert_eq!(stopped.disabled_reason.as_deref(), Some("operator_stop"));
+}
+
 /// The start leaves the flows of a held agent alone, so the end of the hold does
 /// the same for that agent.
 #[test]

@@ -2,6 +2,52 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn restored_home_wait_blocks_approving_an_ownerless_flow() {
+    let f = crate::runtime_authorization_regressions::TestRuntime::new();
+    let rt = &f.rt;
+    let flow = "ownerless";
+    rt.store().write(|tx| {
+        tx.execute("INSERT INTO flows(flow_id,created_at,state,disabled_by) VALUES (?1,1,'disabled','basal')", [flow])?;
+        for (version, author) in [(1, "local:unverified"), (2, "waiting-agent")] {
+            let manifest = json!({"id":flow,"version":version,"purpose":"Test attribution",
+                "explanation":"An approval must check the owner it would assign.","trigger":{"schedule":{"interval":"1h"}}}).to_string();
+            tx.execute("INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+                VALUES (?1,?2,zeroblob(32),?3,'return 1',?4,'validated',1)", params![flow,version,manifest,author])?;
+        }
+        assert_eq!(crate::agent_move::restored_use::flow_owner(tx, flow)?, None);
+        tx.execute("INSERT INTO meta(key,value) VALUES ('restore.home.wait:waiting-agent','fixture')", [])?;
+        Ok(())
+    }).unwrap();
+    assert!(matches!(
+        rt.approve(flow, 2, &[0; 32], "approval"),
+        Err(InstallError::Store(CoreError::RestoreHomePending))
+    ));
+    assert!(!rt.flow(flow).unwrap().unwrap().enabled);
+    assert!(rt.cards(flow).unwrap().is_empty());
+    assert!(
+        rt.store()
+            .read(|c| crate::serving_install::current(c, flow))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        rt.store()
+            .read(|c| crate::schedule::table::load(c, flow))
+            .unwrap()
+            .is_none()
+    );
+
+    rt.store()
+        .write(|tx| crate::restore_at_rest::home_wait::clear_in_tx(tx, "waiting-agent"))
+        .unwrap();
+    rt.approve(flow, 2, &[0; 32], "approval").unwrap();
+    assert_eq!(
+        rt.flow(flow).unwrap().unwrap().owner.as_deref(),
+        Some("waiting-agent")
+    );
+}
+
+#[test]
 fn attribution_flow_approval_is_atomic_and_owner_changes_supersede() {
     let mut c = crate::sqlite::open_in_memory().unwrap();
     for m in crate::schema::MIGRATIONS {
