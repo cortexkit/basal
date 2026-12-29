@@ -194,6 +194,7 @@ pub enum InstallError {
     CatalogCheckPending,
     CatalogPinNotInstalled,
     RestoredApprovalRequired,
+    RestoredVersionRemoved,
     /// An agent tried to enable a flow whose current disable it did not
     /// make itself (the operator's, or the runtime's auto-disable).
     NotYourDisable {
@@ -368,6 +369,7 @@ impl std::fmt::Display for InstallError {
             Self::RestoredApprovalRequired => f.write_str(
                 "This automation came from another computer. The operator has to resume it in Automations.",
             )?,
+            Self::RestoredVersionRemoved => f.write_str("the operator removed this saved version")?,
             Self::NotYourDisable {
                 flow_id,
                 disabled_by,
@@ -1286,16 +1288,9 @@ fn check_install(
                 version: manifest.version,
             });
         }
-        return Ok(());
+        return refuse_restored_install(conn, &manifest.id, manifest.version);
     }
-    let approved: Option<Option<u32>> = conn
-        .query_row(
-            "SELECT approved_version FROM flows WHERE flow_id=?1",
-            [&manifest.id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(approved) = approved.flatten().filter(|v| *v >= manifest.version) {
+    if let Some(approved) = version_floor(conn, &manifest.id)?.filter(|v| *v >= manifest.version) {
         return Err(InstallError::StaleVersion {
             flow_id: manifest.id.clone(),
             version: manifest.version,
@@ -1303,6 +1298,56 @@ fn check_install(
         });
     }
     Ok(())
+}
+
+fn version_floor(conn: &Connection, flow_id: &str) -> Result<Option<u32>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT COALESCE(w.version,f.approved_version)
+             FROM flows f LEFT JOIN restored_customs w USING(flow_id) WHERE f.flow_id=?1",
+        )?
+        .query_row([flow_id], |r| r.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// A stored version normally has an idempotent install path. A copied
+/// approval is different: only a local Resume can ask for the pinned bytes.
+pub(crate) fn refuse_restored_install(
+    conn: &Connection,
+    flow_id: &str,
+    version: u32,
+) -> std::result::Result<(), InstallError> {
+    let restored = conn
+        .query_row(
+            "SELECT w.version,i.state='approved' OR i.approved_at IS NOT NULL,i.revoked_at IS NOT NULL
+             FROM restored_customs w JOIN installs i USING(flow_id)
+             WHERE w.flow_id=?1 AND i.version=?2 AND i.version<=w.version",
+            params![flow_id, version],
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)),
+        )
+        .optional()?;
+    let Some((pin, previously_approved, revoked)) = restored else {
+        return Ok(());
+    };
+    Err(if revoked {
+        InstallError::Revoked {
+            flow_id: flow_id.to_owned(),
+            version,
+        }
+    } else if version == pin || previously_approved {
+        if uninstalled(conn, flow_id)? {
+            InstallError::RestoredVersionRemoved
+        } else {
+            InstallError::RestoredApprovalRequired
+        }
+    } else {
+        InstallError::StaleVersion {
+            flow_id: flow_id.to_owned(),
+            version,
+            approved: pin,
+        }
+    })
 }
 
 fn check_flow_id(conn: &Connection, flow_id: &str) -> std::result::Result<(), InstallError> {
@@ -1344,6 +1389,7 @@ pub fn record(
         .optional()?;
     if let Some(existing) = existing {
         if existing.as_slice() == hash.as_slice() {
+            refuse_restored_install(tx, &flow_id, version)?;
             return Ok(Installed {
                 flow_id,
                 version,
@@ -1354,19 +1400,11 @@ pub fn record(
         }
         return Err(InstallError::VersionExists { flow_id, version });
     }
-    let approved: Option<i64> = tx.query_row(
-        "SELECT approved_version FROM flows WHERE flow_id = ?1",
-        [&flow_id],
-        |r| r.get(0),
-    )?;
-    if let Some(approved) = approved
-        && approved >= version_i64(version)
-    {
+    if let Some(approved) = version_floor(tx, &flow_id)?.filter(|v| *v >= version) {
         return Err(InstallError::StaleVersion {
             flow_id,
             version,
-            approved: u32::try_from(approved)
-                .map_err(|_| CoreError::Corrupt(format!("approved version {approved}")))?,
+            approved,
         });
     }
     tx.execute(
@@ -1548,36 +1586,19 @@ pub(crate) fn approve_with_resolved_agents(
             version,
         });
     }
-    if let Some(pin) = crate::restore_at_rest::customs::pin(tx, flow_id)?
-        && version <= pin
-    {
-        return Err(if version == pin || state == "approved" {
-            InstallError::RestoredApprovalRequired
-        } else {
-            InstallError::StaleVersion {
-                flow_id: flow_id.to_owned(),
-                version,
-                approved: pin,
-            }
-        });
-    }
+    use crate::restore_at_rest::customs;
+    refuse_restored_install(tx, flow_id, version)?;
     if state == "approved" {
         // A retried approval changes nothing, its schedule included.
         let has_schedule = schedule::table::load(tx, flow_id)?.is_some();
         return Ok(has_schedule.then_some(Approval::Unchanged));
     }
-    let approved: Option<i64> = tx.query_row(
-        "SELECT approved_version FROM flows WHERE flow_id = ?1",
-        [flow_id],
-        |r| r.get(0),
-    )?;
-    if state == "superseded" || approved.is_some_and(|a| a >= version_i64(version)) {
+    let approved = version_floor(tx, flow_id)?;
+    if state == "superseded" || approved.is_some_and(|a| a >= version) {
         return Err(InstallError::StaleVersion {
             flow_id: flow_id.to_owned(),
             version,
-            approved: approved
-                .and_then(|a| u32::try_from(a).ok())
-                .unwrap_or(version),
+            approved: approved.unwrap_or(version),
         });
     }
     // An approval both replaces attribution and makes a version serve. Check
@@ -1614,6 +1635,10 @@ pub(crate) fn approve_with_resolved_agents(
     } else {
         None
     };
+    if customs::pin(tx, flow_id)?.is_some() {
+        customs::displace_attempt(tx, flow_id, now_ms)?;
+        tx.execute("DELETE FROM restored_customs WHERE flow_id=?1", [flow_id])?;
+    }
     supersede_older_pending_cards(tx, flow_id, version, now_ms)?;
     crate::secret_revocation::retire_approved(tx, flow_id, now_ms)?;
     tx.execute(
@@ -2442,6 +2467,15 @@ impl Runtime {
             self.store()
                 .read(|conn| Ok(check_install_owner(conn, &manifest.id, &request.author)))??;
         }
+        if stored_hash.is_some() {
+            self.store().read(|conn| {
+                Ok(refuse_restored_install(
+                    conn,
+                    &manifest.id,
+                    manifest.version,
+                ))
+            })??;
+        }
         // Parse/intake errors precede version text, immutable-byte conflicts
         // and stale versions; all precede catalog/provider validation. These
         // state-dependent refusals are rechecked under the writer before use.
@@ -2472,6 +2506,9 @@ impl Runtime {
             crate::agent_move::refuse_held_flow(tx, &manifest.id)?;
             if require_owner {
                 check_install_owner(tx, &manifest.id, &request.author)?;
+            }
+            if stored_hash.is_some() {
+                refuse_restored_install(tx, &manifest.id, manifest.version)?;
             }
             if local_request {
                 if stored_hash.is_none() {
@@ -2686,6 +2723,7 @@ impl Runtime {
                 return Ok(false);
             }
             let owner = crate::agent_move::restored_use::flow_owner(tx, flow_id)?;
+            crate::restore_at_rest::customs::displace_attempt(tx, flow_id, now)?;
             disable(tx, flow_id, actor, "uninstalled", now)?;
             if facts.is_instance() {
                 crate::templates::end(tx, flow_id, now)?;

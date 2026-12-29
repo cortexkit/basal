@@ -542,6 +542,9 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
+    #[path = "flow_tool_restored_floor_tests.rs"]
+    mod restored_floor;
+
     use super::*;
     use crate::module::{Hosts, ModuleConfig};
     use crate::pool::{PoolConfig, ProcessSpawner};

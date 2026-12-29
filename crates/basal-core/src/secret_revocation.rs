@@ -13,7 +13,13 @@ pub(crate) fn enqueue(
     retirement: bool,
     now: i64,
 ) -> Result<()> {
-    let mut statement = tx.prepare("SELECT c.install_id,i.version,i.manifest FROM install_cards c JOIN installs i USING(flow_id,version) WHERE c.flow_id=?1 AND (?2 IS NULL OR c.version=?2) AND c.install_id IS NOT NULL AND (instr(i.manifest,'secrets')>0 OR instr(i.manifest,char(92))>0)")?;
+    // Closing a local Resume attempt queues revocation for that installation.
+    // Uninstall skips the restored version in its general sweep so it does
+    // not queue the same cleanup again.
+    let mut statement = tx.prepare("SELECT c.install_id,i.version,i.manifest FROM install_cards c JOIN installs i USING(flow_id,version)
+        WHERE c.flow_id=?1 AND (?2 IS NULL OR c.version=?2) AND c.install_id IS NOT NULL
+          AND (instr(i.manifest,'secrets')>0 OR instr(i.manifest,char(92))>0)
+          AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM restored_customs w WHERE w.flow_id=c.flow_id AND w.version=c.version))")?;
     let rows = statement
         .query_map(params![flow, version], |row| {
             Ok((

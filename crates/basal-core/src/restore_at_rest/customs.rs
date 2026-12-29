@@ -1,14 +1,39 @@
 use std::collections::BTreeSet;
 
+use basal_host::consent::InstallKind;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
-use crate::Result;
+use crate::{Result, cards};
 
 pub(crate) fn pin(conn: &Connection, flow: &str) -> Result<Option<u32>> {
     Ok(conn
         .prepare_cached("SELECT version FROM restored_customs WHERE flow_id=?1")?
         .query_row([flow], |row| row.get(0))
         .optional()?)
+}
+
+/// End only the attempt linked to this wait. Advance the revision even when
+/// there is no attempt, so an earlier Resume preparation cannot reserve one.
+pub(crate) fn displace_attempt(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<()> {
+    let linked: Option<String> = tx
+        .query_row(
+            "SELECT c.card_id FROM restored_customs w JOIN install_cards c USING(flow_id,version)
+             WHERE w.flow_id=?1 AND c.install_id=w.install_id AND c.state='pending'",
+            [flow],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(card_id) = linked
+        && let Some(card) = cards::load(tx, &card_id)?
+    {
+        cards::enqueue_withdrawals(tx, InstallKind::Flow, "card_id=?1", [&card_id])?;
+        cards::finish_attempt(tx, InstallKind::Flow, &card, "stale", None, now)?;
+    }
+    tx.execute(
+        "UPDATE restored_customs SET install_id=NULL,revision=revision+1 WHERE flow_id=?1",
+        [flow],
+    )?;
+    Ok(())
 }
 
 pub(super) fn finish(

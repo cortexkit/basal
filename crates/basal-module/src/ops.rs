@@ -706,6 +706,7 @@ impl InstallFiler {
             | InstallError::RestoredApprovalRequired => {
                 OpError::new("not_permitted", e.to_string())
             }
+            InstallError::RestoredVersionRemoved => OpError::new("not_permitted", STAYS_REMOVED_NOTE),
             InstallError::ForeignAgentTarget {
                 field,
                 agent,
