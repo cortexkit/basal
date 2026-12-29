@@ -10,6 +10,9 @@ use crate::process::WorkerLaunch;
 
 use super::*;
 
+#[path = "swap_promotion_tests.rs"]
+mod promotion_tests;
+
 const LATER: i64 = UNDONE_AT + 100_000;
 const PENDING_EDGES: usize = 6;
 
@@ -182,12 +185,12 @@ async fn started_undo_retries_every_cut_with_the_published_exchange() {
                     },
                 )
                 .await;
-                let PrivateUndoOutcome::Pending(binding) = result.unwrap_or_else(|error| {
+                let PrivateUndoOutcome::Ready(binding) = result.unwrap_or_else(|error| {
                     panic!("{origin:?}/{original_kind} cut {stop}: {error:?}")
                 }) else {
-                    panic!("a started Undo must return the pending exchange");
+                    panic!("a completed started Undo must return the ready exchange");
                 };
-                let bytes = fs::read(&pending).unwrap();
+                let bytes = fs::read(&ready).unwrap();
                 if let Some(previous) = &previous {
                     assert_eq!(&bytes, previous);
                     let expected_sync = if done {
@@ -202,9 +205,16 @@ async fn started_undo_retries_every_cut_with_the_published_exchange() {
                 }
                 if done {
                     assert_eq!(
-                        observed.len(),
-                        2,
-                        "a completed receipt only needs its parent synced"
+                        observed,
+                        [
+                            (Operation::SyncParent, Edge::Before, run.undo.join(UNDONE)),
+                            (Operation::SyncParent, Edge::After, run.undo.join(UNDONE)),
+                            (Operation::Rename, Edge::Before, ready.clone()),
+                            (Operation::Rename, Edge::After, ready.clone()),
+                            (Operation::SyncParent, Edge::Before, ready.clone()),
+                            (Operation::SyncParent, Edge::After, ready.clone()),
+                        ],
+                        "a completed receipt only needs promotion"
                     );
                 }
                 let (record, digest) = HandoffRecord::read(bytes.as_slice()).unwrap();
@@ -217,7 +227,7 @@ async fn started_undo_retries_every_cut_with_the_published_exchange() {
                 );
                 assert!(binding.exchange_id == *record.exchange_id());
                 assert!(binding.handoff_digest == digest);
-                assert!(!ready.exists());
+                assert!(!pending.exists());
                 assert!(!run.undo.join(ORIGINAL).exists());
                 assert_eq!(optional_tree(&run.data), original);
                 assert_eq!(snapshot(&run.undo.join(TAKEN_BACK)), replacement);
@@ -310,8 +320,10 @@ async fn partial_handoff_retries_after_changed_step_refuses_without_writing() {
         &mut disk::unobserved,
     )
     .await;
-    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Pending(_)));
-    assert_eq!(fs::read(&pending).unwrap(), published);
+    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Ready(_)));
+    let (_, ready) = siblings(&run);
+    assert!(!pending.exists());
+    assert_eq!(fs::read(&ready).unwrap(), published);
     assert_eq!(snapshot(&run.data), original);
     assert_eq!(snapshot(&run.undo.join(TAKEN_BACK)), replacement);
 }
@@ -337,6 +349,11 @@ async fn retry_refuses_conflicting_siblings_and_undoing_without_pending() {
     }
     fs::copy(&pending, &ready).unwrap();
     assert_retry_refused(&run).await;
+    fs::remove_file(&ready).unwrap();
+    // A ready record must be checked against the exact completed exchange.
+    let mut bytes = fs::read(&pending).unwrap();
+    bytes.push(b' ');
+    fs::write(&ready, bytes).unwrap();
     fs::remove_file(&pending).unwrap();
     assert_retry_refused(&run).await;
 }
@@ -380,7 +397,7 @@ async fn pending_retry_checks_the_live_wal_and_saved_original_before_writing() {
         &mut disk::unobserved,
     )
     .await;
-    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Pending(_)));
+    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Ready(_)));
 }
 
 #[tokio::test]
@@ -422,5 +439,5 @@ async fn bound_undoing_and_undone_retry_require_the_exact_current_proofs() {
         &mut disk::unobserved,
     )
     .await;
-    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Pending(_)));
+    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Ready(_)));
 }

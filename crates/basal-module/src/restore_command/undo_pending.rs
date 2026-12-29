@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use basal_proto::util::hex;
 
@@ -13,15 +13,38 @@ use super::super::undo_handoff::{
 use super::{disk, file_location, sync_record_temporary};
 use crate::restore_lock::RestoreLock;
 
-/// A checked pending record and the handle that pins its file identity until the retry is done.
-pub(super) struct PendingHandoff<'lock> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Sibling {
+    Pending,
+    Ready,
+}
+
+impl Sibling {
+    fn path(self, lock: &RestoreLock) -> io::Result<PathBuf> {
+        match self {
+            Self::Pending => lock.pending_path(),
+            Self::Ready => lock.ready_path(),
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Pending => Self::Ready,
+            Self::Ready => Self::Pending,
+        }
+    }
+}
+
+/// A checked sibling record and the handle that pins its file identity until the retry is done.
+pub(super) struct OpenedHandoff<'lock> {
     lock: &'lock RestoreLock,
+    sibling: Sibling,
     file: File,
     record: HandoffRecord,
     digest: HandoffDigest,
 }
 
-impl PendingHandoff<'_> {
+impl OpenedHandoff<'_> {
     pub(super) fn record(&self) -> &HandoffRecord {
         &self.record
     }
@@ -33,12 +56,19 @@ impl PendingHandoff<'_> {
     /// Once the caller has checked the retry's layout and bindings, sync the existing name.
     pub(super) fn resync(&self, observer: &mut impl disk::Observe) -> io::Result<()> {
         (|| {
-            let current = read_pending(self.lock)?;
+            self.check_current()?;
+            disk::sync_parent(&self.sibling.path(self.lock)?, observer)
+        })()
+        .map_err(redact)
+    }
+
+    pub(super) fn check_current(&self) -> io::Result<()> {
+        (|| {
+            let current = read_sibling(self.lock, self.sibling)?;
             require(
                 file_identity(&current.file)? == file_identity(&self.file)?
                     && current.digest == self.digest,
-            )?;
-            disk::sync_parent(&self.lock.pending_path()?, observer)
+            )
         })()
         .map_err(redact)
     }
@@ -51,7 +81,7 @@ pub(super) fn publish_pending<'lock>(
     window: CaptureWindow,
     original: Original,
     observer: &mut impl disk::Observe,
-) -> io::Result<PendingHandoff<'lock>> {
+) -> io::Result<OpenedHandoff<'lock>> {
     (|| {
         let lock = captured.lock();
         lock.check_publication_leaf()?;
@@ -73,31 +103,57 @@ pub(super) fn reopen_pending<'lock>(
     lock: &'lock RestoreLock,
     run_id: &str,
     intent: IntentDigest,
-) -> io::Result<PendingHandoff<'lock>> {
+) -> io::Result<OpenedHandoff<'lock>> {
+    reopen(lock, Sibling::Pending, run_id, intent)
+}
+
+pub(super) fn reopen<'lock>(
+    lock: &'lock RestoreLock,
+    sibling: Sibling,
+    run_id: &str,
+    intent: IntentDigest,
+) -> io::Result<OpenedHandoff<'lock>> {
     (|| {
-        let pending = read_pending(lock)?;
-        pending.record.check_step(StepBinding {
+        let opened = read_sibling(lock, sibling)?;
+        opened.record.check_step(StepBinding {
             run_id,
             intent,
             destination: DestinationDigest::of_canonical_path(lock.canonical_folder()),
         })?;
-        Ok(pending)
+        Ok(opened)
     })()
     .map_err(redact)
 }
 
-fn read_pending(lock: &RestoreLock) -> io::Result<PendingHandoff<'_>> {
-    match fs::symlink_metadata(lock.ready_path()?) {
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-        Ok(_) => return Err(ErrorKind::InvalidData.into()),
+pub(super) fn sibling(lock: &RestoreLock) -> io::Result<Option<Sibling>> {
+    match (
+        present(lock, Sibling::Pending),
+        present(lock, Sibling::Ready),
+    ) {
+        (Ok(false), Ok(false)) => Ok(None),
+        (Ok(true), Ok(false)) => Ok(Some(Sibling::Pending)),
+        (Ok(false), Ok(true)) => Ok(Some(Sibling::Ready)),
+        _ => Err(ErrorKind::InvalidData.into()),
     }
-    let file = open_regular(&lock.pending_path()?, false)?;
+}
+
+fn present(lock: &RestoreLock, sibling: Sibling) -> io::Result<bool> {
+    match fs::symlink_metadata(sibling.path(lock)?) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+        Ok(_) => Ok(true),
+    }
+}
+
+fn read_sibling(lock: &RestoreLock, sibling: Sibling) -> io::Result<OpenedHandoff<'_>> {
+    require(!present(lock, sibling.other())?)?;
+    let file = open_regular(&sibling.path(lock)?, false)?;
     file_identity(&file)?;
     disk::check_private_record(&file)?;
     let (record, digest) = HandoffRecord::read(&file)?;
-    Ok(PendingHandoff {
+    Ok(OpenedHandoff {
         lock,
+        sibling,
         file,
         record,
         digest,
