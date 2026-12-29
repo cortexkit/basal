@@ -275,6 +275,19 @@ fn check_key(subject: &Value, binding: &Value, ask: &GrantAsk<'_>) -> Result<(),
     Ok(())
 }
 
+/// Recover the record named by a previously checked grant on an install card.
+/// The request id identifies the preparation, not the record the person signs.
+pub fn stored_record_id(entry: &Value) -> Option<String> {
+    let (_, record) = decode(entry["grant"]["record_b64url"].as_str()?)?;
+    if record["kind"] != "fleet-grant/v1" {
+        return None;
+    }
+    record["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 fn decode(encoded: &str) -> Option<(Vec<u8>, Value)> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
