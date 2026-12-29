@@ -331,6 +331,15 @@ fn prepare_in_tx(
         || earlier
             .as_ref()
             .is_some_and(|binding| binding.summary.replacement_checks_pending);
+    if !inputs.this_computer {
+        // The service keeps this computer's settings. Older stores also hold
+        // defaults imported from Agent Coordination, including allowed websites.
+        // A missing setting here must not grant access from the backup.
+        tx.execute(
+            "DELETE FROM meta WHERE key=?1",
+            [crate::install_policy::IMPORTED_INSTALL_SETTINGS_KEY],
+        )?;
+    }
 
     let mut held = BTreeSet::new();
     let mut reminders = BTreeMap::new();
