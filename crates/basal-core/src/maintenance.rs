@@ -416,5 +416,14 @@ mod tests {
             !plan.iter().any(|line| line.contains("SCAN schedules")),
             "{plan:?}"
         );
+        for catalog_lookup in [
+            "SEARCH active USING INDEX catalog_installs_active (package=?)",
+            "SEARCH i USING INDEX sqlite_autoindex_catalog_installs_1 (package=? AND version=?)",
+        ] {
+            assert!(
+                plan.iter().any(|line| line.contains(catalog_lookup)),
+                "{plan:?}"
+            );
+        }
     }
 }

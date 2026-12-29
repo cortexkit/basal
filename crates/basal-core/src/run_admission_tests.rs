@@ -285,12 +285,9 @@ fn waiting_catalog_fire_preserves_due_time_and_oldest_queued_payload() {
     assert_eq!(saved(), before);
     assert_eq!(due(), 181_000);
 
-    let no_writer = f.path(Arc::new(CrashOn {
-        boundary: Boundary::AdmissionCommitted,
-        after: 1,
-        seen: AtomicUsize::new(0),
-    }));
-    assert!(tick(&no_writer, 181_000).unwrap().new_runs().is_empty());
+    let writes = f.store.write_transactions_for_test();
+    assert!(tick(&path, 181_000).unwrap().new_runs().is_empty());
+    assert_eq!(f.store.write_transactions_for_test(), writes);
 
     // The old schedule is still on v1, but replacing the flow with checked v2
     // must plan its missed times before the schedule itself is replaced.
