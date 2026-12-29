@@ -147,7 +147,8 @@ pub struct Planned {
 
 /// Plans one schedule up to `now`, in the caller's transaction: stores its
 /// fires and advances it. Does nothing (returns `None`) when the schedule
-/// does not exist, is disabled, or is not due. Used where a new version is
+/// does not exist, is disabled, is not due, or is waiting for its owner's home
+/// to be confirmed. Used where a new version is
 /// about to replace the schedule, so the next due time it leaves behind is
 /// not announced.
 pub fn plan_flow(
@@ -156,6 +157,9 @@ pub fn plan_flow(
     now: Timestamp,
     config: &SchedulerConfig,
 ) -> Result<Option<Planned>> {
+    if crate::restore_at_rest::home_wait::blocks_execution(tx, flow_id)? {
+        return Ok(None);
+    }
     plan_flow_in(tx, flow_id, now, config, false)
 }
 
@@ -243,15 +247,18 @@ fn plan_flow_in(
     }))
 }
 
-/// Active schedules whose next due time is not after `now`. A flow frozen
-/// by a move is left unplanned, so its due times pass into missed time that
-/// its `missed` policy settles once the freeze lifts.
-pub fn due_flows(c: &rusqlite::Connection, now: Timestamp) -> Result<Vec<String>> {
-    let mut stmt = c.prepare(&format!(
+fn due_flows_sql() -> String {
+    format!(
         "SELECT flow_id FROM schedules WHERE state = 'active' AND next_due_ms IS NOT NULL \
          AND next_due_ms <= ?1 AND {} ORDER BY next_due_ms, flow_id",
-        crate::agent_move::not_held("schedules.flow_id")
-    ))?;
+        crate::admission::execution_ready_sql("schedules.flow_id")
+    )
+}
+
+/// Active schedules whose next due time is not after `now`. Leave a move-held
+/// or unconfirmed flow's due times untouched until it can plan them again.
+pub fn due_flows(c: &rusqlite::Connection, now: Timestamp) -> Result<Vec<String>> {
+    let mut stmt = c.prepare_cached(&due_flows_sql())?;
     let ids = stmt
         .query_map([to_ms(now)], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -268,7 +275,7 @@ pub(crate) fn flows_from_the_future(
     let mut stmt = c.prepare(&format!(
         "SELECT flow_id FROM schedules WHERE state = 'active' AND updated_at > ?2 \
          AND (next_due_ms IS NULL OR next_due_ms > ?1) AND {} ORDER BY flow_id",
-        crate::agent_move::not_held("schedules.flow_id")
+        crate::admission::execution_ready_sql("schedules.flow_id")
     ))?;
     let now = to_ms(now);
     let ids = stmt
@@ -346,6 +353,9 @@ pub(crate) fn admit_next_with(
     admit: impl Fn(&str, &str, JsonText) -> Result<Admission>,
 ) -> Result<Option<FireOutcome>> {
     let blocked = serde_json::json!(blocked).to_string();
+    let ready = crate::admission::execution_ready_sql("schedule_fires.flow_id");
+    // Selection and quarantine must agree on which row can be processed.
+    let eligible = format!("{ready} AND flow_id NOT IN (SELECT value FROM json_each(?1))");
     loop {
         // Admitting a fire can fail on stored data this build cannot use (a
         // planned payload that is not valid JSON, an approved manifest that
@@ -356,7 +366,7 @@ pub(crate) fn admit_next_with(
         // the planned fires, and go on to the next one, so one bad fire
         // cannot block every fire behind it.
         tx.execute_batch("SAVEPOINT schedule_admission")?;
-        match admit_oldest(tx, ctx, &blocked, &admit) {
+        match admit_oldest(tx, ctx, &blocked, &eligible, &admit) {
             Ok(fire) => {
                 tx.execute_batch("RELEASE schedule_admission")?;
                 return Ok(fire);
@@ -370,10 +380,10 @@ pub(crate) fn admit_next_with(
                     CoreError::Corrupt(detail) | CoreError::Invalid(detail) => detail,
                     other => other.to_string(),
                 };
-                tx.execute("INSERT INTO schedule_dropped(flow_id,trigger_id,due_ms,payload,reason,at) SELECT flow_id,trigger_id,due_ms,payload,'not_approved',?1 FROM schedule_fires WHERE flow_id NOT IN (SELECT value FROM json_each(?2)) ORDER BY seq ASC LIMIT 1", params![ctx.now_ms, blocked])?;
+                tx.execute(&format!("INSERT INTO schedule_dropped(flow_id,trigger_id,due_ms,payload,reason,at) SELECT flow_id,trigger_id,due_ms,payload,'not_approved',?2 FROM schedule_fires WHERE {eligible} ORDER BY seq LIMIT 1"), params![blocked, ctx.now_ms])?;
                 tx.execute("INSERT INTO audit(at,actor,action,detail) VALUES (?1,'runtime','schedule.corrupt',?2)", params![ctx.now_ms, serde_json::json!({"error":detail}).to_string()])?;
                 tx.execute(
-                    "DELETE FROM schedule_fires WHERE seq=(SELECT MIN(seq) FROM schedule_fires WHERE flow_id NOT IN (SELECT value FROM json_each(?1)))",
+                    &format!("DELETE FROM schedule_fires WHERE seq=(SELECT MIN(seq) FROM schedule_fires WHERE {eligible})"),
                     [&blocked],
                 )?;
             }
@@ -385,12 +395,15 @@ fn admit_oldest(
     tx: &Transaction,
     ctx: &AdmitContext,
     blocked: &str,
+    eligible: &str,
     admit: &impl Fn(&str, &str, JsonText) -> Result<Admission>,
 ) -> Result<Option<FireOutcome>> {
     let row = tx
         .query_row(
-            "SELECT seq, flow_id, trigger_id, due_ms, payload, version \
-             FROM schedule_fires WHERE flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY seq LIMIT 1",
+            &format!(
+                "SELECT seq, flow_id, trigger_id, due_ms, payload, version \
+             FROM schedule_fires WHERE {eligible} ORDER BY seq LIMIT 1"
+            ),
             [blocked],
             |r| {
                 Ok((
@@ -422,7 +435,7 @@ fn admit_oldest(
     let admission = admit(&flow_id, &trigger_id, trigger)?;
     if !matches!(
         admission,
-        Admission::Draining | Admission::StateBusy | Admission::Frozen
+        Admission::Draining | Admission::StateBusy | Admission::Frozen | Admission::RestorePending
     ) {
         if let Some(reason) = dropped_reason(&admission) {
             tx.execute(
@@ -474,4 +487,76 @@ pub fn dropped(c: &rusqlite::Connection) -> Result<Vec<DroppedFire>> {
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus;
+
+    #[test]
+    fn restored_home_wait_uses_one_indexed_key_in_the_correlated_due_query() {
+        let c = crate::runtime_authorization_regressions::connection();
+        c.execute_batch(
+            "INSERT INTO flows(flow_id,created_at,state) VALUES ('due',1,'enabled');
+             INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+                 VALUES ('due',1,zeroblob(32),'{}','','sole-author','validated',1);
+             INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
+                 VALUES ('due',1,'{}','active',1,2,1);",
+        ).unwrap();
+        let count_steps = || {
+            let mut query = c.prepare(&due_flows_sql()).unwrap();
+            assert_eq!(
+                query
+                    .query_map([2], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap(),
+                ["due"]
+            );
+            query.get_status(StatementStatus::VmStep)
+        };
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", due_flows_sql()))
+            .unwrap()
+            .query_map([2], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for (alias, key) in [
+            ("home_flow", "flow_id"),
+            ("authored", "flow_id"),
+            ("home_wait", "key"),
+        ] {
+            assert!(
+                plan.iter()
+                    .any(|line| line.starts_with(&format!("SEARCH {alias} "))
+                        && line.contains(&format!("({key}=?)"))),
+                "{plan:?}"
+            );
+        }
+        let baseline = count_steps();
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<512)
+                 INSERT INTO flows(flow_id,owner,created_at,state) SELECT 'other-'||i,'agent-'||i,1,'enabled' FROM n;
+             INSERT INTO meta SELECT 'restore.home.wait:'||owner,'restored' FROM flows WHERE owner IS NOT NULL;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4096)
+                 INSERT INTO meta SELECT 'history-'||i,'old' FROM n;",
+        ).unwrap();
+        assert_eq!(count_steps(), baseline);
+
+        c.execute(
+            "INSERT INTO meta VALUES ('restore.home.wait:sole-author','restored')",
+            [],
+        )
+        .unwrap();
+        let now = Timestamp::from_millisecond(2).unwrap();
+        assert!(due_flows(&c, now).unwrap().is_empty());
+        c.execute(
+            "INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+                 VALUES ('due',2,zeroblob(32),'{}','','another-author','validated',1)",
+            [],
+        ).unwrap();
+        assert_eq!(due_flows(&c, now).unwrap(), ["due"]);
+    }
 }

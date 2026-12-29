@@ -46,6 +46,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use self::restored_use::State as RestoreUse;
+use crate::restore_at_rest::home_wait;
 use crate::standing::{self, UNKNOWN_HASH};
 use crate::{CoreError, Result, catalog_use, packages::catalog_copies, schedule::SchedulerConfig};
 pub use stream::{DecodeError, FORMAT, STREAM_CAP, Staged};
@@ -1298,6 +1299,7 @@ pub fn release(
         catalog_copies::release_agent_copies(tx, agent, now_ms)?;
     }
     restored_use::clear_in_tx(tx, agent)?;
+    home_wait::clear_in_tx(tx, agent)?;
     Ok(Released {
         flows,
         queued_events,
@@ -1359,6 +1361,7 @@ pub fn archive(
         params![agent, cut_id, archive, now_ms],
     )?;
     restored_use::clear_in_tx(tx, agent)?;
+    home_wait::clear_in_tx(tx, agent)?;
     Ok(Released {
         flows,
         queued_events,
@@ -1386,6 +1389,7 @@ pub fn reopen_with_schedule(
         params![agent, archive_cut],
     )? > 0;
     if reopened {
+        home_wait::clear_in_tx(tx, agent)?;
         catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
         crate::templates::raise_early_ends(tx, now)?;
         restored_use::clear_in_tx(tx, agent)?;
@@ -2137,6 +2141,7 @@ fn write_staged(
     )?;
     catalog_use::request_sync(tx)?;
     restored_use::clear_in_tx(tx, agent)?;
+    home_wait::clear_in_tx(tx, agent)?;
     Ok(Ok(fingerprint(tx, agent)?))
 }
 

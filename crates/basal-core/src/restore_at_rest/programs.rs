@@ -150,6 +150,13 @@ impl ProgramExclusions {
         &self.run_id
     }
 
+    pub(super) fn released_store_id(&self) -> Option<&str> {
+        match &self.disposition {
+            Disposition::Released { store_id, .. } => Some(store_id),
+            Disposition::Held { .. } => None,
+        }
+    }
+
     pub(super) fn load(conn: &Connection) -> Result<Option<Self>> {
         let Some(text) = binding::meta(conn, KEY)? else {
             return Ok(None);
@@ -282,7 +289,14 @@ pub(super) fn check_fingerprint(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FINGERPRINT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn fingerprint(conn: &Connection) -> Result<(u64, String)> {
+    #[cfg(test)]
+    FINGERPRINT_READS.set(FINGERPRINT_READS.get() + 1);
     let mut statement = conn.prepare("SELECT run_id FROM restored_programs ORDER BY run_id")?;
     let mut ids = statement.query([])?;
     let mut hash = blake3::Hasher::new();

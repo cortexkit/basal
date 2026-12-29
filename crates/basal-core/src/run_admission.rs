@@ -577,10 +577,11 @@ impl RunAdmission {
         // This read is only a no-work fast path. All planning, expiry and
         // admission checks still share the fenced commit below when work exists.
         let (due, waiting) = self.store.read(|c| {
-            let not_held = crate::agent_move::not_held("schedules.flow_id");
+            let ready = admission::execution_ready_sql("schedules.flow_id");
             let due: bool = c.prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM schedules WHERE state='active' AND next_due_ms<=?1 AND {not_held})
-                  OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?3 AND {not_held})
+                "SELECT EXISTS(SELECT 1 FROM schedules WHERE state='active' AND next_due_ms<=?1 AND {ready})
+                  OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?3
+                    AND (next_due_ms IS NULL OR next_due_ms>?1) AND {ready})
                   OR EXISTS(SELECT 1 FROM template_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)
                   OR EXISTS(SELECT 1 FROM flow_version_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)"
             ))?.query_row(
@@ -599,7 +600,7 @@ impl RunAdmission {
             }
             let mut fires = c.prepare_cached(&format!(
                 "SELECT DISTINCT flow_id FROM schedule_fires WHERE {}",
-                crate::agent_move::not_held("schedule_fires.flow_id")
+                admission::execution_ready_sql("schedule_fires.flow_id")
             ))?;
             let mut flows = fires.query_map([], |r| r.get::<_, String>(0))?.peekable();
             if flows.peek().is_none() {
@@ -680,8 +681,8 @@ impl RunAdmission {
             };
             match fire.admission {
                 Admission::Draining => break,
-                // A frozen flow's fire waits planned, like an epoch change's.
-                Admission::StateBusy | Admission::Frozen => {
+                // A deferred fire remains planned without blocking other flows.
+                Admission::StateBusy | Admission::Frozen | Admission::RestorePending => {
                     blocked.insert(fire.flow_id);
                 }
                 _ => report.admitted.push(fire),
@@ -694,9 +695,11 @@ impl RunAdmission {
     /// flow's arrival order, using the same new-path admission transaction.
     pub fn drain_event_backlog(&self, ctx: &AdmitContext) -> Result<usize> {
         let not_held = crate::agent_move::not_held("f.flow_id");
+        let ready = admission::execution_ready_sql("f.flow_id");
         let pending = self.store.read(|c| {
             Ok(c.prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND (f.state='enabled' OR {ENDED}) AND {not_held})",
+                "SELECT EXISTS(SELECT 1 FROM event_receipts e JOIN flows f USING(flow_id)
+                 WHERE e.state='backlog' AND (({ENDED} AND {not_held}) OR (f.state='enabled' AND {ready})))",
             ))?.query_row(
                 [ctx.now_ms],
                 |r| r.get::<_, bool>(0),
@@ -732,7 +735,7 @@ impl RunAdmission {
                 // The `+` keeps SQLite on the index of waiting rows instead of
                 // a walk through every receipt in rowid order.
                 let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(&format!(
-                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND {not_held} AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY +e.rowid LIMIT ?2"
+                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND {ready} AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY +e.rowid LIMIT ?2"
                 ))?.query_map(params![serde_json::json!(blocked).to_string(), crate::store::sqlite_integer(DRAIN_ROWS)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
                 let more = pending.len() == DRAIN_ROWS;
                 for (rowid, flow, encoded, first) in pending {

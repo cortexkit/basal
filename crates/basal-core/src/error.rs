@@ -49,6 +49,8 @@ pub enum CoreError {
     /// The agent's flows are being moved to another computer, or live there or
     /// in an archive now, so they can't be changed here.
     AgentHeld(String),
+    /// A restored Fonso must be confirmed here before its automations can run.
+    RestoreHomePending,
     /// The run cannot start yet: an earlier run of its flow has not reached
     /// a terminal state and holds the flow's concurrency slot.
     SlotBusy {
@@ -89,6 +91,7 @@ impl fmt::Display for CoreError {
             Self::AgentHeld(agent) => {
                 write!(f, "agent {agent} is moving or no longer lives here")
             }
+            Self::RestoreHomePending => f.write_str("This Fonso's location is not yet confirmed."),
             Self::SlotBusy { run_id, holder } => {
                 write!(
                     f,

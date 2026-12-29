@@ -867,6 +867,68 @@ fn a_start_writes_nothing_for_a_creation_run_that_cannot_start() {
 }
 
 #[test]
+fn restored_home_wait_creation_sweep_looks_up_only_creation_keys_and_the_owner_key() {
+    use rusqlite::{StatementStatus, params};
+
+    let c = crate::runtime_authorization_regressions::connection();
+    c.execute_batch(
+        "INSERT INTO flows(flow_id,created_at,state) VALUES ('owed',1,'enabled');
+         INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at)
+             VALUES ('owed',1,zeroblob(32),'{}','','sole-author','validated',1);
+         INSERT INTO template_instances(flow_id,params,grant_guards,expires_at,incarnation)
+             VALUES ('owed','{}','[]',10,2);
+         INSERT INTO meta VALUES ('creation_missing:owed','2');",
+    )
+    .unwrap();
+    let args = params![
+        super::CREATION_MISSING_PREFIX,
+        super::CREATION_MISSING_END,
+        2
+    ];
+    let sql = super::owing_creation_sql();
+    let plan = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(args, |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|line| line.starts_with("SEARCH m ") && line.contains("(key>? AND key<?)")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|line| line.starts_with("SEARCH home_wait ") && line.contains("(key=?)")),
+        "{plan:?}"
+    );
+    let steps = || {
+        let mut query = c.prepare(&sql).unwrap();
+        assert_eq!(
+            query.query_row(args, |r| r.get::<_, String>(0)).unwrap(),
+            "owed"
+        );
+        query.get_status(StatementStatus::VmStep)
+    };
+    let baseline = steps();
+    c.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO meta SELECT 'restore.home.wait:agent-'||i,'restored' FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO meta SELECT 'history-'||i,'old' FROM n;",
+    )
+    .unwrap();
+    assert_eq!(steps(), baseline);
+    c.execute(
+        "INSERT INTO meta VALUES ('restore.home.wait:sole-author','restored')",
+        [],
+    )
+    .unwrap();
+    assert!(super::owing_creation(&c, 2).unwrap().is_empty());
+}
+
+#[test]
 fn a_resume_starts_no_creation_run_of_a_version_without_one() {
     let f = runtime();
     store_template(&f);

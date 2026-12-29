@@ -132,8 +132,17 @@ pub enum RestoreHold {
 enum CachedRestore {
     Pristine,
     Held(Arc<restore_at_rest::Summary>),
-    Released { program_floor: u64 },
+    Released {
+        program_floor: u64,
+        run_id: Arc<str>,
+    },
     Invalid(Arc<str>),
+}
+
+pub(crate) enum HomeWaitServing {
+    NotServing,
+    Pristine,
+    Released(Arc<str>),
 }
 
 pub struct Store {
@@ -154,6 +163,7 @@ pub struct Store {
     pub(crate) restore_preparation: Mutex<()>,
     clock: Mutex<crate::clock::Clock>,
     fresh: bool,
+    serving: bool,
     /// Set for the scratch store of a dry run.
     disposable: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -275,6 +285,7 @@ impl Store {
             restore_preparation: Mutex::new(()),
             clock: Mutex::new(crate::clock::Clock::system()),
             fresh: false,
+            serving,
             disposable: storage_namespace == DRY_RUN_OWNER_NAMESPACE,
             #[cfg(any(test, feature = "test-support"))]
             write_transactions: std::sync::atomic::AtomicU64::new(0),
@@ -360,6 +371,17 @@ impl Store {
         )
     }
 
+    pub(crate) fn home_wait_serving(&self) -> HomeWaitServing {
+        if !self.serving {
+            return HomeWaitServing::NotServing;
+        }
+        match &*self.restore.lock().unwrap() {
+            CachedRestore::Pristine => HomeWaitServing::Pristine,
+            CachedRestore::Released { run_id, .. } => HomeWaitServing::Released(run_id.clone()),
+            CachedRestore::Held(_) | CachedRestore::Invalid(_) => HomeWaitServing::NotServing,
+        }
+    }
+
     /// Binding for cards filed by this store. Held and invalid stores cannot file.
     pub fn consent_restore_store(&self) -> Result<Option<&str>> {
         match &*self.restore.lock().unwrap() {
@@ -392,7 +414,7 @@ impl Store {
             CachedRestore::Held(summary) => {
                 Ok(Some(summary.old_rows_through.codemode_late_results))
             }
-            CachedRestore::Released { program_floor } => Ok(Some(*program_floor)),
+            CachedRestore::Released { program_floor, .. } => Ok(Some(*program_floor)),
             CachedRestore::Invalid(reason) => Err(CoreError::Corrupt(reason.to_string())),
         }
     }
@@ -717,6 +739,7 @@ fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, CachedR
                 id,
                 CachedRestore::Released {
                     program_floor: record.codemode_late_results,
+                    run_id: record.run_id().into(),
                 },
             )
         }

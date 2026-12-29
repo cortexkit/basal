@@ -265,10 +265,7 @@ pub(crate) mod preview;
 mod retirement;
 pub(crate) use retirement::live_versions;
 
-const SCOPE_ALL: &str = concat!(
-    scope_facts!(all, scope_columns!(), every flow),
-    " ORDER BY flow_id,version,install_id"
-);
+const SCOPE_ALL: &str = scope_facts!(all, scope_columns!(), every flow);
 const SCOPE_ONE: &str = concat!(
     scope_facts!(all, scope_columns!(), one flow),
     " AND c.version=?3 AND
@@ -515,8 +512,11 @@ pub(crate) fn scope_row(row: &Row<'_>) -> rusqlite::Result<ScopeRow> {
 }
 
 pub(crate) fn scope_all(conn: &Connection, now: i64) -> Result<Vec<ScopeRow>> {
+    let waiting = crate::restore_at_rest::home_wait::blocks_execution_sql("c.flow_id");
     Ok(conn
-        .prepare_cached(SCOPE_ALL)?
+        .prepare_cached(&format!(
+            "{SCOPE_ALL} AND NOT {waiting} ORDER BY flow_id,version,install_id"
+        ))?
         .query_map([now], scope_row)?
         .collect::<rusqlite::Result<_>>()?)
 }

@@ -209,6 +209,8 @@ fn every_table_the_candidates_read_rings_or_is_left_out_on_purpose() {
         .iter()
         .copied()
         .chain(marked)
+        // Only clearing a home wait, not every meta write, changes scopes.
+        .chain(["meta"])
         .chain(delays_an_end_only)
         .map(str::to_owned)
         .collect();

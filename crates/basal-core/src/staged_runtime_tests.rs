@@ -284,6 +284,98 @@ fn suspended(awaited: Vec<u64>) -> WorkerMessage {
         result: ActivationResult::Suspended { awaited },
     }
 }
+
+#[test]
+fn restored_home_wait_defers_admission_activation_and_route_publication() {
+    let f = Fixture::new(false);
+    for flow in ["explicit", "sole-author", "unrelated", "local", "paused"] {
+        f.install(flow, 1, json!({}));
+    }
+    let pending = f.admit("explicit", "pre-existing");
+    // Keep the flow enabled and the run unclaimed so the wait is the only
+    // obstacle to execution.
+    f.rt.store()
+        .write(|tx| {
+            tx.execute_batch(
+                "UPDATE flows SET owner='agent_reader' WHERE flow_id IN ('explicit','paused');
+             UPDATE flows SET owner='agent_other' WHERE flow_id='unrelated';
+             UPDATE flows SET owner=NULL WHERE flow_id='sole-author';
+             UPDATE installs SET author='agent_reader' WHERE flow_id IN ('sole-author','unrelated');
+             INSERT INTO meta VALUES ('restore.home.wait:agent_reader','restored');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.rt.disable_flow(
+        "paused",
+        &crate::install::Actor::Operator("test".into()),
+        "independent pause",
+    )
+    .unwrap();
+    for flow in ["explicit", "sole-author"] {
+        assert_eq!(
+            f.rt.admit_trigger(flow, "during-wait", JsonText::null())
+                .unwrap(),
+            Admission::RestorePending,
+            "{flow}"
+        );
+    }
+    assert!(f.rt.startable().unwrap().is_empty());
+    let mut worker = ScriptedWorker::new(vec![finished()]);
+    let end = f.rt.activate(&pending, &mut worker).unwrap();
+    assert!(
+        matches!(end, ActivationEnd::Deferred { detail, .. } if detail.contains("location is not yet confirmed"))
+    );
+    assert!(worker.sent.is_empty());
+    assert_eq!(f.rt.activation_count(&pending).unwrap(), 0);
+    assert_eq!(f.rt.run(&pending).unwrap().deadline_at, None);
+
+    f.rt.store()
+        .read(|c| {
+            let flows = crate::standing::scope_all(c, f.clock.now_ms())?
+                .into_iter()
+                .map(|candidate| candidate.flow)
+                .collect::<Vec<_>>();
+            assert_eq!(flows, ["local", "unrelated"]);
+            // Historical lookup still describes the pinned install.
+            assert!(
+                crate::standing::scope_one(c, f.clock.now_ms(), "explicit", 1, None)?.is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    for flow in ["local", "unrelated"] {
+        let id = f.admit(flow, "ordinary");
+        let mut worker = ScriptedWorker::new(vec![finished()]);
+        assert!(matches!(
+            f.rt.activate(&id, &mut worker).unwrap(),
+            ActivationEnd::Succeeded { .. }
+        ));
+    }
+
+    f.rt.store()
+        .write(|tx| crate::restore_at_rest::home_wait::clear_in_tx(tx, "agent_reader"))
+        .unwrap();
+    let f = f.restart();
+    assert_eq!(
+        f.rt.startable().unwrap(),
+        vec![(pending.clone(), "explicit".into())]
+    );
+    assert!(matches!(
+        f.rt.activate(&pending, &mut worker).unwrap(),
+        ActivationEnd::Succeeded { .. }
+    ));
+    for flow in ["explicit", "sole-author"] {
+        f.admit(flow, "during-wait");
+    }
+    assert_eq!(
+        f.rt.admit_trigger("paused", "after-clear", JsonText::null())
+            .unwrap(),
+        Admission::Disabled
+    );
+    assert!(!f.rt.flow("paused").unwrap().unwrap().enabled);
+}
+
 #[test]
 fn staged_runtime_admits_executes_and_reads_without_execution_rows() {
     let f = Fixture::new(false);

@@ -14,6 +14,7 @@ use crate::ids::code_hash;
 use crate::install;
 use crate::manifest::Manifest;
 use crate::rate::{RateLimits, Take};
+use crate::restore_at_rest::home_wait;
 
 /// What admission needs besides the trigger: the time on the runtime's
 /// clock, the rate limits, and the deadline of a run whose manifest sets
@@ -63,6 +64,8 @@ pub enum Admission {
     /// trigger waits (a schedule fire stays planned, an event waits in the
     /// backlog) until the move is aborted.
     Frozen,
+    /// The restored owner's location has not been confirmed yet; the trigger waits.
+    RestorePending,
 }
 
 impl std::fmt::Display for Admission {
@@ -82,6 +85,7 @@ impl std::fmt::Display for Admission {
             Self::RateLimited => f.write_str("the flow's run rate limit is reached"),
             Self::StateBusy => f.write_str("the flow's earlier runs must finish first"),
             Self::Frozen => f.write_str("the flow's agent is moving to another computer"),
+            Self::RestorePending => std::fmt::Display::fmt(&CoreError::RestoreHomePending, f),
         }
     }
 }
@@ -97,7 +101,8 @@ impl Admission {
             | Self::Disabled
             | Self::RateLimited
             | Self::StateBusy
-            | Self::Frozen => None,
+            | Self::Frozen
+            | Self::RestorePending => None,
         }
     }
 }
@@ -105,6 +110,22 @@ impl Admission {
 /// The tombstone key of a trigger.
 pub fn trigger_key(flow_id: &str, trigger_id: &str) -> String {
     format!("{}:{flow_id}\u{0}{trigger_id}", flow_id.len())
+}
+
+/// SQL for selecting work whose flow is neither move-held nor waiting to be
+/// confirmed here. Cleanup and transfer queries use their own eligibility.
+pub(crate) fn execution_ready_sql(flow: &str) -> String {
+    format!(
+        "({} AND NOT {})",
+        crate::agent_move::not_held(flow),
+        home_wait::blocks_execution_sql(flow)
+    )
+}
+
+pub(crate) fn execution_ready(conn: &rusqlite::Connection, flow: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!("SELECT {}", execution_ready_sql("?1")))?
+        .query_row([flow], |row| row.get(0))?)
 }
 
 pub(crate) fn draining(conn: &rusqlite::Connection) -> Result<bool> {
@@ -185,6 +206,9 @@ pub(crate) fn gate_with_slots(
     }
     if crate::agent_move::flow_held(conn, flow)? {
         return Ok(Err(Admission::Frozen));
+    }
+    if home_wait::blocks_execution(conn, flow)? {
+        return Ok(Err(Admission::RestorePending));
     }
     if crate::packages::removed(conn, flow)? || crate::templates::expired(conn, flow, ctx.now_ms)? {
         return Ok(Err(Admission::NotApproved));

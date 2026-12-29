@@ -65,6 +65,8 @@ pub struct OverviewChanges {
     /// Two of those tables have no rowid, so SQLite's update hook is silent
     /// for them and their writers call `mark`: `retired_agent_confirmations`,
     /// and `flow_scope_sessions` for a target lease that starts or ends.
+    /// The home refresh marks it when clearing a restore wait in `meta`,
+    /// without ringing for unrelated metadata writes.
     ///
     /// Runs and their obligations also decide how long a replaced version
     /// keeps its record. They don't ring: a run starts under the approved

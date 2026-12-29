@@ -18,6 +18,8 @@ use crate::{
 
 #[path = "cutoff.rs"]
 mod cutoff;
+#[path = "home_wait.rs"]
+mod home_wait;
 #[path = "refusal.rs"]
 mod refusal;
 #[path = "restart.rs"]

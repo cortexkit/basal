@@ -1407,10 +1407,14 @@ fn stopped_words(conn: &rusqlite::Connection, flow: &str) -> crate::Result<(Stri
     Ok((because.to_owned(), advice))
 }
 
+const CREATION_MISSING_PREFIX: &str = "creation_missing:";
+// Exclusive upper bound of the prefix in the meta key's binary order.
+const CREATION_MISSING_END: &str = "creation_missing;";
+
 /// Where the lifetime of `flow` is noted for which the creation run is still to
 /// be started, because the instance came back stopped by a person.
 pub(crate) fn missing_creation_key(flow: &str) -> String {
-    format!("creation_missing:{flow}")
+    format!("{CREATION_MISSING_PREFIX}{flow}")
 }
 
 pub(crate) fn creation_source_key(flow: &str) -> String {
@@ -1449,24 +1453,29 @@ pub(crate) fn creation_source_incarnation(
     })
 }
 
+fn owing_creation_sql() -> String {
+    format!(
+        "SELECT f.flow_id FROM meta m CROSS JOIN flows f ON f.flow_id=substr(m.key,length(?1)+1)
+         JOIN template_instances t ON t.flow_id=f.flow_id
+         WHERE m.key>=?1 AND m.key<?2 AND m.value=CAST(t.incarnation AS TEXT)
+           AND f.state='enabled' AND f.removed=0 AND t.expires_at>?3 AND {}
+         ORDER BY f.flow_id",
+        crate::admission::execution_ready_sql("f.flow_id")
+    )
+}
+
 /// The live instances that are switched on although their creation run is noted
 /// as missing. That happens if an earlier build, which doesn't know the note, was
 /// put back and switched the instance on, or if the run couldn't be admitted at
-/// that moment. The flows of an agent that is being moved or is archived are left
-/// out, because their rows must not change.
+/// that moment. A move hold or a wait for home confirmation leaves the creation
+/// run owed until the flow can start again.
 fn owing_creation(conn: &rusqlite::Connection, now: i64) -> crate::Result<Vec<String>> {
     Ok(conn
-        .prepare(&format!(
-            "SELECT f.flow_id FROM meta m CROSS JOIN flows f ON f.flow_id=substr(m.key,length(?1)+1)
-             JOIN template_instances t ON t.flow_id=f.flow_id
-             WHERE substr(m.key,1,length(?1))=?1 AND m.value=CAST(t.incarnation AS TEXT)
-               AND f.state='enabled' AND f.removed=0 AND t.expires_at>?2 AND {}
-             ORDER BY f.flow_id",
-            crate::agent_move::not_held("f.flow_id")
-        ))?
-        .query_map(rusqlite::params![missing_creation_key(""), now], |r| {
-            r.get(0)
-        })?
+        .prepare_cached(&owing_creation_sql())?
+        .query_map(
+            rusqlite::params![CREATION_MISSING_PREFIX, CREATION_MISSING_END, now],
+            |r| r.get(0),
+        )?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -1535,6 +1544,7 @@ fn creation_refused(
             "a previous run still holds the instance's state",
         ),
         Admission::Frozen => ("frozen", "the instance is held for an agent move"),
+        Admission::RestorePending => return Err(crate::CoreError::RestoreHomePending),
     };
     refused(
         reason,
@@ -2513,7 +2523,10 @@ impl crate::Runtime {
         now: i64,
     ) -> crate::Result<Option<crate::admission::Admission>> {
         use crate::admission::Admission;
-        if !creation_missing(tx, flow)? || crate::replacement_stop::read(tx, flow)?.is_some() {
+        if !creation_missing(tx, flow)?
+            || !crate::admission::execution_ready(tx, flow)?
+            || crate::replacement_stop::read(tx, flow)?.is_some()
+        {
             return Ok(None);
         }
         tx.execute_batch("SAVEPOINT owed_creation")?;
@@ -2547,8 +2560,9 @@ impl crate::Runtime {
 
     /// Starts the creation run of each instance of [`owing_creation`]. A start
     /// does this once the runtime can take runs, and before the first pass of the
-    /// schedules. The end of a hold does it too, because until then the flows of
-    /// that agent are left out. It writes only for a run that can start.
+    /// schedules. The end of a hold or a confirmed home does it too, because
+    /// until then the flows of that agent are left out. It writes only for a run
+    /// that can start.
     pub(crate) fn start_owed_creations(&self) -> crate::Result<()> {
         let now = self.config().clock.now_ms();
         let ready = self.store().read(|conn| {
@@ -2884,6 +2898,10 @@ fn announced() -> String {
 }
 
 impl InstanceEnds {
+    pub(crate) fn invalidate(&self) {
+        *basal_proto::util::lock(&self.0) = None;
+    }
+
     fn known(store: &crate::Store, conn: &rusqlite::Connection) -> crate::Result<KnownEnds> {
         // SQLite's update hook is silent for the table of holds, so the holds
         // themselves are compared. There are hardly ever any.

@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use super::restored_use::tests::seed_meta;
 use super::*;
 use crate::schema::MIGRATIONS;
 
@@ -1240,10 +1241,12 @@ fn restored_arrival_replaces_the_whole_old_set_full_or_empty() {
                 );
                 let before = encode(tx, AGENT, BACK)?;
                 restored_use::mark_used_in_tx(tx, AGENT)?;
+                seed_meta(tx, &format!("restore.home.wait:{AGENT}"), "restored")?;
+                assert!(home_wait::contains(tx, AGENT)?);
                 assert_eq!(
                     encode(tx, AGENT, BACK)?,
                     before,
-                    "the receiver-local mark never travels"
+                    "receiver-local restore evidence never travels"
                 );
                 restored_use::seed_unused_for_test(tx, AGENT)?;
                 activate_for_arrival(tx, AGENT, BACK, &staged, 11_000, ArrivalKind::DirectMove)?
@@ -1255,6 +1258,7 @@ fn restored_arrival_replaces_the_whole_old_set_full_or_empty() {
         drop(store);
         copy.open().read(|c| {
             assert_eq!(restored_use::read(c, AGENT)?, None);
+            assert!(!home_wait::contains(c, AGENT)?);
             assert_eq!(restored_use::read(c, "agent_other")?, Some(RestoreUse::Unused));
             assert_eq!(rows(c, "SELECT flow_id||':'||removed_by||':'||disabled_by FROM flows WHERE flow_id IN ('f-beta','f-retired') ORDER BY flow_id"),
                 ["f-beta:moved:replaced:operator:operator", "f-retired:moved:replaced:move"]);
@@ -1287,7 +1291,7 @@ const LIVE_RUN: &str = "INSERT INTO live_runs(run_id,flow_id,flow_version,trigge
 
 #[test]
 fn restored_arrival_checks_bad_value_used_and_each_busy_guard() {
-    use restored_use::tests::{seed_meta, use_records};
+    use restored_use::tests::use_records;
 
     let source = migrated();
     populate(&source);
@@ -1495,8 +1499,12 @@ fn restored_departure_only_clears_the_used_mark_on_commit() {
         store
             .write(|tx| {
                 restored_use::mark_used_in_tx(tx, AGENT)?;
+                seed_meta(tx, &format!("restore.home.wait:{AGENT}"), "restored")?;
+                seed_meta(tx, "restore.home.wait:agent_other", "restored")?;
                 freeze(tx, AGENT, CUT, 10_001)?.unwrap();
+                assert!(home_wait::contains(tx, AGENT)?);
                 lift(tx, AGENT, CUT, 10_002)?;
+                assert!(home_wait::contains(tx, AGENT)?);
                 assert_eq!(restored_use::read(tx, AGENT)?, Some(RestoreUse::Used));
                 freeze(tx, AGENT, CUT, 10_003)?.unwrap();
                 Ok(())
@@ -1509,6 +1517,7 @@ fn restored_departure_only_clears_the_used_mark_on_commit() {
                 release(tx, AGENT, CUT, "other-computer", 10_004)?;
             }
             assert_eq!(restored_use::read(tx, AGENT)?, None);
+            assert!(!home_wait::contains(tx, AGENT)?);
             save_test_cut(tx, CUT, "source", "released", 10_004)?;
             Ok(())
         };
@@ -1520,6 +1529,7 @@ fn restored_departure_only_clears_the_used_mark_on_commit() {
         store
             .write(|tx| {
                 assert_eq!(restored_use::read(tx, AGENT)?, Some(RestoreUse::Used));
+                assert!(home_wait::contains(tx, AGENT)?);
                 assert_eq!(hold(tx, AGENT)?, Some(Hold::Frozen { cut_id: CUT.into() }));
                 assert_eq!(cut(tx, CUT)?, None);
                 deliver(tx)
@@ -1529,6 +1539,8 @@ fn restored_departure_only_clears_the_used_mark_on_commit() {
         copy.open()
             .read(|c| {
                 assert_eq!(restored_use::read(c, AGENT)?, None);
+                assert!(!home_wait::contains(c, AGENT)?);
+                assert!(home_wait::contains(c, "agent_other")?);
                 assert_eq!(
                     restored_use::read(c, "agent_other")?,
                     Some(RestoreUse::Unused)
@@ -1548,4 +1560,20 @@ fn restored_departure_only_clears_the_used_mark_on_commit() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn restored_archive_reopen_clears_a_wait_only_for_the_matching_hold() {
+    let (_copy, store) = restored_copy();
+    store
+        .write(|tx| {
+            archive(tx, AGENT, CUT, "archive", 10_004)?;
+            seed_meta(tx, &format!("restore.home.wait:{AGENT}"), "restored")?;
+            assert!(!reopen(tx, AGENT, BACK, 10_005)?);
+            assert!(home_wait::contains(tx, AGENT)?);
+            assert!(reopen(tx, AGENT, CUT, 10_005)?);
+            assert!(!home_wait::contains(tx, AGENT)?);
+            Ok(())
+        })
+        .unwrap();
 }

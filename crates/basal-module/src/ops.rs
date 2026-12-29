@@ -540,6 +540,8 @@ impl InstallFiler {
                 .refuse_moving(&agent)
                 .err()
                 .unwrap_or_else(|| agent_moving(&agent)),
+            CoreError::RestoreHomePending => OpError::new("restore_pending", e.to_string())
+                .with_detail(Some(json!({"retryable": true}))),
             CoreError::Unavailable(m) => OpError {
                 code: "core_unavailable".into(),
                 message: m,
@@ -824,6 +826,9 @@ impl Module {
     }
 
     fn flow_change_error(&self, caller: &Caller, error: InstallError) -> OpError {
+        if matches!(error, InstallError::Store(CoreError::RestoreHomePending)) {
+            return self.core_error(CoreError::RestoreHomePending);
+        }
         if let InstallError::Store(CoreError::AgentHeld(agent)) = error {
             // The transaction saw a hold that began after the preflight.
             // Reuse the legacy read that distinguishes a move from an archive.
@@ -3738,6 +3743,7 @@ impl Module {
                     Admission::RateLimited => json!({"state":"rate_limited"}),
                     Admission::StateBusy => json!({"state":"state_busy"}),
                     Admission::Frozen => json!({"state":"frozen"}),
+                    Admission::RestorePending => json!({"state":"restore_pending"}),
                 }
             });
             return Ok(json!({"run_id": p.run_id, "state": "cancelled", "admission": admission}));
