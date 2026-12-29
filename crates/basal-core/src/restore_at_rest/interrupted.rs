@@ -648,7 +648,7 @@ pub(super) mod tests {
                 )
                 .unwrap();
                 tx.execute(
-                    "INSERT INTO outbox(at,kind,flow_id,body,retry_at,bus_retry_at) VALUES (700,'secret.revoke_flow_grants','flow-live','{\"run_id\":\"run-live-broca\"}',700,700)",
+                    "INSERT INTO outbox(at,kind,flow_id,body,retry_at,bus_retry_at) VALUES (700,'secret.revoke_flow_grants','flow-live','{\"run_id\":\"run-live-broca\",\"version\":1,\"request\":{\"flow_install_id\":\"former-install\"}}',700,700)",
                     [],
                 )
                 .unwrap();

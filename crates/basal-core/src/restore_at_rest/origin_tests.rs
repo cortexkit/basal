@@ -1,6 +1,31 @@
 use super::{Inputs, prepare};
 use crate::restore_at_rest::interrupted::tests::{Fixture, dump, dump_entire_store};
 use crate::{CoreError, Store, catalog_copy_cards, secret_revocation};
+use rusqlite::types::Value as SqlValue;
+
+/// Only `failed_at` and `failure_code` may change. The original request and
+/// retry history stay available, with no delivery acknowledgement.
+pub(super) fn expect_quarantine(store: &Store, rows: &mut [Vec<SqlValue>], seq: i64, now: i64) {
+    store
+        .read(|conn| {
+            let query = conn.prepare("SELECT * FROM outbox")?;
+            let sequence = query.column_index("seq")?;
+            let row = rows
+                .iter_mut()
+                .find(|row| row[sequence] == SqlValue::Integer(seq))
+                .unwrap();
+            for (field, value) in [
+                ("failed_at", SqlValue::Integer(now)),
+                ("failure_code", SqlValue::Text("restore_source_only".into())),
+            ] {
+                let column = query.column_index(field)?;
+                assert_eq!(row[column], SqlValue::Null);
+                row[column] = value;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
 
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "install-origin",
@@ -63,6 +88,42 @@ fn enqueue(store: &Store, flow: &str, id: &str, now: i64, late_approval: bool) {
     store
         .write(|tx| secret_revocation::enqueue_catalog_attempt(tx, flow, id, 1, now, late_approval))
         .unwrap();
+}
+
+#[test]
+fn a_copied_revoke_is_never_delivered_on_restart_after_release() {
+    use super::{FinishDecision, barriers, finish, programs_tests::open};
+    use std::sync::Arc;
+
+    for this_computer in [true, false] {
+        let mut f = Fixture::new("copied-revoke-drain");
+        let inputs = Inputs {
+            this_computer,
+            ..INPUTS
+        };
+        enqueue(f.store(), "former", "former-install", 1, false);
+        prepare(f.store(), inputs).unwrap();
+        drop(f.take_reopened());
+        let held = open(f.root()).unwrap();
+        finish(&held, inputs.run_id, FinishDecision::NoReview).unwrap();
+        drop(held);
+
+        for _ in 0..2 {
+            // This host panics on a vault call, including one made by recovery.
+            let rt = barriers::runtime(Arc::new(open(f.root()).unwrap()), true);
+            rt.drain_secret_revocations().unwrap();
+            assert_eq!(revokes(rt.store()), ["former-install"]);
+            rt.store().read(|conn| {
+                assert!(conn.query_row(
+                    "SELECT delivered_at IS NULL AND failure_code='restore_source_only'
+                     AND failed_at=?1 AND attempts=0 FROM outbox WHERE kind='secret.revoke_flow_grants'",
+                    [inputs.restored_at_ms],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                Ok(())
+            }).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -134,7 +195,8 @@ fn proved_catalog_cleanup_deduplicates_but_late_approval_adds_another_job() {
     enqueue(store, "copied-with-job", &copied_job, 1, false);
     assert_eq!(revokes(store), [copied_job.as_str()]);
     let outbox = || store.read(|conn| Ok(dump(conn, "outbox"))).unwrap();
-    let copied_outbox = outbox();
+    let mut copied_outbox = outbox();
+    expect_quarantine(store, &mut copied_outbox, 1, INPUTS.restored_at_ms);
 
     prepare(store, INPUTS).unwrap();
     assert_eq!(outbox(), copied_outbox);

@@ -378,6 +378,42 @@ fn outbox(store: &Store) -> Vec<Vec<SqlValue>> {
 }
 
 #[test]
+fn copied_revoke_must_name_a_retired_installation_before_placement() {
+    for (body, reason) in [
+        ("{}", "invalid copied key revocation"),
+        (
+            r#"{"request":{"flow_install_id":"live-id"},"version":1}"#,
+            "the backup still uses",
+        ),
+    ] {
+        let f = Fixture::new("copied-revoke-refusal");
+        f.store()
+            .write(|tx| {
+                add_flow(tx, "timer", "own", None, false);
+                review::own_payload(tx, "timer", "return 1;", &manifest(&one_shot(50_000)))?;
+                tx.execute(
+                    "UPDATE installs SET install_id='live-id' WHERE flow_id='timer'",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES
+                (1,'secret.revoke_flow_grants','timer',?1,90000)",
+                    [body],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before = snapshot_without_lease(f.store());
+        let error = prepare(f.store(), INPUTS).unwrap_err();
+        assert!(
+            matches!(error, CoreError::Corrupt(ref text) if text.contains(reason)),
+            "{error}"
+        );
+        assert_eq!(snapshot_without_lease(f.store()), before);
+    }
+}
+
+#[test]
 fn copied_revoke_at_the_floor_blocks_every_choice_even_in_backoff() {
     for choice in [
         None,
@@ -399,7 +435,7 @@ fn copied_revoke_at_the_floor_blocks_every_choice_even_in_backoff() {
                        (2,1,'secret.revoke_flow_grants','timer','{}',1,2,NULL),
                        (3,1,'secret.revoke_flow_grants','timer','{}',1,NULL,2);
                      INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at) VALUES
-                       (4,1,'secret.revoke_flow_grants','timer','{}',90000);",
+                       (4,1,'secret.revoke_flow_grants','timer','{\"version\":1,\"request\":{\"flow_install_id\":\"former-install\"}}',90000);",
                 )?;
                 Ok(())
             })
@@ -410,6 +446,21 @@ fn copied_revoke_at_the_floor_blocks_every_choice_even_in_backoff() {
         let store = open(f.root()).unwrap();
         store.set_clock(Clock::manual(20_000));
         assert_eq!(outbox(&store).len(), 4);
+        // Even a backed-off revoke is quarantined. Simulate losing the mark
+        // to prove release independently refuses a still-sendable copied row.
+        store
+            .write(|tx| {
+                assert_eq!(
+                    tx.execute(
+                        "UPDATE outbox SET failed_at=NULL,failure_code=NULL WHERE seq=4
+                 AND failed_at=?1 AND failure_code='restore_source_only' AND delivered_at IS NULL",
+                        [INPUTS.restored_at_ms],
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
         let reviewed = choice.map(|choice| {
             let (review, findings) = current_review(&store);
             assert_eq!(

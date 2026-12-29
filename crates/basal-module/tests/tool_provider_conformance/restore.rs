@@ -125,7 +125,7 @@ fn seed_flow_work(store: &Store) {
         )?;
         tx.execute(
             "INSERT INTO outbox(at,kind,flow_id,body,retry_at,bus_retry_at) VALUES
-             (1,'secret.revoke_flow_grants','copied-flow','{\"version\":1,\"request\":{}}',?1,?1),
+             (1,'secret.revoke_flow_grants','copied-flow','{\"version\":1,\"request\":{\"flow_install_id\":\"former-install\"}}',?1,?1),
              (1,'secret.flow_install_status','copied-flow','{}',1,1)",
             [NOW + 250_000],
         )?;

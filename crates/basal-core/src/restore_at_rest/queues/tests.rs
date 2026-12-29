@@ -174,7 +174,7 @@ fn retires_only_copied_delivery_rows_and_claim_check_bodies() {
             })
             .unwrap()
     };
-    assert_eq!(failed_rows(), [12, 13, 15, 16, 17, 18, 19, 20]);
+    assert_eq!(failed_rows(), [10, 12, 13, 15, 16, 17, 18, 19, 20]);
     assert_eq!(rt.secret_install_wait_next_wake().unwrap(), Some(1));
 
     let claim_checks = [
@@ -216,11 +216,11 @@ fn retires_only_copied_delivery_rows_and_claim_check_bodies() {
             Ok(())
         })
         .unwrap();
-    // The failed rows that remain are the unrelated kind, the vault
-    // revocation, and the copy that was already published.
+    // Both the quarantined revoke and the previously failed revoke remain,
+    // alongside the unrelated kind and the copy that was already published.
     assert_eq!(
         failed_rows(),
-        [15, 16, 20],
+        [10, 15, 16, 20],
         "failed delivery rows still visible"
     );
     assert_eq!(rt.secret_install_wait_next_wake().unwrap(), None);

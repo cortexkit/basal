@@ -85,7 +85,7 @@ pub(super) fn seed(tx: &Transaction<'_>) -> Result<()> {
              VALUES ('flow-approved',2,'synthetic-provider','query','ordinary');
          INSERT INTO revoked_install_ids(install_id) VALUES ('old-flow-revoked-target');
          INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES
-             (1,'secret.revoke_flow_grants','flow-revoked-target','{}',1),
+             (1,'secret.revoke_flow_grants','flow-revoked-target','{\"version\":2,\"request\":{\"flow_install_id\":\"old-flow-revoked-target\"}}',1),
              (2,'test.unrelated','flow-approved','{}',2);",
     )?;
     tx.execute(
