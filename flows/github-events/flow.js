@@ -175,7 +175,7 @@ function commentTimestamp(text) {
 }
 
 function render(repo, kind, number, action, history, summary) {
-  const labels = new Map([['issue', 'Issue'], ['pull_request', 'PR'], ['release', 'Release']]);
+  const labels = new Map([['issue', 'Issue'], ['pull_request', 'PR']]);
   const label = labels.get(kind) ?? sanitize(kind);
   const subject = `${repo} ${label} #${sanitize(number)}`;
   // Map known actions to fixed words: vendor-supplied action text must not
@@ -235,8 +235,7 @@ if (!event || event.module !== 'plexus' || event.version !== 2 ||
 const body = event.body;
 if (!body || typeof body.repo !== 'string' || !/^cortexkit\/[a-z0-9_.-]+$/i.test(body.repo)) return;
 const repo = body.repo.toLowerCase();
-// No release body is documented here. Assume tag_name (or tag), not a numeric
-// issue id; this is the explicit release exception to core's numbered identity.
+// A release is identified by its tag rather than an issue number.
 const release = event.name === 'github_release_published';
 const kind = release ? 'release' : body.kind;
 const number = release ? body.tag_name ?? body.tag : body.number;
@@ -368,7 +367,7 @@ history.is_new = isNew;
 Object.assign(comparison, { state: state ?? null, first_seen_ms: first, latest_ms: now,
   due_ms: history.due_ms, observation_count: history.count, observation_times: history.times,
   overflow: Math.max(0, history.count - 6) });
-const summary = String(body.title ?? '');
+const summary = release ? String(body.name ?? '').trim() : String(body.title ?? '');
 // The delivered item carries the item's identity and observation history, not
 // the routing comparison fields (would_*, suppressed_reason, rule), which stay
 // in the run result's events[] only.
@@ -377,8 +376,11 @@ const fields = { repo, kind, number, event_key: comparison.event_key, state: com
   observation_times: history.times, overflow: comparison.overflow };
 const links = [{ kind: 'url', url: body.url }];
 for (const comment of history.comments ?? []) links.push({ kind: 'url', url: comment.comment_url });
-const item = boundedDigest(sanitize(`${repo} ${kind} #${number}`), render(repo, kind, number, body.action, history, summary),
-  fields, { summary }, links);
+const title = release ? `${repo} release ${number}` : `${repo} ${kind} #${number}`;
+const line = release
+  ? short(`- ${repo} published ${sanitize(number)}${summary ? `: ${sanitize(summary)}` : ''}`, 4096)
+  : render(repo, kind, number, body.action, history, summary);
+const item = boundedDigest(sanitize(title), line, fields, { summary }, links);
 await sink.digest(owner, item, comparison.would_action, { replace_key: key });
 result.delivered = 1;
 memory.items[key] = history;

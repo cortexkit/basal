@@ -353,8 +353,44 @@ fn opened(fixture: &str) -> Value {
 }
 
 fn release() -> Value {
-    json!({"repo": REPO, "kind": "release", "action": "published", "tag_name": "v1",
-        "title": "Lanterns v1", "url": "https://github.com/fixture-org/lanterns/releases/tag/v1"})
+    json!({"repo": REPO, "kind": "release", "action": "published", "tag": "v1",
+        "name": "Lanterns v1", "url": "https://github.com/fixture-org/lanterns/releases/tag/v1"})
+}
+
+#[test]
+fn release_notices_show_the_tag_and_optional_name_in_both_digests() {
+    for global in [false, true] {
+        let t = Test::new(FLEET_REPO, global);
+        for (index, (name, suffix)) in [
+            (json!("Lanterns v1"), ": Lanterns v1"),
+            (Value::Null, ""),
+            (json!(""), ""),
+            (json!("  \n "), ""),
+            (json!(" A\n\"B\" <C> "), ": A 'B' ‹C>"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut body = release();
+            body["repo"] = json!(FLEET_REPO);
+            body["name"] = name;
+            t.run(RELEASE, FLEET_REPO, body.clone());
+            let writes = t.writes();
+            assert_eq!(writes.len(), index + 1);
+            let write = &writes[index];
+            assert_eq!(write["item"]["title"], format!("{FLEET_REPO} release v1"));
+            assert_eq!(
+                write["item"]["body"],
+                format!("- {FLEET_REPO} published v1{suffix}")
+            );
+            assert_eq!(write["item"]["links"][0]["url"], body["url"]);
+            assert_eq!(write["action"], "piggyback");
+            assert_eq!(
+                write["replace_key"],
+                format!("github:{FLEET_REPO}:release:v1")
+            );
+        }
+    }
 }
 
 #[test]
@@ -725,12 +761,7 @@ fn opened_issues_and_prs_wake_and_releases_are_announced_quietly() {
             "wake",
             "PR #7 opened observed at 12:03Z. \"Fix the lantern timer\"",
         ),
-        (
-            "release",
-            "v1",
-            "piggyback",
-            "Release #v1 update observed at 12:04Z. \"Lanterns v1\"",
-        ),
+        ("release", "v1", "piggyback", "published v1: Lanterns v1"),
     ]) {
         assert_eq!(write["agent"], OWNER);
         assert_eq!(write["action"], action);

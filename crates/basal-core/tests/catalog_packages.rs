@@ -157,7 +157,7 @@ fn catalog_packages_match_basal_intake() {
             9,
             "5.3.0",
             true,
-            Some("bcf0e9406d143b691dbabc78734424e8d2b1bbe907ba1ab127914b304ddcce06"),
+            Some("171d35a41d7829081062f97faaf9e307be5073de39b8330f954edd0c2882d7fc"),
         ),
         (
             "github-ci-watch",

@@ -361,7 +361,7 @@ fn item(kind: &str, action: &str) -> Value {
 fn manifest_declares_v2_repo_events_global_sink_and_only_read_ops() {
     Manifest::parse_stored(MANIFEST).unwrap();
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
-    assert_eq!(manifest["version"], 14);
+    assert_eq!(manifest["version"], 15);
     // The trigger, global sink and two read operations are the only requested capabilities.
     assert_eq!(
         manifest.as_object().unwrap().keys().collect::<Vec<_>>(),
@@ -687,7 +687,7 @@ fn updates_and_releases_never_react() {
     let result = t.event(item("pull_request", "synchronize"));
     assert_eq!(result["delivered"], 1);
     let release = json!({"repo":"cortexkit/basal", "kind":"release", "action":"published",
-        "tag_name":"v1", "title":"Synthetic release",
+        "tag":"v1", "name":"Synthetic release",
         "url":"https://github.com/cortexkit/basal/releases/tag/v1", "updated_at":null,
         "author":"someone", "actor_logins":["someone"], "actor_unknown":null});
     let result = t.event(release);
@@ -1766,11 +1766,11 @@ fn verified_repo_is_rechecked_independently_of_notice_headers() {
 }
 
 #[test]
-fn release_assumes_a_tag_identity_and_is_a_piggyback_update() {
+fn release_uses_a_tag_identity_and_is_a_piggyback_update() {
     let t = Test::new();
     for tag_field in ["tag_name", "tag"] {
         let mut body = json!({"repo":"cortexkit/basal", "kind":"release", "action":"published",
-            "title":"Synthetic release", "url":"https://github.com/cortexkit/basal/releases/tag/v1",
+            "name":"Synthetic release", "url":"https://github.com/cortexkit/basal/releases/tag/v1",
             "updated_at":null, "author":"someone", "actor_logins":["someone"], "actor_unknown":null});
         body[tag_field] = json!("v1");
         let result = t.event(body);

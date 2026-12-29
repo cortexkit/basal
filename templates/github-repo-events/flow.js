@@ -125,7 +125,7 @@ function commentTimestamp(text) {
 }
 
 function render(repo, kind, number, action, state, history, summary) {
-  const labels = new Map([['issue', 'Issue'], ['pull_request', 'PR'], ['release', 'Release']]);
+  const labels = new Map([['issue', 'Issue'], ['pull_request', 'PR']]);
   const label = labels.get(kind) ?? sanitize(kind);
   const subject = `${repo} ${label} #${sanitize(number)}`;
   // Known actions have fixed words; unknown GitHub actions render as updates.
@@ -303,14 +303,17 @@ history.latest_ms = now;
 history.due_ms = isNew ? now : Math.min(now + ROLLING_MS, first + CAP_MS);
 history.is_new = isNew;
 
-const summary = String(body.title ?? '');
+const summary = release ? String(body.name ?? '').trim() : String(body.title ?? '');
 const fields = { repo, kind, number, event_key: eventKey, state: state ?? null,
   first_seen_ms: first, latest_ms: now, due_ms: history.due_ms, observation_count: history.count,
   observation_times: history.times, overflow: Math.max(0, history.count - 6) };
 const links = [{ kind: 'url', url: body.url }];
 for (const comment of history.comments ?? []) links.push({ kind: 'url', url: comment.comment_url });
-const item = boundedDigest(sanitize(`${repo} ${kind} #${number}`), render(repo, kind, number, body.action, state, history, summary),
-  fields, { summary }, links);
+const title = release ? `${repo} release ${number}` : `${repo} ${kind} #${number}`;
+const line = release
+  ? short(`- ${repo} published ${sanitize(number)}${summary ? `: ${sanitize(summary)}` : ''}`, 4096)
+  : render(repo, kind, number, body.action, state, history, summary);
+const item = boundedDigest(sanitize(title), line, fields, { summary }, links);
 await sink.digest(self.agent_id, item, isNew || humanComment ? 'wake' : 'piggyback', { replace_key: key });
 memory.items[key] = history;
 await save(memory);
