@@ -5,9 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Binding, Removal, StoredRemoval, check_job};
 
-#[cfg(test)]
 mod apply;
-#[cfg(test)]
 pub(in crate::restore_at_rest::undo) use apply::apply_in_tx;
 
 const MARKER: &str = "undo_transfer";

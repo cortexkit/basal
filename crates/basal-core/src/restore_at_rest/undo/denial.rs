@@ -47,7 +47,6 @@ pub(crate) fn is_denied(
 }
 
 // Insert after the exchange receipt, using the removal's position in the validated effects.
-#[cfg(test)]
 pub(super) fn insert(
     tx: &rusqlite::Transaction<'_>,
     exchange_id: &str,

@@ -8,9 +8,7 @@ use super::spec::CompiledSchedule;
 use super::table::{ScheduleRow, due_error, from_ms, to_ms, version_sql};
 use crate::Result;
 
-#[cfg(test)]
 mod apply;
-#[cfg(test)]
 pub(crate) use apply::apply_undo;
 
 // Used both for the point check on a planned fire and to read whole ranges

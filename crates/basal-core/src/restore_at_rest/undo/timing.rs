@@ -11,7 +11,6 @@ pub(super) fn validate_times(restored_at_ms: i64, undone_at_ms: i64) -> Result<(
 
 /// Applies the timer part of a validated exchange after its receipt is inserted.
 /// If the restored store never did work, the original keeps all its timer fires.
-#[cfg(test)]
 pub(super) fn apply_in_tx(
     tx: &rusqlite::Transaction<'_>,
     exchange_id: &str,

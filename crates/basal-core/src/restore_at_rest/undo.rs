@@ -13,7 +13,7 @@ pub(in crate::restore_at_rest) mod use_mark;
 pub use capture::capture;
 pub(crate) use permissions::tracking;
 pub use permissions::{RemovalDisposition, RemovalRecord, RemovalScope, RemovalSource};
-pub use transaction::{ApplyInputs, ApplyOutcome};
+pub use transaction::{ApplyInputs, ApplyOutcome, apply};
 pub use use_mark::ReplacementUse;
 pub(crate) use use_mark::mark_used_in_tx;
 
