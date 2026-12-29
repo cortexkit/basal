@@ -87,24 +87,29 @@ fn record_digest(
 fn insert(
     tx: &Transaction<'_>,
     binding: &Binding,
-    seq: Option<i64>,
+    identity: RemovalSource,
     removal: &Removal<'_>,
     disposition: &str,
 ) -> Result<()> {
-    let identity = match seq {
-        Some(seq) => RemovalSource::LocalJob { seq },
-        None => RemovalSource::DenialOnly {
-            install_id: removal.install_id.into(),
-            scope: removal.scope,
-        },
+    let (seq, exchange, position) = match &identity {
+        RemovalSource::LocalJob { seq } => (Some(*seq), None, None),
+        RemovalSource::Transferred {
+            exchange_id,
+            position,
+        } => (
+            None,
+            Some(exchange_id),
+            Some(crate::store::sqlite_integer(*position)?),
+        ),
+        RemovalSource::DenialOnly { .. } => (None, None, None),
     };
     let (scope, scope_version) = removal.scope.sql_fields();
     let digest = record_digest(binding, &identity, removal, disposition);
     let added = tx.execute(
-        "INSERT INTO undo_removals(seq,flow_id,install_id,scope,scope_version,version,catalog,retirement,disposition,digest)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+        "INSERT INTO undo_removals(seq,exchange_id,position,flow_id,install_id,scope,scope_version,version,catalog,retirement,disposition,digest)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
          ON CONFLICT(install_id,scope,coalesce(scope_version,0)) WHERE seq IS NULL AND exchange_id IS NULL DO NOTHING",
-        params![seq, removal.flow, removal.install_id, scope, scope_version.map(NonZeroU32::get), removal.version.get(),
+        params![seq, exchange, position, removal.flow, removal.install_id, scope, scope_version.map(NonZeroU32::get), removal.version.get(),
             removal.catalog, removal.retirement, disposition, digest.as_slice()],
     )?;
     if added != 0 {
@@ -122,7 +127,31 @@ pub(crate) fn record_job(
     seq: i64,
     removal: &Removal<'_>,
 ) -> Result<()> {
-    insert(tx, binding, Some(seq), removal, "waiting")
+    insert(
+        tx,
+        binding,
+        RemovalSource::LocalJob { seq },
+        removal,
+        "waiting",
+    )
+}
+
+fn record_denial(
+    tx: &Transaction<'_>,
+    binding: &Binding,
+    removal: &Removal<'_>,
+    disposition: &str,
+) -> Result<()> {
+    insert(
+        tx,
+        binding,
+        RemovalSource::DenialOnly {
+            install_id: removal.install_id.into(),
+            scope: removal.scope,
+        },
+        removal,
+        disposition,
+    )
 }
 
 pub(crate) fn record_unproven_removal(
@@ -136,7 +165,7 @@ pub(crate) fn record_unproven_removal(
     } else {
         "unclassified"
     };
-    insert(tx, binding, None, removal, disposition)
+    record_denial(tx, binding, removal, disposition)
 }
 
 /// A flow or version removal also removes its saved copied identities.
@@ -155,10 +184,9 @@ pub(crate) fn record_copied_removals(
         } else {
             RemovalScope::AllVersions {}
         };
-        insert(
+        record_denial(
             tx,
             binding,
-            None,
             &Removal {
                 flow,
                 install_id,

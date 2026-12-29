@@ -1,14 +1,20 @@
 //! Durable vault cleanup. A failed remote revoke never discards its obligation.
-use crate::restore_at_rest::undo::{
-    RemovalScope, ended_attempts,
-    tracking::{self, CopiedSource, Removal},
+use crate::restore_at_rest::{
+    self,
+    undo::{
+        RemovalScope, ended_attempts,
+        tracking::{
+            self, CopiedSource, Removal,
+            transfer::{self, QueuedBody, TransferCheck},
+        },
+    },
 };
 use crate::{CoreError, Result, Runtime};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use std::time::Duration;
 
-const KIND: &str = "secret.revoke_flow_grants";
+pub(crate) const KIND: &str = "secret.revoke_flow_grants";
 
 pub(crate) fn enqueue(
     tx: &Transaction<'_>,
@@ -291,15 +297,12 @@ pub(crate) fn retire_approved(tx: &Transaction<'_>, flow: &str, now: i64) -> Res
     Ok(())
 }
 
-/// The queued request and the flow version it belongs to, or `None` when the
-/// stored body lacks what sending it needs.
-fn decode_body(text: &str) -> Option<(Value, u64)> {
-    let body: Value = serde_json::from_str(text).ok()?;
+fn body_version(body: &Value) -> Option<u64> {
     let version = body["version"].as_u64()?;
     if body["retirement"] == true && body["catalog"] == true {
         body["install_id"].as_str()?;
     }
-    Some((body, version))
+    Some(version)
 }
 
 #[derive(PartialEq, Eq)]
@@ -307,6 +310,7 @@ struct Job {
     body: Value,
     version: u64,
     record: Option<(tracking::Binding, [u8; 32])>,
+    authority: Option<transfer::Authority>,
 }
 
 fn checked_job(conn: &Connection, seq: i64, flow: &str) -> Result<Option<Job>> {
@@ -321,7 +325,7 @@ fn checked_job(conn: &Connection, seq: i64, flow: &str) -> Result<Option<Job>> {
         other => other?,
     };
     if job.as_ref().is_some_and(|job| job.record.is_none()) {
-        match crate::restore_at_rest::is_restored(conn) {
+        match restore_at_rest::is_restored(conn) {
             Ok(true) | Err(CoreError::Corrupt(_)) => return Ok(None),
             Ok(false) => {}
             Err(error) => return Err(error),
@@ -334,27 +338,41 @@ fn read_job(conn: &Connection, seq: i64, flow: &str) -> rusqlite::Result<Option<
     let text = conn
         .prepare_cached(
             "SELECT body FROM outbox WHERE seq=?1 AND flow_id=?2 AND kind=?3
-         AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL",
+         AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL
+         AND failure_code IS NOT 'restore_source_only'",
         )?
         .query_row(params![seq, flow, KIND], |row| row.get::<_, String>(0))
         .optional()?;
-    let Some((body, version)) = text.as_deref().and_then(decode_body) else {
+    let Some(text) = text else {
         return Ok(None);
     };
-    // Transferred jobs require their own authority, even on a tracking store.
-    // A local record or a plain body cannot authorize a transferred send.
-    if conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM undo_transfer_authority WHERE seq=?1)")?
-        .query_row([seq], |row| row.get::<_, bool>(0))?
-    {
-        return Ok(None);
+    let queued = transfer::decode(&text);
+    let binding = tracking::binding(conn)?;
+    match transfer::check(conn, seq, flow, &queued, binding.as_ref())? {
+        TransferCheck::Damaged => return Ok(None),
+        TransferCheck::Verified(job) => {
+            return Ok(body_version(&job.body).map(|version| Job {
+                body: job.body,
+                version,
+                record: binding.zip(job.record_digest),
+                authority: Some(job.authority),
+            }));
+        }
+        TransferCheck::Ordinary => {}
     }
-    if let Some(binding) = tracking::binding(conn)? {
+    let QueuedBody::Decoded(body) = queued else {
+        return Ok(None);
+    };
+    let Some(version) = body_version(&body) else {
+        return Ok(None);
+    };
+    if let Some(binding) = binding {
         return Ok(
             tracking::check_job(conn, &binding, seq, flow, &body)?.map(|job| Job {
                 body: job.body,
                 version,
                 record: Some((binding, job.digest)),
+                authority: None,
             }),
         );
     }
@@ -372,7 +390,30 @@ fn read_job(conn: &Connection, seq: i64, flow: &str) -> rusqlite::Result<Option<
         body,
         version,
         record: None,
+        authority: None,
     }))
+}
+
+fn retirement_busy(conn: &Connection, flow: &str, job: &Job) -> Result<bool> {
+    use crate::run_readers;
+
+    if job.body["retirement"] != true {
+        return Ok(false);
+    }
+    if let Some(authority) = &job.authority {
+        // The denial records the old installation's runs at apply. Looking
+        // at the current flow/version could block on a successor.
+        return run_readers::undo_retirement_busy(conn, &authority.exchange_id, authority.position);
+    }
+    // Closing a run drains all dispatch entrants before removing its live row.
+    if job.body["catalog"] == true {
+        let install = job.body["install_id"]
+            .as_str()
+            .ok_or_else(|| CoreError::Corrupt("catalog secret revoke install id missing".into()))?;
+        run_readers::catalog_retirement_busy(conn, install)
+    } else {
+        run_readers::retirement_busy(conn, flow, job.version)
+    }
 }
 
 enum Settlement {
@@ -447,36 +488,24 @@ impl Runtime {
             };
             let checked = self.store().read(|connection| {
                 let tx = connection.unchecked_transaction()?;
-                let job = checked_job(&tx, seq, &flow)?;
+                let job = checked_job(&tx, seq, &flow)?
+                    .map(|job| Ok::<_, CoreError>((retirement_busy(&tx, &flow, &job)?, job)))
+                    .transpose()?;
                 tx.commit()?;
                 Ok(job)
             })?;
-            let Some(job) = checked else {
+            let Some((busy, job)) = checked else {
                 warn_unreadable();
                 self.store().write(|tx| postpone(tx, seq, attempts, now))?;
                 continue;
             };
             let body = &job.body;
-            let mut busy = false;
-            if body["retirement"] == true {
-                // RunStore::close_until drains all dispatch entrants before its
-                // terminal transaction removes live_runs. No entrant outlives
-                // its live row, and only a live dispatch can use a vault
-                // secret, so a closed run's obligations and decision cards do
-                // not keep the version busy.
-                busy = self.store().read(|connection| {
-                    if body["catalog"] == true {
-                        let install = body["install_id"].as_str().ok_or_else(|| {
-                            CoreError::Corrupt("catalog secret revoke install id missing".into())
-                        })?;
-                        crate::run_readers::catalog_retirement_busy(connection, install)
-                    } else {
-                        crate::run_readers::retirement_busy(connection, &flow, job.version)
-                    }
-                })?;
-                if !busy && body["catalog"] == true {
-                    self.release_unused_flow_routes_for(&flow)?;
-                }
+            if !busy
+                && job.authority.is_none()
+                && body["retirement"] == true
+                && body["catalog"] == true
+            {
+                self.release_unused_flow_routes_for(&flow)?;
             }
             let result = (!busy).then(|| self.shared.host.secret_revoke(body["request"].clone()));
             let success = result.as_ref().is_some_and(|result| {

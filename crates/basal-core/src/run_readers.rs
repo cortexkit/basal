@@ -49,7 +49,6 @@ pub(crate) fn catalog_retirement_busy(conn: &Connection, install: &str) -> Resul
     )?)
 }
 
-#[cfg(test)]
 pub(crate) fn undo_retirement_busy(
     conn: &Connection,
     exchange_id: &str,

@@ -1,6 +1,15 @@
 use rusqlite::{Transaction, params};
 
-use super::binding;
+use super::{
+    binding,
+    undo::{
+        denial::denied,
+        tracking::{
+            self,
+            transfer::{self, QueuedBody, TransferCheck},
+        },
+    },
+};
 use crate::{CoreError, Result, bus_outbox::BUS_KINDS, owner_cards, store::sqlite_integer};
 
 /// A pending revoke belongs to the source vault. Preserve the request for
@@ -11,24 +20,60 @@ pub(super) fn quarantine_revocations(tx: &Transaction<'_>, through: u64, now: i6
     const PENDING: &str = "kind='secret.revoke_flow_grants' AND seq<=?1
          AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL";
     let through = sqlite_integer(through)?;
-    let mut pending = tx.prepare(&format!("SELECT body FROM outbox WHERE {PENDING}"))?;
-    let mut current = tx.prepare(
+    let tracking = tracking::binding(tx)?;
+    let mut pending = tx.prepare(&format!(
+        "SELECT seq,flow_id,body,failure_code IS 'restore_source_only' FROM outbox WHERE {PENDING}"
+    ))?;
+    let mut current = tx.prepare(concat!(
         "SELECT EXISTS(
             SELECT 1 FROM installs i JOIN flows f USING(flow_id)
               WHERE i.install_id=?1 AND f.approved_version=i.version AND f.removed=0
+              AND (?2 IS NULL OR i.version=?2) AND NOT ",
+        denied!("i.install_id", "i.version"),
+        "
             UNION ALL SELECT 1 FROM instance_install_ids i JOIN flows f USING(flow_id)
               WHERE i.install_id=?1 AND f.approved_version=i.version AND f.removed=0
-            UNION ALL SELECT 1 FROM catalog_copies WHERE serving_install_id=?1 AND intent='on'
-         )",
-    )?;
-    for row in pending.query_map([through], |row| row.get::<_, String>(0))? {
+              AND (?2 IS NULL OR i.version=?2) AND NOT ",
+        denied!("i.install_id", "i.version"),
+        "
+            UNION ALL SELECT 1 FROM catalog_copies c WHERE c.serving_install_id=?1 AND c.intent='on'
+              AND (?2 IS NULL OR c.version=?2) AND NOT ",
+        denied!("c.serving_install_id", "c.version"),
+        "
+          )",
+    ))?;
+    let mut rows = pending.query([through])?;
+    while let Some(row) = rows.next()? {
         let invalid = || CoreError::Corrupt("invalid copied key revocation".into());
-        let body: serde_json::Value = serde_json::from_str(&row?).map_err(|_| invalid())?;
-        let id = body["request"]["flow_install_id"]
+        if row.get::<_, bool>(3)? {
+            return Err(invalid());
+        }
+        let flow: String = row.get(1)?;
+        let text: String = row.get(2)?;
+        let queued = transfer::decode(&text);
+        let body = match transfer::check(tx, row.get(0)?, &flow, &queued, tracking.as_ref())? {
+            TransferCheck::Verified(job) => job.body,
+            TransferCheck::Ordinary => match queued {
+                QueuedBody::Decoded(body) => body,
+                _ => return Err(invalid()),
+            },
+            TransferCheck::Damaged => return Err(invalid()),
+        };
+        let request = &body["request"];
+        let id = request["flow_install_id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(invalid)?;
-        if current.query_row([id], |r| r.get::<_, bool>(0))? {
+        let version = request
+            .get("flow_version")
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| *v != 0)
+                    .ok_or_else(invalid)
+            })
+            .transpose()?;
+        if current.query_row(params![id, version], |r| r.get::<_, bool>(0))? {
             return Err(CoreError::Corrupt(
                 "the backup still uses a key permission awaiting revocation".into(),
             ));
