@@ -26,7 +26,7 @@ pub(super) const FLOW: &str = "invented-held-flow";
 const OTHER: &str = "invented-other-run";
 pub(super) const STALE: &str = "invented-stale-review";
 const NOTE: &str = "invented-private-note";
-const REMINDER_DUE: i64 = 25_000;
+pub(super) const REMINDER_DUE: i64 = 25_000;
 
 pub(super) fn fixture(run: Option<&str>, flows: &[&str]) -> RestoreEvidenceFixture {
     RestoreEvidenceFixture::new(run, flows, Box::new(|_, _, _, _| Ok(json!({"agents": []}))))
@@ -394,7 +394,7 @@ async fn bad_checker_answers_do_not_reach_the_service() {
     assert_eq!(store.write_transactions_for_test(), writes);
 }
 
-fn reminder(run: &str, flow: &str, note: &str) -> RestoreEvidenceFixture {
+pub(super) fn reminder(run: &str, flow: &str, note: &str) -> RestoreEvidenceFixture {
     RestoreEvidenceFixture::with_setup(
         Some(run),
         &[],

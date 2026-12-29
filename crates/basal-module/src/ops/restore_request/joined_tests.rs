@@ -4,7 +4,7 @@ use basal_core::{
     RestoreHold, Store,
     codemode::{store as programs, supervisor::Supervisor},
     restore_at_rest::{
-        pending_tasks, released_receipt,
+        pending_tasks,
         review::{self, Checks, Join, Permission, Replacement},
     },
 };
@@ -14,8 +14,10 @@ use tokio::sync::oneshot;
 use super::{
     evidence::CheckBatch,
     read_tests::{
-        FLOW, assert_error, checks, finished, no_checks, projection, projection_with, request, send,
+        FLOW, REMINDER_DUE, assert_error, checks, finished, no_checks, projection, projection_with,
+        reminder, request,
     },
+    submit_tests::{KEEP, SWITCH, receipt, saved, scheduled, submit},
     *,
 };
 use crate::{
@@ -26,41 +28,9 @@ use crate::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const KEEP: &str = "keep_all_off";
-const SWITCH: &str = "switch_back_on";
 const PROGRAM: &str = "invented-copied-program";
 const NOTE: &str = "invented-joined-reminder";
 const CHANGED_PIN: &str = "invented-new-pin";
-
-async fn submit(
-    fixture: &RestoreEvidenceFixture,
-    service: &ModuleHandle,
-    id: &str,
-    choice: &str,
-    check: impl FnOnce(&Snapshot, Instant) -> CheckBatch + Send + 'static,
-) -> OpResult {
-    send(
-        fixture,
-        service,
-        &Caller::OperatorApp,
-        "flow.restore_resume",
-        &json!({"run": RUN, "review_id": id, "choice": choice}).to_string(),
-        check,
-    )
-    .await
-}
-
-fn saved(store: &Store) -> Option<Value> {
-    store.read(|conn| released_receipt(conn, RUN)).unwrap()
-}
-
-fn receipt(id: &str, choice: &str) -> Value {
-    json!({"restore":null, "released":true, "run":RUN, "review_id":id, "choice":choice})
-}
-
-fn scheduled() -> Reply {
-    Reply::Response(json!({"op":"module.restart_self", "state":"scheduled"}))
-}
 
 fn cleared() -> Checks {
     Checks {
@@ -279,12 +249,17 @@ async fn lost_replies_leave_the_exact_receipt_readable_before_and_after_reopen()
 
 #[tokio::test]
 async fn simultaneous_conflicting_submits_record_only_one_choice_and_restart() {
+    conflicting_submits(KEEP, SWITCH).await;
+    conflicting_submits(SWITCH, KEEP).await;
+}
+
+async fn conflicting_submits(first: &str, second: &str) {
     let fixture = eligible_fixture(|_| {});
     let store = fixture.module().rt.store();
     let review = projection_with(&fixture, |_| cleared()).0;
     assert!(review.would_resume().contains(FLOW));
     let id = review.review_id();
-    let expected = receipt(id, KEEP);
+    let expected = receipt(id, first);
     let (begin_second, start_second) = oneshot::channel();
     let (ready, second_has_snapshot) = oneshot::channel();
     let (open_checker, checker_permit) = mpsc::channel();
@@ -321,10 +296,10 @@ async fn simultaneous_conflicting_submits_record_only_one_choice_and_restart() {
         },
         async |service| {
             let (winner, loser) = tokio::join!(
-                submit(&fixture, service, id, KEEP, eligible_checks),
+                submit(&fixture, service, id, first, eligible_checks),
                 async {
                     start_second.await.unwrap();
-                    submit(&fixture, service, id, SWITCH, move |snapshot, deadline| {
+                    submit(&fixture, service, id, second, move |snapshot, deadline| {
                         ready.send(()).unwrap();
                         checker_permit
                             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -380,13 +355,17 @@ async fn change_while_service_checks(
             let result = submit(fixture, service, id, KEEP, move |snapshot, deadline| {
                 // A separate store reader must finish while the checker is still waiting.
                 let (read, observed) = mpsc::channel();
-                tokio::task::spawn_blocking(move || read.send(saved(module.rt.store())).unwrap());
+                let reader = std::thread::spawn(move || {
+                    let result = saved(module.rt.store());
+                    read.send(result).unwrap();
+                });
                 assert_eq!(
                     observed
                         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                         .expect("checker could not read the store"),
                     None
                 );
+                reader.join().unwrap();
                 checks(snapshot, deadline)
             })
             .await;
@@ -399,30 +378,7 @@ async fn change_while_service_checks(
 
 #[tokio::test]
 async fn reminder_crossing_while_submit_checks_the_service_records_only_the_crossing() {
-    const DUE: i64 = 25_000;
-    let fixture = RestoreEvidenceFixture::with_setup(
-        Some(RUN),
-        &[],
-        Box::new(|_, _, _, _| Ok(json!({"agents": []}))),
-        |module| {
-            let at = jiff::Timestamp::from_millisecond(DUE).unwrap().to_string();
-            let params = json!({"at": at, "note": NOTE}).to_string();
-            let spec = json!({"at": at}).to_string();
-            module.rt.store().write(|tx| {
-                tx.execute("INSERT INTO flows(flow_id,package,created_at) VALUES(?1,'remind-at',1)", [FLOW])?;
-                tx.execute(
-                    "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES(?1,?2,'[]',?3)",
-                    rusqlite::params![FLOW, params, i64::MAX],
-                )?;
-                tx.execute(
-                    "INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
-                     VALUES(?1,1,?2,'active',1,?3,1)",
-                    rusqlite::params![FLOW, spec, DUE],
-                )?;
-                Ok(())
-            }).unwrap();
-        },
-    );
+    let fixture = reminder(RUN, FLOW, NOTE);
     let module = fixture.module();
     let store = module.rt.store();
     let before = projection(&fixture).0;
@@ -430,7 +386,10 @@ async fn reminder_crossing_while_submit_checks_the_service_records_only_the_cros
     let clock = module.rt.config().clock.clone();
     let initial_ms = clock.now_ms();
     let writes = store.write_transactions_for_test();
-    change_while_service_checks(&fixture, before.review_id(), NOTE, move |_| clock.set(DUE)).await;
+    change_while_service_checks(&fixture, before.review_id(), NOTE, move |_| {
+        clock.set(REMINDER_DUE)
+    })
+    .await;
     assert_eq!(store.write_transactions_for_test(), writes + 1);
     module.rt.config().clock.set(initial_ms);
     let after = projection(&fixture).0;

@@ -26,10 +26,10 @@ use crate::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const KEEP: &str = "keep_all_off";
-const SWITCH: &str = "switch_back_on";
+pub(super) const KEEP: &str = "keep_all_off";
+pub(super) const SWITCH: &str = "switch_back_on";
 
-async fn submit(
+pub(super) async fn submit(
     fixture: &RestoreEvidenceFixture,
     service: &ModuleHandle,
     review_id: &str,
@@ -48,15 +48,15 @@ async fn submit(
     .await
 }
 
-fn saved(store: &Store) -> Option<Value> {
+pub(super) fn saved(store: &Store) -> Option<Value> {
     store.read(|conn| released_receipt(conn, RUN)).unwrap()
 }
 
-fn receipt(review_id: &str, choice: &str) -> Value {
+pub(super) fn receipt(review_id: &str, choice: &str) -> Value {
     json!({"restore":null,"released":true,"run":RUN,"review_id":review_id,"choice":choice})
 }
 
-fn scheduled() -> Reply {
+pub(super) fn scheduled() -> Reply {
     Reply::Response(json!({"op":"module.restart_self","state":"scheduled"}))
 }
 
