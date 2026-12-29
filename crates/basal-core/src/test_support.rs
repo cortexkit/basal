@@ -2,6 +2,48 @@
 
 pub use basal_host::test_support::logs;
 
+type SendGate = (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// Stops one real dispatch after the intent is synced, before authorization.
+#[derive(Default)]
+pub struct BeforeDispatchAuthorization(std::sync::Mutex<Option<SendGate>>);
+
+impl BeforeDispatchAuthorization {
+    pub fn pause(&self, run: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, at) = std::sync::mpsc::channel();
+        let (authorize, blocked) = std::sync::mpsc::channel();
+        assert!(
+            self.0
+                .lock()
+                .unwrap()
+                .replace((run.into(), entered, blocked))
+                .is_none()
+        );
+        (at, authorize)
+    }
+}
+
+impl crate::Hooks for BeforeDispatchAuthorization {
+    fn at(&self, id: &str, boundary: &crate::Boundary) -> crate::Step {
+        if matches!(boundary, crate::Boundary::DriverSynced { .. }) {
+            let mut gate = self.0.lock().unwrap();
+            if gate.as_ref().is_some_and(|(run, _, _)| run == id) {
+                let (_, entered, release) = gate.take().unwrap();
+                drop(gate);
+                entered.send(()).unwrap();
+                release
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+        }
+        crate::Step::Continue
+    }
+}
+
 /// Checks that an external read is not running inside a `Store::write` closure.
 #[track_caller]
 pub fn assert_not_in_store_write() {

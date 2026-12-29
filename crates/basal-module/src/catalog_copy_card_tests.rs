@@ -42,7 +42,7 @@ pub(super) fn wait_for(mut condition: impl FnMut() -> bool) {
     }
 }
 
-struct CardPeer {
+pub(super) struct CardPeer {
     db: PathBuf,
     requests: Mutex<Vec<Value>>,
     vault: Mutex<Vec<Value>>,
@@ -85,7 +85,7 @@ struct InstallStatusReply {
 }
 
 impl CardPeer {
-    fn new(db: &Path) -> Self {
+    pub(super) fn new(db: &Path) -> Self {
         Self {
             db: db.into(),
             requests: Mutex::default(),
@@ -118,7 +118,7 @@ impl CardPeer {
         }
     }
 
-    fn answer(&self, n: usize, choice: Option<&str>) -> Value {
+    pub(super) fn answer(&self, n: usize, choice: Option<&str>) -> Value {
         let request = self.requests.lock().unwrap()[n - 1].clone();
         let mut record = json!({"kind":"flow_install","flow_install":request["flow_install"],
             "binding":request["binding"],"dedup_key":request["dedup_key"],"elicitation_id":format!("card-{n}"),
@@ -129,6 +129,20 @@ impl CardPeer {
         }
         self.answers.lock().unwrap().push(record.clone());
         record
+    }
+
+    pub(super) fn request_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    pub(super) fn on_next_request(&self, notify: impl FnOnce() + Send + 'static) {
+        assert!(
+            self.before_reply
+                .lock()
+                .unwrap()
+                .replace(Box::new(notify))
+                .is_none()
+        );
     }
 
     fn queue_install_status(&self, for_install: Option<Identity>, result: Value) {
@@ -551,7 +565,7 @@ fn install(f: &Fixture, manifest: Value, script: &str) {
     assert_eq!(f.installed(), [(ID.into(), 1)]);
 }
 
-fn bound_manifest(version: u32) -> Value {
+pub(super) fn bound_manifest(version: u32) -> Value {
     let mut m = super::manifest(version);
     m["audience"] = json!({"kind":"agent","id":"$self"});
     m["board"] = json!([{"agent":"$audience","title":"My work"}]);

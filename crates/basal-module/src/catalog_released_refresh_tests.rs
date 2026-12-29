@@ -1,6 +1,9 @@
 use super::refresh_cases::generation;
 use super::*;
 
+#[path = "catalog_released_joined_tests.rs"]
+mod joined;
+
 const RUN: &str = "serial-reader-release";
 const G1: &str = "generation:install:one";
 const G2: &str = "generation:install:two";
@@ -75,30 +78,45 @@ impl Released {
     }
 }
 
-fn release(fixture: Fixture) -> Released {
+fn stage_release(fixture: Fixture) -> Held {
     let (catalog, transport, dir) = Held::stop_fixture(fixture);
-    let entorhinal = transport.entorhinal.clone();
     std::fs::remove_dir_all(dir.0.join("run-log")).unwrap();
-    prepare_restore(&entorhinal.db, RUN, FIXTURE_START_MS);
-    let held = Held::serving_module(catalog.clone(), transport.clone());
+    prepare_restore(&transport.entorhinal.db, RUN, FIXTURE_START_MS);
+    let module = Held::serving_module(catalog.clone(), transport.clone());
+    Held {
+        module,
+        catalog,
+        transport,
+        _dir: dir,
+    }
+}
+
+fn finish_offline(held: Held) -> Released {
+    let Held {
+        module,
+        catalog,
+        transport,
+        _dir,
+    } = held;
     assert!(matches!(
-        restore_at_rest::finish(
-            held.rt.store(),
-            RUN,
-            restore_at_rest::FinishDecision::NoReview
-        )
-        .unwrap(),
+        module
+            .finish_restore(RUN, restore_at_rest::FinishDecision::NoReview)
+            .unwrap(),
         restore_at_rest::FinishOutcome::Recorded { receipt: None }
     ));
-    drop(held);
+    drop(module);
     let module = Released::open(catalog.clone(), transport.clone());
     Released {
         module,
         catalog,
+        entorhinal: transport.entorhinal.clone(),
         transport,
-        entorhinal,
-        _dir: dir,
+        _dir,
     }
+}
+
+fn release(fixture: Fixture) -> Released {
+    finish_offline(stage_release(fixture))
 }
 
 fn flags(f: &Released, name: &str) -> Vec<(u32, bool, bool)> {
@@ -135,32 +153,6 @@ fn change_blob(f: &Released, entry: &Value, bytes: Vec<u8>) -> Vec<u8> {
     lock(&f.entorhinal.blobs)
         .insert(entry["archive_sha256"].as_str().unwrap().into(), bytes)
         .unwrap()
-}
-
-#[test]
-fn released_reader_confirms_matching_bytes_with_no_commit_or_ack() {
-    for empty_committed_id in [false, true] {
-        let f = Fixture::new();
-        let a = package(&f, A, 1);
-        seed(&f, G1, std::slice::from_ref(&a));
-        if empty_committed_id {
-            sql(&f.module, "UPDATE catalog_generation SET committed_id=NULL");
-        }
-        let f = release(f);
-        assert_eq!(flags(&f, A), [(1, true, true)]);
-        let baseline = progress(&f);
-        publish(&f, generation(G1, true, &[a]));
-        let before = f.count(BLOB);
-        f.apply().unwrap();
-        assert_eq!(flags(&f, A), [(1, true, false)]);
-        assert_eq!(progress(&f), baseline);
-        assert_eq!(f.count(BLOB), before + 1);
-        assert_eq!(f.count(ACK), 0);
-        let writes = f.module.rt.store().write_transactions_for_test();
-        f.apply().unwrap();
-        assert_eq!(f.module.rt.store().write_transactions_for_test(), writes);
-        assert_eq!(f.count(BLOB), before + 1);
-    }
 }
 
 #[test]

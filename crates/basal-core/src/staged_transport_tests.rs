@@ -128,29 +128,9 @@ fn waiting_catalog_dispatch_records_unsent_through_restart() {
 #[test]
 fn waiting_catalog_dispatch_ready_cutover_distinguishes_authorization_and_drains_other_events() {
     use crate::catalog_consumer::{Commit, Root};
+    use crate::test_support::BeforeDispatchAuthorization;
 
-    type SendGate = (
-        String,
-        std::sync::mpsc::Sender<()>,
-        std::sync::mpsc::Receiver<()>,
-    );
-    struct BeforeAuthorization(Mutex<Option<SendGate>>);
-    impl crate::Hooks for BeforeAuthorization {
-        fn at(&self, id: &str, boundary: &crate::Boundary) -> crate::Step {
-            if matches!(boundary, crate::Boundary::DriverSynced { .. }) {
-                let mut gate = self.0.lock().unwrap();
-                if gate.as_ref().is_some_and(|(run, _, _)| run == id) {
-                    let (_, entered, release) = gate.take().unwrap();
-                    drop(gate);
-                    entered.send(()).unwrap();
-                    release.recv_timeout(Duration::from_secs(10)).unwrap();
-                }
-            }
-            crate::Step::Continue
-        }
-    }
-
-    let hooks = Arc::new(BeforeAuthorization(Mutex::new(None)));
+    let hooks = Arc::new(BeforeDispatchAuthorization::default());
     let f = Fixture::with_hooks(true, hooks.clone());
     let old =
         f.rt.prepare_catalog_root(Root {
@@ -237,9 +217,7 @@ fn waiting_catalog_dispatch_ready_cutover_distinguishes_authorization_and_drains
             f.rt.activate(&id, &mut worker).unwrap()
         });
         at.recv_timeout(Duration::from_secs(10)).unwrap();
-        let (entered, at) = std::sync::mpsc::channel();
-        let (authorize, blocked) = std::sync::mpsc::channel();
-        *hooks.0.lock().unwrap() = Some((later.clone(), entered, blocked));
+        let (at, authorize) = hooks.pause(&later);
         let later_run = s.spawn(|| {
             let mut worker = ScriptedWorker::new(vec![
                 op(0, "keyed", json!({})),
