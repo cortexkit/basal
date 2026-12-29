@@ -11,7 +11,18 @@ use crate::restore_command::swap::undo_impl::HandoffBinding;
 
 use super::*;
 
+#[path = "swap_retirement_tests.rs"]
+mod retirement_tests;
+
 const SHM: &str = "store.db-shm";
+const RETIREMENT_EDGES: [(Operation, Edge); 6] = [
+    (Operation::Rename, Edge::Before),
+    (Operation::Rename, Edge::After),
+    (Operation::SyncParent, Edge::Before),
+    (Operation::SyncParent, Edge::After),
+    (Operation::RemoveRetired, Edge::Before),
+    (Operation::RemoveRetired, Edge::After),
+];
 
 async fn completed(run: &RunFixture, present: bool, at_place: AtPlace) -> HandoffBinding {
     PlacementOrigin::Installed.cut(run, present).await;
@@ -343,49 +354,82 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
                 assert_eq!(
                     closed.load(Ordering::SeqCst),
                     (op, edge) == (Operation::CloseInspection, Edge::After)
+                        || RETIREMENT_EDGES.contains(&(op, edge))
                 );
                 observed.push((op, edge));
-                if attempt == 1 && (op, edge) == (Operation::CloseInspection, Edge::After) {
+                if attempt == 1 && (op, edge) == (Operation::CloseInspection, Edge::Before) {
                     Err(ErrorKind::Interrupted.into())
                 } else {
                     Ok(())
                 }
             },
         );
-        assert_eq!(
-            observed,
-            [
-                (Operation::OpenInspection, Edge::Before),
-                (Operation::OpenInspection, Edge::After),
-                (Operation::CloseInspection, Edge::Before),
-                (Operation::CloseInspection, Edge::After),
-            ]
-        );
-        assert_eq!(fs::read(&ready).unwrap(), ready_bytes);
+        let inspection_edges = [
+            (Operation::OpenInspection, Edge::Before),
+            (Operation::OpenInspection, Edge::After),
+            (Operation::CloseInspection, Edge::Before),
+            (Operation::CloseInspection, Edge::After),
+        ];
+        assert!(closed.load(Ordering::SeqCst));
         if attempt < 2 {
+            assert_eq!(
+                observed,
+                inspection_edges[..inspection_edges.len() - attempt]
+            );
+            assert_eq!(fs::read(&ready).unwrap(), ready_bytes);
             let error = result.err().unwrap();
             assert_eq!(error.kind(), ErrorKind::Interrupted);
             assert!(error.get_ref().is_none());
         } else {
+            assert_eq!(&observed[..inspection_edges.len()], &inspection_edges);
+            assert_eq!(&observed[inspection_edges.len()..], &RETIREMENT_EDGES);
             let lock = result.unwrap();
             assert_locked(&run);
-            drop(lock);
+            assert!(!ready.exists());
+            assert!(!lock.handoff_present().unwrap());
+            let serving =
+                Store::open_locked(&path, Durability::default(), lock.into_file()).unwrap();
+            assert_locked(&run);
+            let serving_id = serving.store_id().to_owned();
+            assert_ne!(serving_id, original_id);
+            serving
+                .read(|conn| {
+                    let receipt: String = conn.query_row(
+                        "SELECT value FROM meta WHERE key = 'consume_test_receipt'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(receipt, receipt_bytes(inputs));
+                    Ok(())
+                })
+                .unwrap();
+            drop(serving);
+            let lock = RestoreLock::acquire(&run.data).unwrap();
+            let reopened =
+                Store::open_locked(&path, Durability::default(), lock.into_file()).unwrap();
+            assert_eq!(reopened.store_id(), serving_id);
+            assert_locked(&run);
+            drop(reopened);
         }
         assert!(RestoreLock::acquire(&run.data).is_ok());
     }
 }
 
+fn receipt_bytes(inputs: ApplyInputs<'_>) -> String {
+    serde_json::to_string(&(
+        inputs.exchange_id,
+        inputs.run_id,
+        inputs.restored_at_ms,
+        inputs.undone_at_ms,
+        inputs.effects_digest,
+    ))
+    .unwrap()
+}
+
 fn apply_test_receipt(store: &Store, inputs: ApplyInputs<'_>) -> ApplyOutcome {
     store
         .write(|tx| {
-            let expected = serde_json::to_string(&(
-                inputs.exchange_id,
-                inputs.run_id,
-                inputs.restored_at_ms,
-                inputs.undone_at_ms,
-                inputs.effects_digest,
-            ))
-            .unwrap();
+            let expected = receipt_bytes(inputs);
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO meta VALUES ('consume_test_receipt', ?1)",
                 [&expected],
@@ -417,7 +461,6 @@ async fn consume_accepts_only_the_bound_empty_wal_with_nonempty_shm() {
     allow_local_loss(&mut run);
     let expected = completed(&run, true, AtPlace::Unspecified).await;
     let (_, ready) = siblings(&run);
-    let ready_bytes = fs::read(&ready).unwrap();
     let main = run.data.join(STORE_FILE);
     let source = run.root.path().join("sidecar-source.db");
     fs::copy(&main, &source).unwrap();
@@ -464,7 +507,8 @@ async fn consume_accepts_only_the_bound_empty_wal_with_nonempty_shm() {
     )
     .unwrap();
     assert_locked(&run);
-    assert_eq!(fs::read(ready).unwrap(), ready_bytes);
+    assert!(!ready.exists());
+    assert!(!lock.handoff_present().unwrap());
     drop(lock);
 }
 

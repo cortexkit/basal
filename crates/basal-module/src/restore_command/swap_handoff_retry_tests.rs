@@ -45,10 +45,8 @@ fn siblings(run: &RunFixture) -> (PathBuf, PathBuf) {
     (lock.pending_path().unwrap(), lock.ready_path().unwrap())
 }
 
-fn assert_startup_refused(run: &RunFixture) {
-    assert!(!run.data.exists());
-    let before = snapshot(run.root.path());
-    let config = ModuleConfig {
+fn startup_config(run: &RunFixture) -> ModuleConfig {
+    ModuleConfig {
         store_path: run.data.join(STORE_FILE),
         durability: Durability::throwaway(),
         runtime: Config {
@@ -58,9 +56,14 @@ fn assert_startup_refused(run: &RunFixture) {
         pool: PoolConfig::new("unused", WorkerLaunch::Plain),
         engine: EngineConfig::default(),
         dry_run: DryRunConfig::new(run.data.join("dry-run")),
-    };
+    }
+}
+
+fn assert_startup_refused(run: &RunFixture) {
+    assert!(!run.data.exists());
+    let before = snapshot(run.root.path());
     assert_eq!(
-        Module::prepare(&config, None, Arc::new(NoHooks))
+        Module::prepare(&startup_config(run), None, Arc::new(NoHooks))
             .err()
             .unwrap(),
         "an unfinished Undo must complete before Automations can start"
