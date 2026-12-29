@@ -673,7 +673,7 @@ fn copied_package_that_fails_intake_refuses_its_target_id() {
     assert_eq!(count(&held, "catalog.read_blob"), before + 1);
     assert!(
         matches!(&lock(&held.module.catalog_findings).bad_generation, Some((finding, Some(id)))
-        if id == G && matches!(&finding.kind, FindingKind::BadGeneration { field } if field == "manifest"))
+        if id == G && matches!(&finding.kind, FindingKind::BadGeneration { field, .. } if field == "manifest"))
     );
     step(&mut refresh, &held, &wake).unwrap();
     assert_eq!(

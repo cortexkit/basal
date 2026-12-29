@@ -126,10 +126,32 @@ fn waiting_catalog_dispatch_records_unsent_through_restart() {
 }
 
 #[test]
-fn waiting_catalog_dispatch_already_authorized_settles_after_cutover() {
+fn waiting_catalog_dispatch_ready_cutover_distinguishes_authorization_and_drains_other_events() {
     use crate::catalog_consumer::{Commit, Root};
 
-    let f = Fixture::new(true);
+    type SendGate = (
+        String,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+    struct BeforeAuthorization(Mutex<Option<SendGate>>);
+    impl crate::Hooks for BeforeAuthorization {
+        fn at(&self, id: &str, boundary: &crate::Boundary) -> crate::Step {
+            if matches!(boundary, crate::Boundary::DriverSynced { .. }) {
+                let mut gate = self.0.lock().unwrap();
+                if gate.as_ref().is_some_and(|(run, _, _)| run == id) {
+                    let (_, entered, release) = gate.take().unwrap();
+                    drop(gate);
+                    entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            }
+            crate::Step::Continue
+        }
+    }
+
+    let hooks = Arc::new(BeforeAuthorization(Mutex::new(None)));
+    let f = Fixture::with_hooks(true, hooks.clone());
     let old =
         f.rt.prepare_catalog_root(Root {
             package: "catalog".into(),
@@ -155,7 +177,50 @@ fn waiting_catalog_dispatch_already_authorized_settles_after_cutover() {
         Ok(())
     }).unwrap();
     catalog_copy(&f, 2);
+    f.catalog.add_agent("agent_later");
+    f.install(
+        "cutover-later",
+        2,
+        json!({"ops":[{"module":"test","op":"keyed"}]}),
+    );
+    f.rt.store().write(|tx| {
+        tx.execute_batch("UPDATE flows SET package='catalog',owner='agent_later' WHERE flow_id='cutover-later';
+            INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,version,approved_via,serving_install_id)
+            VALUES('cutover-later','catalog','agent_later','on',1,2,'catalog_install','catalog-install');")?;
+        Ok(())
+    }).unwrap();
+    f.catalog.set_event(
+        "test",
+        "received",
+        1,
+        basal_host::EventDecl {
+            headers: vec![],
+            origin: basal_host::EventOrigin::External,
+            body: basal_host::EventBody::Resolved {
+                resolve_op: "query".into(),
+            },
+        },
+    );
+    f.install(
+        "subscriber",
+        1,
+        json!({"trigger":{"events":[{"module":"test","name":"received","version":1}]}}),
+    );
+    let max = f.rt.config().rate.max_runs;
+    let events = (0..=max)
+        .map(|key| crate::events::Notice {
+            published_at_ms: f.clock.now_ms(),
+            subject: "ck.account.event.test.received.v1".into(),
+            event_key: format!("{key:064x}"),
+            digest: "0".repeat(64),
+            headers: Default::default(),
+        })
+        .collect::<Vec<_>>();
+    let report = f.rt.admit_events(&events).unwrap();
+    assert_eq!(report.admitted, max as usize);
+    assert_eq!(report.queued, 1);
     let id = f.admit("cutover", "first");
+    let later = f.admit("cutover-later", "later");
     let (entered, at) = std::sync::mpsc::channel();
     let (release, paused) = std::sync::mpsc::channel();
     *f.host.before_send.lock().unwrap() = Some(Box::new(move || {
@@ -170,6 +235,18 @@ fn waiting_catalog_dispatch_already_authorized_settles_after_cutover() {
                 finished(),
             ]);
             f.rt.activate(&id, &mut worker).unwrap()
+        });
+        at.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (entered, at) = std::sync::mpsc::channel();
+        let (authorize, blocked) = std::sync::mpsc::channel();
+        *hooks.0.lock().unwrap() = Some((later.clone(), entered, blocked));
+        let later_run = s.spawn(|| {
+            let mut worker = ScriptedWorker::new(vec![
+                op(0, "keyed", json!({})),
+                WorkerMessage::Blocked { awaiting: vec![0] },
+                suspended(vec![0]),
+            ]);
+            f.rt.activate(&later, &mut worker).unwrap()
         });
         at.recv_timeout(Duration::from_secs(10)).unwrap();
         // The commit and the subsequent reads finish while transport waits:
@@ -194,12 +271,29 @@ fn waiting_catalog_dispatch_already_authorized_settles_after_cutover() {
                 .is_none()
         );
         assert!(f.rt.fixture_call_state(&id, 0).unwrap().intent.is_some());
+        authorize.send(()).unwrap();
+        assert_eq!(
+            later_run.join().unwrap(),
+            ActivationEnd::Suspended { awaited: vec![0] }
+        );
+        assert!(f.host.sent.lock().unwrap().is_empty());
+        f.clock
+            .set(f.clock.now_ms() + f.rt.config().rate.window.as_millis() as i64);
+        assert_eq!(f.rt.drain_event_backlog().unwrap(), 1);
+        assert_eq!(f.rt.drain_event_backlog().unwrap(), 0);
         release.send(()).unwrap();
         assert!(matches!(
             run.join().unwrap(),
             ActivationEnd::Succeeded { .. }
         ));
     });
+    f.rt.quiesce();
+    let deferred =
+        f.rt.fixture_call_state(&later, 0)
+            .unwrap()
+            .deferred
+            .unwrap();
+    assert!(deferred.proven_unsent && deferred.refund_dispatch);
     assert_eq!(f.host.sent.lock().unwrap().len(), 1);
     assert_eq!(f.host.committed.lock().unwrap().len(), 1);
 }

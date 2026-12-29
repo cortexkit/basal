@@ -14,6 +14,8 @@ use crate::packages::RegistrationIntake;
 use crate::persona::{BoundViolation, OpKinds, OpObservation};
 use crate::restore_at_rest::catalog::{DeniedPin, Marker};
 use crate::{CoreError, InstallError, Manifest, RestoreHold, Runtime, install, packages};
+use confirmation::{ReleasedCatalogPosition, released_marker};
+use held::GenerationEvidence;
 
 pub mod confirmation;
 pub mod held;
@@ -129,7 +131,7 @@ pub struct Review {
     pub asks_nothing_new: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Progress {
     /// Basal's local commit sequence, seeded from the stored value on upgrade.
     pub committed: i64,
@@ -153,6 +155,13 @@ pub enum Commit {
         reserved_cards: bool,
         kind_changes: Vec<KindChange>,
     },
+}
+
+#[derive(Clone, Copy)]
+pub enum ReleasedCatalogTarget {
+    Ready,
+    Active,
+    ActiveForWaitingInstall,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -708,6 +717,21 @@ impl Runtime {
     /// nothing: the rows of replaced versions are kept, and a package stays
     /// installed for as long as the active generation names it.
     pub fn catalog_lacks_any(&self, flows: &[(&str, &str, &str)]) -> crate::Result<bool> {
+        self.catalog_lacks(flows, false)
+    }
+
+    pub fn catalog_lacks_checked_or_absent(
+        &self,
+        flows: &[(&str, &str, &str)],
+    ) -> crate::Result<bool> {
+        self.catalog_lacks(flows, true)
+    }
+
+    fn catalog_lacks(
+        &self,
+        flows: &[(&str, &str, &str)],
+        ignore_waiting: bool,
+    ) -> crate::Result<bool> {
         self.store().read(|conn| {
             let mut lacks = conn.prepare(
                 "SELECT NOT EXISTS(SELECT 1 FROM catalog_installs WHERE item_id=?1 AND installed=1)
@@ -715,6 +739,15 @@ impl Runtime {
                          WHERE item_id=?1 AND catalog_semver=?2 AND archive_sha256=?3)",
             )?;
             for (item_id, semver, archive) in flows {
+                if ignore_waiting
+                    && let Some(package) = basal_host::catalog_consumer::map_name(item_id)
+                    && conn.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM catalog_installs
+                         WHERE package=?1 AND installed=1 AND awaiting_local_check=1 AND revoked_at IS NULL)",
+                    )?.query_row([package], |row| row.get::<_, bool>(0))?
+                {
+                    continue;
+                }
                 if lacks.query_row(params![item_id, semver, archive], |row| row.get(0))? {
                     return Ok(true);
                 }
@@ -730,7 +763,7 @@ impl Runtime {
         roots: &[PreparedRoot],
         revoked_pins: &[RevokedPin<'_>],
     ) -> Result<Commit, Error> {
-        self.commit_generation(expected_committed, id, roots, revoked_pins, false)
+        self.commit_generation(expected_committed, id, roots, revoked_pins, false, None)
     }
 
     /// Commit a generation that is active already. Every consumer has
@@ -742,7 +775,24 @@ impl Runtime {
         roots: &[PreparedRoot],
         revoked_pins: &[RevokedPin<'_>],
     ) -> Result<Commit, Error> {
-        self.commit_generation(expected_committed, id, roots, revoked_pins, true)
+        self.commit_generation(expected_committed, id, roots, revoked_pins, true, None)
+    }
+
+    pub fn commit_released_catalog_generation(
+        &self,
+        position: &ReleasedCatalogPosition,
+        id: &str,
+        roots: &[PreparedRoot],
+        target: ReleasedCatalogTarget,
+    ) -> Result<Commit, Error> {
+        self.commit_generation(
+            position.progress().committed,
+            id,
+            roots,
+            &[],
+            !matches!(target, ReleasedCatalogTarget::Ready),
+            Some((position, target)),
+        )
     }
 
     fn commit_generation(
@@ -752,6 +802,7 @@ impl Runtime {
         roots: &[PreparedRoot],
         revoked_pins: &[RevokedPin<'_>],
         acknowledged: bool,
+        released: Option<(&ReleasedCatalogPosition, ReleasedCatalogTarget)>,
     ) -> Result<Commit, Error> {
         let mut revoked_runs = Vec::new();
         let result = self.store().write(|tx| {
@@ -762,8 +813,31 @@ impl Runtime {
             if progress.committed != expected_committed {
                 return Ok(Ok(Commit::SupersededRead));
             }
+            if let Some((position, _)) = released
+                && !position.matches_released(&progress, released_marker.as_ref())
+            {
+                return Ok(Ok(Commit::SupersededRead));
+            }
             if progress.committed_id.as_deref() == Some(id) {
                 return Ok(Ok(Commit::Ignored));
+            }
+            if matches!(
+                released,
+                Some((_, ReleasedCatalogTarget::ActiveForWaitingInstall))
+            ) {
+                let mut checked_other_version = tx.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM checked_catalog_installs
+                     WHERE package=?1 AND installed=1 AND version<>?2)",
+                )?;
+                for entry in roots {
+                    if checked_other_version
+                        .query_row(params![entry.root.package, entry.root.version], |row| {
+                            row.get::<_, bool>(0)
+                        })?
+                    {
+                        return Ok(Ok(Commit::Ignored));
+                    }
+                }
             }
             let sequence = next_sequence(&progress)?;
             let mut packages = BTreeSet::new();
@@ -778,6 +852,16 @@ impl Runtime {
                 match check_identity(tx, &entry.root, &entry.hash) {
                     Ok(stored) => existing.push(stored),
                     Err(Error::Store(error)) => return Err(error),
+                    // The same identity already passed preparation. Read
+                    // again so a new conflict is reported for its package,
+                    // rather than refusing the generation on stale evidence.
+                    Err(Error::Content { .. })
+                        if acknowledged
+                            && released
+                                .is_some_and(|(position, _)| position.awaiting_local_check()) =>
+                    {
+                        return Ok(Ok(Commit::SupersededRead));
+                    }
                     Err(error) => return Ok(Err(error)),
                 }
             }
@@ -914,18 +998,58 @@ impl Runtime {
         retained: &BTreeSet<String>,
         hold_until_ms: Option<i64>,
     ) -> crate::Result<ActiveReconcile> {
+        self.reconcile_active_catalog_inner(expected_committed, retained, hold_until_ms, None)
+    }
+
+    pub fn reconcile_released_active_catalog(
+        &self,
+        position: &ReleasedCatalogPosition,
+        evidence: &GenerationEvidence<'_>,
+        retained: &BTreeSet<String>,
+        hold_until_ms: Option<i64>,
+    ) -> crate::Result<ActiveReconcile> {
+        let waiting = evidence.retained_for_waiting_omissions();
+        self.reconcile_active_catalog_inner(
+            position.progress().committed,
+            retained,
+            hold_until_ms,
+            Some((position, waiting.as_ref())),
+        )
+    }
+
+    fn reconcile_active_catalog_inner(
+        &self,
+        expected_committed: i64,
+        retained: &BTreeSet<String>,
+        hold_until_ms: Option<i64>,
+        released: Option<(&ReleasedCatalogPosition, Option<&BTreeSet<String>>)>,
+    ) -> crate::Result<ActiveReconcile> {
+        let is_omitted = |package: &String, waiting| match released {
+            Some((_, proof)) if waiting => proof.is_some_and(|names| !names.contains(package)),
+            _ => !retained.contains(package),
+        };
         // Most refreshes have nothing to detach. Avoid taking the store's
         // writer unless the active read would actually remove a package.
         let omitted = self.store().read(|conn| {
             let mut packages = conn
-                .prepare("SELECT package FROM catalog_installs WHERE installed=1 ORDER BY package")?
-                .query_map([], |row| row.get::<_, String>(0))?
+                .prepare(
+                    "SELECT package,awaiting_local_check FROM catalog_installs
+                          WHERE installed=1 ORDER BY package",
+                )?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             if progress(conn)?.committed != expected_committed {
                 return Ok(None);
             }
-            packages.retain(|package| !retained.contains(package));
-            Ok(Some(packages))
+            packages.retain(|(package, waiting)| is_omitted(package, *waiting));
+            Ok(Some(
+                packages
+                    .into_iter()
+                    .map(|(package, _)| package)
+                    .collect::<Vec<_>>(),
+            ))
         })?;
         let Some(omitted) = omitted else {
             return Ok(ActiveReconcile::SupersededRead);
@@ -944,11 +1068,23 @@ impl Runtime {
             if progress(tx)?.committed != expected_committed {
                 return Ok(None);
             }
+            if let Some((position, _)) = released
+                && released_marker(tx, position)?.is_none()
+            {
+                return Ok(None);
+            }
             let now = self.config().clock.now_ms();
             let mut detached = false;
             let mut released_marker = Marker::load_released(tx)?;
             let mut settled_changed = false;
             for package in &omitted {
+                let waiting = tx.query_row(
+                    "SELECT awaiting_local_check FROM catalog_installs WHERE package=?1 AND installed=1",
+                    [package], |row| row.get::<_, bool>(0),
+                ).optional()?;
+                if !waiting.is_some_and(|waiting| is_omitted(package, waiting)) {
+                    continue;
+                }
                 if tx.execute(
                     "UPDATE catalog_installs SET installed=0 WHERE package=?1 AND installed=1",
                     [package],

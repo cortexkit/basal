@@ -418,6 +418,21 @@ impl<'a> GenerationEvidence<'a> {
         Some(flows)
     }
 
+    /// Validate the active reply, ready targets and locks as for confirmation.
+    /// A withheld pin, non-flow entry or lock still protects its package.
+    pub(super) fn retained_for_waiting_omissions(&self) -> Option<BTreeSet<String>> {
+        self.confirmation_flows()?;
+        Some(
+            std::iter::once(&self.active.as_ref()?.target)
+                .chain(self.ready.as_ref()?)
+                .flat_map(|target| target.closure.into_iter().flatten())
+                .filter_map(|entry| entry["name"].as_str())
+                .chain(self.locked.as_ref()?.keys().copied())
+                .filter_map(map_name)
+                .collect(),
+        )
+    }
+
     pub(super) fn ready_matches_selection(&self, selection: &Selection) -> bool {
         if !self.has_readable_journal_position() {
             return false;

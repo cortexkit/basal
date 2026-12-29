@@ -97,6 +97,7 @@ impl Refresh {
                             at_ms: rt.config().clock.now_ms(),
                             kind: FindingKind::BadGeneration {
                                 field: refusal.field.clone(),
+                                package: None,
                             },
                         },
                         retry.generation_id,

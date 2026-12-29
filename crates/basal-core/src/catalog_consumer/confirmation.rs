@@ -32,6 +32,10 @@ impl ReleasedCatalogPosition {
         self.progress.committed == progress.committed
             && self.progress.committed_id == progress.committed_id
     }
+
+    pub(super) fn matches_released(&self, progress: &Progress, marker: Option<&Marker>) -> bool {
+        self.matches(progress) && marker.is_some_and(|marker| marker.run_id == self.run_id)
+    }
 }
 
 /// One active flow matched to the exact waiting install before fetching bytes.
@@ -89,6 +93,44 @@ impl WaitingInstall {
 }
 
 impl Runtime {
+    /// A waiting install must match the installed row, not just some version
+    /// kept in history. This does not make a reply with a ready target adoptable.
+    pub fn waiting_catalog_lacks_active(&self, read: &GenerationEvidence<'_>) -> Result<bool> {
+        let Some(flows) = read.confirmation_flows() else {
+            return Ok(false);
+        };
+        self.store().read(|conn| {
+            let mut mismatch = conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM catalog_installs
+                 WHERE package=?1 AND installed=1 AND awaiting_local_check=1 AND revoked_at IS NULL
+                   AND NOT (item_id=?2 AND catalog_semver IS ?3 AND archive_sha256 IS ?4 AND incarnation=?5))",
+            )?;
+            for (package, active) in flows {
+                if mismatch.query_row(
+                    params![package, active.flow.name, active.flow.version, active.flow.archive_sha256, active.incarnation],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// An installed pin's revision for expiring in-memory content findings.
+    pub fn catalog_install_revision(&self, package: &str) -> Result<Option<(i64, bool)>> {
+        self.store().read(|conn| {
+            conn.query_row(
+                "SELECT generation, awaiting_local_check FROM catalog_installs
+                 WHERE package=?1 AND installed=1",
+                [package],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
     pub fn released_catalog_position(&self) -> Result<Option<ReleasedCatalogPosition>> {
         self.store().read(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -284,7 +326,7 @@ impl Runtime {
     }
 }
 
-fn released_marker(
+pub(super) fn released_marker(
     tx: &Transaction<'_>,
     expected: &ReleasedCatalogPosition,
 ) -> Result<Option<Marker>> {

@@ -152,11 +152,16 @@ fn reply_with(
     {
         use crate::catalog_consumer::FindingKind;
         let (key, severity, summary, samples) = match &entry.kind {
-            FindingKind::BadGeneration { field } => (
+            FindingKind::BadGeneration { field, package } => (
                 "bad_generation",
                 "error",
                 "A catalog install generation failed content validation.",
-                vec![json!({"generation":entry.generation,"field":field})],
+                vec![match package {
+                    Some(package) => {
+                        json!({"generation":entry.generation,"field":field,"package":package})
+                    }
+                    None => json!({"generation":entry.generation,"field":field}),
+                }],
             ),
             FindingKind::ObservationChanged => (
                 "observation_changed",
