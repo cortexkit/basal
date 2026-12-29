@@ -2055,6 +2055,7 @@ pub fn revoke(
     if revoked_at.is_some() {
         return Ok(false);
     }
+    crate::secret_revocation::revoke_version(tx, flow_id, version, now_ms)?;
     // A revoked approved version is no longer the approved one; `revoked_at`
     // is what tells it apart from a version a newer approval replaced.
     tx.execute(
@@ -2839,7 +2840,7 @@ impl Runtime {
                 params![flow_id, removed_by, now],
             )?;
             removal_targets = crate::run_removal::capture(tx, flow_id, now)?;
-            crate::secret_revocation::enqueue(tx, flow_id, None, false, now)?;
+            crate::secret_revocation::uninstall(tx, flow_id, now)?;
             tx.execute(
                 "UPDATE event_receipts SET state='refused' WHERE flow_id=?1 AND state='backlog'",
                 [flow_id],

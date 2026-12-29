@@ -943,7 +943,7 @@ fn release_copy(
 ) -> crate::Result<()> {
     supersede_open(tx, flow, now)?;
     if let Some((version, grant)) = grant {
-        crate::secret_revocation::retire_catalog_install(tx, flow, &grant, version, now)?;
+        crate::secret_revocation::remove_catalog_install(tx, flow, &grant, version, now)?;
     }
     tx.execute(
         "UPDATE catalog_copies SET intent='off',version=NULL,approved_card_id=NULL,serving_install_id=NULL,
@@ -1049,7 +1049,7 @@ fn detach_copy(
     clear_detached_intent(tx, flow)?;
     supersede_open(tx, flow, now)?;
     if let Some((version, id)) = grant {
-        crate::secret_revocation::retire_catalog_install(tx, flow, &id, version, now)?;
+        crate::secret_revocation::remove_catalog_install(tx, flow, &id, version, now)?;
     }
     clear_copy_use(tx, flow, package, agent)?;
     enqueue_copy_changed(tx, flow, CopyState::NotInstalled, now)?;

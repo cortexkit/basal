@@ -258,8 +258,12 @@ pub(crate) fn lacks_install_id_proof(tx: &Transaction<'_>, id: &str) -> Result<b
     if !crate::restore_at_rest::is_restored(tx)? {
         return Ok(false);
     }
+    Ok(!has_local_install_id(tx, id)?)
+}
+
+pub(crate) fn has_local_install_id(tx: &Transaction<'_>, id: &str) -> Result<bool> {
     Ok(tx.query_row(
-        "SELECT NOT EXISTS (SELECT 1 FROM local_install_ids WHERE install_id=?1)",
+        "SELECT EXISTS (SELECT 1 FROM local_install_ids WHERE install_id=?1)",
         [id],
         |row| row.get(0),
     )?)
