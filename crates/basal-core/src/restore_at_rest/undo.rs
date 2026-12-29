@@ -1,5 +1,6 @@
 //! Evidence carried back to the original store by a stopped restore caller.
 
+mod capture;
 mod encoding;
 pub(crate) mod ended_attempts;
 mod permissions;
@@ -7,6 +8,7 @@ mod timing;
 mod transaction;
 pub(in crate::restore_at_rest) mod use_mark;
 
+pub use capture::capture;
 pub(crate) use permissions::tracking;
 pub use permissions::{RemovalDisposition, RemovalRecord, RemovalScope, RemovalSource};
 pub use transaction::{ApplyInputs, ApplyOutcome};
@@ -166,6 +168,8 @@ impl<'de> Deserialize<'de> for UndoEffects {
     }
 }
 
+#[cfg(test)]
+mod capture_tests;
 #[cfg(test)]
 mod removal_tracking_tests;
 #[cfg(test)]
