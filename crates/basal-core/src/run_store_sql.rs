@@ -17,9 +17,43 @@ use crate::error::{CoreError, Result};
 use crate::model::{self, RunState, StoredClass};
 use crate::run_log::{Lsn, SegmentEnd, SegmentState};
 
-/// Deliberately absent from [`crate::schema::MIGRATIONS`]. Only test setup
-/// executes this DDL until the separately approved cutover migration.
+/// The legacy run-log layout for pre-79 fixtures. The live cutover also
+/// preserves the generation columns when present.
 pub const DDL: &str = include_str!("schema_run_log.sql");
+
+pub(crate) fn install_schema(conn: &Connection) -> Result<()> {
+    let Some([schedule, fire]) = crate::schema::schedule_columns(conn)? else {
+        conn.execute_batch(DDL)?;
+        return Ok(());
+    };
+
+    // The common DDL builds each slim table immediately before copying its
+    // rows. Add the v79 column to the empty destination at that boundary.
+    let (before, tail) = DDL
+        .split_once("INSERT INTO slim_schedules SELECT * FROM schedules;")
+        .expect("legacy schedule copy boundary");
+    let (between, after) = tail
+        .split_once("INSERT INTO slim_schedule_fires SELECT * FROM schedule_fires;")
+        .expect("legacy planned fire copy boundary");
+    conn.execute_batch(before)?;
+    conn.execute_batch(&format!(
+        "ALTER TABLE slim_schedules ADD COLUMN {schedule};"
+    ))?;
+    conn.execute_batch(
+        "INSERT INTO slim_schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,last_fired_ms,updated_at,generation)
+         SELECT flow_id,version,spec,state,anchor_ms,next_due_ms,last_fired_ms,updated_at,generation FROM schedules;",
+    )?;
+    conn.execute_batch(between)?;
+    conn.execute_batch(&format!(
+        "ALTER TABLE slim_schedule_fires ADD COLUMN {fire};"
+    ))?;
+    conn.execute_batch(
+        "INSERT INTO slim_schedule_fires(seq,flow_id,trigger_id,version,due_ms,payload,planned_at,generation)
+         SELECT seq,flow_id,trigger_id,version,due_ms,payload,planned_at,generation FROM schedule_fires;",
+    )?;
+    conn.execute_batch(after)?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunIdentity {
@@ -1198,7 +1232,7 @@ pub fn create_test_schema(tx: &Transaction<'_>, state: &Meta) -> Result<()> {
         |r| r.get(0),
     )?;
     if !installed {
-        tx.execute_batch(DDL)?;
+        install_schema(tx)?;
         crate::run_cutover::initialize_broca_fixture(tx)?;
     }
     write_meta(tx, state)?;

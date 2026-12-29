@@ -51,7 +51,7 @@ impl Fixture {
                 tx.execute("INSERT INTO broca_waits(send_id,broca_run_id,check_at) VALUES(?1,?2,20)",params![format!("key:{id}"),format!("broca:{id}")])?;
             }
             tx.execute("INSERT INTO rate_windows(flow_id,window_ms,window_start,runs,dispatches) VALUES('flow',60000,0,3,9)",[])?;
-            tx.execute("INSERT INTO schedules VALUES('flow',1,'{}','active',0,60000,NULL,0)",[])?;
+            tx.execute("INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at) VALUES('flow',1,'{}','active',0,60000,0)",[])?;
             tx.execute("INSERT INTO schedule_fires(flow_id,trigger_id,version,due_ms,payload,planned_at) VALUES('flow','queued',1,2,'{}',1)",[])?;
             tx.execute("UPDATE sqlite_sequence SET seq=81 WHERE name='schedule_fires'",[])?;
             tx.execute("INSERT INTO tombstones VALUES('trigger','older','pruned',0)",[])?;
@@ -297,6 +297,46 @@ fn fresh_store_selects_1024_before_basal_schema_and_bootstraps() {
     store.read(pages::verify).unwrap();
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn current_cutover_preserves_schedule_generations_and_passes_full_audit() {
+    let mut fixture = Fixture::new();
+    let store = fixture.store();
+    store.write(|tx| {
+        tx.execute_batch(
+            "UPDATE schedules SET generation=4 WHERE flow_id='flow';
+             INSERT INTO schedule_fires(flow_id,trigger_id,version,due_ms,payload,planned_at,generation)
+             VALUES ('flow','current',1,3,'{}',1,4);",
+        )?;
+        Ok(())
+    }).unwrap();
+    fixture.migration(Arc::new(NoHooks)).run().unwrap();
+    assert_eq!(phase(&store).unwrap(), Phase::Done);
+    store
+        .read(|conn| {
+            crate::schema::check_restored_customs_layout(conn)?;
+            assert_eq!(
+                conn.query_row("SELECT generation FROM schedules", [], |r| r
+                    .get::<_, i64>(0))?,
+                4
+            );
+            let fires = conn
+                .prepare("SELECT trigger_id,generation FROM schedule_fires ORDER BY due_ms")?
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                fires,
+                [("queued".into(), None), ("current".into(), Some(4))]
+            );
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    fixture.reopen();
+    assert_eq!(phase(&fixture.store()).unwrap(), Phase::Done);
 }
 
 #[test]

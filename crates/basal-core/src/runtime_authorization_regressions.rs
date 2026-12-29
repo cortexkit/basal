@@ -15,7 +15,7 @@ pub(crate) fn connection() -> Connection {
     for migration in schema::MIGRATIONS {
         conn.execute_batch(migration.statements).unwrap();
     }
-    conn.execute_batch(crate::run_store_sql::DDL).unwrap();
+    crate::run_store_sql::install_schema(&conn).unwrap();
     conn
 }
 

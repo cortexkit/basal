@@ -131,3 +131,117 @@ fn restored_customs_layout_requires_columns_and_guards_on_the_table() {
         );
     }
 }
+
+#[test]
+fn restored_customs_layout_refuses_incomplete_undo_layout() {
+    for damage in [
+        "DROP TABLE undo_use",
+        "DROP TABLE undo_tracking",
+        "DROP TABLE undo_removals",
+        "DROP TABLE undo_ended_attempts",
+        "DROP TABLE undo_copied_installs",
+        "DROP TABLE undo_exchanges",
+        "DROP TABLE undo_denials",
+        "DROP TABLE undo_denied_runs",
+        "DROP TABLE undo_transfer_authority",
+        "DROP TABLE undo_schedule_skips",
+        "DROP TABLE undo_regrant_guards",
+        "ALTER TABLE undo_removals RENAME COLUMN digest TO other",
+        "ALTER TABLE schedules DROP COLUMN generation",
+        "ALTER TABLE schedule_fires DROP COLUMN generation",
+        "DROP INDEX undo_denials_install_scope; CREATE INDEX undo_denials_install_scope ON undo_denials(scope)",
+        "DROP INDEX undo_removals_seq",
+        "DROP INDEX undo_denied_runs_run",
+        "DROP TRIGGER undo_regrant_guard_ordinary",
+        "DROP TRIGGER undo_regrant_guard_immutable;
+         CREATE TRIGGER undo_regrant_guard_immutable BEFORE UPDATE ON undo_regrant_guards BEGIN SELECT 1; END;",
+    ] {
+        let conn = migrated_store();
+        conn.execute_batch(damage).unwrap();
+        assert!(
+            matches!(check_restored_customs_layout(&conn), Err(CoreError::Corrupt(_))),
+            "accepted {damage}"
+        );
+    }
+}
+
+#[test]
+fn undo_layout_indexes_the_admission_and_schedule_predicates() {
+    let conn = migrated_store();
+    for (query, expected) in [
+        (
+            "EXPLAIN QUERY PLAN SELECT 1 FROM undo_denials WHERE install_id=?1
+             AND (scope='all_versions' OR (scope='one_version' AND scope_version=?2))",
+            "undo_denials_install_scope",
+        ),
+        (
+            "EXPLAIN QUERY PLAN SELECT 1 FROM undo_schedule_skips WHERE flow_id=?1 AND through_ms>=?2",
+            "PRIMARY KEY (flow_id=?)",
+        ),
+    ] {
+        let plan: String = conn.query_row(query, ("fixture", 1), |r| r.get(3)).unwrap();
+        assert!(plan.contains(expected), "{plan}");
+    }
+}
+
+#[test]
+fn undo_layout_requires_disjoint_keys_and_exact_explicit_scopes() {
+    let conn = migrated_store();
+    let insert = "INSERT INTO undo_removals(seq,exchange_id,position,flow_id,install_id,scope,scope_version,version,catalog,retirement,disposition,digest)
+                  VALUES (?1,?2,?3,'flow','install',?4,?5,2,0,1,?6,zeroblob(32))";
+    let local = (
+        Some(1),
+        None::<&str>,
+        None::<i64>,
+        "one_version",
+        Some(2),
+        "waiting",
+    );
+    let transferred = (
+        None::<i64>,
+        Some("previous"),
+        Some(1),
+        "one_version",
+        Some(2),
+        "confirmed",
+    );
+    let denial = (
+        None::<i64>,
+        None::<&str>,
+        None::<i64>,
+        "all_versions",
+        None::<i64>,
+        "denial_only",
+    );
+    assert_eq!(conn.execute(insert, local).unwrap(), 1);
+    assert_eq!(conn.execute(insert, transferred).unwrap(), 1);
+    assert_eq!(conn.execute(insert, denial).unwrap(), 1);
+    assert!(conn.execute(insert, local).is_err());
+    assert!(conn.execute(insert, transferred).is_err());
+    assert!(conn.execute(insert, denial).is_err());
+    for bad in [
+        (
+            Some(2),
+            Some("previous"),
+            Some(2),
+            "one_version",
+            Some(2),
+            "waiting",
+        ),
+        (
+            None,
+            Some("previous"),
+            None,
+            "one_version",
+            Some(2),
+            "waiting",
+        ),
+        (Some(2), None, None, "one_version", None, "waiting"),
+        (Some(2), None, None, "one_version", Some(0), "waiting"),
+        (Some(2), None, None, "one_version", Some(3), "waiting"),
+        (Some(2), None, None, "all_versions", Some(2), "waiting"),
+        (Some(2), None, None, "all_versions", None, "denial_only"),
+    ] {
+        assert!(conn.execute(insert, bad).is_err(), "accepted {bad:?}");
+    }
+}

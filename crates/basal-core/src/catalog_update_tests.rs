@@ -8,7 +8,7 @@ fn catalog_update_reconciles_after_a_local_hold_ends() {
     let schedule = SchedulerConfig::default();
     store.write(|tx| {
         // The runtime adds these tables when it starts.
-        tx.execute_batch(crate::run_store_sql::DDL)?;
+        crate::run_store_sql::install_schema(tx)?;
         for version in [1, 2] {
             let manifest = json!({"id":"updates","version":version,"purpose":"Test version updates",
                 "trigger":{"schedule":{"interval":"1h"}},"status":["agent"]}).to_string();
