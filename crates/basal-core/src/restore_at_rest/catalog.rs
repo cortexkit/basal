@@ -94,6 +94,7 @@ impl Marker {
         Ok(marker)
     }
 
+    /// Catalog selection at release, not the current active generation.
     pub(crate) fn load_released(tx: &Transaction<'_>) -> Result<Option<Self>> {
         let binding::Evidence::Released(release) = binding::load_binding(tx)? else {
             return Ok(None);
@@ -102,10 +103,41 @@ impl Marker {
         if marker.run_id != release.run_id() {
             return Err(corrupt("marker belongs to a different restore run"));
         }
-        // Ordinary commits can advance beyond the held selection, but must
-        // continue to honor the denials recorded during the hold.
+        let (sequence, id) = committed(tx)?;
+        let release_sequence = marker.release_sequence();
+        let release_id = marker.selection.as_ref().map(|selection| &selection.id);
+        if sequence < release_sequence
+            || (sequence == release_sequence && id.as_ref() != release_id)
+        {
+            return Err(corrupt("marker does not match the released Catalog"));
+        }
+        // A later denial prevents use now, but does not invalidate the
+        // historical record of which version was installed at release.
         marker.validate_negative_sets()?;
+        marker.validate_selection()?;
         Ok(Some(marker))
+    }
+
+    fn release_sequence(&self) -> i64 {
+        self.selection
+            .as_ref()
+            .map_or(self.preparation_sequence, |selection| selection.sequence)
+    }
+
+    /// Recommitting the same version does not make an old copy update new.
+    pub(crate) fn replacement_since_release(
+        &self,
+        package: &str,
+        version: u32,
+        generation: i64,
+    ) -> bool {
+        generation > self.release_sequence()
+            && self
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.packages.get(package))
+                .or_else(|| self.baseline.get(package))
+                .is_some_and(|at_release| at_release.version != version)
     }
 
     fn decode(conn: &Connection) -> Result<Option<Self>> {
@@ -137,6 +169,26 @@ impl Marker {
         if self.run_id != binding.summary.run_id {
             return Err(corrupt("marker belongs to a different restore run"));
         }
+        let selection_id = self.selection.as_ref().map(|selection| &selection.id);
+        if id.as_ref() != selection_id || *sequence != self.release_sequence() {
+            return Err(corrupt(if self.selection.is_some() {
+                "selection does not match catalog progress"
+            } else {
+                "missing selection for catalog progress"
+            }));
+        }
+        self.validate_selection()?;
+        if let Some(confirmation) = &self.confirmation {
+            for identity in confirmation.packages.values() {
+                if self.identity_denied(conn, identity)? {
+                    return Err(corrupt("confirmation includes a denied identity"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_selection(&self) -> Result<()> {
         if self.preparation_sequence < 0 {
             return Err(corrupt("invalid preparation sequence"));
         }
@@ -146,21 +198,14 @@ impl Marker {
             return Err(corrupt("invalid baseline identity"));
         }
         let Some(selection) = &self.selection else {
-            return if self.preparation_sequence == *sequence
-                && id.is_none()
-                && self.confirmation.is_none()
-            {
+            return if self.confirmation.is_none() {
                 Ok(())
             } else {
-                Err(corrupt("missing selection for catalog progress"))
+                Err(corrupt("confirmation without selection"))
             };
         };
-        if selection.id.is_empty()
-            || id.as_ref() != Some(&selection.id)
-            || selection.sequence != *sequence
-            || selection.sequence <= self.preparation_sequence
-        {
-            return Err(corrupt("selection does not match catalog progress"));
+        if selection.id.is_empty() || selection.sequence <= self.preparation_sequence {
+            return Err(corrupt("invalid selection"));
         }
         if selection.packages.iter().any(|(name, identity)| {
             name != &identity.package
@@ -178,9 +223,6 @@ impl Marker {
             for (name, identity) in &confirmation.packages {
                 if selection.packages.get(name) != Some(identity) {
                     return Err(corrupt("confirmed identity is outside the selection"));
-                }
-                if self.identity_denied(conn, identity)? {
-                    return Err(corrupt("confirmation includes a denied identity"));
                 }
             }
         }

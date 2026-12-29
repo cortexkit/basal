@@ -4,6 +4,8 @@
 #[path = "catalog_update_tests.rs"]
 mod update_tests;
 
+use std::cell::OnceCell;
+
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
@@ -16,7 +18,10 @@ use crate::bus_outbox::{CopyState, enqueue_copy_changed};
 use crate::catalog_copy_cards::{CopyApproval, ServingCopy};
 use crate::{
     CoreError, Runtime, agent_move, agent_retirement as identity, catalog_consumer,
-    catalog_copy_cards, catalog_use, manifest::Manifest, schedule::SchedulerConfig,
+    catalog_copy_cards, catalog_use,
+    manifest::Manifest,
+    restore_at_rest::{catalog::Marker, home_wait},
+    schedule::SchedulerConfig,
 };
 
 type EnsureResult<T> = Result<T, PackageError>;
@@ -55,8 +60,16 @@ impl Runtime {
         let ensure = |tx: &Transaction<'_>, reconfirmed: bool| {
             check_instance_owner(tx, package, caller)?;
             agent_move::refuse_held(tx, agent)?;
-            // A Catalog copy can be requested before it has a flow row.
-            crate::restore_at_rest::home_wait::refuse_owner(tx, agent)?;
+            // A permanent denial takes precedence over a temporary location wait.
+            if home_wait::contains(tx, agent)? {
+                check_revocation(
+                    tx,
+                    package,
+                    agent,
+                    options.require_covered.unwrap_or_default(),
+                )?;
+                return Err(CoreError::RestoreHomePending.into());
+            }
             if !reconfirmed {
                 match &known {
                     Ok(id) if id.as_deref() == Some(agent) => {}
@@ -318,6 +331,7 @@ pub(crate) fn resume_copy_schedules(
     let mut resumed = Vec::new();
     for (flow, agent) in candidates {
         if agent_move::flow_held(tx, &flow)?
+            || home_wait::contains(tx, &agent)?
             || identity::for_agent(tx, &agent)?.is_some()
             || crate::persona_off::instance_is_off(tx, &flow)?
             || crate::grant_loss::has_polling(tx, &flow)?
@@ -354,6 +368,7 @@ pub(crate) fn reconcile_schedules_at_startup(rt: &Runtime) -> crate::Result<()> 
 
 struct Installed {
     version: u32,
+    generation: i64,
     hash: [u8; 32],
     manifest: String,
     revoked: bool,
@@ -367,7 +382,7 @@ impl Installed {
         conn.query_row(
             "SELECT version,code_hash,manifest,revoked_at IS NOT NULL,
                     json_type(connect_refs) IS 'text' AND json_extract(connect_refs,'$') <> '',
-                    connect_refs IS NOT NULL,op_kinds
+                    connect_refs IS NOT NULL,op_kinds,generation
              FROM checked_catalog_installs
              WHERE package=?1 AND installed=1",
             [package],
@@ -380,6 +395,7 @@ impl Installed {
                     has_connect_ref: r.get(4)?,
                     has_connect_refs: r.get(5)?,
                     op_kinds: r.get(6)?,
+                    generation: r.get(7)?,
                 })
             },
         )
@@ -514,6 +530,50 @@ pub(crate) fn settle_local_hold(
     now: i64,
     schedule: &SchedulerConfig,
 ) -> crate::Result<()> {
+    settle_local_hold_with_catalog(tx, agent, now, schedule, &CatchUpCatalog::default())
+}
+
+/// Share release evidence across the owners confirmed in one store write.
+#[derive(Default)]
+pub(crate) struct CatchUpCatalog(OnceCell<Option<Marker>>);
+
+impl CatchUpCatalog {
+    fn allows_replacement(
+        &self,
+        tx: &Transaction<'_>,
+        agent: &str,
+        package: &str,
+        version: u32,
+        generation: i64,
+    ) -> crate::Result<bool> {
+        if agent_move::restored_use::read(tx, agent)?.is_none() {
+            return Ok(true);
+        }
+        if self.0.get().is_none() {
+            let marker = match Marker::load_released(tx) {
+                Ok(marker) => marker,
+                // Without trustworthy Catalog evidence, a copied mismatch does
+                // not justify a replacement, even if the owner is confirmed here.
+                Err(CoreError::Corrupt(_)) => None,
+                Err(error) => return Err(error),
+            };
+            let _ = self.0.set(marker);
+        }
+        Ok(self
+            .0
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|marker| marker.replacement_since_release(package, version, generation)))
+    }
+}
+
+pub(crate) fn settle_local_hold_with_catalog(
+    tx: &Transaction<'_>,
+    agent: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+    catalog: &CatchUpCatalog,
+) -> crate::Result<()> {
     finish_deferred_detaches(tx, agent, now)?;
     if identity::for_agent(tx, agent)?.is_some() {
         // The agent was retired while the hold kept its flows as they were.
@@ -522,6 +582,9 @@ pub(crate) fn settle_local_hold(
     }
     // A new version below must not turn on a flow that the person keeps off.
     crate::grant_loss::keep_disabled(tx, Some(agent), now)?;
+    if home_wait::contains(tx, agent)? {
+        return Ok(());
+    }
     crate::grant_loss::resume_replaced_versions(tx, None, Some(agent), now)?;
     // Reconcile only serving copies that missed a replacement. A decline
     // clears update_version, so the latest attempt for the target also has
@@ -531,7 +594,8 @@ pub(crate) fn settle_local_hold(
     // that the copy runs, and then nothing but this ends the card.
     let flows = tx
         .prepare(
-            "SELECT c.flow_id FROM catalog_copies c JOIN checked_catalog_installs i USING(package)
+            "SELECT c.flow_id,c.package,i.version,i.generation
+         FROM catalog_copies c JOIN checked_catalog_installs i USING(package)
          JOIN flows f ON f.flow_id=c.flow_id AND f.package=c.package AND f.owner=c.agent_id
          WHERE c.agent_id=?1 AND i.installed=1 AND i.revoked_at IS NULL
          AND c.intent='on' AND f.removed=0 AND f.approved_version=c.version AND c.removed_by IS NULL
@@ -542,13 +606,22 @@ pub(crate) fn settle_local_hold(
                  AND a.intent_seq=c.intent_seq ORDER BY a.attempt DESC LIMIT 1),'')<>'declined'))
          ORDER BY c.flow_id",
         )?
-        .query_map([agent], |row| row.get::<_, String>(0))?
+        .query_map([agent], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for flow in flows {
-        reconcile_copy_version(tx, &flow, now, schedule)?;
+    for (flow, package, version, generation) in flows {
+        if catalog.allows_replacement(tx, agent, &package, version, generation)? {
+            reconcile_copy_version(tx, &flow, now, schedule)?;
+        }
     }
     catalog_copy_cards::recover(tx, Some(agent), now)?;
-    ask_again(tx, Some(agent), now)?;
+    ask_again_with_catalog(tx, Some(agent), now, catalog)?;
     crate::flow_card_renewal::ask_again(tx, Some(agent), now)?;
     announce_missed_declines(tx, Some(agent), now)
 }
@@ -616,6 +689,15 @@ pub(crate) fn ask_again(
     only_agent: Option<&str>,
     now: i64,
 ) -> crate::Result<()> {
+    ask_again_with_catalog(tx, only_agent, now, &CatchUpCatalog::default())
+}
+
+fn ask_again_with_catalog(
+    tx: &Transaction<'_>,
+    only_agent: Option<&str>,
+    now: i64,
+    catalog: &CatchUpCatalog,
+) -> crate::Result<()> {
     // A copy that serves can only wait for an update, any other copy only for
     // its first use. Turning a copy off, detaching it and moving it away change
     // its intent or `intent_seq`, so their superseded cards don't match here.
@@ -627,7 +709,7 @@ pub(crate) fn ask_again(
     // when that version is installed, `replace_first_use` asks at once.
     let copies = tx
         .prepare(
-            "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update',a.version,a.disposition
+            "SELECT c.flow_id,c.package,c.agent_id,c.intent_seq,a.origin='update',a.version,a.disposition,a.card_id
              FROM catalog_copies c
               JOIN checked_catalog_installs i ON i.package=c.package AND i.installed=1 AND i.revoked_at IS NULL
              JOIN catalog_copy_cards a ON a.rowid=(SELECT MAX(n.rowid) FROM catalog_copy_cards n
@@ -658,22 +740,51 @@ pub(crate) fn ask_again(
                 r.get::<_, bool>(4)?,
                 r.get::<_, u32>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (copy, update, attempted_version, disposition) in copies {
+    for (copy, update, attempted_version, disposition, card) in copies {
+        if copy_unavailable(tx, &copy.agent)? {
+            continue;
+        }
         let Some(target) = Installed::read(tx, &copy.package)? else {
             continue;
         };
         if !restore_covers(disposition.as_deref(), attempted_version, target.version)
+            && (catalog.allows_replacement(
+                tx,
+                &copy.agent,
+                &copy.package,
+                target.version,
+                target.generation,
+            )? || locally_requested(tx, &card, &target)?)
             && card_target(tx, &copy.package, &target)?.askable
             && catalog_copy_cards::owns_flow_id(tx, &copy.flow, &copy.package, &copy.agent)?
         {
             let origin = if update { "update" } else { "replacement" };
-            reserve_without_ensure(tx, &copy, &target, origin, now)?;
+            if reserve_without_ensure(tx, &copy, &target, origin, now)? && !update {
+                tx.execute(
+                    "UPDATE catalog_copies SET first_use_code=NULL
+                     WHERE flow_id=?1 AND first_use_code IS NOT NULL",
+                    [&copy.flow],
+                )?;
+            }
         }
     }
     Ok(())
+}
+
+/// A local reservation can be interrupted before its request is saved. The
+/// install ID is recorded in the same write and does not survive another restore
+/// as proof that the request was made here.
+fn locally_requested(tx: &Transaction<'_>, card: &str, target: &Installed) -> crate::Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM catalog_copy_cards JOIN local_install_ids USING(install_id)
+             WHERE card_id=?1 AND version=?2 AND code_hash=?3)",
+        )?
+        .query_row(params![card, target.version, target.hash], |row| row.get(0))?)
 }
 
 struct WantedCopy {
@@ -683,8 +794,13 @@ struct WantedCopy {
     intent_seq: i64,
 }
 
-/// Reserve a card that no ensure asked for. An agent that is archived, moving,
-/// moved away or retired gets none.
+fn copy_unavailable(tx: &Transaction<'_>, agent: &str) -> crate::Result<bool> {
+    Ok(home_wait::contains(tx, agent)?
+        || agent_move::hold(tx, agent)?.is_some()
+        || identity::for_agent(tx, agent)?.is_some())
+}
+
+/// Reserve a card that no ensure asked for, only for an available owner.
 fn reserve_without_ensure(
     tx: &Transaction<'_>,
     copy: &WantedCopy,
@@ -692,9 +808,7 @@ fn reserve_without_ensure(
     origin: &str,
     now: i64,
 ) -> crate::Result<bool> {
-    if agent_move::hold(tx, &copy.agent)?.is_some()
-        || identity::for_agent(tx, &copy.agent)?.is_some()
-    {
+    if copy_unavailable(tx, &copy.agent)? {
         return Ok(false);
     }
     let ensure_generation = tx
@@ -945,16 +1059,18 @@ pub(crate) fn replace_first_use(
     let Some(target) = Installed::read(tx, package)? else {
         return Ok(false);
     };
+    let waiting = home_wait::contains_sql("catalog_copies.agent_id");
     let copies = tx
-        .prepare(
+        .prepare(&format!(
             "UPDATE catalog_copies SET first_use_code=NULL
          WHERE package=?1 AND intent='on'
          AND detach_generation IS NULL AND detach_deferred IS NULL AND removed_by IS NULL
+         AND NOT {waiting}
          AND (first_use_code IS NOT NULL OR EXISTS (SELECT 1 FROM catalog_copy_cards a
              WHERE a.flow_id=catalog_copies.flow_id AND a.state='pending' AND a.origin<>'update'
                AND a.version<>?2))
-         RETURNING flow_id,agent_id,intent_seq",
-        )?
+         RETURNING flow_id,agent_id,intent_seq"
+        ))?
         .query_map(params![package, target.version], |row| {
             Ok(WantedCopy {
                 flow: row.get(0)?,
@@ -996,8 +1112,8 @@ pub(crate) fn replace_approved_copies(
     Ok(reserved)
 }
 
-/// Apply a replacement to a serving copy. Frozen copies must be reconciled
-/// only after their hold ends and any deferred detach has been applied.
+/// Apply a replacement only after any move hold, wait for the owner's location,
+/// and deferred detach have been settled.
 pub(crate) fn reconcile_copy_version(
     tx: &Transaction<'_>,
     flow: &str,
@@ -1022,7 +1138,7 @@ pub(crate) fn reconcile_copy_version(
     else {
         return Ok(false);
     };
-    if agent_move::hold(tx, &agent)?.is_some() || identity::for_agent(tx, &agent)?.is_some() {
+    if copy_unavailable(tx, &agent)? {
         return Ok(false);
     }
     let Some(target) = Installed::read(tx, &package)? else {
@@ -1201,6 +1317,34 @@ fn record_intent(
     Ok(())
 }
 
+// The checked view hides revoked rows that also need a local check.
+fn check_revocation(
+    tx: &Transaction<'_>,
+    package: &str,
+    agent: &str,
+    require_covered: bool,
+) -> EnsureResult<()> {
+    let revoked = tx
+        .prepare_cached(
+            "SELECT i.version FROM catalog_installs i WHERE i.package=?1 AND i.installed=1
+             AND (i.revoked_at IS NOT NULL OR EXISTS(
+                 SELECT 1 FROM catalog_copies c JOIN catalog_installs pin
+                   ON pin.package=c.package AND pin.version=c.version
+                 WHERE c.package=i.package AND c.agent_id=?2 AND pin.revoked_at IS NOT NULL))",
+        )?
+        .query_row(params![package, agent], |row| row.get::<_, u32>(0))
+        .optional()?;
+    match revoked {
+        Some(version) if require_covered => Err(PackageError::CatalogCopyNotCovered {
+            reason: "revoked",
+            package: package.to_owned(),
+            version: Some(version),
+        }),
+        Some(_) => Err(refused("version_revoked")),
+        None => Ok(()),
+    }
+}
+
 fn ensure_copy(
     tx: &Transaction<'_>,
     package: &str,
@@ -1228,6 +1372,7 @@ fn ensure_copy(
         }
         return Ok(reply);
     }
+    check_revocation(tx, package, agent, require_covered)?;
     let installed = Installed::read(tx, package)?;
     let not_covered = |reason| PackageError::CatalogCopyNotCovered {
         reason,
@@ -1236,19 +1381,6 @@ fn ensure_copy(
     };
     if require_covered && installed.is_none() {
         return Err(not_covered("not_installed"));
-    }
-    if let Some(target) = &installed {
-        let approved_revoked: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND version=?2 AND revoked_at IS NOT NULL)",
-            params![package, intent.version], |r| r.get(0),
-        )?;
-        if target.revoked || approved_revoked {
-            return Err(if require_covered {
-                not_covered("revoked")
-            } else {
-                refused("version_revoked")
-            });
-        }
     }
 
     let seq = intent.seq + i64::from(!intent.on);

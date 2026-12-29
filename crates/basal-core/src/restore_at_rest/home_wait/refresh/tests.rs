@@ -10,6 +10,9 @@ use basal_host::{identity_watch::AgentIdentity, transport::WireError};
 use serde_json::{Value, json};
 
 use super::*;
+
+mod catalog;
+
 use crate::{
     Clock, CoreError, Durability, Store, agent_move,
     codemode::store::insert_run,

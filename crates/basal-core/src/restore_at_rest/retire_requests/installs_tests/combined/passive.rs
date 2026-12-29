@@ -152,9 +152,9 @@ fn composite_retirement_without_review_stays_silent_before_new_requests() {
         &["classify_costs", "cortexkit_fence", "run_log_segments"],
     );
 
-    let mut copies = snapshot(store, "catalog_copies");
+    let copies = snapshot(store, "catalog_copies");
     let serving = copies
-        .iter_mut()
+        .iter()
         .find(|row| row["flow_id"] == super::text("copy-keys"))
         .unwrap();
     assert_eq!(
@@ -162,8 +162,8 @@ fn composite_retirement_without_review_stays_silent_before_new_requests() {
         super::text("serving-test-copy")
     );
     assert_eq!(serving["update_version"], SqlValue::Integer(VERSION.into()));
-    // Reconciliation can clear the outdated update target without replacing it.
-    set(serving, "update_version", SqlValue::Null);
+    // The target changed before release. Lifting a later freeze is not a new
+    // update, so even the copied update_version must remain untouched.
     store
         .write(|tx| agent_move::lift(tx, AGENT, MOVE_CUT, NOW))
         .unwrap();
@@ -171,11 +171,7 @@ fn composite_retirement_without_review_stays_silent_before_new_requests() {
     let remaining_hold = store.read(|conn| agent_move::hold(conn, AGENT)).unwrap();
     assert!(remaining_hold.is_none());
     assert_eq!(snapshot(store, "catalog_copies"), copies);
-    assert_unchanged(
-        &restarted,
-        &dump_entire_store(store),
-        &["agent_move_holds", "catalog_copies"],
-    );
+    assert_unchanged(&restarted, &dump_entire_store(store), &["agent_move_holds"]);
     assert_eq!(store.read(running_runs).unwrap(), [LOCAL_PROGRAM]);
 
     let flow = instance_id(FIRST_USE_PACKAGE, RESTART_AGENT);

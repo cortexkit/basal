@@ -5,7 +5,8 @@ use rusqlite::{Connection, params};
 
 use super::{END, PREFIX};
 use crate::{
-    Result, Runtime,
+    Result, Runtime, agent_move,
+    packages::catalog_copies::{self, CatchUpCatalog},
     restore_at_rest::binding::{self, Evidence},
     store::HomeWaitServing,
 };
@@ -96,8 +97,22 @@ impl Runtime {
                                  SELECT 1 FROM retired_agent_confirmations WHERE agent_id=?3)",
                     )?;
                     let mut cleared = 0;
+                    let catalog = CatchUpCatalog::default();
+                    let now = self.config().clock.now_ms();
                     for wait in candidates().filter(|wait| homes.contains_key(wait.owner())) {
-                        cleared += delete.execute(params![wait.key, wait.run, wait.owner()])?;
+                        if delete.execute(params![wait.key, wait.run, wait.owner()])? == 0 {
+                            continue;
+                        }
+                        cleared += 1;
+                        if agent_move::hold(tx, wait.owner())?.is_none() {
+                            catalog_copies::settle_local_hold_with_catalog(
+                                tx,
+                                wait.owner(),
+                                now,
+                                &self.config().schedule,
+                                &catalog,
+                            )?;
+                        }
                     }
                     if cleared != 0 {
                         store.overview_changes().scope.mark();
