@@ -314,10 +314,17 @@ fn waiting_card(conn: &Connection, agent: &str) -> Result<Option<Busy>> {
     let card: Option<(String, u32)> = conn
         .query_row(
             &format!(
-                "SELECT flow_id,version FROM install_cards c WHERE state='pending' \
-                 AND NOT EXISTS (SELECT 1 FROM agent_move_pending p \
-                                 WHERE p.flow_id=c.flow_id AND p.version=c.version) \
-                 AND NOT {} AND flow_id IN ({LIVE_FLOWS}) ORDER BY flow_id,version LIMIT 1",
+                "SELECT c.flow_id,c.version FROM install_cards c
+                 LEFT JOIN restored_customs w ON w.flow_id=c.flow_id AND w.version=c.version
+                                              AND w.install_id=c.install_id
+                 WHERE c.state='pending' AND (c.flow_id IN ({LIVE_FLOWS}) OR
+                       (w.install_id IS NOT NULL AND EXISTS (SELECT 1 FROM installs i
+                            WHERE i.flow_id=w.flow_id AND i.version=w.version AND i.author=?1)))
+                   AND CASE WHEN w.install_id IS NOT NULL THEN
+                       (c.sending=1 OR c.send_result IS 'unknown' OR c.send_result IS 'filed')
+                   ELSE NOT {} AND NOT EXISTS (SELECT 1 FROM agent_move_pending p
+                                        WHERE p.flow_id=c.flow_id AND p.version=c.version) END
+                 ORDER BY c.flow_id,c.version LIMIT 1",
                 crate::flow_card_renewal::NOT_OUT
             ),
             [agent],
@@ -817,6 +824,19 @@ pub fn freeze(
             }));
         }
         _ => {
+            // A Resume approval that could be visible in Approvals already
+            // blocked the freeze. Cancel unsent attempts and invalidate work
+            // that has not reserved an attempt yet.
+            let waiting = tx
+                .prepare(&format!(
+                    "SELECT w.flow_id FROM restored_customs w JOIN installs i USING(flow_id,version)
+                     WHERE w.flow_id IN ({LIVE_FLOWS}) OR i.author=?1"
+                ))?
+                .query_map([agent], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for flow in waiting {
+                crate::restore_at_rest::customs::displace_attempt(tx, &flow, now_ms)?;
+            }
             tx.execute(
                 "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES (?1,'frozen',?2,NULL,?3)
                  ON CONFLICT(agent_id) DO UPDATE SET kind='frozen',cut_id=excluded.cut_id,holder=NULL,at=excluded.at",

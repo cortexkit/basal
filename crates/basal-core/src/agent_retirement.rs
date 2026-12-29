@@ -191,6 +191,7 @@ impl Runtime {
         self.store().read(|conn| {
             let mut stmt = conn.prepare(
                 "WITH candidates(agent_id) AS (SELECT author FROM installs UNION SELECT owner FROM flows WHERE package IS NOT NULL \
+                 UNION SELECT f.owner FROM restored_customs w JOIN flows f USING(flow_id) \
                  UNION SELECT agent_id FROM catalog_copies WHERE intent='on' \
                  UNION SELECT agent_id FROM retired_agent_confirmations) \
                  SELECT c.agent_id,r.agent_id IS NOT NULL FROM candidates c LEFT JOIN retired_agent_confirmations r USING(agent_id) \
@@ -308,8 +309,22 @@ fn revoke_agent(
     merged_into: Option<&str>,
     now: i64,
 ) -> Result<(String, Ended)> {
-    tx.execute("INSERT INTO retired_agent_confirmations(agent_id,status,merged_into,confirmed_at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id) DO NOTHING", params![agent,status,merged_into,now])?;
+    let newly_confirmed = tx.execute("INSERT INTO retired_agent_confirmations(agent_id,status,merged_into,confirmed_at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id) DO NOTHING", params![agent,status,merged_into,now])? == 1;
     let retirement = for_agent(tx, agent)?.expect("confirmation inserted or already present");
+    if newly_confirmed {
+        // The revocation below cancels approval for resuming the author's
+        // pinned version. A different owner can retire without revoking it.
+        let owned = tx
+            .prepare(
+                "SELECT w.flow_id FROM restored_customs w JOIN flows f USING(flow_id)
+                 JOIN installs i USING(flow_id,version) WHERE f.owner=?1 AND i.author<>?1",
+            )?
+            .query_map([agent], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for flow in owned {
+            crate::restore_at_rest::customs::displace_attempt(tx, &flow, now)?;
+        }
+    }
     // Ownership is checked inside this transaction against the version author
     // or the current instance owner, never against the preceding fleet read.
     let versions = live_versions(tx, agent)?;
