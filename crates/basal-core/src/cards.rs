@@ -598,6 +598,9 @@ pub(crate) fn filing(
             version,
         });
     }
+    if kind == InstallKind::Flow {
+        install::refuse_restored_install(conn, id, version)?;
+    }
     let record = card_for(conn, kind, id, version)?;
     if let Some(approval) = stored.approval {
         return Ok(Filing::Approved {

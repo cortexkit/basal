@@ -46,12 +46,14 @@ pub(crate) fn own_status(
 ) -> Result<Option<OwnStatus>> {
     Ok(conn.query_row(
         concat!(
-            "SELECT i.code_hash,i.state,i.approval_kind,i.approval_rule,c.state,c.rejected_reason,
+            "SELECT CASE WHEN i.version IS w.version THEN w.code_hash ELSE i.code_hash END,
+                    i.state,i.approval_kind,i.approval_rule,c.state,c.rejected_reason,
                     i.revoked_at IS NOT NULL,c.disposition,",
             own_previously_approved!(), ",i.approval_ref IS 'basal:superseded',
-                    i.version IS w.version OR (i.version<w.version AND i.approved_at IS NOT NULL),
+                    i.version IS w.version OR (i.version<w.version AND (i.state='approved' OR i.approved_at IS NOT NULL)),
                     i.version IS w.version AND EXISTS (
-                        SELECT 1 FROM local_install_ids l WHERE l.install_id=c.install_id)
+                        SELECT 1 FROM local_install_ids l WHERE l.install_id=c.install_id),
+                    c.install_id IS w.install_id
              FROM installs i JOIN flows f USING(flow_id) LEFT JOIN install_cards c USING(flow_id,version)
              LEFT JOIN restored_customs w USING(flow_id)
              WHERE i.flow_id=?1 AND (?2 IS NULL OR i.version=?2)
@@ -72,6 +74,10 @@ pub(crate) fn own_status(
                 if !row.get::<_, bool>(11)? {
                     status.card_state = None;
                     status.rejected_reason = None;
+                }
+                // A terminal card can retain its disposition. Only the open,
+                // linked attempt can still be waiting for saved keys.
+                if status.card_state.as_deref() != Some("pending") || !row.get::<_, bool>(12)? {
                     disposition = None;
                 }
             } else if status.state == "superseded" {

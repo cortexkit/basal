@@ -20,6 +20,9 @@ use crate::{
 };
 use serde_json::json;
 
+#[path = "floor_status_tests.rs"]
+mod floor_status;
+
 const SCRIPT: &str = "return 'saved code';";
 const MANIFEST: &str = r#"{"id":"paused","version":2,"trigger":{"schedule":{"interval":"1h"}}}"#;
 const DONOR: Inputs<'static> = Inputs {
