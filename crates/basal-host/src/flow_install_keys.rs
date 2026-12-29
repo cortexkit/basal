@@ -4,6 +4,7 @@ use crate::transport::{Transport, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 const VAULT: &str = "claustrum";
 const OP: &str = "secret.flow_install_status";
@@ -85,19 +86,43 @@ pub(crate) fn supported(transport: &dyn Transport) -> Result<bool, WireError> {
 }
 
 pub(crate) fn read(transport: &dyn Transport, identity: &Identity) -> Result<Status, WireError> {
-    let snapshot = transport.catalog_snapshot()?;
-    match snapshot.module(VAULT) {
-        Some(vault) if vault.provides(CAPABILITY) => {}
-        Some(_) => {
-            return Err(WireError::Refused {
-                code: UNSUPPORTED.into(),
-                message: "the vault doesn't tell the state of an install".into(),
-            });
-        }
-        None => return Err(WireError::NeverSent("the vault isn't running".into())),
-    }
+    check_support(transport.catalog_snapshot()?.as_ref())?;
     let request = serde_json::to_value(identity).expect("install status identity serializes");
     decode(transport.management(VAULT, OP, request)?)
+}
+
+/// A restore review shares one deadline across all rows. It must not open an
+/// unbounded catalog read while the vault or the service is starting up.
+pub fn read_for_review(
+    transport: &dyn Transport,
+    identity: &Identity,
+    deadline: Instant,
+) -> Result<Status, WireError> {
+    let snapshot = transport
+        .cached_catalog_snapshot()
+        .ok_or_else(|| WireError::NeverSent("the local catalog isn't available yet".into()))?;
+    check_support(&snapshot)?;
+    let request = serde_json::to_value(identity).expect("install status identity serializes");
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(WireError::NeverSent("the review deadline passed".into()));
+    }
+    let reply = transport.management_with_timeout(VAULT, OP, request, left)?;
+    if Instant::now() >= deadline {
+        return Err(WireError::TimedOut("the review deadline passed".into()));
+    }
+    decode(reply)
+}
+
+fn check_support(snapshot: &crate::catalog_snapshot::CatalogSnapshot) -> Result<(), WireError> {
+    match snapshot.module(VAULT) {
+        Some(vault) if vault.provides(CAPABILITY) => Ok(()),
+        Some(_) => Err(WireError::Refused {
+            code: UNSUPPORTED.into(),
+            message: "the vault doesn't tell the state of an install".into(),
+        }),
+        None => Err(WireError::NeverSent("the vault isn't running".into())),
+    }
 }
 
 fn decode(reply: Value) -> Result<Status, WireError> {

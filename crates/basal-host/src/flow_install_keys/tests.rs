@@ -6,6 +6,71 @@ struct Replay<'a> {
     provides: bool,
 }
 
+struct Review<'a>(Replay<'a>);
+
+impl Transport for Review<'_> {
+    fn cached_catalog_snapshot(
+        &self,
+    ) -> Option<std::sync::Arc<crate::catalog_snapshot::CatalogSnapshot>> {
+        Some(self.0.catalog_snapshot().unwrap())
+    }
+
+    fn catalog(&self) -> Result<Value, WireError> {
+        panic!("a restore review must not refresh the catalog")
+    }
+
+    fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
+        panic!("unbounded vault read")
+    }
+
+    fn management_with_timeout(
+        &self,
+        module: &str,
+        op: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, WireError> {
+        assert!(!timeout.is_zero() && timeout <= std::time::Duration::from_secs(30));
+        self.0.management(module, op, params)
+    }
+
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("unexpected tool call")
+    }
+}
+
+#[test]
+fn expired_review_and_missing_capability_send_no_key_check() {
+    let identity = Identity {
+        flow_install_id: "install".into(),
+        flow_version: 1,
+        flow_code_hash: "0".repeat(64),
+    };
+    let unavailable = Replay {
+        sample: &Value::Null,
+        provides: true,
+    };
+    let later = Instant::now() + std::time::Duration::from_secs(30);
+    assert!(matches!(
+        read_for_review(&unavailable, &identity, later),
+        Err(WireError::NeverSent(_))
+    ));
+    assert!(matches!(
+        read_for_review(&Review(unavailable), &identity, Instant::now()),
+        Err(WireError::NeverSent(_))
+    ));
+    let older = Review(Replay {
+        sample: &Value::Null,
+        provides: false,
+    });
+    assert_eq!(
+        read_for_review(&older, &identity, later)
+            .unwrap_err()
+            .refusal_code(),
+        Some(UNSUPPORTED)
+    );
+}
+
 impl Transport for Replay<'_> {
     fn catalog(&self) -> Result<Value, WireError> {
         Ok(
@@ -75,7 +140,13 @@ fn flow_install_status_replays_every_vault_sample() {
         };
         let identity = serde_json::from_value(sample["request"].clone()).unwrap();
         let status = read(&transport, &identity);
+        let review = read_for_review(
+            &Review(transport),
+            &identity,
+            Instant::now() + std::time::Duration::from_secs(30),
+        );
         if name == "not-basal" {
+            assert_eq!(review.unwrap_err().refusal_code(), Some("not_found"));
             assert_eq!(status.unwrap_err().refusal_code(), Some("not_found"));
             continue;
         }
@@ -89,6 +160,11 @@ fn flow_install_status_replays_every_vault_sample() {
             .into(),
         };
         let status = status.unwrap();
+        assert_eq!(
+            serde_json::to_value(review.unwrap()).unwrap(),
+            serde_json::to_value(&status).unwrap(),
+            "{name}"
+        );
         assert_eq!(status.state(&connect), connect_state, "{name}");
         assert_eq!(status.state(&grant), grant_state, "{name}");
         assert_eq!(
