@@ -388,20 +388,13 @@ fn restored_uninstall_preserves_the_floor_and_displaces_only_the_linked_attempt(
         let rt = runtime(&f, DONOR);
         let attempt = (phase != "none").then(|| seed_resume(&rt));
         if phase == "declined" {
-            rt.store()
-                .write(|tx| {
-                    let card = cards::load(tx, "closed-source-card")?.unwrap();
-                    cards::finish_attempt(
-                        tx,
-                        InstallKind::Flow,
-                        &card,
-                        "declined",
-                        None,
-                        DONOR.read_at_ms,
-                    )?;
-                    customs::displace_attempt(tx, FLOW, DONOR.read_at_ms)
-                })
-                .unwrap();
+            let mut answer = attempt.as_ref().unwrap().1.clone();
+            answer.choice = InstallChoice::Declined;
+            let path = DecisionPath::Consent("approvals".into());
+            assert!(rt.answer_install_on(&path, &answer).unwrap());
+            assert_eq!(wait(&rt), Some((PIN, 2, None)));
+            assert!(rt.answer_install_on(&path, &answer).unwrap());
+            assert_eq!(wait(&rt), Some((PIN, 2, None)));
         }
         assert!(rt.uninstall_flow(FLOW).unwrap());
         assert_eq!(wait(&rt), Some((PIN, revision, None)));
