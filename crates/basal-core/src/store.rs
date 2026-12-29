@@ -18,6 +18,9 @@ use crate::restore_at_rest::{
 };
 use crate::schema::{CHAIN, FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
 
+mod restore_lock_file;
+pub use restore_lock_file::RestoreLockFile;
+
 const STORE_OWNER_NAMESPACE: &str = "core";
 const DRY_RUN_OWNER_NAMESPACE: &str = "dry-run";
 
@@ -149,7 +152,7 @@ pub struct Store {
     inner: SqliteStore,
     // Drop after SQLite closes. A request can retain this store even after
     // the service has stopped accepting new calls.
-    _restore_lock: Option<std::fs::File>,
+    _restore_lock: Option<RestoreLockFile>,
     overview_changes: std::sync::Arc<crate::overview_changes::OverviewChanges>,
     pub(crate) event_subscriptions: crate::events::SubscriptionDiagnostics,
     pub(crate) event_manifests: crate::events::ParsedManifests,
@@ -219,7 +222,7 @@ impl Store {
     /// Keep the service's exclusive folder lock through the last store close.
     /// The caller takes the lock before opening SQLite, not in the data folder
     /// that a restore may replace.
-    pub fn open_locked(path: &Path, durability: Durability, lock: std::fs::File) -> Result<Self> {
+    pub fn open_locked(path: &Path, durability: Durability, lock: RestoreLockFile) -> Result<Self> {
         let mut store = Self::open_serving(path, durability)?;
         store._restore_lock = Some(lock);
         Ok(store)
