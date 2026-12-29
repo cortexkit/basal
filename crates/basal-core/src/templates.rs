@@ -1851,7 +1851,9 @@ impl crate::Runtime {
         let (version, package, from_catalog, moved_to) = self.store().read(|conn| {
             // A catalog name has no local-package fallback, even if its mapped
             // id names a registered package or a supersession record.
-            let moved_to = if catalog_name.is_none() {
+            let moved_to = if catalog_name.is_none()
+                && !catalog_templates::installed_waits(conn, mapped_template)?
+            {
                 packages::superseded_by(conn, mapped_template)?
             } else {
                 None
@@ -2007,7 +2009,16 @@ impl crate::Runtime {
                 if waiting.is_none() {
                     crate::restore_at_rest::home_wait::refuse_owner(tx, agent)?;
                 }
+                if moved_to.is_some()
+                    && catalog_templates::installed_waits(tx, mapped_template)?
+                    && let Err(error) =
+                        catalog_templates::select(tx, mapped_template, Some(version), None)?
+                {
+                    refusal = Some(error.into());
+                    return Ok(Value::Null);
+                }
                 if catalog_name.is_none()
+                    && !catalog_templates::installed_waits(tx, template)?
                     && let Some(target) = packages::superseded_by(tx, template)?
                 {
                     refusal = Some(moved(&target));

@@ -86,6 +86,49 @@ fn start(f: &Fixture, template: &str, count: u32) -> OpResult {
         .handle(&Caller::Core, "flow.instantiate", params(template, count))
 }
 
+#[test]
+fn waiting_catalog_template_is_visible_but_not_startable() {
+    let f = Fixture::new();
+    install(&f, 1);
+    let caller = Caller::Agent {
+        agent_id: AGENT.into(),
+        scope_ref: "scope_test".into(),
+        scope_kind: subc_protocol::scope::ScopeKind::Head,
+    };
+    let startable = || {
+        f.module
+            .handle_flow_list(&caller, json!({}), true)
+            .unwrap()
+            .1
+            .templates
+    };
+    assert!(startable().iter().any(|line| line.starts_with(TEMPLATE)));
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE catalog_installs SET awaiting_local_check=1 WHERE package=?1",
+                [TEMPLATE],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(startable().is_empty());
+    let display = f
+        .module
+        .handle(&Caller::Core, "flow.templates", json!({}))
+        .unwrap();
+    assert_eq!(display["templates"][0]["name"], TEMPLATE);
+    let refusal = start(&f, ITEM, 1).unwrap_err();
+    assert_eq!(refusal.code, "restore_pending");
+    assert_eq!(refusal.detail.unwrap()["retryable"], true);
+    assert_eq!(
+        refusal.message,
+        "The Catalog has not confirmed this automation on this computer yet."
+    );
+}
+
 fn move_legacy_template(f: &Fixture) {
     f.module
         .rt

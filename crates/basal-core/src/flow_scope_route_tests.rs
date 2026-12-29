@@ -343,6 +343,153 @@ fn scope_reads_no_script_and_serving_reads_no_work() {
 }
 
 #[test]
+fn waiting_catalog_scope_keeps_work_identity_but_not_serving_authority() {
+    use crate::standing::{self, SCOPE_SERVING};
+
+    let c = connection();
+    c.execute_batch(EVERY_KIND).unwrap();
+    c.execute_batch(
+        "UPDATE catalog_installs SET awaiting_local_check=1 WHERE installed=1;
+         UPDATE catalog_run_installs SET install_id='card-b' WHERE run_id='live-copy-card';
+         UPDATE live_runs SET flow_version=2 WHERE run_id='live-template-moved'",
+    )
+    .unwrap();
+    let published = source::all(&c, 10).unwrap();
+    let retained = standing::scope_all(&c, 10).unwrap();
+    for (flow, version, run) in [
+        ("copy-card", 1, "live-copy-card"),
+        ("template-moved", 2, "live-template-moved"),
+    ] {
+        assert!(published.iter().all(|candidate| candidate.flow != flow));
+        let row = retained.iter().find(|row| row.flow == flow).unwrap();
+        assert!(row.required && !row.current && !row.approved);
+        assert!(
+            !source::for_run(&c, 10, flow, version, run)
+                .unwrap()
+                .unwrap()
+                .approved
+        );
+        assert!(
+            c.prepare_cached(SCOPE_SERVING)
+                .unwrap()
+                .query(rusqlite::params![10, flow])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+    }
+    // Unrelated waiting history cannot block a checked pin and installed row.
+    c.execute_batch("UPDATE catalog_installs SET awaiting_local_check=NOT installed")
+        .unwrap();
+    assert!(
+        source::all(&c, 10)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.flow == "template-moved")
+    );
+}
+
+#[test]
+fn retained_catalog_copy_needs_a_checked_installed_row_for_authority() {
+    use crate::standing;
+
+    let c = connection();
+    c.execute_batch(EVERY_KIND).unwrap();
+    c.execute_batch(
+        "UPDATE catalog_installs SET installed=0 WHERE package='flow';
+         INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,
+             manifest,state_epoch,op_kinds,generation,installed)
+         SELECT package,2,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,2,1
+         FROM catalog_installs WHERE package='flow' AND version=1",
+    )
+    .unwrap();
+    let work = || {
+        source::for_run(&c, 10, "copy-card", 1, "live-copy-card")
+            .unwrap()
+            .unwrap()
+    };
+    assert!(work().approved);
+
+    for update in ["revoked_at=1", "installed=0"] {
+        c.execute_batch(&format!(
+            "UPDATE catalog_installs SET {update} WHERE package='flow' AND version=2"
+        ))
+        .unwrap();
+        let candidate = work();
+        assert!(candidate.required && !candidate.approved);
+        assert_eq!(candidate.install, "card-a");
+        assert!(
+            source::route_keys(&c, 10, "copy-card")
+                .unwrap()
+                .contains(&candidate.route_key())
+        );
+        assert!(
+            source::all(&c, 10)
+                .unwrap()
+                .iter()
+                .all(|row| row.flow != "copy-card")
+        );
+        let rows = standing::scope_all(&c, 10).unwrap();
+        let retained = rows.iter().find(|row| row.flow == "copy-card").unwrap();
+        assert!(!retained.current);
+    }
+}
+
+#[test]
+fn catalog_current_reports_revoked_installed_version_without_changing_review_facts() {
+    use crate::standing::{self, Source};
+
+    let c = connection();
+    c.execute_batch(EVERY_KIND).unwrap();
+    c.execute_batch(
+        "UPDATE flows SET approved_version=1 WHERE flow_id='template-moved';
+         UPDATE template_instances SET current_version=1 WHERE flow_id='template-moved';
+         UPDATE catalog_installs SET installed=0 WHERE package='flow';
+         INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,
+             manifest,state_epoch,op_kinds,generation,installed)
+         SELECT package,2,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,2,1
+         FROM catalog_installs WHERE package='flow' AND version=1",
+    )
+    .unwrap();
+    let cases = [
+        ("copy-card", Source::CatalogCopy, "card-b"),
+        ("template-moved", Source::CatalogTemplate, "moved-1"),
+    ];
+    let check = |revoked| {
+        for (flow, expected_source, install) in cases {
+            let current = standing::serving_current(&c, flow).unwrap().unwrap();
+            assert_eq!(current.source, expected_source);
+            assert_eq!(current.version, 1);
+            assert_eq!(current.install.as_deref(), Some(install));
+            assert_eq!(current.revoked, revoked);
+            assert!(!current.held);
+            let stored = standing::current_for_restore_review(&c, flow)
+                .unwrap()
+                .unwrap();
+            assert!(!stored.revoked && !stored.held);
+        }
+    };
+    check(false);
+    c.execute_batch("UPDATE catalog_installs SET revoked_at=1 WHERE installed=1")
+        .unwrap();
+    check(true);
+    c.execute_batch("UPDATE catalog_installs SET awaiting_local_check=1 WHERE installed=1")
+        .unwrap();
+    check(true);
+    c.execute_batch("UPDATE catalog_installs SET installed=0 WHERE installed=1")
+        .unwrap();
+    for (flow, _, _) in cases {
+        assert!(standing::serving_current(&c, flow).unwrap().is_none());
+        assert!(
+            standing::current_for_restore_review(&c, flow)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn a_flows_end_reads_the_routes_of_no_other_flow() {
     let fixture = TestRuntime::new();
     let rt = &fixture.rt;

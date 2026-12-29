@@ -87,9 +87,9 @@ pub(super) fn read(
     package: Option<&str>,
     approved_version: Option<u32>,
 ) -> Result<(Facts, Option<String>)> {
-    let current = serving::serving_current(tx, flow_id)
+    let current = serving::current_for_restore_review(tx, flow_id)
         .map_err(|error| redact(error, "invalid restore candidate current approval"))?;
-    let (approval, manifest) = serving::serving_approval(tx, flow_id)
+    let (approval, manifest) = serving::approval_for_restore_review(tx, flow_id)
         .map_err(|error| redact(error, "invalid restore candidate approved payload"))?
         .map_or((None, None), |(source, approval)| {
             let facts = Approval {

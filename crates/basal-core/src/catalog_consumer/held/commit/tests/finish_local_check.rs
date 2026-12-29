@@ -49,6 +49,23 @@ fn current_review(store: &Store) -> (review::Review, Vec<review::Finding>) {
     (review, findings)
 }
 
+fn finish_keep_off(store: &Store) {
+    let (review, findings) = current_review(store);
+    assert!(matches!(
+        finish(
+            store,
+            INPUTS.run_id,
+            FinishDecision::Reviewed {
+                review_id: review.review_id(),
+                choice: ReleaseChoice::KeepAllOff,
+                findings: &findings,
+            }
+        )
+        .unwrap(),
+        FinishOutcome::Recorded { receipt: Some(_) }
+    ));
+}
+
 #[test]
 fn finish_local_check_rearms_unchanged_pins_and_checks_changed_and_new_versions() {
     let f = candidates::mixed_fixture().reopen_serving();
@@ -282,4 +299,290 @@ fn finish_local_check_assigns_again_on_a_second_restore() {
         f = f.reopen_serving();
         check_flags(f.rt.store(), &flags);
     }
+}
+
+#[test]
+fn finish_local_check_blocks_authority_without_replacing_the_source_or_lifting_the_pause() {
+    use crate::standing::{self, Source};
+
+    let f = candidates::mixed_fixture().reopen_serving();
+    let store = f.rt.store();
+    store.set_clock(Clock::manual(RELEASE_AT));
+    finish_keep_off(store);
+    check_flags(
+        store,
+        &[("copy", 1, true, true), ("template", 1, true, true)],
+    );
+    exec(store,
+        "INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,
+                              installed_at,approval_ref,install_id)
+         VALUES ('copy',1,zeroblob(32),'{}','return 2;','other','approved',1,'approved','other-pin')");
+    store
+        .write(|tx| {
+            for (flow, source) in [
+                ("copy", Source::CatalogCopy),
+                ("template", Source::CatalogTemplate),
+            ] {
+                let current = standing::serving_current(tx, flow)?.unwrap();
+                assert_eq!(current.source, source);
+                assert!(current.held);
+                assert!(standing::serving_approval(tx, flow)?.is_none(), "{flow}");
+            }
+            assert!(!standing::catalog_serves_move(
+                tx,
+                "template",
+                1,
+                &standing::UNKNOWN_HASH
+            )?);
+            // A replaced-version permission check is another way a flow can be resumed.
+            tx.execute("SAVEPOINT permission_loss", [])?;
+            tx.execute(
+                "UPDATE flows SET disabled_by=?1,disabled_reason='grant_lost' WHERE flow_id='copy'",
+                [crate::install::BASAL_ACTOR],
+            )?;
+            assert!(!crate::grant_loss::resume_under_new_approval(
+                tx, "copy", RELEASE_AT
+            )?);
+            assert!(crate::install::is_disabled(tx, "copy")?);
+            tx.execute_batch("ROLLBACK TO permission_loss; RELEASE permission_loss")?;
+            // Model the completed local check without issuing an enable.
+            tx.execute("UPDATE catalog_installs SET awaiting_local_check=0", [])?;
+            for (flow, source) in [
+                ("copy", Source::CatalogCopy),
+                ("template", Source::CatalogTemplate),
+            ] {
+                assert_eq!(standing::serving_approval(tx, flow)?.unwrap().0, source);
+                assert!(crate::install::is_disabled(tx, flow)?);
+            }
+            assert!(standing::catalog_serves_move(
+                tx,
+                "template",
+                1,
+                &standing::UNKNOWN_HASH
+            )?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn permission_recovery_requires_both_home_and_catalog_confirmation() {
+    use crate::restore_at_rest::home_wait;
+
+    let f = candidates::mixed_fixture().reopen_serving();
+    let store = f.rt.store();
+    store.set_clock(Clock::manual(RELEASE_AT));
+    finish_keep_off(store);
+    let f = f.reopen_serving();
+    f.rt.store()
+        .write(|tx| {
+            // Model a permission pause rather than a personal stop. Neither
+            // confirmation alone can restore permission to run the copy.
+            tx.execute(
+                "UPDATE flows SET disabled_by=?1,disabled_reason='grant_lost' WHERE flow_id='copy'",
+                [crate::install::BASAL_ACTOR],
+            )?;
+            let recover = || crate::grant_loss::resume_under_new_approval(tx, "copy", RELEASE_AT);
+            for package_first in [true, false] {
+                tx.execute("SAVEPOINT checks", [])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES (?1,?2)",
+                    params![format!("restore.home.wait:{AGENT}"), INPUTS.run_id],
+                )?;
+                assert!(!recover()?);
+                for (check_package, both) in [(package_first, false), (!package_first, true)] {
+                    if check_package {
+                        tx.execute("UPDATE catalog_installs SET awaiting_local_check=0", [])?;
+                    } else {
+                        home_wait::clear_in_tx(tx, AGENT)?;
+                    }
+                    assert!(crate::install::is_disabled(tx, "copy")?);
+                    assert_eq!(recover()?, both);
+                }
+                assert!(!crate::install::is_disabled(tx, "copy")?);
+                tx.execute_batch("ROLLBACK TO checks; RELEASE checks")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn finish_local_check_new_starts_follow_revocation_removal_and_wait_precedence() {
+    use crate::templates::TemplateError;
+
+    let f = catalog_runtime();
+    let package = "example--start";
+    commit(&f.rt, "earlier", vec![template_root("start", 1)]);
+    commit(&f.rt, "installed", vec![template_root("start", 2)]);
+    prepare(f.rt.store(), INPUTS).unwrap();
+    let f = f.reopen_serving();
+    assert_eq!(
+        finish(f.rt.store(), INPUTS.run_id, FinishDecision::NoReview).unwrap(),
+        FinishOutcome::Recorded { receipt: None }
+    );
+    let f = f.reopen_serving();
+    let rt = &f.rt;
+    let store = rt.store();
+    store.set_clock(Clock::manual(RELEASE_AT));
+    // A package under the same name must not hide a Catalog wait.
+    exec(
+        store,
+        "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+         SELECT package,version,script,manifest,code_hash,0 FROM catalog_installs WHERE installed=1;
+         INSERT INTO package_approvals(package,version,code_hash,state,install_id)
+         SELECT package,version,code_hash,'approved','other-pin' FROM package_versions",
+    );
+    let start = |version| {
+        rt.instantiate_selected(
+            package,
+            version,
+            AGENT,
+            &json!({}),
+            "30m",
+            crate::packages::InstanceMaker::Agent { agent_id: AGENT },
+        )
+        .map(|(reply, _)| reply)
+    };
+    let refusal = |version| {
+        let Err(TemplateError::Refused(error)) = start(version) else {
+            panic!("expected a refusal for {version:?}");
+        };
+        error
+    };
+    let unchanged = snapshot(store, true);
+    for version in [None, Some(1), Some(2), Some(3)] {
+        let error = refusal(version);
+        assert_eq!(error.code, "restore_pending");
+        assert_eq!(error.detail["retryable"], true);
+        assert_eq!(
+            error.message.as_deref(),
+            Some("The Catalog has not confirmed this automation on this computer yet.")
+        );
+    }
+    assert_eq!(snapshot(store, true), unchanged);
+    exec(
+        store,
+        "UPDATE catalog_installs SET revoked_at=1 WHERE version=1",
+    );
+    assert_eq!(refusal(Some(1)).code, "version_revoked");
+    exec(
+        store,
+        "UPDATE catalog_installs SET revoked_at=1 WHERE installed=1",
+    );
+    assert_eq!(refusal(Some(3)).code, "version_revoked");
+    exec(
+        store,
+        "UPDATE catalog_installs SET revoked_at=NULL,installed=0 WHERE version=2;
+                 UPDATE catalog_installs SET revoked_at=NULL WHERE version=1",
+    );
+    assert_eq!(refusal(Some(1)).detail["reason"], "removed");
+    exec(
+        store,
+        "UPDATE catalog_installs SET installed=1,awaiting_local_check=0 WHERE version=2",
+    );
+    for (version, code) in [(1, "version_not_approved"), (3, "not_found")] {
+        let error = refusal(Some(version));
+        assert_eq!(error.code, code);
+        assert_eq!(
+            error.message,
+            Some(format!(
+                "Version {version} of {package:?} isn't installed on this computer."
+            ))
+        );
+    }
+    assert_eq!(start(Some(2)).unwrap()["version"], 2);
+}
+
+#[test]
+fn finish_local_check_waiting_history_cannot_waive_consent_or_break_other_updates() {
+    let f = candidates::mixed_fixture().reopen_serving();
+    apply(
+        &f.rt,
+        "active",
+        true,
+        vec![root("copy", 2), template_root("template", 1)],
+        false,
+    );
+    finish_keep_off(f.rt.store());
+    let f = f.reopen_serving();
+    let rt = &f.rt;
+    let store = rt.store();
+    check_flags(
+        store,
+        &[
+            ("copy", 1, false, true),
+            ("copy", 2, true, false),
+            ("template", 1, true, false),
+        ],
+    );
+    let review = |version| {
+        rt.review_catalog_root(&rt.prepare_catalog_root(root("copy", version)).unwrap())
+            .unwrap()
+    };
+    assert!(!review(1).asks_nothing_new, "reusing unchecked history");
+    exec(
+        store,
+        "UPDATE catalog_installs SET awaiting_local_check=1 WHERE package='example--copy' AND installed=1",
+    );
+    assert!(
+        !review(3).asks_nothing_new,
+        "unchecked installed comparison"
+    );
+    exec(
+        store,
+        "UPDATE catalog_installs SET awaiting_local_check=0 WHERE package='example--copy'",
+    );
+    assert!(review(1).asks_nothing_new);
+    assert!(review(3).asks_nothing_new);
+    exec(store, &format!(
+        "UPDATE catalog_copies SET approved_card_id='earlier-card',approved_via=NULL;
+         UPDATE catalog_installs SET op_kinds='[{{\"module\":\"{CORE_MODULE}\",\"op\":\"board.read\",\"kind\":\"unknown\"}}]'
+         WHERE package='example--copy' AND version=1"));
+    let roots = [
+        rt.prepare_catalog_root(root("copy", 3))
+            .unwrap()
+            .with_generation_connect_ref(Some("connect-ref".into())),
+        rt.prepare_catalog_root(root("other", 1)).unwrap(),
+    ];
+    let expected = rt.catalog_progress().unwrap().committed;
+    assert!(matches!(
+        rt.commit_catalog_generation(expected, "next", &roots, &[]),
+        Err(Error::Store(CoreError::Corrupt(_)))
+    ));
+    exec(
+        store,
+        "UPDATE catalog_installs SET awaiting_local_check=1 WHERE package='example--copy' AND version=1",
+    );
+    assert!(matches!(
+        rt.commit_catalog_generation(expected, "next", &roots, &[])
+            .unwrap(),
+        Commit::Applied {
+            reserved_cards: true,
+            ..
+        }
+    ));
+    let fileable = rt.catalog_cards_to_file().unwrap();
+    let [(flow, version, card)] = fileable.as_slice() else {
+        panic!("expected one update card: {fileable:?}");
+    };
+    assert_eq!((flow.as_str(), *version), ("copy", 3));
+    assert!(rt.catalog_copy_update_growth(card).unwrap().is_none());
+    assert!(
+        rt.catalog_package_installed("example--other", "@example/other")
+            .unwrap()
+    );
+
+    // The checked install's own approval can cover the next target independently.
+    commit(rt, "covered", vec![root("copy", 4)]);
+    assert!(rt.catalog_cards_to_file().unwrap().is_empty());
+    assert_eq!(
+        store
+            .read(|conn| rows(conn, "SELECT version,approved_via FROM catalog_copies"))
+            .unwrap(),
+        [vec![
+            SqlValue::Integer(4),
+            SqlValue::Text("catalog_install".into())
+        ]]
+    );
 }

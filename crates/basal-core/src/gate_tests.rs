@@ -398,6 +398,45 @@ fn catalog_install_approval_gate_refuses_revoked_retained_run() {
 }
 
 #[test]
+fn catalog_install_gate_defers_replaced_run_during_local_check() {
+    use crate::run_driver::Gate;
+    with_retained_catalog_install_run(|rt, run| {
+        assert!(matches!(retained_catalog_install_gate(rt, run), Gate::Open));
+        let sql = |statement: &str| {
+            rt.store()
+                .write(|tx| Ok(tx.execute_batch(statement)?))
+                .unwrap()
+        };
+        sql("UPDATE catalog_installs SET awaiting_local_check=1 WHERE installed=1");
+        assert!(matches!(
+            retained_catalog_install_gate(rt, run),
+            Gate::Deferred
+        ));
+        sql("UPDATE catalog_installs SET awaiting_local_check=NOT installed");
+        assert!(matches!(
+            retained_catalog_install_gate(rt, run),
+            Gate::Deferred
+        ));
+        // A card can still identify its old approval while a package has no
+        // installed row, but history alone cannot authorize running the copy.
+        sql(
+            "UPDATE catalog_copies SET version=1,approved_card_id='card-one',approved_via=NULL;
+             UPDATE flows SET approved_version=1;
+             UPDATE catalog_installs SET installed=0,awaiting_local_check=0",
+        );
+        assert!(matches!(
+            retained_catalog_install_gate(rt, run),
+            Gate::Deferred
+        ));
+        sql("UPDATE catalog_installs SET revoked_at=0 WHERE version=1");
+        assert!(matches!(
+            retained_catalog_install_gate(rt, run),
+            Gate::Revoked { .. }
+        ));
+    });
+}
+
+#[test]
 fn next_wake_includes_the_install_gate_retry() {
     let fixture = crate::runtime_authorization_regressions::TestRuntime::new();
     let rt = &fixture.rt;

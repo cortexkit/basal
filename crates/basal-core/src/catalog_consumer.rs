@@ -240,6 +240,23 @@ pub(crate) struct StoredGrants {
 }
 
 impl StoredGrants {
+    // Waiting history is not evidence that an existing approval covers an update.
+    pub(crate) fn checked_previous(
+        conn: &Connection,
+        package: &str,
+        version: u32,
+    ) -> crate::Result<Option<Self>> {
+        let waiting = conn.query_row(
+            "SELECT awaiting_local_check FROM catalog_installs WHERE package=?1 AND version=?2",
+            params![package, version],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if waiting {
+            return Ok(None);
+        }
+        Self::load(conn, package, version).map(Some)
+    }
+
     pub(crate) fn load(conn: &Connection, package: &str, version: u32) -> crate::Result<Self> {
         let (manifest, kinds): (String, String) = conn.query_row(
             "SELECT manifest,op_kinds FROM catalog_installs WHERE package=?1 AND version=?2",
@@ -296,10 +313,11 @@ fn install_approval(
     check_bound: impl FnOnce(&Manifest, &OpKinds) -> Result<(), BoundViolation>,
 ) -> crate::Result<Option<Manifest>> {
     let stored: Option<(String, String)> = conn.query_row(
-        "SELECT manifest,op_kinds FROM catalog_installs i
+        "SELECT manifest,op_kinds FROM checked_catalog_installs i
          WHERE package=?1 AND version=?2 AND code_hash=?3 AND revoked_at IS NULL
          AND connect_refs IS NULL
-         AND EXISTS (SELECT 1 FROM catalog_installs active WHERE active.package=i.package AND active.installed=1)",
+          AND EXISTS (SELECT 1 FROM checked_catalog_installs active
+                      WHERE active.package=i.package AND active.installed=1 AND active.revoked_at IS NULL)",
         params![package, version, hash],
         |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional()?;
@@ -619,7 +637,7 @@ impl Runtime {
                 return Ok(new_review());
             }
             let active = conn.query_row(
-                "SELECT version,manifest,script,op_kinds FROM catalog_installs
+                "SELECT version,manifest,script,op_kinds FROM checked_catalog_installs
                  WHERE package=?1 AND installed=1 AND (?2 IS NULL OR generation>?2)",
                 params![package, copied_through], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
             ).optional()?;
@@ -629,10 +647,18 @@ impl Runtime {
             let (update, asks_nothing_new) = if version == prepared.root.version { (None, false) } else {
                 let prev = Manifest::parse_stored(&previous).map_err(|e| CoreError::Corrupt(e.to_string()))?;
                 let prev_observed = Observations::load(conn, package, version, &kinds)?;
+                let target_waits: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM catalog_installs WHERE package=?1 AND version=?2
+                      AND awaiting_local_check=1)",
+                    params![package, prepared.root.version], |row| row.get(0),
+                )?;
+                if target_waits {
+                    return Ok(Review { previous: Some((previous, script)), ..new_review() });
+                }
                 let stored;
                 let next_observed = if let Some(observed) = &prepared.observed { observed } else {
                     let kinds: String = conn.query_row(
-                        "SELECT op_kinds FROM catalog_installs WHERE package=?1 AND version=?2
+                        "SELECT op_kinds FROM checked_catalog_installs WHERE package=?1 AND version=?2
                          AND (?3 IS NULL OR generation>?3)",
                         params![package, prepared.root.version, copied_through], |row| row.get(0),
                     ).map_err(|error| match error {
@@ -1125,7 +1151,7 @@ fn observation_disagrees(
         return Ok(false);
     }
     let mut statement = conn.prepare(
-        "SELECT package,version,op_kinds FROM catalog_installs WHERE op_kinds != '[]'
+        "SELECT package,version,op_kinds FROM checked_catalog_installs WHERE op_kinds != '[]'
          AND (?1 IS NULL OR generation > ?1)",
     )?;
     let mut rows = statement.query([after_sequence])?;

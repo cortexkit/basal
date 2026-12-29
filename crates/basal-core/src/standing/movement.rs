@@ -26,25 +26,38 @@ pub(crate) fn catalog_serves_move(
     version: u32,
     code_hash: &[u8; 32],
 ) -> Result<bool> {
-    Ok(conn.query_row(
-        concat!(
-            "SELECT EXISTS(SELECT 1 FROM flows f JOIN template_instances t USING(flow_id)
+    Ok(catalog_move_pin(conn, flow_id, version, code_hash)? == Some((true, true)))
+}
+
+fn catalog_move_pin(
+    conn: &Connection,
+    flow_id: &str,
+    version: u32,
+    code_hash: &[u8; 32],
+) -> Result<Option<(bool, bool)>> {
+    Ok(conn
+        .query_row(
+            concat!(
+                "SELECT ",
+                checked_catalog!(),
+                ", (?4 OR i.code_hash=?3)
+                FROM flows f JOIN template_instances t USING(flow_id)
                JOIN catalog_installs i ON i.package=f.package AND i.version=f.approved_version
-               WHERE f.flow_id=?1 AND f.approved_version=?2 AND (?4 OR i.code_hash=?3)
+                WHERE f.flow_id=?1 AND f.approved_version=?2
                  AND i.revoked_at IS NULL AND json_type(i.manifest,'$.params')='object' AND ",
-            active_catalog!(),
-            " AND NOT ",
-            instance_revoked!("i.version"),
-            ")"
-        ),
-        params![
-            flow_id,
-            version,
-            code_hash.as_slice(),
-            *code_hash == UNKNOWN_HASH
-        ],
-        |r| r.get(0),
-    )?)
+                active_catalog!(),
+                " AND NOT ",
+                instance_revoked!("i.version")
+            ),
+            params![
+                flow_id,
+                version,
+                code_hash.as_slice(),
+                *code_hash == UNKNOWN_HASH
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
 }
 
 pub(crate) fn movement_approval(
@@ -55,10 +68,17 @@ pub(crate) fn movement_approval(
     code_hash: &[u8; 32],
 ) -> Result<MovementApproval> {
     if let Some(package) = package {
-        if catalog_serves_move(conn, flow_id, awaited_version, code_hash)? {
+        if let Some((checked, hash_matches)) =
+            catalog_move_pin(conn, flow_id, awaited_version, code_hash)?
+            && (!checked || hash_matches)
+        {
             return Ok(MovementApproval {
                 version: awaited_version,
-                proof: MoveProof::Approved,
+                proof: if checked {
+                    MoveProof::Approved
+                } else {
+                    MoveProof::Missing
+                },
                 from_catalog: true,
             });
         }

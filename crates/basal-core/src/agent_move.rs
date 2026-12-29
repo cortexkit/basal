@@ -2442,7 +2442,7 @@ fn lift_move_inner(
         match crate::grant_loss::resume_under_new_approval(tx, flow_id, now_ms) {
             // One flow with unreadable data must not fail the check of all the
             // others.
-            Ok(()) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
+            Ok(_) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
             Err(error) => return Err(error),
         }
         if crate::replacement_stop::read(tx, flow_id)?.is_some() {

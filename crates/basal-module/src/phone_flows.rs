@@ -770,11 +770,13 @@ fn parameter_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Value>, 
     d.deserialize_map(Parameters)
 }
 
-/// The newest usable version of each template: its name, version, manifest
-/// text and number of live copies.
+/// The newest installed version of each template: its name, version, manifest
+/// text and number of live copies. A startable listing omits unchecked Catalog
+/// rows and does not substitute a registered template for one that waits.
 fn available_templates(
     c: &rusqlite::Connection,
     now: i64,
+    startable_only: bool,
 ) -> basal_core::Result<Vec<(String, u32, String, i64)>> {
     let mut statement = c.prepare(
         "WITH newest AS (
@@ -785,9 +787,12 @@ fn available_templates(
             GROUP BY a.package
          ), available AS (
             SELECT package,version,manifest FROM newest JOIN package_versions USING(package,version)
+            WHERE NOT ?2 OR NOT EXISTS(SELECT 1 FROM catalog_installs i
+                WHERE i.package=newest.package AND i.installed=1 AND i.awaiting_local_check=1)
             UNION ALL
             SELECT package,version,manifest FROM catalog_installs
             WHERE installed=1 AND revoked_at IS NULL AND json_type(manifest,'$.params')='object'
+              AND (NOT ?2 OR awaiting_local_check=0)
          ), live AS (
             SELECT f.package, COUNT(*) AS copies FROM flows f
             LEFT JOIN template_instances t USING(flow_id)
@@ -797,7 +802,9 @@ fn available_templates(
          SELECT package,version,manifest,COALESCE(live.copies,0) FROM available
          LEFT JOIN live USING(package) ORDER BY package",
     )?;
-    let rows = statement.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let rows = statement.query_map(rusqlite::params![now, startable_only], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -807,7 +814,7 @@ pub(super) fn startable_templates(
     now: i64,
 ) -> basal_core::Result<Vec<String>> {
     let mut lines = Vec::new();
-    for (name, _, text, _) in available_templates(c, now)? {
+    for (name, _, text, _) in available_templates(c, now, true)? {
         let manifest =
             Manifest::parse_stored(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
         if !basal_core::templates::agent_instantiable(&manifest) {
@@ -832,7 +839,7 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
         "SELECT persona_id,title FROM package_personas WHERE package=?1 AND version=?2 ORDER BY persona_id",
     )?;
     let mut templates = Vec::new();
-    for (name, version, text, copies) in available_templates(c, now)? {
+    for (name, version, text, copies) in available_templates(c, now, false)? {
         let manifest =
             Manifest::parse_stored(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
         let listing: TemplateListing =
