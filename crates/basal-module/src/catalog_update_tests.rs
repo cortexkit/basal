@@ -53,6 +53,135 @@ fn decision(peer: &CardPeer, consent: &CoreConsent, n: usize, choice: &str) {
 }
 
 #[test]
+fn catalog_ready_update_cutover_supersedes_first_use_and_update_cards() {
+    const BOB: &str = "agent_fedcba9876543210";
+    let f = Fixture::new();
+    f.catalog.mock.add_agent(BOB);
+    install(&f, manifest(1), "return 1;");
+    generation(&f, 2, update_manifest(2), "return 2;");
+    // The restored history waits; v2 is already checked and can serve here.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE catalog_installs SET awaiting_local_check=1 WHERE package=?1 AND version=1",
+                [ID],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let peer = Arc::new(CardPeer::new(&f.entorhinal.db));
+    let consent = Arc::new(CoreConsent::new(peer.clone()));
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    let alice_use = ensure(&f.module, ensure_params(1)).unwrap();
+    filed(&f.module, &alice_use);
+    decision(&peer, &consent, 1, "approve");
+    let alice = alice_use["flow_id"].as_str().unwrap();
+    let serving_run = admit(&f.module, alice, "before-ready-cutover");
+
+    let mut v3 = update_manifest(3);
+    v3["net"] = json!({"fetch":[{"host":"api.example.com"}]});
+    generation(&f, 3, v3.clone(), "return 3;");
+    let update = update_card(&f.module, alice, 3);
+    let bob_use = ensure(
+        &f.module,
+        json!({"package":ID,"agent_id":BOB,"generation":1}),
+    )
+    .unwrap();
+    let first_use = filed(&f.module, &bob_use);
+    let bob = bob_use["flow_id"].as_str().unwrap();
+    let update_install = read_state(&f.module, &update).1;
+    // Exercise vault cleanup for a filed card that already has statements.
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE catalog_copy_cards SET had_statements=1 WHERE card_id=?1",
+                [&update],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(f.count("catalog.ack_activation"), 3);
+    generation(&f, 4, manifest(1), "return 1;");
+    f.apply().unwrap();
+    assert_eq!(f.count("catalog.ack_activation"), 4);
+    let progress = f.module.rt.catalog_progress().unwrap();
+    assert_eq!((progress.committed, progress.acked), (4, 4));
+    assert_eq!(f.installed(), [(ID.into(), 1)]);
+    let status = |module: &Module, card: &str| {
+        module
+            .rt
+            .store()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT state,rejected_reason FROM catalog_copy_cards WHERE card_id=?1",
+                    [card],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?)
+            })
+            .unwrap()
+    };
+    for card in [&update, first_use] {
+        assert_eq!(
+            status(&f.module, card),
+            ("superseded".into(), "catalog_check_pending".into())
+        );
+    }
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 3);
+    assert_eq!(peer.requests.lock().unwrap().len(), 3);
+    f.module.rt.store().read(|c| {
+        let cleanup: i64 = c.query_row(
+            "SELECT count(*) FROM outbox WHERE kind='secret.revoke_flow_grants' AND json_extract(body,'$.install_id')=?1",
+            [&update_install], |r| r.get(0),
+        )?;
+        assert_eq!(cleanup, 1);
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        ensure(&f.module, ensure_params(2)).unwrap_err().code,
+        "restore_pending"
+    );
+    assert_eq!(
+        f.module
+            .rt
+            .admit_trigger(alice, "after-ready-cutover", JsonText::new("{}").unwrap())
+            .unwrap(),
+        basal_core::admission::Admission::Frozen
+    );
+    assert!(f.module.rt.run(&serving_run).is_ok());
+
+    decision(&peer, &consent, 2, "approve");
+    assert_eq!(
+        status(&f.module, &update),
+        ("stale".into(), "catalog_check_pending".into())
+    );
+    assert_eq!(pointers(&f.module, alice), (2, 2, Some(3), None));
+
+    let f = reopen(f, consent.clone(), Arc::new(MockHost::new()), false);
+    generation(&f, 5, v3, "return 3;");
+    assert_eq!(f.installed(), [(ID.into(), 3)]);
+    // Model later active confirmation without creating the successor cards.
+    f.module.rt.store().write(|tx| {
+        assert_eq!(tx.execute("UPDATE catalog_installs SET awaiting_local_check=0 WHERE package=?1 AND version=3 AND installed=1 AND awaiting_local_check=1", [ID])?, 1);
+        Ok(())
+    }).unwrap();
+    decision(&peer, &consent, 3, "approve");
+    assert_eq!(
+        status(&f.module, first_use),
+        ("stale".into(), "catalog_check_pending".into())
+    );
+    assert!(f.module.rt.flow(bob).unwrap().is_none());
+    assert_eq!(pointers(&f.module, alice), (2, 2, Some(3), None));
+    assert_eq!(count(&f.module, "catalog_copy_cards"), 3);
+    assert_eq!(f.count("catalog.ack_activation"), 5);
+}
+
+#[test]
 fn catalog_install_approval_updates_without_card_until_grants_leave_bound() {
     let f = Fixture::new();
     install(&f, bound_manifest(1), "return 1;");

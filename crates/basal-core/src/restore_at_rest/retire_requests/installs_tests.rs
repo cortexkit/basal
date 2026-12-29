@@ -286,6 +286,32 @@ fn marks_only_the_last_nonapproved_attempt_of_each_current_catalog_intent() {
 }
 
 #[test]
+fn retire_held_scrubs_local_catalog_cutover_reason() {
+    let reason = crate::catalog_copy_cards::SUPERSEDED_FOR_CHECK;
+    let (_f, store) = copied_store("retire-catalog-cutover", |tx| {
+        tx.execute(
+            "INSERT INTO catalog_copy_cards(flow_id,version,attempt,card_id,origin,code_hash,install_id,
+                intent_seq,state,created_at,disposition,rejected_reason)
+             VALUES ('copy',2,1,'cutoff','update',zeroblob(32),'cutoff',1,'superseded',10,NULL,?1),
+                    ('copy',2,2,'answered','update',zeroblob(32),'answered',1,'stale',10,'late_approval',?1),
+                    ('copy',2,3,'other','update',zeroblob(32),'other',1,'superseded',10,NULL,'another_reason')",
+            [reason],
+        )?;
+        Ok(())
+    });
+    let before = dump_entire_store(&store);
+    let mut expected = snapshot(&store, "catalog_copy_cards");
+    for row in &mut expected {
+        if row["rejected_reason"] == text(reason) {
+            set(row, "rejected_reason", SqlValue::Null);
+        }
+    }
+    store.write(retire_held).unwrap();
+    assert_eq!(snapshot(&store, "catalog_copy_cards"), expected);
+    assert_unchanged(&before, &dump_entire_store(&store), &["catalog_copy_cards"]);
+}
+
+#[test]
 fn retiring_the_move_preserves_the_card_reason_and_stops_the_unfiled_request() {
     let (_folder, store) = copied_store("retired-arrival", fixtures::seed_moved_waits);
     store

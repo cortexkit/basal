@@ -791,13 +791,19 @@ impl Runtime {
             // includes, but it cannot uninstall an omitted package.
             let previous = tx
                 .prepare(
-                    "SELECT package,version,json_type(manifest,'$.params') IS 'object'
-                                       FROM catalog_installs WHERE installed=1",
+                    "SELECT package,version,awaiting_local_check,
+                            CASE WHEN awaiting_local_check=0 OR json_valid(manifest)
+                                 THEN json_type(manifest,'$.params') IS 'object' END
+                     FROM catalog_installs WHERE installed=1",
                 )?
                 .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        (row.get::<_, u32>(1)?, row.get::<_, bool>(2)?),
+                        (
+                            row.get::<_, u32>(1)?,
+                            row.get::<_, bool>(2)?,
+                            row.get::<_, Option<bool>>(3)?,
+                        ),
                     ))
                 })?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
@@ -806,20 +812,12 @@ impl Runtime {
             let mut kind_changes = Vec::new();
             for (entry, stored) in roots.iter().zip(existing) {
                 let root = &entry.root;
-                if let Some(&(version, _)) = previous.get(&root.package)
-                    && version != root.version
-                {
-                    tx.execute(
-                        "UPDATE catalog_installs SET installed=0 WHERE package=?1 AND version=?2",
-                        params![root.package, version],
-                    )?;
-                }
                 let write = if stored.is_some() {
                     InstallWrite::Reuse
                 } else {
                     InstallWrite::Insert
                 };
-                write_catalog_install(tx, entry, sequence, write)?;
+                let waiting = write_catalog_install(tx, entry, sequence, write)?;
                 // A generation can install a pin denied during restore or
                 // reported revoked by Catalog. Revoke it before copies can use it.
                 let denied_during_restore = released_marker.as_ref().is_some_and(|marker| {
@@ -842,16 +840,28 @@ impl Runtime {
                 {
                     revoked_runs.extend(runs);
                 }
-                if let Some(&(version, was_template)) = previous.get(&root.package)
-                    && version != root.version
+                let prior = previous.get(&root.package).copied();
+                let replaced = prior.filter(|&(version, _, _)| version != root.version);
+                if let Some((version, _, Some(was_template))) = replaced
+                    && was_template != entry.manifest.params.is_some()
                 {
-                    if was_template != entry.manifest.params.is_some() {
-                        kind_changes.push(KindChange {
-                            package: root.package.clone(),
-                            from_version: version,
-                            to_version: root.version,
-                        });
+                    kind_changes.push(KindChange {
+                        package: root.package.clone(),
+                        from_version: version,
+                        to_version: root.version,
+                    });
+                }
+                if waiting {
+                    if prior.is_some_and(|(_, was_waiting, _)| !was_waiting) {
+                        crate::catalog_copy_cards::supersede_package_attempts_for_check(
+                            tx,
+                            &root.package,
+                            now,
+                        )?;
                     }
+                    continue;
+                }
+                if replaced.is_some() {
                     reserved_cards |=
                         packages::catalog_copies::replace_first_use(tx, &root.package, now)?;
                     reserved_cards |= packages::catalog_copies::replace_approved_copies(
@@ -1063,22 +1073,39 @@ fn write_catalog_install(
     entry: &PreparedRoot,
     sequence: i64,
     write: InstallWrite,
-) -> crate::Result<()> {
+) -> crate::Result<bool> {
     let root = &entry.root;
+    // Take the wait from the installed row before giving its place to the
+    // target. A reused target can also be waiting in its own right.
+    let inherited_wait = tx
+        .query_row(
+            "UPDATE catalog_installs SET installed=0 WHERE package=?1 AND version<>?2 AND installed=1
+             RETURNING awaiting_local_check",
+            params![root.package, root.version],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false);
     let connect_refs = entry
         .connect_ref
         .as_ref()
         .map(|reference| serde_json::json!(reference).to_string());
-    if !matches!(write, InstallWrite::Insert) {
-        tx.execute(
+    let waiting =
+        if matches!(write, InstallWrite::Insert) {
+            inherited_wait
+        } else {
+            tx.query_row(
             "UPDATE catalog_installs SET item_id=?3, incarnation=?4, generation=?5, installed=1,
-                catalog_semver=?6, archive_sha256=?7, connect_refs=?8 WHERE package=?1 AND version=?2",
+                catalog_semver=?6, archive_sha256=?7, connect_refs=?8,
+                awaiting_local_check=max(awaiting_local_check, ?9) WHERE package=?1 AND version=?2
+              RETURNING awaiting_local_check",
             params![root.package, root.version, root.item_id, root.incarnation, sequence,
-                root.catalog_semver, root.archive_sha256, connect_refs],
-        )?;
-    }
+                root.catalog_semver, root.archive_sha256, connect_refs, inherited_wait],
+            |row| row.get::<_, bool>(0),
+        )?
+        };
     if matches!(write, InstallWrite::Reuse) {
-        return Ok(());
+        return Ok(waiting);
     }
     let observed = entry.observed.as_ref().ok_or_else(|| {
         let reason = match write {
@@ -1102,16 +1129,18 @@ fn write_catalog_install(
                 kinds
             ],
         )?;
-        return classify_cost::repair_catalog(tx, &root.package, root.version, &observed.policies);
+        classify_cost::repair_catalog(tx, &root.package, root.version, &observed.policies)?;
+        return Ok(waiting);
     }
     tx.execute(
-        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,catalog_semver,archive_sha256,connect_refs)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?13)",
+        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,catalog_semver,archive_sha256,connect_refs,awaiting_local_check)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?13,?14)",
         params![root.package, root.version, root.item_id, root.incarnation, entry.hash.as_slice(), root.script,
             root.manifest, entry.manifest.state_epoch, kinds, sequence,
-            root.catalog_semver, root.archive_sha256, connect_refs],
+            root.catalog_semver, root.archive_sha256, connect_refs, waiting],
     )?;
-    classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)
+    classify_cost::record_catalog(tx, &root.package, root.version, &observed.policies)?;
+    Ok(waiting)
 }
 
 fn next_sequence(progress: &Progress) -> crate::Result<i64> {

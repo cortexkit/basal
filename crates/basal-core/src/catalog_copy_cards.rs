@@ -339,6 +339,30 @@ pub fn supersede_catalog_attempt(tx: &Transaction<'_>, id: &str, now: i64) -> Re
     Ok(())
 }
 
+pub(crate) const SUPERSEDED_FOR_CHECK: &str = "catalog_check_pending";
+
+pub(crate) fn supersede_package_attempts_for_check(
+    tx: &Transaction<'_>,
+    package: &str,
+    now: i64,
+) -> Result<()> {
+    let pending = tx
+        .prepare(
+            "SELECT a.card_id FROM catalog_copies c JOIN catalog_copy_cards a ON a.flow_id=c.flow_id
+             WHERE c.package=?1 AND a.state='pending' ORDER BY c.flow_id,a.version,a.attempt",
+        )?
+        .query_map([package], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in pending {
+        supersede_catalog_attempt(tx, &id, now)?;
+        tx.execute(
+            "UPDATE catalog_copy_cards SET rejected_reason=?2 WHERE card_id=?1 AND state='superseded'",
+            params![id, SUPERSEDED_FOR_CHECK],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn expire_retained(
     tx: &Transaction<'_>,
     provider: &str,
