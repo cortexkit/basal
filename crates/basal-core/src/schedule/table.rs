@@ -165,7 +165,7 @@ pub(crate) fn from_ms(ms: i64, what: &str) -> Result<Timestamp> {
     Timestamp::from_millisecond(ms).map_err(|e| CoreError::Corrupt(format!("{what} {ms}: {e}")))
 }
 
-fn version_sql(version: u64) -> Result<i64> {
+pub(super) fn version_sql(version: u64) -> Result<i64> {
     i64::try_from(version).map_err(|_| CoreError::Invalid(format!("version {version} too large")))
 }
 
@@ -573,11 +573,13 @@ pub(crate) fn resume_from(tx: &Transaction, flow_id: &str, now: Timestamp) -> Re
     let (anchor, next_due) = if windows.preserves_debt(row.next_due) {
         (row.anchor, row.next_due)
     } else {
-        let anchor = if row.anchor > now && after == now {
-            anchor_at(now)?
-        } else {
-            row.anchor
-        };
+        let mut anchor = row.anchor;
+        if anchor > now && after == now {
+            let proposed = anchor_at(now)?;
+            if skips::preserves_legacy_debt(tx, &row, proposed)? {
+                anchor = proposed;
+            }
+        }
         let compiled = row.compiled()?;
         let next_due = compiled
             .next_due_after(anchor, after)
