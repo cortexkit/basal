@@ -8,7 +8,10 @@ use sha2::{Digest, Sha256};
 use super::{RemovalScope, RemovalSource};
 use crate::{CoreError, Result};
 
+mod capture;
 mod copied;
+pub(crate) mod transfer;
+pub(in crate::restore_at_rest::undo) use capture::{capture_records, permission_evidence};
 pub(crate) use copied::{CopiedSource, has_provider_secrets};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -240,45 +243,70 @@ fn with_waiting_removal<T>(
     Ok(conn
         .prepare_cached(
             "SELECT flow_id,install_id,scope,scope_version,version,catalog,retirement,digest
-         FROM undo_removals WHERE seq=?1 AND disposition='waiting'",
+          FROM undo_removals WHERE seq=?1 AND exchange_id IS NULL AND position IS NULL
+             AND disposition='waiting'",
         )?
         .query_row([seq], |row| {
-            let Some(version) = NonZeroU32::new(row.get(4)?) else {
+            let Some(removal) = StoredRemoval::read(row, 0)? else {
                 return Ok(None);
             };
-            let scope = match (
-                row.get::<_, String>(2)?.as_str(),
-                row.get::<_, Option<u32>>(3)?,
-            ) {
-                ("all_versions", None) => RemovalScope::AllVersions {},
-                ("one_version", Some(v)) if v == version.get() => {
-                    RemovalScope::OneVersion { version }
-                }
-                _ => return Ok(None),
-            };
-            let flow: String = row.get(0)?;
-            let install_id: String = row.get(1)?;
-            let catalog: i64 = row.get(5)?;
-            let retirement: i64 = row.get(6)?;
-            if flow.is_empty()
-                || install_id.is_empty()
-                || !matches!(catalog, 0 | 1)
-                || !matches!(retirement, 0 | 1)
-            {
-                return Ok(None);
-            }
-            let removal = Removal {
-                flow: &flow,
-                install_id: &install_id,
-                version,
-                scope,
-                catalog: catalog == 1,
-                retirement: retirement == 1,
-            };
-            Ok(read(&removal, row.get_ref(7)?.as_blob()?))
+            Ok(read(&removal.as_removal(), row.get_ref(7)?.as_blob()?))
         })
         .optional()?
         .flatten())
+}
+
+/// Shared decoding for the compact removal columns, independent of job identity.
+struct StoredRemoval {
+    flow: String,
+    install_id: String,
+    version: NonZeroU32,
+    scope: RemovalScope,
+    catalog: bool,
+    retirement: bool,
+}
+
+impl StoredRemoval {
+    fn read(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Option<Self>> {
+        let Some(version) = NonZeroU32::new(row.get(start + 4)?) else {
+            return Ok(None);
+        };
+        let scope = match (
+            row.get::<_, String>(start + 2)?.as_str(),
+            row.get::<_, Option<u32>>(start + 3)?,
+        ) {
+            ("all_versions", None) => RemovalScope::AllVersions {},
+            ("one_version", Some(v)) if v == version.get() => RemovalScope::OneVersion { version },
+            _ => return Ok(None),
+        };
+        let flow: String = row.get(start)?;
+        let install_id: String = row.get(start + 1)?;
+        let catalog: i64 = row.get(start + 5)?;
+        let retirement: i64 = row.get(start + 6)?;
+        Ok((!flow.is_empty()
+            && !install_id.is_empty()
+            && matches!(catalog, 0 | 1)
+            && matches!(retirement, 0 | 1))
+        .then_some(Self {
+            flow,
+            install_id,
+            version,
+            scope,
+            catalog: catalog == 1,
+            retirement: retirement == 1,
+        }))
+    }
+
+    fn as_removal(&self) -> Removal<'_> {
+        Removal {
+            flow: &self.flow,
+            install_id: &self.install_id,
+            version: self.version,
+            scope: self.scope,
+            catalog: self.catalog,
+            retirement: self.retirement,
+        }
+    }
 }
 
 pub(crate) fn prepare_in_tx(tx: &Transaction<'_>, run_id: &str, restored_at_ms: i64) -> Result<()> {
