@@ -687,6 +687,7 @@ impl RunAdmission {
         )? {
             let fire = match outcome {
                 FireOutcome::Admission(fire) => fire,
+                FireOutcome::Suppressed => continue,
                 FireOutcome::Coalesced(fire) => {
                     report.coalesced.push(fire);
                     continue;
