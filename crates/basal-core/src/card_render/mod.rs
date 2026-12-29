@@ -113,6 +113,11 @@ pub enum Author<'a> {
         agent_id: &'a str,
         name: &'a str,
     },
+    /// The saved author of a restored automation the operator asks to Resume.
+    Restored {
+        agent_id: &'a str,
+        name: &'a str,
+    },
 }
 
 impl<'a> Author<'a> {
@@ -123,7 +128,9 @@ impl<'a> Author<'a> {
             Self::Operator => json!({"operator":true}),
             Self::Local => json!({"local":true}),
             Self::Scope { reference, .. } => json!({"scope":reference}),
-            Self::Moved { agent_id, .. } => json!({"agent_id":agent_id}),
+            Self::Moved { agent_id, .. } | Self::Restored { agent_id, .. } => {
+                json!({"agent_id":agent_id})
+            }
         }
     }
 
@@ -136,7 +143,8 @@ impl<'a> Author<'a> {
                 verified_name: name,
                 ..
             }
-            | Self::Moved { agent_id, name } => Some((agent_id, name)),
+            | Self::Moved { agent_id, name }
+            | Self::Restored { agent_id, name } => Some((agent_id, name)),
         }
     }
 

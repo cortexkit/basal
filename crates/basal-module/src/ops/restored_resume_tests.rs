@@ -1,0 +1,350 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use basal_core::restore_at_rest::{self, FinishDecision, HomeWaitRefresh, Inputs};
+use basal_core::test_support::assert_not_in_store_write;
+use basal_core::{Clock, Config, Durability, Store};
+use basal_host::consent::CarriedApproval;
+use basal_host::transport::Transport;
+use basal_host::{Consent, DecisionPath, DecisionSink};
+use base64::Engine as _;
+
+use super::*;
+
+const FLOW: &str = "saved-report";
+const PROVIDER: &str = "approvals";
+
+#[derive(Default)]
+struct Provider {
+    bound: Mutex<Option<String>>,
+    read: AtomicBool,
+    offline: AtomicBool,
+    sends: Mutex<Vec<Value>>,
+    prepared: Mutex<Vec<Value>>,
+    replies: Mutex<VecDeque<Result<String, WireError>>>,
+}
+
+impl Consent for Provider {
+    fn attach(&self, _: Arc<dyn DecisionSink>) {}
+
+    fn bind_restore_store(&self, store_id: Option<&str>) -> Result<(), ConsentError> {
+        *self.bound.lock().unwrap() = store_id.map(str::to_owned);
+        Ok(())
+    }
+
+    fn install_catalog(&self) -> Result<(String, Vec<Value>), ConsentError> {
+        assert_not_in_store_write();
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(ConsentError::Unavailable("Approvals is offline".into()));
+        }
+        Ok((PROVIDER.into(), Vec::new()))
+    }
+
+    fn supports_card_presence(&self, _: &str) -> bool {
+        true
+    }
+
+    fn answers_read(&self, _: &DecisionPath) -> bool {
+        self.read.load(Ordering::SeqCst)
+    }
+
+    fn prepare_install_statement(
+        &self,
+        flow: &Value,
+        _: &Value,
+        _: Option<&str>,
+    ) -> Result<PreparedStatement, ConsentError> {
+        assert_not_in_store_write();
+        self.prepared.lock().unwrap().push(flow.clone());
+        Ok(PreparedStatement {
+            request_id: "saved-key-request".into(),
+            carried: CarriedApproval::Statement {
+                statement_b64url: URL_SAFE_NO_PAD
+                    .encode(json!({"member_id":"invented-vault","flow":flow}).to_string()),
+            },
+            expires_at_ms: 2_000_000,
+            requires_entry_card: false,
+            requires_fleet_statement_card: false,
+            fleet_key: None,
+        })
+    }
+
+    fn file_install(
+        &self,
+        provider: &str,
+        request: &Value,
+        _: &InstallCard,
+    ) -> Result<String, WireError> {
+        assert_not_in_store_write();
+        assert_eq!(provider, PROVIDER);
+        self.sends.lock().unwrap().push(request.clone());
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected Approvals filing")
+    }
+}
+
+struct ConfirmHome;
+
+impl Transport for ConfirmHome {
+    fn catalog(&self) -> Result<Value, WireError> {
+        panic!("confirming the home needs no catalog");
+    }
+
+    fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
+        panic!("the home lookup has a deadline");
+    }
+
+    fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+        panic!("confirming the home needs no tool");
+    }
+
+    fn management_with_timeout(
+        &self,
+        module: &str,
+        op: &str,
+        params: Value,
+        _: Duration,
+    ) -> Result<Value, WireError> {
+        assert_eq!((module, op), ("entorhinal", "agent.where_many"));
+        assert_eq!(params, json!({"agentIds":["ALF"]}));
+        Ok(
+            json!({"agents":[{"agent_id":"ALF","known":true,"stale":false,"status":"held_here","epoch":1}]}),
+        )
+    }
+}
+
+fn restored_fixture(
+    name: &str,
+    keyed: bool,
+    loop_override: bool,
+) -> (Module, PathBuf, InstallRequest, String, Arc<Provider>) {
+    let mut manifest = json!({
+        "id": FLOW, "version": 1, "purpose": "Produce a saved report.",
+        "explanation": "Collects changes and records the report.",
+        "trigger": {"events":[{"module":"plexus","name":"pull_request_review","version":1}]},
+        "ops": [{"module":"plexus","op":"pr.comment"}],
+        "net": {"fetch":[{"host":"report.example","methods":["GET"]}]},
+    });
+    if keyed {
+        manifest["secrets"] = json!([{"name":"saved-key","methods":["GET"],
+            "target":{"scheme":"https","host":"x.test","path":"/"}}]);
+    }
+    let mut request = InstallRequest {
+        script: "// Invented report: no live calls\nreturn 1;\n".into(),
+        manifest: serde_json::to_string_pretty(&manifest).unwrap(),
+        author: "ALF".into(),
+        loop_override: true,
+    };
+    let config = Config {
+        clock: Clock::manual(1_000_000),
+        ..Default::default()
+    };
+    let (donor, dir) = super::catalog_status_tests::fixture_with_config(name, config.clone());
+    let installed = donor.rt.install(&request).unwrap();
+    donor
+        .rt
+        .approve(FLOW, 1, &installed.code_hash, "copied-approval")
+        .unwrap();
+    let copied_id = donor.rt.store().write(|tx| {
+        let copied_id: String = tx.query_row("SELECT install_id FROM installs WHERE flow_id=?1 AND version=1", [FLOW], |r| r.get(0))?;
+        tx.execute("UPDATE installs SET loop_override=?2 WHERE flow_id=?1 AND version=1", rusqlite::params![FLOW,loop_override])?;
+        tx.execute("UPDATE flows SET state='disabled',disabled_by='agent:ALF',
+            disabled_reason='pause for the report',disabled_at=77 WHERE flow_id=?1", [FLOW])?;
+        tx.execute("INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,created_at,attempt,install_id,decided_by,decided_at)
+            VALUES('old-card',?1,1,?2,'ALF','{}','approved',0,4,?3,'basal',1)",
+            rusqlite::params![FLOW, installed.code_hash.as_slice(), copied_id])?;
+        Ok(copied_id)
+    }).unwrap();
+    drop(donor);
+
+    // The staged database has the donor's installs, but not its serving log.
+    std::fs::remove_dir_all(dir.join("run-log")).unwrap();
+    let path = dir.join("store.db");
+    let staged = Store::open(&path, Durability::throwaway()).unwrap();
+    let inputs = Inputs {
+        run_id: "restored-resume",
+        this_computer: false,
+        restored_at_ms: 999_998,
+        read_at_ms: 999_999,
+    };
+    restore_at_rest::prepare(&staged, inputs).unwrap();
+    drop(staged);
+    let held = Store::open_serving(&path, Durability::throwaway()).unwrap();
+    restore_at_rest::finish(&held, inputs.run_id, FinishDecision::NoReview).unwrap();
+    drop(held);
+    let provider = Arc::new(Provider::default());
+    let module = super::catalog_status_tests::fixture_at(&dir, config, provider.clone());
+    assert_eq!(
+        provider.bound.lock().unwrap().as_deref(),
+        Some(module.rt.store().store_id())
+    );
+    assert_eq!(
+        module
+            .rt
+            .refresh_restored_homes(
+                &ConfirmHome,
+                std::time::Instant::now() + Duration::from_secs(5),
+                None
+            )
+            .unwrap(),
+        HomeWaitRefresh::Page {
+            cleared: 1,
+            next_position: None,
+            remaining: false
+        }
+    );
+    request.loop_override = loop_override;
+    (module, dir, request, copied_id, provider)
+}
+
+#[test]
+fn restored_resume_filer_keeps_the_saved_bytes_author_and_loop_warning() {
+    let (module, dir, saved, copied_id, provider) =
+        restored_fixture("restored-resume-filing", false, true);
+    let mut later = saved.clone();
+    let mut later_manifest: Value = serde_json::from_str(&later.manifest).unwrap();
+    later_manifest["version"] = json!(2);
+    later_manifest["changes"] = json!("Change the report inputs.");
+    later.manifest = later_manifest.to_string();
+    later.script = "return 2;".into();
+    module.rt.install(&later).unwrap();
+    *provider.replies.lock().unwrap() = [
+        Err(WireError::Unknown("receipt lost".into())),
+        Ok("new-provider-id".into()),
+    ]
+    .into();
+    let filer = &module.install_filer;
+    assert_eq!(
+        filer.resume_restored(FLOW).unwrap_err().code,
+        "consent_unavailable"
+    );
+    assert_eq!(
+        filer.resume_restored(FLOW).unwrap_err().code,
+        "consent_unavailable"
+    );
+    assert_eq!(provider.sends.lock().unwrap().len(), 1);
+    provider.read.store(true, Ordering::SeqCst);
+    let Some(Filing::Filed(first)) = filer.resume_restored(FLOW).unwrap() else {
+        panic!("a confirmed request");
+    };
+    provider.offline.store(true, Ordering::SeqCst);
+    let Some(Filing::Filed(repeat)) = filer.resume_restored(FLOW).unwrap() else {
+        panic!("the same confirmed request");
+    };
+    assert_eq!(first.install_id, repeat.install_id);
+    assert_ne!(first.install_id, copied_id);
+    assert_eq!(first.attempt, 5);
+    let sends = provider.sends.lock().unwrap();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[0], sends[1]);
+    let sent = &sends[0];
+    let card = &sent["flow_install"];
+    assert_eq!(sent["kind"], "flow_install");
+    assert_eq!(sent["binding"]["install_id"], first.install_id);
+    assert_eq!(
+        sent["binding"]["restore_store"],
+        module.rt.store().store_id()
+    );
+    assert_eq!(card["code_hash"], code_hash_hex(&first.card.code_hash));
+    assert_eq!(card["script"], saved.script);
+    assert_eq!(card["manifest_json"], saved.manifest);
+    assert_eq!(card["author"], json!({"agent_id":"ALF"}));
+    assert!(
+        card["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "loop_override")
+    );
+    assert_eq!(card["dry_run_summary"]["mode"], "capture");
+    assert_eq!(sent["require_presence"], true);
+    assert!(
+        sent["capabilities"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["label"] == "Reaches the web" && row["value"] == "report.example (GET)"
+            })
+    );
+    let facts = sent["facts"].as_array().unwrap();
+    assert!(facts.iter().any(|fact| fact["value"]
+        == "This automation came from another computer. Approve it before it can run here."));
+    assert!(!facts.iter().any(|fact| fact["label"] == "Came with a move"));
+    assert!(!module.rt.flow(FLOW).unwrap().unwrap().enabled);
+    drop(sends);
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restored_resume_filer_refuses_a_loop_without_the_saved_override() {
+    let (module, dir, _, _, provider) =
+        restored_fixture("restored-resume-loop-refusal", false, false);
+    let filer = &module.install_filer;
+    let error = filer.resume_restored(FLOW).unwrap_err();
+    assert_eq!(error.code, "install_refused");
+    assert!(error.message.contains("loop"), "{error:?}");
+    assert!(provider.sends.lock().unwrap().is_empty());
+    assert_eq!(module.rt.cards(FLOW).unwrap()[0].attempt, Some(4));
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restored_resume_filer_prepares_keys_for_each_fresh_attempt_only() {
+    let (module, dir, _, copied_id, provider) =
+        restored_fixture("restored-resume-keyed", true, true);
+    provider.offline.store(true, Ordering::SeqCst);
+    *provider.replies.lock().unwrap() = [
+        Err(WireError::Refused {
+            code: "invalid_request".into(),
+            message: "scripted refusal".into(),
+        }),
+        Ok("local-keyed-card".into()),
+    ]
+    .into();
+    let filer = &module.install_filer;
+    assert_eq!(
+        filer.resume_restored(FLOW).unwrap_err().code,
+        "consent_unavailable"
+    );
+    assert_eq!(module.rt.cards(FLOW).unwrap()[0].attempt, Some(4));
+    provider.offline.store(false, Ordering::SeqCst);
+    assert_eq!(
+        filer.resume_restored(FLOW).unwrap_err().code,
+        "consent_refused"
+    );
+    let Some(Filing::Filed(attempt)) = filer.resume_restored(FLOW).unwrap() else {
+        panic!("a new attempt filed");
+    };
+    assert_eq!(attempt.attempt, 6);
+    let prepared = provider.prepared.lock().unwrap();
+    let sends = provider.sends.lock().unwrap();
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(sends.len(), 2);
+    assert_ne!(prepared[0]["install_id"], prepared[1]["install_id"]);
+    assert_eq!(sends[0]["dedup_key"], sends[1]["dedup_key"]);
+    for (prepared, sent) in prepared.iter().zip(sends.iter()) {
+        assert_ne!(prepared["install_id"], copied_id);
+        assert_eq!(prepared["install_id"], sent["binding"]["install_id"]);
+        assert_eq!(
+            sent["flow_install"]["flow_identity"]["install_id"],
+            prepared["install_id"]
+        );
+        assert_eq!(
+            sent["flow_install"]["secrets"][0]["request_id"],
+            "saved-key-request"
+        );
+        assert!(sent.get("require_presence").is_none());
+    }
+    assert!(!module.rt.flow(FLOW).unwrap().unwrap().enabled);
+    drop(sends);
+    drop(prepared);
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}

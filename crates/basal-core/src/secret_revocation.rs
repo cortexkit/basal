@@ -194,6 +194,8 @@ impl Runtime {
                 // flight. Repeat the old-id cleanup if it already ran.
                 let closed_before_send: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM install_cards WHERE flow_id=?1 AND version=?2 AND install_id=?3 AND state='stale' AND request IS NULL)", params![flow,version,install_id], |row| row.get(0))?;
                 if !closed_before_send { return Ok(false); }
+            } else {
+                crate::restore_at_rest::customs::end_link(tx, flow, version, install_id)?;
             }
             end_attempt(tx, flow, version, install_id, now)?;
             Ok(true)

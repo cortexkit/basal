@@ -289,6 +289,11 @@ pub fn decide(
     if card.state != CardState::Pending {
         return Ok(Decided::AlreadyDecided(card.state));
     }
+    // This older decision path has no provider or binding proof. It must not
+    // apply even a rejection to a waiting pin's local Resume attempt.
+    if crate::restore_at_rest::customs::pin(tx, &card.flow_id)? == Some(card.version) {
+        install::refuse_restored_install(tx, &card.flow_id, card.version)?;
+    }
     let owner = crate::agent_move::restored_use::flow_owner(tx, &card.flow_id)?;
     let state = match decision {
         Decision::Reject => CardState::Rejected,
@@ -428,6 +433,7 @@ pub enum Filing {
 pub enum FilingOrigin<'a> {
     Basal,
     LocalRequest { author: &'a str },
+    RestoredResume(&'a crate::restore_at_rest::ValidatedRestoredResume<'a>),
 }
 
 pub(crate) fn table(kind: InstallKind) -> (&'static str, &'static str) {
@@ -479,7 +485,7 @@ pub(crate) fn catalog_card(conn: &Connection, card_id: &str) -> Result<Option<Ca
     .transpose()
 }
 
-fn card_for(
+pub(crate) fn card_for(
     conn: &Connection,
     kind: InstallKind,
     id: &str,
@@ -638,22 +644,32 @@ pub(crate) fn filing(
     let Some(card) = record.filter(|card| card.state == CardState::Pending) else {
         return Ok(defer(Filing::New));
     };
-    let (table, key) = table(kind);
     let renewal =
         kind == InstallKind::Flow && crate::flow_card_renewal::is_renewal(conn, id, version)?;
+    Ok(defer(pending_filing(conn, kind, card, renewal, off)?))
+}
+
+fn pending_filing(
+    conn: &Connection,
+    kind: InstallKind,
+    card: CardRecord,
+    renewal: bool,
+    off: Option<bool>,
+) -> std::result::Result<Filing, InstallError> {
+    let (table, key) = table(kind);
     let (provider, request, sending, sent): (Option<String>, Option<String>, bool, Option<String>) = conn.query_row(
         &format!("SELECT provider,request,sending,send_result FROM {table} WHERE {key}=?1 AND version=?2"),
-        params![id, version], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        params![card.flow_id, card.version], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     let (Some(provider), Some(attempt), Some(install_id)) =
         (provider, card.attempt, card.install_id.clone())
     else {
-        return Ok(defer(Filing::New));
+        return Ok(Filing::New);
     };
     // A reserved renewal keeps its attempt: whoever files it first, the worker
     // or another install of this version, prepares its request.
     if request.is_none() && !renewal && (off.is_none() || sending || sent.is_some()) {
-        return Ok(defer(Filing::New));
+        return Ok(Filing::New);
     }
     let attempt = FilingAttempt {
         kind,
@@ -666,12 +682,59 @@ pub(crate) fn filing(
             .map(|raw| serde_json::from_str(&raw).map_err(|e| CoreError::Corrupt(e.to_string())))
             .transpose()?,
     };
-    Ok(defer(match (sending, sent.as_deref()) {
+    Ok(match (sending, sent.as_deref()) {
         (false, Some("filed")) => Filing::Filed(attempt),
         (false, Some("never_sent")) if renewal => Filing::Send(attempt),
         (false, Some("never_sent" | "refused")) => Filing::New,
         _ => Filing::Send(attempt),
-    }))
+    })
+}
+
+/// Only Resume and recovery of an exact stored request may use this filing
+/// result. Ordinary install retries still refuse the pin.
+pub(crate) fn restored_resume_filing(
+    conn: &Connection,
+    flow: &str,
+    version: u32,
+) -> std::result::Result<Filing, InstallError> {
+    use crate::restore_at_rest::customs;
+    let link: Option<Option<String>> = conn
+        .query_row(
+            "SELECT install_id FROM restored_customs WHERE flow_id=?1 AND version=?2",
+            params![flow, version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(link) = link else {
+        return Ok(Filing::Idle);
+    };
+    let Some(id) = link else {
+        return Ok(Filing::New);
+    };
+    let Some(card) = card_for(conn, InstallKind::Flow, flow, version)?.filter(|card| {
+        card.install_id.as_deref() == Some(id.as_str()) && card.state == CardState::Pending
+    }) else {
+        return Ok(Filing::Idle);
+    };
+    if !customs::is_linked(conn, flow, version, &id)? {
+        return Ok(Filing::Idle);
+    }
+    // Key-waiting cards remain confirmed even after putting back an older store.
+    let waiting = card.waiting_on_keys();
+    let filing = pending_filing(conn, InstallKind::Flow, card, false, None)?;
+    Ok(match filing {
+        Filing::Send(attempt) if waiting => Filing::Filed(attempt),
+        Filing::New => {
+            let unsent: bool = conn.query_row(
+                "SELECT request IS NULL AND sending=0 AND send_result IS NULL
+                 FROM install_cards WHERE flow_id=?1 AND version=?2",
+                params![flow, version],
+                |r| r.get(0),
+            )?;
+            if unsent { Filing::New } else { Filing::Idle }
+        }
+        other => other,
+    })
 }
 
 pub(crate) fn refuse_waiting_flow_filing(
@@ -855,20 +918,35 @@ impl Runtime {
             for kind in [InstallKind::Flow, InstallKind::Package] {
                 let (table, key) = table(kind);
                 let mut statement = conn.prepare(&format!(
-                    "SELECT {key},version,card_id FROM {table} WHERE state='pending'
+                    "SELECT {key},version,card_id,install_id FROM {table} WHERE state='pending'
                      AND send_result='unknown' AND request_id IS NOT NULL AND request IS NOT NULL
                      AND (statements_expires_at_ms IS NULL OR statements_expires_at_ms>?1)
                      ORDER BY created_at,card_id"
                 ))?;
                 let rows = statement.query_map([now], |row| {
-                    Ok((kind, row.get(0)?, row.get(1)?, row.get(2)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, u32>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
                 })?;
                 for row in rows {
-                    let (kind, flow, version, card): (InstallKind, String, u32, String) = row?;
-                    if kind == InstallKind::Flow
-                        && crate::restore_at_rest::home_wait::blocks_approval(conn, &flow, version)?
-                    {
-                        continue;
+                    let (flow, version, mut card, identity) = row?;
+                    if kind == InstallKind::Flow {
+                        use crate::restore_at_rest::{customs, home_wait};
+                        if home_wait::blocks_approval(conn, &flow, version)? {
+                            continue;
+                        }
+                        if customs::pin(conn, &flow)? == Some(version) {
+                            let Some(id) = identity else {
+                                continue;
+                            };
+                            if !customs::is_linked(conn, &flow, version, &id)? {
+                                continue;
+                            }
+                            card = format!("resume:{id}");
+                        }
                     }
                     cards.push((kind, flow, version, card));
                 }
@@ -886,6 +964,26 @@ impl Runtime {
         let now = self.config().clock.now_ms();
         self.store()
             .read(|conn| Ok(filing_at(conn, kind, id, version, now)))?
+    }
+
+    /// Recover the existing stored request, never a new Resume reservation.
+    pub fn recover_install_filing(
+        &self,
+        kind: InstallKind,
+        id: &str,
+        version: u32,
+    ) -> std::result::Result<Filing, InstallError> {
+        let now = self.config().clock.now_ms();
+        self.store().read(|conn| {
+            let current = if kind == InstallKind::Flow
+                && crate::restore_at_rest::customs::pin(conn, id)? == Some(version)
+            {
+                restored_resume_filing(conn, id, version)
+            } else {
+                filing_at(conn, kind, id, version, now)
+            };
+            Ok(current)
+        })?
     }
 
     /// Recheck a local install request before preparing or sending its card.
@@ -919,7 +1017,50 @@ impl Runtime {
         origin: FilingOrigin<'_>,
     ) -> std::result::Result<Filing, InstallError> {
         let now = self.config().clock.now_ms();
-        let (table, key) = table(kind);
+        use crate::restore_at_rest::customs::resume;
+        if let FilingOrigin::RestoredResume(validated) = origin {
+            let target = validated.target();
+            if kind != InstallKind::Flow || id != target.flow_id() || version != target.version() {
+                return Err(CoreError::Invalid(
+                    "Resume does not name its validated flow version".into(),
+                )
+                .into());
+            }
+            let filing = self.store().write(|tx| {
+                match resume::preflight(tx, target) {
+                    Ok(Filing::New) => {}
+                    // This press must not send a different press's request.
+                    Ok(_) => return Ok(Ok(Filing::Idle)),
+                    Err(InstallError::Store(error)) => return Err(error),
+                    Err(error) => return Ok(Err(error)),
+                }
+                let dedup_key = resume_dedup_key(id);
+                if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM install_cards
+                     WHERE flow_id=?1 AND version<>?2 AND dedup_key=?3 AND state='pending')",
+                    params![id, version, dedup_key], |r| r.get::<_, bool>(0),
+                )? {
+                    return Ok(Ok(Filing::Idle));
+                }
+                // The provider deduplicates all Resume cards for this flow.
+                // Keep provider ids and answer bindings on old versions; only
+                // the new card should be found first by the shared lookup key.
+                tx.execute(
+                    "UPDATE install_cards SET dedup_key=NULL
+                     WHERE flow_id=?1 AND version<>?2 AND dedup_key=?3 AND state<>'pending'",
+                    params![id, version, dedup_key],
+                )?;
+                resume::prepare_in_tx(tx, validated, now)?;
+                let attempt = reserve_install_attempt(tx, kind, (id, version), provider, card_text, now, true)?;
+                tx.execute(
+                    "UPDATE restored_customs SET install_id=?2,revision=revision+1 WHERE flow_id=?1",
+                    params![id, attempt.install_id],
+                )?;
+                Ok(Ok(Filing::Send(attempt)))
+            })?;
+            self.shared.signal.bump();
+            return filing;
+        }
         self.store().write(|tx| {
             let current = match filing_at(tx, kind, id, version, now) {
                 Ok(current) => current,
@@ -930,8 +1071,10 @@ impl Runtime {
                 if let Filing::Send(attempt) = &current
                     && attempt.request.is_none()
                 {
-                    tx.execute("UPDATE catalog_copy_cards SET provider=?2,card=?3 WHERE card_id=?1",
-                        params![attempt.card.card_id,provider,card_text.to_string()])?;
+                    tx.execute(
+                        "UPDATE catalog_copy_cards SET provider=?2,card=?3 WHERE card_id=?1",
+                        params![attempt.card.card_id, provider, card_text.to_string()],
+                    )?;
                     return Ok(filing(tx, kind, id, version));
                 }
                 return Ok(Ok(current));
@@ -942,7 +1085,8 @@ impl Runtime {
             };
             if let Some(author) = local_author {
                 refuse_waiting_flow_filing(tx, id, version, author, &current)?;
-            } else if kind == InstallKind::Flow && matches!(current, Filing::New | Filing::Send(_))
+            } else if kind == InstallKind::Flow
+                && matches!(current, Filing::New | Filing::Send(_))
                 && crate::restore_at_rest::home_wait::blocks_approval(tx, id, version)?
             {
                 return Ok(Ok(Filing::Idle));
@@ -959,54 +1103,102 @@ impl Runtime {
             } else {
                 None
             };
-            let old = card_for(tx, kind, id, version)?;
-            let mut stored = version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-            if kind == InstallKind::Flow
-                && let Some(old_id) = old.as_ref().and_then(|card| card.install_id.as_deref())
-                && (stored.install_id.as_deref() == Some(old_id) || stored.install_id.is_none())
-            {
-                crate::secret_revocation::end_attempt(tx, id, version, old_id, now)?;
-                stored = version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-            }
-            let install_id = match stored.install_id {
-                Some(id) if !lacks_install_id_proof(tx, &id)? => id,
-                _ => {
-                    let install_id = mint_install_id(tx)?;
-                    let sql = match kind {
-                        InstallKind::Flow => "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2",
-                        InstallKind::Package => "UPDATE package_approvals SET install_id=?3 WHERE package=?1 AND version=?2",
-                        InstallKind::CatalogCopy => unreachable!(),
-                    };
-                    tx.execute(sql, params![id, version, install_id])?;
-                    install_id
+            let attempt =
+                reserve_install_attempt(tx, kind, (id, version), provider, card_text, now, false)?;
+            crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), local_author)?;
+            Ok(Ok(Filing::Send(attempt)))
+        })?
+    }
+}
+
+fn reserve_install_attempt(
+    tx: &Transaction<'_>,
+    kind: InstallKind,
+    (id, version): (&str, u32),
+    provider: &str,
+    card_text: &Value,
+    now: i64,
+    resume: bool,
+) -> Result<FilingAttempt> {
+    let (table, key) = table(kind);
+    let old = card_for(tx, kind, id, version)?;
+    let mut stored =
+        version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+    if !resume
+        && kind == InstallKind::Flow
+        && let Some(old_id) = old.as_ref().and_then(|card| card.install_id.as_deref())
+        && (stored.install_id.as_deref() == Some(old_id) || stored.install_id.is_none())
+    {
+        crate::secret_revocation::end_attempt(tx, id, version, old_id, now)?;
+        stored =
+            version_filing(tx, kind, id, version).map_err(|e| CoreError::Corrupt(e.to_string()))?;
+    }
+    let install_id = match stored.install_id {
+        Some(id) if !resume && !lacks_install_id_proof(tx, &id)? => id,
+        _ => {
+            let install_id = mint_install_id(tx)?;
+            let sql = match kind {
+                InstallKind::Flow => {
+                    "UPDATE installs SET install_id=?3 WHERE flow_id=?1 AND version=?2"
                 }
+                InstallKind::Package => {
+                    "UPDATE package_approvals SET install_id=?3 WHERE package=?1 AND version=?2"
+                }
+                InstallKind::CatalogCopy => unreachable!(),
             };
-            let previous = old.as_ref().and_then(|card| card.attempt).max(stored.attempt).unwrap_or(0);
-            let attempt = previous.checked_add(1)
-                .and_then(|attempt| u32::try_from(attempt).ok())
-                .ok_or_else(|| CoreError::Corrupt("install attempt overflow".into()))?;
-            let card_id = card_id(id, version, &stored.hash);
-            if old.as_ref().is_some_and(|card| card.state == CardState::Pending) {
-                enqueue_withdrawals(tx, kind, "card_id=?1", [&card_id])?;
-            }
-            tx.execute(&format!("INSERT INTO {table}({key},version,card_id,code_hash,author,card,state,created_at,attempt,install_id,provider) \
+            tx.execute(sql, params![id, version, install_id])?;
+            install_id
+        }
+    };
+    let previous = old
+        .as_ref()
+        .and_then(|card| card.attempt)
+        .max(stored.attempt)
+        .unwrap_or(0);
+    let attempt = previous
+        .checked_add(1)
+        .and_then(|attempt| u32::try_from(attempt).ok())
+        .ok_or_else(|| CoreError::Corrupt("install attempt overflow".into()))?;
+    let card_id = card_id(id, version, &stored.hash);
+    if !resume
+        && old
+            .as_ref()
+            .is_some_and(|card| card.state == CardState::Pending)
+    {
+        enqueue_withdrawals(tx, kind, "card_id=?1", [&card_id])?;
+    }
+    tx.execute(&format!("INSERT INTO {table}({key},version,card_id,code_hash,author,card,state,created_at,attempt,install_id,provider) \
                  VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9,?10) \
                  ON CONFLICT({key},version) DO UPDATE SET card=excluded.card,state='pending',created_at=excluded.created_at,\
                  attempt=excluded.attempt,install_id=excluded.install_id,provider=excluded.provider,\
                  decided_by=NULL,decided_at=NULL,rejected_reason=NULL,disposition=NULL,request_id=NULL,dedup_key=NULL,\
                  binding=NULL,request=NULL,statements=NULL,statements_expires_at_ms=NULL,sending=0,send_result=NULL"),
                 params![id,version,card_id,stored.hash.as_slice(),stored.author,card_text.to_string(),now,attempt,install_id,provider])?;
-            if kind == InstallKind::Flow {
-                tx.execute("UPDATE install_cards SET retry_at=NULL,retry_failures=NULL,checked_at=NULL WHERE flow_id=?1 AND version=?2", params![id,version])?;
-            } else {
-                tx.execute("UPDATE package_approvals SET attempt=?3 WHERE package=?1 AND version=?2",params![id,version,attempt])?;
-            }
-            let card = card_for(tx, kind, id, version)?.ok_or_else(|| CoreError::Corrupt("recorded install card missing".into()))?;
-            crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), local_author)?;
-            Ok(Ok(Filing::Send(FilingAttempt {kind, card, attempt, install_id, provider: provider.into(), request: None})))
-        })?
+    if kind == InstallKind::Flow {
+        tx.execute("UPDATE install_cards SET retry_at=NULL,retry_failures=NULL,checked_at=NULL WHERE flow_id=?1 AND version=?2", params![id,version])?;
+        if resume {
+            tx.execute("UPDATE install_cards SET answer_error=NULL,answer_error_at=NULL,code_hash=?3,author=?4
+                                WHERE flow_id=?1 AND version=?2", params![id,version,stored.hash.as_slice(),stored.author])?;
+        }
+    } else {
+        tx.execute(
+            "UPDATE package_approvals SET attempt=?3 WHERE package=?1 AND version=?2",
+            params![id, version, attempt],
+        )?;
     }
+    let card = card_for(tx, kind, id, version)?
+        .ok_or_else(|| CoreError::Corrupt("recorded install card missing".into()))?;
+    Ok(FilingAttempt {
+        kind,
+        card,
+        attempt,
+        install_id,
+        provider: provider.into(),
+        request: None,
+    })
+}
 
+impl Runtime {
     pub fn store_install_request(
         &self,
         attempt: &FilingAttempt,
@@ -1029,9 +1221,6 @@ impl Runtime {
         } else {
             request
         };
-        let dedup = request["dedup_key"]
-            .as_str()
-            .ok_or_else(|| CoreError::Invalid("install request has no dedup key".into()))?;
         let expires = statements
             .iter()
             .map(|statement| statement.expires_at_ms)
@@ -1042,6 +1231,24 @@ impl Runtime {
             if !current_attempt(tx, attempt)? {
                 return Ok(false);
             }
+            let stamped;
+            let request = if attempt.kind == InstallKind::Flow
+                && crate::restore_at_rest::customs::is_linked(tx, &attempt.card.flow_id, attempt.card.version, &attempt.install_id)?
+            {
+                let mut request = request.clone();
+                let binding = request.get_mut("binding").and_then(Value::as_object_mut)
+                    .ok_or_else(|| CoreError::Invalid("install request has no binding object".into()))?;
+                binding.insert("install_id".into(), Value::String(attempt.install_id.clone()));
+                // Approvals replaces an open card when the same key carries a
+                // new binding, even if an older store reused the attempt count.
+                request["dedup_key"] = json!(resume_dedup_key(&attempt.card.flow_id));
+                stamped = request;
+                &stamped
+            } else {
+                request
+            };
+            let dedup = request["dedup_key"].as_str()
+                .ok_or_else(|| CoreError::Invalid("install request has no dedup key".into()))?;
             if attempt.kind == InstallKind::CatalogCopy {
                 return Ok(tx.execute("UPDATE catalog_copy_cards SET dedup_key=?2,binding=?3,request=?4,statements=?5,
                     statements_expires_at_ms=?6,had_statements=?7 WHERE card_id=?1 AND request IS NULL",
@@ -1058,8 +1265,18 @@ impl Runtime {
     pub fn mark_install_sending(&self, attempt: &FilingAttempt) -> Result<Option<Value>> {
         let (table, key) = table(attempt.kind);
         let restore_store = self.store().consent_restore_store()?;
+        let now = self.config().clock.now_ms();
         self.store().write(|tx| {
             if !current_attempt(tx, attempt)? {
+                return Ok(None);
+            }
+            if attempt.kind == InstallKind::Flow
+                && crate::restore_at_rest::customs::is_linked(tx, &attempt.card.flow_id, attempt.card.version, &attempt.install_id)?
+                && tx.query_row(
+                    "SELECT COALESCE(statements_expires_at_ms<=?3,0) FROM install_cards WHERE flow_id=?1 AND version=?2",
+                    params![attempt.card.flow_id,attempt.card.version,now], |r| r.get::<_,bool>(0),
+                )?
+            {
                 return Ok(None);
             }
             let request = tx.query_row(&format!("UPDATE {table} SET send_result=CASE WHEN sending=1 THEN 'unknown' ELSE send_result END,sending=1,\
@@ -1237,10 +1454,17 @@ pub(crate) fn current_attempt(conn: &Connection, attempt: &FilingAttempt) -> Res
     {
         return Ok(false);
     }
-    if attempt.kind == InstallKind::Flow
-        && !crate::flow_card_renewal::may_go_out(conn, &attempt.card.flow_id, attempt.card.version)?
-    {
-        return Ok(false);
+    if attempt.kind == InstallKind::Flow {
+        let id = &attempt.card.flow_id;
+        let version = attempt.card.version;
+        use crate::restore_at_rest::customs;
+        if customs::pin(conn, id)? == Some(version) {
+            if !customs::resume::may_send(conn, id, version)? {
+                return Ok(false);
+            }
+        } else if !crate::flow_card_renewal::may_go_out(conn, id, version)? {
+            return Ok(false);
+        }
     }
     current_card_attempt(conn, attempt)
 }
@@ -1255,9 +1479,16 @@ pub(crate) fn current_card_attempt(conn: &Connection, attempt: &FilingAttempt) -
             return crate::catalog_copy_cards::current(conn, &attempt.card.card_id);
         }
     };
+    let restored = if attempt.kind == InstallKind::Flow {
+        "AND NOT EXISTS(SELECT 1 FROM restored_customs w WHERE w.flow_id=c.flow_id AND w.version=c.version
+            AND (w.install_id IS NOT c.install_id OR w.code_hash IS NOT c.code_hash
+                 OR NOT EXISTS(SELECT 1 FROM local_install_ids l WHERE l.install_id=c.install_id)))"
+    } else {
+        ""
+    };
     Ok(conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {cards} c JOIN {versions} v USING({key},version) \
         WHERE c.{key}=?1 AND c.version=?2 AND c.attempt=?3 AND c.install_id=?4 AND c.state='pending' AND {pending} \
-        AND c.install_id=v.install_id AND c.code_hash=v.code_hash)"),
+        AND c.install_id=v.install_id AND c.code_hash=v.code_hash {restored})"),
         params![attempt.card.flow_id,attempt.card.version,attempt.attempt,attempt.install_id], |row| row.get(0))?)
 }
 
@@ -1286,6 +1517,7 @@ pub(crate) fn finish_attempt(
     if kind == InstallKind::Flow
         && let Some(id) = &card.install_id
     {
+        crate::restore_at_rest::customs::end_link(tx, &card.flow_id, card.version, id)?;
         crate::secret_revocation::end_attempt(tx, &card.flow_id, card.version, id, now)?;
     }
     if kind == InstallKind::Flow {
@@ -1435,6 +1667,32 @@ fn equal_binding(binding: &str, card: &CardRecord, answer: &InstallAnswer) -> Re
         && crate::ids::hex(&card.code_hash) == answer.code_hash)
 }
 
+fn resume_dedup_key(flow: &str) -> String {
+    format!("flow_resume:{flow}")
+}
+
+/// A stable Resume dedup key can find a new card while its provider id is
+/// unknown. An answer to a different local identity doesn't decide that card.
+fn older_resume_answer(
+    conn: &Connection,
+    card: &CardRecord,
+    answer: &InstallAnswer,
+) -> Result<bool> {
+    let Some(id) = &card.install_id else {
+        return Ok(false);
+    };
+    if (answer.binding["install_id"].as_str() == Some(id) && card.version == answer.version)
+        || !crate::restore_at_rest::customs::is_linked(conn, &card.flow_id, card.version, id)?
+    {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT request_id IS NOT ?3 FROM install_cards WHERE flow_id=?1 AND version=?2",
+        params![card.flow_id, card.version, answer.elicitation_id],
+        |r| r.get(0),
+    )?)
+}
+
 impl Runtime {
     /// A crash before storing the request could have left one or more grants
     /// prepared in the vault. No such attempt can have sent a consent card.
@@ -1541,6 +1799,19 @@ impl Runtime {
         if !phase.applies_to(&initial) {
             return Ok(true);
         }
+        let restored_resume = answer.kind == InstallKind::Flow
+            && if let Some(id) = &initial.install_id {
+                self.store().read(|conn| {
+                    crate::restore_at_rest::customs::is_linked(
+                        conn,
+                        &initial.flow_id,
+                        initial.version,
+                        id,
+                    )
+                })?
+            } else {
+                false
+            };
         let bound_approval = answer.kind == InstallKind::Flow
             && answer.choice == InstallChoice::Approved
             && phase.decline_reason().is_none()
@@ -1558,6 +1829,12 @@ impl Runtime {
                         initial.version,
                     )?)
             })?;
+        // A linked Resume needs a settlement transaction that also checks and
+        // lifts its saved pause. Leave a valid approval for that path rather
+        // than acknowledging it as an ordinary install or starting key work.
+        if restored_resume && bound_approval {
+            return Ok(false);
+        }
         let gate_keys =
             bound_approval && self.gate_fleet_keys(phase, answer.kind, &initial, answer)?;
         let targets = if bound_approval && !gate_keys {
@@ -1580,7 +1857,9 @@ impl Runtime {
         };
         let resolved = crate::grant_loss::resolve_agents(self.catalog(), &targets);
         // An answer that was applied before tells nobody anything new.
-        let teller = (answer.kind == InstallKind::Flow && initial.state == CardState::Pending)
+        let teller = (answer.kind == InstallKind::Flow
+            && initial.state == CardState::Pending
+            && !restored_resume)
             .then(|| self.card_teller(&initial))
             .flatten();
         let (matched, changed, approved) = self.store().write(|tx| {
@@ -1592,6 +1871,9 @@ impl Runtime {
             if !phase.applies_to(&card) { return Ok((true, false, false)); }
             let Some((binding, require_presence)) = matched_open_attempt(tx, provider, answer, &card)? else { return Ok((true, false, false)); };
             if !equal_binding(&binding, &card, answer)? {
+                if answer.kind == InstallKind::Flow && older_resume_answer(tx, &card, answer)? {
+                    return Ok((true, false, false));
+                }
                 finish_attempt(tx, answer.kind, &card, "refused", Some("binding_mismatch"), now)?;
                 return Ok((true, true, false));
             }

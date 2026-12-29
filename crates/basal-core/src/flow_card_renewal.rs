@@ -128,7 +128,9 @@ pub(crate) fn lapse_forgotten(
     };
     // The person has approved a card that waits for its keys, and the vault
     // decides how that ends.
-    if card.waiting_on_keys() || !needs_statements(tx, &card.flow_id, card.version)? {
+    if card.waiting_on_keys()
+        || (!is_restored_resume(tx, &card)? && !needs_statements(tx, &card.flow_id, card.version)?)
+    {
         return Ok(false);
     }
     lapse(tx, &card, now)?;
@@ -138,8 +140,19 @@ pub(crate) fn lapse_forgotten(
 /// End an open attempt that can no longer be approved, revoke what the vault may
 /// have prepared for it, and reserve the next one while the version is wanted.
 pub(crate) fn replace(tx: &Transaction<'_>, card: &CardRecord, now: i64) -> Result<()> {
+    if is_restored_resume(tx, card)? {
+        cards::enqueue_withdrawals(tx, InstallKind::Flow, "card_id=?1", [&card.card_id])?;
+        return cards::finish_attempt(tx, InstallKind::Flow, card, "expired", None, now);
+    }
     cards::finish_attempt(tx, InstallKind::Flow, card, "withdrawn", None, now)?;
     renew(tx, &card.flow_id, card.version, now)
+}
+
+fn is_restored_resume(conn: &Connection, card: &CardRecord) -> Result<bool> {
+    let Some(id) = &card.install_id else {
+        return Ok(false);
+    };
+    crate::restore_at_rest::customs::is_linked(conn, &card.flow_id, card.version, id)
 }
 
 /// Reserve the next attempt for a version whose last one has ended. While its

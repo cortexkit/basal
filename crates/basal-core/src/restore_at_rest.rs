@@ -67,6 +67,7 @@ use crate::{CoreError, Result, Store};
 
 pub(crate) use binding::load_binding;
 pub use binding::released_receipt;
+pub use customs::resume::{RestoredResumeTarget, ValidatedRestoredResume};
 pub use finish::{FinishDecision, FinishOutcome, finish};
 pub use home_wait::refresh::{HomeWaitPosition, HomeWaitRefresh};
 pub use programs::ReleaseChoice;

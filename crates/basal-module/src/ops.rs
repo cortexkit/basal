@@ -93,6 +93,10 @@ pub(crate) mod moved_flows;
 mod phone_flows;
 #[cfg(test)]
 pub(crate) mod restore_request;
+#[cfg(test)]
+mod restored_resume;
+#[cfg(test)]
+mod restored_resume_tests;
 
 #[derive(Default)]
 pub(crate) struct FlowListText {
@@ -2026,21 +2030,8 @@ impl InstallFiler {
                     self.rt.config().clock.now_ms(),
                 )
                 .unwrap_or_else(|e| json!({"error": e.to_string()}));
-            let mut fields = card::fields(&CardInput {
-                manifest,
-                script: &request.script,
-                manifest_text: &request.manifest,
-                author: &request.author,
-                installed,
-                catalog: self.catalog.as_ref(),
-                dry_run,
-            });
-            // The request format for prefrontal, which reads this record, takes
-            // only `scope` for an agent, so the agent's id is left out here.
-            fields["wire_author"] = author.wire();
-            if !policy_facts.is_empty() {
-                fields["policy_facts"] = json!(policy_facts);
-            }
+            let fields =
+                self.flow_card_fields(author, manifest, request, installed, policy_facts, dry_run);
             filing = self.begin_filing(kind, id, version, &provider, &fields, origin)?;
             if let Filing::Send(attempt) = &filing {
                 // The old card can have ended during the trial run.
@@ -2078,6 +2069,31 @@ impl InstallFiler {
             );
         }
         Ok(filing)
+    }
+
+    fn flow_card_fields(
+        &self,
+        author: card_render::Author<'_>,
+        manifest: &Manifest,
+        request: &InstallRequest,
+        installed: &basal_core::Installed,
+        policy_facts: Vec<Value>,
+        dry_run: Value,
+    ) -> Value {
+        let mut fields = card::fields(&CardInput {
+            manifest,
+            script: &request.script,
+            manifest_text: &request.manifest,
+            author: &request.author,
+            installed,
+            catalog: self.catalog.as_ref(),
+            dry_run,
+        });
+        fields["wire_author"] = author.wire();
+        if !policy_facts.is_empty() {
+            fields["policy_facts"] = json!(policy_facts);
+        }
+        fields
     }
 
     /// Prepares the card of a renewal that Basal has reserved, from the texts
@@ -2260,8 +2276,20 @@ impl InstallFiler {
     ) -> Result<(Value, Vec<PreparedStatement>), OpError> {
         let card = &attempt.card;
         let stored = self.card_versions(attempt.kind, &card.flow_id, card.version)?;
+        self.prepare_flow_card_from_versions(author, manifest, attempt, catalog, names, &stored)
+    }
+
+    fn prepare_flow_card_from_versions(
+        &self,
+        author: card_render::Author<'_>,
+        manifest: &Manifest,
+        attempt: &FilingAttempt,
+        catalog: &[Value],
+        names: &AgentNames,
+        stored: &CardVersions,
+    ) -> Result<(Value, Vec<PreparedStatement>), OpError> {
         let mut statements = Vec::new();
-        self.prepare_statements(attempt, &stored, &mut statements)
+        self.prepare_statements(attempt, stored, &mut statements)
             .map_err(consent_refusal)?;
         let request = self.render_flow_card(
             &stored.render(attempt, catalog),
@@ -2526,6 +2554,19 @@ impl InstallFiler {
         if kind == InstallKind::CatalogCopy {
             return self.file_catalog_copy(id, version, card_id);
         }
+        if let Some(identity) = card_id.strip_prefix("resume:") {
+            let _serial = basal_proto::util::lock(&self.serial);
+            if let Filing::Send(attempt) = self
+                .rt
+                .recover_install_filing(kind, id, version)
+                .map_err(|e| self.filing_error(kind, e))?
+                && attempt.request.is_some()
+                && attempt.install_id == identity
+            {
+                self.send_install_attempt(&attempt)?;
+            }
+            return Ok(());
+        }
         // Only a renewal is rendered here, and the names it shows are read before
         // the lock is taken.
         let names = match self.rt.install_filing(kind, id, version) {
@@ -2538,7 +2579,7 @@ impl InstallFiler {
         match self.rt.install_filing(kind, id, version) {
             // Only the stored request goes out again. An install does the rest.
             Ok(Filing::Send(attempt)) if attempt.request.is_some() => {
-                self.send_filing(Filing::Send(attempt))?;
+                self.send_install_attempt(&attempt)?;
                 Ok(())
             }
             // An automation's card without a request is a reserved renewal.
@@ -2804,68 +2845,73 @@ impl InstallFiler {
     fn send_filing(&self, mut filing: Filing) -> Result<(Filing, bool), OpError> {
         let mut sent_here = false;
         if let Filing::Send(attempt) = &filing {
-            let kind = attempt.kind;
-            let id = &attempt.card.flow_id;
-            let version = attempt.card.version;
-            self.check_may_send(kind, id, version)?;
-            let request = self
-                .rt
-                .mark_install_sending(attempt)
-                .map_err(|e| self.core_error(e))?;
-            if let Some(request) = request {
-                let local_card = InstallCard {
-                    card_id: attempt.card.card_id.clone(),
-                    flow_id: id.into(),
-                    version,
-                    fields: serde_json::from_str(&attempt.card.card)
-                        .map_err(|error| self.core_error(CoreError::Corrupt(error.to_string())))?,
-                };
-                let sent = self
-                    .consent
-                    .file_install(&attempt.provider, &request, &local_card);
-                let ended = self
-                    .rt
-                    .finish_install_send(attempt, &sent)
-                    .map_err(|e| self.core_error(e))?;
-                if let Err(error) = sent {
-                    if ended && kind != InstallKind::CatalogCopy {
-                        self.rt
-                            .drain_secret_revocations()
-                            .map_err(|e| self.core_error(e))?;
-                    }
-                    if error.refusal_code() == Some(SECRET_CARD_UNSUPPORTED) {
-                        let message = match error {
-                            WireError::Refused { message, .. }
-                                if message == FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE =>
-                            {
-                                FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE
-                            }
-                            _ => SECRET_CARD_UNSUPPORTED_MESSAGE,
-                        };
-                        return Err(secret_card_unsupported(message));
-                    }
-                    return Err(
-                        if let Some(code) = error
-                            .refusal_code()
-                            .filter(|_| ended && kind == InstallKind::Flow)
-                        {
-                            OpError::new(
-                                "consent_refused",
-                                format!("Cingulate refused the install card: {code}"),
-                            )
-                        } else {
-                            consent_unavailable("Cingulate did not confirm the install card")
-                        },
-                    );
-                }
-                sent_here = true;
-            }
+            sent_here = self.send_install_attempt(attempt)?;
             filing = self
                 .rt
-                .install_filing(kind, id, version)
-                .map_err(|e| self.filing_error(kind, e))?;
+                .install_filing(attempt.kind, &attempt.card.flow_id, attempt.card.version)
+                .map_err(|e| self.filing_error(attempt.kind, e))?;
         }
         Ok((filing, sent_here))
+    }
+
+    fn send_install_attempt(&self, attempt: &FilingAttempt) -> Result<bool, OpError> {
+        let kind = attempt.kind;
+        let id = &attempt.card.flow_id;
+        let version = attempt.card.version;
+        self.check_may_send(kind, id, version)?;
+        let request = self
+            .rt
+            .mark_install_sending(attempt)
+            .map_err(|e| self.core_error(e))?;
+        if let Some(request) = request {
+            let local_card = InstallCard {
+                card_id: attempt.card.card_id.clone(),
+                flow_id: id.into(),
+                version,
+                fields: serde_json::from_str(&attempt.card.card)
+                    .map_err(|error| self.core_error(CoreError::Corrupt(error.to_string())))?,
+            };
+            let sent = self
+                .consent
+                .file_install(&attempt.provider, &request, &local_card);
+            let ended = self
+                .rt
+                .finish_install_send(attempt, &sent)
+                .map_err(|e| self.core_error(e))?;
+            if let Err(error) = sent {
+                if ended && kind != InstallKind::CatalogCopy {
+                    self.rt
+                        .drain_secret_revocations()
+                        .map_err(|e| self.core_error(e))?;
+                }
+                if error.refusal_code() == Some(SECRET_CARD_UNSUPPORTED) {
+                    let message = match error {
+                        WireError::Refused { message, .. }
+                            if message == FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE =>
+                        {
+                            FLEET_STATEMENT_CARD_UNSUPPORTED_MESSAGE
+                        }
+                        _ => SECRET_CARD_UNSUPPORTED_MESSAGE,
+                    };
+                    return Err(secret_card_unsupported(message));
+                }
+                return Err(
+                    if let Some(code) = error
+                        .refusal_code()
+                        .filter(|_| ended && kind == InstallKind::Flow)
+                    {
+                        OpError::new(
+                            "consent_refused",
+                            format!("Cingulate refused the install card: {code}"),
+                        )
+                    } else {
+                        consent_unavailable("Cingulate did not confirm the install card")
+                    },
+                );
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn finish_filing(
@@ -4204,424 +4250,7 @@ struct InstalledVersion {
 }
 
 #[cfg(test)]
-mod catalog_status_tests {
-    use super::*;
-    use crate::module::{Hosts, ModuleConfig};
-    use crate::pool::{PoolConfig, ProcessSpawner};
-    use crate::process::WorkerLaunch;
-    use basal_core::{Config, Durability, NoHooks};
-    use basal_host::{MockCatalog, MockConsent, mock::MockHost};
-    use std::sync::Arc;
-    use subc_protocol::scope::ScopeKind;
-
-    pub(super) fn fixture(name: &str) -> (Module, std::path::PathBuf) {
-        fixture_with_config(name, Config::default())
-    }
-
-    pub(super) fn fixture_with_config(name: &str, runtime: Config) -> (Module, std::path::PathBuf) {
-        let dir = basal_testkit::harness::scratch(name);
-        let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
-        pool.warm_spares = 0;
-        let spawner = Arc::new(ProcessSpawner::new(&pool));
-        let module = Module::start(
-            ModuleConfig {
-                store_path: dir.join("store.db"),
-                durability: Durability::throwaway(),
-                runtime,
-                pool,
-                engine: Default::default(),
-                dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry-run")),
-            },
-            Hosts {
-                host: Arc::new(MockHost::new()),
-                transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
-                catalog: Arc::new(MockCatalog::standard()),
-                consent: Arc::new(MockConsent::new()),
-                hooks: Arc::new(NoHooks),
-            },
-            spawner,
-        )
-        .unwrap();
-        (module, dir)
-    }
-
-    #[test]
-    fn catalog_status_requires_prefrontal_and_catalog_registration() {
-        let (module, dir) = fixture("catalog-status-op");
-        let method = "package.catalog_status";
-        let report = json!({"package":"watch","version":1,"state":"fresh","observed_at_ms":20});
-        for caller in [
-            Caller::Operator,
-            Caller::Local,
-            Caller::OperatorApp,
-            Caller::Module {
-                module_id: "cerebellum".into(),
-            },
-            Caller::Agent {
-                agent_id: "agent-watch".into(),
-                scope_ref: "head/watch".into(),
-                scope_kind: ScopeKind::Head,
-            },
-            Caller::Other("unverified".into()),
-        ] {
-            assert_eq!(
-                module.handle(&caller, method, report.clone()).unwrap_err(),
-                OpError::not_permitted(method, &caller)
-            );
-        }
-        let send = |params| module.handle(&Caller::Core, method, params);
-        let unknown = send(report.clone()).unwrap_err();
-        assert_eq!(unknown.code, "version_unregistered");
-        assert_eq!(unknown.detail, Some(json!({"retryable":true})));
-
-        let manifest = |id| {
-            json!({
-                "id":id, "version":1, "purpose":"Test catalog reports",
-                "explanation":"Exercises package catalog report intake without filing cards.",
-                "trigger":{"schedule":{"interval":"1m"}}
-            })
-            .to_string()
-        };
-        module
-            .rt
-            .register_package("return 1;", &manifest("plain"))
-            .unwrap();
-        let mut plain = report.clone();
-        plain["package"] = json!("plain");
-        let error = send(plain).unwrap_err();
-        assert_eq!(error.code, "invalid_params");
-        assert!(error.detail.is_none());
-
-        module
-            .rt
-            .register_package("return 1;", &manifest("watch"))
-            .unwrap();
-        module
-            .rt
-            .seed_legacy_package_catalog(
-                "watch",
-                1,
-                "watch-v1",
-                &json!({"name":"@example/watch","version":"1.0.0","abilities":[]}),
-            )
-            .unwrap();
-        let mut approval = report.clone();
-        approval["state"] = json!("approved");
-        assert_eq!(send(approval).unwrap_err().code, "invalid_params");
-        assert_eq!(send(report.clone()).unwrap(), json!({"applied":true}));
-        assert_eq!(send(report).unwrap(), json!({"applied":false}));
-        drop(module);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn catalog_status_round_trips_through_install_status_with_pinned_samples() {
-        let (module, dir) = fixture("install-status-wire");
-        let package = "example--hello-flow";
-        let catalog_for = |semver: &str| {
-            json!({
-               "name": "@example/hello-flow", "version": semver, "abilities": []
-            })
-        };
-        let manifest = json!({
-            "id":package,"version":3,"purpose":"Verify status projection",
-            "explanation":"Exercise status reads after local package registration.",
-            "trigger":{"schedule":{"interval":"1m"}}
-        });
-        module
-            .rt
-            .register_package("return 1;", &manifest.to_string())
-            .unwrap();
-        module
-            .rt
-            .seed_legacy_package_catalog(
-                package,
-                3,
-                "install-example--hello-flow-3",
-                &catalog_for("1.0.0"),
-            )
-            .unwrap();
-        // Keep the original published code identity while driving the approval
-        // and status reports through Basal's writing paths.
-        let hex = "6c998814b5e0e52d6baa0c55261ce4bbd8211a95fea9ed8686d61592989c3cc8";
-        let hash: Vec<_> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
-        module
-            .rt
-            .store()
-            .write(|tx| {
-                let immutable: String = tx.query_row(
-                    "SELECT sql FROM sqlite_schema WHERE name='package_versions_no_update'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                tx.execute_batch("DROP TRIGGER package_versions_no_update")?;
-                for table in ["package_versions", "package_approvals"] {
-                    tx.execute(
-                        &format!("UPDATE {table} SET code_hash=?1 WHERE package=?2 AND version=3"),
-                        rusqlite::params![hash, package],
-                    )?;
-                }
-                tx.execute_batch(&immutable)?;
-                Ok(())
-            })
-            .unwrap();
-        module.rt.approve_package_fixture(package, 3).unwrap();
-        let instance = module.rt.ensure_instance(package, 3, "ALF", 1).unwrap();
-        let instance = instance["flow_id"].as_str().unwrap();
-
-        let method = "flow.install_status";
-        let read = |caller: &Caller, flow, version| {
-            let mut p = json!({"flow_id":flow});
-            if let Some(version) = version {
-                p["version"] = json!(version);
-            }
-            module.handle(caller, method, p).inspect(|body| {
-                assert!(body.get("pack").is_none(), "pack metadata in {body}");
-            })
-        };
-        let read_current = || {
-            let expected = read(&Caller::Core, package, None).unwrap();
-            for caller in [
-                Caller::Core,
-                Caller::Operator,
-                Caller::Module {
-                    module_id: "cerebellum".into(),
-                },
-            ] {
-                for id in [package, instance] {
-                    for version in [None, Some(3)] {
-                        assert_eq!(
-                            read(&caller, id, version).unwrap(),
-                            expected,
-                            "{id} {version:?}"
-                        );
-                    }
-                }
-            }
-            expected
-        };
-        for caller in [
-            Caller::Local,
-            Caller::OperatorApp,
-            Caller::Other("unverified".into()),
-            Caller::Module {
-                module_id: "another-module".into(),
-            },
-            Caller::Agent {
-                agent_id: "ALF".into(),
-                scope_ref: "head/alf".into(),
-                scope_kind: ScopeKind::Head,
-            },
-        ] {
-            assert_eq!(
-                read(&caller, package, None).unwrap_err(),
-                OpError::not_permitted(method, &caller)
-            );
-        }
-        let send = |state, observed_at_ms, payload: Option<&Value>| {
-            let mut p = json!({"package":package,"version":3,"state":state,"observed_at_ms":observed_at_ms});
-            if let Some(catalog) = payload {
-                p["catalog"] = catalog.clone();
-            }
-            assert_eq!(
-                module
-                    .handle(&Caller::Core, "package.catalog_status", p)
-                    .unwrap(),
-                json!({"applied":true})
-            );
-        };
-        let bound = read_current();
-        send(
-            "stale",
-            100,
-            Some(&json!({"code":"catalog_status_stale","stale_since_ms":900100,"state":"held"})),
-        );
-        let held = read_current();
-        send("fresh", 101, None);
-        assert_eq!(read_current(), bound);
-        send(
-            "revoked",
-            99,
-            Some(&json!({"reason":"compromised","state":"revoked"})),
-        );
-        let revoked = read_current();
-        let unknown = read(&Caller::Core, "missing", None).unwrap();
-        assert_eq!(read(&Caller::Core, "missing", Some(3)).unwrap(), unknown);
-        assert_eq!(read(&Caller::Core, instance, Some(4)).unwrap(), unknown);
-        // Newer catalog versions awaiting cards are not pinned; an explicit
-        // version names them. Pending keeps waiting, declined and expired
-        // are final. The cards are filed through the real core paths, and
-        // the replies below are read through the real handler as
-        // `reserved:prefrontal` (Caller::Core).
-        let manifest_for = |version: u32| {
-            json!({
-                "id": package, "version": version,
-                "purpose": "Verify status projection",
-                "explanation": "Exercise status reads after local package registration.",
-                "changes": "Adds a scheduled readout for card-state coverage.",
-                "trigger": {"schedule": {"interval": "1m"}}
-            })
-            .to_string()
-        };
-        for (version, install_id, semver) in [
-            (4, "install-example--hello-flow-4", "1.0.1"),
-            (5, "install-example--hello-flow-5", "1.0.2"),
-            (6, "install-example--hello-flow-6", "1.0.3"),
-        ] {
-            module
-                .rt
-                .register_package("return 1;", &manifest_for(version))
-                .unwrap();
-            module
-                .rt
-                .seed_legacy_package_catalog(package, version, install_id, &catalog_for(semver))
-                .unwrap();
-        }
-        let file_card = |version: u32, dedup: &str, request_id: &str| {
-            let attempt = match module
-                .rt
-                .begin_install_filing(
-                    InstallKind::Package,
-                    package,
-                    version,
-                    "mock-consent",
-                    &Value::Null,
-                    FilingOrigin::Basal,
-                )
-                .unwrap()
-            {
-                Filing::Send(attempt) => attempt,
-                other => panic!("expected a sendable card for {package} v{version}, got {other:?}"),
-            };
-            let binding = json!({"package": package});
-            assert!(
-                module
-                    .rt
-                    .store_install_request(
-                        &attempt,
-                        &json!({"binding": binding, "dedup_key": dedup}),
-                        &[]
-                    )
-                    .unwrap()
-            );
-            assert!(module.rt.mark_install_sending(&attempt).unwrap().is_some());
-            assert!(
-                !module
-                    .rt
-                    .finish_install_send(&attempt, &Ok(request_id.to_owned()))
-                    .unwrap()
-            );
-            attempt
-        };
-        let answer_card = |attempt: &FilingAttempt, dedup: &str, request_id: &str, choice| {
-            let answer = basal_host::consent::InstallAnswer {
-                kind: InstallKind::Package,
-                elicitation_id: request_id.to_owned(),
-                dedup_key: Some(dedup.to_owned()),
-                subject: package.to_owned(),
-                version: attempt.card.version,
-                code_hash: code_hash_hex(&attempt.card.code_hash),
-                binding: json!({"package": package}),
-                attempt: attempt.attempt,
-                choice,
-                presence_verified: false,
-            };
-            assert!(
-                module
-                    .rt
-                    .answer_install_on(
-                        &basal_host::DecisionPath::Consent("mock-consent".into()),
-                        &answer
-                    )
-                    .unwrap()
-            );
-        };
-        let pending_attempt = file_card(
-            4,
-            "pending-example--hello-flow-4",
-            "mock-install:pending-4:1",
-        );
-        assert_eq!(pending_attempt.card.version, 4);
-        let declined_attempt = file_card(
-            5,
-            "declined-example--hello-flow-5",
-            "mock-install:declined-5:1",
-        );
-        answer_card(
-            &declined_attempt,
-            "declined-example--hello-flow-5",
-            "mock-install:declined-5:1",
-            basal_host::consent::InstallChoice::Declined,
-        );
-        let expired_attempt = file_card(
-            6,
-            "expired-example--hello-flow-6",
-            "mock-install:expired-6:1",
-        );
-        answer_card(
-            &expired_attempt,
-            "expired-example--hello-flow-6",
-            "mock-install:expired-6:1",
-            basal_host::consent::InstallChoice::Expired,
-        );
-        let read_explicit = |version| {
-            let expected = read(&Caller::Core, package, Some(version)).unwrap();
-            for caller in [
-                Caller::Operator,
-                Caller::Module {
-                    module_id: "cerebellum".into(),
-                },
-            ] {
-                assert_eq!(
-                    read(&caller, package, Some(version)).unwrap(),
-                    expected,
-                    "version {version} {caller:?}"
-                );
-            }
-            expected
-        };
-        let vectors = [
-            (
-                "request.json",
-                json!({"method":method,"params":{"flow_id":package}}),
-            ),
-            ("bound.json", bound),
-            ("held.json", held),
-            ("revoked.json", revoked),
-            ("unknown.json", unknown),
-            ("pending.json", read_explicit(4)),
-            ("declined.json", read_explicit(5)),
-            ("expired.json", read_explicit(6)),
-        ];
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/flow-install-status-v1");
-        let write = std::env::var_os("BASAL_WRITE_VECTORS").is_some();
-        let check_vector = |name, bytes: &str| {
-            if write {
-                std::fs::write(path.join(name), bytes).unwrap();
-            } else {
-                assert_eq!(
-                    std::fs::read_to_string(path.join(name)).unwrap(),
-                    bytes,
-                    "{name}"
-                );
-            }
-        };
-        let mut checksums = String::new();
-        for (name, value) in vectors {
-            use std::fmt::Write;
-            let bytes = format!("{value}\n");
-            writeln!(checksums, "{:x}  {name}", Sha256::digest(bytes.as_bytes())).unwrap();
-            check_vector(name, &bytes);
-        }
-        check_vector("SHA256SUMS", &checksums);
-        drop(module);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
+mod catalog_status_tests;
 
 #[cfg(test)]
 mod instance_read_projection_tests {
