@@ -62,9 +62,9 @@ pub struct OverviewChanges {
     /// Rings for the access publisher (`flow_scope_publisher.rs`): the tables
     /// that decide which access records exist and what is in them.
     ///
-    /// Two of those tables have no rowid, so SQLite's update hook is silent
-    /// for them and their writers call `mark`: `retired_agent_confirmations`,
-    /// and `flow_scope_sessions` for a target lease that starts or ends.
+    /// SQLite's update hook skips tables without a rowid. Writers of
+    /// `retired_agent_confirmations` and `flow_scope_sessions` mark the bell
+    /// directly. Temporary triggers cover `restored_customs`.
     /// The home refresh marks it when clearing a restore wait in `meta`,
     /// without ringing for unrelated metadata writes.
     ///
@@ -154,6 +154,36 @@ impl OverviewChanges {
                 dirty.store(true, Ordering::Relaxed);
             }
         }))
+    }
+
+    /// A saved script can lose or regain access retained for an earlier run
+    /// when its approval wait appears or disappears. The wait's other fields
+    /// track card attempts and do not affect access. Keep the triggers on the
+    /// writer connection so the database never depends on a Rust function.
+    pub(crate) fn watch_restored_customs(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<()> {
+        let scope = self.scope.dirty_flag();
+        let dirty = self.dirty.clone();
+        let approvals = self.approvals.clone();
+        conn.create_scalar_function(
+            "basal_wait_changed",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                approvals.fetch_add(1, Ordering::Relaxed);
+                scope.store(true, Ordering::Relaxed);
+                dirty.store(true, Ordering::Relaxed);
+                Ok(0)
+            },
+        )?;
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER restored_wait_started AFTER INSERT ON main.restored_customs
+             BEGIN SELECT basal_wait_changed(); END;
+             CREATE TEMP TRIGGER restored_wait_ended AFTER DELETE ON main.restored_customs
+             BEGIN SELECT basal_wait_changed(); END;",
+        )
     }
 
     // Called under the writer connection's mutex, before it can serve another

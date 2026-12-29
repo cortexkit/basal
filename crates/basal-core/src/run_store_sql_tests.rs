@@ -1492,9 +1492,7 @@ fn migration_66_preserves_populated_v65_persona_bindings_without_a_title() {
 
 #[test]
 fn migration_63_adds_a_nullable_codemode_target_to_populated_v62() {
-    use crate::codemode::store::{self, CallStart, NewRun};
-
-    let mut conn = crate::sqlite::open_in_memory().unwrap();
+    let conn = crate::sqlite::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     let at = MIGRATIONS.iter().position(|m| m.version == 63).unwrap();
     let (earlier, from_v63) = MIGRATIONS.split_at(at);
@@ -1503,28 +1501,17 @@ fn migration_63_adds_a_nullable_codemode_target_to_populated_v62() {
     for migration in earlier {
         conn.execute_batch(migration.statements).unwrap();
     }
-    let tx = conn.transaction().unwrap();
-    assert!(
-        store::insert_run(
-            &tx,
-            &NewRun {
-                run_id: "old-run",
-                agent_id: "agent",
-                program: "return 1",
-                catalog: "[]",
-                catalog_digest: &"0".repeat(64),
-                description: None,
-                limits: "{}",
-                scope: "{}",
-                deadline_ms: 10,
-                admitted_at: 1,
-            },
-            None
-        )
-        .unwrap()
-    );
-    assert!(store::insert_call(&tx, "old-run", 0, "echo", 5, CallStart::Intent { at: 2 }).unwrap());
-    tx.commit().unwrap();
+    // Populate v62 directly. Starting a program now marks the restored store
+    // as used, but the undo_use table did not exist in v62.
+    conn.execute_batch(
+        "INSERT INTO codemode_runs(run_id,agent_id,program,catalog,catalog_digest,
+             limits,scope,deadline_ms,status,admitted_at)
+         VALUES('old-run','agent','return 1','[]',printf('%064d',0),'{}','{}',10,'running',1);
+         INSERT INTO codemode_calls(run_id,position,tool,idempotency_key,input_bytes,
+             intent_at,entered_at,outcome)
+         VALUES('old-run',0,'echo','old-run:0',5,2,2,'pending');",
+    )
+    .unwrap();
 
     conn.execute_batch(migration.statements).unwrap();
     let row = conn

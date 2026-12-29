@@ -344,7 +344,7 @@ fn every_table_the_candidates_read_rings_or_is_left_out_on_purpose() {
         .cloned()
         .collect();
 
-    let marked = ["retired_agent_confirmations"];
+    let marked = ["retired_agent_confirmations", "restored_customs"];
     let delays_an_end_only = [
         "live_runs",
         "run_history",
@@ -382,6 +382,33 @@ fn every_table_the_candidates_read_rings_or_is_left_out_on_purpose() {
     for table in marked.iter().chain(&["flow_scope_sessions"]) {
         assert!(without_rowid(table), "{table} would ring by itself");
     }
+}
+
+#[test]
+fn a_restored_custom_wait_stops_access_retained_for_work() {
+    let (fixture, daemon, _) = three_kinds();
+    let rt = &fixture.rt;
+    assert!(matches!(
+        rt.admit_trigger("own", "manual", basal_proto::JsonText::null())
+            .unwrap(),
+        crate::Admission::Admitted { .. }
+    ));
+    let running = Running::start(rt, &daemon);
+    // The run alone retains the record until the saved script is marked
+    // as needing local approval.
+    let (_, sent) = running.sql("UPDATE flows SET approved_version=NULL WHERE flow_id='own'");
+    assert_eq!(ended(&sent), 0);
+    let (passes, sent) = running.sql(
+        "INSERT INTO restored_customs(flow_id,version,code_hash)
+         SELECT flow_id,version,code_hash FROM installs WHERE flow_id='own' AND version=1",
+    );
+    assert_eq!((passes, ended(&sent)), (1, 1));
+    let (passes, sent) = running.sql("UPDATE restored_customs SET revision=1 WHERE flow_id='own'");
+    assert_eq!(passes, 0);
+    assert!(sent.is_empty());
+    let (passes, sent) = running.sql("DELETE FROM restored_customs WHERE flow_id='own'");
+    assert_eq!(passes, 1);
+    assert_eq!(published(&sent), ["own"]);
 }
 
 #[test]

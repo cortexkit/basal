@@ -352,7 +352,13 @@ impl Store {
                 outcome.migrated.recorded, outcome.migrated.chain_max
             )));
         }
-        let (id, restore) = store.write(|tx| load_identity(tx, serving))?;
+        let (id, restore) = store.write(|tx| {
+            // Attaching triggers first would hide the incompatible-layout
+            // error when an older store lacks restored_customs.
+            crate::schema::check_restored_customs_layout(tx)?;
+            store.overview_changes.watch_restored_customs(tx)?;
+            load_identity(tx, serving)
+        })?;
         store.store_id = id;
         *store.restore.get_mut().unwrap() = restore;
         Ok(store)
@@ -693,7 +699,6 @@ impl Store {
 }
 
 fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, CachedRestore)> {
-    crate::schema::check_restored_customs_layout(tx)?;
     let binding = restore_at_rest::load_binding(tx);
     let existing: Option<String> = tx
         .query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| {
