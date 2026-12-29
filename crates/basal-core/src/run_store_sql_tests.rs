@@ -340,8 +340,10 @@ fn restored_programs_migration_79_preserves_a_populated_v78_store() {
          INSERT INTO codemode_late_acks(custodian,through_seq) VALUES ('agent',50);",
     )
     .unwrap();
+    seed_migration_catalog_install(&conn).unwrap();
     let mut before = store_contents(&conn);
     before.remove("sqlite_schema");
+    expect_checked_catalog_installs(&mut before);
     conn.execute_batch(from_v79[0].statements).unwrap();
     let mut after = store_contents(&conn);
     after.remove("sqlite_schema");
@@ -375,6 +377,78 @@ fn restored_programs_migration_79_preserves_a_populated_v78_store() {
             .unwrap(),
             ("TEXT".into(), 1, 1)
         );
+    }
+}
+
+#[test]
+fn catalog_local_check_migration_79_on_a_new_store() {
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "catalog-local-check");
+    let path = dir.join("store.db");
+    drop(Store::open(&path, Durability::throwaway()).unwrap());
+    let conn = crate::sqlite::open(&path).unwrap();
+    assert_eq!(schema_number(&conn), 79);
+    conn.execute_batch(
+        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed,revoked_at)
+         VALUES ('archive',1,'item','fixture',zeroblob(32),'return 1;','{}',0,'[]',1,0,NULL),
+                ('quiet',1,'item','fixture',zeroblob(32),'return 1;','{}',0,'[]',1,1,NULL),
+                ('revoked',1,'item','fixture',zeroblob(32),'return 1;','{}',0,'[]',1,0,15),
+                ('watch',1,'item','fixture',zeroblob(32),'return 1;','{}',0,'[]',1,0,NULL),
+                ('watch',2,'item','fixture',zeroblob(32),'return 2;','{}',0,'[]',2,1,NULL);
+         UPDATE catalog_installs SET awaiting_local_check=1
+         WHERE package='archive' OR (package='watch' AND version=2);",
+    )
+    .unwrap();
+
+    let checked = conn
+        .prepare("SELECT package,version,awaiting_local_check FROM checked_catalog_installs ORDER BY package,version")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        checked,
+        [
+            ("quiet".into(), 1, 0),
+            ("revoked".into(), 1, 0),
+            ("watch".into(), 1, 0)
+        ]
+    );
+
+    for (flag, constraint) in [
+        (None, rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL),
+        (Some(-1), rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+        (Some(2), rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+    ] {
+        assert!(matches!(
+            conn.execute("UPDATE catalog_installs SET awaiting_local_check=?1 WHERE package='quiet'", [flag]),
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.extended_code == constraint
+        ));
+    }
+
+    let plan: String = conn
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT package FROM catalog_installs
+             WHERE installed=1 AND awaiting_local_check=1 AND revoked_at IS NULL",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("catalog_installs_waiting"), "{plan}");
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn seed_migration_catalog_install(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+         VALUES ('watch',1,'item','fixture',zeroblob(32),'return 1;','{}',0,'[]',1,1);",
+    )
+}
+
+fn expect_checked_catalog_installs(snapshot: &mut StoreContents) {
+    for row in snapshot.get_mut("catalog_installs").unwrap() {
+        row.push(rusqlite::types::Value::Integer(0));
     }
 }
 
@@ -428,7 +502,8 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
              VALUES ('watch_copy',1,'flow_instance_created','{\"expires_at\":900000}',15);
              INSERT INTO flow_tool_calls(carrier,call_key,agent,result,saved_at)
              VALUES ('broca','answered','agent','{\"Ok\":{}}',15);",
-        )
+        )?;
+        seed_migration_catalog_install(conn)
     })
     .unwrap();
     let observer = crate::sqlite::open(&path).unwrap();
@@ -464,9 +539,25 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
     let rows = schema.len();
     schema.retain(|row| {
         !matches!(&row[1], rusqlite::types::Value::Text(name)
-            if name == "restored_programs" || name == "local_install_ids")
+            if matches!(name.as_str(), "restored_programs" | "local_install_ids" |
+                "checked_catalog_installs" | "catalog_installs_waiting"))
     });
-    assert_eq!(schema.len() + 2, rows);
+    assert_eq!(schema.len() + 4, rows);
+    expect_checked_catalog_installs(&mut before);
+    let catalog_schema = before
+        .get_mut("sqlite_schema")
+        .unwrap()
+        .iter_mut()
+        .find(|row| matches!(&row[1], rusqlite::types::Value::Text(name) if name == "catalog_installs"))
+        .unwrap();
+    let rusqlite::types::Value::Text(sql) = &mut catalog_schema[4] else {
+        panic!("missing catalog_installs schema SQL");
+    };
+    *sql = sql.replacen(
+        "archive_sha256 TEXT",
+        "archive_sha256 TEXT, awaiting_local_check INTEGER NOT NULL DEFAULT 0 CHECK (awaiting_local_check IN (0,1))",
+        1,
+    );
     assert_eq!(after, before);
     drop(store);
     drop(observer);
