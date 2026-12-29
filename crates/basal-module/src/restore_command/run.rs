@@ -133,7 +133,7 @@ pub(super) async fn current_step(call: &Call) -> Result<CheckedStep, RestoreErro
 #[must_use]
 pub struct LockedStep {
     step: CheckedStep,
-    _lock: RestoreLock,
+    lock: RestoreLock,
 }
 
 impl LockedStep {
@@ -148,19 +148,26 @@ impl LockedStep {
         // The first reply tells us where to lock. It may no longer be the
         // current step by the time we own that folder.
         let step = read(call).await?;
-        let guard = RestoreLock::acquire(step.data_folder()).map_err(|error| {
+        let lock = RestoreLock::acquire(step.data_folder()).map_err(|error| {
             RestoreError::new(if error.kind() == ErrorKind::WouldBlock {
                 RestoreErrorKind::InUse
             } else {
                 RestoreErrorKind::LockUnavailable
             })
         })?;
+        if step.phase() != Phase::Undo {
+            super::require_no_undo_handoff(&lock)?;
+        }
         step.require_same(&read(call).await?)?;
-        Ok(Self { step, _lock: guard })
+        Ok(Self { step, lock })
     }
 
     pub fn checked_step(&self) -> &CheckedStep {
         &self.step
+    }
+
+    pub(super) fn restore_lock(&self) -> &RestoreLock {
+        &self.lock
     }
 
     /// Ask again immediately before placement. Preparing a large store can

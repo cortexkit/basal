@@ -5,19 +5,20 @@ use std::io::ErrorKind;
 use basal_core::{Durability, Store};
 use cortexkit_restore::run::Phase;
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::restore_command::handoff::STORE_FILE;
 use crate::restore_command::run::check_step;
 use crate::restore_command::test_support::{
-    HandoffFixture, RUN_ID, RunFixture, converted_store_pair, seed_pending_revocation, sign_plan,
-    snapshot,
+    HandoffFixture, RUN_ID, RunFixture, converted_store_pair, private_tempdir,
+    seed_pending_revocation, sign_plan, snapshot,
 };
 use crate::restore_lock::RestoreLock;
 
 const NOW: i64 = 123;
 const PRIVATE_FLOW: &str = "Private flow identity / not for display";
+const PRIVATE_UNDO_RECORD: &[u8] = b"private unfinished exchange contents";
 
 async fn lock(run: &RunFixture) -> LockedStep {
     LockedStep::acquire_with(&run.call, async |call| check_step(call, run.reply.clone()))
@@ -53,6 +54,167 @@ fn assert_private(answer: &Answer, root: &Path) {
     ] {
         assert!(!output.contains(private));
     }
+}
+
+fn assert_undo_pending(answer: &Answer, root: &Path) {
+    assert_eq!(answer.result, AnswerResult::Refused);
+    let mut output = Vec::new();
+    assert_eq!(answer.write_to(&mut output).unwrap(), 1);
+    let wire: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(wire["code"], "restore_undo_pending");
+    assert_eq!(
+        wire["sentence"],
+        "An earlier Undo must finish before another restore can start."
+    );
+    assert_eq!(
+        wire["causes"],
+        json!([{"code":"restore_undo_pending","group":"wait"}])
+    );
+    for field in ["values", "undo", "path", "started"] {
+        assert!(wire.get(field).is_none(), "unexpected {field}");
+    }
+    assert!(
+        !String::from_utf8(output)
+            .unwrap()
+            .contains(std::str::from_utf8(PRIVATE_UNDO_RECORD).unwrap())
+    );
+    assert_private(answer, root);
+}
+
+async fn run_command(call: &Call, run: &RunFixture) -> Answer {
+    check_or_place_with(
+        call,
+        || run.data.join(STORE_FILE),
+        async |call| check_step(call, run.reply.clone()),
+    )
+    .await
+}
+
+async fn assert_blocked_by_undo_names(call: &Call, run: &RunFixture) {
+    let lock = RestoreLock::acquire(&run.data).unwrap();
+    let pending = lock.pending_path().unwrap();
+    let ready = lock.ready_path().unwrap();
+    drop(lock);
+    for path in [&pending, &ready] {
+        fs::write(path, PRIVATE_UNDO_RECORD).unwrap();
+        let before = snapshot(run.root.path());
+        assert_undo_pending(&run_command(call, run).await, run.root.path());
+        assert_eq!(snapshot(run.root.path()), before);
+        fs::remove_file(path).unwrap();
+    }
+
+    fs::write(&ready, PRIVATE_UNDO_RECORD).unwrap();
+    let before = snapshot(run.root.path());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(&ready, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_undo_pending(&run_command(call, run).await, run.root.path());
+        assert_eq!(
+            fs::metadata(&ready).unwrap().permissions().mode() & 0o777,
+            0
+        );
+        fs::set_permissions(&ready, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let unreadable = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&ready)
+            .unwrap();
+        assert!(fs::read(&ready).is_err());
+        assert_undo_pending(&run_command(call, run).await, run.root.path());
+        drop(unreadable);
+    }
+    assert_eq!(snapshot(run.root.path()), before);
+}
+
+#[tokio::test]
+async fn pre_plan_here_refuses_pending_ready_and_unreadable_undo() {
+    let run = RunFixture::new(Phase::Here);
+    let call = Call::parse(["--here", "--json"]).unwrap();
+    assert_eq!(run_command(&call, &run).await.result, AnswerResult::Nothing);
+    assert_blocked_by_undo_names(&call, &run).await;
+}
+
+#[tokio::test]
+async fn service_here_refuses_pending_ready_and_unreadable_undo() {
+    let run = RunFixture::new(Phase::Here);
+    assert_eq!(
+        run_command(&run.call, &run).await.result,
+        AnswerResult::Nothing
+    );
+    assert_blocked_by_undo_names(&run.call, &run).await;
+}
+
+#[tokio::test]
+async fn check_refuses_pending_ready_and_unreadable_undo_before_reading_the_copy() {
+    let fixture = HandoffFixture::new(Phase::Check);
+    fs::remove_dir_all(&fixture.store_folder).unwrap();
+    let run = &fixture.run;
+    assert_blocked_by_undo_names(&run.call, run).await;
+}
+
+#[tokio::test]
+async fn place_refuses_pending_ready_and_unreadable_undo_without_creating_a_stage() {
+    let (store, lease) = converted_store_pair(|_| {});
+    let fixture = HandoffFixture::with_files(Phase::Place, false, None, &store, &lease);
+    let run = &fixture.run;
+    seed_wal(&run.data);
+    subc_os::create_private_directory_exclusive(&run.undo).unwrap();
+    assert_blocked_by_undo_names(&run.call, run).await;
+    assert!(fs::read_dir(&run.undo).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn undo_pending_precedes_a_changed_service_step_but_not_lock_contention() {
+    let run = RunFixture::new(Phase::Here);
+    let lock = RestoreLock::acquire(&run.data).unwrap();
+    fs::write(lock.pending_path().unwrap(), PRIVATE_UNDO_RECORD).unwrap();
+    let pre_plan = Call::parse(["--here", "--json"]).unwrap();
+    for call in [&pre_plan, &run.call] {
+        assert_eq!(run_command(call, &run).await.code, codes::IN_USE);
+    }
+    drop(lock);
+
+    let mut changed = run.reply.clone();
+    changed["plan"]["extra_private_step_data"] = json!("different");
+    sign_plan(&mut changed);
+    let reads = Cell::new(0);
+    let answer = check_or_place_with(
+        &run.call,
+        || run.data.join(STORE_FILE),
+        async |call| {
+            reads.set(reads.get() + 1);
+            let reply = if reads.get() == 1 {
+                &run.reply
+            } else {
+                &changed
+            };
+            check_step(call, reply.clone())
+        },
+    )
+    .await;
+    assert_undo_pending(&answer, run.root.path());
+    assert_eq!(reads.get(), 1, "the interlock must precede the second read");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_error_probing_undo_names_refuses_under_the_lock() {
+    let root = private_tempdir();
+    let parent = root.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let lock = RestoreLock::acquire(&parent.join("data")).unwrap();
+    fs::rename(&parent, root.path().join("moved")).unwrap();
+    fs::write(&parent, b"not a directory").unwrap();
+    let error = crate::restore_command::require_no_undo_handoff(&lock).unwrap_err();
+    assert_eq!(error.kind(), RestoreErrorKind::UndoPending);
+    assert_undo_pending(&refusal(error), root.path());
 }
 
 fn seed_wal(data: &Path) {

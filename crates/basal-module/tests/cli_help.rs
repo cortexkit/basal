@@ -130,6 +130,29 @@ fn causes_prints_exact_bytes_offline_without_creating_state() {
     let list = cortexkit_causes::CauseList::parse(&out.stdout).expect("valid cause list");
     assert_eq!(list.owner, "basal");
     assert!(!list.causes.is_empty());
+    list.allows(&cortexkit_causes::Cause::new(
+        "restore_undo_pending",
+        "wait",
+    ))
+    .unwrap();
+    let wire: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = wire["causes"].as_array().unwrap();
+    for pair in rows.windows(2) {
+        assert!(pair[0]["code"].as_str().unwrap() < pair[1]["code"].as_str().unwrap());
+    }
+    let index = rows
+        .iter()
+        .position(|row| row["code"] == "restore_time_ended")
+        .unwrap();
+    assert_eq!(
+        rows[index + 1],
+        serde_json::json!({
+            "code": "restore_undo_pending",
+            "group": "wait",
+            "about": "An earlier Undo must finish before another restore can start.",
+            "values": []
+        })
+    );
     assert!(out.stdout.ends_with(b"\n"), "cause list must end with LF");
     assert!(
         fs::read_dir(root)
