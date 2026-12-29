@@ -201,6 +201,53 @@ async fn undo_recognizes_every_legal_row_and_place_refuses_all_nonempty_rows() {
 }
 
 #[tokio::test]
+async fn undo_refuses_an_unreadable_outgoing_store_before_the_first_move() {
+    for original_present in [false, true] {
+        let mut fixture = fixture();
+        let run = &mut fixture.run;
+        if original_present {
+            seed_local(run);
+            allow_local_loss(run);
+        }
+        let held = lock(run).await;
+        let staged = stage(run, &held);
+        run_place(run, &held, &staged, &inventory(run))
+            .await
+            .unwrap();
+        drop(held);
+
+        let store = run.data.join(STORE_FILE);
+        let valid = fs::read(&store).unwrap();
+        for bytes in [Some(b"not a SQLite database".as_slice()), None] {
+            if let Some(bytes) = bytes {
+                fs::write(&store, bytes).unwrap();
+            } else {
+                fs::remove_file(&store).unwrap();
+            }
+            let before = trees(run, &staged);
+            assert_refusal(
+                run_undo(run).await.unwrap_err(),
+                RestoreErrorKind::HereUnreadable,
+            );
+            assert_eq!(trees(run, &staged), before);
+        }
+        fs::write(&store, valid).unwrap();
+        change_installed_store(
+            run,
+            "ALTER TABLE flow_tool_calls RENAME TO missing_receipts",
+        );
+        let before = trees(run, &staged);
+        assert_refusal(
+            run_undo(run).await.unwrap_err(),
+            RestoreErrorKind::HereUnreadable,
+        );
+        assert_eq!(trees(run, &staged), before);
+        fs::remove_file(run.data.join("store.db-wal")).unwrap();
+        assert_eq!(run_undo(run).await.unwrap(), UndoOutcome::Undone);
+    }
+}
+
+#[tokio::test]
 async fn undo_takes_back_an_entire_modified_install_without_the_backup() {
     for original_present in [false, true] {
         let mut fixture = fixture();
@@ -218,12 +265,7 @@ async fn undo_takes_back_an_entire_modified_install_without_the_backup() {
         drop(held);
 
         fs::remove_dir_all(&run.handoff).unwrap();
-        fs::write(
-            run.data.join(STORE_FILE),
-            b"new application data, not a SQLite database",
-        )
-        .unwrap();
-        fs::write(run.data.join("store.db-wal"), b"new app sidecar").unwrap();
+        change_installed_store(run, "INSERT INTO meta VALUES('test.after_place','1')");
         fs::create_dir(run.data.join("private programs")).unwrap();
         fs::write(run.data.join("private programs/new"), b"new program data").unwrap();
         fs::write(run.data.join("unrelated"), PRIVATE_NOTE).unwrap();
@@ -342,7 +384,7 @@ async fn undo_rechecks_before_receipts_or_moves_and_reports_unreadable_undo() {
     write_json(&run.undo.join(INTENT), &intent_value(&run, true, None));
     fs::rename(&run.data, run.undo.join(ORIGINAL)).unwrap();
     fs::create_dir(&run.data).unwrap();
-    fs::write(run.data.join("replacement"), b"private replacement").unwrap();
+    drop(Store::open(run.data.join(STORE_FILE), Durability::default()).unwrap());
     marker(&run, INSTALLED, None);
     let (call, reply) = undo_reply(&run);
     let held = hold_undo(&call, &reply).await;

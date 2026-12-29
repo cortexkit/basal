@@ -17,7 +17,8 @@ pub enum UndoOutcome {
 }
 
 /// Takes back a placement using only the locked Undo step and its disk records.
-/// The original and the replacement are moved whole, never opened as databases.
+/// Move both directories whole. Only an installed replacement could have
+/// admitted work, so only that outgoing database needs a read before the move.
 pub async fn undo(locked: &LockedStep, call: &Call) -> Result<UndoOutcome, RestoreError> {
     undo_with(locked, call, &current_step).await
 }
@@ -92,6 +93,9 @@ pub(super) async fn undo_observed(
         // Without installed, only the exact, still-stopped replacement may
         // be taken back. A completed install may have gained new data.
         intent.check_pair(data).map_err(layout_error)?;
+    }
+    if progress.take && receipt.origin == Origin::Installed {
+        locked.check_undo_store()?;
     }
 
     let done = Undone {

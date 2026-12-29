@@ -151,6 +151,45 @@ fn here_before_plan_with(
 }
 
 impl LockedStep {
+    /// An installed replacement may already have sent commands. Check its
+    /// committed state, including the WAL, before giving up its directory.
+    /// Unlike Place, Undo must not wait for the vault to come back online.
+    pub(super) fn check_undo_store(&self) -> Result<(), RestoreError> {
+        let step = self.checked_step();
+        if step.phase() != Phase::Undo {
+            return Err(RestoreError::new(RestoreErrorKind::RunUnknown));
+        }
+        let data = step.data_folder();
+        let scratch = InventoryScratch::create(
+            data,
+            [step.handoff_folder(), step.undo_folder()]
+                .into_iter()
+                .flatten(),
+        )?;
+        read_checked_local_store(
+            data,
+            step.handoff_folder(),
+            step.undo_folder(),
+            scratch.path(),
+            |_| Ok(()),
+            |conn| {
+                // A structurally intact database may still be missing a table
+                // that records a request or a pending removal.
+                let intact: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+                let tables: i64 = conn.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='table' AND rootpage>0
+                     AND name IN ('flow_tool_calls','codemode_runs','codemode_tool_calls','outbox')",
+                    [], |r| r.get(0),
+                )?;
+                if intact != "ok" || tables != 4 {
+                    return Err(Error::InvalidQuery.into());
+                }
+                Ok(())
+            },
+        )?
+        .ok_or_else(unreadable)
+    }
+
     /// Counts all current local automations for Here, Check or Place without
     /// writing to the destination. Only opaque IDs, not names, are returned.
     ///

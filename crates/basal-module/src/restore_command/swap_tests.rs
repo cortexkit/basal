@@ -68,6 +68,19 @@ fn allow_local_loss(run: &mut RunFixture) {
     sign_plan(&mut run.reply);
 }
 
+fn change_installed_store(run: &RunFixture, sql: &str) {
+    // Keep the writer open on a separate copy while taking the snapshot.
+    // Undo must read the commit in the WAL without changing either file.
+    let path = run.root.path().join("replacement-producer.db");
+    fs::copy(run.data.join(STORE_FILE), &path).unwrap();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    writer.execute_batch(sql).unwrap();
+    fs::copy(&path, run.data.join(STORE_FILE)).unwrap();
+    assert!(fs::copy(path.with_extension("db-wal"), run.data.join("store.db-wal")).unwrap() > 0);
+    writer.close().unwrap();
+}
+
 async fn lock(run: &RunFixture) -> LockedStep {
     LockedStep::acquire_with(&run.call, async |call| check_step(call, run.reply.clone()))
         .await
