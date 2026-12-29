@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, params};
 
 use super::{
-    binding::{Binding, InitializationState},
+    binding::{Binding, LocalInitialization},
     positions,
     stopped::RESTORE_HOLD,
 };
@@ -12,8 +12,8 @@ use crate::{CoreError, Result};
 pub(crate) fn validate_serving(conn: &Connection, binding: &Binding) -> Result<()> {
     let summary = &binding.summary;
     if matches!(
-        binding.initialization.state,
-        InitializationState::NotInitialized
+        binding.initialization,
+        LocalInitialization::NotInitialized { .. }
     ) {
         // After initialization these tables can contain legitimate local work.
         // The binding alone still checks the integrity of the saved exclusions.

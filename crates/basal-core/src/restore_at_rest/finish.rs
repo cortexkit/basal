@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     ReleaseChoice,
-    binding::{self, Evidence, InitializationState},
+    binding::{self, Evidence, LocalInitialization},
     catalog::Marker,
     customs, detach, event_floor, home_wait, moved,
     programs::{ProgramExclusions, ReleaseResult},
@@ -75,7 +75,7 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
             Evidence::Held(binding) if binding.summary.run_id == run => binding,
             _ => return Ok(FinishOutcome::Changed),
         };
-        let InitializationState::Initialized { store_id } = &binding.initialization.state else {
+        let LocalInitialization::Initialized { store_id, .. } = &binding.initialization else {
             return Err(CoreError::Invalid(
                 "finishing a restore requires an initialized hold".into(),
             ));

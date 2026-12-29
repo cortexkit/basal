@@ -1,7 +1,7 @@
 use super::{
-    Inputs, MARKER_KEY, Store,
+    Inputs, MARKER_KEY, PlacementIdentity, Store,
     interrupted::tests::{Fixture, dump_entire_store, new_program, rich_fixture},
-    prepare,
+    prepare, staged_placement_identity,
 };
 use crate::{CoreError, Durability, codemode::store::insert_run};
 use rusqlite::params;
@@ -45,6 +45,16 @@ fn text(store: &Store, key: &str) -> String {
 
 fn record(store: &Store) -> Value {
     serde_json::from_str(&text(store, RECORD_KEY)).unwrap()
+}
+
+pub(super) fn placement_identity(
+    store: &Store,
+    inputs: Inputs<'_>,
+) -> crate::Result<Option<PlacementIdentity>> {
+    store.read(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        staged_placement_identity(&tx, inputs.run_id, inputs.restored_at_ms)
+    })
 }
 
 fn assert_refusal_without_writes(store: &Store, inputs: Inputs<'_>, message: &str) -> CoreError {
@@ -96,10 +106,135 @@ fn initialized_identity_must_match_the_persisted_id() {
     prepare(f.store(), R1).unwrap();
     exec(
         f.store(),
-        "UPDATE meta SET value=json_set(value,'$.state','initialized','$.store_id','stale-id') WHERE key='restore.local_initialization'",
+        "UPDATE meta SET value=json_set(json_remove(value,'$.placement_id'),
+           '$.state','initialized','$.store_id','stale-id') WHERE key='restore.local_initialization'",
     );
     assert_refusal_without_writes(f.store(), R1, "does not match the stored store_id");
     assert_refusal_without_writes(f.store(), R2, "does not match the stored store_id");
+}
+
+#[test]
+fn staged_identity_is_scoped_and_retry_keeps_it() {
+    let f = Fixture::new("placement-identity-retry");
+    let store = f.store();
+    assert_eq!(placement_identity(store, R1).unwrap(), None);
+    assert!(matches!(
+        store.read(|conn| staged_placement_identity(conn, R1.run_id, R1.restored_at_ms)),
+        Err(CoreError::Invalid(_))
+    ));
+    let summary = prepare(store, R1).unwrap();
+    let identity = placement_identity(store, R1).unwrap().unwrap();
+    let original = record(store);
+    let id = original["placement_id"].as_str().unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|b| b"0123456789abcdef".contains(&b)));
+    assert!(!format!("{identity:?}").contains(id));
+    assert_eq!(placement_identity(store, R2).unwrap(), None);
+    assert_eq!(
+        placement_identity(
+            store,
+            Inputs {
+                restored_at_ms: R1.restored_at_ms + 1,
+                ..R1
+            }
+        )
+        .unwrap(),
+        None
+    );
+    let writes = store.write_transactions_for_test();
+    assert_eq!(prepare(store, R1).unwrap(), summary);
+    assert_eq!(store.write_transactions_for_test(), writes);
+    assert!(record(store) == original);
+    assert_eq!(placement_identity(store, R1).unwrap(), Some(identity));
+}
+
+#[test]
+fn legacy_prepared_marker_is_readable_without_staged_identity() {
+    let mut f = Fixture::new("placement-identity-legacy");
+    let summary = prepare(f.store(), R1).unwrap();
+    exec(
+        f.store(),
+        "UPDATE meta SET value=json_remove(value,'$.placement_id') WHERE key='restore.local_initialization'",
+    );
+    let original = record(f.store());
+    drop(f.take_reopened());
+    let path = f.root().join("core.db");
+    let inspected = Store::open(&path, Durability::throwaway()).unwrap();
+    assert_eq!(prepare(&inspected, R1).unwrap(), summary);
+    assert_eq!(record(&inspected), original);
+    assert_eq!(placement_identity(&inspected, R1).unwrap(), None);
+    let old_store_id = inspected.store_id().to_owned();
+    drop(inspected);
+    let first = Store::open_serving(path, Durability::throwaway()).unwrap();
+    assert_ne!(first.store_id(), old_store_id);
+    assert_eq!(placement_identity(&first, R1).unwrap(), None);
+}
+
+#[test]
+fn staged_identity_rejects_malformed_and_ambiguous_evidence() {
+    let f = Fixture::new("placement-identity-damaged");
+    let store = f.store();
+    prepare(store, R1).unwrap();
+    let saved = record(store);
+    let private = "private-malformed-placement-identity";
+    let mut damaged = Vec::new();
+    for bad in [
+        Value::Null,
+        json!(123),
+        json!(private),
+        json!("A".repeat(32)),
+        json!("0".repeat(31)),
+    ] {
+        let mut changed = saved.clone();
+        changed["placement_id"] = bad;
+        damaged.push(changed.to_string());
+    }
+    let mut changed = saved.clone();
+    changed["store_id"] = json!(store.store_id());
+    damaged.push(changed.to_string());
+    changed["state"] = json!("initialized");
+    damaged.push(changed.to_string());
+    damaged.push(format!(
+        "{{\"placement_id\":{},{}",
+        saved["placement_id"],
+        &saved.to_string()[1..]
+    ));
+    let mut changed = saved;
+    changed["marker_digest"] = json!("broken-marker-digest");
+    damaged.push(changed.to_string());
+    for text in damaged {
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE meta SET value=?1 WHERE key=?2",
+                    params![text, RECORD_KEY],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = placement_identity(store, R1).unwrap_err();
+        assert!(matches!(err, CoreError::Corrupt(_)));
+        assert!(!format!("{err:?}").contains(private));
+        assert!(!err.to_string().contains(private));
+    }
+}
+
+#[test]
+fn staged_identity_refuses_duplicate_initialization_rows() {
+    let f = Fixture::new("placement-identity-duplicate-row");
+    prepare(f.store(), R1).unwrap();
+    let conn = rusqlite::Connection::open(f.root().join("core.db")).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    tx.execute_batch(
+        "ALTER TABLE meta RENAME TO original_meta;
+         CREATE TABLE meta AS SELECT * FROM original_meta;
+         INSERT INTO meta SELECT * FROM original_meta WHERE key='restore.local_initialization';",
+    )
+    .unwrap();
+    assert!(matches!(
+        staged_placement_identity(&tx, R1.run_id, R1.restored_at_ms),
+        Err(CoreError::Corrupt(reason)) if reason == "duplicate restore.local_initialization"
+    ));
 }
 
 #[test]
@@ -123,12 +258,20 @@ fn offline_repeat_does_not_absorb_local_program_and_new_restore_keeps_exclusions
         first.restored_programs_digest,
         blake3::hash(framed).to_hex().to_string()
     );
+    let first_id = placement_identity(f.store(), R1).unwrap().unwrap();
+    let expected = json!({
+        "run_id": "r1", "state": "not_initialized",
+        "marker_digest": blake3::hash(text(f.store(), MARKER_KEY).as_bytes()).to_hex().to_string(),
+        "placement_id": first_id.as_str_for_test(),
+    });
+    assert!(
+        record(f.store()) == expected,
+        "first initialization record did not match"
+    );
+    assert_eq!(prepare(f.store(), R1).unwrap(), first);
     assert_eq!(
-        record(f.store()),
-        json!({
-            "run_id": "r1", "state": "not_initialized",
-            "marker_digest": blake3::hash(text(f.store(), MARKER_KEY).as_bytes()).to_hex().to_string(),
-        })
+        placement_identity(f.store(), R1).unwrap().as_ref(),
+        Some(&first_id)
     );
 
     drop(f.take_reopened());
@@ -149,17 +292,22 @@ fn offline_repeat_does_not_absorb_local_program_and_new_restore_keeps_exclusions
     assert_eq!(f.store().write_transactions_for_test(), writes);
     assert_eq!(dump_entire_store(f.store()), before);
     assert_eq!(exclusions(f.store()), ["call", "run", "scope"]);
+    assert_eq!(placement_identity(f.store(), R1).unwrap(), None);
 
     let second = prepare(f.store(), R2).unwrap();
     assert_eq!(exclusions(f.store()), ["call", "local", "run", "scope"]);
     assert_eq!(second.restored_programs_count, 4);
     assert!(second.replacement_checks_pending);
-    assert_eq!(
-        record(f.store()),
-        json!({
-            "run_id": "r2", "state": "not_initialized",
-            "marker_digest": blake3::hash(text(f.store(), MARKER_KEY).as_bytes()).to_hex().to_string(),
-        })
+    let second_id = placement_identity(f.store(), R2).unwrap().unwrap();
+    assert_ne!(first_id, second_id);
+    let expected = json!({
+        "run_id": "r2", "state": "not_initialized",
+        "marker_digest": blake3::hash(text(f.store(), MARKER_KEY).as_bytes()).to_hex().to_string(),
+        "placement_id": second_id.as_str_for_test(),
+    });
+    assert!(
+        record(f.store()) == expected,
+        "second initialization record did not match"
     );
 }
 

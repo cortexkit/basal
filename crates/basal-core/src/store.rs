@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use crate::error::{CoreError, Result};
 use crate::restore_at_rest::{
     self,
-    binding::{Evidence, InitializationState},
+    binding::{Evidence, LocalInitialization},
 };
 use crate::schema::{CHAIN, FRESH_BOOTSTRAP, INSTANCE_ID_BACKFILL, MIGRATIONS, NAMESPACE};
 
@@ -728,9 +728,11 @@ fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, CachedR
                 restore_at_rest::validate_serving(tx, &binding)?;
                 require_no_run_log(tx)?;
                 if matches!(
-                    binding.initialization.state,
-                    InitializationState::NotInitialized
+                    binding.initialization,
+                    LocalInitialization::NotInitialized { .. }
                 ) {
+                    // Replacing the prepared record consumes its placement identity
+                    // in the same transaction that gives the serving copy its new ID.
                     id = save_fresh_store_id(tx, Some(&id))?;
                     binding.initialize(tx, &id)?;
                 }

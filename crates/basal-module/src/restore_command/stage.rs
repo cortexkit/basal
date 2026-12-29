@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use basal_core::restore_at_rest::{self, Counts, Inputs, Summary};
+use basal_core::restore_at_rest::{self, Counts, Inputs, PlacementIdentity, Summary};
 use basal_core::{Durability, Store, run_cutover, schema};
 use cortexkit_restore::run::Phase;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
@@ -27,6 +27,7 @@ pub struct StagedRestore {
     store_sha256: String,
     writer_lease_sha256: String,
     summary: Summary,
+    placement_identity: PlacementIdentity,
 }
 
 impl StagedRestore {
@@ -56,6 +57,11 @@ impl StagedRestore {
 
     pub fn counts(&self) -> &Counts {
         &self.summary.counts
+    }
+
+    /// Proof read from the prepared copy, not a check of the pair at its paths now.
+    pub fn placement_identity(&self) -> &PlacementIdentity {
+        &self.placement_identity
     }
 
     pub(super) fn summary(&self) -> &Summary {
@@ -139,6 +145,16 @@ fn stage_inner(
         },
     )
     .map_err(|_| stage_failed())?;
+    let placement_identity = store
+        .read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let identity =
+                restore_at_rest::staged_placement_identity(&tx, step.run_id(), restored_at_ms)?;
+            tx.commit()?;
+            Ok(identity)
+        })
+        .map_err(|_| stage_failed())?
+        .ok_or_else(stage_failed)?;
     observe(StageStep::Prepared)?;
     drop(store);
     observe(StageStep::StoreDropped)?;
@@ -148,9 +164,7 @@ fn stage_inner(
     check_staged_pair(scratch).map_err(|error| write_error(error, None))?;
     sync_staged_pair(scratch, [&store_path, &writer_lease_path])?;
     observe(StageStep::BeforeFinalRead)?;
-    if read_summary(&store_path)? != summary {
-        return Err(stage_failed());
-    }
+    check_prepared(&store_path, &summary, &placement_identity)?;
     let store_sha256 = hash_file(&store_path).map_err(|_| stage_failed())?;
     let writer_lease_sha256 = hash_file(&writer_lease_path).map_err(|_| stage_failed())?;
     Ok(StagedRestore {
@@ -161,6 +175,7 @@ fn stage_inner(
         store_sha256,
         writer_lease_sha256,
         summary,
+        placement_identity,
     })
 }
 
@@ -449,18 +464,32 @@ fn sync_staged_pair(scratch: &Path, paths: [&Path; 2]) -> Result<(), RestoreErro
     Ok(())
 }
 
-fn read_summary(path: &Path) -> Result<Summary, RestoreError> {
+fn check_prepared(
+    path: &Path,
+    summary: &Summary,
+    placement_identity: &PlacementIdentity,
+) -> Result<(), RestoreError> {
     let conn = open_immutable(path).map_err(|_| stage_failed())?;
-    let saved: String = conn
+    let tx = conn.unchecked_transaction().map_err(|_| stage_failed())?;
+    let saved: String = tx
         .query_row(
             "SELECT value FROM meta WHERE key='restore.at_rest'",
             [],
             |row| row.get(0),
         )
         .map_err(|_| stage_failed())?;
-    let summary = serde_json::from_str(&saved).map_err(|_| stage_failed())?;
-    close_checked(conn)?;
-    Ok(summary)
+    let saved: Summary = serde_json::from_str(&saved).map_err(|_| stage_failed())?;
+    if &saved != summary {
+        return Err(stage_failed());
+    }
+    let identity =
+        restore_at_rest::staged_placement_identity(&tx, &summary.run_id, summary.restored_at_ms)
+            .map_err(|_| stage_failed())?;
+    if identity.as_ref() != Some(placement_identity) {
+        return Err(stage_failed());
+    }
+    tx.commit().map_err(|_| stage_failed())?;
+    close_checked(conn)
 }
 
 fn checkpoint_error(error: rusqlite::Error) -> RestoreError {
