@@ -93,6 +93,58 @@ fn schedule_undo_plans_and_counts_only_uncovered_occurrences() {
 }
 
 #[test]
+fn schedule_undo_keeps_the_exact_cron_tail_after_counting_stops_at_a_clock_change() {
+    // At 01:00 UTC Madrid skips an hour in March and repeats it in October.
+    // The skipped hour maps to just one fire. The repeated hour adds none.
+    for (midnight, next_hour) in [("2026-03-29T00:00:00Z", 1), ("2026-10-25T00:00:00Z", 2)] {
+        let zero = midnight.parse::<Timestamp>().unwrap().as_millisecond();
+        let later = zero + next_hour * HOUR;
+        let now = later + HOUR;
+        let f = Fixture::new("undo-cron-tail");
+        f.approve(
+            "flow",
+            1,
+            1,
+            json!({"schedule":{"cron":"*/30 * * * *","tz":"Europe/Madrid","missed":"each","each_cap":3}}),
+        );
+        f.schema();
+        let first = zero - 2 * HOUR;
+        f.store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE schedules SET next_due_ms=?1 WHERE flow_id='flow'",
+                    [first],
+                )?;
+                for (id, due) in [("before", zero - HOUR / 2), ("after", zero + HOUR / 2)] {
+                    fixture_skip(tx, "flow", id, Some(1), (Some(due), Some(due), due))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let config = SchedulerConfig {
+            count_limit: 3,
+            ..Default::default()
+        };
+        let path = f.path(Arc::new(NoHooks));
+        let report = path.tick_at(at(now), &config, &ctx(100)).unwrap();
+        assert_eq!(fired(&report), [zero, later, later + HOUR / 2, now]);
+        let plan = &report.planned[0];
+        assert_eq!(plan.next_due, Some(at(now + HOUR / 2)));
+        for fire in &plan.fires[..3] {
+            let missed = &fire.payload["catch_up"];
+            assert_eq!(missed["missed_count_is_lower_bound"], true);
+            assert_eq!(missed["missed_count"], 2);
+            assert_eq!(missed["missed_window"]["first"], at(first).to_string());
+            assert_eq!(
+                missed["missed_window"]["last"],
+                at(now - HOUR / 2).to_string()
+            );
+        }
+        assert!(plan.fires[3].payload.get("catch_up").is_none());
+    }
+}
+
+#[test]
 fn schedule_undo_admits_only_the_gap_and_earlier_generations_after_a_hold() {
     let f = Fixture::new("undo-held-gaps");
     f.approve(
