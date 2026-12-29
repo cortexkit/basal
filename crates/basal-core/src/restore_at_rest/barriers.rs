@@ -79,7 +79,7 @@ const INVENTORY: &[Barrier] = &[
         outbox_kinds: &["secret.revoke_flow_grants"],
         coverage: "Outstanding revocations, including a retirement that was blocked by a live run or a charge.",
         eligibility: "Unsent, not failed, due or clock-repaired, and not busy for retirement.",
-        required_check: "Interlock before retirement checks and before vault calls; do not mark a held revoke as sent or failed.",
+        required_check: "Quarantine copied revocations during preparation. Never send or acknowledge them here.",
     },
     Barrier {
         function: "drain_run_removals",
@@ -352,7 +352,7 @@ pub(super) fn add_outboxes(tx: &Transaction<'_>) -> crate::Result<()> {
             (8,1,'flow.owner_cards','','{\"agent_id\":\"moving\",\"notice_id\":\"frozen\"}',120000),
             (9,1,'flow.owner_cards','','{\"agent_id\":\"home\",\"notice_id\":\"sendable\"}',120000);
          INSERT INTO outbox(seq,at,kind,flow_id,body,retry_at) VALUES
-            (10,1,'secret.revoke_flow_grants','flow-a','{\"version\":1,\"request\":{\"sample\":\"clock-repaired\"}}',3600000),
+            (10,1,'secret.revoke_flow_grants','flow-a','{\"version\":1,\"request\":{\"flow_install_id\":\"clock-repaired\"}}',3600000),
             (11,1,'run.removed','flow-a','{\"run_id\":\"gone\",\"install_generation\":2}',1),
             (12,1,'refusal_committed','flow-a','{}',1),
             (13,1,'secret.flow_install_status','flow-a','{}',121000);
@@ -451,6 +451,8 @@ fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
             .unwrap()
     };
     let before = snapshot(f.store());
+    let mut held_rows = before.clone();
+    super::origin_tests::expect_quarantine(f.store(), &mut held_rows[0], 10, INPUTS.restored_at_ms);
     let frozen = |store: &Store| {
         store
             .read(|conn| crate::agent_move::hold(conn, "moving"))
@@ -461,7 +463,7 @@ fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
     let summary = prepare(f.store(), INPUTS).unwrap();
     let store = f.take_reopened();
     assert!(!frozen(&store));
-    assert_eq!(snapshot(&store), before);
+    assert_eq!(snapshot(&store), held_rows);
     assert_eq!(summary.old_rows_through.outbox, 14);
     assert_eq!(summary.old_rows_through.flow_version_event_outbox, 5);
     assert_eq!(
@@ -478,7 +480,7 @@ fn pending_deliveries_survive_but_ordinary_startup_cannot_reach_the_readers() {
     assert!(held.pending_bus_events(30).unwrap().is_empty());
     assert!(!frozen(held.store()));
     assert_eq!(held.next_bus_event_at().unwrap(), None);
-    assert_eq!(snapshot(held.store()), before);
+    assert_eq!(snapshot(held.store()), held_rows);
     assert!(!f.root().join("run-log").exists());
 
     let mut control = Fixture::new("sender-inventory-unmarked");
@@ -1018,7 +1020,7 @@ fn ordinary_startup_reaches_durable_drains_only_on_unmarked_stores() {
     rt.drain_secret_revocations().unwrap();
     assert_eq!(
         *host.revocations.as_ref().unwrap().lock().unwrap(),
-        [json!({"sample":"clock-repaired"})]
+        [json!({"flow_install_id":"clock-repaired"})]
     );
     assert_eq!(delivered(10), Some(NOW));
 

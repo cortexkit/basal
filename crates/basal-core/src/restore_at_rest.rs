@@ -329,6 +329,7 @@ fn prepare_in_tx(
         .map(|binding| &binding.summary.old_rows_through)
         .or(released_floors.as_ref());
     let old_rows_through = positions::reserve(tx, prior_floors)?;
+    queues::quarantine_revocations(tx, old_rows_through.outbox, restored_at_ms)?;
     let (restored_programs_count, restored_programs_digest) = programs::exclude_programs(tx)?;
     let replacement_checks_pending = !inputs.this_computer
         || earlier

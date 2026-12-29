@@ -3,6 +3,46 @@ use rusqlite::{Transaction, params};
 use super::binding;
 use crate::{CoreError, Result, bus_outbox::BUS_KINDS, owner_cards, store::sqlite_integer};
 
+/// A pending revoke belongs to the source vault. Preserve the request for
+/// inspection, but never send it from this computer or claim it succeeded.
+/// A cleanup should name a retired installation. If the backup still uses
+/// that identity, refuse the staged copy before it can replace the local data.
+pub(super) fn quarantine_revocations(tx: &Transaction<'_>, through: u64, now: i64) -> Result<()> {
+    const PENDING: &str = "kind='secret.revoke_flow_grants' AND seq<=?1
+         AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL";
+    let through = sqlite_integer(through)?;
+    let mut pending = tx.prepare(&format!("SELECT body FROM outbox WHERE {PENDING}"))?;
+    let mut current = tx.prepare(
+        "SELECT EXISTS(
+            SELECT 1 FROM installs i JOIN flows f USING(flow_id)
+              WHERE i.install_id=?1 AND f.approved_version=i.version AND f.removed=0
+            UNION ALL SELECT 1 FROM instance_install_ids i JOIN flows f USING(flow_id)
+              WHERE i.install_id=?1 AND f.approved_version=i.version AND f.removed=0
+            UNION ALL SELECT 1 FROM catalog_copies WHERE serving_install_id=?1 AND intent='on'
+         )",
+    )?;
+    for row in pending.query_map([through], |row| row.get::<_, String>(0))? {
+        let invalid = || CoreError::Corrupt("invalid copied key revocation".into());
+        let body: serde_json::Value = serde_json::from_str(&row?).map_err(|_| invalid())?;
+        let id = body["request"]["flow_install_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(invalid)?;
+        if current.query_row([id], |r| r.get::<_, bool>(0))? {
+            return Err(CoreError::Corrupt(
+                "the backup still uses a key permission awaiting revocation".into(),
+            ));
+        }
+    }
+    tx.execute(
+        &format!(
+            "UPDATE outbox SET failed_at=?2,failure_code='restore_source_only' WHERE {PENDING}"
+        ),
+        params![through, now],
+    )?;
+    Ok(())
+}
+
 /// Retire copied deliveries using the held binding validated in this writer.
 pub(super) fn retire(tx: &Transaction<'_>, binding: &binding::Binding) -> Result<()> {
     let floors = &binding.summary.old_rows_through;
