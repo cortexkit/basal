@@ -140,6 +140,11 @@ impl Marker {
         if self.preparation_sequence < 0 {
             return Err(corrupt("invalid preparation sequence"));
         }
+        if self.baseline.iter().any(|(name, identity)| {
+            name != &identity.package || name.is_empty() || identity.version == 0
+        }) {
+            return Err(corrupt("invalid baseline identity"));
+        }
         let Some(selection) = &self.selection else {
             return if self.preparation_sequence == *sequence
                 && id.is_none()
@@ -225,6 +230,12 @@ impl Marker {
 
     pub(crate) fn save(&self, tx: &Transaction<'_>) -> Result<()> {
         binding::save_meta(tx, KEY, &binding::encode(KEY, self)?)
+    }
+
+    pub(super) fn save_released(mut self, tx: &Transaction<'_>) -> Result<()> {
+        // The last held target can omit packages that are still installed.
+        self.baseline = installed(tx)?;
+        self.save(tx)
     }
 }
 

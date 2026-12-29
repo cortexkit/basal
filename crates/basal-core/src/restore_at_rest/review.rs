@@ -20,7 +20,7 @@ mod residence;
 use reason::Reason;
 
 pub use candidates::{Kind, Owner};
-pub(super) use composition::recompute_with_marker;
+pub(super) use composition::recompute_with_evidence;
 #[cfg(test)]
 pub(crate) use composition::tests::cleared;
 #[cfg(test)]
@@ -54,6 +54,7 @@ pub struct Review {
     review_id: String,
     held_flow_ids: BTreeSet<String>,
     would_resume: BTreeSet<String>,
+    pub(super) catalog_pins: BTreeMap<String, (Kind, super::catalog::PackageIdentity)>,
     reasons: HashMap<String, Reason>,
     missed: Vec<Reminder>,
 }
@@ -192,6 +193,7 @@ impl Review {
             review_id: hash.finalize().to_hex().to_string(),
             held_flow_ids,
             would_resume,
+            catalog_pins: BTreeMap::new(),
             reasons,
             missed,
         })

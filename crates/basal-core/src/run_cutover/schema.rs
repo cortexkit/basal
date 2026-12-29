@@ -565,9 +565,15 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
     Migration {
         version: 79,
         // Earlier readers do not check whether a restored database is awaiting
-        // review. They could deliver a copied program's result to a new chat.
+        // review or a local Catalog check. They could serve copied code or
+        // deliver a copied program's result to a new chat.
         statements: "CREATE TABLE restored_programs (run_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;
-                     CREATE TABLE local_install_ids (install_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;",
+                     CREATE TABLE local_install_ids (install_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;
+                     ALTER TABLE catalog_installs ADD COLUMN awaiting_local_check INTEGER NOT NULL DEFAULT 0 CHECK (awaiting_local_check IN (0,1));
+                     CREATE VIEW checked_catalog_installs AS
+                         SELECT * FROM catalog_installs WHERE awaiting_local_check = 0;
+                     CREATE INDEX catalog_installs_waiting ON catalog_installs(package)
+                         WHERE installed = 1 AND awaiting_local_check = 1;",
     },
 ];
 

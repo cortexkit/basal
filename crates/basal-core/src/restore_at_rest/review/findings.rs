@@ -177,6 +177,13 @@ impl Validated<'_> {
             if let Some(reason @ Reason::NotVerified) = review.reasons.get_mut(&row.flow_id) {
                 *reason = refusal_reason(row, finding);
             }
+            if review.would_resume.contains(&row.flow_id)
+                && let Some(pin) = row.catalog.as_ref().and_then(|facts| facts.pinned.as_ref())
+            {
+                review
+                    .catalog_pins
+                    .insert(row.flow_id.clone(), (row.kind, pin.clone()));
+            }
         }
         Ok(review)
     }

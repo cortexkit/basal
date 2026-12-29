@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use rusqlite::Transaction;
 use serde_json::Value;
@@ -6,6 +9,7 @@ use serde_json::Value;
 use crate::{
     CoreError, Result, Store,
     agent_move::restored_use::mark_flow_used_in_tx,
+    catalog_consumer::held::release::ReleaseEvidence,
     clock,
     replacement::{consume_replacement_veto, veto_for_run},
     store::sqlite_integer,
@@ -22,6 +26,7 @@ use super::{
     validate_serving,
 };
 
+mod local_catalog;
 mod retire_catalog;
 
 /// A decision for a stored restore run.
@@ -64,6 +69,7 @@ impl fmt::Debug for FinishOutcome {
 /// must authenticate the operator and gather fresh findings outside locks.
 pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<FinishOutcome> {
     store.write(|tx| {
+        let epoch = CatalogEpoch::capture(store);
         let binding = match binding::load_binding(tx)? {
             Evidence::Released(record) => return Ok(record.repeat_finish(run, decision)),
             Evidence::Held(binding) if binding.summary.run_id == run => binding,
@@ -75,17 +81,20 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
             ));
         };
         validate_serving(tx, &binding)?;
-        let epoch = CatalogEpoch::capture(store);
         let marker = Marker::load_held(tx, &binding)?;
         marker.validate_negative_sets()?;
+        let evidence = ReleaseEvidence::read(tx, &marker)?;
 
         let summary = &binding.summary;
         let empty = summary.held_flow_ids.is_empty();
-        let (result, selected) = match decision {
+        let (result, proven, catalog_pins) = match decision {
             FinishDecision::NoReview if empty => {
                 veto_for_run(tx, &summary.run_id)?;
-                home_wait::record_in_tx(tx, run, &BTreeSet::new())?;
-                (ReleaseResult::NoReviewNeeded {}, BTreeSet::new())
+                (
+                    ReleaseResult::NoReviewNeeded {},
+                    BTreeSet::new(),
+                    BTreeMap::new(),
+                )
             }
             FinishDecision::Reviewed {
                 review_id,
@@ -93,21 +102,38 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
                 findings,
             } if !empty => {
                 let Recompute::Current(review) =
-                    review::recompute_with_marker(tx, epoch, review_id, findings, &marker)?
+                    review::recompute_with_evidence(tx, epoch, review_id, findings, evidence)?
                 else {
                     return Ok(FinishOutcome::Changed);
                 };
-                home_wait::record_in_tx(tx, run, review.would_resume())?;
-                let selected = match choice {
-                    ReleaseChoice::SwitchBackOn => review.would_resume().clone(),
-                    ReleaseChoice::KeepAllOff => BTreeSet::new(),
-                };
                 (
                     ReleaseResult::reviewed(summary, review_id, choice)?,
-                    selected,
+                    review.would_resume().clone(),
+                    review.catalog_pins,
                 )
             }
             _ => return Ok(FinishOutcome::Changed),
+        };
+
+        let confirmed = if epoch.allows_confirmation() {
+            evidence.confirmed_installs(tx)?
+        } else {
+            Vec::new()
+        };
+        if !epoch.unchanged() {
+            return Ok(FinishOutcome::Changed);
+        }
+
+        // A stale review may record that a reminder became due, but cannot create
+        // waits. A current review confirms each eligible Fonso's location even
+        // when the person chooses to keep all automations off.
+        home_wait::record_in_tx(tx, run, &proven)?;
+        let (selected, catalog_pins) = match result {
+            ReleaseResult::Reviewed {
+                choice: ReleaseChoice::SwitchBackOn,
+                ..
+            } => (proven, catalog_pins),
+            _ => (BTreeSet::new(), BTreeMap::new()),
         };
 
         let now = clock::write_time()
@@ -117,8 +143,11 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         moved::retire(tx)?;
         detach::finish(tx, &selected, now)?;
         retire_catalog::apply(tx, &marker, &selected, now)?;
+        local_catalog::assign(tx, &marker, &confirmed)?;
+        marker.save_released(tx)?;
         queues::retire(tx, &binding)?;
         event_floor::record(tx, cutoff)?;
+        local_catalog::check_selected(tx, &selected, &catalog_pins)?;
         rearm::apply(tx, &binding, &selected)?;
         if consume_replacement_veto(tx, &summary.run_id, now)? && !selected.is_empty() {
             return Err(CoreError::Corrupt(

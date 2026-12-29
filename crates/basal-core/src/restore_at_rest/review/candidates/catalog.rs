@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use rusqlite::Transaction;
 
-use crate::catalog_consumer::held::release::set::{
-    CatalogEvidenceEpoch, CatalogPackageEvidence, CatalogSet,
+use crate::catalog_consumer::held::release::{
+    ReleaseEvidence,
+    set::{CatalogEvidenceEpoch, CatalogPackageEvidence, CatalogSet},
 };
-use crate::restore_at_rest::catalog::Marker;
 use crate::{Result, Store};
 
 use super::{Binding, Kind, LocalCandidate};
@@ -19,7 +19,7 @@ pub(super) fn read(
     tx: &Transaction<'_>,
     binding: &Binding,
     epoch: CatalogEvidenceEpoch,
-    marker: Option<&Marker>,
+    evidence: Option<ReleaseEvidence<'_>>,
     rows: &[LocalCandidate],
 ) -> Result<Packages> {
     // Read Catalog after the other local facts, so the set's final epoch
@@ -31,7 +31,7 @@ pub(super) fn read(
             .map(|package| (package, row.approved_version))
     });
     Ok(
-        match store.held_catalog_set(tx, binding, epoch, marker, pins)? {
+        match store.held_catalog_set(tx, binding, epoch, evidence, pins)? {
             CatalogSet::Available(evidence) | CatalogSet::Unavailable(evidence) => evidence,
         },
     )

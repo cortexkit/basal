@@ -290,7 +290,13 @@ async fn immutable_inventory_supports_the_three_local_layouts_and_counts_ongoing
             .unwrap();
         if version < 79 {
             writer
-                .execute_batch("DROP TABLE restored_programs; DROP TABLE local_install_ids")
+                .execute_batch(
+                    "DROP TABLE restored_programs;
+                     DROP TABLE local_install_ids;
+                     DROP VIEW checked_catalog_installs;
+                     DROP INDEX catalog_installs_waiting;
+                     ALTER TABLE catalog_installs DROP COLUMN awaiting_local_check;",
+                )
                 .unwrap();
         }
         if version == 77 {
