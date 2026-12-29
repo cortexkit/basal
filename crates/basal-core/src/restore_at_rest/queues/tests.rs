@@ -109,6 +109,57 @@ fn add_later_work(tx: &Transaction<'_>) -> crate::Result<()> {
 }
 
 #[test]
+fn restored_approvals_do_not_reuse_the_original_fact_or_event_id() {
+    let (_fixture, rt) = copied_store("restored-approval-ids");
+    let store = rt.store();
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO flows(flow_id,owner,approved_version,created_at,first_approved_at)
+                   VALUES('later','agent_test',1,10,20);
+                 INSERT INTO flows(flow_id,owner,package,approved_version,created_at,first_approved_at)
+                   VALUES('instance','agent_test','shared',1,10,20);",
+            )?;
+            for flow in ["later", "instance"] {
+                crate::attribution::flow_approved(tx, flow, false, 120_000)?;
+                crate::attribution::flow_approved(tx, flow, false, 120_001)?;
+            }
+            for state in ["active", "revoked"] {
+                crate::template_events::enqueue_version(
+                    tx,
+                    ("flow-b", 1),
+                    ("flow", "new-install", &[0; 32]),
+                    state,
+                    120_000,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store.read(|conn| {
+        let page = crate::attribution::read(conn, 100_000, 10)?;
+        assert_eq!(page["through"], 120_001);
+        assert_eq!(page["facts"].as_array().unwrap().len(), 2);
+        let mut stmt = conn.prepare(
+            "SELECT fact_id FROM attribution_facts WHERE fact_id LIKE 'basal:flow:%' ORDER BY seq",
+        )?;
+        let ids = stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(ids, [
+            format!("basal:flow:later:v1:{}", store.store_id()),
+            format!("basal:flow:instance:created:{}", store.store_id()),
+        ]);
+        let mut stmt = conn.prepare(
+            "SELECT event_key FROM flow_version_event_outbox WHERE flow_id='flow-b' AND version=1 ORDER BY seq",
+        )?;
+        let keys = stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(keys, [1, 2, 29, 120_000, 120_001].map(|seq| format!("flow-b:1:{seq}")));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn retires_only_copied_delivery_rows_and_claim_check_bodies() {
     let (_fixture, rt) = copied_store("retire-queues");
     let store = rt.store();

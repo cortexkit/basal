@@ -37,7 +37,10 @@ fact body and `Nats-Msg-Id` equal to `fact_id`.
 
 Flow facts begin at first approval, or instance creation. Their ids are
 `basal:flow:<flow_id>:v<approval version>` or `basal:flow:<flow_id>:created` for
-instances. A later approval changing owner appends a fact superseding the prior
+instances. After a restore, new flow facts append `:<store_id>` to these ids.
+Existing facts keep their ids. New sequence numbers in a restored store start
+at least at the recording time in milliseconds. Treat ids as opaque and allow
+gaps in the sequence. A later approval changing owner appends a fact superseding the prior
 flow fact; same-owner approvals do not. Session facts use
 `basal:session:<exact session name>`, subject runner and harness `broca`, and never
 supersede. A flow session names its parent flow; a program session names the
@@ -636,7 +639,8 @@ revoked again. Holds and supersession publish no notice.
 
 The outbox commits with the version change. The notice has an empty payload,
 `flow_id` and `seq` headers, and event key `<flow_id>:<version>:<seq>`, with
-`seq` increasing for each version. Prefrontal can call
+`seq` increasing for each version. After a restore, the next number is at
+least the current time in milliseconds. Prefrontal can call
 `events_get {event_name: "flow_version_changed", event_key, version?: 1}`
 to retrieve the exact body bytes as a JSON string, with their SHA-256 digest,
 event name, event key and `published_at` timestamp (null before the bus ack
