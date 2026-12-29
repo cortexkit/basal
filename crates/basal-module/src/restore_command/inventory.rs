@@ -124,7 +124,7 @@ pub fn here_before_plan(
     )
 }
 
-fn here_before_plan_with(
+pub(super) fn here_before_plan_with(
     call: &Call,
     now_ms: i64,
     scratch: &Path,
@@ -140,13 +140,14 @@ fn here_before_plan_with(
     }
     let data = path.parent().ok_or_else(unreadable)?;
     // An absent data folder can still be locked, but a missing parent cannot.
-    let _lock = RestoreLock::acquire(data).map_err(|error| {
+    let lock = RestoreLock::acquire(data).map_err(|error| {
         RestoreError::new(match error.kind() {
             ErrorKind::WouldBlock => RestoreErrorKind::InUse,
             ErrorKind::NotFound => RestoreErrorKind::HereUnreadable,
             _ => RestoreErrorKind::LockUnavailable,
         })
     })?;
+    super::require_no_undo_handoff(&lock)?;
     read_local_inventory(data, None, None, now_ms, scratch, after_copy)
 }
 

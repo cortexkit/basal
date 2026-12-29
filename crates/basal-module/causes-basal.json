@@ -288,6 +288,12 @@
       "values": []
     },
     {
+      "code": "restore_undo_pending",
+      "group": "wait",
+      "about": "An earlier Undo must finish before another restore can start.",
+      "values": []
+    },
+    {
       "code": "run_cancelled",
       "group": "other",
       "about": "The run was cancelled. Some steps may have finished.",

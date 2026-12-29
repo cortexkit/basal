@@ -19,8 +19,19 @@ use super::handoff::{LEASE_FILE, LEASE_ID, STORE_FILE, STORE_ID};
 pub(super) const RUN_ID: &str = "Private Run: not a backup id";
 pub(super) const PRIVATE_NOTE: &str = "private note about the copied automations";
 
-/// Keep the fixture's run-log conversion and lease, but remove every addition
-/// from v79. Drop the regrant guard first: its trigger reads restored_customs.
+pub(super) fn private_tempdir() -> TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.prefix("private-restore-").tempdir().unwrap()
+}
+
+/// Older fixtures need the tables of their version, not just its number.
+/// Drop the regrant guard first: its trigger reads restored_customs.
 pub(super) fn set_layout(conn: &rusqlite::Connection, version: i64) {
     use basal_core::schema::NAMESPACE;
 
@@ -98,10 +109,7 @@ impl RunFixture {
     }
 
     fn at(phase: Phase, separate_homes: bool) -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("private-restore-")
-            .tempdir()
-            .unwrap();
+        let root = private_tempdir();
         let (source_home, destination_home) = if separate_homes {
             let source = root.path().join("private-source-home");
             let destination = root.path().join("private-destination-home");

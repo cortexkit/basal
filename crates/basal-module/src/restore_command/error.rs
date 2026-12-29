@@ -8,6 +8,7 @@ use serde_json::Value;
 
 const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
 const RESTORE_SWAP_FAILED: &str = "restore_swap_failed";
+const RESTORE_UNDO_PENDING: &str = "restore_undo_pending";
 
 /// A restore-command refusal category. Contains no service or filesystem data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +25,7 @@ pub enum RestoreErrorKind {
     NoRoom,
     StageFailed,
     SwapFailed,
+    UndoPending,
     HereUnreadable,
     Undelivered,
     PlanChanged,
@@ -77,6 +79,7 @@ impl RestoreError {
             RestoreErrorKind::NoRoom => codes::NO_ROOM,
             RestoreErrorKind::StageFailed => RESTORE_STAGE_FAILED,
             RestoreErrorKind::SwapFailed => RESTORE_SWAP_FAILED,
+            RestoreErrorKind::UndoPending => RESTORE_UNDO_PENDING,
             RestoreErrorKind::HereUnreadable => codes::HERE_UNREADABLE,
             RestoreErrorKind::Undelivered => codes::UNDELIVERED,
             RestoreErrorKind::PlanChanged => codes::PLAN_CHANGED,
@@ -115,6 +118,9 @@ impl RestoreError {
             RestoreErrorKind::SwapFailed => {
                 "Could not finish moving the restore data. Run undo; you can repeat undo if needed."
             }
+            RestoreErrorKind::UndoPending => {
+                "An earlier Undo must finish before another restore can start."
+            }
             RestoreErrorKind::HereUnreadable => {
                 "Could not read the local automation records. The original data is unchanged."
             }
@@ -140,12 +146,17 @@ impl RestoreError {
                 }),
             ),
             RestoreErrorKind::StageFailed | RestoreErrorKind::SwapFailed => {
-                let causes = Causes::new(vec![Cause::new(self.code(), "disk")])
-                    .expect("one fixed restore cause");
-                Answer::refused(self.code(), self.sentence()).with_causes(&causes)
+                self.refusal_with_cause("disk")
             }
+            RestoreErrorKind::UndoPending => self.refusal_with_cause("wait"),
             _ => Answer::refused(self.code(), self.sentence()),
         }
+    }
+
+    fn refusal_with_cause(&self, group: &str) -> Answer {
+        let causes =
+            Causes::new(vec![Cause::new(self.code(), group)]).expect("one fixed restore cause");
+        Answer::refused(self.code(), self.sentence()).with_causes(&causes)
     }
 }
 

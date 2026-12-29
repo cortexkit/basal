@@ -8,39 +8,60 @@ use cortexkit_restore::call::{Call, CallKind};
 use cortexkit_store_types::module_store_path;
 
 use super::handoff::verify_handoff;
-use super::inventory::InventoryScratch;
-use super::run::{CheckedStep, LockedStep};
+use super::inventory::{InventoryScratch, here_before_plan_with};
+use super::run::{CheckedStep, LockedStep, current_step};
 use super::stage::{preflight, stage_restore};
-use super::{RestoreError, RestoreErrorKind, here_before_plan, swap};
+use super::{RestoreError, RestoreErrorKind, swap};
 
 /// Reads or places a restore while Automations is stopped. Placement requires
 /// a confirmed service run; this command does not do manual replacement or undo.
 pub async fn check_or_place(call: &Call) -> Answer {
-    execute(call).await.unwrap_or_else(refusal)
+    check_or_place_with(
+        call,
+        || PathBuf::from(module_store_path("basal")),
+        current_step,
+    )
+    .await
 }
 
-async fn execute(call: &Call) -> Result<Answer, RestoreError> {
+async fn check_or_place_with(
+    call: &Call,
+    store_path: impl FnOnce() -> PathBuf,
+    read: impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+) -> Answer {
+    execute(call, store_path, &read)
+        .await
+        .unwrap_or_else(refusal)
+}
+
+async fn execute(
+    call: &Call,
+    store_path: impl FnOnce() -> PathBuf,
+    read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+) -> Result<Answer, RestoreError> {
     match (call.run.as_deref(), &call.kind) {
         (None, CallKind::Here) => {
-            let store = PathBuf::from(module_store_path("basal"));
+            let store = store_path();
             let data = store.parent().ok_or_else(here_unreadable)?;
             let scratch = InventoryScratch::create(data, [])?;
-            Ok(here_answer(here_before_plan(
+            Ok(here_answer(here_before_plan_with(
                 call,
                 now_ms()?,
                 scratch.path(),
+                || store,
+                |_| Ok(()),
             )?))
         }
         (Some(_), CallKind::Here) => {
-            let locked = LockedStep::acquire(call).await?;
+            let locked = LockedStep::acquire_with(call, read).await?;
             read_here(&locked, now_ms()?)
         }
         (Some(_), CallKind::Check { .. }) => {
-            let locked = LockedStep::acquire(call).await?;
-            check(&locked, now_ms()?, locked.recheck(call)).await
+            let locked = LockedStep::acquire_with(call, read).await?;
+            check(&locked, now_ms()?, locked.recheck_with(call, read)).await
         }
         (Some(_), CallKind::TakeOver { replace: false, .. }) => {
-            let locked = LockedStep::acquire(call).await?;
+            let locked = LockedStep::acquire_with(call, read).await?;
             place(&locked, call, now_ms()?).await
         }
         _ => Err(run_unknown()),

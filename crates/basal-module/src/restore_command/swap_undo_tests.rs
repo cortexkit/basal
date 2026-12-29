@@ -201,6 +201,47 @@ async fn undo_recognizes_every_legal_row_and_place_refuses_all_nonempty_rows() {
 }
 
 #[tokio::test]
+async fn production_undo_refuses_foreign_and_corrupt_siblings_without_changing_either_tree() {
+    let mut fixture = fixture();
+    let run = &mut fixture.run;
+    seed_local(run);
+    allow_local_loss(run);
+    let locked = lock(run).await;
+    let staged = stage(run, &locked);
+    run_place(run, &locked, &staged, &inventory(run))
+        .await
+        .unwrap();
+    drop(locked);
+
+    let (call, reply) = undo_reply(run);
+    let locked = hold_undo(&call, &reply).await;
+    let guard = locked.restore_lock();
+    for path in [guard.pending_path().unwrap(), guard.ready_path().unwrap()] {
+        for bytes in [
+            br#"{"run":"another private run"}"#.as_slice(),
+            b"corrupt private record",
+        ] {
+            private_record(&path, bytes);
+            let before = snapshot(run.root.path());
+            assert_locked(run);
+            let error = undo_with(&locked, &call, &async |call| {
+                check_step(call, reply.clone())
+            })
+            .await
+            .unwrap_err();
+            assert_refusal(error, RestoreErrorKind::SwapRunUnknown);
+            assert_eq!(snapshot(run.root.path()), before);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    drop(locked);
+
+    assert_eq!(run_undo(run).await.unwrap(), UndoOutcome::Undone);
+    let guard = RestoreLock::acquire(&run.data).unwrap();
+    assert!(!guard.handoff_present().unwrap());
+}
+
+#[tokio::test]
 async fn undo_refuses_an_unreadable_outgoing_store_before_the_first_move() {
     for original_present in [false, true] {
         let mut fixture = fixture();

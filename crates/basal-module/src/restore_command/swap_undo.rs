@@ -37,6 +37,9 @@ pub(super) async fn undo_observed(
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
     observer: &mut impl disk::Observe,
 ) -> Result<UndoOutcome, RestoreError> {
+    if !matches!(locked.restore_lock().handoff_present(), Ok(false)) {
+        return Err(swap_unknown());
+    }
     let step = locked.checked_step();
     let undo = step.undo_folder().ok_or_else(swap_unknown)?;
     if step.phase() != Phase::Undo
