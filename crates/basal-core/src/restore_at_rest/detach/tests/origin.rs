@@ -162,7 +162,13 @@ fn update_and_remove_keyed_copy(rt: &Runtime, copied: &str, restored: bool) {
     let store = rt.store();
     let path = basal_host::DecisionPath::Consent("cingulate".into());
     assert_eq!(serving_id(rt), copied);
-    assert!(proofs(store).is_empty());
+    // Both stores retain the serving ID, but only the original issued it.
+    let mut minted = if restored {
+        Vec::new()
+    } else {
+        vec![copied.to_owned()]
+    };
+    assert_eq!(proofs(store), minted);
 
     catalog(rt, 2, Some(2));
     let (card, replacement) = pending_update(rt, 2);
@@ -207,11 +213,7 @@ fn update_and_remove_keyed_copy(rt: &Runtime, copied: &str, restored: bool) {
     assert_detached(store);
     expected.push(replacement.clone());
     assert_eq!(revokes(store), expected);
-    let mut minted = if restored {
-        vec![replacement, declined, superseded]
-    } else {
-        Vec::new()
-    };
+    minted.extend([replacement, declined, superseded]);
     minted.sort();
     assert_eq!(proofs(store), minted);
 }
