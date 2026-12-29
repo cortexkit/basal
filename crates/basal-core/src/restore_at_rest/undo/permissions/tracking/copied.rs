@@ -30,6 +30,32 @@ pub(super) fn contains(
     )?.query_row(params![removal.flow, removal.version.get(), source.as_str(), removal.install_id], |row| row.get(0))?)
 }
 
+pub(super) fn for_removal(
+    tx: &Transaction<'_>,
+    flow: &str,
+    target: Option<(u32, CopiedSource)>,
+    mut record: impl FnMut(&str, u32, bool) -> Result<()>,
+) -> Result<()> {
+    let columns = "SELECT install_id,version,source='catalog_copy' FROM undo_copied_installs";
+    let mut statement;
+    let mut rows = if let Some((version, source)) = target {
+        statement = tx.prepare_cached(&format!(
+            "{columns} WHERE flow_id=?1 AND version=?2 AND source=?3 ORDER BY install_id"
+        ))?;
+        statement.query(params![flow, version, source.as_str()])?
+    } else {
+        statement = tx.prepare_cached(&format!(
+            "{columns} WHERE flow_id=?1 ORDER BY version,source,install_id"
+        ))?;
+        statement.query([flow])?
+    };
+    while let Some(row) = rows.next()? {
+        let install_id: String = row.get(0)?;
+        record(&install_id, row.get(1)?, row.get(2)?)?;
+    }
+    Ok(())
+}
+
 pub(super) fn save(tx: &Transaction<'_>) -> Result<()> {
     tx.execute(
         "INSERT INTO undo_copied_installs(flow_id,version,source,install_id)

@@ -2125,7 +2125,7 @@ fn revoke_instance(
             VersionChange::Revoked,
             now_ms,
         )?;
-        crate::secret_revocation::enqueue_catalog_instance(tx, flow_id, version, now_ms)?;
+        crate::secret_revocation::revoke_instance(tx, flow_id, version, now_ms)?;
     }
     Ok(changed)
 }

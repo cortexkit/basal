@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use basal_host::consent::{
     CarriedApproval, InstallAnswer, InstallChoice, InstallKind, PreparedStatement,
 };
+use basal_host::flow_install_keys::{Identity, Status};
 use basal_host::transport::WireError;
 use basal_host::{
     CallClass, CallRequest, CompletionSink, DecisionPath, Dispatched, Host, MockCatalog,
@@ -18,6 +19,9 @@ use crate::restore_at_rest::interrupted::tests::Fixture;
 use crate::restore_at_rest::programs_tests::open;
 use crate::restore_at_rest::{FinishDecision, FinishOutcome, Inputs, finish, prepare};
 use crate::{Config, Result, Runtime, Store, cards, install, secret_revocation};
+
+#[path = "copied_denial_tests.rs"]
+mod copied_denials;
 
 const INPUTS: Inputs<'static> = Inputs {
     run_id: "track-removals",
@@ -34,6 +38,7 @@ type DuringSend = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Vault {
     expected: Mutex<VecDeque<(Value, VaultReply)>>,
+    expected_key_status: Mutex<Option<(Identity, Status)>>,
     during_send: Mutex<Option<DuringSend>>,
 }
 
@@ -46,6 +51,10 @@ impl Vault {
         assert!(
             self.expected.lock().unwrap().is_empty(),
             "missing vault calls"
+        );
+        assert!(
+            self.expected_key_status.lock().unwrap().is_none(),
+            "missing vault key status call"
         );
     }
 }
@@ -65,6 +74,18 @@ impl Host for Vault {
     }
     fn attach(&self, _: Arc<dyn CompletionSink>) {
         panic!("unexpected attachment")
+    }
+    fn flow_install_key_status(&self, id: &Identity) -> std::result::Result<Status, WireError> {
+        let (expected, reply) = self
+            .expected_key_status
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected vault key status call");
+        assert_eq!(id.flow_install_id, expected.flow_install_id);
+        assert_eq!(id.flow_version, expected.flow_version);
+        assert_eq!(id.flow_code_hash, expected.flow_code_hash);
+        Ok(reply)
     }
     fn secret_revoke(&self, request: Value) -> VaultReply {
         let (expected, reply) = self
@@ -157,7 +178,7 @@ type Record = (Option<i64>, String, String, Option<u32>, bool, String);
 fn records(store: &Store) -> Vec<Record> {
     store.read(|conn| {
         let records = conn.prepare(
-            "SELECT seq,install_id,scope,scope_version,catalog,disposition FROM undo_removals ORDER BY seq",
+            "SELECT seq,install_id,scope,scope_version,catalog,disposition FROM undo_removals ORDER BY seq,install_id,scope_version",
         )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         assert_eq!(conn.query_row("SELECT record_count FROM undo_tracking", [], |r| r.get::<_, i64>(0))?, i64::try_from(records.len()).unwrap());
@@ -888,7 +909,7 @@ fn removal_tracking_provenance_distinguishes_copied_local_and_unclassified() {
         })
         .unwrap();
     let store = release(&mut f);
-    store.write(|tx| {
+    let lost = store.write(|tx| {
         assert!(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM undo_copied_installs WHERE flow_id='copied' AND version=1 AND source='ordinary' AND install_id='donor-keys')",
             [], |r| r.get::<_, bool>(0),
@@ -896,30 +917,36 @@ fn removal_tracking_provenance_distinguishes_copied_local_and_unclassified() {
         assert!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM local_install_ids WHERE install_id='donor-keys')", [], |r| r.get::<_, bool>(0))?);
         assert!(install::revoke(tx, "copied", 1, "test copied revoke", NOW)?);
 
-        approved(tx, "unknown", 1, "lost-local-proof")?;
+        let lost = cards::mint_install_id(tx)?;
+        approved(tx, "unknown", 1, &lost)?;
+        assert_eq!(tx.execute("DELETE FROM local_install_ids WHERE install_id=?1", [&lost])?, 1);
         assert!(install::revoke(tx, "unknown", 1, "test lost proof", NOW)?);
 
         let own = cards::mint_install_id(tx)?;
         approved(tx, "own", 1, &own)?;
         secret_revocation::retire_approved(tx, "own", NOW)?;
-        Ok(())
+        Ok(lost)
     }).unwrap();
-    let records = records(&store);
-    assert_eq!(records.len(), 2);
-    assert_eq!(
-        records[0],
-        (
-            None,
-            "lost-local-proof".into(),
-            "one_version".into(),
-            Some(1),
-            false,
-            "unclassified".into()
-        )
-    );
-    assert!(records[1].0.is_some());
-    assert_eq!(records[1].5, "waiting");
-    assert_ne!(records[1].1, "donor-keys");
+    let evidence = records(&store);
+    assert_eq!(evidence.len(), 3);
+    assert!(evidence.contains(&(
+        None,
+        "donor-keys".into(),
+        "one_version".into(),
+        Some(1),
+        false,
+        "denial_only".into()
+    )));
+    assert!(evidence.contains(&(
+        None,
+        lost,
+        "one_version".into(),
+        Some(1),
+        false,
+        "unclassified".into()
+    )));
+    assert!(evidence[2].0.is_some());
+    assert_eq!(evidence[2].5, "waiting");
 }
 
 #[test]

@@ -21,7 +21,11 @@ pub(crate) fn enqueue(
 }
 
 pub(crate) fn uninstall(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<()> {
-    enqueue_ordinary(tx, flow, None, false, tracking::binding(tx)?.is_some(), now)?;
+    let binding = tracking::binding(tx)?;
+    if let Some(binding) = &binding {
+        tracking::record_copied_removals(tx, binding, flow, None)?;
+    }
+    enqueue_ordinary(tx, flow, None, false, binding.is_some(), now)?;
     ended_attempts::withdraw_uninstalled(tx, flow, now)
 }
 
@@ -31,7 +35,13 @@ pub(crate) fn revoke_version(
     version: u32,
     now: i64,
 ) -> Result<()> {
-    if tracking::binding(tx)?.is_some() {
+    if let Some(binding) = tracking::binding(tx)? {
+        tracking::record_copied_removals(
+            tx,
+            &binding,
+            flow,
+            Some((version, CopiedSource::Ordinary)),
+        )?;
         ended_attempts::retain_flow(tx, flow, Some(version))?;
         enqueue_ordinary(tx, flow, Some(version), false, true, now)?;
     }
@@ -98,12 +108,21 @@ fn enqueue_ordinary(
     Ok(())
 }
 
-pub(crate) fn enqueue_catalog_instance(
+pub(crate) fn revoke_instance(
     tx: &Transaction<'_>,
     flow: &str,
     version: u32,
     now: i64,
 ) -> Result<()> {
+    let binding = tracking::binding(tx)?;
+    if let Some(binding) = &binding {
+        tracking::record_copied_removals(
+            tx,
+            binding,
+            flow,
+            Some((version, CopiedSource::CatalogInstance)),
+        )?;
+    }
     let row = tx.query_row(
         "SELECT i.install_id, p.manifest FROM instance_install_ids i JOIN flows f USING(flow_id)
          JOIN package_versions p ON p.package=f.package AND p.version=i.version
@@ -111,7 +130,7 @@ pub(crate) fn enqueue_catalog_instance(
          UNION ALL SELECT i.install_id, p.manifest FROM instance_install_ids i JOIN flows f USING(flow_id)
          JOIN catalog_installs p ON p.package=f.package AND p.version=i.version AND json_type(p.manifest,'$.params')='object'
          WHERE i.flow_id=?1 AND i.version=?2 AND ?3",
-        params![flow, version, tracking::binding(tx)?.is_some()],
+        params![flow, version, binding.is_some()],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     ).optional()?;
     if let Some((id, manifest)) = row
