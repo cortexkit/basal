@@ -88,10 +88,13 @@ macro_rules! active_catalog {
     };
 }
 
+// SQLite authorizes every column in a SELECT * view, even inside EXISTS.
+// Publishing a flow access record needs the installation state, never the script text.
 macro_rules! checked_catalog {
     () => {
-        "i.awaiting_local_check=0 AND EXISTS(SELECT 1 FROM checked_catalog_installs active
-          WHERE active.package=i.package AND active.installed=1 AND active.revoked_at IS NULL)"
+        "i.awaiting_local_check=0 AND EXISTS(SELECT 1 FROM catalog_installs active
+          WHERE active.package=i.package AND active.installed=1
+            AND active.awaiting_local_check=0 AND active.revoked_at IS NULL)"
     };
 }
 

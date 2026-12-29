@@ -9,6 +9,52 @@ fn no_waiting() -> Arc<dyn Transport> {
     Arc::new(crate::unconfigured::NoWaitingTransport)
 }
 
+fn confirm_before_edit(receiver: &Computer) {
+    use basal_core::restore_at_rest::HomeWaitRefresh;
+    use std::time::{Duration, Instant};
+
+    struct Here;
+    impl Transport for Here {
+        fn catalog(&self) -> Result<Value, WireError> {
+            panic!("unexpected Catalog lookup")
+        }
+
+        fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
+            panic!("unexpected unbounded call")
+        }
+
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            panic!("unexpected tool call")
+        }
+
+        fn management_with_timeout(
+            &self,
+            module: &str,
+            op: &str,
+            params: Value,
+            _: Duration,
+        ) -> Result<Value, WireError> {
+            assert_eq!((module, op), ("entorhinal", "agent.where_many"));
+            assert_eq!(params, json!({"agentIds":[AGENT]}));
+            Ok(json!({"agents":[{
+                "agent_id":AGENT,"known":true,"stale":false,"status":"held_here","epoch":1
+            }]}))
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let rt = &receiver.module.rt;
+    assert_eq!(
+        rt.refresh_restored_homes(&Here, deadline, None).unwrap(),
+        HomeWaitRefresh::Page {
+            cleared: 1,
+            next_position: None,
+            remaining: false,
+        }
+    );
+    assert_eq!(mark(receiver), ["unused"]);
+}
+
 fn restore_and_keep_off(dir: &Path, this_computer: bool) {
     use basal_core::restore_at_rest::{FinishDecision, FinishOutcome, ReleaseChoice, review};
     use basal_core::{RestoreHold, Store, restore_at_rest};
@@ -274,6 +320,7 @@ fn a_later_replacement_does_not_hide_work_since_restore() {
     let door = FakeDoor::new();
     source_item(&door, true, BACK, BACK);
     let receiver = restored(&door, no_waiting(), true);
+    confirm_before_edit(&receiver);
     receiver.install_draft("f-after-restore");
     assert_eq!(mark(&receiver), ["used"]);
     let receiver = receiver.reopen(&door, &replacement_tests::decision());
@@ -314,6 +361,7 @@ fn restored_direct_arrival_rechecks_busy_and_prefers_later_use() {
                 busy_reason(expected),
             );
             assert_eq!(checkpoint(&receiver), before);
+            confirm_before_edit(&receiver);
             receiver.install_draft("f-after-diverged");
             assert_eq!(
                 step(&receiver, Op::Diverged).unwrap(),
@@ -332,6 +380,7 @@ fn restored_direct_arrival_rechecks_busy_and_prefers_later_use() {
                 busy_reason(expected),
             );
             assert_eq!(checkpoint(&receiver), before);
+            confirm_before_edit(&receiver);
             receiver.install_draft("f-after-import");
             let before = checkpoint(&receiver);
             assert_used(step(&receiver, Op::Activate).unwrap_err());

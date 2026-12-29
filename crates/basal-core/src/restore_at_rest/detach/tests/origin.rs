@@ -236,5 +236,22 @@ fn restored_catalog_replacement_and_cleanup_revoke_only_fresh_attempts() {
         },
     )
     .unwrap();
+    // The backup was released offline. Model the local check of the original
+    // package before testing a later update and its permission cleanup.
+    rt.store()
+        .write(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE catalog_installs SET awaiting_local_check=0
+                     WHERE package=?1 AND version=1 AND installed=1 AND awaiting_local_check=1",
+                    [PACKAGE],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    crate::restore_at_rest::home_wait::refresh::tests::confirm_only_owner(&rt, SERVING);
+    assert!(rt.catalog_cards_to_file().unwrap().is_empty());
     update_and_remove_keyed_copy(&rt, &copied, true);
 }
