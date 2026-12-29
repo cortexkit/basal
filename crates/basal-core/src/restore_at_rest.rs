@@ -288,7 +288,7 @@ pub(crate) fn notice_store_id(tx: &Transaction<'_>) -> Result<Option<String>> {
         .optional()?)
 }
 
-pub(crate) fn is_restored(tx: &Transaction<'_>) -> Result<bool> {
+pub(crate) fn is_restored(tx: &rusqlite::Connection) -> Result<bool> {
     let restored = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM meta WHERE key=?1)",
         [programs::KEY],
@@ -331,6 +331,7 @@ fn prepare_in_tx(
         .or(released_floors.as_ref());
     let old_rows_through = positions::reserve(tx, prior_floors)?;
     queues::quarantine_revocations(tx, old_rows_through.outbox, restored_at_ms)?;
+    undo::tracking::prepare_in_tx(tx, inputs.run_id, restored_at_ms)?;
     let (restored_programs_count, restored_programs_digest) = programs::exclude_programs(tx)?;
     let replacement_checks_pending = !inputs.this_computer
         || earlier

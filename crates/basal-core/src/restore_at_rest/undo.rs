@@ -6,6 +6,7 @@ mod timing;
 mod transaction;
 pub(in crate::restore_at_rest) mod use_mark;
 
+pub(crate) use permissions::tracking;
 pub use permissions::{RemovalDisposition, RemovalRecord, RemovalScope, RemovalSource};
 pub use transaction::{ApplyInputs, ApplyOutcome};
 pub use use_mark::ReplacementUse;
@@ -164,6 +165,8 @@ impl<'de> Deserialize<'de> for UndoEffects {
     }
 }
 
+#[cfg(test)]
+mod removal_tracking_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

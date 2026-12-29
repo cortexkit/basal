@@ -1,7 +1,11 @@
 //! Durable vault cleanup. A failed remote revoke never discards its obligation.
+use crate::restore_at_rest::undo::{
+    RemovalScope,
+    tracking::{self, CopiedSource, Removal},
+};
 use crate::{CoreError, Result, Runtime};
-use rusqlite::{OptionalExtension, Transaction, params};
-use serde_json::{Value, json};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::Value;
 use std::time::Duration;
 
 const KIND: &str = "secret.revoke_flow_grants";
@@ -13,15 +17,48 @@ pub(crate) fn enqueue(
     retirement: bool,
     now: i64,
 ) -> Result<()> {
+    enqueue_ordinary(tx, flow, version, retirement, false, now)
+}
+
+pub(crate) fn uninstall(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<()> {
+    enqueue_ordinary(tx, flow, None, false, tracking::binding(tx)?.is_some(), now)
+}
+
+pub(crate) fn revoke_version(
+    tx: &Transaction<'_>,
+    flow: &str,
+    version: u32,
+    now: i64,
+) -> Result<()> {
+    if tracking::binding(tx)?.is_some() {
+        enqueue_ordinary(tx, flow, Some(version), false, true, now)?;
+    }
+    Ok(())
+}
+
+fn enqueue_ordinary(
+    tx: &Transaction<'_>,
+    flow: &str,
+    version: Option<u32>,
+    retirement: bool,
+    removal_intent: bool,
+    now: i64,
+) -> Result<()> {
     // Closing a local Resume attempt queues revocation for that installation.
     // Uninstall skips the restored version in its general sweep so it does
-    // not queue the same cleanup again.
+    // not queue the same cleanup again. Inspect any id not recorded locally:
+    // removing it blocks Undo if it has secrets but no saved copied provenance.
     let mut statement = tx.prepare("SELECT c.install_id,i.version,i.manifest FROM install_cards c JOIN installs i USING(flow_id,version)
         WHERE c.flow_id=?1 AND (?2 IS NULL OR c.version=?2) AND c.install_id IS NOT NULL
           AND (instr(i.manifest,'secrets')>0 OR instr(i.manifest,char(92))>0)
-          AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM restored_customs w WHERE w.flow_id=c.flow_id AND w.version=c.version))")?;
+          AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM restored_customs w WHERE w.flow_id=c.flow_id AND w.version=c.version)
+               OR (?3 AND NOT EXISTS (SELECT 1 FROM local_install_ids l WHERE l.install_id=c.install_id)))
+        UNION SELECT i.install_id,i.version,i.manifest FROM installs i
+         WHERE ?3 AND i.flow_id=?1 AND (?2 IS NULL OR i.version=?2) AND i.state='approved'
+           AND i.install_id IS NOT NULL AND (instr(i.manifest,'secrets')>0 OR instr(i.manifest,char(92))>0)
+        ORDER BY version,install_id")?;
     let rows = statement
-        .query_map(params![flow, version], |row| {
+        .query_map(params![flow, version, removal_intent], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, u32>(1)?,
@@ -33,23 +70,30 @@ pub(crate) fn enqueue(
         if !crate::stored_secret::has_secrets(&manifest, flow, installed_version) {
             continue;
         }
+        let version_number = tracking::version(installed_version)?;
+        let removal = Removal {
+            flow,
+            install_id: &id,
+            version: version_number,
+            catalog: false,
+            retirement,
+            scope: if version.is_some() {
+                RemovalScope::OneVersion {
+                    version: version_number,
+                }
+            } else {
+                RemovalScope::AllVersions {}
+            },
+        };
         enqueue_install(
             tx,
-            flow,
-            &id,
-            installed_version,
-            version.is_some(),
-            retirement,
+            &removal,
+            removal_intent.then_some(CopiedSource::Ordinary),
+            false,
             now,
         )?;
     }
     Ok(())
-}
-
-fn has_provider_secrets(text: &str) -> bool {
-    (text.contains("secrets") || text.contains('\\'))
-        && crate::manifest::Manifest::parse_stored(text)
-            .is_ok_and(|manifest| manifest.has_provider_secrets())
 }
 
 pub(crate) fn enqueue_catalog_instance(
@@ -61,40 +105,55 @@ pub(crate) fn enqueue_catalog_instance(
     let row = tx.query_row(
         "SELECT i.install_id, p.manifest FROM instance_install_ids i JOIN flows f USING(flow_id)
          JOIN package_versions p ON p.package=f.package AND p.version=i.version
-         WHERE i.flow_id=?1 AND i.version=?2",
-        params![flow, version],
+         WHERE i.flow_id=?1 AND i.version=?2
+         UNION ALL SELECT i.install_id, p.manifest FROM instance_install_ids i JOIN flows f USING(flow_id)
+         JOIN catalog_installs p ON p.package=f.package AND p.version=i.version AND json_type(p.manifest,'$.params')='object'
+         WHERE i.flow_id=?1 AND i.version=?2 AND ?3",
+        params![flow, version, tracking::binding(tx)?.is_some()],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     ).optional()?;
     if let Some((id, manifest)) = row
-        && has_provider_secrets(&manifest)
+        && tracking::has_provider_secrets(&manifest)
     {
-        enqueue_install(tx, flow, &id, version, true, false, now)?;
+        let version = tracking::version(version)?;
+        let removal = Removal {
+            flow,
+            install_id: &id,
+            version,
+            scope: RemovalScope::OneVersion { version },
+            catalog: false,
+            retirement: false,
+        };
+        enqueue_install(
+            tx,
+            &removal,
+            Some(CopiedSource::CatalogInstance),
+            false,
+            now,
+        )?;
     }
     Ok(())
 }
 
 fn enqueue_install(
     tx: &Transaction<'_>,
-    flow: &str,
-    id: &str,
-    version: u32,
-    version_specific: bool,
-    retirement: bool,
+    removal: &Removal<'_>,
+    intent: Option<CopiedSource>,
+    separate: bool,
     now: i64,
 ) -> Result<()> {
-    if crate::cards::lacks_install_id_proof(tx, id)? {
+    let binding = tracking::binding(tx)?;
+    if let Some(binding) = &binding {
+        if !crate::cards::has_local_install_id(tx, removal.install_id)? {
+            if let Some(source) = intent {
+                tracking::record_unproven_removal(tx, binding, removal, source)?;
+            }
+            return Ok(());
+        }
+    } else if crate::cards::lacks_install_id_proof(tx, removal.install_id)? {
         return Ok(());
     }
-    let mut request = json!({"flow_install_id":id});
-    if version_specific {
-        request["flow_version"] = json!(version);
-    }
-    enqueue_body(
-        tx,
-        flow,
-        &json!({"request":request,"retirement":retirement,"version":version}),
-        now,
-    )
+    enqueue_body(tx, binding.as_ref(), removal, separate, now)
 }
 
 pub(crate) fn enqueue_catalog_attempt(
@@ -105,18 +164,8 @@ pub(crate) fn enqueue_catalog_attempt(
     now: i64,
     late_approval: bool,
 ) -> Result<()> {
-    if crate::cards::lacks_install_id_proof(tx, id)? {
-        return Ok(());
-    }
-    let body = catalog_body(id, version, false);
-    if late_approval {
-        tx.execute(
-            "INSERT INTO outbox(at,kind,flow_id,body,retry_at) VALUES (?1,?2,?3,?4,?1)",
-            params![now, KIND, flow, body.to_string()],
-        )?;
-        return Ok(());
-    }
-    enqueue_body(tx, flow, &body, now)
+    let removal = catalog_removal(flow, id, version, false)?;
+    enqueue_install(tx, &removal, None, late_approval, now)
 }
 
 pub(crate) fn retire_catalog_install(
@@ -126,20 +175,64 @@ pub(crate) fn retire_catalog_install(
     version: u32,
     now: i64,
 ) -> Result<()> {
-    if crate::cards::lacks_install_id_proof(tx, id)? {
-        return Ok(());
-    }
-    enqueue_body(tx, flow, &catalog_body(id, version, true), now)
+    retire_catalog(tx, flow, id, version, None, now)
 }
 
-fn catalog_body(id: &str, version: u32, retirement: bool) -> Value {
-    json!({"catalog":true,"install_id":id,"request":{"flow_install_id":id},"retirement":retirement,"version":version})
+pub(crate) fn remove_catalog_install(
+    tx: &Transaction<'_>,
+    flow: &str,
+    id: &str,
+    version: u32,
+    now: i64,
+) -> Result<()> {
+    retire_catalog(tx, flow, id, version, Some(CopiedSource::CatalogCopy), now)
 }
 
-fn enqueue_body(tx: &Transaction<'_>, flow: &str, body: &Value, now: i64) -> Result<()> {
+fn retire_catalog(
+    tx: &Transaction<'_>,
+    flow: &str,
+    id: &str,
+    version: u32,
+    intent: Option<CopiedSource>,
+    now: i64,
+) -> Result<()> {
+    let removal = catalog_removal(flow, id, version, true)?;
+    enqueue_install(tx, &removal, intent, false, now)
+}
+
+fn catalog_removal<'a>(
+    flow: &'a str,
+    id: &'a str,
+    version: u32,
+    retirement: bool,
+) -> Result<Removal<'a>> {
+    Ok(Removal {
+        flow,
+        install_id: id,
+        version: tracking::version(version)?,
+        scope: RemovalScope::AllVersions {},
+        catalog: true,
+        retirement,
+    })
+}
+
+fn enqueue_body(
+    tx: &Transaction<'_>,
+    binding: Option<&tracking::Binding>,
+    removal: &Removal<'_>,
+    separate: bool,
+    now: i64,
+) -> Result<()> {
     // A pending card can be approved after uninstall and mint fresh grants
     // under its retained install id. Deduplicate outstanding work only.
-    tx.execute("INSERT INTO outbox(at,kind,flow_id,body,retry_at) SELECT ?1,?2,?3,?4,?1 WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE kind=?2 AND flow_id=?3 AND body=?4 AND delivered_at IS NULL AND failed_at IS NULL)", params![now, KIND, flow, body.to_string()])?;
+    let seq = tx.prepare_cached(
+        "INSERT INTO outbox(at,kind,flow_id,body,retry_at) SELECT ?1,?2,?3,?4,?1
+         WHERE ?5 OR NOT EXISTS (SELECT 1 FROM outbox WHERE kind=?2 AND flow_id=?3 AND body=?4 AND delivered_at IS NULL AND failed_at IS NULL)
+         RETURNING seq",
+    )?.query_row(params![now, KIND, removal.flow, removal.body().to_string(), separate], |row| row.get::<_, i64>(0)).optional()?;
+    if let (Some(binding), Some(seq)) = (binding, seq) {
+        tracking::record_job(tx, binding, seq, removal)?;
+    }
     Ok(())
 }
 
@@ -165,13 +258,56 @@ fn decode_body(text: &str) -> Option<(Value, u64)> {
     Some((body, version))
 }
 
+struct Job {
+    body: Value,
+    version: u64,
+    digest: Option<[u8; 32]>,
+}
+
+fn checked_job(conn: &Connection, seq: i64, flow: &str) -> Result<Option<Job>> {
+    let text = conn
+        .prepare_cached(
+            "SELECT body FROM outbox WHERE seq=?1 AND flow_id=?2 AND kind=?3
+         AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL",
+        )?
+        .query_row(params![seq, flow, KIND], |row| row.get::<_, String>(0))
+        .optional()?;
+    let Some((body, version)) = text.as_deref().and_then(decode_body) else {
+        return Ok(None);
+    };
+    if let Some(binding) = tracking::binding(conn)? {
+        return Ok(
+            tracking::check_job(conn, &binding, seq, flow, &body)?.map(|job| Job {
+                body: job.body,
+                version,
+                digest: Some(job.digest),
+            }),
+        );
+    }
+    // Only a local job on a never-restored store can use its body alone.
+    // Missing tracking evidence must not authorize any other vault call.
+    if crate::restore_at_rest::is_restored(conn)? || conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM undo_removals) OR EXISTS(SELECT 1 FROM undo_copied_installs)
+             OR EXISTS(SELECT 1 FROM undo_transfer_authority WHERE seq=?1)",
+        [seq], |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(Job {
+        body,
+        version,
+        digest: None,
+    }))
+}
+
 /// The longest wait before the vault is asked again.
 pub(crate) const RETRY_MAX: Duration = Duration::from_secs(256);
 
 fn postpone(tx: &Transaction<'_>, seq: i64, attempts: u32, now: i64) -> Result<()> {
     let delay = 1000_i64 * (1_i64 << attempts.min(8));
     tx.execute(
-        "UPDATE outbox SET attempts=attempts+1,retry_at=?2 WHERE seq=?1",
+        "UPDATE outbox SET attempts=attempts+1,retry_at=?2 WHERE seq=?1
+         AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL",
         params![seq, now.saturating_add(delay)],
     )?;
     Ok(())
@@ -218,12 +354,23 @@ impl Runtime {
     pub fn drain_secret_revocations(&self) -> Result<()> {
         let now = self.config().clock.now_ms();
         let rows = self.store().read(|connection| {
-            Ok(connection.prepare("SELECT seq,flow_id,body,attempts FROM outbox WHERE kind=?1 AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL AND (retry_at<=?2 OR retry_at>?3) ORDER BY seq LIMIT 64")?
-                .query_map(params![KIND, now, crate::clock::set_before_put_back(now, RETRY_MAX)], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, u32>(3)?)))?
+            Ok(connection.prepare("SELECT seq,flow_id,attempts FROM outbox WHERE kind=?1 AND delivered_at IS NULL AND bus_published_at IS NULL AND failed_at IS NULL AND (retry_at<=?2 OR retry_at>?3) ORDER BY seq LIMIT 64")?
+                .query_map(params![KIND, now, crate::clock::set_before_put_back(now, RETRY_MAX)], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, u32>(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        for (seq, flow, body, attempts) in rows {
-            let Some((body, version)) = decode_body(&body) else {
+        for (seq, flow, attempts) in rows {
+            let checked = self.store().read(|connection| {
+                let tx = connection.unchecked_transaction()?;
+                let job = checked_job(&tx, seq, &flow)?;
+                tx.commit()?;
+                Ok(job)
+            });
+            let Ok(Some(Job {
+                body,
+                version,
+                digest,
+            })) = checked
+            else {
                 // The job stays queued, so the op `diagnostics.findings` reports
                 // it as waiting. It must not hold up the other revocations.
                 tracing::warn!(target: "consent", seq, flow_id = %flow, "a queued secret revocation cannot be read; trying again later");
@@ -279,6 +426,25 @@ impl Runtime {
                 _ => None,
             };
             let warned = self.store().write(|tx| {
+                if success || permanent.is_some() {
+                    // The lock was released for the vault call. Settle only if
+                    // the still-pending body and its tracking digest still match.
+                    let Some(current) = checked_job(tx, seq, &flow)? else {
+                        postpone(tx, seq, attempts, now)?;
+                        return Ok(false);
+                    };
+                    if current.body != body || current.digest != digest {
+                        postpone(tx, seq, attempts, now)?;
+                        return Ok(false);
+                    }
+                    if let Some(digest) = digest {
+                        let Some(binding) = tracking::binding(tx)? else { return Ok(false); };
+                        if !tracking::settle_job(tx, &binding, seq, &digest, success)? {
+                            postpone(tx, seq, attempts, now)?;
+                            return Ok(false);
+                        }
+                    }
+                }
                 if let Some(code) = &permanent {
                     let changed = tx.execute("UPDATE outbox SET failed_at=?2,failure_code=?3 WHERE seq=?1 AND delivered_at IS NULL AND failed_at IS NULL", params![seq, now, code])?;
                     return Ok(changed != 0);
@@ -335,7 +501,16 @@ pub(crate) fn end_attempt(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if crate::stored_secret::has_secrets(&manifest, flow, version) {
-        enqueue_install(tx, flow, install_id, version, true, false, now)?;
+        let version = tracking::version(version)?;
+        let removal = Removal {
+            flow,
+            install_id,
+            version,
+            scope: RemovalScope::OneVersion { version },
+            catalog: false,
+            retirement: false,
+        };
+        enqueue_install(tx, &removal, None, false, now)?;
     }
     if rotate {
         tx.execute(
