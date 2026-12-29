@@ -70,7 +70,7 @@ fn removal(index: usize, extra: usize) -> RemovalRecord {
     }
 }
 
-fn capture(count: usize, extra: usize) -> CapturedUndoEffects {
+pub(in crate::restore_command) fn capture(count: usize, extra: usize) -> CapturedUndoEffects {
     #[derive(Serialize)]
     struct EffectsFixture {
         version: u8,

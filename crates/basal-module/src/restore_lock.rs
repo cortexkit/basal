@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 pub struct RestoreLock {
     file: File,
     folder: PathBuf,
+    #[cfg(test)]
+    canonical_leaf_supplied: bool,
 }
 
 impl RestoreLock {
@@ -30,6 +32,17 @@ impl RestoreLock {
         sibling_path(self.canonical_folder(), ".undo.ready")
     }
 
+    #[cfg(test)]
+    pub(crate) fn check_publication_leaf(&self) -> io::Result<()> {
+        // Once the destination is absent, a new lock has only the supplied leaf
+        // to reconstruct its sibling names. An alias cannot do that reliably.
+        if self.canonical_leaf_supplied {
+            Ok(())
+        } else {
+            Err(ErrorKind::InvalidInput.into())
+        }
+    }
+
     /// Check the names without opening or following either record.
     pub(crate) fn handoff_present(&self) -> io::Result<bool> {
         Ok(name_exists(&self.pending_path()?)? || name_exists(&self.ready_path()?)?)
@@ -45,7 +58,12 @@ impl RestoreLock {
         let folder = canonical_folder(data_folder)?;
         let file = open_private(&sibling_path(&folder, ".restore.lock")?)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { file, folder }),
+            Ok(()) => Ok(Self {
+                file,
+                #[cfg(test)]
+                canonical_leaf_supplied: data_folder.file_name() == folder.file_name(),
+                folder,
+            }),
             Err(TryLockError::WouldBlock) => Err(ErrorKind::WouldBlock.into()),
             Err(TryLockError::Error(error)) => Err(error),
         }

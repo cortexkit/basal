@@ -683,7 +683,7 @@ fn unreadable() -> RestoreError {
 
 #[cfg(test)]
 #[path = "inventory_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[path = "undo_bindings.rs"]
