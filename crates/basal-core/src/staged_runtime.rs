@@ -1036,6 +1036,17 @@ impl run_driver::Services for Services {
         }
         let answer = match response {
             Ok(reply) => Ok(reply),
+            Err(TransportError::CatalogWaiting) => {
+                return Ok(Reply::Deferred(crate::run_records::Deferred {
+                    position: intent.call.position,
+                    retry_not_before: self.catalog_retry_at(),
+                    cause: "awaiting local Catalog confirmation".into(),
+                    audit_at: intent.audit_at,
+                    proven_unsent: true,
+                    refund_dispatch: true,
+                    attempt: None,
+                }));
+            }
             Err(TransportError::Refused(refusal)) => {
                 if refusal.reason == basal_host::flow_refusal::RefusalReason::NoFlowScope {
                     rt.warn_missing_flow_scope(
@@ -1060,7 +1071,9 @@ impl run_driver::Services for Services {
                         basal_host::Sent::Maybe(basal_host::UnknownReason::ConnectionLost),
                         detail,
                     ),
-                    TransportError::Refused(_) => unreachable!("handled typed refusal"),
+                    TransportError::Refused(_) | TransportError::CatalogWaiting => {
+                        unreachable!("handled typed pre-dispatch results")
+                    }
                 };
                 let proven_unsent = sent == basal_host::Sent::Never;
                 let safe = intent.call.class.safe_to_resend() || proven_unsent;
@@ -1282,7 +1295,12 @@ impl run_driver::Services for Services {
             }
         }
     }
-    fn dispatch_check(&self, tx: &rusqlite::Transaction<'_>, live: &LiveRun) -> Result<()> {
+    fn dispatch_check(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        live: &LiveRun,
+        intent: &Intent,
+    ) -> Result<run_driver::DispatchCheck> {
         let rt = self.runtime()?;
         if rt.is_stopping() {
             return Err(CoreError::Unavailable(
@@ -1295,7 +1313,23 @@ impl run_driver::Services for Services {
         if let Some(reason) = crate::install::revocation(tx, &live.flow_id, live.flow_version)? {
             return Err(CoreError::Invalid(reason));
         }
-        Ok(())
+        if crate::standing::pin_catalog_wait(tx, &live.flow_id, live.flow_version)? {
+            return Ok(run_driver::DispatchCheck::CatalogWaiting {
+                retry_not_before: self.catalog_retry_at(),
+            });
+        }
+        #[derive(serde::Deserialize)]
+        struct FrozenTarget {
+            agent: String,
+        }
+        let target = matches!(intent.call.kind, CallKind::OpFor { .. })
+            .then(|| serde_json::from_str::<FrozenTarget>(intent.frozen_request.as_str()).ok())
+            .flatten()
+            .map(|target| target.agent);
+        Ok(run_driver::DispatchCheck::Authorized(
+            rt.retain_dispatch_scope(tx, live, intent.call.position, target)?
+                .map(|guard| Box::new(guard) as Box<dyn Send>),
+        ))
     }
     fn stopping(&self) -> bool {
         self.runtime().map_or(true, |rt| rt.is_stopping())
@@ -1321,6 +1355,14 @@ impl run_driver::Services for Services {
             )?;
         }
         Ok(())
+    }
+}
+
+impl Services {
+    fn catalog_retry_at(&self) -> i64 {
+        self.config.clock.now_ms().saturating_add(
+            i64::try_from(self.config.install_gate_retry.as_millis()).unwrap_or(i64::MAX),
+        )
     }
 }
 

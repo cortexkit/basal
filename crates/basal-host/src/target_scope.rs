@@ -46,9 +46,16 @@ type TargetResultReporter = Box<dyn FnOnce(Option<(String, String)>) + Send>;
 pub struct TargetLease {
     pub scope: TargetScope,
     pub targets: BTreeSet<String>,
-    pub verify_current: Box<dyn FnOnce() -> Result<(), WireError> + Send>,
+    /// Rechecked before publication and again before configuring the route.
+    pub verify_current: Box<dyn Fn() -> Result<LeaseUse, WireError> + Send>,
     pub report_result: TargetResultReporter,
     pub retire: Box<dyn FnOnce() -> Result<(), WireError> + Send>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LeaseUse {
+    Publish,
+    ExistingOnly,
 }
 
 pub type TargetAuthorizer = dyn Fn(

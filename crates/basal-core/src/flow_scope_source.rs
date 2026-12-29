@@ -116,6 +116,42 @@ pub(super) fn for_run(
     one(conn, now, flow, version, install.as_deref())
 }
 
+pub(super) fn catalog_dispatch(
+    conn: &Connection,
+    now: i64,
+    flow: &str,
+    version: u32,
+    run: &str,
+) -> Result<Option<Candidate>> {
+    let install = catalog_run_install(conn, flow, run)?;
+    Ok(
+        standing::scope_one(conn, now, flow, version, install.as_deref())?
+            .filter(|row| {
+                row.approved
+                    && matches!(
+                        row.source,
+                        standing::Source::CatalogCopy | standing::Source::CatalogTemplate
+                    )
+            })
+            .map(Candidate::from),
+    )
+}
+
+impl Candidate {
+    pub(super) fn same_identity(&self, current: &Self) -> bool {
+        self.flow == current.flow
+            && self.version == current.version
+            && self.install == current.install
+            && self.incarnation == current.incarnation
+            && self.hash == current.hash
+            && self.owner == current.owner
+            && self.manifest == current.manifest
+            && self.bindings == current.bindings
+            && self.catalog == current.catalog
+            && self.instance == current.instance
+    }
+}
+
 pub(super) fn catalog_run_install(
     conn: &Connection,
     flow: &str,

@@ -342,10 +342,11 @@ fn with_module_handle(
 fn targeted_flow_uses_module_scope_apply_and_leaves_other_slots_on_refusal() {
     use basal_host::{
         CallRequest,
-        target_scope::{TargetCall, TargetLease, TargetScope},
+        target_scope::{LeaseUse, TargetCall, TargetLease, TargetScope},
         transport::{SubcTransport, Transport},
     };
     use basal_proto::{CallKind, JsonText};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use subc_protocol::FrameType;
 
     with_module_handle(
@@ -371,19 +372,42 @@ fn targeted_flow_uses_module_scope_apply_and_leaves_other_slots_on_refusal() {
             // not succeed; all three requests must use the registered module handle.
             let transport = SubcTransport::deferred(std::time::Duration::from_millis(100)).unwrap();
             transport.attach_flow_authority(handle.clone(), runtime.clone());
-            transport.set_target_authorizer(Arc::new(|_, call, _, _| {
-                Ok(TargetLease {
-                    scope: TargetScope {
-                        scope_ref: call.agent.clone(),
-                        epoch: if call.agent == "agent-a" { 1 } else { 2 },
-                        delegates: true,
-                        expires_at_ms: call.expires_at_ms,
-                    },
-                    targets: ["plexus".into()].into_iter().collect(),
-                    verify_current: Box::new(|| Ok(())),
-                    report_result: Box::new(|_| {}),
-                    retire: Box::new(|| Ok(())),
-                })
+            let cutover = Arc::new(AtomicBool::new(false));
+            let (at, entered) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let pause = Mutex::new(Some((at, resume)));
+            transport.set_target_authorizer(Arc::new({
+                let cutover = cutover.clone();
+                move |_, call, _, pin| {
+                    let cutover = cutover.clone();
+                    let pinned = pin == Some(call.agent.as_str()) || call.agent == "agent-cutover";
+                    let lease = TargetLease {
+                        scope: TargetScope {
+                            scope_ref: call.agent.clone(),
+                            epoch: if call.agent == "agent-a" { 1 } else { 2 },
+                            delegates: true,
+                            expires_at_ms: call.expires_at_ms,
+                        },
+                        targets: ["plexus".into()].into_iter().collect(),
+                        verify_current: Box::new(move || {
+                            if !cutover.load(Ordering::SeqCst) {
+                                Ok(LeaseUse::Publish)
+                            } else if pinned {
+                                Ok(LeaseUse::ExistingOnly)
+                            } else {
+                                Err(WireError::CatalogWaiting)
+                            }
+                        }),
+                        report_result: Box::new(|_| {}),
+                        retire: Box::new(|| Ok(())),
+                    };
+                    if call.agent == "agent-cutover" {
+                        let (at, resume) = pause.lock().unwrap().take().unwrap();
+                        at.send(()).unwrap();
+                        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    Ok(lease)
+                }
             }));
             let session = transport.flow_scope_session().unwrap();
             transport
@@ -424,6 +448,25 @@ fn targeted_flow_uses_module_scope_apply_and_leaves_other_slots_on_refusal() {
                     .is_err()
             );
             assert_eq!(transport.provider_ready(&key, "plexus", "echo"), Ok(()));
+            call.agent = "agent-cutover".into();
+            std::thread::scope(|s| {
+                let pending = s.spawn(|| transport.target_flow(&request, &call));
+                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                cutover.store(true, Ordering::SeqCst);
+                release.send(()).unwrap();
+                assert_eq!(pending.join().unwrap(), Err(WireError::CatalogWaiting));
+            });
+            call.agent = "agent-a".into();
+            assert_eq!(transport.target_flow(&request, &call).unwrap(), key);
+            // The very same lease does not qualify without its run's pin.
+            let other = CallRequest {
+                run_id: "run-other".into(),
+                ..request.clone()
+            };
+            assert_eq!(
+                transport.target_flow(&other, &call),
+                Err(WireError::CatalogWaiting)
+            );
             let requests = requests.lock().unwrap();
             assert_eq!(
                 requests

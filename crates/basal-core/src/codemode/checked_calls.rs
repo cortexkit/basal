@@ -156,9 +156,10 @@ impl HookCaller for RunHooks {
                     tracing::warn!(provider, code, "a check of tool calls was refused");
                     "refused"
                 }
-                WireError::Typed(_) | WireError::NeverSent(_) | WireError::RouteRefused { .. } => {
-                    "unreachable"
-                }
+                WireError::Typed(_)
+                | WireError::NeverSent(_)
+                | WireError::RouteRefused { .. }
+                | WireError::CatalogWaiting => "unreachable",
             })
     }
 }

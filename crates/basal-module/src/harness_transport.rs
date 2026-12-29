@@ -25,6 +25,7 @@ impl HarnessTransport {
                 Err(WireError::ScopeCut(detail))
             }
             Err(basal_host::TransportError::Refused(refusal)) => Err(WireError::Typed(refusal)),
+            Err(basal_host::TransportError::CatalogWaiting) => Err(WireError::CatalogWaiting),
             Ok(Dispatched::Completed(outcome)) if outcome.settlement == Settlement::Fulfilled => {
                 serde_json::from_str(outcome.value.as_str())
                     .map_err(|e| WireError::Unreadable(e.to_string()))

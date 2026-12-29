@@ -303,6 +303,7 @@ pub(crate) struct Shared {
     pub(crate) flow_head_slots: crate::gate::HeadSlots,
     pub(crate) flow_scope_enabled: AtomicBool,
     pub(crate) flow_scope_progress: Mutex<crate::flow_scope::ScopeProgress>,
+    pub(crate) scope_dispatches: Mutex<crate::flow_scope::ScopeDispatches>,
     /// The access publisher's last pass failed, and it waits before it tries
     /// again.
     pub(crate) flow_scope_backing_off: AtomicBool,
@@ -636,6 +637,7 @@ impl Runtime {
             flow_head_slots: Default::default(),
             flow_scope_enabled: AtomicBool::new(false),
             flow_scope_progress: Default::default(),
+            scope_dispatches: Default::default(),
             flow_scope_backing_off: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             flow_scope_passes: Default::default(),

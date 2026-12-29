@@ -8,6 +8,7 @@ use subc_client_rs::consumer::{
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use crate::flow_scope::{ScopeAuthority, ScopeSession};
+use crate::target_scope::LeaseUse;
 use subc_protocol::scope::{
     ScopeEnd, ScopeEnded, ScopeRecord, ScopeRecordOutcome, ScopeRecordResult,
 };
@@ -16,6 +17,8 @@ use subc_protocol::scope::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
     Typed(crate::flow_refusal::FlowRefusal),
+    /// The local target authorizer did not permit a send while Catalog waits.
+    CatalogWaiting,
     /// Provably never reached the target.
     NeverSent(String),
     /// Sent, and then the route closed or the connection failed before a
@@ -65,6 +68,7 @@ impl std::fmt::Display for WireError {
                     .unwrap_or_else(|| refusal.message())
             ),
             Self::NeverSent(message) => write!(f, "not sent: {message}"),
+            Self::CatalogWaiting => write!(f, "not sent: awaiting local Catalog confirmation"),
             Self::Unknown(message) => write!(f, "outcome unknown: {message}"),
             Self::ScopeCut(message) => write!(f, "scope closed: {message}"),
             Self::TimedOut(message) => write!(f, "timed out: {message}"),
@@ -90,7 +94,8 @@ impl WireError {
     pub fn unknown_reason(&self) -> Option<crate::UnknownReason> {
         use crate::UnknownReason;
         match self {
-            Self::NeverSent(_)
+            Self::CatalogWaiting
+            | Self::NeverSent(_)
             | Self::Refused { .. }
             | Self::RefusedDetails { .. }
             | Self::RouteRefused { .. }
@@ -1511,12 +1516,19 @@ impl Transport for SubcTransport {
         let lease = authorize(request, call, session, pin.as_deref())?;
         let selector = lease.scope.selector();
         let key = lease.scope.route_key();
-        if self
+        let ended = self
             .routes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .ended(&key)
-        {
+            .ended(&key);
+        if ended {
+            if pin.as_deref() != Some(lease.scope.scope_ref.as_str())
+                && matches!((lease.verify_current)(), Err(WireError::CatalogWaiting))
+            {
+                // A just-reserved lease can be ended by cutover before it is
+                // even published. This is not the loss of the run's pinned lease.
+                return Err(WireError::CatalogWaiting);
+            }
             (lease.retire)()?;
             return Err(WireError::Refused {
                 code: "scope_ended".into(),
@@ -1531,13 +1543,16 @@ impl Transport for SubcTransport {
             lease.scope.expires_at_ms as u64,
             &lease.targets,
         );
-        if !self
+        let accepted = self
             .flow_authority
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .authority
-            .accepted_record(&record)
-        {
+            .accepted_record(&record);
+        if !accepted {
+            if (lease.verify_current)()? == LeaseUse::ExistingOnly {
+                return Err(WireError::CatalogWaiting);
+            }
             let results = self.publish_flow_scopes(session, vec![record.clone()], Vec::new())?;
             if let Some(refused) = results
                 .into_iter()
@@ -1554,7 +1569,7 @@ impl Transport for SubcTransport {
                 return Err(WireError::Refused { code, message });
             }
         }
-        (lease.verify_current)()?;
+        let allowed = (lease.verify_current)()?;
         let state = self
             .flow_authority
             .lock()
@@ -1574,17 +1589,27 @@ impl Transport for SubcTransport {
                     message: "target scope ended before dispatch".into(),
                 });
             }
-            routes.configure(&key, Some(crate::flow_scope::registered(&record)));
+            if allowed == LeaseUse::ExistingOnly {
+                // Verification cannot turn a missing route or a record this
+                // call just published into retained authority.
+                if !accepted || !routes.configured(&key) {
+                    return Err(WireError::CatalogWaiting);
+                }
+            } else {
+                routes.configure(&key, Some(crate::flow_scope::registered(&record)));
+            }
         }
-        self.target_scopes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pin(
-                &request.run_id,
-                &call.agent,
-                lease.scope,
-                i64::try_from(now).unwrap_or(i64::MAX),
-            );
+        if allowed == LeaseUse::Publish {
+            self.target_scopes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pin(
+                    &request.run_id,
+                    &call.agent,
+                    lease.scope,
+                    i64::try_from(now).unwrap_or(i64::MAX),
+                );
+        }
         drop(state);
         (lease.report_result)(None);
         Ok(key)
@@ -2336,6 +2361,7 @@ fn routed_bind_error(error: WireError) -> WireError {
         Err(error) => error,
     };
     let message = match error {
+        WireError::CatalogWaiting => return WireError::CatalogWaiting,
         WireError::Typed(refusal) => refusal.message().to_owned(),
         WireError::NeverSent(message)
         | WireError::Unknown(message)

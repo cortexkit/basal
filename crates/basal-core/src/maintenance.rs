@@ -6,12 +6,11 @@
 
 use crate::{Result, Runtime, clock::timer_due};
 
-/// The earliest due time of a schedule. A flow frozen by a move waits without
-/// waking the engine.
+/// The earliest due time that can be planned without waiting for another wake.
 fn next_schedule_sql() -> String {
     format!(
         "SELECT MIN(next_due_ms) FROM schedules WHERE state='active' AND {}",
-        crate::agent_move::not_held("schedules.flow_id")
+        crate::schedule::tick::can_plan("schedules.flow_id")
     )
 }
 

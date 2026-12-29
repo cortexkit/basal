@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use basal_proto::util::lock;
 
-use crate::{CoreError, Manifest, Result, install, install::Approved};
+use crate::{CoreError, Manifest, Result, install::Approved};
 
 use super::Notice;
 
@@ -116,7 +116,8 @@ impl EventSubscribers {
             .collect::<rusqlite::Result<_>>()?;
         let mut index = Self::default();
         for flow in flows {
-            let manifest = install::approved(conn, &flow).and_then(|approved| {
+            let waiting = crate::standing::flow_catalog_wait(conn, &flow)?;
+            let manifest = super::subscription(conn, &flow, waiting).and_then(|approved| {
                 approved
                     .map(|approved| super::event_manifest(conn, manifests, &approved, &flow))
                     .transpose()

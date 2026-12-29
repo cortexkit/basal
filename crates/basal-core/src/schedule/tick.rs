@@ -175,6 +175,9 @@ fn plan_flow_in(
     config: &SchedulerConfig,
     announce_next_due: bool,
 ) -> Result<Option<Planned>> {
+    if crate::standing::flow_catalog_wait(tx, flow_id)? {
+        return Ok(None);
+    }
     let Some(row) = table::load(tx, flow_id)? else {
         return Ok(None);
     };
@@ -243,19 +246,26 @@ fn plan_flow_in(
     }))
 }
 
-/// Active schedules whose next due time is not after `now`. A flow frozen
-/// by a move is left unplanned, so its due times pass into missed time that
-/// its `missed` policy settles once the freeze lifts.
+/// Active schedules whose next due time is not after `now`. A flow frozen by
+/// a move or awaiting Catalog confirmation is left unplanned for its missed policy.
 pub fn due_flows(c: &rusqlite::Connection, now: Timestamp) -> Result<Vec<String>> {
     let mut stmt = c.prepare(&format!(
         "SELECT flow_id FROM schedules WHERE state = 'active' AND next_due_ms IS NOT NULL \
          AND next_due_ms <= ?1 AND {} ORDER BY next_due_ms, flow_id",
-        crate::agent_move::not_held("schedules.flow_id")
+        can_plan("schedules.flow_id")
     ))?;
     let ids = stmt
         .query_map([to_ms(now)], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(ids)
+}
+
+pub(crate) fn can_plan(flow: &str) -> String {
+    format!(
+        "{} AND {}",
+        crate::agent_move::not_held(flow),
+        crate::standing::not_waiting_catalog(flow)
+    )
 }
 
 /// Active schedules that are not yet due and were last written before the clock
@@ -268,7 +278,7 @@ pub(crate) fn flows_from_the_future(
     let mut stmt = c.prepare(&format!(
         "SELECT flow_id FROM schedules WHERE state = 'active' AND updated_at > ?2 \
          AND (next_due_ms IS NULL OR next_due_ms > ?1) AND {} ORDER BY flow_id",
-        crate::agent_move::not_held("schedules.flow_id")
+        can_plan("schedules.flow_id")
     ))?;
     let now = to_ms(now);
     let ids = stmt

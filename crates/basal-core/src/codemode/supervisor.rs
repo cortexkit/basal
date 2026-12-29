@@ -3992,6 +3992,11 @@ fn map_answer_inner(result: std::result::Result<Value, WireError>, own_scope: bo
         Err(WireError::NeverSent(message)) => {
             Mapped::rejected(Outcome::ToolUnavailable, "tool_unavailable", &message)
         }
+        Err(error @ WireError::CatalogWaiting) => Mapped::rejected(
+            Outcome::ToolUnavailable,
+            "tool_unavailable",
+            &error.to_string(),
+        ),
         Err(WireError::Unknown(message) | WireError::ScopeCut(message)) => {
             Mapped::rejected(Outcome::OutcomeUnknown, "connection_lost", &message)
         }

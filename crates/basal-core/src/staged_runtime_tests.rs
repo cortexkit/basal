@@ -43,6 +43,7 @@ struct TestHost {
     /// Whether nothing says any more what an operation does.
     class_unknown: AtomicBool,
     readiness: Mutex<Option<basal_host::flow_refusal::FlowRefusal>>,
+    before_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Host for TestHost {
     fn provider_ready(
@@ -83,6 +84,10 @@ impl Host for TestHost {
         (!self.class_unknown.load(Ordering::SeqCst)).then(|| self.classify(kind))
     }
     fn dispatch(&self, request: &CallRequest) -> std::result::Result<Dispatched, TransportError> {
+        let before_send = self.before_send.lock().unwrap().take();
+        if let Some(before_send) = before_send {
+            before_send();
+        }
         self.sent.lock().unwrap().push(request.clone());
         if let Some(reply) = self.transports.lock().unwrap().pop_front() {
             return reply;

@@ -76,7 +76,12 @@ pub trait Services: CloseDriver + Send + Sync + 'static {
     /// The final zero-write probe runs in a lease-fenced Store::write immediately
     /// before dispatch. It checks runtime stopping and revocation using only
     /// control-plane state, without a host call.
-    fn dispatch_check(&self, tx: &rusqlite::Transaction<'_>, run: &LiveRun) -> Result<()>;
+    fn dispatch_check(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        run: &LiveRun,
+        intent: &Intent,
+    ) -> Result<DispatchCheck>;
     fn removed(&self, _run: &LiveRun) -> Result<bool> {
         Ok(false)
     }
@@ -106,6 +111,11 @@ pub trait Services: CloseDriver + Send + Sync + 'static {
     fn saturated(&self, _: &rusqlite::Transaction<'_>, _: &LiveRun, _: &str) -> Result<()> {
         Ok(())
     }
+}
+
+pub enum DispatchCheck {
+    Authorized(Option<Box<dyn Send>>),
+    CatalogWaiting { retry_not_before: i64 },
 }
 
 /// What host preparation may read about a run. It is copied while holding the
@@ -1391,19 +1401,33 @@ impl Dispatch {
             .deadline(self.deadline_at, self.driver.services.slept_ms())
     }
 
+    fn not_sent(&self, retry_not_before: i64, cause: &str) -> Reply {
+        Reply::Deferred(crate::run_records::Deferred {
+            position: self.intent.call.position,
+            retry_not_before,
+            cause: cause.into(),
+            audit_at: self.intent.audit_at,
+            proven_unsent: true,
+            refund_dispatch: true,
+            attempt: None,
+        })
+    }
+
     /// Embedders may move this owned dispatch to a thread. It is already synced
     /// and counted, so close can stop the worker without racing the host reply.
     pub fn send(self) -> Result<()> {
         // A plain read checks only the in-memory cut bit. Store::write checks
         // the persisted lease epoch inside an IMMEDIATE transaction, preventing
         // a process whose lease was taken over from sending. The transaction
-        // changes no rows; the lock is for the lease fence, not revocation order.
-        let check = self
-            .driver
-            .store
-            .write(|tx| self.driver.services.dispatch_check(tx, &self.live));
-        let reply = if let Err(error) = check {
-            match error {
+        // changes no rows. This orders authorization with Catalog cutover;
+        // the transaction and actor locks are not held when the call leaves.
+        let check = self.driver.store.write(|tx| {
+            self.driver
+                .services
+                .dispatch_check(tx, &self.live, &self.intent)
+        });
+        let reply = match check {
+            Err(error) => match error {
                 CoreError::Invalid(reason) => {
                     let uncertain = self.intent.attempts > 1
                         && self.intent.call.class != StoredClass::Query
@@ -1430,36 +1454,37 @@ impl Dispatch {
                     }
                 }
                 other => return Err(other),
+            },
+            Ok(DispatchCheck::CatalogWaiting { retry_not_before }) => {
+                self.not_sent(retry_not_before, "awaiting local Catalog confirmation")
             }
-        } else if self.driver.services.now_ms() >= self.deadline() {
-            Reply::Deferred(crate::run_records::Deferred {
-                position: self.intent.call.position,
-                retry_not_before: self.deadline(),
-                cause: "run deadline elapsed before dispatch".into(),
-                audit_at: self.intent.audit_at,
-                proven_unsent: true,
-                refund_dispatch: true,
-                attempt: None,
-            })
-        } else {
-            match self.driver.services.dispatch(&self.live, &self.intent) {
-                Ok(reply) => reply,
-                // The store failed or the runtime is stopping, as in the check
-                // above: record nothing and let recovery decide about this
-                // call from its synced Intent.
-                Err(error @ (CoreError::Cut | CoreError::Store(_) | CoreError::Unavailable(_))) => {
-                    return Err(error);
-                }
-                Err(error) => {
-                    // The record keeps one of the fixed reasons only, since
-                    // the operator's card is written from it.
-                    tracing::warn!(
-                        run_id = %self.live.run_id,
-                        position = self.intent.call.position,
-                        %error,
-                        "a call's reply could not be processed; its outcome is unknown"
-                    );
-                    Reply::Unknown(basal_host::UnknownReason::ReplyUnreadable.as_str().into())
+            Ok(DispatchCheck::Authorized(_scope))
+                if self.driver.services.now_ms() >= self.deadline() =>
+            {
+                self.not_sent(self.deadline(), "run deadline elapsed before dispatch")
+            }
+            Ok(DispatchCheck::Authorized(_scope)) => {
+                match self.driver.services.dispatch(&self.live, &self.intent) {
+                    Ok(reply) => reply,
+                    // The store failed or the runtime is stopping, as in the check
+                    // above: record nothing and let recovery decide about this
+                    // call from its synced Intent.
+                    Err(
+                        error @ (CoreError::Cut | CoreError::Store(_) | CoreError::Unavailable(_)),
+                    ) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        // The record keeps one of the fixed reasons only, since
+                        // the operator's card is written from it.
+                        tracing::warn!(
+                            run_id = %self.live.run_id,
+                            position = self.intent.call.position,
+                            %error,
+                            "a call's reply could not be processed; its outcome is unknown"
+                        );
+                        Reply::Unknown(basal_host::UnknownReason::ReplyUnreadable.as_str().into())
+                    }
                 }
             }
         };

@@ -365,6 +365,33 @@ fn approving_a_new_version_lets_a_run_go_on_that_the_installation_approved() {
         Gate::Open
     ));
 
+    let Admission::Admitted { run_id: card_run } =
+        rt.admit_trigger(flow, "by-card", JsonText::null()).unwrap()
+    else {
+        panic!("the card-approved version did not admit its trigger");
+    };
+    let wait = |waiting: bool| {
+        rt.store()
+            .write(|tx| {
+                Ok(tx.execute(
+            "UPDATE catalog_installs SET awaiting_local_check=?1 WHERE installed=1 AND package=?2",
+            rusqlite::params![waiting, PACKAGE],
+        )?)
+            })
+            .unwrap();
+    };
+    wait(true);
+    for run in [&run_id, &card_run] {
+        assert!(matches!(
+            retained_catalog_install_gate(rt, run),
+            Gate::Deferred
+        ));
+    }
+    wait(false);
+    for run in [&run_id, &card_run] {
+        assert!(matches!(retained_catalog_install_gate(rt, run), Gate::Open));
+    }
+
     // Once the package is no longer installed, its installation approves nothing.
     rt.store()
         .write(|tx| Ok(tx.execute("UPDATE catalog_installs SET installed=0", [])?))

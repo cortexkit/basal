@@ -157,6 +157,7 @@ pub fn error_value(from: &str, error: WireError) -> Value {
         WireError::Unreadable(cause) => unavailable(format!(
             "Basal could not read the answer of {from} ({cause}). Trying again won't help until one of them is updated."
         )),
+        WireError::CatalogWaiting => unavailable(error.to_string()),
     }
 }
 

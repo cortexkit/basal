@@ -2,7 +2,7 @@
 use basal_host::{
     CallRequest,
     flow_scope::ScopeSession,
-    target_scope::{TargetCall, TargetLease, TargetScope},
+    target_scope::{LeaseUse, TargetCall, TargetLease, TargetScope},
     transport::{Transport, WireError},
 };
 use rusqlite::params;
@@ -12,6 +12,12 @@ use super::{publisher, source};
 use crate::{CoreError, Runtime};
 
 const MAX_SCOPE_WINDOW_MS: i64 = 24 * 3_600_000;
+
+enum LeaseDecision {
+    Allowed(LeaseUse),
+    Waiting,
+    NotApproved,
+}
 
 fn not_approved() -> WireError {
     source::refused("flow_not_approved", "flow version is not approved")
@@ -63,6 +69,55 @@ fn lease_end(manifest: &Value, now: i64, requested: i64) -> Result<i64, WireErro
 }
 
 impl Runtime {
+    fn target_lease_use(
+        &self,
+        conn: &rusqlite::Connection,
+        request: &CallRequest,
+        candidate: &source::Candidate,
+        session: ScopeSession,
+        agent: &str,
+        pinned: bool,
+    ) -> crate::Result<LeaseDecision> {
+        let now = self.config.clock.now_ms();
+        let Some(current) = source::for_run(
+            conn,
+            now,
+            &request.flow_id,
+            candidate.version,
+            &request.run_id,
+        )?
+        else {
+            return Ok(LeaseDecision::NotApproved);
+        };
+        if !current.same_identity(candidate) {
+            return Ok(LeaseDecision::NotApproved);
+        }
+        if current.approved {
+            return Ok(LeaseDecision::Allowed(LeaseUse::Publish));
+        }
+        if !crate::standing::pin_catalog_wait(conn, &request.flow_id, candidate.version)? {
+            return Ok(LeaseDecision::NotApproved);
+        }
+        let dispatches = basal_proto::util::lock(&self.shared.scope_dispatches);
+        Ok(
+            if pinned
+                && session.synced
+                && dispatches
+                    .active
+                    .get(&(request.run_id.clone(), request.position))
+                    .is_some_and(|active| {
+                        active.connection == session.connection
+                            && active.candidate.same_identity(&current)
+                            && active.target.as_deref() == Some(agent)
+                    })
+            {
+                LeaseDecision::Allowed(LeaseUse::ExistingOnly)
+            } else {
+                LeaseDecision::Waiting
+            },
+        )
+    }
+
     pub(super) fn authorize_target(
         &self,
         transport: &dyn Transport,
@@ -83,14 +138,31 @@ impl Runtime {
                 "flow, positive version, agent and future expiry required",
             ));
         }
-        let candidate = self
+        let (candidate, mode) = self
             .store()
             .read(|conn| {
-                source::for_run(conn, now, &request.flow_id, call.version, &request.run_id)
+                let candidate =
+                    source::for_run(conn, now, &request.flow_id, call.version, &request.run_id)?;
+                let mode = if let Some(candidate) = &candidate {
+                    self.target_lease_use(
+                        conn,
+                        request,
+                        candidate,
+                        session,
+                        &call.agent,
+                        pin.is_some(),
+                    )?
+                } else {
+                    LeaseDecision::NotApproved
+                };
+                Ok((candidate, mode))
             })
-            .map_err(store_error)?
-            .filter(|source| source.approved)
-            .ok_or_else(not_approved)?;
+            .map_err(store_error)?;
+        let candidate = match (candidate, mode) {
+            (Some(candidate), LeaseDecision::Allowed(_)) => candidate,
+            (_, LeaseDecision::Waiting) => return Err(WireError::CatalogWaiting),
+            _ => return Err(not_approved()),
+        };
         let manifest = candidate.manifest().map_err(store_error)?;
         let audience = manifest
             .get("audience")
@@ -171,16 +243,23 @@ impl Runtime {
         if progress.connection != Some(session.connection) {
             return Err(WireError::NeverSent("flow scope session changed".into()));
         }
-        let (scope_ref, epoch, expires_at_ms) = self.store().write(|tx| {
+        let (lease, waiting) = self.store().write(|tx| {
             let checked_at = self.config.clock.now_ms();
-            if call.expires_at_ms <= checked_at || !source::for_run(tx, checked_at, &request.flow_id, call.version, &request.run_id)?
-                .is_some_and(|current| current.approved && current.install == candidate.install
-                    && current.hash == candidate.hash && current.incarnation == candidate.incarnation
-                    && current.manifest == candidate.manifest && current.bindings == candidate.bindings) {
-                return Ok(None);
+            if call.expires_at_ms <= checked_at {
+                return Ok((None, false));
+            }
+            match self.target_lease_use(tx, request, &candidate, session, &call.agent, pin.is_some())? {
+                LeaseDecision::Allowed(LeaseUse::ExistingOnly) => {
+                    let lease = publisher::reusable_target(tx, &candidate, call, checked_at, pin)?
+                        .filter(|(reference, _, _)| pin == Some(reference.as_str()));
+                    return Ok((lease, true));
+                }
+                LeaseDecision::Allowed(LeaseUse::Publish) => {}
+                LeaseDecision::Waiting => return Ok((None, true)),
+                LeaseDecision::NotApproved => return Ok((None, false)),
             }
             if let Some(lease) = publisher::reusable_target(tx, &candidate, call, checked_at, pin)? {
-                return Ok(Some(lease));
+                return Ok((Some(lease), false));
             }
             // The publisher ends this lease when it expires.
             self.store().overview_changes().scope.mark();
@@ -189,8 +268,15 @@ impl Runtime {
             tx.execute("INSERT INTO flow_scope_sessions(ref,epoch,flow_id,version,install_id,incarnation,agent_id,expires_at_ms)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![reference,crate::store::sqlite_integer(epoch)?,candidate.flow,candidate.version,candidate.install,crate::store::sqlite_integer(candidate.incarnation)?,call.agent,expires_at_ms])?;
-            Ok(Some((reference, epoch, expires_at_ms)))
-        }).map_err(store_error)?.ok_or_else(not_approved)?;
+            Ok((Some((reference, epoch, expires_at_ms)), false))
+        }).map_err(store_error)?;
+        let (scope_ref, epoch, expires_at_ms) = lease.ok_or_else(|| {
+            if waiting {
+                WireError::CatalogWaiting
+            } else {
+                not_approved()
+            }
+        })?;
         drop(progress);
         let rt = self.clone();
         let reference = scope_ref.clone();
@@ -200,6 +286,12 @@ impl Runtime {
         let version = candidate.version;
         let retire_rt = self.clone();
         let retire_ref = scope_ref.clone();
+        let pinned = pin == Some(scope_ref.as_str());
+        let target_agent = call.agent.clone();
+        let target_pin = (request.run_id.clone(), target_agent.clone());
+        let dispatch = (request.run_id.clone(), request.position);
+        let request = request.clone();
+        let accepted_identity = candidate.clone();
         Ok(TargetLease {
             scope: TargetScope {
                 scope_ref,
@@ -210,13 +302,22 @@ impl Runtime {
             targets,
             verify_current: Box::new(move || {
                 let now = rt.config.clock.now_ms();
-                let current = rt.store().read(|conn| {
-                    let Some(source) = source::one(conn, now, &candidate.flow, candidate.version, candidate.catalog_install())? else { return Ok(false); };
-                    Ok(source.approved && source.install == candidate.install && source.incarnation == candidate.incarnation
-                        && conn.query_row("SELECT EXISTS(SELECT 1 FROM flow_scope_sessions WHERE ref=?1 AND epoch=?2 AND ended_at_ms IS NULL AND expires_at_ms>?3)",
-                            params![reference, crate::store::sqlite_integer(epoch)?, now], |row| row.get::<_, bool>(0))?)
+                let mode = rt.store().write(|tx| {
+                    let mode = rt.target_lease_use(tx, &request, &candidate, session, &target_agent, pinned)?;
+                    let open = tx.query_row("SELECT EXISTS(SELECT 1 FROM flow_scope_sessions WHERE ref=?1 AND epoch=?2 AND ended_at_ms IS NULL AND expires_at_ms>?3)",
+                        params![reference, crate::store::sqlite_integer(epoch)?, now], |row| row.get::<_, bool>(0))?;
+                    Ok(match (mode, open) {
+                        (LeaseDecision::Waiting, _) if expires_at_ms > now => LeaseDecision::Waiting,
+                        (LeaseDecision::Allowed(LeaseUse::ExistingOnly), false) if expires_at_ms > now => LeaseDecision::Waiting,
+                        (mode, true) => mode,
+                        _ => LeaseDecision::NotApproved,
+                    })
                 }).map_err(store_error)?;
-                if current { Ok(()) } else { Err(not_approved()) }
+                match mode {
+                    LeaseDecision::Allowed(mode) => Ok(mode),
+                    LeaseDecision::Waiting => Err(WireError::CatalogWaiting),
+                    LeaseDecision::NotApproved => Err(not_approved()),
+                }
             }),
             report_result: Box::new(move |result| {
                 let mut progress = report_rt
@@ -225,7 +326,7 @@ impl Runtime {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 if progress.connection == Some(session.connection) {
-                    let key = (report_flow.clone(), version, report_ref);
+                    let key = (report_flow.clone(), version, report_ref.clone());
                     if let Some((code, message)) = result {
                         progress.target_issues.insert(
                             key,
@@ -241,6 +342,25 @@ impl Runtime {
                         );
                     } else {
                         progress.target_issues.remove(&key);
+                        let key = (report_ref, epoch);
+                        if let Some(active) =
+                            basal_proto::util::lock(&report_rt.shared.scope_dispatches)
+                                .active
+                                .get_mut(&dispatch)
+                            && active.connection == session.connection
+                            && active.candidate.same_identity(&accepted_identity)
+                            && active.target.as_deref() == Some(target_pin.1.as_str())
+                        {
+                            active.target_lease = Some(key.clone());
+                        }
+                        progress.accepted_targets.insert(
+                            target_pin,
+                            publisher::AcceptedTarget {
+                                key,
+                                source: accepted_identity,
+                                expires_at: expires_at_ms,
+                            },
+                        );
                     }
                 }
             }),

@@ -4,6 +4,161 @@ use basal_host::{
     flow_refusal::{FlowRefusal, RefusalReason},
 };
 
+fn catalog_copy(f: &Fixture) {
+    f.install(
+        "cutover",
+        1,
+        json!({"ops":[{"module":"test","op":"keyed"}]}),
+    );
+    f.rt.store().write(|tx| {
+        tx.execute_batch("INSERT INTO catalog_installs(package,version,item_id,incarnation,code_hash,script,manifest,state_epoch,op_kinds,generation,installed)
+            SELECT 'catalog',version,'item','incarnation',code_hash,script,manifest,1,'[]',1,1 FROM installs WHERE flow_id='cutover';
+            UPDATE flows SET package='catalog',owner='agent_reader' WHERE flow_id='cutover';
+            INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,version,approved_via,serving_install_id)
+            VALUES('cutover','catalog','agent_reader','on',1,1,'catalog_install','catalog-install');")?;
+        Ok(())
+    }).unwrap();
+}
+
+fn catalog_wait(store: &Store, waiting: bool) {
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE catalog_installs SET awaiting_local_check=?1 WHERE package='catalog'",
+                [waiting],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn waiting_catalog_dispatch_records_unsent_through_restart() {
+    struct CutBeforeSend(Mutex<Option<Arc<Store>>>);
+    impl crate::Hooks for CutBeforeSend {
+        fn at(&self, _: &str, boundary: &crate::Boundary) -> crate::Step {
+            if matches!(boundary, crate::Boundary::DriverSynced { .. })
+                && let Some(store) = self.0.lock().unwrap().take()
+            {
+                catalog_wait(&store, true);
+            }
+            crate::Step::Continue
+        }
+    }
+    for prior_send in [false, true] {
+        let hooks = Arc::new(CutBeforeSend(Mutex::new(None)));
+        let f = Fixture::with_hooks(true, hooks.clone());
+        catalog_copy(&f);
+        let id = f.admit("cutover", "first");
+        let blocked = WorkerMessage::Blocked { awaiting: vec![0] };
+        let first = || {
+            vec![
+                op(0, "keyed", json!({})),
+                blocked.clone(),
+                suspended(vec![0]),
+            ]
+        };
+        if prior_send {
+            f.host
+                .transports
+                .lock()
+                .unwrap()
+                .push_back(Err(TransportError::Unavailable {
+                    sent: Sent::Maybe(UnknownReason::ConnectionLost),
+                    detail: "route lost".into(),
+                }));
+            assert_eq!(
+                f.rt.activate(&id, &mut ScriptedWorker::new(first()))
+                    .unwrap(),
+                ActivationEnd::Suspended { awaited: vec![0] }
+            );
+            f.rt.quiesce();
+            let retry =
+                f.rt.fixture_call_state(&id, 0)
+                    .unwrap()
+                    .deferred
+                    .unwrap()
+                    .retry_not_before;
+            f.clock.set(retry);
+        }
+        *hooks.0.lock().unwrap() = Some(f.rt.shared.store.clone());
+        let started = f.clock.now_ms();
+        let messages = if prior_send {
+            vec![blocked.clone(), suspended(vec![0])]
+        } else {
+            first()
+        };
+        assert_eq!(
+            f.rt.activate(&id, &mut ScriptedWorker::new(messages))
+                .unwrap(),
+            ActivationEnd::Suspended { awaited: vec![0] }
+        );
+        f.rt.quiesce();
+        assert_eq!(f.host.sent.lock().unwrap().len(), usize::from(prior_send));
+        let state = f.rt.fixture_call_state(&id, 0).unwrap();
+        let deferred = state.deferred.clone().unwrap();
+        assert!(deferred.proven_unsent && deferred.refund_dispatch);
+        assert!(
+            deferred.retry_not_before
+                >= started + f.rt.config.install_gate_retry.as_millis() as i64
+        );
+        assert_eq!(state.prior_maybe_sent(), prior_send);
+
+        let f = f.restart();
+        let recovered = f.rt.fixture_call_state(&id, 0).unwrap();
+        assert_eq!(recovered.deferred, Some(deferred.clone()));
+        assert_eq!(recovered.prior_maybe_sent(), prior_send);
+        assert!(!f.rt.startable().unwrap().iter().any(|(run, _)| run == &id));
+        catalog_wait(f.rt.store(), false);
+        f.clock.set(deferred.retry_not_before);
+        let mut worker = ScriptedWorker::new(vec![blocked, finished()]);
+        assert!(matches!(
+            f.rt.activate(&id, &mut worker).unwrap(),
+            ActivationEnd::Succeeded { .. }
+        ));
+        assert_eq!(
+            f.host.sent.lock().unwrap().len(),
+            usize::from(prior_send) + 1
+        );
+        assert_eq!(f.host.committed.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn waiting_catalog_dispatch_already_authorized_settles_after_cutover() {
+    let f = Fixture::new(true);
+    catalog_copy(&f);
+    let id = f.admit("cutover", "first");
+    let (entered, at) = std::sync::mpsc::channel();
+    let (release, paused) = std::sync::mpsc::channel();
+    *f.host.before_send.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        paused.recv_timeout(Duration::from_secs(10)).unwrap();
+    }));
+    std::thread::scope(|s| {
+        let run = s.spawn(|| {
+            let mut worker = ScriptedWorker::new(vec![
+                op(0, "keyed", json!({})),
+                WorkerMessage::Blocked { awaiting: vec![0] },
+                finished(),
+            ]);
+            f.rt.activate(&id, &mut worker).unwrap()
+        });
+        at.recv_timeout(Duration::from_secs(10)).unwrap();
+        // These both finish while transport waits: no actor or SQLite lock
+        // can be held by the earlier dispatch.
+        catalog_wait(f.rt.store(), true);
+        assert!(f.rt.fixture_call_state(&id, 0).unwrap().intent.is_some());
+        release.send(()).unwrap();
+        assert!(matches!(
+            run.join().unwrap(),
+            ActivationEnd::Succeeded { .. }
+        ));
+    });
+    assert_eq!(f.host.sent.lock().unwrap().len(), 1);
+    assert_eq!(f.host.committed.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn keyed_transport_retries_keep_the_key_and_acknowledge_the_actual_attempt() {
     let f = Fixture::new(true);

@@ -389,6 +389,20 @@ pub(crate) fn after_first_approval(
     Ok(false)
 }
 
+// For a waiting Catalog flow, the pin describes which notices to queue. It
+// cannot be used to admit those notices or to select a different source.
+pub(crate) fn subscription(
+    conn: &rusqlite::Connection,
+    flow: &str,
+    waiting: bool,
+) -> Result<Option<install::Approved>> {
+    if waiting {
+        Ok(crate::standing::approval_for_restore_review(conn, flow)?.map(|(_, pin)| pin))
+    } else {
+        install::approved(conn, flow)
+    }
+}
+
 pub(crate) fn offer_with(
     tx: &Transaction,
     flow: &str,
@@ -834,6 +848,25 @@ impl Runtime {
             .as_ref()
             .and_then(|(_, _, _, refusal)| refusal.clone());
         let attempt = saved.map_or(1, |(_, attempt, _, _)| attempt.saturating_add(1));
+        // The preamble fetches a body before the worker has a Dispatch. Order
+        // its query with Catalog cutover too, without holding the writer over
+        // the fetch or recording a body attempt when no query can be made.
+        let (waiting, _scope) = self.store().write(|tx| {
+            let live = crate::run_store_sql::live(tx, &run.run_id)?
+                .ok_or_else(|| CoreError::NoSuchRun(run.run_id.clone()))?;
+            if crate::standing::pin_catalog_wait(tx, &live.flow_id, live.flow_version)? {
+                Ok((true, None))
+            } else {
+                Ok((
+                    false,
+                    self.retain_dispatch_scope(tx, &live, u64::MAX, None)?,
+                ))
+            }
+        })?;
+        if waiting {
+            self.back_off(&run.run_id, None)?;
+            return Ok(Preamble::Retry);
+        }
         // A durable query intent precedes the send; a crash may repeat the
         // read, but a committed body is always replayed without another call.
         {

@@ -121,6 +121,9 @@ pub(crate) fn admits_creation(
     ctx: &AdmitContext,
 ) -> Result<bool> {
     use crate::rate::{Take, run_fits};
+    if crate::standing::flow_catalog_wait(conn, flow)? {
+        return Ok(false);
+    }
     let gate = admission::gate_with_slots(
         conn,
         flow,
@@ -271,6 +274,9 @@ impl RunAdmission {
             if let Some(run_id) = existing {
                 return Ok(Admission::Duplicate { run_id });
             }
+        }
+        if crate::standing::flow_catalog_wait(tx, flow)? {
+            return Ok(Admission::Frozen);
         }
         let attempt = retry.unwrap_or(1);
         let read;
@@ -521,7 +527,8 @@ impl RunAdmission {
     ) -> Result<()> {
         #[cfg(test)]
         self.store.event_subscriptions.count_offer();
-        let Some(approved) = install::approved(tx, flow)? else {
+        let waiting = crate::standing::flow_catalog_wait(tx, flow)?;
+        let Some(approved) = events::subscription(tx, flow, waiting)? else {
             return Ok(());
         };
         // A flow without an event trigger never matches; skipping it here also
@@ -550,6 +557,9 @@ impl RunAdmission {
             return Ok(());
         }
         events::offer_with(tx, flow, notice, ctx, report, |trigger| {
+            if waiting {
+                return Ok(Admission::Frozen);
+            }
             self.current(
                 tx,
                 flow,
@@ -577,10 +587,10 @@ impl RunAdmission {
         // This read is only a no-work fast path. All planning, expiry and
         // admission checks still share the fenced commit below when work exists.
         let (due, waiting) = self.store.read(|c| {
-            let not_held = crate::agent_move::not_held("schedules.flow_id");
+            let can_plan = schedule::tick::can_plan("schedules.flow_id");
             let due: bool = c.prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM schedules WHERE state='active' AND next_due_ms<=?1 AND {not_held})
-                  OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?3 AND {not_held})
+                "SELECT EXISTS(SELECT 1 FROM schedules WHERE state='active' AND next_due_ms<=?1 AND {can_plan})
+                  OR EXISTS(SELECT 1 FROM schedules WHERE state='active' AND updated_at>?3 AND {can_plan})
                   OR EXISTS(SELECT 1 FROM template_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)
                   OR EXISTS(SELECT 1 FROM flow_version_event_outbox WHERE published_at IS NOT NULL AND published_at<?2)"
             ))?.query_row(
@@ -599,7 +609,7 @@ impl RunAdmission {
             }
             let mut fires = c.prepare_cached(&format!(
                 "SELECT DISTINCT flow_id FROM schedule_fires WHERE {}",
-                crate::agent_move::not_held("schedule_fires.flow_id")
+                schedule::tick::can_plan("schedule_fires.flow_id")
             ))?;
             let mut flows = fires.query_map([], |r| r.get::<_, String>(0))?.peekable();
             if flows.peek().is_none() {
@@ -661,7 +671,13 @@ impl RunAdmission {
         ctx: &AdmitContext,
         report: &mut TickReport,
     ) -> Result<()> {
-        let mut blocked = BTreeSet::new();
+        let mut blocked = tx
+            .prepare_cached(&format!(
+                "SELECT DISTINCT flow_id FROM schedule_fires WHERE NOT ({})",
+                crate::standing::not_waiting_catalog("schedule_fires.flow_id")
+            ))?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
         while let Some(outcome) = schedule::tick::admit_next_with(
             tx,
             ctx,
@@ -694,9 +710,10 @@ impl RunAdmission {
     /// flow's arrival order, using the same new-path admission transaction.
     pub fn drain_event_backlog(&self, ctx: &AdmitContext) -> Result<usize> {
         let not_held = crate::agent_move::not_held("f.flow_id");
+        let not_waiting = crate::standing::not_waiting_catalog("f.flow_id");
         let pending = self.store.read(|c| {
             Ok(c.prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND (f.state='enabled' OR {ENDED}) AND {not_held})",
+                "SELECT EXISTS(SELECT 1 FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND ((f.state='enabled' AND {not_waiting}) OR {ENDED}) AND {not_held})",
             ))?.query_row(
                 [ctx.now_ms],
                 |r| r.get::<_, bool>(0),
@@ -732,7 +749,7 @@ impl RunAdmission {
                 // The `+` keeps SQLite on the index of waiting rows instead of
                 // a walk through every receipt in rowid order.
                 let pending: Vec<(i64, String, String, Option<i64>)> = tx.prepare_cached(&format!(
-                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND {not_held} AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY +e.rowid LIMIT ?2"
+                    "SELECT e.rowid,e.flow_id,e.notice,f.first_approved_at FROM event_receipts e JOIN flows f USING(flow_id) WHERE e.state='backlog' AND f.state='enabled' AND {not_held} AND {not_waiting} AND f.flow_id NOT IN (SELECT value FROM json_each(?1)) ORDER BY +e.rowid LIMIT ?2"
                 ))?.query_map(params![serde_json::json!(blocked).to_string(), crate::store::sqlite_integer(DRAIN_ROWS)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
                 let more = pending.len() == DRAIN_ROWS;
                 for (rowid, flow, encoded, first) in pending {
