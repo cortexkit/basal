@@ -204,6 +204,51 @@ fn superseding_stops_consume_late_answers_after_reopen() {
 }
 
 #[test]
+fn retiring_a_different_owner_cancels_the_card_but_not_the_authors_version() {
+    use basal_host::identity_watch::AgentIdentity;
+
+    let f = fixture(
+        "resume-owner-retired",
+        interval(),
+        json!([key_ref("key")]),
+        "agent:agent-a",
+    );
+    let rt = runtime(&f, Arc::new(MockHost::new()));
+    rt.store()
+        .write(|tx| {
+            crate::restore_at_rest::home_wait::clear_in_tx(tx, "agent-a")?;
+            tx.execute("UPDATE flows SET owner='agent-b' WHERE flow_id=?1", [FLOW])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(rt.retirement_candidates(None).unwrap().contains("agent-b"));
+    let attempt = reserve(&rt);
+    let approved = file(&rt, &attempt, &[tracked(Kind::Grant, "key")], "owner-card");
+    let before = pause(&rt);
+    rt.observe_agent_identity("agent-b", AgentIdentity::Retired)
+        .unwrap();
+    waiting(&rt, None);
+    assert_eq!(revision(&rt), 2);
+    assert_eq!(withdrawn(&rt), ["owner-card"]);
+    assert_eq!(cleanup(&rt), [attempt.install_id]);
+    drop(rt);
+
+    let rt = runtime(&f, Arc::new(MockHost::new()));
+    assert!(answer(&rt, &approved));
+    waiting(&rt, None);
+    assert_eq!(pause(&rt), before);
+    assert!(matches!(
+        rt.restored_resume_target(FLOW),
+        Err(install::InstallError::AgentRetired { .. })
+    ));
+    assert!(rt.store().read(|c| Ok(c.query_row(
+        "SELECT author='agent-a' AND revoked_at IS NULL FROM installs WHERE flow_id=?1 AND version=?2",
+        rusqlite::params![FLOW, PIN],
+        |r| r.get::<_, bool>(0),
+    )?)).unwrap());
+}
+
+#[test]
 fn uninstall_keeps_the_wait_without_revoking_the_source_or_repeating_a_cleanup() {
     for declined in [false, true] {
         let f = fixture(
