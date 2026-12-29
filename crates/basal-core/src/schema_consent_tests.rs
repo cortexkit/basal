@@ -17,8 +17,9 @@ fn install_id_migration_preserves_legacy_cards_and_backfills_before_retry() {
     let legacy = crate::cards::load(&conn, &card_id).unwrap().unwrap();
     assert_eq!(legacy.install_id, None);
     assert_eq!(legacy.attempt, Some(7));
-    // The current recorder also keeps the identity on the install row.
-    for migration in MIGRATIONS.iter().filter(|m| (44..=56).contains(&m.version)) {
+    // Retry only after the remaining migrations, as startup does. Minting an
+    // install ID now checks whether the database came from a backup.
+    for migration in MIGRATIONS.iter().filter(|m| m.version > 43) {
         conn.execute_batch(migration.statements).unwrap();
     }
     let tx = conn.transaction().unwrap();
