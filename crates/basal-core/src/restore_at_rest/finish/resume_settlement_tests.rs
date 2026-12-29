@@ -20,6 +20,9 @@ use crate::restore_at_rest::customs;
 use crate::{Clock, Config, InstallRequest};
 use serde_json::Value;
 
+#[path = "resume_displacement_tests.rs"]
+mod resume_displacement;
+
 const FLOW: &str = "paused";
 const PIN: u32 = 2;
 const PROVIDER: &str = "approvals";

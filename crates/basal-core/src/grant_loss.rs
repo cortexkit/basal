@@ -106,6 +106,7 @@ fn record_retirement_for(
         action: refusal.action.clone(),
         at_ms: now,
     };
+    crate::restore_at_rest::customs::displace_attempt(tx, &request.flow_id, now)?;
     tx.execute(
         "UPDATE flows SET agent_retirement=?2 WHERE flow_id=?1",
         params![

@@ -911,8 +911,8 @@ impl Runtime {
     /// Flow and package cards to send again since an older store was put back:
     /// their arrival is unknown, but they have an id at Approvals. A card that
     /// never got one waits for the next install, as before. Approvals refuses
-    /// a card whose vault statements have ended; that needs a new attempt, which
-    /// `replace_expired_flow_attempts` reserves.
+    /// a card whose vault statements have ended. `replace_expired_flow_attempts`
+    /// expires it and reserves a successor only for ordinary installs.
     pub fn restored_cards_to_send(&self) -> Result<Vec<(InstallKind, String, u32, String)>> {
         let now = self.config().clock.now_ms();
         self.store().read(|conn| {
@@ -1519,8 +1519,8 @@ pub(crate) fn finish_attempt(
     if kind == InstallKind::Flow
         && let Some(id) = &card.install_id
     {
-        crate::restore_at_rest::customs::end_link(tx, &card.flow_id, card.version, id)?;
         crate::secret_revocation::end_attempt(tx, &card.flow_id, card.version, id, now)?;
+        crate::restore_at_rest::customs::end_link(tx, &card.flow_id, card.version, id)?;
     }
     if kind == InstallKind::Flow {
         // A version that came with a move can have waited for this card, so

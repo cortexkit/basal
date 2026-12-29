@@ -297,6 +297,7 @@ fn pause_copies(tx: &Transaction<'_>, now_ms: i64, withdraw_questions: bool) -> 
 pub(crate) fn mark_copy(tx: &Transaction<'_>, flow_id: &str, now_ms: i64) -> Result<()> {
     use crate::replacement_stop::{self, ACTOR, REASON, Stop};
 
+    crate::restore_at_rest::customs::displace_attempt(tx, flow_id, now_ms)?;
     let mut stop = replacement_stop::read(tx, flow_id)?.unwrap_or(Stop {
         at_ms: now_ms,
         ..Stop::default()

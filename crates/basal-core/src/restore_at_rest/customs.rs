@@ -39,6 +39,7 @@ pub(crate) fn displace_attempt(tx: &Transaction<'_>, flow: &str, now: i64) -> Re
     let linked: Option<String> = tx
         .query_row(
             "SELECT c.card_id FROM restored_customs w JOIN install_cards c USING(flow_id,version)
+             JOIN local_install_ids l ON l.install_id=w.install_id
              WHERE w.flow_id=?1 AND c.install_id=w.install_id AND c.state='pending'",
             [flow],
             |row| row.get(0),
