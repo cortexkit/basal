@@ -33,6 +33,7 @@ pub enum Kind {
 
 pub(crate) struct Candidate {
     pub(crate) flow_id: String,
+    pub(super) custom: Option<CustomInstall>,
     pub(crate) kind: Kind,
     pub(crate) package: Option<String>,
     pub(crate) approved_version: Option<u32>,
@@ -63,6 +64,7 @@ impl fmt::Debug for Candidates {
 
 pub(super) struct LocalCandidate {
     pub(super) flow_id: String,
+    pub(super) custom: Option<CustomInstall>,
     pub(super) kind: Kind,
     pub(super) package: Option<String>,
     pub(super) approved_version: Option<u32>,
@@ -72,6 +74,15 @@ pub(super) struct LocalCandidate {
     pub(super) flow_params: Option<String>,
     pub(super) instance_settings: Option<time::InstanceSettings>,
     pub(super) copy: Option<CopySettings>,
+}
+
+// Neither the author of the installed version nor its exception to the event
+// loop check is part of the script and manifest hash. An operator can also
+// install a version on behalf of the owner, so the two identities can differ.
+pub(super) struct CustomInstall {
+    pub(super) author: String,
+    pub(super) loop_override: bool,
+    pub(super) manifest: Option<String>,
 }
 
 impl fmt::Debug for LocalCandidate {
@@ -96,6 +107,7 @@ impl LocalCandidate {
         let digest = digest::candidate(binding, &self, catalog.as_ref(), locally_eligible);
         Candidate {
             flow_id: self.flow_id,
+            custom: self.custom,
             kind: self.kind,
             package: self.package,
             approved_version: self.approved_version,
@@ -142,8 +154,10 @@ pub(super) fn read_bound(
                         WHERE p.package=f.package AND p.version=f.approved_version),
                 EXISTS (SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id)
                  AND EXISTS (SELECT 1 FROM catalog_installs i WHERE i.package=f.package),
-                f.params, c.version, c.serving_install_id, c.params
-         FROM flows f LEFT JOIN catalog_copies c USING (flow_id) WHERE f.flow_id=?1",
+                f.params, c.version, c.serving_install_id, c.params, i.author, i.loop_override
+         FROM flows f LEFT JOIN catalog_copies c USING (flow_id)
+         LEFT JOIN installs i ON f.package IS NULL AND i.flow_id=f.flow_id AND i.version=f.approved_version
+         WHERE f.flow_id=?1",
     )?;
     let times = time::ReviewTimes::new(&binding);
     let mut rows = Vec::with_capacity(binding.summary.held_flow_ids.len());
@@ -215,8 +229,17 @@ fn candidate(
     };
     let (standing, manifest) = standing::read(tx, flow_id, package.as_deref(), approved_version)?;
     let (time, instance_settings) = times.read(tx, flow_id, manifest.as_deref())?;
+    let custom = match decode_field(row, 9, "invalid restore install author")? {
+        Some(author) => Some(CustomInstall {
+            author,
+            loop_override: decode_field(row, 10, "invalid restore loop override")?,
+            manifest,
+        }),
+        None => None,
+    };
     Ok(LocalCandidate {
         flow_id: flow_id.into(),
+        custom,
         kind,
         package,
         approved_version,

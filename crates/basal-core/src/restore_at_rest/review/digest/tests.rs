@@ -90,6 +90,14 @@ fn ordinary_digest_tracks_pins_payload_and_flow_settings() {
     for (sql, eligible) in [
         ("UPDATE flows SET params='{}' WHERE flow_id='first'", true),
         (
+            "UPDATE installs SET author='different-author' WHERE flow_id='first'",
+            true,
+        ),
+        (
+            "UPDATE installs SET loop_override=1 WHERE flow_id='first'",
+            true,
+        ),
+        (
             "UPDATE installs SET install_id='new-id' WHERE flow_id='first'",
             true,
         ),

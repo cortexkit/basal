@@ -29,6 +29,10 @@ pub(super) fn candidate(
     hash.u32(row.approved_version);
     hash.flag(row.registered_package);
     standing(&mut hash, &row.standing);
+    hash.group(row.custom.as_ref(), |hash, install| {
+        hash.text(Some(&install.author));
+        hash.flag(install.loop_override);
+    });
 
     hash.text(row.flow_params.as_deref());
     hash.group(row.instance_settings.as_ref(), |hash, instance| {

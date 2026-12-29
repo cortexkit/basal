@@ -37,6 +37,30 @@ const REVIEW_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456
 const WATERMARK_KEY: &str = "restore.review_watermark";
 const TIMER_DUE: i64 = 50_000;
 
+#[test]
+fn replacement_does_not_import_the_source_computers_install_settings() {
+    use crate::install_policy::IMPORTED_INSTALL_SETTINGS_KEY;
+
+    let settings = r#"{"self":"ask","net_hosts":["example.com"]}"#;
+    for this_computer in [true, false] {
+        let f = Fixture::new("settings-origin");
+        let store = f.store();
+        store
+            .write(|tx| binding::save_meta(tx, IMPORTED_INSTALL_SETTINGS_KEY, settings))
+            .unwrap();
+        let inputs = Inputs {
+            this_computer,
+            ..INPUTS
+        };
+        let saved = prepare(store, inputs).unwrap();
+        assert_eq!(prepare(store, inputs).unwrap(), saved);
+        let fallback = store
+            .read(|conn| binding::meta(conn, IMPORTED_INSTALL_SETTINGS_KEY))
+            .unwrap();
+        assert_eq!(fallback.as_deref(), this_computer.then_some(settings));
+    }
+}
+
 fn check_repeat(store: &Store, run: &str, decision: FinishDecision<'_>) -> FinishOutcome {
     finish_unchanged(store, run, decision).unwrap()
 }
