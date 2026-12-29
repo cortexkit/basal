@@ -25,12 +25,15 @@ type BlobBarrier = (
     std::sync::mpsc::Receiver<()>,
 );
 type ObserveRequest = Box<dyn FnMut(&str) + Send>;
+type BoundedRead =
+    Box<dyn Fn(&str, &str, Value, Duration) -> Result<Value, WireError> + Send + Sync>;
 
 struct ReviewTransport {
     entorhinal: Arc<Entorhinal>,
     next_blob: Mutex<Option<BlobBarrier>>,
     generation_gate: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReadPermit>>>,
     observe_request: Mutex<Option<ObserveRequest>>,
+    bounded_read: Option<BoundedRead>,
 }
 
 type ReadPermit = std::sync::mpsc::Sender<()>;
@@ -64,6 +67,20 @@ impl Transport for ReviewTransport {
             observe(method);
         }
         reply
+    }
+
+    fn management_with_timeout(
+        &self,
+        module: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, WireError> {
+        if let Some(read) = &self.bounded_read {
+            return read(module, method, params, timeout);
+        }
+        self.entorhinal
+            .management_with_timeout(module, method, params, timeout)
     }
 
     fn open_catalog_status_watch(
@@ -139,6 +156,7 @@ impl Held {
             next_blob: Mutex::default(),
             generation_gate: Mutex::default(),
             observe_request: Mutex::default(),
+            bounded_read: None,
         });
         (catalog, transport, dir)
     }
@@ -212,6 +230,78 @@ impl Held {
                 .unwrap(),
             HeldCommit::Applied { .. }
         ));
+    }
+}
+
+pub(crate) struct RestoreEvidenceFixture(Held);
+
+impl RestoreEvidenceFixture {
+    pub(crate) fn new(run: Option<&str>, flows: &[&str], bounded_read: BoundedRead) -> Self {
+        let fixture = Fixture::new();
+        for id in flows {
+            let installed = fixture
+                .module
+                .rt
+                .install(&basal_core::InstallRequest {
+                    script: "return 1;".into(),
+                    manifest: json!({
+                        "id": id, "version": 1,
+                        "purpose": "Check for changes",
+                        "explanation": "Return a summary without making any calls.",
+                        "trigger": {"schedule": {"interval": "1m"}},
+                    })
+                    .to_string(),
+                    author: AGENT.into(),
+                    loop_override: false,
+                })
+                .unwrap();
+            fixture
+                .module
+                .rt
+                .approve(id, 1, &installed.code_hash, "operator")
+                .unwrap();
+        }
+        let (catalog, mut transport, dir) = Held::stop_fixture(fixture);
+        Arc::get_mut(&mut transport).unwrap().bounded_read = Some(bounded_read);
+        if let Some(run) = run {
+            // The staged backup contains the store but not the serving run log.
+            std::fs::remove_dir_all(dir.0.join("run-log")).unwrap();
+            prepare_restore(&transport.entorhinal.db, run, FIXTURE_START_MS);
+        }
+        Self::open(catalog, transport, dir)
+    }
+
+    fn open(catalog: Arc<CheckedCatalog>, transport: Arc<ReviewTransport>, dir: TestDir) -> Self {
+        let module = Arc::new(Fixture::open_configured(
+            &transport.entorhinal.db,
+            catalog.clone(),
+            transport.clone(),
+            Arc::new(CoreConsent::new(transport.clone())),
+            Arc::new(MockHost::new()),
+            false,
+            (Fixture::config(), Arc::new(NoHooks)),
+        ));
+        Self(Held {
+            module,
+            transport,
+            catalog,
+            _dir: dir,
+        })
+    }
+
+    pub(crate) fn module(&self) -> &Arc<Module> {
+        &self.0.module
+    }
+
+    pub(crate) fn reopen(self) -> Self {
+        let Held {
+            module,
+            catalog,
+            transport,
+            _dir,
+        } = self.0;
+        drop(module);
+        Self::open(catalog, transport, _dir)
     }
 }
 

@@ -33,6 +33,8 @@ mod held_review;
 #[path = "catalog_template_tests.rs"]
 mod templates;
 
+pub(crate) use held_review::RestoreEvidenceFixture;
+
 const NAME: &str = "@example/flow-watch";
 const ID: &str = "example--flow-watch";
 const SECOND: &str = "@example/flow-note";
