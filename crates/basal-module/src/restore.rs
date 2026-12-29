@@ -50,9 +50,10 @@ async fn execute(call: &Call) -> Answer {
         Ok(swap::UndoOutcome::Nothing) => {
             Answer::new(AnswerResult::Nothing, "There was nothing to undo.")
         }
-        Ok(swap::UndoOutcome::Undone) => {
-            Answer::new(AnswerResult::Undone, "Automations undid the restore.")
-        }
+        Ok(swap::UndoOutcome::Undone) => Answer::new(
+            AnswerResult::Undone,
+            "Automations has its earlier data again. Undo did not reverse any actions taken since the restore. Check what ran before repeating a request.",
+        ),
         Err(error) => error.refusal(),
     }
 }
