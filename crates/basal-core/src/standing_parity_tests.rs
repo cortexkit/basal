@@ -4,7 +4,9 @@
 //! call chain and row decoding, and labels the branch that produced each answer
 //! with its source. The matrix in this file compares each production reader with
 //! its own reference, never with another reader. Production changes to the shared
-//! source query must keep matching these references.
+//! source query must keep matching these references. The Catalog readers also
+//! distinguish a retained run's identity from permission to publish a route
+//! or admit more work after the package is removed.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -303,7 +305,9 @@ mod reference {
       AND NOT EXISTS(SELECT 1 FROM instance_revocations r WHERE r.flow_id=i.flow_id AND r.version=i.version)
     UNION ALL
     SELECT r.flow_id,i.version,i.code_hash,r.install_id,c.agent_id,i.manifest,
-        NULL,0,w.install_id IS NOT NULL,1,1,1,3
+        NULL,0,w.install_id IS NOT NULL,
+        EXISTS(SELECT 1 FROM catalog_installs installed WHERE installed.package=c.package
+               AND installed.installed=1 AND installed.revoked_at IS NULL),1,1,3
     FROM catalog_routes r JOIN flows f USING(flow_id)
     JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package AND c.agent_id=f.owner
     JOIN catalog_installs i ON i.package=c.package AND i.version=r.version
@@ -537,6 +541,8 @@ mod reference {
              JOIN catalog_copies c ON c.flow_id=f.flow_id AND c.package=f.package AND c.agent_id=f.owner
              JOIN catalog_installs i ON i.package=c.package AND i.version=c.version AND i.version=f.approved_version
              WHERE f.flow_id=?1 AND c.intent='on' AND c.detach_generation IS NULL AND f.removed=0 AND i.revoked_at IS NULL
+               AND EXISTS(SELECT 1 FROM catalog_installs installed WHERE installed.package=c.package
+                          AND installed.installed=1 AND installed.revoked_at IS NULL)
               UNION ALL
               SELECT i.version, i.code_hash, i.script, i.manifest,1 FROM flows f \
               JOIN installs i ON i.flow_id = f.flow_id AND i.version = f.approved_version \
@@ -1073,7 +1079,12 @@ pub(super) fn compare_readers(
     )?;
     let ref_all_views: Outcome<Vec<CandidateView>> = ref_all
         .as_ref()
-        .map(|v| v.iter().map(|l| l.value.clone()).collect())
+        .map(|v| {
+            v.iter()
+                .filter(|l| l.source != Source::CatalogCopy || l.value.approved)
+                .map(|l| l.value.clone())
+                .collect()
+        })
         .map_err(|e| *e);
     let prod_all: Outcome<Vec<CandidateView>> = classify(source::all(conn, now))
         .map(|v| v.iter().map(CandidateView::from_source).collect());
@@ -3266,11 +3277,6 @@ fn template_and_copy_cases_keep_their_old_answers() {
             "live-copy-noappr-work",
         ),
         (
-            "copy-no-active-live",
-            "runinst-copy-noact",
-            "live-copy-noact-work",
-        ),
-        (
             "copy-no-serving-live",
             "runinst-copy-noserv",
             "live-copy-noserv-work",
@@ -3337,15 +3343,25 @@ fn template_and_copy_cases_keep_their_old_answers() {
         assert_eq!(run_gate(&c, f, NOW), Ok(Err(Admission::NotApproved)));
     }
 
-    for (f, has_scope) in [
-        ("copy-no-approval", false),
-        ("copy-no-active", false),
-        ("copy-no-serving", false),
-    ] {
+    for f in ["copy-no-active", "copy-no-active-live"] {
+        assert!(scope_candidates_for(&c, NOW, f).is_empty());
+        assert!(ref_install_for(&c, f).is_none());
+        assert!(prod_install_view(&c, f).is_none());
+        expect_none(packages::approved(&c, f), f);
+        expect_none(serving_install::current(&c, f), f);
+        assert_eq!(run_gate(&c, f, NOW), Ok(Err(Admission::NotApproved)));
+        expect_none(source::one(&c, NOW, f, 1, Some(&serv_id(f))), f);
+    }
+    assert_scope_absent(&raw_answers(&c, NOW, "copy-no-active", &[(1, None)], &[]));
+    let retained = source::for_run(&c, NOW, "copy-no-active-live", 1, "live-copy-noact-work")
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.install, "runinst-copy-noact");
+    assert!(retained.required && !retained.approved);
+
+    for f in ["copy-no-approval", "copy-no-serving"] {
         let raw = raw_answers(&c, NOW, f, &[(1, None)], &[]);
-        if !has_scope {
-            assert_scope_absent(&raw);
-        }
+        assert_scope_absent(&raw);
         assert_eq!(ref_install_for(&c, f).unwrap().source, Source::CatalogCopy);
         assert!(prod_install_view(&c, f).is_some());
         expect_none(packages::approved(&c, f), f);
