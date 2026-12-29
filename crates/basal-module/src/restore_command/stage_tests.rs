@@ -96,7 +96,8 @@ fn roll_back_fixture(conn: &mut Connection, version: i64) {
     tx.execute("DROP TABLE restored_programs", []).unwrap();
     tx.execute("DROP TABLE local_install_ids", []).unwrap();
     tx.execute_batch(
-        "DROP VIEW checked_catalog_installs;
+        "DROP TABLE restored_customs;
+         DROP VIEW checked_catalog_installs;
          DROP INDEX catalog_installs_waiting;
          ALTER TABLE catalog_installs DROP COLUMN awaiting_local_check;",
     )

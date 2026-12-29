@@ -337,7 +337,10 @@ fn restored_programs_migration_79_preserves_a_populated_v78_store() {
         "INSERT INTO codemode_tool_calls(carrier,call_key,run_id,scope,custodian)
          VALUES ('carrier','key','old-run','{}','agent');
          INSERT INTO codemode_scopes(run_id,request) VALUES ('old-scope','{}');
-         INSERT INTO codemode_late_acks(custodian,through_seq) VALUES ('agent',50);",
+         INSERT INTO codemode_late_acks(custodian,through_seq) VALUES ('agent',50);
+         INSERT INTO flows(flow_id,owner,created_at,approved_version) VALUES ('ordinary','agent',15,1);
+         INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,approval_ref)
+         VALUES ('ordinary',1,zeroblob(32),'{}','return 1;','agent','approved',15,'approval');",
     )
     .unwrap();
     seed_migration_catalog_install(&conn).unwrap();
@@ -349,10 +352,12 @@ fn restored_programs_migration_79_preserves_a_populated_v78_store() {
     after.remove("sqlite_schema");
     assert_eq!(after.remove("restored_programs"), Some(vec![]));
     assert_eq!(after.remove("local_install_ids"), Some(vec![]));
+    assert_eq!(after.remove("restored_customs"), Some(vec![]));
     assert_eq!(after, before);
     for (table, key) in [
         ("restored_programs", "run_id"),
         ("local_install_ids", "install_id"),
+        ("restored_customs", "flow_id"),
     ] {
         assert_eq!(
             conn.query_row(
@@ -535,14 +540,16 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
     assert_and_remove_needed(&mut after, 79);
     assert_eq!(after.remove("restored_programs"), Some(vec![]));
     assert_eq!(after.remove("local_install_ids"), Some(vec![]));
+    assert_eq!(after.remove("restored_customs"), Some(vec![]));
     let schema = after.get_mut("sqlite_schema").unwrap();
     let rows = schema.len();
     schema.retain(|row| {
         !matches!(&row[1], rusqlite::types::Value::Text(name)
             if matches!(name.as_str(), "restored_programs" | "local_install_ids" |
-                "checked_catalog_installs" | "catalog_installs_waiting"))
+                "checked_catalog_installs" | "catalog_installs_waiting" | "restored_customs" |
+                "restored_customs_ordinary_pin" | "restored_customs_immutable_pin"))
     });
-    assert_eq!(schema.len() + 4, rows);
+    assert_eq!(schema.len() + 7, rows);
     expect_checked_catalog_installs(&mut before);
     let catalog_schema = before
         .get_mut("sqlite_schema")

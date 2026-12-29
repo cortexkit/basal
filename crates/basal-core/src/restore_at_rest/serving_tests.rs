@@ -56,6 +56,53 @@ fn held(store: &Store, expected: &Summary) {
 }
 
 #[test]
+fn restored_customs_wait_cannot_serve_without_restore_evidence() {
+    let mut f = Fixture::new("serving-orphaned-custom-wait");
+    exec(
+        f.store(),
+        "INSERT INTO flows(flow_id,owner,state,disabled_by,created_at)
+             VALUES ('automation','agent','disabled','operator:restore',1);
+         INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,approval_ref)
+             VALUES ('automation',1,zeroblob(32),'{}','return 1;','agent','approved',1,'copied');
+         INSERT INTO restored_customs(flow_id,version,code_hash) VALUES ('automation',1,zeroblob(32));",
+    );
+    drop(f.take_reopened());
+    let error = open(f.root()).map(|_| ()).unwrap_err();
+    assert!(
+        matches!(error, CoreError::Corrupt(reason) if reason == "missing restore.program_exclusions")
+    );
+}
+
+#[test]
+fn restored_customs_layout_refuses_earlier_private_79_in_every_restore_state() {
+    for (prepared, released) in [(false, false), (true, false), (true, true)] {
+        let mut f = Fixture::new("serving-old-private-layout");
+        if prepared {
+            prepare(f.store(), INPUTS).unwrap();
+        }
+        drop(f.take_reopened());
+        let store = open(f.root()).unwrap();
+        if released {
+            assert!(matches!(
+                super::finish(&store, INPUTS.run_id, super::FinishDecision::NoReview).unwrap(),
+                super::FinishOutcome::Recorded { receipt: None }
+            ));
+        }
+        // The earlier private migration recorded the same version but did not
+        // create the table or either of its triggers.
+        exec(&store, "DROP TABLE restored_customs");
+        drop(store);
+
+        let expected = "incompatible schema 79: missing restored_customs table, columns or guards";
+        refuse(f.root(), expected);
+        let error = Store::open(f.root().join("core.db"), Durability::throwaway())
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(error, CoreError::Corrupt(reason) if reason == expected));
+    }
+}
+
+#[test]
 fn an_existing_run_log_refuses_both_attempts_then_a_post_commit_failure_keeps_the_new_id() {
     for this_computer in [true, false] {
         let mut f = Fixture::new("serving-run-log");

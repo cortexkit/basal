@@ -693,6 +693,7 @@ impl Store {
 }
 
 fn load_identity(tx: &Transaction<'_>, serving: bool) -> Result<(String, CachedRestore)> {
+    crate::schema::check_restored_customs_layout(tx)?;
     let binding = restore_at_rest::load_binding(tx);
     let existing: Option<String> = tx
         .query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| {

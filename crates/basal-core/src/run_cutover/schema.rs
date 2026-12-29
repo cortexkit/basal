@@ -27,6 +27,27 @@ pub fn program_version() -> u32 {
         .unwrap_or(0)
 }
 
+/// A store from an earlier private build can record 79 without the wait table.
+/// The version ledger cannot distinguish those layouts. Refuse before loading
+/// restore evidence, which may mark the store ready to serve.
+pub(crate) fn check_restored_customs_layout(conn: &rusqlite::Connection) -> crate::Result<()> {
+    let supported: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='restored_customs')
+            AND (SELECT COUNT(*) FROM pragma_table_info('restored_customs')
+                 WHERE name IN ('flow_id', 'version', 'code_hash', 'install_id', 'revision')) = 5
+            AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='restored_customs'
+                 AND name IN ('restored_customs_ordinary_pin', 'restored_customs_immutable_pin')) = 2",
+        [],
+        |row| row.get(0),
+    )?;
+    if !supported {
+        return Err(crate::CoreError::Corrupt(
+            "incompatible schema 79: missing restored_customs table, columns or guards".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The logical replay layout, part of a run's runtime fingerprint: a run
 /// recorded under one format is never replayed under another. Physical store
 /// normalization does not change this format when replay bytes are preserved.
@@ -565,15 +586,9 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
     Migration {
         version: 79,
         // Earlier readers do not check whether a restored database is awaiting
-        // review or a local Catalog check. They could serve copied code or
-        // deliver a copied program's result to a new chat.
-        statements: "CREATE TABLE restored_programs (run_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;
-                     CREATE TABLE local_install_ids (install_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;
-                     ALTER TABLE catalog_installs ADD COLUMN awaiting_local_check INTEGER NOT NULL DEFAULT 0 CHECK (awaiting_local_check IN (0,1));
-                     CREATE VIEW checked_catalog_installs AS
-                         SELECT * FROM catalog_installs WHERE awaiting_local_check = 0;
-                     CREATE INDEX catalog_installs_waiting ON catalog_installs(package)
-                         WHERE installed = 1 AND awaiting_local_check = 1;",
+        // review, a local Catalog check or a fresh custom automation approval.
+        // They could serve copied code or deliver a copied program's result.
+        statements: include_str!("restored_approvals_v79.sql"),
     },
 ];
 
@@ -1701,6 +1716,9 @@ mod health_tests;
 #[cfg(test)]
 #[path = "../schema_consent_tests.rs"]
 mod consent_tests;
+#[cfg(test)]
+#[path = "restored_customs_tests.rs"]
+mod restored_customs_tests;
 
 #[cfg(test)]
 #[path = "../schema_retention_tests.rs"]

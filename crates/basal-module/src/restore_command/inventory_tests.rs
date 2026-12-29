@@ -293,6 +293,7 @@ async fn immutable_inventory_supports_the_three_local_layouts_and_counts_ongoing
                 .execute_batch(
                     "DROP TABLE restored_programs;
                      DROP TABLE local_install_ids;
+                     DROP TABLE restored_customs;
                      DROP VIEW checked_catalog_installs;
                      DROP INDEX catalog_installs_waiting;
                      ALTER TABLE catalog_installs DROP COLUMN awaiting_local_check;",

@@ -55,14 +55,15 @@ impl LocalInitialization {
 }
 
 /// `restore.program_exclusions` also records the outcome of the restore review.
-/// Even with no copied programs, the Catalog marker outlives that review. If the
-/// outcome is lost, treating this store as new would let copied installation IDs
-/// revoke local permissions. A saved deadline alone does not establish that the
-/// database was restored.
+/// Even with no copied programs, the Catalog marker or custom waits can outlive
+/// that review. If the outcome is lost, treating the store as new would let copied
+/// installation IDs revoke local permissions. A saved deadline alone does not
+/// establish that the database was restored.
 pub(super) fn check_pristine(conn: &Connection) -> Result<()> {
     let (copied, other) = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM restored_programs),
                 EXISTS (SELECT 1 FROM local_install_ids) OR
+                EXISTS (SELECT 1 FROM restored_customs) OR
                 EXISTS (SELECT 1 FROM meta WHERE key=?1)",
         [super::catalog::KEY],
         |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
