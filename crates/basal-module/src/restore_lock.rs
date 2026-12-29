@@ -10,11 +10,29 @@ use std::path::{Path, PathBuf};
 #[must_use = "dropping the guard releases the restore lock"]
 pub struct RestoreLock {
     file: File,
+    folder: PathBuf,
 }
 
 impl RestoreLock {
     pub(crate) fn into_file(self) -> File {
         self.file
+    }
+
+    pub(crate) fn canonical_folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub(crate) fn pending_path(&self) -> io::Result<PathBuf> {
+        sibling_path(self.canonical_folder(), ".undo.pending")
+    }
+
+    pub(crate) fn ready_path(&self) -> io::Result<PathBuf> {
+        sibling_path(self.canonical_folder(), ".undo.ready")
+    }
+
+    /// Check the names without opening or following either record.
+    pub(crate) fn handoff_present(&self) -> io::Result<bool> {
+        Ok(name_exists(&self.pending_path()?)? || name_exists(&self.ready_path()?)?)
     }
 
     /// Locks `.<folder name>.restore.lock` next to `data_folder` without waiting.
@@ -24,9 +42,10 @@ impl RestoreLock {
     /// Contention returns [`ErrorKind::WouldBlock`]. Dropping the guard closes
     /// the file without removing it.
     pub fn acquire(data_folder: &Path) -> io::Result<Self> {
-        let file = open_private(&lock_path(data_folder)?)?;
+        let folder = canonical_folder(data_folder)?;
+        let file = open_private(&sibling_path(&folder, ".restore.lock")?)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { file }),
+            Ok(()) => Ok(Self { file, folder }),
             Err(TryLockError::WouldBlock) => Err(ErrorKind::WouldBlock.into()),
             Err(TryLockError::Error(error)) => Err(error),
         }
@@ -46,7 +65,7 @@ fn parent_and_leaf(path: &Path) -> io::Result<(&Path, &OsStr)> {
         .ok_or_else(invalid_folder)
 }
 
-fn lock_path(data_folder: &Path) -> io::Result<PathBuf> {
+fn canonical_folder(data_folder: &Path) -> io::Result<PathBuf> {
     if !data_folder.is_absolute() {
         return Err(invalid_folder());
     }
@@ -62,20 +81,33 @@ fn lock_path(data_folder: &Path) -> io::Result<PathBuf> {
     }
     // A trailing separator can make a no-follow stat follow a directory link.
     let data_folder = parent.join(leaf);
-    let folder = match fs::symlink_metadata(&data_folder) {
+    match fs::symlink_metadata(&data_folder) {
         Ok(metadata) if ordinary_directory(&metadata) => {
             // In particular, expand Windows 8.3 aliases before deriving the lock name.
-            fs::canonicalize(&data_folder)?
+            fs::canonicalize(&data_folder)
         }
-        Ok(_) => return Err(invalid_folder()),
-        Err(error) if error.kind() == ErrorKind::NotFound => fs::canonicalize(parent)?.join(leaf),
-        Err(error) => return Err(error),
-    };
-    let (parent, leaf) = parent_and_leaf(&folder)?;
+        Ok(_) => Err(invalid_folder()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            Ok(fs::canonicalize(parent)?.join(leaf))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn sibling_path(folder: &Path, suffix: &str) -> io::Result<PathBuf> {
+    let (parent, leaf) = parent_and_leaf(folder)?;
     let mut name = OsString::from(".");
     name.push(leaf);
-    name.push(".restore.lock");
+    name.push(suffix);
     Ok(parent.join(name))
+}
+
+fn name_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn ordinary_directory(metadata: &fs::Metadata) -> bool {

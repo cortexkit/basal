@@ -209,6 +209,9 @@ impl Module {
         let folder = config.store_path.parent().ok_or("missing store folder")?;
         let guard = crate::restore_lock::RestoreLock::acquire(folder)
             .map_err(|e| format!("locking the store for startup: {e}"))?;
+        if !matches!(guard.handoff_present(), Ok(false)) {
+            return Err("an unfinished Undo must complete before Automations can start".into());
+        }
         let store = Store::open_locked(&config.store_path, config.durability, guard.into_file())
             .map_err(|e| format!("opening the store at {}: {e}", config.store_path.display()))?;
         store

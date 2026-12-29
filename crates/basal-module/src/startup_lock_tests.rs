@@ -2,8 +2,21 @@ use super::*;
 use crate::restore_lock::RestoreLock;
 use basal_core::{Boundary, Clock, NoHooks, Step};
 use rusqlite::{Connection, OpenFlags};
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+const UNFINISHED_UNDO: &str = "an unfinished Undo must complete before Automations can start";
+
+fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.prefix("startup-lock-").tempdir().unwrap()
+}
 
 fn config(data: &Path) -> ModuleConfig {
     ModuleConfig {
@@ -45,6 +58,91 @@ fn service_locks_before_open_and_through_the_last_store_handle() {
     );
     drop(request);
     drop(RestoreLock::acquire(&data).unwrap());
+}
+
+#[test]
+fn service_refuses_pending_before_creating_an_absent_store() {
+    let root = private_tempdir();
+    let data = root.path().join("automation-data");
+    let pending = root.path().join(".automation-data.undo.pending");
+    fs::write(&pending, b"unfinished record").unwrap();
+    let config = config(&data);
+    let replacement = decision();
+    let prepare_error = || {
+        Module::prepare(&config, Some(&replacement), Arc::new(NoHooks))
+            .err()
+            .expect("an unfinished Undo must prevent startup")
+    };
+
+    let restoring = RestoreLock::acquire(&data).unwrap();
+    let would_block = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        prepare_error(),
+        format!("locking the store for startup: {would_block}")
+    );
+    drop(restoring);
+    assert_eq!(prepare_error(), UNFINISHED_UNDO);
+    assert!(!data.exists());
+    assert_eq!(fs::read(&pending).unwrap(), b"unfinished record");
+    assert!(!root.path().join(".automation-data.undo.ready").exists());
+}
+
+#[test]
+fn service_refuses_ready_before_opening_the_existing_store() {
+    let root = private_tempdir();
+    let data = root.path().join("automation-data");
+    let config = config(&data);
+    fs::create_dir(&data).unwrap();
+    fs::write(&config.store_path, b"not a SQLite database").unwrap();
+    let ready = root.path().join(".automation-data.undo.ready");
+    fs::write(&ready, b"malformed record").unwrap();
+
+    let error = Module::prepare(&config, Some(&decision()), Arc::new(NoHooks))
+        .err()
+        .unwrap();
+    assert_eq!(error, UNFINISHED_UNDO);
+    assert_eq!(fs::read(&ready).unwrap(), b"malformed record");
+    assert_eq!(
+        fs::read(&config.store_path).unwrap(),
+        b"not a SQLite database"
+    );
+    assert_eq!(fs::read_dir(&data).unwrap().count(), 1);
+    assert!(!root.path().join(".automation-data.undo.pending").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn service_refuses_unreadable_and_dangling_handoff_names() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = private_tempdir();
+    let data = root.path().join("automation-data");
+    let config = config(&data);
+    let pending = root.path().join(".automation-data.undo.pending");
+    let ready = root.path().join(".automation-data.undo.ready");
+    let prepare_error = || {
+        Module::prepare(&config, None, Arc::new(NoHooks))
+            .err()
+            .expect("an unfinished Undo must prevent startup")
+    };
+
+    fs::write(&ready, b"unreadable record").unwrap();
+    fs::set_permissions(&ready, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(prepare_error(), UNFINISHED_UNDO);
+    assert_eq!(
+        fs::metadata(&ready).unwrap().permissions().mode() & 0o777,
+        0
+    );
+    fs::set_permissions(&ready, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read(&ready).unwrap(), b"unreadable record");
+    fs::remove_file(&ready).unwrap();
+
+    let missing_target = root.path().join("missing");
+    symlink(&missing_target, &pending).unwrap();
+    assert_eq!(prepare_error(), UNFINISHED_UNDO);
+    assert_eq!(fs::read_link(&pending).unwrap(), missing_target);
+    assert!(!missing_target.exists());
+    assert!(!data.exists());
 }
 
 struct BeforeRecovery {
