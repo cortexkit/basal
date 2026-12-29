@@ -23,7 +23,7 @@ fn migrated_to(version: u32) -> Connection {
         conn.execute_batch(migration.statements).unwrap();
     }
     let tx = conn.transaction().unwrap();
-    tx.execute_batch(crate::run_store_sql::DDL).unwrap();
+    crate::run_store_sql::install_schema(&tx).unwrap();
     crate::run_cutover::initialize_broca_fixture(&tx).unwrap();
     tx.commit().unwrap();
     conn
@@ -274,6 +274,25 @@ fn a_freeze_holds_every_flow_of_the_agent_and_abort_lifts_it() {
 fn staged_from(conn: &Connection, cut: &str) -> Staged {
     let bytes = encode(conn, AGENT, cut).unwrap().unwrap();
     stream::decode(&bytes).unwrap()
+}
+
+#[test]
+fn schedule_generation_does_not_change_frozen_move_bytes() {
+    let mut conn = migrated_to(78);
+    conn.execute_batch(include_str!("../run_cutover/restored_approvals_v79.sql"))
+        .unwrap();
+    populate(&conn);
+    let frozen = tx(&mut conn);
+    freeze(&frozen, AGENT, CUT, 1).unwrap().unwrap();
+    let before = encode(&frozen, AGENT, CUT).unwrap().unwrap();
+    frozen.commit().unwrap();
+    conn.execute_batch(include_str!("../run_cutover/restore_undo_v79.sql"))
+        .unwrap();
+    assert_eq!(encode(&conn, AGENT, CUT).unwrap().unwrap(), before);
+    assert_eq!(
+        hold(&conn, AGENT).unwrap(),
+        Some(Hold::Frozen { cut_id: CUT.into() })
+    );
 }
 
 fn receiver() -> Connection {

@@ -340,19 +340,26 @@ fn restored_programs_migration_79_preserves_a_populated_v78_store() {
          INSERT INTO codemode_late_acks(custodian,through_seq) VALUES ('agent',50);
          INSERT INTO flows(flow_id,owner,created_at,approved_version) VALUES ('ordinary','agent',15,1);
          INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,approval_ref)
-         VALUES ('ordinary',1,zeroblob(32),'{}','return 1;','agent','approved',15,'approval');",
+         VALUES ('ordinary',1,zeroblob(32),'{}','return 1;','agent','approved',15,'approval');
+         INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,last_fired_ms,updated_at)
+         VALUES ('ordinary',1,'{}','active',0,120000,60000,60000);
+         INSERT INTO schedule_fires(seq,flow_id,trigger_id,version,due_ms,payload,planned_at)
+         VALUES (27,'ordinary','due',1,60000,'{}',60000);",
     )
     .unwrap();
     seed_migration_catalog_install(&conn).unwrap();
     let mut before = store_contents(&conn);
     before.remove("sqlite_schema");
     expect_checked_catalog_installs(&mut before);
+    before.get_mut("schedules").unwrap()[0].push(rusqlite::types::Value::Integer(1));
+    before.get_mut("schedule_fires").unwrap()[0].push(rusqlite::types::Value::Null);
     conn.execute_batch(from_v79[0].statements).unwrap();
     let mut after = store_contents(&conn);
     after.remove("sqlite_schema");
     assert_eq!(after.remove("restored_programs"), Some(vec![]));
     assert_eq!(after.remove("local_install_ids"), Some(vec![]));
     assert_eq!(after.remove("restored_customs"), Some(vec![]));
+    remove_empty_undo_tables(&mut after);
     assert_eq!(after, before);
     for (table, key) in [
         ("restored_programs", "run_id"),
@@ -382,6 +389,24 @@ fn restored_programs_migration_79_preserves_a_populated_v78_store() {
             .unwrap(),
             ("TEXT".into(), 1, 1)
         );
+    }
+}
+
+fn remove_empty_undo_tables(snapshot: &mut StoreContents) {
+    for table in [
+        "undo_use",
+        "undo_tracking",
+        "undo_removals",
+        "undo_ended_attempts",
+        "undo_copied_installs",
+        "undo_exchanges",
+        "undo_denials",
+        "undo_denied_runs",
+        "undo_transfer_authority",
+        "undo_schedule_skips",
+        "undo_regrant_guards",
+    ] {
+        assert_eq!(snapshot.remove(table), Some(vec![]), "{table}");
     }
 }
 
@@ -541,7 +566,11 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
     assert_eq!(after.remove("restored_programs"), Some(vec![]));
     assert_eq!(after.remove("local_install_ids"), Some(vec![]));
     assert_eq!(after.remove("restored_customs"), Some(vec![]));
+    remove_empty_undo_tables(&mut after);
     let schema = after.get_mut("sqlite_schema").unwrap();
+    schema.retain(
+        |row| !matches!(&row[2], rusqlite::types::Value::Text(table) if table.starts_with("undo_")),
+    );
     let rows = schema.len();
     schema.retain(|row| {
         !matches!(&row[1], rusqlite::types::Value::Text(name)
@@ -565,8 +594,64 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
         "archive_sha256 TEXT, awaiting_local_check INTEGER NOT NULL DEFAULT 0 CHECK (awaiting_local_check IN (0,1))",
         1,
     );
+    let columns = [
+        (
+            "schedules",
+            ", generation INTEGER NOT NULL DEFAULT 1 CHECK (typeof(generation) = 'integer' AND generation > 0)",
+        ),
+        (
+            "schedule_fires",
+            ", generation INTEGER CHECK (generation IS NULL OR (typeof(generation) = 'integer' AND generation > 0))",
+        ),
+    ];
+    for row in after.get_mut("sqlite_schema").unwrap() {
+        for (table, column) in columns {
+            if matches!(&row[1], rusqlite::types::Value::Text(name) if name == table) {
+                let rusqlite::types::Value::Text(sql) = &mut row[4] else {
+                    panic!("missing {table} schema SQL");
+                };
+                assert!(sql.contains(column), "missing {table} generation: {sql}");
+                *sql = sql.replacen(column, "", 1);
+            }
+        }
+    }
     assert_eq!(after, before);
     drop(store);
+    drop(observer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn earlier_private_79_refuses_before_loading_restore_evidence_without_changes() {
+    let dir = crate::test_support::timestamp_scratch("run-store-sql", "earlier-private-79");
+    let path = dir.join("store.db");
+    let mut migrations = MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 79)].to_vec();
+    migrations.push(cortexkit_store::Migration {
+        version: 79,
+        statements: include_str!("run_cutover/restored_approvals_v79.sql"),
+    });
+    let old = open_migration_store(&path);
+    old.migrate_marked(
+        NAMESPACE,
+        cortexkit_store::MarkedChain::new(&migrations, &[]),
+    )
+    .unwrap();
+    drop(old);
+    let observer = crate::sqlite::open(&path).unwrap();
+    observer
+        .execute_batch(
+            "INSERT INTO meta(key,value) VALUES ('restore.at_rest','unreadable'),
+               ('restore.local_initialization','unreadable');
+         INSERT INTO flows(flow_id,owner,created_at) VALUES ('old','agent',15);",
+        )
+        .unwrap();
+    assert_eq!(schema_number(&observer), 79);
+    let before = store_contents(&observer);
+    assert!(matches!(
+        Store::open(&path, Durability::throwaway()),
+        Err(CoreError::Corrupt(message)) if message.contains("Undo layout for undo_use")
+    ));
+    assert_eq!(store_contents(&observer), before);
     drop(observer);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1670,9 +1755,10 @@ fn staged_schema_preserves_control_rows_and_uses_payload_appropriate_btrees() {
         "INSERT INTO trigger_inbox VALUES('flow','trigger',1,'run',10);
         INSERT INTO tombstones VALUES('trigger','key','run',20);
         INSERT INTO rate_windows VALUES('flow',100,0,3,4,1);
-        INSERT INTO schedules VALUES('flow',1,'{}','active',0,100,NULL,0);
-        INSERT INTO schedule_fires VALUES(17,'flow','fire',1,100,'{}',0);
-        INSERT INTO schedule_fires VALUES(21,'flow','consumed',1,200,'{}',0);
+         INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
+         VALUES('flow',1,'{}','active',0,100,0);
+         INSERT INTO schedule_fires(seq,flow_id,trigger_id,version,due_ms,payload,planned_at)
+         VALUES(17,'flow','fire',1,100,'{}',0), (21,'flow','consumed',1,200,'{}',0);
         DELETE FROM schedule_fires WHERE seq=21;",
     )
     .unwrap();

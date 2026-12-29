@@ -43,7 +43,7 @@ pub(super) fn create(tx: &Transaction<'_>, store: &Store) -> Result<()> {
     let next = high
         .checked_add(1)
         .ok_or_else(|| corrupt("admission sequence exhausted"))?;
-    tx.execute_batch(include_str!("../schema_run_log.sql"))?;
+    sql::install_schema(tx)?;
     tx.execute("INSERT INTO meta(key,value) VALUES('next_run',?1) ON CONFLICT(key) DO UPDATE SET value=CAST(MAX(CAST(meta.value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)",[next.to_string()])?;
     if store.store_id().len() != 16 {
         return Err(corrupt("store identity must contain 16 bytes"));

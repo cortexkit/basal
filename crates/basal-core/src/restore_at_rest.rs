@@ -40,6 +40,7 @@ mod retire_requests;
 pub mod review;
 mod serving;
 mod stopped;
+pub mod undo;
 mod watermark;
 
 #[cfg(test)]

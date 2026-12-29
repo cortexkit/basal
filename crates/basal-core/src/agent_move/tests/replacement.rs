@@ -152,7 +152,7 @@ fn staged_arrival_stays_recorded_across_reopen_import_retry_and_activation_refus
     let store = open();
     store
         .write(|tx| {
-            tx.execute_batch(crate::run_store_sql::DDL)?;
+            crate::run_store_sql::install_schema(tx)?;
             crate::run_cutover::initialize_broca_fixture(tx)?;
             save_cut(tx, &imported(CUT), 1500)?;
             save_cut(tx, &imported(ABORTED), 1500)?;

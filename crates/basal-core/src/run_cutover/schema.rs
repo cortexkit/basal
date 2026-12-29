@@ -11,6 +11,10 @@
 
 use cortexkit_store::{MarkedChain, Migration};
 
+#[path = "restore_undo_layout.rs"]
+mod restore_undo_layout;
+pub(crate) use restore_undo_layout::schedule_columns;
+
 /// The namespace basal's chain is recorded under in the shared version table.
 pub const NAMESPACE: &str = "basal_core";
 
@@ -27,7 +31,7 @@ pub fn program_version() -> u32 {
         .unwrap_or(0)
 }
 
-/// A store from an earlier private build can record 79 without the wait table.
+/// A store from an earlier private build can record 79 without the full layout.
 /// The version ledger cannot distinguish those layouts. Refuse before loading
 /// restore evidence, which may mark the store ready to serve.
 pub(crate) fn check_restored_customs_layout(conn: &rusqlite::Connection) -> crate::Result<()> {
@@ -45,7 +49,7 @@ pub(crate) fn check_restored_customs_layout(conn: &rusqlite::Connection) -> crat
             "incompatible schema 79: missing restored_customs table, columns or guards".into(),
         ));
     }
-    Ok(())
+    restore_undo_layout::check(conn)
 }
 
 /// The logical replay layout, part of a run's runtime fingerprint: a run
@@ -588,7 +592,11 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
         // Earlier readers do not check whether a restored database is awaiting
         // review, a local Catalog check or a fresh custom automation approval.
         // They could serve copied code or deliver a copied program's result.
-        statements: include_str!("restored_approvals_v79.sql"),
+        statements: concat!(
+            include_str!("restored_approvals_v79.sql"),
+            "\n",
+            include_str!("restore_undo_v79.sql"),
+        ),
     },
 ];
 

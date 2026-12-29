@@ -1,0 +1,161 @@
+//! Evidence carried back to the original store by a stopped restore caller.
+
+mod encoding;
+mod permissions;
+mod timing;
+mod transaction;
+mod use_mark;
+
+pub use permissions::{RemovalDisposition, RemovalRecord, RemovalScope, RemovalSource};
+pub use transaction::{ApplyInputs, ApplyOutcome};
+pub use use_mark::ReplacementUse;
+
+use encoding::Named;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use sha2::{Digest, Sha256};
+
+use crate::{CoreError, Result};
+
+const VERSION: u32 = 1;
+
+/// SHA-256 of [`UndoEffects::canonical_json`]. The caller persists this
+/// separately from the value and supplies it on the very first apply.
+pub type UndoEffectsDigest = [u8; 32];
+
+/// The value and its independent integrity check, returned together before
+/// the caller persists the handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedUndoEffects {
+    pub effects: UndoEffects,
+    pub digest: UndoEffectsDigest,
+}
+
+/// Versioned, ordered evidence from exactly one restore. It contains neither
+/// paths nor requests read from the backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UndoEffects {
+    version: u32,
+    run_id: String,
+    restored_at_ms: i64,
+    undone_at_ms: i64,
+    replacement_use: ReplacementUse,
+    removals: Vec<RemovalRecord>,
+}
+
+impl UndoEffects {
+    /// Only when the caller has proven the staged replacement store and run
+    /// log were never put into service. A failed capture is not that proof.
+    pub fn never_started(
+        run_id: &str,
+        restored_at_ms: i64,
+        undone_at_ms: i64,
+    ) -> Result<CapturedUndoEffects> {
+        let effects = Self::from_parts(
+            run_id.into(),
+            restored_at_ms,
+            undone_at_ms,
+            ReplacementUse::Unused,
+            Vec::new(),
+        )
+        .map_err(|reason| CoreError::Invalid(reason.into()))?;
+        Ok(CapturedUndoEffects {
+            digest: effects.digest(),
+            effects,
+        })
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn restored_at_ms(&self) -> i64 {
+        self.restored_at_ms
+    }
+
+    pub fn undone_at_ms(&self) -> i64 {
+        self.undone_at_ms
+    }
+
+    pub fn replacement_use(&self) -> ReplacementUse {
+        self.replacement_use
+    }
+
+    pub fn removals(&self) -> &[RemovalRecord] {
+        &self.removals
+    }
+
+    /// Version 1 uses compact JSON in declared field order. Removals are in
+    /// source-key order, and the encoding has no maps with arbitrary keys.
+    pub fn canonical_json(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("Undo effects contain only JSON primitives and records")
+    }
+
+    pub fn digest(&self) -> UndoEffectsDigest {
+        Sha256::digest(self.canonical_json()).into()
+    }
+
+    pub(super) fn from_parts(
+        run_id: String,
+        restored_at_ms: i64,
+        undone_at_ms: i64,
+        replacement_use: ReplacementUse,
+        removals: Vec<RemovalRecord>,
+    ) -> std::result::Result<Self, &'static str> {
+        if run_id.is_empty() {
+            return Err("Undo run id is empty");
+        }
+        timing::validate_times(restored_at_ms, undone_at_ms)?;
+        for record in &removals {
+            record.validate()?;
+        }
+        if removals
+            .windows(2)
+            .any(|pair| pair[0].source >= pair[1].source)
+        {
+            return Err("duplicate or out-of-order Undo removal identities");
+        }
+        Ok(Self {
+            version: VERSION,
+            run_id,
+            restored_at_ms,
+            undone_at_ms,
+            replacement_use,
+            removals,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for UndoEffects {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            version: u32,
+            run_id: String,
+            restored_at_ms: i64,
+            undone_at_ms: i64,
+            replacement_use: ReplacementUse,
+            removals: Vec<Named<RemovalRecord>>,
+        }
+
+        let Named(fields) = Named::<Fields>::deserialize(deserializer)?;
+        if fields.version != VERSION {
+            return Err(de::Error::custom("unsupported Undo effects version"));
+        }
+        Self::from_parts(
+            fields.run_id,
+            fields.restored_at_ms,
+            fields.undone_at_ms,
+            fields.replacement_use,
+            fields
+                .removals
+                .into_iter()
+                .map(|Named(record)| record)
+                .collect(),
+        )
+        .map_err(de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests;
