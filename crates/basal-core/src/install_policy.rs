@@ -114,6 +114,13 @@ impl PolicyIntake {
         matches!(&self.workspace, Some((_, WorkspaceCheck::Unavailable(_))))
     }
 
+    pub(crate) fn verified_project(&self) -> Option<&str> {
+        match &self.workspace {
+            Some((_, WorkspaceCheck::Verified { project })) => Some(project),
+            _ => None,
+        }
+    }
+
     pub(crate) fn decide(
         &self,
         conn: &Connection,

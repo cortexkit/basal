@@ -12,6 +12,7 @@ pub(crate) mod candidates;
 #[cfg(test)]
 pub(super) mod cause_tests;
 mod composition;
+mod custom;
 mod digest;
 pub(crate) mod findings;
 mod reason;

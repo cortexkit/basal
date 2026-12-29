@@ -119,7 +119,7 @@ impl fmt::Debug for CandidateDescriptor<'_> {
 /// Local review input captured in one validated transaction. Gather findings
 /// outside the transaction, then join them to this exact set of candidates.
 pub struct Snapshot {
-    candidates: Candidates,
+    pub(super) candidates: Candidates,
     effective_cutoff: i64,
     next_due_ms: Option<i64>,
 }
