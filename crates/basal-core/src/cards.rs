@@ -667,6 +667,31 @@ pub(crate) fn filing(
     }))
 }
 
+pub(crate) fn refuse_waiting_flow_filing(
+    conn: &Connection,
+    id: &str,
+    version: u32,
+    author: &str,
+    filing: &Filing,
+) -> Result<()> {
+    if !matches!(filing, Filing::New | Filing::Send(_)) {
+        return Ok(());
+    }
+    use crate::restore_at_rest::home_wait;
+    home_wait::refuse_flow_install(conn, id, author)?;
+    // The operator can resend exact bytes with a different author, but the
+    // stored version's approval still goes to its recorded author.
+    let recorded: String = conn.query_row(
+        "SELECT author FROM installs WHERE flow_id=?1 AND version=?2",
+        params![id, version],
+        |r| r.get(0),
+    )?;
+    if recorded != author {
+        home_wait::refuse_owner(conn, &recorded)?;
+    }
+    Ok(())
+}
+
 /// [`filing`], except that an automation's card which Approvals hasn't
 /// confirmed counts as withdrawn once the vault's statements for its keys have
 /// passed `statements_expires_at_ms`. Approvals refuses the stored request from
@@ -850,6 +875,25 @@ impl Runtime {
             .read(|conn| Ok(filing_at(conn, kind, id, version, now)))?
     }
 
+    /// Recheck a local install request before preparing or sending its card.
+    /// Returning an existing result without filing is allowed during a wait.
+    pub fn local_flow_install_filing(
+        &self,
+        id: &str,
+        version: u32,
+        author: &str,
+    ) -> std::result::Result<Filing, InstallError> {
+        let now = self.config().clock.now_ms();
+        self.store().read(|conn| {
+            Ok(
+                filing_at(conn, InstallKind::Flow, id, version, now).and_then(|current| {
+                    refuse_waiting_flow_filing(conn, id, version, author, &current)?;
+                    Ok(current)
+                }),
+            )
+        })?
+    }
+
     /// Reserve the attempt before work that could prepare a vault grant. A
     /// pending attempt without a stored request was interrupted before filing.
     pub fn begin_install_filing(
@@ -879,6 +923,13 @@ impl Runtime {
                 }
                 return Ok(Ok(current));
             }
+            let local_author = match (kind, origin) {
+                (InstallKind::Flow, FilingOrigin::LocalRequest { author }) => Some(author),
+                _ => None,
+            };
+            if let Some(author) = local_author {
+                refuse_waiting_flow_filing(tx, id, version, author, &current)?;
+            }
             if !matches!(current, Filing::New) {
                 return Ok(Ok(current));
             }
@@ -886,10 +937,6 @@ impl Runtime {
             if kind == InstallKind::Flow {
                 crate::agent_move::refuse_held_flow(tx, id)?;
             }
-            let local_author = match (kind, origin) {
-                (InstallKind::Flow, FilingOrigin::LocalRequest { author }) => Some(author),
-                _ => None,
-            };
             let owner = if local_author.is_some() {
                 crate::agent_move::restored_use::flow_owner(tx, id)?
             } else {

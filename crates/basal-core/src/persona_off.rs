@@ -135,6 +135,14 @@ fn reconcile_bound_instances(
             // next ensure or template renewal can resume its schedule then.
             install::restore_enable_flag(tx, &id, now)? != install::EnableChange::Unchanged
         } else if disabled {
+            // An independent stop can still keep the copy off. Otherwise an
+            // explicit switch or binding must fail as a whole, not record a
+            // change that only took effect for some copies.
+            if crate::restore_at_rest::home_wait::blocks_execution(tx, &id)?
+                && crate::replacement_stop::read(tx, &id)?.is_none()
+            {
+                return Err(crate::CoreError::RestoreHomePending);
+            }
             let result = install::resume_disabled(tx, &id, now)?;
             // Lifting the persona pause is a local edit even if the copy
             // stays paused because this computer was replaced.

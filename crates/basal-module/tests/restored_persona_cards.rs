@@ -113,6 +113,296 @@ fn retire_package_card(module: &Module) {
         .unwrap();
 }
 
+fn set_home_wait(module: &Module, waiting: bool) {
+    module
+        .rt
+        .store()
+        .write(|tx| {
+            let key = format!("restore.home.wait:{AGENT}");
+            if waiting {
+                tx.execute("INSERT INTO meta VALUES (?1,'restore')", [key])?;
+            } else {
+                tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn home_pending(error: basal_module::ops::OpError) {
+    assert_eq!(error.code, "restore_pending");
+    assert_eq!(error.message, "This Fonso's location is not yet confirmed.");
+    assert_eq!(error.detail.unwrap()["retryable"], true);
+}
+
+#[test]
+fn restored_home_wait_rolls_back_a_mixed_persona_switch_but_not_shared_registration() {
+    let dir = common::scratch("persona-home-wait");
+    let consent = MockConsent::new();
+    let module = start(&dir, consent.clone());
+    let mut manifest = json!({"id":PACKAGE,"version":1,"purpose":"Test restored persona requests.",
+        "explanation":"Runs for the test agents on a timer.","trigger":{"schedule":{"interval":"15m"}}});
+    assert_eq!(register(&module, &manifest)["approval"]["kind"], "persona");
+    let flows = ["BASAL", AGENT].map(|agent| {
+        module.rt.ensure_instance(PACKAGE, 1, agent, 1).unwrap();
+        basal_core::packages::instance_id(PACKAGE, agent)
+    });
+    set_home_wait(&module, true);
+    assert_eq!(switch(&module, true)["changed"], false);
+    assert_eq!(switch(&module, false)["instances"], 2);
+
+    home_pending(
+        module
+            .handle(
+                &Caller::Operator,
+                "flow.persona.switch",
+                json!({"package":PACKAGE,"persona_id":PERSONA,"on":true}),
+            )
+            .unwrap_err(),
+    );
+    assert!(consent.cards().is_empty());
+    let assert_off = || {
+        for flow in &flows {
+            let record = module.rt.flow(flow).unwrap().unwrap();
+            assert!(!record.enabled);
+            assert_eq!(record.disabled_by.as_deref(), Some("persona-off"));
+        }
+    };
+    assert_off();
+    assert_eq!(
+        switch(&module, false)["changed"],
+        false,
+        "the off switch was not lost"
+    );
+
+    manifest["version"] = json!(2);
+    manifest["changes"] = json!("Adds a query.");
+    manifest["ops"] = json!([{"module":"mock","op":"echo"}]);
+    let reply = module
+        .handle(
+            &Caller::Core,
+            "package.register",
+            json!({"script":"return 1;","manifest":manifest.to_string()}),
+        )
+        .unwrap();
+    assert_eq!(reply["outcome"], "card_raised");
+    assert_eq!(consent.cards().len(), 1);
+    assert_off();
+
+    set_home_wait(&module, false);
+    assert_off();
+    assert_eq!(switch(&module, true)["instances"], 2);
+    for flow in &flows {
+        assert!(module.rt.flow(flow).unwrap().unwrap().enabled);
+    }
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restored_home_wait_refuses_explicit_activation_without_saving_the_request() {
+    let dir = common::scratch("persona-home-requests");
+    let consent = MockConsent::new();
+    let module = start(&dir, consent.clone());
+    let mut manifest = json!({"id":PACKAGE,"version":1,"purpose":"Test restored persona requests.",
+        "explanation":"Runs for the test agents on a timer.","trigger":{"schedule":{"interval":"15m"}},
+        "params":{"label":{"type":"string","max_bytes":16,"default":"initial"}},
+        "template":{"max_per_agent":1,"max_lifetime":"1d"}});
+    assert_eq!(register(&module, &manifest)["approval"]["kind"], "persona");
+    let copy = module.rt.ensure_instance(PACKAGE, 1, AGENT, 1).unwrap();
+    let flow = copy["flow_id"].as_str().unwrap();
+    manifest["id"] = json!("fresh-persona");
+    assert_eq!(register(&module, &manifest)["approval"]["kind"], "persona");
+    let fresh = basal_core::packages::instance_id("fresh-persona", AGENT);
+
+    set_home_wait(&module, true);
+    let handle = |caller: &Caller, method: &str, params| module.handle(caller, method, params);
+    assert_eq!(
+        handle(&Caller::Operator, "flow.disable", json!({"flow_id":flow})).unwrap()["changed"],
+        true
+    );
+    let enable = || handle(&Caller::Operator, "flow.enable", json!({"flow_id":flow}));
+    home_pending(enable().unwrap_err());
+
+    let ensure = |agent| {
+        handle(
+            &Caller::Core,
+            "flow.instance.ensure",
+            json!({
+                "package":"fresh-persona","version":1,"agent_id":agent,"generation":1,"persona":persona()
+            }),
+        )
+    };
+    home_pending(ensure(AGENT).unwrap_err());
+    assert!(module.rt.flow(&fresh).unwrap().is_none());
+    assert!(ensure("BASAL").unwrap()["flow_id"].is_string());
+
+    let edit_params = || {
+        handle(
+            &common::agent(AGENT),
+            "flow.instantiate",
+            json!({
+                "template":PACKAGE,"version":1,"params":{"label":"changed"},"expires_in":"1h"
+            }),
+        )
+    };
+    home_pending(edit_params().unwrap_err());
+    let instantiate = || {
+        handle(
+            &Caller::Operator,
+            "flow.instantiate",
+            json!({
+                "template":"fresh-persona","version":1,"agent_id":AGENT,"expires_in":"1h"
+            }),
+        )
+    };
+    home_pending(instantiate().unwrap_err());
+
+    let install_manifest = json!({"id":"fresh-flow","version":1,"purpose":"Exercise an explicit install.",
+        "explanation":"Exercises the restore wait before filing for an author.","trigger":{"schedule":{"interval":"1h"}}});
+    home_pending(
+        handle(
+            &Caller::Operator,
+            "flow.install",
+            json!({
+                "script":"return 1;","manifest":install_manifest.to_string(),"author":AGENT
+            }),
+        )
+        .unwrap_err(),
+    );
+    assert!(module.rt.flow("fresh-flow").unwrap().is_none());
+    assert!(consent.cards().is_empty());
+    assert!(!module.rt.has_open_cards().unwrap());
+
+    set_home_wait(&module, false);
+    assert!(!module.rt.flow(flow).unwrap().unwrap().enabled);
+    assert!(module.rt.flow(&fresh).unwrap().is_none());
+    assert_eq!(enable().unwrap()["changed"], true);
+    assert_eq!(edit_params().unwrap()["params"]["label"], "changed");
+    assert_eq!(ensure(AGENT).unwrap()["flow_id"], fresh);
+
+    set_home_wait(&module, true);
+    assert_eq!(
+        handle(
+            &Caller::Core,
+            "flow.instance.remove",
+            json!({
+                "package":"fresh-persona","agent_id":AGENT,"generation":2
+            })
+        )
+        .unwrap()["generation"],
+        2
+    );
+    assert!(
+        module
+            .rt
+            .store()
+            .read(|c| basal_core::packages::removed(c, &fresh))
+            .unwrap()
+    );
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restored_home_wait_allows_read_only_install_replay_but_not_new_or_unsent_cards() {
+    use basal_core::{
+        InstallRequest,
+        cards::{Filing, FilingOrigin},
+    };
+    use basal_host::consent::InstallKind;
+
+    let dir = common::scratch("restore-install-replay");
+    let consent = MockConsent::new();
+    let module = start(&dir, consent.clone());
+    let request = |id, author, version| {
+        let mut manifest = json!({"id":id,"version":version,"purpose":"Test explicit replay.",
+            "explanation":"An automation with a conventional schedule.",
+            "trigger":{"schedule":{"interval":"1h"}}});
+        if version > 1 {
+            manifest["changes"] = json!("Change the interval.");
+            manifest["trigger"]["schedule"]["interval"] = json!("2h");
+        }
+        InstallRequest {
+            script: "return 1;".into(),
+            manifest: manifest.to_string(),
+            author,
+            loop_override: false,
+        }
+    };
+    let approved = request("approved-flow", AGENT.into(), 1);
+    let saved = module.rt.install(&approved).unwrap();
+    module
+        .rt
+        .approve(&saved.flow_id, saved.version, &saved.code_hash, "fixture")
+        .unwrap();
+    let new = request("new-card", AGENT.into(), 1);
+    module.rt.install(&new).unwrap();
+    let unsent = request("unsent-card", AGENT.into(), 1);
+    module.rt.install(&unsent).unwrap();
+    let Filing::Send(attempt) = module
+        .rt
+        .begin_install_filing(
+            InstallKind::Flow,
+            "unsent-card",
+            1,
+            "cingulate",
+            &Value::Null,
+            FilingOrigin::LocalRequest { author: AGENT },
+        )
+        .unwrap()
+    else {
+        panic!("expected a reserved attempt")
+    };
+    assert!(
+        module
+            .rt
+            .store_install_request(
+                &attempt,
+                &json!({"dedup_key":"unsent-test","binding":{}}),
+                &[]
+            )
+            .unwrap()
+    );
+    set_home_wait(&module, true);
+
+    let snapshot = || {
+        module.rt.store().read(|c| Ok(c.query_row(
+        "SELECT (SELECT json_group_array(json_array(flow_id,version,state,install_id,approval_ref)) FROM installs),
+                (SELECT json_group_array(json_array(card_id,attempt,install_id,state,sending,send_result,request)) FROM install_cards),
+                (SELECT count(*) FROM outbox)",
+        [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+    )?)).unwrap()
+    };
+    let before = snapshot();
+    let replay = |req: &InstallRequest| {
+        module.handle(
+            &Caller::Operator,
+            "flow.install",
+            json!({"script":req.script,"manifest":req.manifest,"author":req.author}),
+        )
+    };
+    let reply = replay(&approved).unwrap();
+    assert_eq!(reply["state"], "approved");
+    assert_eq!(reply["new"], false);
+    assert_eq!(snapshot(), before);
+    home_pending(replay(&new).unwrap_err());
+    home_pending(replay(&unsent).unwrap_err());
+    home_pending(replay(&request("new-card", "operator".into(), 2)).unwrap_err());
+    assert_eq!(snapshot(), before, "no attempt or version changed");
+    assert!(consent.cards().is_empty());
+    assert!(
+        module
+            .rt
+            .install(&request("unrelated-flow", "local:unverified".into(), 1))
+            .unwrap()
+            .new
+    );
+
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn copied_persona_cards_wait_for_registration_or_switch_after_restart_and_lift() {
     for via_switch in [true, false] {

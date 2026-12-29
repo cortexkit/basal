@@ -1028,6 +1028,7 @@ impl Runtime {
         let version_refusal = |conn: &Connection| version_refusal(conn, package, version, true);
         let preflight = |conn: &Connection| -> Result<_, PackageError> {
             check_instance_owner(conn, package, caller)?;
+            crate::restore_at_rest::home_wait::refuse_owner(conn, agent)?;
             if let Some(persona) = persona {
                 PackageRegistrar::Reconciler(caller).check_persona_source(persona)?;
                 if let Some(code) = version_refusal(conn)? {
@@ -1087,6 +1088,7 @@ impl Runtime {
             };
             // A concurrent owner claim must not expose that owner's generation.
             check_instance_owner(tx, package, caller)?;
+            crate::restore_at_rest::home_wait::refuse_owner(tx, agent)?;
             let cached = cached?;
             let mut manifest = None;
             let status = if let Some(intake) = persona_intake.filter(|_| cached.is_none()) {

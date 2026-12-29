@@ -136,6 +136,58 @@ fn restored_use_of_a_persona_switch_belongs_only_to_the_copies_it_changed() {
 }
 
 #[test]
+fn restored_home_wait_rolls_back_a_binding_that_would_resume_a_copy() {
+    let f = TestRuntime::new();
+    let rt = &f.rt;
+    let agent = "agent_0000000000000031";
+    f.catalog.add_agent(agent);
+    let first = persona();
+    let mut second = persona();
+    second.id = "another".into();
+    let manifest = manifest(1, &[]);
+    rt.register_package_with_persona(REGISTRAR, SCRIPT, &manifest, allow(&first))
+        .unwrap();
+    rt.ensure_instance(PACKAGE, 1, agent, 1).unwrap();
+    let flow = instance_id(PACKAGE, agent);
+    rt.switch_persona(PACKAGE, &first.id, false, "operator")
+        .unwrap();
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta VALUES (?1,'restore')",
+                [format!("restore.home.wait:{agent}")],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let attach = || rt.register_package_with_persona(REGISTRAR, SCRIPT, &manifest, allow(&second));
+    assert!(matches!(
+        attach(),
+        Err(PackageError::Store(CoreError::RestoreHomePending))
+    ));
+    assert!(!rt.flow(&flow).unwrap().unwrap().enabled);
+    assert!(
+        rt.store()
+            .read(|c| {
+                Ok(c.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM package_personas WHERE package=?1 AND persona_id=?2)",
+        params![PACKAGE, second.id],
+        |r| r.get::<_, bool>(0),
+    )?)
+            })
+            .unwrap()
+    );
+
+    rt.store()
+        .write(|tx| crate::restore_at_rest::home_wait::clear_in_tx(tx, agent))
+        .unwrap();
+    assert!(!rt.flow(&flow).unwrap().unwrap().enabled);
+    attach().unwrap();
+    assert!(rt.flow(&flow).unwrap().unwrap().enabled);
+}
+
+#[test]
 fn persona_off_filing_fences_preparation_and_marking_but_not_completion() {
     let f = TestRuntime::new();
     let rt = &f.rt;

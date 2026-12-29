@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    Clock, Durability, Store, agent_move,
+    Clock, CoreError, Durability, Store, agent_move,
     codemode::store::insert_run,
     restore_at_rest::{
         FinishDecision, FinishOutcome, Inputs, Summary,
@@ -164,6 +164,73 @@ fn run_page(rt: &Runtime, homes: &dyn Transport, cleared: usize, remaining: bool
             remaining
         }
     );
+}
+
+#[test]
+fn restored_home_wait_blocks_fresh_ensure_after_last_copy_is_detached() {
+    use crate::packages::{PackageError, PackageReconciler};
+
+    let f = staged_with("refresh-detached-ensure", &["ALF"], |tx| {
+        tx.execute_batch(
+            "INSERT INTO flows(flow_id,package,owner,state,disabled_by,created_at)
+                 VALUES ('detached-copy','detached-package','BASAL','disabled','operator:person',1);
+             INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,detach_deferred,detach_generation)
+                 VALUES ('detached-copy','detached-package','BASAL','on',1,'moving',2);
+             INSERT INTO agent_move_holds VALUES ('BASAL','frozen','unfinished',NULL,1);",
+        )?;
+        Ok(())
+    });
+    commit_finish(&held_runtime(&f));
+    let rt = open(&f, true);
+    assert!(
+        rt.store()
+            .read(|c| crate::packages::removed(c, "detached-copy"))
+            .unwrap()
+    );
+    assert_eq!(
+        rt.store().read(|c| agent_move::hold(c, "BASAL")).unwrap(),
+        None
+    );
+    let ensure = || {
+        rt.ensure_catalog_instance(
+            PackageReconciler::Core,
+            "new-package",
+            "BASAL",
+            1,
+            Default::default(),
+        )
+    };
+    let no_intent = || {
+        assert!(rt.store().read(|c| Ok(c.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM catalog_copies WHERE package='new-package')
+                 AND NOT EXISTS(SELECT 1 FROM catalog_ensure_generations WHERE package='new-package')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?)).unwrap());
+        assert!(!rt.has_open_cards().unwrap());
+    };
+    assert!(matches!(
+        ensure(),
+        Err(PackageError::Store(CoreError::RestoreHomePending))
+    ));
+    no_intent();
+
+    rt.observe_agent_identity("ALF", AgentIdentity::Retired)
+        .unwrap();
+    assert!(
+        rt.store()
+            .read(|c| Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM retired_agent_confirmations WHERE agent_id='ALF')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?))
+            .unwrap()
+    );
+    let homes = answering(&["BASAL"], json!({"agents":[claim("BASAL", 1)]}));
+    run_page(&rt, &homes, 1, false);
+    assert_eq!(waits(&rt), [("ALF".into(), INPUTS.run_id.into())]);
+    no_intent();
+    assert_eq!(ensure().unwrap()["state"], "not_installed");
 }
 
 #[test]
@@ -478,11 +545,16 @@ fn restored_home_wait_does_not_resume_a_paused_schedule_or_change_resume_rules()
         assert!(scheduler.tick().unwrap().new_runs().is_empty());
     };
     assert_off();
+    let operator = crate::Actor::Operator("operator".into());
+    assert!(matches!(
+        rt.enable_flow_as(&reminder, &operator),
+        Err(crate::InstallError::Store(CoreError::RestoreHomePending))
+    ));
+    assert_off();
     let homes = answering(&["BASAL"], json!({"agents":[claim("BASAL", 1)]}));
     run_page(&rt, &homes, 1, false);
     assert_off();
 
-    let operator = crate::Actor::Operator("operator".into());
     for flow in [&reminder, &other_once, &recurring] {
         assert!(rt.enable_flow_as(flow, &operator).unwrap());
     }

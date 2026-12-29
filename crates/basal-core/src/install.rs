@@ -2441,6 +2441,35 @@ impl Runtime {
             if require_owner {
                 check_install_owner(tx, &manifest.id, &request.author)?;
             }
+            if local_request {
+                if stored_hash.is_none() {
+                    crate::restore_at_rest::home_wait::refuse_flow_install(
+                        tx,
+                        &manifest.id,
+                        &request.author,
+                    )?;
+                } else {
+                    use basal_host::consent::InstallKind;
+                    // A stored result is readable, but repeating the bytes
+                    // can also file or renew the card for this version.
+                    match crate::cards::filing(
+                        tx,
+                        InstallKind::Flow,
+                        &manifest.id,
+                        manifest.version,
+                    ) {
+                        Ok(filing) => crate::cards::refuse_waiting_flow_filing(
+                            tx,
+                            &manifest.id,
+                            manifest.version,
+                            &request.author,
+                            &filing,
+                        )?,
+                        Err(InstallError::Store(error)) => return Err(error.into()),
+                        Err(_) => {} // A revoked or superseded version cannot file.
+                    }
+                }
+            }
             if let Some(code_hash) = stored_hash {
                 let facts = match policy {
                     Some(policy) => policy.decide(tx, &manifest, &request.author, false)?.facts,
@@ -2685,7 +2714,7 @@ impl Runtime {
         let changed = decide(self, |tx| {
             crate::agent_move::refuse_held_flow(tx, flow_id)?;
             let owner = crate::agent_move::restored_use::flow_owner(tx, flow_id)?;
-            let changed = enable_for(tx, flow_id, actor, now, matches!(actor, Actor::Operator(_)))?;
+            let changed = enable_for(tx, flow_id, actor, now, true)?;
             creation = self.start_owed_creation(tx, flow_id, now)?;
             if changed {
                 crate::agent_move::restored_use::mark_owners_in_tx(tx, owner.as_deref(), None)?;
@@ -2758,7 +2787,7 @@ fn enable_for(
     flow_id: &str,
     actor: &Actor,
     now_ms: i64,
-    operator_resume: bool,
+    explicit_request: bool,
 ) -> std::result::Result<bool, InstallError> {
     let Some(record) = flow(tx, flow_id)? else {
         return Err(InstallError::NoSuchFlow(flow_id.to_owned()));
@@ -2814,6 +2843,13 @@ fn enable_for(
             }
         }
     }
+    if explicit_request
+        && !record.enabled
+        && crate::restore_at_rest::home_wait::blocks_execution(tx, flow_id)?
+    {
+        return Err(CoreError::RestoreHomePending.into());
+    }
+    let operator_resume = explicit_request && matches!(actor, Actor::Operator(_));
     let result = enable_disabled(tx, flow_id, now_ms, operator_resume)?;
     let changed = result == EnableChange::Enabled;
     if changed {
