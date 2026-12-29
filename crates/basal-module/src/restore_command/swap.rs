@@ -23,6 +23,9 @@ use super::{RestoreError, RestoreErrorKind};
 
 #[path = "swap_disk.rs"]
 mod disk;
+#[cfg(test)]
+#[path = "undo_consume.rs"]
+mod undo_consume;
 #[path = "swap_undo.rs"]
 mod undo_impl;
 #[cfg(test)]

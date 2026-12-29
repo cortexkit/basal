@@ -125,6 +125,19 @@ pub(super) fn reopen<'lock>(
     .map_err(redact)
 }
 
+pub(super) fn reopen_ready(lock: &RestoreLock) -> io::Result<OpenedHandoff<'_>> {
+    (|| {
+        let opened = read_sibling(lock, Sibling::Ready)?;
+        opened
+            .record
+            .check_destination(DestinationDigest::of_canonical_path(
+                lock.canonical_folder(),
+            ))?;
+        Ok(opened)
+    })()
+    .map_err(redact)
+}
+
 pub(super) fn sibling(lock: &RestoreLock) -> io::Result<Option<Sibling>> {
     match (
         present(lock, Sibling::Pending),

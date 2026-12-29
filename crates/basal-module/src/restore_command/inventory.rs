@@ -325,8 +325,37 @@ struct StoreFiles {
     wal: Option<File>,
 }
 
+struct StoreSidecars {
+    wal: Option<File>,
+    wal_nonempty: bool,
+    shm: Option<File>,
+}
+
+impl StoreSidecars {
+    fn unpaired_shm(&self) -> Option<&File> {
+        self.shm.as_ref().filter(|_| !self.wal_nonempty)
+    }
+
+    fn into_nonempty_wal(self) -> Option<File> {
+        self.wal.filter(|_| self.wal_nonempty)
+    }
+}
+
 impl StoreFiles {
     fn open(data: &Path) -> Result<Option<Self>, RestoreError> {
+        let Some(mut files) = Self::open_main(data)? else {
+            return Ok(None);
+        };
+        let sidecars = files.open_sidecars()?;
+        // A nonempty shared-memory index without its WAL leaves the original state in doubt.
+        if sidecars.unpaired_shm().is_some() {
+            return Err(unreadable());
+        }
+        files.wal = sidecars.into_nonempty_wal();
+        Ok(Some(files))
+    }
+
+    fn open_main(data: &Path) -> Result<Option<Self>, RestoreError> {
         let folder: PathBuf = data.components().collect();
         match fs::symlink_metadata(&folder) {
             Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
@@ -345,17 +374,29 @@ impl StoreFiles {
                 Err(unreadable())
             };
         };
-        if nonempty_file(&folder.join(JOURNAL_FILE))?.is_some() {
+        Ok(Some(Self {
+            folder,
+            main,
+            wal: None,
+        }))
+    }
+
+    fn open_sidecars(&self) -> Result<StoreSidecars, RestoreError> {
+        if nonempty_file(&self.folder.join(JOURNAL_FILE))?.is_some() {
             return Err(unreadable());
         }
-        let wal = nonempty_file(&folder.join(WAL_FILE))?;
+        let wal = local_file(&self.folder.join(WAL_FILE))?;
+        let wal_nonempty = match &wal {
+            Some(file) => has_bytes(file)?,
+            None => false,
+        };
         // Validate the sidecar even though private SQLite must rebuild its own SHM.
-        let shm = nonempty_file(&folder.join(SHM_FILE))?;
-        if wal.is_none() && shm.is_some() {
-            // A nonempty index without its WAL leaves the original state in doubt.
-            return Err(unreadable());
-        }
-        Ok(Some(Self { folder, main, wal }))
+        let shm = nonempty_file(&self.folder.join(SHM_FILE))?;
+        Ok(StoreSidecars {
+            wal,
+            wal_nonempty,
+            shm,
+        })
     }
 
     fn snapshot(
@@ -535,7 +576,11 @@ fn nonempty_file(path: &Path) -> Result<Option<File>, RestoreError> {
     let Some(file) = local_file(path)? else {
         return Ok(None);
     };
-    Ok((file.metadata().map_err(|_| unreadable())?.len() > 0).then_some(file))
+    Ok(has_bytes(&file)?.then_some(file))
+}
+
+fn has_bytes(file: &File) -> Result<bool, RestoreError> {
+    Ok(file.metadata().map_err(|_| unreadable())?.len() > 0)
 }
 
 type FileFingerprint = (u64, [u8; 32]);
