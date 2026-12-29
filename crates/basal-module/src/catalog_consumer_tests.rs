@@ -936,13 +936,7 @@ fn catalog_consumer_status_watch_rereads_and_resumes_without_looping_blocked_ack
         opens,
         streams: VecDeque::from([first_stream, second_stream]),
     });
-    let worker = Worker::start(
-        f.module.rt.clone(),
-        f.entorhinal.clone(),
-        f.module.catalog_findings.clone(),
-        None,
-        &f.module.fatal,
-    );
+    let worker = Worker::start(&f.module, f.entorhinal.clone(), None);
     let timeout = Duration::from_secs(5);
     let wait = |reads, acks| {
         let deadline = Instant::now() + timeout;
@@ -1021,13 +1015,7 @@ impl RegisterWatch for MarkerWatch {
 async fn catalog_consumer_install_marker_wakes_ready_generation_and_reattach() {
     let f = Fixture::new();
     f.generation(1, vec![]);
-    let worker = Worker::start(
-        f.module.rt.clone(),
-        f.entorhinal.clone(),
-        f.module.catalog_findings.clone(),
-        None,
-        &f.module.fatal,
-    );
+    let worker = Worker::start(&f.module, f.entorhinal.clone(), None);
     let timeout = Duration::from_secs(5);
     let wait = async |reads, acks, phase| {
         tokio::time::timeout(timeout, async {
@@ -2451,11 +2439,9 @@ fn catalog_consumer_transients_back_off_then_commit_without_findings() {
     let rt = &f.module.rt;
     let start = Instant::now();
     let worker = Worker::start(
-        rt.clone(),
+        &f.module,
         f.entorhinal.clone(),
-        f.module.catalog_findings.clone(),
         f.module.catalog_filer_sender(),
-        &f.module.fatal,
     );
     while rt.catalog_progress().unwrap().acked != 1 {
         assert!(
@@ -2780,13 +2766,7 @@ fn catalog_consumer_startup_installs_a_new_ready_id_at_the_stored_journal_genera
         vec![f.version(keeper, "2.0.0", manifest(2), "return 2;")],
     );
     f.entorhinal.generation.lock().unwrap()["ready"][0]["generation_id"] = json!(ready_id);
-    let worker = Worker::start(
-        rt.clone(),
-        f.entorhinal.clone(),
-        f.module.catalog_findings.clone(),
-        None,
-        &f.module.fatal,
-    );
+    let worker = Worker::start(&f.module, f.entorhinal.clone(), None);
     let deadline = Instant::now() + Duration::from_secs(5);
     while rt.catalog_progress().unwrap().acked != 1034 {
         assert!(
@@ -2827,13 +2807,7 @@ fn a_panic_of_either_catalog_thread_ends_the_program() {
             })
             .join();
         }
-        let worker = Worker::start(
-            f.module.rt.clone(),
-            f.entorhinal.clone(),
-            f.module.catalog_findings.clone(),
-            None,
-            &f.module.fatal,
-        );
+        let worker = Worker::start(&f.module, f.entorhinal.clone(), None);
         let deadline = Instant::now() + Duration::from_secs(30);
         let why = loop {
             if let Some(why) = f.module.fatal.get() {
@@ -2851,13 +2825,7 @@ fn a_panic_of_either_catalog_thread_ends_the_program() {
 fn catalog_consumer_startup_recovers_from_a_pending_ack_for_a_non_consumer() {
     let f = Fixture::new();
     seed_stale_ack(&f, "caller_forbidden");
-    let worker = Worker::start(
-        f.module.rt.clone(),
-        f.entorhinal.clone(),
-        f.module.catalog_findings.clone(),
-        None,
-        &f.module.fatal,
-    );
+    let worker = Worker::start(&f.module, f.entorhinal.clone(), None);
     let deadline = Instant::now() + Duration::from_secs(5);
     while f.module.rt.catalog_progress().unwrap().acked != 1026 {
         assert!(

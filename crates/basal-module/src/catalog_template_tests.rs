@@ -1196,13 +1196,7 @@ fn assert_reminders_live(f: &Fixture, ids: &[String]) {
 }
 
 fn start_catalog_worker(f: &Fixture) -> Worker {
-    Worker::start(
-        f.module.rt.clone(),
-        f.entorhinal.clone(),
-        f.module.catalog_findings.clone(),
-        None,
-        &f.module.fatal,
-    )
+    Worker::start(&f.module, f.entorhinal.clone(), None)
 }
 
 fn pause_catalog_read(f: &Fixture) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {

@@ -6,6 +6,8 @@ use basal_core::catalog_consumer::held::release::{
 
 #[path = "catalog_held_ack_tests.rs"]
 mod ack_cases;
+#[path = "catalog_held_handoff_tests.rs"]
+mod release_handoff;
 
 const RUN: &str = "catalog-held-review";
 const G: &str = "generation:install:g";
@@ -21,17 +23,12 @@ fn step(refresh: &mut Refresh, held: &Held, wake: &Wake) -> Result<(), Retry> {
         held.transport.as_ref(),
         &held.module.catalog_findings,
         wake,
+        &held.module.held_catalog_handoff,
     )
 }
 
 fn worker(held: &Held) -> Worker {
-    Worker::start(
-        held.module.rt.clone(),
-        held.transport.clone(),
-        held.module.catalog_findings.clone(),
-        None,
-        &held.module.fatal,
-    )
+    Worker::start(&held.module, held.transport.clone(), None)
 }
 
 fn on_wire(package: &Value) -> Value {
@@ -512,7 +509,7 @@ async fn real_worker_saves_evidence_before_a_blocked_active_download() {
     assert_eq!(asks(&body["result"], false), Some(&json!(false)));
 
     // Let the worker find out that the active id changed, then block only its
-    // archive read. The release transaction and the Catalog check must still
+    // archive read. The qualification query and the Catalog check must still
     // finish before that download resumes.
     publish(&held, generation(H, true, &[replacement]));
     let (downloading, release) = held.block_blob();

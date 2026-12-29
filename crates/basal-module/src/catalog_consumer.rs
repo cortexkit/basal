@@ -6,6 +6,7 @@ use basal_core::catalog_consumer::{
     ActiveReconcile, Commit, Error as CoreError, PreparedRoot, Progress, ReleasedCatalogTarget,
     RevokedPin, Root,
 };
+use basal_core::restore_at_rest::{FinishDecision, FinishOutcome};
 use basal_core::{Clock, RestoreHold, Runtime, card_render, clock::Watcher};
 use basal_host::catalog_consumer::{self as wire, BlobError, StatusNotice};
 use basal_host::guarded;
@@ -29,6 +30,7 @@ use crate::ops::{ManagementAccess, OpError, OpResult};
 mod held_refresh;
 #[path = "catalog_released_refresh.rs"]
 mod released_refresh;
+pub(crate) use held_refresh::Handoff as HeldHandoff;
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 /// How many bytes of archives stay in memory between two checks.
@@ -250,6 +252,22 @@ impl Package {
 }
 
 impl Module {
+    /// Record a restore decision after the caller verifies completion with the
+    /// restore service and, for a reviewed decision, authenticates the operator
+    /// and gathers fresh permission and replacement findings for the candidate flows.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the restore review handler is not wired yet")
+    )]
+    pub(crate) fn finish_restore(
+        &self,
+        run: &str,
+        decision: FinishDecision<'_>,
+    ) -> basal_core::Result<FinishOutcome> {
+        self.held_catalog_handoff
+            .finish(self.rt.store(), run, decision)
+    }
+
     pub(crate) fn op_catalog_consumer(
         &self,
         caller: &Caller,
@@ -1758,12 +1776,14 @@ pub(crate) struct Worker {
 
 impl Worker {
     pub(crate) fn start(
-        rt: Runtime,
+        module: &Module,
         transport: Arc<dyn Transport>,
-        findings: Arc<Mutex<Findings>>,
         filer: Option<std::sync::mpsc::SyncSender<()>>,
-        fatal: &crate::fatal::Fatal,
     ) -> Self {
+        let rt = module.rt.clone();
+        let findings = module.catalog_findings.clone();
+        let handoff = module.held_catalog_handoff.clone();
+        let fatal = &module.fatal;
         let held = !matches!(rt.store().restore_hold(), RestoreHold::Absent);
         let clock = rt.config().clock.clone();
         let hold_until_ms = Some(clock.now_ms().saturating_add(STARTUP_OMISSION_HOLD_MS));
@@ -1798,6 +1818,7 @@ impl Worker {
                             transport.as_ref(),
                             &findings,
                             &thread_wake,
+                            &handoff,
                         )
                     } else {
                         refresh_serial(

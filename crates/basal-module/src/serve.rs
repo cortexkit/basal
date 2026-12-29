@@ -877,11 +877,9 @@ fn start(registration: Registration, handler: &BasalHandler) {
                 }
                 if ordinary && let Some(transport) = event_transport.as_ref() {
                     let catalog = crate::catalog_consumer::Worker::start(
-                        module.rt.clone(),
+                        &module,
                         module.flow_transport.clone(),
-                        module.catalog_findings.clone(),
                         module.catalog_filer_sender(),
-                        &module.fatal,
                     );
                     *lock(&module.event_reader) = Some(crate::events::Reader::start_with_catalog(
                         module.rt.clone(),
@@ -907,11 +905,9 @@ fn start(registration: Registration, handler: &BasalHandler) {
                     }
                 } else if let Some(transport) = event_transport.as_ref() {
                     let catalog = crate::catalog_consumer::Worker::start(
-                        module.rt.clone(),
+                        &module,
                         module.flow_transport.clone(),
-                        module.catalog_findings.clone(),
                         None,
-                        &module.fatal,
                     );
                     *lock(&module.event_reader) = Some(crate::events::Reader::start_held(
                         module.rt.clone(),
