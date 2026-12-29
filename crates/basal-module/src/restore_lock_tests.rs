@@ -1,10 +1,20 @@
-use super::{RestoreLock, lock_path};
+use super::{RestoreLock, canonical_folder, sibling_path};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
 fn acquire_error(data: &Path) -> io::Error {
     RestoreLock::acquire(data).err().expect("lock was acquired")
+}
+
+fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.prefix("restore-lock-").tempdir().unwrap()
 }
 
 #[test]
@@ -48,6 +58,57 @@ fn unrelated_folders_have_distinct_locks_and_keep_their_names() {
     let _second = RestoreLock::acquire(&second).unwrap();
     assert!(root.path().join(".básal [A] & B.restore.lock").is_file());
     assert!(root.path().join(".básal [A] & C.restore.lock").is_file());
+}
+
+#[test]
+fn handoff_siblings_keep_the_captured_spelling_after_move() {
+    let root = private_tempdir();
+    let parent = root.path().join("parent");
+    let data = parent.join("basal");
+    fs::create_dir_all(&data).unwrap();
+    let alias = root.path().join("alias");
+    link_directory(&alias, &parent);
+
+    let held = RestoreLock::acquire(&alias.join("basal")).unwrap();
+    let canonical = fs::canonicalize(&data).unwrap();
+    let canonical_parent = canonical.parent().unwrap();
+    fs::rename(&data, parent.join("moved")).unwrap();
+
+    assert_eq!(held.canonical_folder(), canonical);
+    assert_eq!(
+        held.pending_path().unwrap(),
+        canonical_parent.join(".basal.undo.pending")
+    );
+    assert_eq!(
+        held.ready_path().unwrap(),
+        canonical_parent.join(".basal.undo.ready")
+    );
+    fs::write(parent.join(".basal.undo.pending"), b"pending").unwrap();
+    assert!(held.handoff_present().unwrap());
+    assert!(!data.exists());
+}
+
+#[test]
+fn handoff_check_fits_the_longest_lockable_leaf() {
+    let root = private_tempdir();
+    let leaf = "x".repeat(255 - ".restore.lock".len() - 1);
+    let held = RestoreLock::acquire(&root.path().join(&leaf)).unwrap();
+    assert!(!held.handoff_present().unwrap());
+    assert!(RestoreLock::acquire(&root.path().join(format!("{leaf}x"))).is_err());
+}
+
+#[test]
+fn handoff_check_ignores_temporary_and_retired_names() {
+    let root = private_tempdir();
+    let held = RestoreLock::acquire(&root.path().join("basal")).unwrap();
+    let temporary = root.path().join(".basal.undo.pending.tmp");
+    let retired = root.path().join(".basal.undo.ready.retired");
+    fs::write(&temporary, b"temporary").unwrap();
+    fs::write(&retired, b"retired").unwrap();
+
+    assert!(!held.handoff_present().unwrap());
+    assert_eq!(fs::read(&temporary).unwrap(), b"temporary");
+    assert_eq!(fs::read(&retired).unwrap(), b"retired");
 }
 
 #[test]
@@ -95,7 +156,8 @@ fn refuses_linked_data_leaf_but_resolves_alias_of_trusted_parent() {
     let linked_parent = root.path().join("linked-parent");
     link_directory(&linked_parent, &parent);
     let alias = linked_parent.join("basal");
-    assert_eq!(lock_path(&alias).unwrap(), lock_path(&data).unwrap());
+    let lock_path = |path| sibling_path(&canonical_folder(path).unwrap(), ".restore.lock").unwrap();
+    assert_eq!(lock_path(&alias), lock_path(&data));
     let _held = RestoreLock::acquire(&data).unwrap();
     assert_eq!(acquire_error(&alias).kind(), ErrorKind::WouldBlock);
 }
@@ -123,6 +185,22 @@ mod unix {
     use std::ffi::{CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn handoff_check_propagates_metadata_errors_other_than_not_found() {
+        let root = private_tempdir();
+        let parent = root.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let held = RestoreLock::acquire(&parent.join("basal")).unwrap();
+
+        // Replace the parent with a file so stat fails even when run as root.
+        fs::rename(&parent, root.path().join("moved")).unwrap();
+        fs::write(&parent, b"not a parent").unwrap();
+        assert_eq!(
+            held.handoff_present().unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+    }
 
     #[test]
     fn new_lock_is_private_and_existing_broad_mode_is_not_changed() {
@@ -247,11 +325,17 @@ mod windows {
             eprintln!("8.3 alias unavailable on the temporary volume");
             return;
         }
-        let _held = RestoreLock::acquire(&alias).unwrap();
+        let held = RestoreLock::acquire(&alias).unwrap();
         assert!(
             root.path()
                 .join(".basal long directory name.restore.lock")
                 .is_file()
+        );
+        assert_eq!(
+            held.pending_path().unwrap(),
+            fs::canonicalize(root.path())
+                .unwrap()
+                .join(".basal long directory name.undo.pending")
         );
         assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
     }
