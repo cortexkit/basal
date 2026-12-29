@@ -23,3 +23,5 @@ fn require_no_undo_handoff(lock: &crate::restore_lock::RestoreLock) -> Result<()
 mod proof_tests;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+pub(crate) mod undo_handoff;
