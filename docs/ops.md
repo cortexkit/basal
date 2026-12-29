@@ -839,8 +839,10 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
 - `trigger`: one plain line. Intervals render as `every 5 minutes`, cron as
   `cron */5 * * * *, Europe/Madrid` (UTC when no zone is given), one-shot
   template times as `at 2026-10-24 09:00:00 UTC`, and events as
-  `on plexus github_ci_job_failed (repo cortexkit/*)`. Multiple events are
-  joined with `; ` and header filters with `, `. Basal supports one schedule
+  `on plexus github_ci_job_failed (repo cortexkit/*)`. The line shows each
+  distinct event description once, in declaration order, even when the
+  automation accepts multiple versions. `when.events` keeps every entry.
+  Descriptions are joined with `; ` and header filters with `, `. Basal supports one schedule
   per manifest, not a schedule array. Template timestamps are parameter-resolved.
 - `last_run`: `{at_ms, outcome}` for the latest finished run by finish time,
   or null. No run output appears here.

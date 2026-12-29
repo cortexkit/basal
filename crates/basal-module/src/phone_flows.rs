@@ -1606,6 +1606,9 @@ fn render_trigger(trigger: &Trigger) -> String {
                 .unwrap_or_else(|_| at.clone());
             parts.push(format!("at {at}"));
         }
+        for part in &mut parts {
+            *part = one_line(part, usize::MAX);
+        }
     }
     for event in trigger.events.iter().flatten() {
         let mut line = format!("on {} {}", event.module, event.name);
@@ -1624,9 +1627,14 @@ fn render_trigger(trigger: &Trigger) -> String {
         if let Some(max_age) = &event.max_age {
             line.push_str(&format!(" (ignores events older than {max_age})"));
         }
-        parts.push(line);
+        // Versions can share a description. Compare the full display text so
+        // different filters and age limits stay visible in declaration order.
+        let line = one_line(&line, usize::MAX);
+        if !parts.contains(&line) {
+            parts.push(line);
+        }
     }
-    one_line(&parts.join("; "), usize::MAX)
+    parts.join("; ")
 }
 
 #[cfg(test)]
@@ -1689,6 +1697,45 @@ mod tests {
                 json!({"events":[{"module":"plexus","name":"changed","version":1,"max_age":"6h"}]})
             ),
             "on plexus changed (ignores events older than 6h)"
+        );
+    }
+
+    #[test]
+    fn event_versions_share_one_description_but_keep_their_subscriptions() {
+        let names = [
+            "github_pr_changed",
+            "github_issue_changed",
+            "github_release_published",
+        ];
+        let mut events = Vec::new();
+        for version in [1, 2] {
+            for name in names {
+                events.push(json!({"module":"plexus", "name":name, "version":version,
+                    "match":{"repo":"example/project"}}));
+            }
+        }
+        let trigger = serde_json::from_value(json!({"events": events})).unwrap();
+        assert_eq!(
+            render_trigger(&trigger),
+            "on plexus github_pr_changed (repo example/project); on plexus github_issue_changed (repo example/project); on plexus github_release_published (repo example/project)"
+        );
+        let structured = trigger_when(&trigger);
+        let rows = structured["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[..3], rows[3..]);
+    }
+
+    #[test]
+    fn event_descriptions_keep_distinct_filters_and_age_limits() {
+        assert_eq!(
+            render(json!({"schedule":{"interval":"6h"},"events":[
+                {"module":"news","name":"changed","version":1,"match":{"topic":"a"}},
+                {"module":"news","name":"changed","version":2,"match":{"topic":"b"}},
+                {"module":"news","name":"changed","version":3,"match":{"topic":"a"},"max_age":"1h"},
+                {"module":"news","name":"changed","version":4,"match":{"topic":"  a"}},
+                {"module":"news","name":"changed","version":5,"match":{"topic":"a"},"max_age":"1h"}
+            ]})),
+            "every 6 hours; on news changed (topic a); on news changed (topic b); on news changed (topic a) (ignores events older than 1h)"
         );
     }
 
