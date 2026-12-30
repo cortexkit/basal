@@ -378,9 +378,9 @@ fn published_manifest_is_global_with_only_ci_v2_repo_filters_and_minimal_grants(
     Manifest::parse_ordinary(MANIFEST).unwrap();
     let value: Value = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(value["audience"], json!({"kind":"global"}));
-    assert_eq!(value["version"], 22);
+    assert_eq!(value["version"], 23);
     println!(
-        "ci-failure-router v22 code hash: {}",
+        "ci-failure-router v23 code hash: {}",
         basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &value.to_string()))
     );
     assert!(
@@ -540,7 +540,7 @@ fn bindings_read_errors_without_cache_fail_the_run_visibly() {
 }
 
 #[test]
-fn live_binding_overrides_an_unbound_repo_fallback() {
+fn a_repository_has_an_owner_only_while_its_binding_exists() {
     let t = Test::new();
     let mut snapshot = github_bindings::snapshot();
     snapshot["bindings"].as_array_mut().unwrap().push(json!({
@@ -551,13 +551,22 @@ fn live_binding_overrides_an_unbound_repo_fallback() {
         .unwrap()
         .sort_by_key(|b| b["repository"].as_str().unwrap().to_owned());
     t.host.bindings.set(github_bindings::reply(snapshot));
+    t.host.mock.set_clock(common::T0 as f64);
     t.ci(job("cortexkit/motor-private", 101));
     assert_eq!(t.writes().len(), 1);
     assert_eq!(t.writes()[0]["agent"], PLEX);
+
+    // Without the binding, the next refresh leaves the repository unowned.
+    t.host
+        .bindings
+        .set(github_bindings::reply(github_bindings::snapshot()));
+    t.host.mock.set_clock((common::T0 + 600_000) as f64);
+    t.ci(job("cortexkit/motor-private", 102));
+    assert_eq!(t.writes().len(), 1);
 }
 
 #[test]
-fn unmapped_repos_write_nothing_without_a_fallback() {
+fn unmapped_repos_write_nothing() {
     let t = Test::new();
     for repo in [
         "cortexkit/opencode-interceptor",
