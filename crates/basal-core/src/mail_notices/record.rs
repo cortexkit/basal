@@ -22,7 +22,6 @@ pub struct Record {
     pub identity: AssignmentIdentity,
     pub revision: Revision,
     pub state: RowState,
-    #[serde(with = "stored_debits")]
     pub debits: Vec<Debit>,
 }
 
@@ -100,7 +99,6 @@ pub struct PendingBatch {
     pub position: String,
     pub batch_ref: String,
     pub batch_id: String,
-    #[serde(with = "StoredBatchTime")]
     pub time: BatchTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
@@ -116,49 +114,6 @@ impl PendingBatch {
             position: &self.position,
             batch_ref: &self.batch_ref,
         }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "BatchTime")]
-enum StoredBatchTime {
-    #[serde(rename = "checked_at_ms")]
-    CheckedAt(i64),
-    #[serde(rename = "first_observed_at_ms")]
-    FirstObservedAt(i64),
-}
-
-mod stored_debits {
-    use super::Debit;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(remote = "Debit", deny_unknown_fields)]
-    struct Fields {
-        batch_id: String,
-        accepted_at_ms: i64,
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        debits: &[Debit],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        #[serde(transparent)]
-        struct Stored<'a>(#[serde(with = "Fields")] &'a Debit);
-
-        serializer.collect_seq(debits.iter().map(Stored))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<Debit>, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(transparent)]
-        struct Stored(#[serde(with = "Fields")] Debit);
-
-        Vec::<Stored>::deserialize(deserializer)
-            .map(|debits| debits.into_iter().map(|d| d.0).collect())
     }
 }
 
@@ -213,6 +168,8 @@ impl Record {
             return true;
         };
         if !valid_opaque(&batch.position)
+            || work.safe_position.as_ref() == Some(&batch.position)
+            || (!batch.acceptance_recorded && debit_ids.contains(batch.batch_id.as_str()))
             || !valid_opaque(&batch.batch_ref)
             || !valid_utc_ms(batch.time.origin_ms())
             || batch.batch_id != batch_id(&self.identity, batch.tuple())

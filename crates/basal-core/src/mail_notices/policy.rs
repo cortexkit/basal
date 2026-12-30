@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use super::types::{
     AssignmentIdentity, BatchTuple, FUTURE_TOLERANCE_MS, SubmitRequest, ValidationError, valid_time,
 };
@@ -52,7 +54,8 @@ fn framed_hash<const N: usize>(domain: &[u8], fields: [&str; N]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Debit {
     pub batch_id: String,
     pub accepted_at_ms: i64,
@@ -173,10 +176,12 @@ impl Backoff {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchTime {
+    #[serde(rename = "checked_at_ms")]
     CheckedAt(i64),
     /// The source returned only a settlement tuple, not a submit-ready batch.
+    #[serde(rename = "first_observed_at_ms")]
     FirstObservedAt(i64),
 }
 

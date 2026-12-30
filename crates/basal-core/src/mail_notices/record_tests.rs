@@ -27,7 +27,10 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        let result = std::fs::remove_dir_all(&self.0);
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
     }
 }
 
@@ -155,7 +158,7 @@ fn largest_fields_and_exact_byte_limit_round_trip() {
     batch.disposition = Some(Disposition::Accepted);
     record.state = RowState::AbsenceFence {
         work: Work {
-            safe_position: Some(id.clone()),
+            safe_position: Some("/".repeat(256)),
             reset_pending: true,
             phase: Phase::Accepted {
                 batch,
@@ -273,6 +276,13 @@ fn malformed_rows_are_isolated_and_never_reread_or_mutated() {
         ("revision-nonstring", |r| r["revision"] = json!(9)),
         ("safe-position", |r| {
             r["state"]["work"]["safe_position"] = json!("\n")
+        }),
+        ("position-already-acknowledged", |r| {
+            r["state"]["work"]["safe_position"] = json!("next")
+        }),
+        ("debit-without-acceptance", |r| {
+            let id = r["state"]["work"]["phase"]["batch"]["batch_id"].clone();
+            r["debits"] = json!([{"batch_id": id, "accepted_at_ms": 1}]);
         }),
         ("idle-tuple", |r| {
             r["state"]["work"]["phase"]["phase"] = json!("idle")
