@@ -1,4 +1,4 @@
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
 use super::{
     binding,
@@ -11,6 +11,51 @@ use super::{
     },
 };
 use crate::{CoreError, Result, bus_outbox::BUS_KINDS, owner_cards, store::sqlite_integer};
+
+/// Undo can return to a prepared store before its first serving open. Only
+/// removals transferred by Undo can then be newer than the copied outbox.
+/// Preparation clears transfer authority, so each proof must also have a job.
+pub(super) fn check_before_first_start(conn: &Connection, summary: &super::Summary) -> Result<()> {
+    let invalid = || CoreError::Corrupt("outbox: copied position above restore floor".into());
+    let floor = sqlite_integer(summary.old_rows_through.outbox)?;
+    let mut statement = conn.prepare(
+        "SELECT seq,flow_id,body,kind='secret.revoke_flow_grants' AND attempts=0
+                AND delivered_at IS NULL AND bus_published_at IS NULL
+                AND failed_at IS NULL AND failure_code IS NULL AND EXISTS (
+                    SELECT 1 FROM undo_transfer_authority t JOIN undo_exchanges e USING(exchange_id)
+                    WHERE t.seq=outbox.seq AND e.undone_at_ms=outbox.at AND outbox.retry_at=outbox.at)
+         FROM outbox WHERE seq>?1",
+    )?;
+    let binding = tracking::binding(conn)?;
+    let mut rows = statement.query([floor])?;
+    let mut count = 0_i64;
+    while let Some(row) = rows.next()? {
+        if !row.get::<_, bool>(3)? {
+            return Err(invalid());
+        }
+        let binding = binding.as_ref().ok_or_else(invalid)?;
+        if !binding.matches(&summary.run_id, summary.restored_at_ms) {
+            return Err(invalid());
+        }
+        let flow: String = row.get(1)?;
+        let queued = transfer::decode(&row.get::<_, String>(2)?);
+        let checked = transfer::check(conn, row.get(0)?, &flow, &queued, Some(binding))?;
+        if !matches!(checked, TransferCheck::Verified(_)) {
+            return Err(invalid());
+        }
+        count += 1;
+    }
+    let proofs: i64 =
+        conn.query_row("SELECT count(*) FROM undo_transfer_authority", [], |row| {
+            row.get(0)
+        })?;
+    if proofs != count {
+        return Err(CoreError::Corrupt(
+            "missing Undo removal before first start".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// A pending revoke belongs to the source vault. Preserve the request for
 /// inspection, but never send it from this computer or claim it succeeded.

@@ -1,13 +1,14 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use basal_core::restore_at_rest::undo::{ApplyInputs, ApplyOutcome};
+use basal_core::restore_at_rest::undo::{ApplyInputs, ApplyOutcome, apply as apply_undo};
 use basal_core::store::RestoreHold;
 use rusqlite::ffi;
 
 use crate::restore_command::inventory::undo_bindings::capture_outgoing;
 use crate::restore_command::swap::undo_consume::consume_ready;
 use crate::restore_command::swap::undo_impl::HandoffBinding;
+use crate::restore_command::undo_handoff::tests::capture as removal_fixture;
 
 use super::*;
 
@@ -30,7 +31,7 @@ async fn completed(run: &RunFixture, present: bool, at_place: AtPlace) -> Handof
         run,
         at_place,
         UNDONE_AT,
-        |_| Ok(effects()),
+        |_| Ok(removal_fixture(1, 0)),
         &mut disk::unobserved,
     )
     .await
@@ -280,7 +281,7 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
     let expected = completed(&run, true, AtPlace::Unspecified).await;
     let (_, ready) = siblings(&run);
     let ready_bytes = fs::read(&ready).unwrap();
-    let original_effects = effects();
+    let original_effects = removal_fixture(1, 0);
     let inputs = ApplyInputs {
         exchange_id: expected.exchange_id.as_str(),
         run_id: RUN_ID,
@@ -338,7 +339,7 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
                         "private application error",
                     ));
                 }
-                let outcome = apply_test_receipt(store, supplied);
+                let outcome = apply_undo(store, supplied, effects).unwrap();
                 assert_eq!(
                     outcome,
                     if attempt == 1 {
@@ -392,22 +393,13 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
             assert_locked(&run);
             let serving_id = serving.store_id().to_owned();
             assert_ne!(serving_id, original_id);
-            serving
-                .read(|conn| {
-                    let receipt: String = conn.query_row(
-                        "SELECT value FROM meta WHERE key = 'consume_test_receipt'",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    assert_eq!(receipt, receipt_bytes(inputs));
-                    Ok(())
-                })
-                .unwrap();
+            assert_single_transfer(&serving, inputs);
             drop(serving);
             let lock = RestoreLock::acquire(&run.data).unwrap();
             let reopened =
                 Store::open_locked(&path, Durability::default(), lock.into_file()).unwrap();
             assert_eq!(reopened.store_id(), serving_id);
+            assert_single_transfer(&reopened, inputs);
             assert_locked(&run);
             drop(reopened);
         }
@@ -415,43 +407,32 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
     }
 }
 
-fn receipt_bytes(inputs: ApplyInputs<'_>) -> String {
-    serde_json::to_string(&(
-        inputs.exchange_id,
-        inputs.run_id,
-        inputs.restored_at_ms,
-        inputs.undone_at_ms,
-        inputs.effects_digest,
-    ))
-    .unwrap()
-}
-
-fn apply_test_receipt(store: &Store, inputs: ApplyInputs<'_>) -> ApplyOutcome {
+fn assert_single_transfer(store: &Store, inputs: ApplyInputs<'_>) {
     store
-        .write(|tx| {
-            let expected = receipt_bytes(inputs);
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO meta VALUES ('consume_test_receipt', ?1)",
-                [&expected],
-            )?;
-            let receipt: String = tx.query_row(
-                "SELECT value FROM meta WHERE key = 'consume_test_receipt'",
-                [],
+        .read(|conn| {
+            // The original undo_exchanges row must still name just one queued removal.
+            let matched: bool = conn.query_row(
+                "SELECT count(*)=1 AND (SELECT count(*) FROM outbox
+                     WHERE kind='secret.revoke_flow_grants')=1
+                 FROM undo_exchanges e JOIN undo_transfer_authority t USING(exchange_id)
+                 JOIN outbox o ON o.seq=t.seq
+                 WHERE e.exchange_id=?1 AND e.run_id=?2 AND e.restored_at_ms=?3
+                   AND e.undone_at_ms=?4 AND e.effects_digest=?5 AND t.position=0
+                   AND t.install_id='install-b' AND t.scope_version=1
+                   AND o.kind='secret.revoke_flow_grants' AND o.delivered_at IS NULL",
+                rusqlite::params![
+                    inputs.exchange_id,
+                    inputs.run_id,
+                    inputs.restored_at_ms,
+                    inputs.undone_at_ms,
+                    inputs.effects_digest.as_slice()
+                ],
                 |row| row.get(0),
             )?;
-            assert_eq!(receipt, expected);
-            if inserted == 0 {
-                Ok(ApplyOutcome::AlreadyApplied)
-            } else {
-                // A second application of the effect would fail the primary key constraint.
-                tx.execute(
-                    "INSERT INTO meta VALUES ('consume_test_effect', 'applied')",
-                    [],
-                )?;
-                Ok(ApplyOutcome::Applied)
-            }
+            assert!(matched);
+            Ok(())
         })
-        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -499,9 +480,9 @@ async fn consume_accepts_only_the_bound_empty_wal_with_nonempty_shm() {
         lock,
         Some(&expected),
         Durability::default(),
-        |store, _, inputs| {
+        |store, effects, inputs| {
             assert_locked(&run);
-            Ok(apply_test_receipt(store, inputs))
+            Ok(apply_undo(store, inputs, effects).unwrap())
         },
         &mut disk::unobserved,
     )

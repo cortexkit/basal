@@ -287,6 +287,33 @@ fn rolls_back_receipt_permissions_and_timers_when_last_delete_fails() {
 }
 
 #[test]
+fn first_start_requires_an_intact_transfer_for_every_new_outbox_row() {
+    for damage in [
+        "UPDATE outbox SET body='{}'",
+        "UPDATE outbox SET kind='run.removed'",
+        "DELETE FROM undo_transfer_authority",
+        "UPDATE undo_tracking SET run_id='different-restore'",
+        "DELETE FROM outbox",
+    ] {
+        let mut f = Fixture::new("apply-before-first-start");
+        prepare(f.store(), INPUTS).unwrap();
+        let value = used();
+        apply(f.store(), handoff(&value), &value).unwrap();
+        f.store()
+            .write(|tx| {
+                assert_eq!(tx.execute(damage, [])?, 1);
+                Ok(())
+            })
+            .unwrap();
+        drop(f.take_reopened());
+        assert!(
+            matches!(open(f.root()), Err(CoreError::Corrupt(_))),
+            "{damage}"
+        );
+    }
+}
+
+#[test]
 fn never_started_leaves_scheduler_and_every_other_table_untouched() {
     let f = Fixture::new("apply-never-started");
     let store = f.store();
