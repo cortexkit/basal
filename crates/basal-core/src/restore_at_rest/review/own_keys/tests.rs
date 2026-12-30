@@ -84,6 +84,7 @@ struct Vault {
     provides: bool,
     catalog_reads: AtomicUsize,
     max_timeout: Duration,
+    wait_out_timeout: bool,
     here: bool,
 }
 
@@ -94,6 +95,7 @@ impl Vault {
             provides: true,
             catalog_reads: AtomicUsize::new(0),
             max_timeout: Duration::from_secs(1),
+            wait_out_timeout: false,
             here: true,
         }
     }
@@ -154,6 +156,9 @@ impl Transport for Vault {
             .pop_front()
             .expect("unexpected status call");
         assert_eq!(params, call.identity);
+        if self.wait_out_timeout {
+            std::thread::sleep(timeout);
+        }
         call.reply
     }
 
@@ -449,6 +454,95 @@ fn wire_errors_share_unavailable_facts_and_stop_only_after_a_call_without_a_repl
             .filter(|(_, row)| row.permission == Permission::Cleared)
             .count(),
         1
+    );
+}
+
+#[test]
+fn a_silent_vault_leaves_time_to_finish_a_review_of_300_held_rows() {
+    let fixture = Fixture::new("own-key-batch");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            let statements = json!([grant("key")]);
+            for index in 0..299 {
+                save(
+                    tx,
+                    &format!("keyed-{index:03}"),
+                    &["key"],
+                    Some(statements.clone()),
+                )?;
+            }
+            save(tx, "z-keyless", &[], None)
+        })
+        .unwrap();
+    hold(store);
+    let snapshot = read_store(store).unwrap().unwrap();
+    assert_eq!(snapshot.held_count(), 300);
+    let mut vault = Vault::new([script(
+        "keyed-000",
+        &["key"],
+        Err(WireError::TimedOut("no reply".into())),
+    )]);
+    vault.wait_out_timeout = true;
+
+    let deadline = deadline();
+    let batch = snapshot
+        .own_computer_checks(store, &vault, deadline)
+        .unwrap();
+    assert!(Instant::now() < deadline - Duration::from_secs(2));
+    vault.assert_finished(1);
+    assert_eq!(batch.len(), 300);
+    let mut by_digest: BTreeMap<_, _> = batch.into_iter().collect();
+    let findings = snapshot.gather(&vault, deadline, |row| {
+        let check = by_digest.remove(&row.digest).unwrap();
+        if row.flow_id == "z-keyless" {
+            assert_eq!(check.permission, Permission::Cleared);
+        } else {
+            assert_eq!(check.permission, Permission::Unavailable);
+            assert!(!check.key_confirmed);
+        }
+        check
+    });
+    assert!(by_digest.is_empty());
+    let Join::Review(review) = snapshot.join(&findings).unwrap() else {
+        panic!("review rejected")
+    };
+    assert!(Instant::now() < deadline);
+    assert_eq!(review.would_resume().len(), 1);
+    assert!(review.would_resume().contains("z-keyless"));
+}
+
+#[test]
+fn a_refusal_after_the_call_deadline_does_not_start_another_call() {
+    let fixture = Fixture::new("own-key-late-refusal");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            for flow in ["first", "second"] {
+                save(tx, flow, &["key"], Some(json!([grant("key")])))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    hold(store);
+    let snapshot = read_store(store).unwrap().unwrap();
+    let mut vault = Vault::new([script(
+        "first",
+        &["key"],
+        Err(WireError::Refused {
+            code: "locked".into(),
+            message: String::new(),
+        }),
+    )]);
+    vault.wait_out_timeout = true;
+
+    let result = checks(store, &snapshot, &vault);
+    vault.assert_finished(1);
+    assert_eq!(result.len(), 2);
+    assert!(
+        result
+            .values()
+            .all(|check| check.permission == Permission::Unavailable && !check.key_confirmed)
     );
 }
 
