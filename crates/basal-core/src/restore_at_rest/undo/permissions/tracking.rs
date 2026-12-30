@@ -53,6 +53,12 @@ pub(crate) struct Binding {
     restored_at_ms: i64,
 }
 
+impl Binding {
+    pub(crate) fn matches(&self, run_id: &str, restored_at_ms: i64) -> bool {
+        self.run_id == run_id && self.restored_at_ms == restored_at_ms
+    }
+}
+
 pub(crate) fn binding(conn: &Connection) -> rusqlite::Result<Option<Binding>> {
     conn.prepare_cached("SELECT run_id, restored_at_ms FROM undo_tracking WHERE singleton=1")?
         .query_row([], |row| {

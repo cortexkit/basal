@@ -29,7 +29,7 @@ pub(crate) fn validate_serving(conn: &Connection, binding: &Binding) -> Result<(
              WHERE NOT EXISTS (SELECT 1 FROM restored_programs WHERE run_id=source.run_id)",
             "copied program missing from restored_programs",
         )?;
-        positions::check_copied(conn, &summary.old_rows_through)?;
+        positions::check_copied(conn, summary)?;
     }
     require_none(conn, "SELECT 1 FROM live_runs", "live flow runs remain")?;
     require_none(

@@ -30,9 +30,10 @@ async fn consume_retirement_refuses_replaced_or_rewritten_ready() {
             RestoreLock::acquire(&run.data).unwrap(),
             Some(&expected),
             Durability::default(),
-            |store, _, inputs| {
+            |store, effects, inputs| {
                 assert_locked(&run);
-                assert_eq!(apply_test_receipt(store, inputs), ApplyOutcome::Applied);
+                let outcome = apply_undo(store, inputs, effects).unwrap();
+                assert_eq!(outcome, ApplyOutcome::Applied);
                 if replace {
                     fs::rename(&ready, &displaced).unwrap();
                     write_private(&ready, current_bytes);
@@ -76,7 +77,7 @@ async fn consume_retirement_never_overwrites_or_tidies_an_unknown_name() {
         RestoreLock::acquire(&run.data).unwrap(),
         Some(&expected),
         Durability::default(),
-        |store, _, inputs| Ok(apply_test_receipt(store, inputs)),
+        |store, effects, inputs| Ok(apply_undo(store, inputs, effects).unwrap()),
         &mut |op, edge, path: &Path| {
             if (op, edge) == (Operation::Rename, Edge::Before) {
                 write_private(path, b"unrelated sibling");
@@ -117,7 +118,7 @@ async fn consume_retirement_cuts_retry_the_exact_receipt() {
         let expected = completed(&run, true, AtPlace::Unspecified).await;
         let (pending, ready) = siblings(&run);
         let ready_bytes = fs::read(&ready).unwrap();
-        let effects = effects();
+        let effects = removal_fixture(1, 0);
         let inputs = ApplyInputs {
             exchange_id: expected.exchange_id.as_str(),
             run_id: RUN_ID,
@@ -130,7 +131,8 @@ async fn consume_retirement_cuts_retry_the_exact_receipt() {
             assert_eq!(fs::read(&ready).unwrap(), ready_bytes);
             assert_eq!(supplied, inputs);
             assert_eq!(value.canonical_json(), effects.effects.canonical_json());
-            assert_eq!(apply_test_receipt(store, supplied), outcome);
+            assert_eq!(apply_undo(store, supplied, value).unwrap(), outcome);
+            assert_single_transfer(store, supplied);
             Ok(outcome)
         };
 

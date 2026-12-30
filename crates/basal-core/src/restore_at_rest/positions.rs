@@ -1,6 +1,6 @@
 use rusqlite::{Connection, Transaction, params};
 
-use super::OldRowsThrough;
+use super::{OldRowsThrough, Summary};
 use crate::{CoreError, Result, store::read_unsigned};
 
 const OUTBOX: &str = "outbox";
@@ -36,10 +36,11 @@ pub(super) fn reserve(
     Ok(floors)
 }
 
-pub(super) fn check_copied(conn: &Connection, floors: &OldRowsThrough) -> Result<()> {
+pub(super) fn check_copied(conn: &Connection, summary: &Summary) -> Result<()> {
+    let floors = &summary.old_rows_through;
     let copied = copied_positions(conn)?;
+    super::queues::check_before_first_start(conn, summary)?;
     for (queue, position, floor) in [
-        (OUTBOX, copied.outbox, floors.outbox),
         (
             LATE_RESULTS,
             copied.codemode_late_results,
