@@ -487,6 +487,15 @@ worker_protocols() {
   if [ "$BUILD_PROTOCOL" != "$LIVE_PROTOCOL" ]; then
     STOP_THE_WORLD=1
   fi
+  # A worker refuses to run a script for a parent built with other preludes,
+  # also when both speak the same protocol. Both binaries embed the source text.
+  for prelude in prelude.js codemode_prelude.js; do
+    if ! python3 -c 'import sys; sys.exit(open(sys.argv[1], "rb").read() not in open(sys.argv[2], "rb").read())' \
+        "$ROOT/crates/basal-worker/src/$prelude" "$LIVE_BIN/ck-basal-worker"; then
+      say "$prelude differs from the live worker's"
+      STOP_THE_WORLD=1
+    fi
+  done
   say "worker protocol: staged $BUILD_PROTOCOL / live $LIVE_PROTOCOL (stop-the-world=$STOP_THE_WORLD)"
 }
 
