@@ -255,50 +255,18 @@ impl Reader {
         custody: Option<basal_core::codemode::supervisor::Supervisor>,
         consent: Option<Arc<dyn Consent>>,
     ) -> Self {
-        Self::start_with_catalog(rt, transport, custody, consent, None)
-    }
-
-    pub(crate) fn start_with_catalog(
-        rt: Runtime,
-        transport: Arc<dyn Transport>,
-        custody: Option<basal_core::codemode::supervisor::Supervisor>,
-        consent: Option<Arc<dyn Consent>>,
-        catalog: Option<Arc<crate::catalog_consumer::Wake>>,
-    ) -> Self {
         Self::start_with_wakes(
             rt,
             transport,
             custody,
             ReaderWakes {
                 consent,
-                catalog,
-                mail: None,
+                ..ReaderWakes::default()
             },
         )
     }
 
-    /// Also listen for private Mail invalidations on this reader's bus session.
-    /// The caller owns the inbox and decides when to read the authoritative state.
-    pub fn start_with_mail(
-        rt: Runtime,
-        transport: Arc<dyn Transport>,
-        custody: Option<basal_core::codemode::supervisor::Supervisor>,
-        consent: Option<Arc<dyn Consent>>,
-        mail: Arc<MailSignals>,
-    ) -> Self {
-        Self::start_with_wakes(
-            rt,
-            transport,
-            custody,
-            ReaderWakes {
-                consent,
-                catalog: None,
-                mail: Some(mail),
-            },
-        )
-    }
-
-    fn start_with_wakes(
+    pub fn start_with_wakes(
         rt: Runtime,
         transport: Arc<dyn Transport>,
         custody: Option<basal_core::codemode::supervisor::Supervisor>,
@@ -1319,13 +1287,21 @@ pub async fn commit_fetched_batch_for_test(
     Ok(health.into_inner().unwrap_or_else(|p| p.into_inner()))
 }
 
-struct ReaderWakes {
-    consent: Option<Arc<dyn Consent>>,
-    catalog: Option<Arc<crate::catalog_consumer::Wake>>,
-    mail: Option<Arc<MailSignals>>,
+#[derive(Default)]
+pub struct ReaderWakes {
+    pub(crate) consent: Option<Arc<dyn Consent>>,
+    pub(crate) catalog: Option<Arc<crate::catalog_consumer::Wake>>,
+    pub(crate) mail: Option<Arc<MailSignals>>,
 }
 
 impl ReaderWakes {
+    /// Also listen for private Mail invalidations on this reader's bus session.
+    /// The caller owns the inbox and decides when to read the authoritative state.
+    pub fn with_mail(mut self, mail: Arc<MailSignals>) -> Self {
+        self.mail = Some(mail);
+        self
+    }
+
     /// A session that ended with an error took the notices with it. One that
     /// only renews its credential is back at once.
     fn session_ended(&self, session: &Result<(), SessionError>, stopped: bool) {
