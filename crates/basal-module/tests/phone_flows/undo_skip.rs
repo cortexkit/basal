@@ -45,7 +45,11 @@ fn instantiate_once(f: &Fixture, due: i64) -> String {
 fn apply_used_undo(f: &Fixture, restored_at_ms: i64, undone_at_ms: i64) {
     let effects: UndoEffects = serde_json::from_value(json!({
         "version":1,"run_id":"restore","restored_at_ms":restored_at_ms,
-        "undone_at_ms":undone_at_ms,"replacement_use":"used","removals":[]
+        "undone_at_ms":undone_at_ms,"replacement_use":"used","removals":[],
+        "requests":{
+            "expires_at":basal_core::exchanged_requests::carried_expiry(undone_at_ms).unwrap(),
+            "flow_call":"","program_call":"","program_run":"","event":"",
+        },
     }))
     .unwrap();
     f.clock.set(undone_at_ms);

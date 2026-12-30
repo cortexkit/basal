@@ -329,12 +329,18 @@ fn ownership_indeterminate_and_store_errors_stay_separate_and_recover() {
         "recovers once ownership is unambiguous again"
     );
 
-    f.module
+    let view: String = f
+        .module
         .rt
         .store()
         .write(|tx| {
+            let sql = tx.query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='agent_move_flow_agents'",
+                [],
+                |row| row.get(0),
+            )?;
             tx.execute_batch("DROP VIEW agent_move_flow_agents")?;
-            Ok(())
+            Ok(sql)
         })
         .unwrap();
     for _ in 0..2 {
@@ -349,11 +355,16 @@ fn ownership_indeterminate_and_store_errors_stay_separate_and_recover() {
         );
         assert!(!err.message.contains("agent_move_flow_agents"));
     }
+    f.module
+        .rt
+        .store()
+        .write(|tx| Ok(tx.execute_batch(&view)?))
+        .unwrap();
     assert!(
         f.module
             .handle(&Caller::Local, "flow.list", json!({}))
             .is_ok(),
-        "store_failure on restore.here did not latch a fatal store error"
+        "store_failure on restore.here latched a fatal store error"
     );
 }
 
