@@ -245,6 +245,25 @@ pub fn flow(input: &CardInput<'_>, details: &FlowDetails<'_>) -> Result<Value, R
     render(input, Some(details), None)
 }
 
+/// Says first on a finished card why the approval settings didn't waive it.
+/// `policy_facts` are the `{label, value}` pairs that the install recorded.
+pub fn add_policy_reasons(params: &mut Value, policy_facts: &[Value]) {
+    let reasons: Vec<_> = policy_facts
+        .iter()
+        .filter_map(|fact| fact["value"].as_str())
+        .collect();
+    if let Some(why) = structure::asked_because(&reasons) {
+        let mut warnings: Vec<String> = params["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|warning| warning.as_str().map(str::to_owned))
+            .collect();
+        structure::lead_warnings(&mut warnings, why);
+        params["warnings"] = json!(warnings);
+    }
+}
+
 /// A copy has its own consent subject but keeps the catalog manifest and hash.
 pub fn catalog_copy(
     input: &CardInput<'_>,
@@ -573,6 +592,22 @@ fn prepare(
             "Updates version {}, installed on your computers",
             prior.version
         );
+    }
+
+    let mut lead = |why: &str| {
+        let warnings = presentation.warnings.get_or_insert_default();
+        structure::lead_warnings(warnings, why.into());
+    };
+    // The last one added stands first.
+    let open = flow.map_or_else(Vec::new, |details| {
+        fact_text::open_warnings(details.warnings)
+    });
+    open.iter().rev().for_each(|why| lead(why));
+    if flow.is_some_and(|details| details.came_along) {
+        lead("This automation ran on another computer. Approving it lets it run here too.");
+    }
+    if flow.is_some_and(|details| details.removed_before) {
+        lead("You removed this automation. Approving it lets it run again.");
     }
 
     let reset = prior

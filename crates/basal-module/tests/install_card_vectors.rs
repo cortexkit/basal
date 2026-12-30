@@ -509,7 +509,7 @@ fn filed_install_requests_say_for_whom_a_flow_works_and_name_its_recipients() {
     vectors.push(("removed.json", removed_card()));
 
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/basal-flow-install-cards-v1.16");
+        .join("../../test-vectors/basal-flow-install-cards-v1.17");
     let write = std::env::var("BASAL_WRITE_VECTORS").as_deref() == Ok("1");
     if write {
         std::fs::create_dir_all(&dir).unwrap();
@@ -634,20 +634,8 @@ fn filed_install_request_of_a_removed_flow_says_so() {
         .iter()
         .map(|fact| fact["label"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        labels,
-        [
-            "Code hash",
-            "Automation",
-            "Version",
-            "Removed before",
-            "Author"
-        ]
-    );
-    assert_eq!(
-        facts[3]["value"],
-        "You removed this automation. Approving it lets it run again."
-    );
+    assert_eq!(labels, ["Code hash", "Automation", "Version", "Author"]);
+    assert_eq!(request["params"]["warnings"], json!([REMOVED]));
     assert_matches_superseded("basal-flow-install-cards-v1.11", "removed.json", &request);
 }
 
@@ -676,21 +664,41 @@ fn filed_install_request_of_a_moved_flow_names_its_agent_without_a_scope() {
             "Code hash",
             "Automation",
             "Version",
-            "Came with a move",
             "Sends digests to",
             "Author"
         ]
     );
-    assert_eq!(
-        facts[3]["value"],
-        "This automation ran on another computer. Approving it lets it run here too."
-    );
+    assert_eq!(request["params"]["warnings"], json!([MOVED]));
     assert_eq!(author_fact(&request), AGENT_NAME);
     assert_matches_superseded(
         "basal-flow-install-cards-v1.13",
         "moved.json",
         &before_agent_names(request),
     );
+}
+
+const REMOVED: &str = "You removed this automation. Approving it lets it run again.";
+const MOVED: &str = "This automation ran on another computer. Approving it lets it run here too.";
+
+/// Earlier cards had these reasons among the facts, which an app may fold.
+fn open_reasons(params: &mut Value) {
+    let mut warnings = Vec::new();
+    params["facts"].as_array_mut().unwrap().retain(|fact| {
+        let value = fact["value"].as_str().unwrap();
+        match fact["label"].as_str().unwrap() {
+            "Removed before" | "Came with a move" => warnings.push(value.to_owned()),
+            "Why you're asked" => warnings.push(format!("Why you're asked: {value}")),
+            _ => return true,
+        }
+        false
+    });
+    assert!(
+        warnings.len() <= 1,
+        "no sample has two reasons: {warnings:?}"
+    );
+    if !warnings.is_empty() {
+        params["warnings"] = json!(warnings);
+    }
 }
 
 /// Compares a request with a sample from before cards said "automation". The file
@@ -708,6 +716,7 @@ fn assert_matches_superseded(directory: &str, name: &str, request: &Value) {
     );
     let mut pinned: Value = serde_json::from_slice(&pinned).unwrap();
     common::automation_words::say_automation(&mut pinned["params"]);
+    open_reasons(&mut pinned["params"]);
     assert_eq!(&pinned, request, "{directory}/{name}");
 }
 

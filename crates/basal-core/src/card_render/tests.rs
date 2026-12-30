@@ -1084,6 +1084,73 @@ fn recorded_vault_grants_ride_on_the_flow_install_card() {
 }
 
 #[test]
+fn reasons_to_hesitate_stand_open_and_first() {
+    let mut value = manifest(1);
+    value["trigger"]["events"] = json!(
+        (1..=2)
+            .map(|n| json!({"module":format!("module-{n}"), "name":"changed","version":1}))
+            .collect::<Vec<_>>()
+    );
+    let text = value.to_string();
+    let catalog = [provider(false)];
+    let private =
+        "It can read private text and send data out, so private text could leave this computer.";
+    let warnings = json!([
+        {"code":"private_text_with_net_fetch","detail":"stored words"},
+        {"code":"private_text_with_outbound_op","detail":"stored words"},
+        {"code":"loop_override","detail":"the operator overrode the loop install rule"},
+        {"code":"protected_root","detail":"On macOS, the first access to ~/Documents asks the operator for permission.\nOn Windows, writes under ~/Documents are blocked while Controlled Folder Access is on."},
+    ]);
+    let details = FlowDetails {
+        removed_before: true,
+        warnings: &warnings,
+        ..details()
+    };
+    let mut card = flow(&input(&text, &catalog), &details).unwrap();
+    let removed = "You removed this automation. Approving it lets it run again.";
+    let sent =
+        |card: &Value| -> Vec<String> { serde_json::from_value(card["warnings"].clone()).unwrap() };
+    let shown = sent(&card);
+    assert_eq!(shown[..2], [removed, private]);
+    assert!(shown.last().unwrap().contains("module-2"), "{shown:?}");
+    let mac = "On macOS, the first access to ~/Documents asks you for permission.";
+    assert_eq!(shown.iter().any(|w| w == mac), cfg!(target_os = "macos"));
+    assert!(!shown.concat().contains("Controlled Folder") || cfg!(windows));
+    assert_eq!(
+        fact_value(&card, "Warnings"),
+        Some("The operator overrode the loop install rule.")
+    );
+
+    let long = format!("It reaches {}, which isn't on your list.", "x".repeat(300));
+    let reasons = [
+        json!({"label":"Why you're asked","value":long}),
+        json!({"label":"Why you're asked","value":"It can write files on this computer."}),
+        json!({"label":"Why you're asked","value":"It can spend money on AI models."}),
+    ];
+    super::add_policy_reasons(&mut card, &reasons);
+    let shown = sent(&card);
+    assert_eq!(
+        shown[..2],
+        [
+            "Why you're asked: It can write files on this computer. It can spend money on AI models.",
+            removed,
+        ]
+    );
+    assert_eq!(shown.len(), 4);
+    assert!(shown.iter().all(|w| w.len() <= 300 && !w.contains('\n')));
+
+    let mut card = flow(&input(&text, &catalog), &self::details()).unwrap();
+    let before = card.clone();
+    super::add_policy_reasons(&mut card, &[]);
+    assert_eq!(card, before);
+    super::add_policy_reasons(&mut card, &reasons[..1]);
+    assert_eq!(
+        sent(&card)[0],
+        "Why you're asked: It can do more than your settings allow without a card."
+    );
+}
+
+#[test]
 fn missing_events_and_op_effects_come_from_the_daemon_catalog() {
     let mut value = manifest(1);
     value["trigger"]["events"] = json!(

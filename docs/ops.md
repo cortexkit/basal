@@ -324,8 +324,9 @@ never-approved version older than the approved version cannot raise a card.
 `note` is present when the operator removed this flow before and its card is
 waiting: "The operator removed this automation before, so it runs again only if
 they approve this card. Don't install it under another id." The `flow` tool's
-text repeats it. The card itself then carries the fact `Removed before` after the
-version; see the [wire sample](../test-vectors/basal-flow-install-cards-v1.11/).
+text repeats it. The card itself then says so in the first of its top-level
+`warnings`, which the apps show openly below the question; see the
+[wire sample](../test-vectors/basal-flow-install-cards-v1.17/).
 A card filed before the removal stays as it was sent.
 
 Installing a version that was already approved before the removal, by a card or
@@ -439,7 +440,7 @@ forms:
   [Moving an agent's flows](#moving-an-agents-flows-agent-datav1)), so no route
   gives it a scope. The id is the flow's stored owner.
 
-A card for a version that came with a move also has the fact `Came with a move`.
+A card for a version that came with a move says so in the first of its `warnings`.
 
 Use `agent_id` only to place the card, for example in that agent's chat, and to
 show the agent's name and picture. It decides nothing: approval binds to the
@@ -468,8 +469,9 @@ module marks as `mutate`, because the settings are meant for a flow that only
 reports; the card says so under "Why you're asked". So does a flow that the operator removed with `flow.uninstall`,
 whatever the settings say, until its card is approved.
 
-When the setting for the flow's audience is "Don't ask", the card also has a
-"Why you're asked" fact for each check that failed:
+When the setting for the flow's audience is "Don't ask", the first of the card's
+`warnings` starts with "Why you're asked:" and names each check that failed, as
+far as 300 bytes hold them:
 
 - `It reaches <host>, which isn't on your list of allowed websites.` names the
   first such website. The card's permissions list all of them.

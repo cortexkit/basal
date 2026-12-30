@@ -395,12 +395,42 @@ pub(super) fn model_cost_nanousd(per_run: Option<&Value>) -> Option<u64> {
     }
 }
 
-/// Basal's warnings as sentences. Basal sends a warning as `{code, detail}`,
-/// where `detail` is the readable text and `code` only names its kind, so the
-/// detail is read first. A `detail` may hold one line per case, such as one
-/// line per operating system, and each line becomes its own sentence. An entry
-/// that is not text still shows, so a warning is never silently dropped.
-pub(super) fn warnings(warnings: &Value) -> Option<String> {
+/// The warnings that belong to the decision itself, as sentences for the card's
+/// open list. Several of one kind say it once.
+pub(super) fn open_warnings(warnings: &Value) -> Vec<String> {
+    let mut open: Vec<String> = Vec::new();
+    let mut add = |sentence: String| {
+        if !open.contains(&sentence) {
+            open.push(sentence);
+        }
+    };
+    for entry in warnings.as_array().into_iter().flatten() {
+        match entry["code"].as_str() {
+            Some("private_text_with_outbound_op" | "private_text_with_net_fetch") => add(
+                "It can read private text and send data out, so private text could leave this computer."
+                    .into(),
+            ),
+            // One line per operating system, and only this computer's applies.
+            Some("protected_root") => entry["detail"]
+                .as_str()
+                .into_iter()
+                .flat_map(str::lines)
+                .filter(|line| {
+                    (cfg!(target_os = "macos") && line.starts_with("On macOS,"))
+                        || (cfg!(windows) && line.starts_with("On Windows,"))
+                })
+                .for_each(|line| add(line.replace("asks the operator", "asks you"))),
+            _ => {}
+        }
+    }
+    open
+}
+
+/// The remaining warnings as sentences for one fact. Basal sends a warning as
+/// `{code, detail}`, where `detail` is the readable text and `code` only names
+/// its kind, so the detail is read first. An entry that is not text still shows,
+/// so a warning is never silently dropped.
+pub(super) fn other_warnings(warnings: &Value) -> Option<String> {
     let entries: Vec<&Value> = match warnings {
         Value::Array(items) => items.iter().collect(),
         Value::Null => Vec::new(),
@@ -408,22 +438,25 @@ pub(super) fn warnings(warnings: &Value) -> Option<String> {
     };
     let sentences = entries
         .into_iter()
-        .flat_map(|entry| {
+        .filter(|entry| {
+            !matches!(
+                entry["code"].as_str(),
+                Some(
+                    "private_text_with_outbound_op"
+                        | "private_text_with_net_fetch"
+                        | "protected_root"
+                )
+            )
+        })
+        .map(|entry| {
             let text = entry
                 .as_str()
                 .or_else(|| entry.get("detail").and_then(Value::as_str))
                 .or_else(|| entry.get("message").and_then(Value::as_str));
             match text {
-                None => vec!["Basal reported a warning that is not plain text.".into()],
-                Some(text) => text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(|line| match line.ends_with(['.', '!', '?']) {
-                        true => capitalize(line),
-                        false => format!("{}.", capitalize(line)),
-                    })
-                    .collect(),
+                None => "Basal reported a warning that is not plain text.".into(),
+                Some(text) if text.ends_with(['.', '!', '?']) => capitalize(text),
+                Some(text) => format!("{}.", capitalize(text)),
             }
         })
         .collect::<Vec<_>>();

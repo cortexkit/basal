@@ -770,6 +770,42 @@ fn compare(
     rows
 }
 
+/// Consent takes four warnings, so the last one holds everything after the third.
+fn merge_extra_warnings(warnings: &mut Vec<String>) {
+    if warnings.len() > INDIVIDUAL_WARNINGS + 1 {
+        let rest = warnings.split_off(INDIVIDUAL_WARNINGS);
+        warnings.push(bounded(&rest, WARNING_MAX_BYTES, false));
+    }
+}
+
+/// Puts a reason to hesitate before the warnings about the automation itself.
+/// The apps show warnings openly, while the person may never open the facts.
+pub(super) fn lead_warnings(warnings: &mut Vec<String>, first: String) {
+    warnings.insert(0, first);
+    merge_extra_warnings(warnings);
+}
+
+/// Why the approval settings didn't waive the card, in one warning. A reason
+/// that no longer fits is left out: the permissions list shows it anyway.
+pub(super) fn asked_because(reasons: &[&str]) -> Option<String> {
+    const LABEL: &str = "Why you're asked:";
+    if reasons.is_empty() {
+        return None;
+    }
+    let mut text = LABEL.to_owned();
+    for reason in reasons {
+        let reason = clean(reason, false);
+        if text.len() + 1 + reason.len() <= WARNING_MAX_BYTES {
+            text.push(' ');
+            text.push_str(&reason);
+        }
+    }
+    if text == LABEL {
+        text.push_str(" It can do more than your settings allow without a card.");
+    }
+    Some(text)
+}
+
 /// Adds what the flow may do, or what an update changes in that. Both come from
 /// the manifests' own ids; `names` only words the finished rows.
 pub(super) fn attach(
@@ -798,10 +834,7 @@ pub(super) fn attach(
             )
         })
         .collect();
-    if warnings.len() > INDIVIDUAL_WARNINGS + 1 {
-        let rest = warnings.split_off(INDIVIDUAL_WARNINGS);
-        warnings.push(bounded(&rest, WARNING_MAX_BYTES, false));
-    }
+    merge_extra_warnings(&mut warnings);
     card.warnings = (!warnings.is_empty()).then_some(warnings);
     let note = manifest["changes"]
         .as_str()

@@ -2293,11 +2293,8 @@ impl InstallFiler {
         if statements.is_empty() && self.consent.supports_card_presence(&attempt.provider) {
             params["require_presence"] = json!(true);
         }
-        if let (Some(facts), Some(policy_facts)) = (
-            params["facts"].as_array_mut(),
-            fields["policy_facts"].as_array(),
-        ) {
-            facts.extend_from_slice(policy_facts);
+        if let Some(policy_facts) = fields["policy_facts"].as_array() {
+            card_render::add_policy_reasons(&mut params, policy_facts);
         }
         Ok(params)
     }
