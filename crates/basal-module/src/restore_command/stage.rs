@@ -6,14 +6,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY;
 use basal_core::restore_at_rest::{self, Counts, Inputs, PlacementIdentity, Summary};
-use basal_core::{Durability, Store, exchanged_requests, run_cutover, schema};
+use basal_core::{CoreError, Durability, Store, exchanged_requests, run_cutover, schema};
 use cortexkit_restore::run::Phase;
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
 use super::handoff::{LEASE_FILE, STORE_FILE, VerifiedEntry, VerifiedHandoff};
-use super::inventory::{InventoryScratch, PlaceSnapshot, file_location};
+use super::inventory::{InventoryScratch, LocalInstallSettings, PlaceSnapshot, file_location};
 use super::run::{LockedStep, folder_key, is_absolute_clean, is_link_or_reparse, overlaps};
 use super::{RestoreError, RestoreErrorKind};
 
@@ -167,7 +168,10 @@ fn prepare_stage(
     )
     .map_err(|_| stage_failed())?;
     store
-        .write(|tx| exchanged_requests::stage_place(tx, &local.requests, restored_at_ms))
+        .write(|tx| {
+            exchanged_requests::stage_place(tx, &local.requests, restored_at_ms)?;
+            stage_install_settings(tx, &local.settings, step.this_computer())
+        })
         .map_err(|_| stage_failed())?;
     let placement_identity = store
         .read(|conn| {
@@ -202,6 +206,36 @@ fn prepare_stage(
         placement_identity,
         local,
     })
+}
+
+fn stage_install_settings(
+    tx: &Transaction<'_>,
+    settings: &LocalInstallSettings,
+    this_computer: bool,
+) -> basal_core::Result<()> {
+    let value = match settings {
+        // Without newer settings from a local store, keep a same-computer
+        // backup's record untouched, even if it is damaged.
+        LocalInstallSettings::NoStore if this_computer => return Ok(()),
+        LocalInstallSettings::NoStore | LocalInstallSettings::Absent => {
+            tx.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                [IMPORTED_INSTALL_SETTINGS_KEY],
+            )?;
+            return Ok(());
+        }
+        LocalInstallSettings::Valid(settings) => serde_json::to_string(settings)
+            .map_err(|_| CoreError::Store("could not encode approval settings".into()))?,
+        // Store non-JSON text so the install reader asks instead of falling
+        // back to defaults. Never copy the damaged record itself.
+        LocalInstallSettings::Invalid => "invalid imported approval settings".into(),
+    };
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (IMPORTED_INSTALL_SETTINGS_KEY, value),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

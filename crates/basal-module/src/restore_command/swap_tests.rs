@@ -19,6 +19,8 @@ use crate::restore_lock::RestoreLock;
 mod interruption_tests;
 #[path = "swap_requests_tests.rs"]
 mod request_tests;
+#[path = "swap_settings_tests.rs"]
+mod settings_tests;
 #[path = "swap_undo_tests.rs"]
 mod undo_tests;
 

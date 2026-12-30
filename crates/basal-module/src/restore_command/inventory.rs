@@ -30,9 +30,11 @@ const WAL_FILE: &str = "store.db-wal";
 const SHM_FILE: &str = "store.db-shm";
 const JOURNAL_FILE: &str = "store.db-journal";
 
-/// The destination's imported approval settings, if a record exists.
-#[derive(Clone, PartialEq, Eq)]
+/// The stopped destination's imported approval settings.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum LocalInstallSettings {
+    #[default]
+    NoStore,
     Absent,
     Valid(InstallSettings),
     /// The stored value did not decode; store and query failures are errors instead.
@@ -40,9 +42,10 @@ pub enum LocalInstallSettings {
 }
 
 /// Local evidence that must still match when the prepared pair is placed.
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default)]
 pub(super) struct PlaceSnapshot {
     pub(super) requests: RequestSet,
+    pub(super) settings: LocalInstallSettings,
 }
 
 /// A private, uniquely named sibling reserved only for inventory, never for a swap.
@@ -222,7 +225,7 @@ impl LockedStep {
             .read_place_local_store(scratch, |conn| {
                 read_install_settings(conn).map_err(Into::into)
             })?
-            .unwrap_or(LocalInstallSettings::Absent))
+            .unwrap_or_default())
     }
 
     /// Checks the confirmed loss plan and the staged approval settings against
@@ -238,7 +241,7 @@ impl LockedStep {
             .read_place_local_store(scratch, |conn| {
                 Ok((read_rows(conn, now_ms)?, read_install_settings(conn)?))
             })?
-            .unwrap_or_else(|| (Vec::new(), LocalInstallSettings::Absent));
+            .unwrap_or_default();
         if &settings != expected {
             return Err(unreadable());
         }
@@ -258,8 +261,9 @@ impl LockedStep {
                 let here = read_rows(&tx, now_ms)?;
                 let requests = exchanged_requests::capture(&tx, version, reference_ms)
                     .map_err(|_| Error::InvalidQuery)?;
+                let settings = read_install_settings(&tx)?;
                 tx.commit()?;
-                Ok((here, PlaceSnapshot { requests }))
+                Ok((here, PlaceSnapshot { requests, settings }))
             })?
             .unwrap_or_default())
     }
