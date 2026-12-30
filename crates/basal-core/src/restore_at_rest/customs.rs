@@ -1,9 +1,8 @@
-use std::collections::BTreeSet;
-
 use basal_host::consent::InstallKind;
-use rusqlite::{Connection, OptionalExtension, Transaction, types};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, types};
 
-use crate::{Result, cards};
+use super::review::Review;
+use crate::{Manifest, Result, cards};
 
 pub(crate) mod resume;
 
@@ -78,7 +77,7 @@ pub(crate) fn displace_attempt(tx: &Transaction<'_>, flow: &str, now: i64) -> Re
 pub(super) fn finish(
     tx: &Transaction<'_>,
     replacement_checks_pending: bool,
-    proven: &BTreeSet<String>,
+    review: Option<&Review>,
 ) -> Result<()> {
     // Restore release has already closed copied approval cards and cleared
     // their providers. Keep each wait, but detach its attempt without adding
@@ -89,12 +88,12 @@ pub(super) fn finish(
              origin=CASE WHEN ?1 THEN 'another_computer' ELSE origin END",
         [replacement_checks_pending],
     )?;
-    if !replacement_checks_pending {
+    if !replacement_checks_pending && review.is_none() {
         return Ok(());
     }
 
-    // Restore preparation has already disabled the flows. Read each approved
-    // version, not the newest version or just the flows paused by the restore.
+    // Replacement checks apply even to preexisting pauses. On this computer,
+    // only flows still held for restore review can acquire a new wait.
     let candidates = tx
         .prepare(
             "SELECT f.flow_id FROM flows f
@@ -108,15 +107,42 @@ pub(super) fn finish(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut save = tx.prepare(
         "INSERT INTO restored_customs (flow_id,version,code_hash,origin)
-         SELECT flow_id,version,code_hash,'another_computer' FROM installs
+         SELECT flow_id,version,code_hash,?2 FROM installs
          WHERE flow_id=?1 AND version=(SELECT approved_version FROM flows WHERE flow_id=?1)",
     )?;
     let mut clear_head = tx.prepare("UPDATE flows SET approved_version=NULL WHERE flow_id=?1")?;
+    let mut approved_manifest = tx.prepare(
+        "SELECT i.version,i.manifest FROM installs i JOIN flows f USING(flow_id)
+         WHERE f.flow_id=?1 AND i.version=f.approved_version",
+    )?;
     for flow in candidates {
-        // The restore review's findings stay the same even if the operator
-        // chooses to keep cleared flows off.
-        if !proven.contains(&flow) {
-            save.execute([&flow])?;
+        // A flow can stay off even when its saved keys are confirmed. On this
+        // computer, use key confirmation rather than whether the flow would resume.
+        let origin = if replacement_checks_pending {
+            review
+                .is_none_or(|review| !review.would_resume().contains(&flow))
+                .then_some("another_computer")
+        } else if review.is_some_and(|review| review.is_held(&flow) && !review.key_confirmed(&flow))
+            && approved_manifest.query_row([&flow], |row| {
+                let version: u32 = row.get(0)?;
+                let manifest = row
+                    .get_ref(1)?
+                    .as_str()
+                    .ok()
+                    .and_then(|text| Manifest::parse_stored(text).ok());
+                Ok(manifest.is_none_or(|manifest| {
+                    manifest.id != flow
+                        || manifest.version != version
+                        || manifest.secrets.is_some_and(|keys| !keys.is_empty())
+                }))
+            })?
+        {
+            Some("own_computer")
+        } else {
+            None
+        };
+        if let Some(origin) = origin {
+            save.execute(params![flow, origin])?;
             clear_head.execute([&flow])?;
         }
     }

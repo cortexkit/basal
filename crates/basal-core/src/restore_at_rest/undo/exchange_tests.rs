@@ -97,13 +97,25 @@ impl Disk {
     }
 
     fn prepare(&self, placement: Inputs<'_>, choice: ReleaseChoice) {
+        self.prepare_with_confirmed_key(placement, choice, None);
+    }
+
+    fn prepare_with_confirmed_key(
+        &self,
+        placement: Inputs<'_>,
+        choice: ReleaseChoice,
+        confirmed_flow: Option<&str>,
+    ) {
         let staged = self.stopped();
         let summary = prepare(&staged, placement).unwrap();
         drop(staged);
         let held = self.serving();
         held.set_clock(Clock::manual(placement.read_at_ms));
         let snapshot = review::read_store(&held).unwrap().unwrap();
-        let findings = review::cleared(&snapshot);
+        let mut findings = review::cleared(&snapshot);
+        if let Some(flow_id) = confirmed_flow {
+            review::confirm_fixture_key(&mut findings, flow_id);
+        }
         let joined = snapshot.join(&findings).unwrap();
         let decision = match (&joined, summary.held_flow_ids.is_empty()) {
             (_, true) => FinishDecision::NoReview,

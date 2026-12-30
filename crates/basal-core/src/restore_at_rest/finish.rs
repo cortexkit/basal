@@ -88,14 +88,10 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
 
         let summary = &binding.summary;
         let empty = summary.held_flow_ids.is_empty();
-        let (result, proven, catalog_pins) = match decision {
+        let (result, review) = match decision {
             FinishDecision::NoReview if empty => {
                 veto_for_run(tx, &summary.run_id)?;
-                (
-                    ReleaseResult::NoReviewNeeded {},
-                    BTreeSet::new(),
-                    BTreeMap::new(),
-                )
+                (ReleaseResult::NoReviewNeeded {}, None)
             }
             FinishDecision::Reviewed {
                 review_id,
@@ -109,8 +105,7 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
                 };
                 (
                     ReleaseResult::reviewed(summary, review_id, choice)?,
-                    review.would_resume().clone(),
-                    review.catalog_pins,
+                    Some(review),
                 )
             }
             _ => return Ok(FinishOutcome::Changed),
@@ -128,6 +123,11 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         // A stale review may record that a reminder became due, but cannot create
         // waits. A current review confirms each eligible Fonso's location even
         // when the person chooses to keep all automations off.
+        let proven = review
+            .as_ref()
+            .map(review::Review::would_resume)
+            .cloned()
+            .unwrap_or_default();
         home_wait::record_in_tx(tx, run, &proven)?;
 
         let now = clock::write_time()
@@ -135,13 +135,16 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         let cutoff = binding.watermark.effective_cutoff(summary).max(now);
         retire_requests::retire(tx, &binding)?;
         moved::retire(tx)?;
-        customs::finish(tx, summary.replacement_checks_pending, &proven)?;
+        customs::finish(tx, summary.replacement_checks_pending, review.as_ref())?;
 
         let (selected, catalog_pins) = match result {
             ReleaseResult::Reviewed {
                 choice: ReleaseChoice::SwitchBackOn,
                 ..
-            } => (proven, catalog_pins),
+            } => (
+                proven,
+                review.map(|review| review.catalog_pins).unwrap_or_default(),
+            ),
             _ => (BTreeSet::new(), BTreeMap::new()),
         };
 

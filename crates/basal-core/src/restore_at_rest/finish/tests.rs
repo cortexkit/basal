@@ -78,6 +78,17 @@ fn finish_unchanged(
     outcome
 }
 
+fn keyless_manifest(flow_id: &str, schedule_spec: &str) -> String {
+    json!({
+        "id": flow_id,
+        "version": 2,
+        "purpose": "Test restore release.",
+        "explanation": "Runs on a schedule without using any keys.",
+        "trigger": {"schedule": serde_json::from_str::<serde_json::Value>(schedule_spec).unwrap()},
+    })
+    .to_string()
+}
+
 fn seeded(name: &str, active: bool) -> Fixture {
     let f = Fixture::new(name);
     f.store()
@@ -90,7 +101,7 @@ fn seeded(name: &str, active: bool) -> Fixture {
                 (!active).then_some("operator:person"),
                 false,
             );
-            review::own_payload(tx, "timer", "return 1;", &manifest(&spec))?;
+            review::own_payload(tx, "timer", "return 1;", &keyless_manifest("timer", &spec))?;
             schedule(tx, "timer", &spec, active.then_some(TIMER_DUE), !active);
             restart::seed_program(tx, "copied-program", 1)
         })
@@ -115,9 +126,19 @@ fn serving(f: &mut Fixture) -> Store {
     store
 }
 
+fn confirm_literal_one_shot_fixture(findings: &mut [Finding], flow_id: &str) {
+    // The timer fixtures bypass installation and use a literal one-shot time;
+    // the stored manifest validator only accepts a template parameter there.
+    // Stand in for a confirmed key to test release and rearm without a wait.
+    review::confirm_fixture_key(findings, flow_id);
+}
+
 fn current_review(store: &Store) -> (Review, Vec<Finding>) {
     let snapshot = review::read_store(store).unwrap().unwrap();
-    let findings = review::cleared(&snapshot);
+    let mut findings = review::cleared(&snapshot);
+    if snapshot.next_due_ms() == Some(TIMER_DUE) {
+        confirm_literal_one_shot_fixture(&mut findings, "timer");
+    }
     let Join::Review(review) = snapshot.join(&findings).unwrap() else {
         panic!("expected a current review");
     };
@@ -584,7 +605,7 @@ fn copied_revoke_at_the_floor_blocks_every_choice_even_in_backoff() {
                 if choice.is_some() {
                     let spec = one_shot(50_000);
                     add_flow(tx, "timer", "own", None, false);
-                    review::own_payload(tx, "timer", "return 1;", &manifest(&spec))?;
+                    review::own_payload(tx, "timer", "return 1;", &keyless_manifest("timer", &spec))?;
                     schedule(tx, "timer", &spec, Some(50_000), false);
                 }
                 restart::seed_program(tx, "copied-program", 1)?;

@@ -4,8 +4,8 @@ use rusqlite::{Connection, Transaction, params, types::Value as SqlValue};
 
 use super::{
     FinishDecision, FinishOutcome, Fixture, INPUTS, Inputs, ReleaseChoice, WATERMARK_KEY, binding,
-    check_repeat, current_review, finish, json, manifest, one_shot, open, outbox, pending_tasks,
-    prepare, released_receipt, review, schedule,
+    check_repeat, confirm_literal_one_shot_fixture, current_review, finish, json, keyless_manifest,
+    one_shot, open, outbox, pending_tasks, prepare, released_receipt, review, schedule,
 };
 use crate::{
     Durability, RestoreHold, Result, Store,
@@ -39,7 +39,7 @@ fn seed_timers(tx: &Transaction<'_>) -> Result<()> {
         ("other-refused", INTERVAL.into(), FUTURE),
     ] {
         add_flow(tx, id, "own", None, false);
-        review::own_payload(tx, id, "return 1;", &manifest(&spec))?;
+        review::own_payload(tx, id, "return 1;", &keyless_manifest(id, &spec))?;
         schedule(tx, id, &spec, Some(due), false);
     }
     add_flow(tx, "missed", "template", None, false);
@@ -48,7 +48,12 @@ fn seed_timers(tx: &Transaction<'_>) -> Result<()> {
     add_flow(tx, "human-paused", "own", Some("operator:person"), false);
     schedule(tx, "human-paused", INTERVAL, None, true);
     add_flow(tx, "pending-move", "own", None, false);
-    review::own_payload(tx, "pending-move", "return 1;", &manifest(INTERVAL))?;
+    review::own_payload(
+        tx,
+        "pending-move",
+        "return 1;",
+        &keyless_manifest("pending-move", INTERVAL),
+    )?;
     schedule(tx, "pending-move", INTERVAL, Some(FUTURE), false);
     tx.execute_batch(
         "UPDATE flows SET owner='agent-b' WHERE flow_id IN ('missed','other-refused','pending-move');
@@ -298,10 +303,11 @@ fn reviewed_choices_record_exact_selection_and_preserve_local_delivery_on_reopen
                 assert!(matches!(candidate.owner, Owner::Agent(owner) if owner == "agent-a"));
                 assert!(candidate.locally_eligible);
             }
-            let findings = review::findings_with_permission(&snapshot, |flow| match flow {
+            let mut findings = review::findings_with_permission(&snapshot, |flow| match flow {
                 "refused" | "other-refused" => Permission::Refused,
                 _ => Permission::Cleared,
             });
+            confirm_literal_one_shot_fixture(&mut findings, "future");
             let Join::Review(review) = snapshot.join(&findings).unwrap() else {
                 panic!("expected a current review");
             };
