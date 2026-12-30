@@ -128,22 +128,30 @@ fn start_placed(run: &RunFixture) -> Module {
 }
 
 fn start_module(run: &RunFixture, now: i64) -> Module {
+    start_module_with_host(run, now, Arc::new(MockHost::new()))
+}
+
+fn module_config(run: &RunFixture, now: i64) -> ModuleConfig {
     let mut pool = PoolConfig::new(run.data.join("unused-worker"), WorkerLaunch::Plain);
     pool.warm_spares = 0;
-    Module::start(
-        ModuleConfig {
-            store_path: run.data.join(STORE_FILE),
-            durability: Durability::default(),
-            runtime: basal_core::Config {
-                clock: basal_core::Clock::manual(now),
-                ..Default::default()
-            },
-            pool,
-            engine: Default::default(),
-            dry_run: crate::dryrun::DryRunConfig::new(run.data.join("dry-run")),
+    ModuleConfig {
+        store_path: run.data.join(STORE_FILE),
+        durability: Durability::default(),
+        runtime: basal_core::Config {
+            clock: basal_core::Clock::manual(now),
+            ..Default::default()
         },
+        pool,
+        engine: Default::default(),
+        dry_run: crate::dryrun::DryRunConfig::new(run.data.join("dry-run")),
+    }
+}
+
+fn start_module_with_host(run: &RunFixture, now: i64, host: Arc<dyn basal_host::Host>) -> Module {
+    Module::start(
+        module_config(run, now),
         Hosts {
-            host: Arc::new(MockHost::new()),
+            host,
             transport: Arc::new(NoExecution),
             catalog: Arc::new(basal_host::catalog::MockCatalog::standard()),
             consent: Arc::new(NoExecution),

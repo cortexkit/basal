@@ -5,6 +5,8 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use basal_core::restore_at_rest::undo::CapturedUndoEffects;
+#[cfg(test)]
+use basal_core::restore_at_rest::undo::{self, ApplyInputs, UndoEffects};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Error};
 
@@ -98,6 +100,37 @@ pub(crate) fn check_consume_original<'record>(
     }
     require(&snapshot_store_id(lock, &mut files, None)? == store_id)?;
     Ok(store_id)
+}
+
+#[cfg(test)]
+pub(crate) fn check_consume_stage_volume(lock: &RestoreLock, stage: &Path) -> io::Result<()> {
+    require(directory_volume(stage)? == destination_volume(lock)?)
+}
+
+#[cfg(test)]
+pub(crate) fn check_consume_applied(
+    lock: &RestoreLock,
+    folder: &Path,
+    inputs: ApplyInputs<'_>,
+    effects: &UndoEffects,
+) -> io::Result<()> {
+    let mut files = open_store(folder)?;
+    main_identity(lock, &files)?;
+    let scratch;
+    let conn = if files.wal.is_some() {
+        scratch =
+            InventoryScratch::create(lock.canonical_folder(), [folder]).map_err(|_| invalid())?;
+        files
+            .snapshot(None, None, scratch.path(), |_| Ok(()))
+            .map_err(|_| invalid())?
+            .0
+    } else {
+        let conn = open_immutable(&folder.join(STORE_FILE)).map_err(|_| invalid())?;
+        check_connection(&conn).map_err(|_| invalid())?;
+        conn
+    };
+    read_store_id(&conn).map_err(|_| invalid())?;
+    require(undo::exchange_applied(&conn, inputs, effects).map_err(|_| invalid())?)
 }
 
 impl<'a> OriginalLocation<'a> {

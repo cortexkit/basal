@@ -14,7 +14,7 @@ pub(in crate::restore_at_rest) mod use_mark;
 pub use capture::capture;
 pub(crate) use permissions::tracking;
 pub use permissions::{RemovalDisposition, RemovalRecord, RemovalScope, RemovalSource};
-pub use transaction::{ApplyInputs, ApplyOutcome, apply};
+pub use transaction::{ApplyInputs, ApplyOutcome, apply, exchange_applied};
 pub use use_mark::ReplacementUse;
 pub(crate) use use_mark::mark_used_in_tx;
 
@@ -100,6 +100,13 @@ impl UndoEffects {
 
     pub fn removals(&self) -> &[RemovalRecord] {
         &self.removals
+    }
+
+    /// An absent or empty original needs a store only if it must carry effects.
+    pub fn needs_store(&self) -> bool {
+        self.replacement_use != ReplacementUse::Unused
+            || !self.removals.is_empty()
+            || !self.requests.is_empty()
     }
 
     /// Version 1 uses compact JSON in declared field order. Removals are in

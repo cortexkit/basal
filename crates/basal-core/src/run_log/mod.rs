@@ -485,6 +485,33 @@ fn segment_path(directory: &Path, sequence: u64) -> PathBuf {
     directory.join(format!("{sequence:016x}.seg"))
 }
 
+/// A fresh migration writes headers but no run records. For cleanup, a partial
+/// header is also safe to discard. Before publication, supply the migrated
+/// store and segment sequence to check the complete header against that store.
+pub fn check_fresh_migration_segment(
+    file: &mut File,
+    complete: Option<(&rusqlite::Connection, u64)>,
+) -> Result<()> {
+    if file.metadata()?.len() > HEADER_LEN {
+        return Err(Error::Corrupt("fresh migration segment contains records"));
+    }
+    if let Some((conn, sequence)) = complete {
+        let meta =
+            crate::run_store_sql::meta(conn).map_err(|error| Error::Registry(error.to_string()))?;
+        let header = Header::read(file)?;
+        if header.identity.store_id.as_slice() != meta.store_id.as_bytes()
+            || header.identity.log_epoch != 1
+            || header.identity.log_epoch != meta.log_epoch
+            || header.seq != sequence
+        {
+            return Err(Error::Corrupt(
+                "fresh migration segment has the wrong identity",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     fn check(&self) -> Result<()> {
         self.registry.check_lease(self.config.lease_epoch)

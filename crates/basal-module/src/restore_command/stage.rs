@@ -476,7 +476,7 @@ pub(super) fn preflight(path: &Path) -> Result<(), RestoreError> {
     Ok(())
 }
 
-fn checkpoint(path: &Path) -> Result<(), RestoreError> {
+pub(super) fn checkpoint(path: &Path) -> Result<(), RestoreError> {
     // Store's drop closes its readers before the writer but its checkpoint is
     // best effort. Checkpoint again on a literal path and check close ourselves.
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)

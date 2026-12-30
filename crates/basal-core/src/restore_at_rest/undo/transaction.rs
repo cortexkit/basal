@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{UndoEffects, UndoEffectsDigest, denial, timing, tracking::transfer};
 use crate::{CoreError, Result, Store};
@@ -62,8 +62,19 @@ pub fn apply(
     })
 }
 
-fn already_applied(tx: &Transaction<'_>, inputs: ApplyInputs<'_>) -> Result<bool> {
-    let exact = tx
+/// Inspect a checked snapshot without applying effects to a candidate store.
+/// A conflicting receipt is an error, just as it is for [`apply`].
+pub fn exchange_applied(
+    conn: &Connection,
+    inputs: ApplyInputs<'_>,
+    effects: &UndoEffects,
+) -> Result<bool> {
+    validate_handoff(inputs, effects)?;
+    already_applied(conn, inputs)
+}
+
+fn already_applied(conn: &Connection, inputs: ApplyInputs<'_>) -> Result<bool> {
+    let exact = conn
         .query_row(
             "SELECT run_id=?2 AND restored_at_ms=?3 AND undone_at_ms=?4 AND effects_digest=?5
              FROM undo_exchanges WHERE exchange_id=?1",
@@ -86,7 +97,7 @@ fn already_applied(tx: &Transaction<'_>, inputs: ApplyInputs<'_>) -> Result<bool
             ))
         };
     }
-    let restore_applied = tx.query_row(
+    let restore_applied = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM undo_exchanges WHERE run_id=?1 AND restored_at_ms=?2)",
         params![inputs.run_id, inputs.restored_at_ms],
         |row| row.get::<_, bool>(0),

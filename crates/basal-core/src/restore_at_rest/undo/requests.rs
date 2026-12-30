@@ -54,6 +54,10 @@ impl Requests {
         ]
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.groups().iter().all(|(_, group)| group.is_empty())
+    }
+
     pub(super) fn validate(&self, undone_at_ms: i64) -> std::result::Result<(), &'static str> {
         if carried_expiry(undone_at_ms).ok() != Some(self.expires_at) {
             return Err("Undo request expiry does not match the Undo time");

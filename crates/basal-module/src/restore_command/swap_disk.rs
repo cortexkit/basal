@@ -16,6 +16,22 @@ pub(super) enum Operation {
     CloseInspection,
     #[cfg(test)]
     RemoveRetired,
+    #[cfg(test)]
+    CreateUndoStage,
+    #[cfg(test)]
+    RemoveUndoStageEntry,
+    #[cfg(test)]
+    RemoveUndoStage,
+    #[cfg(test)]
+    MigrateUndoStage,
+    #[cfg(test)]
+    SyncUndoDirectory,
+    #[cfg(test)]
+    ApplyUndoEffects,
+    #[cfg(test)]
+    CheckpointUndoStage,
+    #[cfg(test)]
+    RemoveEmptyOriginal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,11 +132,24 @@ pub(super) fn publish(from: &Path, to: &Path, observer: &mut impl Observe) -> io
 
 pub(super) fn sync_parent(path: &Path, observer: &mut impl Observe) -> io::Result<()> {
     observe(observer, Operation::SyncParent, path, || {
-        #[cfg(unix)]
-        File::open(path.parent().ok_or(ErrorKind::InvalidInput)?)?.sync_all()?;
-        // MoveFileExW supplies the write-through guarantee on Windows.
-        Ok(())
+        sync_directory_inner(path.parent().ok_or(ErrorKind::InvalidInput)?)
     })
+}
+
+#[cfg(test)]
+pub(super) fn sync_directory(path: &Path, observer: &mut impl Observe) -> io::Result<()> {
+    observe(observer, Operation::SyncUndoDirectory, path, || {
+        sync_directory_inner(path)
+    })
+}
+
+fn sync_directory_inner(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    // MoveFileExW supplies the write-through guarantee on Windows.
+    #[cfg(windows)]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(unix)]

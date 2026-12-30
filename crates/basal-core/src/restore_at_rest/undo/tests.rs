@@ -51,6 +51,24 @@ fn undo_effects_never_started_validates_binding_and_clock_range() {
     assert!(UndoEffects::never_started("restore", 10, i64::MAX).is_err());
 }
 
+#[test]
+fn undo_effects_need_a_store_for_each_kind_of_carried_evidence() {
+    let decode = |value| serde_json::from_value::<UndoEffects>(value).unwrap();
+    let used = effects(vec![]);
+    assert!(decode(used.clone()).needs_store());
+
+    let mut unused = used;
+    unused["replacement_use"] = json!("unused");
+    assert!(!decode(unused.clone()).needs_store());
+    for kind in ["flow_call", "program_call", "program_run", "event"] {
+        let mut with_request = unused.clone();
+        with_request["requests"][kind] = json!("b".repeat(64));
+        assert!(decode(with_request).needs_store(), "missing {kind}");
+    }
+    unused["removals"] = json!([record()]);
+    assert!(decode(unused).needs_store());
+}
+
 fn handoff(digest: UndoEffectsDigest) -> ApplyInputs<'static> {
     ApplyInputs {
         exchange_id: "exchange-1",
