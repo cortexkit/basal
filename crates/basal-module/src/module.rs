@@ -217,10 +217,10 @@ impl Module {
             Ok(false) => (),
             Ok(true) => return Err(StartupFailure::undo_pending()),
             Err(error) => {
-                return Err(
-                    StartupFailure::other(format!("checking for unfinished Undo: {error}"))
-                        .without_quick_retry(),
-                );
+                return Err(StartupFailure::other(format!(
+                    "checking for unfinished Undo: {error}"
+                ))
+                .without_quick_retry());
             }
         }
         check_marker(&config.store_path)?;

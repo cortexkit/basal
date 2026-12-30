@@ -293,6 +293,7 @@ impl Computer {
         let module = if let Some(decision) = replacement {
             let prepared = Module::prepare(&config, Some(decision), hosts.hooks.clone()).unwrap();
             Module::start_prepared(config, hosts, workers, prepared, |_, _| Ok(()))
+                .map_err(|error| error.detail)
         } else {
             Module::start(config, hosts, workers)
         }

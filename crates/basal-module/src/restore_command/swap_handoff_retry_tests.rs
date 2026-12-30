@@ -65,7 +65,8 @@ fn assert_startup_refused(run: &RunFixture) {
     assert_eq!(
         Module::prepare(&startup_config(run), None, Arc::new(NoHooks))
             .err()
-            .unwrap(),
+            .unwrap()
+            .detail,
         "an unfinished Undo must complete before Automations can start"
     );
     assert!(!run.data.exists());

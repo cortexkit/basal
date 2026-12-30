@@ -380,7 +380,8 @@ async fn undo_request_replays_and_vault_on_a_fresh_original() {
                 Arc::new(basal_core::NoHooks)
             )
             .err()
-            .unwrap(),
+            .unwrap()
+            .detail,
             "an unfinished Undo must complete before Automations can start",
         );
         drop(
