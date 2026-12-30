@@ -170,6 +170,41 @@ fn restored_customs_layout_refuses_incomplete_undo_layout() {
 }
 
 #[test]
+fn exchanged_requests_layout_requires_the_table_constraints_and_expiry_index() {
+    for (damage, object) in [
+        ("DROP TABLE exchanged_requests", "exchanged_requests"),
+        (
+            "ALTER TABLE exchanged_requests RENAME COLUMN expires_at TO other",
+            "exchanged_requests",
+        ),
+        (
+            "DROP TABLE exchanged_requests;
+             CREATE TABLE exchanged_requests (
+                 kind TEXT NOT NULL, digest BLOB NOT NULL, expires_at INTEGER NOT NULL,
+                 PRIMARY KEY (kind, digest)
+             ) STRICT, WITHOUT ROWID;
+             CREATE INDEX exchanged_requests_expiry ON exchanged_requests(expires_at);",
+            "exchanged_requests",
+        ),
+        (
+            "DROP INDEX exchanged_requests_expiry",
+            "exchanged_requests_expiry",
+        ),
+    ] {
+        let conn = migrated_store();
+        check_restored_customs_layout(&conn).unwrap();
+        conn.execute_batch(damage).unwrap();
+        let expected = format!(
+            "incompatible schema 79: missing or changed exchanged request layout for {object}"
+        );
+        assert!(
+            matches!(check_restored_customs_layout(&conn), Err(CoreError::Corrupt(reason)) if reason == expected),
+            "accepted {damage}"
+        );
+    }
+}
+
+#[test]
 fn undo_layout_indexes_the_admission_and_schedule_predicates() {
     let conn = migrated_store();
     for (query, expected) in [

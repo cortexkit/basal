@@ -789,6 +789,24 @@ fn finalization_refuses_an_unopenable_copy_or_an_extra_file() {
 }
 
 #[test]
+fn final_immutable_read_refuses_missing_exchanged_requests() {
+    let fixture = fixture_with_db(true, false, None, |_| {});
+    let work = scratch_dir(&fixture, "private-scratch");
+    assert_refusal(
+        stage_inner(verify(&fixture), RESTORED_AT_MS, &work, |step| {
+            if step == StageStep::BeforeFinalRead {
+                let conn = Connection::open(work.join(STORE_FILE)).unwrap();
+                conn.execute_batch("DROP TABLE exchanged_requests").unwrap();
+                close_fixture(conn);
+            }
+            Ok(())
+        })
+        .unwrap_err(),
+        RestoreErrorKind::StageFailed,
+    );
+}
+
+#[test]
 fn final_immutable_read_refuses_missing_undecodable_and_different_summaries() {
     let fixture = fixture_with_db(true, false, None, |_| {});
     for edit in ["delete", "corrupt", "change"] {

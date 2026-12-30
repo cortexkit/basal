@@ -65,6 +65,7 @@ mod driver;
 pub mod dry_run_text;
 pub mod error;
 pub mod events;
+pub mod exchanged_requests;
 pub mod flow_actions;
 mod flow_card_renewal;
 #[cfg(test)]

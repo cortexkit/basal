@@ -882,6 +882,75 @@ fn retention_runs_from_the_production_deadline_pass() {
 }
 
 #[test]
+fn exchanged_requests_retention_runs_from_the_deadline_pass() {
+    use crate::exchanged_requests::{Identity, contains, insert, prune};
+    use crate::retention::BATCH;
+
+    fn identity(run_id: &str) -> Identity<'_> {
+        Identity::ProgramRun { run_id }
+    }
+
+    let f = Fixture::new(0);
+    let store = f.rt.store();
+    let inserted = |run_id| store.read(|conn| contains(conn, identity(run_id))).unwrap();
+    let count = || {
+        store
+            .read(|conn| {
+                Ok(
+                    conn.query_row("SELECT count(*) FROM exchanged_requests", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?,
+                )
+            })
+            .unwrap()
+    };
+    store
+        .write(|tx| {
+            for n in 0..BATCH + 1 {
+                let id = format!("program-{n}");
+                let item = identity(&id);
+                insert(tx, item.kind(), item.digest(), 100)?;
+            }
+            for expires_at in [100, 2_000, 100] {
+                let item = identity("newer-program");
+                insert(tx, item.kind(), item.digest(), expires_at)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let writes = store.write_transactions_for_test();
+    assert!(!prune(store, 99).unwrap());
+    assert_eq!(store.write_transactions_for_test(), writes);
+    f.rt.config.clock.set(100);
+    assert!(
+        inserted("program-0"),
+        "expiry alone must not forget a request"
+    );
+    assert_eq!(count(), BATCH as i64 + 2);
+
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(
+        count(),
+        2,
+        "the deadline pass must expire exactly one batch"
+    );
+    assert!(inserted("newer-program"));
+    f.rt.config.clock.set(1_100);
+    f.rt.enforce_deadlines().unwrap();
+    assert_eq!(count(), 1);
+    assert!(!inserted("program-0"));
+    assert!(
+        inserted("newer-program"),
+        "conflicts must keep the later expiry"
+    );
+
+    let writes = store.write_transactions_for_test();
+    assert!(!prune(store, 1_100).unwrap());
+    assert_eq!(store.write_transactions_for_test(), writes);
+}
+
+#[test]
 fn pruning_is_a_bounded_batch() {
     let f = Fixture::new(0);
     for i in 0..140 {

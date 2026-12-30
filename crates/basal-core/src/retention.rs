@@ -216,8 +216,13 @@ impl Runtime {
             .store()
             .write(|tx| crate::events::prune_receipts(tx, now))?
             == BATCH;
+        let exchanged_requests_full = crate::exchanged_requests::prune(self.store(), now)?;
         self.maintain_log(now, true)?;
-        let backlog = payloads == BATCH || runs_full || history_full || events_full;
+        let backlog = payloads == BATCH
+            || runs_full
+            || history_full
+            || events_full
+            || exchanged_requests_full;
         let interval = if backlog {
             config.interval.min(Duration::from_secs(1))
         } else {

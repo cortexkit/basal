@@ -8,10 +8,10 @@ const DDL: &str = include_str!("restore_undo_v79.sql");
 /// constraints, the scopes of partial indexes and the bodies of triggers.
 /// SQLite stores this DDL without the terminating semicolon; it folds ADD
 /// COLUMN into the earlier table definition instead of keeping the ALTER.
-pub(super) fn check(conn: &Connection) -> Result<()> {
+pub(super) fn check_ddl(conn: &Connection, ddl: &'static str, layout: &str) -> Result<()> {
     let mut definition =
         conn.prepare_cached("SELECT sql FROM main.sqlite_schema WHERE name=?1 AND type=?2")?;
-    for (name, kind, expected, is_added_column) in objects() {
+    for (name, kind, expected, is_added_column) in objects(ddl) {
         let actual: Option<String> = definition
             .query_row((name, kind), |row| row.get(0))
             .optional()?;
@@ -24,11 +24,15 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
         });
         if !matches {
             return Err(CoreError::Corrupt(format!(
-                "incompatible schema 79: missing or changed Undo layout for {name}"
+                "incompatible schema 79: missing or changed {layout} layout for {name}"
             )));
         }
     }
     Ok(())
+}
+
+pub(super) fn check(conn: &Connection) -> Result<()> {
+    check_ddl(conn, DDL, "Undo")
 }
 
 /// A pre-79 run-log fixture has neither column. A current store must have
@@ -41,7 +45,7 @@ pub(crate) fn schedule_columns(conn: &Connection) -> Result<Option<[&'static str
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let column = |table| {
-        objects()
+        objects(DDL)
             .find_map(|(name, _, ddl, added)| (added && name == table).then_some(ddl))
             .expect("schedule generation in Undo migration")
     };
@@ -69,8 +73,10 @@ pub(crate) fn schedule_columns(conn: &Connection) -> Result<Option<[&'static str
     }
 }
 
-fn objects() -> impl Iterator<Item = (&'static str, &'static str, &'static str, bool)> {
-    DDL.trim().split("\n\n").map(|block| {
+fn objects(
+    ddl: &'static str,
+) -> impl Iterator<Item = (&'static str, &'static str, &'static str, bool)> {
+    ddl.trim().split("\n\n").map(|block| {
         let mut ddl = block.trim().trim_end_matches(';');
         while ddl.starts_with("--") {
             ddl = ddl.split_once('\n').expect("DDL follows its comment").1;
@@ -96,6 +102,6 @@ fn objects() -> impl Iterator<Item = (&'static str, &'static str, &'static str, 
                 );
             }
         }
-        unreachable!("unknown Undo layout statement: {ddl}");
+        unreachable!("unknown restore layout statement: {ddl}");
     })
 }

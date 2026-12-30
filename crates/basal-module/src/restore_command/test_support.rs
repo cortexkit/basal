@@ -39,7 +39,8 @@ pub(super) fn set_layout(conn: &rusqlite::Connection, version: i64) {
     let tx = conn.unchecked_transaction().unwrap();
     if version < 79 {
         tx.execute_batch(
-            "DROP TABLE undo_regrant_guards;
+            "DROP TABLE exchanged_requests;
+             DROP TABLE undo_regrant_guards;
              DROP TABLE undo_schedule_skips;
              DROP TABLE undo_transfer_authority;
              DROP TABLE undo_denied_runs;

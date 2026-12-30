@@ -197,6 +197,7 @@ pub fn staged_placement_identity(
             "placement identity requires a read snapshot".into(),
         ));
     }
+    crate::schema::check_exchanged_requests_layout(conn)?;
     let Evidence::Held(binding) = load_binding(conn)? else {
         return Ok(None);
     };

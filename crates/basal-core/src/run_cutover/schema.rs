@@ -15,6 +15,8 @@ use cortexkit_store::{MarkedChain, Migration};
 mod restore_undo_layout;
 pub(crate) use restore_undo_layout::schedule_columns;
 
+const EXCHANGED_REQUESTS_DDL: &str = include_str!("exchanged_requests_v79.sql");
+
 /// The namespace basal's chain is recorded under in the shared version table.
 pub const NAMESPACE: &str = "basal_core";
 
@@ -49,7 +51,13 @@ pub(crate) fn check_restored_customs_layout(conn: &rusqlite::Connection) -> crat
             "incompatible schema 79: missing restored_customs table, columns or guards".into(),
         ));
     }
-    restore_undo_layout::check(conn)
+    restore_undo_layout::check(conn)?;
+    check_exchanged_requests_layout(conn)
+}
+
+/// Checks the exchanged-request table and its expiry index on a schema 79 snapshot.
+pub fn check_exchanged_requests_layout(conn: &rusqlite::Connection) -> crate::Result<()> {
+    restore_undo_layout::check_ddl(conn, EXCHANGED_REQUESTS_DDL, "exchanged request")
 }
 
 /// The logical replay layout, part of a run's runtime fingerprint: a run
@@ -596,6 +604,8 @@ INSERT OR IGNORE INTO package_tool_policies(package,version,module,op,policy)
             include_str!("restored_approvals_v79.sql"),
             "\n",
             include_str!("restore_undo_v79.sql"),
+            "\n",
+            include_str!("exchanged_requests_v79.sql"),
         ),
     },
 ];
