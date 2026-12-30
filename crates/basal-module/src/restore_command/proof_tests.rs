@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::RestoreError;
 use super::handoff::{LEASE_FILE, STORE_FILE, VerifiedHandoff, verify_handoff};
 use super::run::check_step;
-use super::stage::stage_restore;
+use super::stage::stage_test_copy as stage_restore;
 use super::test_support::{
     HandoffFixture, LEASE_CONTENTS, LEASE_SOURCE, PRIVATE_NOTE, RUN_ID, STORE_CONTENTS,
     STORE_SOURCE, converted_store_pair, snapshot, storage_at,

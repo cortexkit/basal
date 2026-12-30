@@ -18,7 +18,7 @@ use basal_module::engine::{EngineConfig, PassReport};
 use basal_module::module::{Hosts, Module, ModuleConfig};
 use basal_module::pool::ProcessSpawner;
 use basal_module::restore_command::handoff::{self, LEASE_FILE, STORE_FILE, verify_handoff};
-use basal_module::restore_command::run::check_step;
+use basal_module::restore_command::run::{LockedStep, check_step};
 use basal_module::restore_command::stage::stage_restore;
 use basal_module::unconfigured::NoWaitingTransport;
 use cortexkit_restore::run::Phase;
@@ -138,10 +138,13 @@ fn effect_state(store: &Store) -> (String, String, Option<i64>) {
         .unwrap()
 }
 
-#[test]
-fn restore_command_prepares_a_pair_that_starts_held_without_dispatching_due_work() {
+#[tokio::test]
+async fn restore_command_prepares_a_pair_that_starts_held_without_dispatching_due_work() {
     let (db, lease) = converted_store_pair(seed_due_work_and_open_effect);
     let fixture = HandoffFixture::across_homes(Phase::Place, &db, &lease);
+    // The smoke test stages against an empty destination, not a damaged store.
+    fs::remove_file(fixture.run.data.join(STORE_FILE)).unwrap();
+    fs::remove_file(fixture.run.data.join(LEASE_FILE)).unwrap();
     let originals = fixture.original_trees();
     let destination_home = fixture.run.data.parent().unwrap();
     let control_dir = destination_home.join("unprepared-control");
@@ -160,8 +163,12 @@ fn restore_command_prepares_a_pair_that_starts_held_without_dispatching_due_work
     .unwrap();
 
     let step = check_step(&fixture.run.call, fixture.run.reply.clone()).unwrap();
+    let locked = LockedStep::acquire_fixture(&fixture.run.call, &step)
+        .await
+        .unwrap();
     let handoff = verify_handoff(step).unwrap();
-    let staged = stage_restore(handoff, NOW, &staged_dir).unwrap();
+    let staged = stage_restore(&locked, handoff, NOW, &staged_dir).unwrap();
+    drop(locked);
     let expected = Counts {
         flows_held: 1,
         schedules_stopped: 1,

@@ -1,9 +1,15 @@
 //! Identifiers of requests accepted by a store that has since been exchanged.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, Transaction, params};
 use sha2::{Digest, Sha256};
 
-use crate::{Result, Store, retention::BATCH};
+use crate::{CoreError, Result, Store, retention::BATCH};
+
+const CARRY_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+pub type RequestSet = BTreeSet<(Kind, [u8; 32])>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -28,6 +34,13 @@ impl Kind {
             Self::ProgramRun => "program_run",
             Self::Event => "event",
         }
+    }
+
+    fn from_stored(kind: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.as_str() == kind)
+            .ok_or_else(|| CoreError::Corrupt("invalid exchanged request kind".into()))
     }
 }
 
@@ -106,6 +119,106 @@ pub fn insert(tx: &Transaction<'_>, kind: Kind, digest: [u8; 32], expires_at: i6
          WHERE exchanged_requests.expires_at < excluded.expires_at",
     )?
     .execute(params![kind.as_str(), digest.as_slice(), expires_at])?;
+    Ok(())
+}
+
+/// Reads the identities a store leaves behind, without migrating it. The caller
+/// holds the same read transaction as for its other exchange evidence. Raw
+/// event history is not part of this read; prior exchanged event digests are.
+pub fn capture(conn: &Connection, schema_version: i64, reference_ms: i64) -> Result<RequestSet> {
+    let mut requests = RequestSet::new();
+    // Both call tables predate the oldest supported destination (77). Check
+    // the real tables and their identity columns even if they contain no rows.
+    check_call_layout(conn, "flow_tool_calls", false)?;
+    let mut flow = conn
+        .prepare("SELECT carrier, call_key FROM main.flow_tool_calls ORDER BY carrier, call_key")?;
+    let mut rows = flow.query([])?;
+    while let Some(row) = rows.next()? {
+        let carrier: String = row.get(0)?;
+        let call_key: String = row.get(1)?;
+        let identity = Identity::FlowCall {
+            carrier: &carrier,
+            call_key: &call_key,
+        };
+        requests.insert((identity.kind(), identity.digest()));
+    }
+
+    check_call_layout(conn, "codemode_tool_calls", true)?;
+    let mut programs = conn.prepare(
+        "SELECT carrier, call_key, run_id FROM main.codemode_tool_calls ORDER BY carrier, call_key",
+    )?;
+    let mut rows = programs.query([])?;
+    while let Some(row) = rows.next()? {
+        let carrier: String = row.get(0)?;
+        let call_key: String = row.get(1)?;
+        let run_id: String = row.get(2)?;
+        for identity in [
+            Identity::ProgramCall {
+                carrier: &carrier,
+                call_key: &call_key,
+            },
+            Identity::ProgramRun { run_id: &run_id },
+        ] {
+            requests.insert((identity.kind(), identity.digest()));
+        }
+    }
+
+    if schema_version >= 79 {
+        crate::schema::check_exchanged_requests_layout(conn)?;
+        let mut carried = conn.prepare(
+            "SELECT kind, digest FROM main.exchanged_requests WHERE expires_at > ?1
+             ORDER BY kind, digest",
+        )?;
+        let mut rows = carried.query([reference_ms])?;
+        while let Some(row) = rows.next()? {
+            let kind = Kind::from_stored(&row.get::<_, String>(0)?)?;
+            let digest: [u8; 32] = row.get(1)?;
+            requests.insert((kind, digest));
+        }
+    }
+    Ok(requests)
+}
+
+fn check_call_layout(conn: &Connection, table: &str, needs_run_id: bool) -> Result<()> {
+    let valid: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = ?1
+                        AND type = 'table' AND rootpage > 0)
+         AND (SELECT COUNT(*) FROM pragma_table_info(?1, 'main')
+              WHERE type = 'TEXT' AND \"notnull\" = 1 AND (
+                (name = 'carrier' AND pk = 1) OR (name = 'call_key' AND pk = 2)
+                OR (?2 AND name = 'run_id' AND pk = 0))) = 2 + ?2",
+        params![table, needs_run_id],
+        |row| row.get(0),
+    )?;
+    if !valid {
+        return Err(CoreError::Corrupt(
+            "missing or changed request identity columns".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn carried_expiry(reference_ms: i64) -> Result<i64> {
+    reference_ms
+        .checked_add(CARRY_WINDOW_MS)
+        .ok_or_else(|| CoreError::Invalid("request expiry is out of range".into()))
+}
+
+/// Refreshes the backup's unexpired identifiers and merges the outgoing set
+/// into the private staged store before its bytes are recorded for placement.
+pub fn stage_place(tx: &Transaction<'_>, requests: &RequestSet, reference_ms: i64) -> Result<()> {
+    let expires_at = carried_expiry(reference_ms)?;
+    tx.execute(
+        "DELETE FROM exchanged_requests WHERE expires_at <= ?1",
+        [reference_ms],
+    )?;
+    tx.execute(
+        "UPDATE exchanged_requests SET expires_at = ?1 WHERE expires_at < ?1",
+        [expires_at],
+    )?;
+    for &(kind, digest) in requests {
+        insert(tx, kind, digest, expires_at)?;
+    }
     Ok(())
 }
 

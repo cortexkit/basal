@@ -106,7 +106,7 @@ async fn place(locked: &LockedStep, call: &Call, now: i64) -> Result<Answer, Res
     let handoff = verify_handoff(step.clone())?;
     let stage = swap::reserve_stage(locked, call)?;
     let scratch = inventory_scratch(step, Some(&stage))?;
-    let staged = stage_restore(handoff, now, &stage)?;
+    let staged = stage_restore(locked, handoff, now, &stage)?;
     let counts = swap::place(locked, call, &staged, scratch.path()).await?;
     Ok(placed_answer(undo, &counts, staged.summary()))
 }

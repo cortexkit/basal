@@ -7,14 +7,14 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use basal_core::restore_at_rest::{self, Counts, Inputs, PlacementIdentity, Summary};
-use basal_core::{Durability, Store, run_cutover, schema};
+use basal_core::{Durability, Store, exchanged_requests, run_cutover, schema};
 use cortexkit_restore::run::Phase;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use super::handoff::{LEASE_FILE, STORE_FILE, VerifiedEntry, VerifiedHandoff};
-use super::inventory::file_location;
-use super::run::{folder_key, is_absolute_clean, is_link_or_reparse, overlaps};
+use super::inventory::{InventoryScratch, PlaceSnapshot, file_location};
+use super::run::{LockedStep, folder_key, is_absolute_clean, is_link_or_reparse, overlaps};
 use super::{RestoreError, RestoreErrorKind};
 
 /// A prepared pair of files, bound to the exact handoff used to build it.
@@ -28,6 +28,7 @@ pub struct StagedRestore {
     writer_lease_sha256: String,
     summary: Summary,
     placement_identity: PlacementIdentity,
+    local: PlaceSnapshot,
 }
 
 impl StagedRestore {
@@ -67,6 +68,10 @@ impl StagedRestore {
     pub(super) fn summary(&self) -> &Summary {
         &self.summary
     }
+
+    pub(super) fn local(&self) -> &PlaceSnapshot {
+        &self.local
+    }
 }
 
 impl fmt::Debug for StagedRestore {
@@ -75,16 +80,31 @@ impl fmt::Debug for StagedRestore {
     }
 }
 
-/// Prepares a verified Place handoff in an existing empty scratch directory.
+/// Prepares a verified Place handoff with the stopped destination's evidence.
 /// The caller keeps both trees private and unchanged by others during this call,
-/// keeps ancestor resolution stable, and supplies scratch on the destination disk.
+/// keeps ancestor resolution stable, supplies empty scratch on the destination
+/// disk, and holds the same lock through placement.
 /// On error the caller discards the attempt, including any files left in scratch.
 pub fn stage_restore(
+    locked: &LockedStep,
     handoff: VerifiedHandoff,
     restored_at_ms: i64,
     scratch: &Path,
 ) -> Result<StagedRestore, RestoreError> {
-    stage_inner(handoff, restored_at_ms, scratch, |_| Ok(()))
+    let step = locked.checked_step();
+    if handoff.checked_step() != step {
+        return Err(stage_failed());
+    }
+    let inventory = InventoryScratch::create(
+        step.data_folder(),
+        [step.handoff_folder(), step.undo_folder(), Some(scratch)]
+            .into_iter()
+            .flatten(),
+    )?;
+    let (_, local) =
+        locked.read_place_snapshot(restored_at_ms, restored_at_ms, inventory.path())?;
+    drop(inventory);
+    prepare_stage(handoff, restored_at_ms, scratch, local, |_| Ok(()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,10 +116,11 @@ enum StageStep {
     BeforeFinalRead,
 }
 
-fn stage_inner(
+fn prepare_stage(
     handoff: VerifiedHandoff,
     restored_at_ms: i64,
     scratch: &Path,
+    local: PlaceSnapshot,
     mut observe: impl FnMut(StageStep) -> Result<(), RestoreError>,
 ) -> Result<StagedRestore, RestoreError> {
     let step = handoff.checked_step();
@@ -145,6 +166,9 @@ fn stage_inner(
         },
     )
     .map_err(|_| stage_failed())?;
+    store
+        .write(|tx| exchanged_requests::stage_place(tx, &local.requests, restored_at_ms))
+        .map_err(|_| stage_failed())?;
     let placement_identity = store
         .read(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -176,7 +200,23 @@ fn stage_inner(
         writer_lease_sha256,
         summary,
         placement_identity,
+        local,
     })
+}
+
+#[cfg(test)]
+pub(super) fn stage_test_copy(
+    handoff: VerifiedHandoff,
+    restored_at_ms: i64,
+    scratch: &Path,
+) -> Result<StagedRestore, RestoreError> {
+    prepare_stage(
+        handoff,
+        restored_at_ms,
+        scratch,
+        PlaceSnapshot::default(),
+        |_| Ok(()),
+    )
 }
 
 fn check_directory(path: &Path) -> io::Result<()> {

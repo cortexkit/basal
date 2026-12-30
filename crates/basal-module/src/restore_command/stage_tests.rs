@@ -12,9 +12,25 @@ use super::super::test_support::{
     HandoffFixture, LEASE_CONTENTS, LEASE_SOURCE, RUN_ID, STORE_CONTENTS, STORE_READ_AT_MS,
     STORE_SOURCE, set_layout, storage_at,
 };
+use super::stage_test_copy as stage_restore;
 use super::*;
 
 const RESTORED_AT_MS: i64 = 123;
+
+fn stage_inner(
+    handoff: VerifiedHandoff,
+    restored_at_ms: i64,
+    scratch: &Path,
+    observe: impl FnMut(StageStep) -> Result<(), RestoreError>,
+) -> Result<StagedRestore, RestoreError> {
+    prepare_stage(
+        handoff,
+        restored_at_ms,
+        scratch,
+        PlaceSnapshot::default(),
+        observe,
+    )
+}
 
 fn verify(fixture: &HandoffFixture) -> VerifiedHandoff {
     verify_handoff(check_step(&fixture.run.call, fixture.run.reply.clone()).unwrap()).unwrap()

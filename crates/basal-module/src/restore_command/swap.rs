@@ -148,13 +148,6 @@ async fn place_observed(
         [paths.data, paths.undo, paths.handoff, &paths.stage],
     )
     .map_err(|_| here_unreadable())?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-        .ok_or_else(here_unreadable)?;
-    locked.check_local_loss(now, inventory_scratch)?;
-
     // Staging synced the pair and its folder, not the folder's own entry.
     disk::sync_parent(&paths.stage, observer).map_err(before_disk)?;
     let bytes = record_bytes(&intent).map_err(before_disk)?;
@@ -162,6 +155,17 @@ async fn place_observed(
         .recheck_with(call, read)
         .await
         .map_err(|_| run_unknown())?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .ok_or_else(here_unreadable)?;
+    let (here, local) =
+        locked.read_place_snapshot(now, staged.summary().restored_at_ms, inventory_scratch)?;
+    if &local != staged.local() {
+        return Err(RestoreError::requests_changed());
+    }
+    step.check_loss(&here)?;
     let temporary =
         write_record_temporary(paths.undo, INTENT, &bytes, observer).map_err(before_disk)?;
     // From the first publication attempt on, even a disk failure can mean

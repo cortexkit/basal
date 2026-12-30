@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::super::handoff::verify_handoff;
 use super::super::run::check_step;
-use super::super::stage::stage_restore;
+use super::super::stage::{stage_restore, stage_test_copy};
 use super::super::test_support::{
     HandoffFixture, PRIVATE_NOTE, RUN_ID, RunFixture, Tree, converted_store_pair, run_call,
     seed_pending_revocation, sign_plan, snapshot, storage_at,
@@ -17,6 +17,8 @@ use crate::restore_lock::RestoreLock;
 
 #[path = "swap_interruption_tests.rs"]
 mod interruption_tests;
+#[path = "swap_requests_tests.rs"]
+mod request_tests;
 #[path = "swap_undo_tests.rs"]
 mod undo_tests;
 
@@ -94,12 +96,21 @@ fn assert_locked(run: &RunFixture) {
 
 fn stage_at(run: &RunFixture, folder: &Path) -> StagedRestore {
     let step = check_step(&run.call, run.reply.clone()).unwrap();
-    stage_restore(verify_handoff(step).unwrap(), 123, folder).unwrap()
+    stage_test_copy(verify_handoff(step).unwrap(), 123, folder).unwrap()
 }
 
 fn stage(run: &RunFixture, locked: &LockedStep) -> StagedRestore {
+    try_stage(run, locked, 123).unwrap()
+}
+
+fn try_stage(
+    run: &RunFixture,
+    locked: &LockedStep,
+    now: i64,
+) -> Result<StagedRestore, RestoreError> {
     let folder = reserve_stage(locked, &run.call).unwrap();
-    stage_at(run, &folder)
+    let handoff = verify_handoff(locked.checked_step().clone()).unwrap();
+    stage_restore(locked, handoff, now, &folder)
 }
 
 async fn run_place(
@@ -304,9 +315,9 @@ async fn fresh_place_refuses_revocation_queued_after_check() {
     assert_eq!(checked_inventory[0].count, Some(1));
     drop(checked);
 
-    seed_pending_revocation(&rusqlite::Connection::open(run.data.join(STORE_FILE)).unwrap());
     let held = lock(run).await;
     let staged = stage(run, &held);
+    seed_pending_revocation(&rusqlite::Connection::open(run.data.join(STORE_FILE)).unwrap());
     let before = trees(run, &staged);
     let error = run_place(run, &held, &staged, &scratch).await.unwrap_err();
     let refusal = assert_refusal(error, RestoreErrorKind::Undelivered);
@@ -318,22 +329,26 @@ async fn fresh_place_refuses_revocation_queued_after_check() {
 
 #[tokio::test]
 async fn fresh_place_refuses_confirmed_unreadable_store_before_exchange() {
-    let mut fixture = fixture();
-    let run = &mut fixture.run;
-    fs::create_dir(&run.data).unwrap();
-    fs::write(run.data.join(STORE_FILE), b"not an SQLite store").unwrap();
-    run.reply["plan"]["modules"][0]["lost_here"] = json!([LostHere::unreadable_store()]);
-    sign_plan(&mut run.reply);
-    let scratch = inventory(run);
-    let held = lock(run).await;
-    let staged = stage(run, &held);
-    let before = trees(run, &staged);
-
-    let error = run_place(run, &held, &staged, &scratch).await.unwrap_err();
-    let refusal = assert_refusal(error, RestoreErrorKind::HereUnreadable);
-    assert!(refusal.get("here_now").is_none());
-    assert_locked(run);
-    assert_eq!(trees(run, &staged), before);
+    for confirmed in [false, true] {
+        let mut fixture = fixture();
+        let run = &mut fixture.run;
+        fs::create_dir(&run.data).unwrap();
+        fs::write(run.data.join(STORE_FILE), b"not an SQLite store").unwrap();
+        if confirmed {
+            run.reply["plan"]["modules"][0]["lost_here"] = json!([LostHere::unreadable_store()]);
+            sign_plan(&mut run.reply);
+        }
+        let held = lock(run).await;
+        let before = [&run.data, &run.undo, &run.handoff].map(|path| snapshot(path));
+        let error = try_stage(run, &held, 123).unwrap_err();
+        let refusal = assert_refusal(error, RestoreErrorKind::HereUnreadable);
+        assert!(refusal.get("here_now").is_none());
+        assert_locked(run);
+        assert_eq!(
+            [&run.data, &run.undo, &run.handoff].map(|path| snapshot(path)),
+            before
+        );
+    }
 }
 
 #[tokio::test]
