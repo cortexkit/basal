@@ -81,6 +81,8 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
             "flow.enable": "Resume automations",
             "flow.overview": "See automations",
             "flow.overview_watch": "Follow changes to automations",
+            "flow.restore_status": "Review automations after a restore",
+            "flow.restore_resume": "Confirm what runs after a restore",
             "flow.templates": "See ready-made automations",
             "flow.uninstall": "Remove automations"
         },
@@ -93,6 +95,8 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
                     {"surface": "management", "name": "flow.enable", "audience": ["phone", "app"]},
                     {"surface": "management", "name": "flow.overview", "audience": ["phone", "app"]},
                     {"surface": "management", "name": "flow.overview_watch", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.restore_resume", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.restore_status", "audience": ["phone", "app"]},
                     {"surface": "management", "name": "flow.templates", "audience": ["phone", "app"]},
                     {"surface": "management", "name": "flow.uninstall", "audience": ["phone", "app"]}
                 ]
@@ -120,7 +124,7 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
     let phone_operations = actual["provider_declarations"]["callosum"]["phone_operations"]
         .as_array()
         .expect("phone_operations is an array");
-    assert_eq!(phone_operations.len(), 7);
+    assert_eq!(phone_operations.len(), 9);
     for operation in phone_operations {
         assert_eq!(operation["surface"], "management");
         assert_eq!(operation["audience"], serde_json::json!(["phone", "app"]));
@@ -135,6 +139,41 @@ fn declares_callosum_phone_operations_and_no_third_party_code() {
     // The daemon's HELLO checks accept the declaration block.
     let hello = serde_json::json!({"manifest": {"provider_declarations": actual["provider_declarations"].clone()}});
     validate_hello_provider_declarations(&hello).expect("HELLO provider declarations");
+}
+
+#[test]
+fn restore_review_wiring_manifest_requires_the_app_flow_operations() {
+    let manifest = basal_module::manifest::manifest();
+    let raw = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(
+        raw["operation_requires"],
+        serde_json::json!({
+            "flow.restore_resume": ["flow.enable", "flow.restore_status"],
+            "flow.restore_status": ["flow.details", "flow.overview"],
+        })
+    );
+    assert_eq!(
+        raw["flow_operations"],
+        serde_json::json!(["diagnostics.findings"])
+    );
+    let management = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+            _ => None,
+        })
+        .unwrap();
+    for (name, kind) in [
+        ("flow.restore_status", ManagementOperationKind::Query),
+        ("flow.restore_resume", ManagementOperationKind::Mutate),
+    ] {
+        assert!(
+            management
+                .iter()
+                .any(|op| op.name == name && op.kind == kind)
+        );
+    }
 }
 
 #[test]

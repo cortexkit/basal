@@ -74,7 +74,8 @@ pub enum Caller {
     /// [`caller_for_route`]). It keeps every right a local caller has, and
     /// gains only `flow.overview` (and its watch), `flow.details`, `flow.templates`,
     /// `flow.disable`, `flow.enable`, `flow.uninstall` and
-    /// `flow.persona.switch`. Every other operator-only op refuses it as local.
+    /// `flow.persona.switch`, `flow.restore_status` and `flow.restore_resume`.
+    /// Every other operator-only op refuses it as local.
     OperatorApp,
     /// Core itself, on its own route (not under an agent's scope).
     Core,

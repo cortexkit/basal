@@ -1,0 +1,40 @@
+{
+  "as_of_ms": 20000,
+  "flows": [
+    {
+      "allowed_actions": [],
+      "audience": null,
+      "disabled": {
+        "by": "operator",
+        "reason": "restored"
+      },
+      "flow_id": "restore-review-sample",
+      "last_run": null,
+      "owner": "agent_restore_review",
+      "purpose": "Check for changes",
+      "restore": {
+        "causes": [
+          {
+            "code": "restore_not_verified",
+            "group": "other"
+          }
+        ],
+        "review_id": "d3922e74fa233840ac95c58d1e1d8c9d8a9256fc376f76f90899e033b8ec45a8",
+        "run": "rr_9da95001c17845e88500869270afb3aa",
+        "would_resume": false
+      },
+      "state": "disabled",
+      "title": "Review a synthetic automation",
+      "trigger": "every 1 hour",
+      "version": 1,
+      "when": {
+        "repeats": true,
+        "schedule": {
+          "interval": "1h"
+        }
+      }
+    }
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
+}

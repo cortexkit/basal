@@ -1,8 +1,8 @@
 //! Revalidate the pending review after checking the registered restore service.
 
-use basal_core::restore_at_rest::review::{Finding, Join, PageError, Review};
+use basal_core::restore_at_rest::review::{Finding, PageError, Review};
 
-use super::{OpError, OpResult, Request, evidence, invalid_params};
+use super::{OpError, OpResult, Request, evidence, invalid_params, rows::Rechecked};
 use crate::module::Module;
 
 pub(super) fn answer(
@@ -38,22 +38,15 @@ fn current_review(
     run: &str,
     review_id: &str,
     findings: &[Finding],
-) -> Result<Option<Review>, OpError> {
-    let Some(snapshot) = evidence::read_snapshot(module)? else {
-        return Ok(None);
-    };
-    if snapshot.run_id() != run {
-        return Err(match request {
+) -> Result<Option<Box<Review>>, OpError> {
+    match module.remember_restore_review(run, review_id, findings)? {
+        Rechecked::Released => Ok(None),
+        Rechecked::DifferentRun => Err(match request {
             Request::Status {} => OpError::restore_pending(),
             _ => evidence::changed(),
-        });
-    }
-    let joined = snapshot
-        .join(findings)
-        .map_err(|error| evidence::core_error(module, error))?;
-    match joined {
-        Join::Review(review) if review.review_id() == review_id => Ok(Some(review)),
-        _ => Err(match request {
+        }),
+        Rechecked::Current(review) => Ok(Some(review)),
+        Rechecked::Changed => Err(match request {
             Request::Status {} | Request::Run { .. } => OpError::restore_pending(),
             _ => evidence::changed(),
         }),

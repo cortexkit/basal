@@ -8,6 +8,8 @@
 //! | `flow.health` | yes | no | no | no | yes |
 //! | `flow.list` | all flows | locally authored flows | own flows | own flows only | no |
 //! | `flow.templates` | yes (including a stamped operator app) | no | no | no | yes |
+//! | `flow.restore_status` | yes (including a stamped operator app) | no | no | no | no |
+//! | `flow.restore_resume` | yes (including a stamped operator app) | no | no | no | no |
 //! | `flow.display` | yes (attested `reserved:callosum` only) | no | no | no | no |
 //! | `flow.audience` | no | no | no | no | no (only attested `reserved:plexus`) |
 //! | `restore.here` | no | yes, on an unscoped `direct` management route only | no | no | no |
@@ -92,7 +94,6 @@ mod copy_display;
 pub(crate) mod moved_flows;
 #[path = "phone_flows.rs"]
 mod phone_flows;
-#[cfg(test)]
 pub(crate) mod restore_request;
 mod restored_resume;
 #[cfg(test)]

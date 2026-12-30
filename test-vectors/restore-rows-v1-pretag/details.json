@@ -1,0 +1,58 @@
+{
+  "allowed_actions": [],
+  "audience": null,
+  "disabled": {
+    "by": "operator",
+    "reason": "restored"
+  },
+  "flow_id": "restore-review-sample",
+  "installs": [
+    {
+      "approval": {
+        "kind": "unknown"
+      },
+      "code_hash": "67e09e05762593e60b52cbf033f3acfd5e96924904d2927988dfbe5a28e6ee1e",
+      "requested_at_ms": 1,
+      "requested_by": "agent_restore_review",
+      "state": "approved",
+      "version": 1
+    }
+  ],
+  "last_run": null,
+  "manifest": {
+    "explanation": "Return a summary without making any calls.",
+    "id": "restore-review-sample",
+    "purpose": "Check for changes",
+    "title": "Review a synthetic automation",
+    "trigger": {
+      "schedule": {
+        "interval": "1h"
+      }
+    },
+    "version": 1
+  },
+  "owner": "agent_restore_review",
+  "purpose": "Check for changes",
+  "restore": {
+    "causes": [
+      {
+        "code": "restore_not_verified",
+        "group": "other"
+      }
+    ],
+    "review_id": "d3922e74fa233840ac95c58d1e1d8c9d8a9256fc376f76f90899e033b8ec45a8",
+    "run": "rr_9da95001c17845e88500869270afb3aa",
+    "would_resume": false
+  },
+  "runs": [],
+  "state": "disabled",
+  "title": "Review a synthetic automation",
+  "trigger": "every 1 hour",
+  "version": 1,
+  "when": {
+    "repeats": true,
+    "schedule": {
+      "interval": "1h"
+    }
+  }
+}
