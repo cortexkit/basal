@@ -2,6 +2,7 @@ use super::*;
 
 use basal_core::catalog_consumer::held::{EvidenceWrite, GenerationEvidence, HeldCommit};
 use basal_core::restore_at_rest;
+use basal_host::catalog_snapshot::CatalogSnapshot;
 use basal_host::consent::{Consent, ConsentError, DecisionSink};
 use basal_host::core_consent::CoreConsent;
 use subc_client_rs::test_support::{BindIdentity, FrameType, ModuleHarness, RouteTarget};
@@ -34,11 +35,16 @@ struct ReviewTransport {
     generation_gate: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReadPermit>>>,
     observe_request: Mutex<Option<ObserveRequest>>,
     bounded_read: Option<BoundedRead>,
+    cached_catalog: Option<Arc<CatalogSnapshot>>,
 }
 
 type ReadPermit = std::sync::mpsc::Sender<()>;
 
 impl Transport for ReviewTransport {
+    fn cached_catalog_snapshot(&self) -> Option<Arc<CatalogSnapshot>> {
+        self.cached_catalog.clone()
+    }
+
     fn catalog(&self) -> Result<Value, WireError> {
         assert_not_in_store_write();
         Ok(
@@ -157,6 +163,7 @@ impl Held {
             generation_gate: Mutex::default(),
             observe_request: Mutex::default(),
             bounded_read: None,
+            cached_catalog: None,
         });
         (catalog, transport, dir)
     }
@@ -271,7 +278,17 @@ impl RestoreEvidenceFixture {
                 .unwrap();
         }
         setup(&fixture.module);
-        Self::stage(run, fixture, bounded_read)
+        Self::stage(run, fixture, bounded_read, false)
+    }
+
+    pub(crate) fn with_own_computer(
+        run: &str,
+        bounded_read: BoundedRead,
+        setup: impl FnOnce(&Module),
+    ) -> Self {
+        let fixture = Fixture::new();
+        setup(&fixture.module);
+        Self::stage(Some(run), fixture, bounded_read, true)
     }
 
     pub(crate) fn with_catalog_pin(run: &str, bounded_read: BoundedRead) -> Self {
@@ -297,18 +314,27 @@ impl RestoreEvidenceFixture {
                 Ok(())
             })
             .unwrap();
-        let held = Self::stage(Some(run), fixture, bounded_read);
+        let held = Self::stage(Some(run), fixture, bounded_read, false);
         held.0.confirm(&package);
         held
     }
 
-    fn stage(run: Option<&str>, fixture: Fixture, bounded_read: BoundedRead) -> Self {
+    fn stage(run: Option<&str>, fixture: Fixture, bounded_read: BoundedRead, own: bool) -> Self {
         let (catalog, mut transport, dir) = Held::stop_fixture(fixture);
-        Arc::get_mut(&mut transport).unwrap().bounded_read = Some(bounded_read);
+        let scripted = Arc::get_mut(&mut transport).unwrap();
+        scripted.bounded_read = Some(bounded_read);
+        if own {
+            scripted.cached_catalog = Some(
+                CatalogSnapshot::from_value(json!({"modules":[{"module_id":"claustrum",
+                    "capabilities":{"provides":["secret-flow-install-status/v1"]},
+                    "ops":[],"events":[]}]}))
+                .unwrap(),
+            );
+        }
         if let Some(run) = run {
             // The staged backup contains the store but not the serving run log.
             std::fs::remove_dir_all(dir.0.join("run-log")).unwrap();
-            prepare_restore(&transport.entorhinal.db, run, FIXTURE_START_MS);
+            prepare_restore_from(&transport.entorhinal.db, run, FIXTURE_START_MS, own);
         }
         Self::open(catalog, transport, dir)
     }
@@ -348,12 +374,16 @@ impl RestoreEvidenceFixture {
 }
 
 fn prepare_restore(db: &Path, run_id: &str, now: i64) {
+    prepare_restore_from(db, run_id, now, false);
+}
+
+fn prepare_restore_from(db: &Path, run_id: &str, now: i64, this_computer: bool) {
     let staged = basal_core::Store::open(db, Durability::throwaway()).unwrap();
     restore_at_rest::prepare(
         &staged,
         restore_at_rest::Inputs {
             run_id,
-            this_computer: false,
+            this_computer,
             restored_at_ms: now - 2,
             read_at_ms: now - 1,
         },

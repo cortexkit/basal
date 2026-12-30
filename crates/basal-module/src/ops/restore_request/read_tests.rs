@@ -79,7 +79,7 @@ pub(super) async fn send(
 ) -> OpResult {
     let frame = format!(r#"{{"method":"{method}","params":{params}}}"#);
     let wire = serde_json::from_str(&frame).unwrap();
-    handle(
+    handle_with_checks(
         fixture.module().clone(),
         caller,
         &wire,
