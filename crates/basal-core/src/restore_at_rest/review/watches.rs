@@ -79,6 +79,7 @@ fn check(row: &Candidate, folders: &Arc<Folders>, now: i64, deadline: Instant) -
             Replacement::Refused => Permission::Refused,
             _ => Permission::Cleared,
         },
+        key_confirmed: false,
         replacement,
     }
 }

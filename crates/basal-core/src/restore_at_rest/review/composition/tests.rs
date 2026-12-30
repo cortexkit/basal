@@ -58,6 +58,7 @@ pub(in crate::restore_at_rest) fn findings_with_permission(
             candidate_digest: row.digest,
             facts_digest: [71; 32],
             permission: permission(row.flow_id),
+            key_confirmed: false,
             replacement: Replacement::Cleared,
         })
         .collect()

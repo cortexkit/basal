@@ -158,7 +158,8 @@ pub(super) fn read_bound(
                         WHERE p.package=f.package AND p.version=f.approved_version),
                 EXISTS (SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id)
                  AND EXISTS (SELECT 1 FROM catalog_installs i WHERE i.package=f.package),
-                f.params, c.version, c.serving_install_id, c.params, i.author, i.loop_override
+                f.params, c.version, c.serving_install_id, c.params, i.author, i.loop_override,
+                i.manifest
          FROM flows f LEFT JOIN catalog_copies c USING (flow_id)
          LEFT JOIN installs i ON f.package IS NULL AND i.flow_id=f.flow_id AND i.version=f.approved_version
          WHERE f.flow_id=?1",
@@ -170,7 +171,13 @@ pub(super) fn read_bound(
         let row = query
             .next()?
             .ok_or_else(|| CoreError::Corrupt("missing restore candidate flow".into()))?;
-        rows.push(candidate(tx, flow_id, row, &times)?);
+        rows.push(candidate(
+            tx,
+            flow_id,
+            row,
+            &times,
+            !binding.summary.replacement_checks_pending,
+        )?);
     }
     let evidence = catalog::read(store, tx, &binding, epoch, evidence, &rows)?;
     let rows = rows
@@ -197,6 +204,7 @@ fn candidate(
     flow_id: &str,
     row: &Row<'_>,
     times: &time::ReviewTimes<'_>,
+    own_computer: bool,
 ) -> Result<LocalCandidate> {
     const INVALID_VERSION: &str = "invalid restore candidate approved version";
     let package: Option<String> = decode_field(row, 0, "invalid restore candidate package")?;
@@ -233,6 +241,17 @@ fn candidate(
     };
     let (standing, manifest) = standing::read(tx, flow_id, package.as_deref(), approved_version)?;
     let (time, instance_settings) = times.read(tx, flow_id, manifest.as_deref())?;
+    let manifest = if own_computer
+        && kind == Kind::Ordinary
+        && manifest.is_none()
+        && standing.current.as_ref().is_some_and(|pin| pin.denied)
+    {
+        // A denied identity cannot serve, but it still names an approved
+        // saved version whose key status is independent of that denial.
+        decode_field(row, 11, "invalid restore install manifest")?
+    } else {
+        manifest
+    };
     let custom = match decode_field(row, 9, "invalid restore install author")? {
         Some(author) => Some(CustomInstall {
             author,

@@ -11,6 +11,8 @@ pub struct Checks {
     pub facts_digest: [u8; 32],
     pub permission: Permission,
     pub replacement: Replacement,
+    /// The vault confirmed every required key on this copied installation.
+    pub key_confirmed: bool,
 }
 
 fn fonso(owner: &Owner) -> Option<&str> {
@@ -49,6 +51,7 @@ impl Snapshot {
                     facts_digest: checks.facts_digest,
                     permission: checks.permission,
                     replacement: checks.replacement,
+                    key_confirmed: checks.key_confirmed,
                 };
                 if let Some(id) = fonso(row.owner) {
                     let epoch = homes.get(id).map(|epoch| epoch.to_le_bytes());

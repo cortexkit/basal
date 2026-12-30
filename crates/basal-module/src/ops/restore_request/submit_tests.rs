@@ -87,6 +87,7 @@ async fn both_choices_keep_the_committed_receipt_when_restart_is_refused_or_lost
             } else {
                 Permission::Cleared
             },
+            key_confirmed: false,
             replacement: if choice == KEEP {
                 Replacement::Unavailable
             } else {
@@ -273,6 +274,7 @@ async fn invalid_checker_batches_never_contact_the_service_or_record_a_decision(
                                 review::Checks {
                                     facts_digest: [17; 32],
                                     permission: Permission::Cleared,
+                                    key_confirmed: false,
                                     replacement: Replacement::Cleared,
                                 },
                             ));

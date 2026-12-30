@@ -110,6 +110,15 @@ fn expected(conn: &Connection, kind: InstallKind, card: &CardRecord) -> Result<B
         .collect()
 }
 
+pub(crate) fn matches_declared_key(secret: &basal_host::secrets::Secret, key: &Key) -> bool {
+    key.name == secret.key()
+        && match key.kind {
+            Kind::Grant => true,
+            Kind::Connect => secret.provider().is_some(),
+            Kind::Credential => secret.credential().is_some() || secret.provider().is_some(),
+        }
+}
+
 fn tracked_keys<'a>(
     manifest: &Manifest,
     keys: impl IntoIterator<Item = Option<&'a Key>>,
@@ -119,16 +128,7 @@ fn tracked_keys<'a>(
     if keys.len() != secrets.len()
         || !secrets.iter().all(|secret| {
             keys.iter()
-                .filter(|key| {
-                    key.name == secret.key()
-                        && match key.kind {
-                            Kind::Grant => true,
-                            Kind::Connect => secret.provider().is_some(),
-                            Kind::Credential => {
-                                secret.credential().is_some() || secret.provider().is_some()
-                            }
-                        }
-                })
+                .filter(|key| matches_declared_key(secret, key))
                 .count()
                 == 1
         })

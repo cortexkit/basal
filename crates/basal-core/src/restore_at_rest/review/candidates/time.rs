@@ -65,6 +65,7 @@ pub(super) struct ReviewTimes<'a> {
     cutoff: i64,
     ends: &'a [EndFact],
     upcoming: BTreeSet<(&'a str, i64)>,
+    own_computer: bool,
 }
 
 impl<'a> ReviewTimes<'a> {
@@ -73,6 +74,7 @@ impl<'a> ReviewTimes<'a> {
         Self {
             cutoff,
             ends: binding.watermark.end_facts(),
+            own_computer: !binding.summary.replacement_checks_pending,
             upcoming: binding
                 .summary
                 .reminders
@@ -133,9 +135,23 @@ impl<'a> ReviewTimes<'a> {
         } else {
             None
         };
-        let approved_schedule = manifest
-            .map(|manifest| approved_timing(manifest, settings.as_ref().map(|s| s.params.as_str())))
-            .transpose()?;
+        let approved_schedule = if let Some(text) = manifest {
+            match approved_timing(text, settings.as_ref().map(|s| s.params.as_str())) {
+                Ok(timing) => Some(timing),
+                // Keep the row so the own-computer checker can refuse the
+                // unreadable manifest instead of losing the entire review.
+                Err(CoreError::Corrupt(reason))
+                    if self.own_computer
+                        && reason == INVALID_MANIFEST
+                        && crate::Manifest::parse_stored(text).is_err() =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         // The schedule's next fire is mutable and can survive consumption.
         // Require an Upcoming reminder for this flow and time from the offline restore summary.
         let upcoming = match stored_schedule.or(approved_schedule) {

@@ -77,6 +77,7 @@ fn fresh_home_is_required_even_on_the_original_computer() {
             |_| Checks {
                 facts_digest: [1; 32],
                 permission: Permission::Cleared,
+                key_confirmed: false,
                 replacement: Replacement::NotRequired,
             },
         )
@@ -112,6 +113,7 @@ fn findings(candidates: &Candidates) -> Vec<Finding> {
             candidate_digest: row.digest,
             facts_digest: [1; 32],
             permission: Permission::Cleared,
+            key_confirmed: false,
             replacement: Replacement::Cleared,
         })
         .collect()
@@ -265,6 +267,7 @@ fn joined_evidence_digest_keeps_existing_tags_and_appends_folder_needed() {
                 facts_digest: [9; 32],
                 permission,
                 replacement,
+                key_confirmed: false,
             };
             let mut input = (domain.len() as u64).to_le_bytes().to_vec();
             input.extend(domain);

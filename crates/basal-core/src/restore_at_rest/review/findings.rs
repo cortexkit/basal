@@ -36,6 +36,7 @@ pub struct Finding {
     pub(super) facts_digest: [u8; 32],
     pub(super) permission: Permission,
     pub(super) replacement: Replacement,
+    pub(super) key_confirmed: bool,
 }
 
 impl fmt::Debug for Finding {
@@ -82,6 +83,9 @@ impl Finding {
         hash.field(Some(&self.facts_digest));
         hash.field(Some(&[self.permission as u8]));
         hash.field(Some(&[self.replacement as u8]));
+        if self.key_confirmed {
+            hash.field(Some(b"keys-confirmed"));
+        }
         hash.finish()
     }
 }
@@ -171,9 +175,16 @@ impl Validated<'_> {
             &evidence,
             self.candidates.replacement_veto,
         )?;
-        // Only refine the default cause. The review already decided eligibility
-        // and marked missed reminders, which take precedence over other facts.
         for (row, finding) in self.candidates.rows.iter().zip(self.ordered) {
+            if finding.key_confirmed {
+                review
+                    .confirmed_keys
+                    .get_or_insert_default()
+                    .flows
+                    .insert(row.flow_id.clone());
+            }
+            // Only refine the default cause. The review already marked missed
+            // reminders, which take precedence over other facts.
             if let Some(reason @ Reason::NotVerified) = review.reasons.get_mut(&row.flow_id) {
                 *reason = refusal_reason(row, finding);
             }

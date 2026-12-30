@@ -88,6 +88,7 @@ fn restore_and_keep_off(dir: &Path, this_computer: bool) {
         review::Checks {
             facts_digest: [0; 32],
             permission: review::Permission::Unavailable,
+            key_confirmed: false,
             replacement: review::Replacement::Unavailable,
         }
     });

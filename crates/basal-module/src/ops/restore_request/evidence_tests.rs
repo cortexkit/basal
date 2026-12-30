@@ -76,6 +76,7 @@ fn batch(
                 Checks {
                     facts_digest: [17; 32],
                     permission,
+                    key_confirmed: false,
                     replacement,
                 },
             )
@@ -262,6 +263,7 @@ async fn malformed_checker_batches_never_clear_a_read_or_submission() {
                         Checks {
                             facts_digest: [17; 32],
                             permission: Permission::Cleared,
+                            key_confirmed: false,
                             replacement: Replacement::Cleared,
                         },
                     )),
@@ -273,6 +275,7 @@ async fn malformed_checker_batches_never_clear_a_read_or_submission() {
                             Checks {
                                 facts_digest: [17; 32],
                                 permission: Permission::Cleared,
+                                key_confirmed: false,
                                 replacement: Replacement::Cleared,
                             },
                         ));
