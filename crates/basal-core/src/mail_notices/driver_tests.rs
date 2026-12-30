@@ -637,6 +637,59 @@ fn refused_settlement_probes_null_and_the_same_tuple_keeps_the_retry() {
     }
 }
 
+#[test]
+fn a_refused_settlement_needs_fresh_evidence_before_a_probe_at_expiry() {
+    let db = Db::new("probe-expiry");
+    let store = db.open();
+    let row = route("a", 2);
+    let id = frozen_id(&route("a", 1));
+    let mut d = driver(&store);
+    run(&mut d, NOW, snapshot(vec![row.clone()]));
+    run(
+        &mut d,
+        NOW,
+        draw("a", 2, Ok(SourceAnswer::BatchChanged(changed(1)))),
+    );
+    run(&mut d, NOW, Call::Read(&id, Ok(ReadAnswer::Closed)));
+    run(&mut d, NOW, Call::Withdraw("a", 1, Ok(WithdrawDone)));
+    let previous = saved(&store, "a");
+    let bound = NOW + 60 * DAY;
+    run(&mut d, bound - 1, snapshot(vec![row]));
+    let settle = SourceOperation::SettlePrevious {
+        tuple: old_tuple(1),
+        disposition: Disposition::Discard,
+    };
+    run(
+        &mut d,
+        bound - 1,
+        Call::Source("a", 2, settle, Ok(SourceAnswer::SettlementRefused)),
+    );
+    // The next source read must use a null position. At expiry it also
+    // needs a fresh receipt, even though the last read proved closure.
+    let wait = run(&mut d, bound, Call::Read(&id, Err(Unavailable)));
+    assert_eq!(wait.next_due_ms, Some(bound + 5_000));
+    assert_eq!(saved(&store, "a"), previous);
+    let retry = bound + 5_000;
+    run(&mut d, retry, Call::Read(&id, Ok(ReadAnswer::Closed)));
+    run(&mut d, retry, draw("a", 2, Err(Unavailable)));
+    assert_eq!(saved(&store, "a"), previous);
+    // Each receipt authorizes only one source attempt. The failed read
+    // requires another receipt check before the driver can try again.
+    let step = run(
+        &mut d,
+        retry + 10_000,
+        Call::Read(&id, Ok(ReadAnswer::Unknown)),
+    );
+    assert_eq!(
+        step.reports,
+        [AssignmentReport {
+            assignment_id: "a".into(),
+            report: Report::ReceiptExpired,
+        }]
+    );
+    assert_eq!(saved(&store, "a").state.work(), Some(&Work::default()));
+}
+
 fn accepted(row: &Assignment, obsolete: bool) -> Record {
     let record = Record::live(row.identity.clone(), row.revision);
     let intent = transitions::save_batch(&record, row, frozen(), NOW)
