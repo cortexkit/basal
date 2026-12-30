@@ -45,7 +45,7 @@ pub(super) enum Next {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Report {
+pub enum Report {
     RefusedAnswer(ValidationError),
     ReceiptExpired,
     PositionReset,
@@ -53,13 +53,15 @@ pub(super) enum Report {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Suspension {
+pub enum Suspension {
     ClosedAfterAcceptance,
     CloseConflict,
     ForeignComputer,
     IdentityChanged,
     RevisionRegressed,
     EditRevisionNotCurrent,
+    MalformedRecord,
+    RecordUnavailable,
 }
 
 #[derive(Debug, PartialEq, Eq)]

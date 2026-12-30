@@ -1,19 +1,13 @@
 //! Typed boundary, scheduling policy and durable state for the built-in mail notice driver.
 
-#[allow(
-    dead_code,
-    reason = "the mail notice driver will dispatch these transitions"
-)]
+mod driver;
 mod fences;
 mod policy;
 mod record;
-#[allow(
-    dead_code,
-    reason = "the mail notice driver will dispatch these transitions"
-)]
 mod transitions;
 mod types;
 
+pub use driver::{AssignmentReport, Driver, Report, Step, Suspension};
 pub use policy::{
     Age, Backoff, BatchTime, Deadline, Debit, MAX_DEBITS, NOTICE_INTERVAL_MS, age, batch_id,
     eligible_at_ms, prune_debits, record_acceptance, submit_fingerprint,

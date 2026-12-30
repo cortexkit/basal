@@ -170,6 +170,20 @@ struct SettlementKey {
 }
 
 impl Progress {
+    pub fn note_terminal_at_bound(&mut self, record: &Record) {
+        self.retain_for(record);
+        self.receipt = record
+            .state
+            .work()
+            .and_then(|work| work.phase.batch())
+            .map(|batch| {
+                (
+                    BatchKey::new(batch),
+                    SeenReceipt::Terminal { at_bound: true },
+                )
+            });
+    }
+
     /// Keep only facts still usable by the replacement row. Use `default`
     /// instead after restart, failed writes or reloads.
     pub fn retain_for(&mut self, record: &Record) {
