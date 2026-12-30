@@ -1608,6 +1608,50 @@ fn invalid_input_selects_only_an_unambiguous_root_form() {
     }
 }
 
+/// Mail and browser tools declare every field at the top and put only the rules
+/// of each action into `oneOf`.
+#[test]
+fn invalid_input_names_the_missing_field_of_an_action_with_shared_fields() {
+    let schema = compile_input_schema(&json!({"type":"object","properties":{
+        "action":{"enum":["list","open"]}, "revision":{"type":"string"},
+        "cursor":{"type":"string"}, "message_ref":{"type":"string","description":"from the list"}
+    },"required":["action","revision"],"additionalProperties":false,"oneOf":[
+        {"properties":{"action":{"const":"list"}},"not":{"required":["message_ref"]}},
+        {"properties":{"action":{"const":"open"}},"required":["message_ref"],
+            "not":{"required":["cursor"]}}
+    ]}))
+    .unwrap();
+    let mapped = invalid_input(
+        "mail_gmail",
+        &schema,
+        Ok(&json!({"action":"open","revision":"7"})),
+    );
+    assert_eq!(
+        mapped.message,
+        "mail_gmail: invalid input: action=open: missing required field \"message_ref\" (from the list). Form fields: action (required), cursor, message_ref (required), revision (required)."
+    );
+
+    // Which field is wrong here is only in the rule, but the action is known
+    // and nothing of the input is repeated.
+    let mapped = invalid_input(
+        "mail_gmail",
+        &schema,
+        Ok(&json!({"action":"list","revision":"7","message_ref":"private-ref"})),
+    );
+    assert!(
+        mapped
+            .message
+            .starts_with("mail_gmail: invalid input: action=list: "),
+        "{}",
+        mapped.message
+    );
+    assert!(
+        !mapped.message.contains("private-ref"),
+        "{}",
+        mapped.message
+    );
+}
+
 #[test]
 fn invalid_input_names_schema_errors_and_fields_without_sending_or_storing_detail() {
     let f = Fixture::new();

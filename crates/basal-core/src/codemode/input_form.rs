@@ -23,10 +23,7 @@ pub(super) fn select(
         ValidationErrorKind::OneOfNotValid { context } => ("/oneOf", context),
         _ => return None,
     };
-    if !schema.properties.is_empty()
-        || !schema.required.is_empty()
-        || error.schema_path().as_str() != path
-    {
+    if error.schema_path().as_str() != path {
         return None;
     }
     let forms = schema.source.pointer(path)?.as_array()?;
@@ -60,7 +57,22 @@ pub(super) fn select(
         return None;
     }
     let selected = &forms[index];
-    let fields = selected.get("properties")?.as_object()?;
+    let mut required = schema.required.clone();
+    for name in selected["required"].as_array().into_iter().flatten() {
+        if let Some(name) = name.as_str()
+            && !required.iter().any(|known| known == name)
+        {
+            required.push(name.to_owned());
+        }
+    }
+    // A schema that declares its fields at the top uses the forms only for the
+    // rules of each action, so a form alone would name too few fields.
+    let properties = if schema.properties.is_empty() {
+        let fields = selected.get("properties")?.as_object()?;
+        fields.keys().cloned().collect()
+    } else {
+        schema.properties.clone()
+    };
     let errors = context[index]
         .iter()
         .take(INPUT_ERRORS)
@@ -69,14 +81,8 @@ pub(super) fn select(
     Some((
         Form {
             selector,
-            properties: fields.keys().cloned().collect(),
-            required: selected["required"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
+            properties,
+            required,
         },
         errors,
     ))

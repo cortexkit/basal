@@ -3622,6 +3622,12 @@ fn input_error(error: &jsonschema::ValidationError<'_>, schema: &InputSchema) ->
                 .and_then(|pointer| schema.source.pointer(pointer))
                 .and_then(|object| object.get("properties"))
                 .and_then(|properties| properties.get(name))
+                // An action's form can require a field that the schema
+                // describes only at the top.
+                .or_else(|| {
+                    let top = schema.source.get("properties")?.get(name)?;
+                    path.is_empty().then_some(top)
+                })
                 .and_then(|property| property.get("description"))
                 .and_then(Value::as_str)
                 .map(|description| diagnostic_text(description, 120));
