@@ -1076,10 +1076,14 @@ fn entries(
                    COALESCE(local_card.state='pending' AND local_card.disposition IS NULL
                       AND local_card.sending=0 AND local_card.send_result='filed',0) AS card_waiting,
                     pin.version IS NOT NULL AS restored, {resume_blocked} AS resume_blocked,
-                     {CARD_COLUMNS}, {undo_skip} AS undo_skip
+                      {CARD_COLUMNS}, {undo_skip} AS undo_skip,
+                      residence_hold.agent_id AS residence_owner
           FROM flow_rows f
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
+           LEFT JOIN agent_move_flow_agents move_owner ON move_owner.flow_id=f.flow_id
+           LEFT JOIN agent_move_holds residence_hold
+             ON residence_hold.agent_id=COALESCE(move_owner.agent_id, cc.agent_id) AND residence_hold.kind='moved'
           LEFT JOIN catalog_installs ci ON ci.package=cc.package AND ci.version=cc.version
           LEFT JOIN catalog_installs target ON target.package=cc.package AND target.version=cc.update_version
              AND target.installed=1 AND target.revoked_at IS NULL
@@ -1240,6 +1244,11 @@ fn entries(
             let (sentence, fact) = flow_causes::undo_skip(reminder);
             value["over_reason"] = json!(sentence);
             flow_causes::row(&mut value, fact);
+        }
+        if !removed
+            && let Some(disabled) = flow_causes::residence_hold(c, r.get("residence_owner")?)?
+        {
+            value["disabled"] = disabled;
         }
         value["allowed_actions"] = json!(actions);
         let persona_title: Option<String> = r.get(22)?;

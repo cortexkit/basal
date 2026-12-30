@@ -154,6 +154,7 @@ pub struct Store {
     // the service has stopped accepting new calls.
     _restore_lock: Option<RestoreLockFile>,
     overview_changes: std::sync::Arc<crate::overview_changes::OverviewChanges>,
+    residence_wake: crate::agent_move::residence::changes::Wake,
     pub(crate) event_subscriptions: crate::events::SubscriptionDiagnostics,
     pub(crate) event_manifests: crate::events::ParsedManifests,
     pub(crate) instance_ends: crate::templates::InstanceEnds,
@@ -276,6 +277,7 @@ impl Store {
             inner,
             _restore_lock: None,
             overview_changes,
+            residence_wake: Default::default(),
             event_subscriptions: Default::default(),
             event_manifests: Default::default(),
             instance_ends: Default::default(),
@@ -608,6 +610,10 @@ impl Store {
         self.write_after_commit(f, |_| {})
     }
 
+    pub fn residence_wake(&self) -> &crate::agent_move::residence::changes::Wake {
+        &self.residence_wake
+    }
+
     // Keep an in-memory projection of a committed write current even if a
     // post-commit cut prevents the caller from acting on the result.
     pub(crate) fn write_after_commit<T>(
@@ -632,7 +638,8 @@ impl Store {
                 }
             }
             let approvals = self.overview_changes.approvals_revision();
-            let result = f(tx);
+            let residence = crate::agent_move::residence::changes::Write::enter();
+            let result = f(tx).and_then(|value| Ok((value, residence.finish(tx)?)));
             let dirty = self.overview_changes.take_dirty();
             let outbox_dirty = self.overview_changes.take_outbox_dirty();
             let scope_dirty = self.overview_changes.scope.take_dirty();
@@ -656,12 +663,14 @@ impl Store {
         if let Some(e) = failure {
             return Err(e);
         }
-        let (value, dirty, outbox_dirty, scope_dirty, use_dirty) = out.map_err(|error| {
-            // The commit itself failed.
-            self.overview_changes.approvals_rolled_back();
-            backend(error)
-        })?;
+        let ((value, residence), dirty, outbox_dirty, scope_dirty, use_dirty) =
+            out.map_err(|error| {
+                // The commit itself failed.
+                self.overview_changes.approvals_rolled_back();
+                backend(error)
+            })?;
         committed(&value);
+        self.residence_wake.committed(residence);
         // A cut that landed while the transaction ran happened "after" the
         // commit: the caller must not act on it, exactly as a process that
         // died right after committing would not.

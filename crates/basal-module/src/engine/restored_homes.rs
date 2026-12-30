@@ -10,7 +10,7 @@ use super::{Engine, RetryBackoff};
 const PAGE_BUDGET: Duration = Duration::from_secs(2);
 const MIN_PASS_INTERVAL: Duration = Duration::from_secs(1);
 const BACKSTOP: Duration = Duration::from_secs(60);
-const WATCH_BACKOFF: RetryBackoff = RetryBackoff {
+pub(super) const WATCH_BACKOFF: RetryBackoff = RetryBackoff {
     next: Duration::from_secs(1),
     max: Duration::from_secs(60),
 };
@@ -123,6 +123,7 @@ fn retry(
                 // Until that read is due, more resyncs use the same deadline.
                 match subscription.next(&mut stop, Some(due)) {
                     Ok(Next::Stop) => return Ok(()),
+                    Ok(Next::Wake) => {}
                     Ok(Next::Deadline) => continue 'passes,
                     Ok(Next::Resync) => due = scanned_at + MIN_PASS_INTERVAL,
                     Err(_) => break,
@@ -143,4 +144,4 @@ fn retry(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

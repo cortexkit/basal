@@ -1407,7 +1407,9 @@ fn record_intent(
     package: &str,
     agent: &str,
     seq: i64,
-) -> rusqlite::Result<()> {
+    now: i64,
+) -> crate::Result<()> {
+    agent_move::residence::changes::before(tx, agent, now)?;
     tx.execute(
         "INSERT INTO catalog_copies (flow_id,package,agent_id,intent,intent_seq) VALUES (?1,?2,?3,'on',?4)
          ON CONFLICT(package,agent_id) DO UPDATE SET intent='on',intent_seq=excluded.intent_seq,
@@ -1603,7 +1605,7 @@ fn ensure_copy(
     let mut changed = !intent.on;
     let mut reply = match (installed, active_version) {
         (None, _) => {
-            record_intent(tx, id, package, agent, seq)?;
+            record_intent(tx, id, package, agent, seq, now)?;
             enqueue_copy_changed(tx, id, CopyState::NotInstalled, now)?;
             json!({"flow_id":id,"generation":generation,"state":"not_installed"})
         }
@@ -1668,7 +1670,7 @@ fn ensure_copy(
             if denied {
                 let manifest = target_manifest.expect("an installed target has a manifest");
                 catalog_copy_cards::prepare_params(tx, id, manifest, now)?;
-                record_intent(tx, id, package, agent, seq)?;
+                record_intent(tx, id, package, agent, seq, now)?;
                 tx.execute("UPDATE catalog_copies SET removed_by=NULL WHERE flow_id=?1 AND removed_by='catalog'", [id])?;
                 let card =
                     reserve_update_for_ensure(tx, id, agent, &target, seq, Some(generation), now)?;
@@ -1699,7 +1701,7 @@ fn ensure_copy(
                 let prepared = covered
                     .map(|manifest| catalog_copy_cards::prepare_params(tx, id, manifest, now))
                     .transpose()?;
-                record_intent(tx, id, package, agent, seq)?;
+                record_intent(tx, id, package, agent, seq, now)?;
                 tx.execute("UPDATE catalog_copies SET removed_by=NULL WHERE flow_id=?1 AND removed_by='catalog'", [id])?;
                 if let Some(prepared) = prepared {
                     serve_catalog_install(

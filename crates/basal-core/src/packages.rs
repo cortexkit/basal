@@ -1199,6 +1199,7 @@ impl Runtime {
                 },
             }
             .stored();
+            crate::agent_move::residence::changes::before(tx, agent, now)?;
             tx.execute(
                 "INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,persona_id,made_by,params)
                  VALUES (?1,?2,?3,?4,?5,?4,?6,?7,?8) ON CONFLICT(flow_id) DO UPDATE SET

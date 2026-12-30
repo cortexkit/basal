@@ -9,12 +9,14 @@ pub(crate) const WATCH: &str = "agent.where_watch";
 pub enum Next {
     /// Residence may have changed; the notice itself proves no location.
     Resync,
+    /// Local work became due without a notice from the peer.
+    Wake,
     Deadline,
     Stop,
 }
 
 pub trait Subscription: Send {
-    /// Wait for a resync notice, shutdown, or the optional deadline.
+    /// Wait for a resync notice, a change to the control channel, or the deadline.
     fn next(
         &mut self,
         stop: &mut watch::Receiver<bool>,
@@ -55,7 +57,11 @@ async fn wait_for_notice(
     }
     tokio::select! {
         biased;
-        _ = stop.changed() => Ok(Next::Stop),
+        changed = stop.changed() => Ok(if changed.is_err() || *stop.borrow() {
+            Next::Stop
+        } else {
+            Next::Wake
+        }),
         result = receive => result,
         () = async {
             match deadline {
@@ -169,5 +175,16 @@ mod tests {
         let (_sender, mut stop) = watch::channel(false);
         let result = wait_for_notice(&mut stop, Some(Instant::now()), future::pending()).await;
         assert_eq!(result.unwrap(), Next::Deadline);
+    }
+
+    #[tokio::test]
+    async fn local_work_wakes_a_silent_watch_without_fabricating_a_resync() {
+        let (sender, mut stop) = watch::channel(false);
+        let (result, ()) =
+            tokio::join!(wait_for_notice(&mut stop, None, future::pending()), async {
+                tokio::task::yield_now().await;
+                sender.send_replace(false);
+            },);
+        assert_eq!(result.unwrap(), Next::Wake);
     }
 }

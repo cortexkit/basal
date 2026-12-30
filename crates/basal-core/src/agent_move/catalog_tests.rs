@@ -2,6 +2,8 @@ use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
 
 #[path = "catalog_tests/replacement.rs"]
 mod replacement;
+#[path = "catalog_tests/residence_membership.rs"]
+mod residence_membership;
 
 use super::{
     tests::{AGENT, RestoreCopy, empty_arrival},

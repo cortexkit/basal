@@ -463,6 +463,9 @@ pub fn save_cut(tx: &Transaction, cut: &Cut, now_ms: i64) -> Result<()> {
     // Archive reopen can activate a cut without writing staged flows.
     if matches!(cut.step.as_str(), "activated" | "aborted") {
         replacement::take_arrival(tx, &cut.cut_id)?;
+        if let Some(agent) = &cut.agent {
+            residence::changes::owe(agent);
+        }
     }
     Ok(())
 }
@@ -1381,6 +1384,7 @@ pub fn release(
     holder: &str,
     now_ms: i64,
 ) -> Result<Released> {
+    residence::changes::before(tx, agent, now_ms)?;
     let prior = move_hold(tx, agent)?;
     let already_moved = matches!(prior, Some(Hold::Moved { .. }));
     residence::receipt::release(tx, agent, cut_id, prior.as_ref(), holder, now_ms)?;
@@ -1457,6 +1461,7 @@ pub fn archive(
     archive: &str,
     now_ms: i64,
 ) -> Result<Released> {
+    residence::changes::before(tx, agent, now_ms)?;
     residence::receipt::archive(tx, agent, cut_id, move_hold(tx, agent)?.as_ref())?;
     let queued_events = queued_events(tx, agent)?;
     let flows: Vec<String> = {
@@ -1749,6 +1754,7 @@ pub fn activate_for_arrival(
     now_ms: i64,
     kind: ArrivalKind,
 ) -> Result<std::result::Result<String, ActivateRefusal>> {
+    residence::changes::before(tx, agent, now_ms)?;
     tx.execute_batch("SAVEPOINT agent_move_activate")?;
     let outcome = write_staged(tx, agent, cut_id, staged, now_ms, kind);
     match &outcome {

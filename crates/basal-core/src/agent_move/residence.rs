@@ -1,5 +1,6 @@
 //! Applying fresh residence facts, without making calls under the store lock.
 
+pub(crate) mod changes;
 pub(super) mod receipt;
 
 use basal_host::residence::{Location, LocationFacts};
@@ -25,8 +26,8 @@ pub fn is_archived_hold(hold: &Hold) -> bool {
     matches!(hold, Hold::Moved { cut_id, .. } if cut_id == ARCHIVED)
 }
 
-/// Displayable holder of a residence hold; absence means there is no name to show.
-pub fn named_holder(hold: &Hold) -> Option<&str> {
+/// Computer ID for a residence hold, excluding the internal unknown marker.
+pub fn holder_box(hold: &Hold) -> Option<&str> {
     match hold {
         Hold::Moved { holder, .. } if is_hold(hold) && holder != UNKNOWN_HOLDER => Some(holder),
         _ => None,
@@ -142,6 +143,11 @@ pub enum Applied {
     HoldChanged,
     /// A hold was lifted. Wake the engine and card filer after commit.
     HoldEnded,
+}
+
+/// A hold row has no rowid, so SQLite's ordinary overview hook cannot see it.
+pub fn publish_hold_change(store: &crate::Store) {
+    store.overview_changes().publish();
 }
 
 /// Apply a fresh answer to a serving store. The caller must pass the in-process

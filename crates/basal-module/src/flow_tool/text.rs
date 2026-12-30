@@ -513,6 +513,14 @@ pub(super) fn summary(
                 if let Some(reason) = flow["over_reason"].as_str() {
                     line.push_str(&format!(". {reason}"));
                 }
+                if matches!(
+                    flow["disabled"]["causes"][0]["code"].as_str(),
+                    Some("returned_without_data" | "agent_moved" | "agent_archived")
+                )
+                    && let Some(reason) = flow["disabled"]["reason"].as_str()
+                {
+                    line.push_str(&format!(". {reason}"));
+                }
                 // Somebody else's stop of such a flow has a reason of its own.
                 if let Some(why) = list_text.waiting.get(id)
                     && flow["disabled"]["reason"] == why.as_str()

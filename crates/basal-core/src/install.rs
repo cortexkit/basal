@@ -1417,6 +1417,7 @@ pub fn record(
             approved,
         });
     }
+    crate::agent_move::residence::changes::before(tx, &request.author, now_ms)?;
     tx.execute(
         "INSERT INTO installs (flow_id, version, code_hash, manifest, script, author, \
          loop_override, state, installed_at, install_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'validated', ?8, ?9)",
@@ -1837,6 +1838,7 @@ pub(crate) fn write_flow_approval(
     author: &str,
     now_ms: i64,
 ) -> Result<()> {
+    crate::agent_move::residence::changes::before(tx, author, now_ms)?;
     tx.execute(
         "UPDATE flows SET approved_version = ?2, owner = ?3, first_approved_at = COALESCE(first_approved_at, ?4), removed=0, removed_by=NULL, removed_at=NULL WHERE flow_id = ?1",
         params![flow_id, version_i64(version), author, now_ms],

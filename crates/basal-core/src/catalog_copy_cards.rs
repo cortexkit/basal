@@ -1183,6 +1183,7 @@ pub(crate) fn serve(
         }
         None => ("enabled", None, None, None),
     };
+    crate::agent_move::residence::changes::before(tx, copy.agent, now)?;
     tx.execute("INSERT INTO flows (flow_id,owner,approved_version,created_at,package,first_approved_at,made_by,
                                     state,disabled_by,disabled_reason,disabled_at)
         VALUES (?1,?2,?3,?4,?5,?4,?6,?7,?8,?9,?10) ON CONFLICT(flow_id) DO UPDATE SET

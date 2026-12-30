@@ -480,7 +480,7 @@ impl InstallFiler {
     }
 
     fn refuse_moving_for(&self, agent: &str, caller: Option<&Caller>) -> Result<(), OpError> {
-        use basal_core::agent_move::{self, Hold};
+        use basal_core::agent_move::{self, Hold, residence};
 
         let reported = |error, fact| match caller {
             Some(caller) => flow_causes::error(caller, error, fact, Stage::BeforeChange),
@@ -492,6 +492,9 @@ impl InstallFiler {
             .read(|c| {
                 let hold = agent_move::hold(c, agent)?;
                 let holder_box = match &hold {
+                    Some(hold) if residence::is_hold(hold) => {
+                        residence::holder_box(hold).map(str::to_owned)
+                    }
                     Some(Hold::Moved { cut_id, .. }) => {
                         crate::agent_data::released_holder_box(c, cut_id)?
                     }
@@ -503,20 +506,23 @@ impl InstallFiler {
         match hold {
             None => Ok(()),
             Some(Hold::Frozen { .. }) => Err(reported(agent_moving(agent), Fact::AgentMoving)),
-            Some(Hold::Moved { .. }) => {
+            Some(hold) if residence::is_archived_hold(&hold) => Err(reported(
+                OpError::new("agent_archived", format!("agent {agent} is archived; bring the Fonso back to change its flows"))
+                    .with_detail(Some(json!({"agent_id": agent}))),
+                Fact::AgentArchived,
+            )),
+            Some(hold @ Hold::Moved { .. }) => {
                 let mut detail = json!({"agent_id": agent});
-                let destination = if let Some(holder_box) = holder_box {
-                    let destination = format!(" ({holder_box})");
-                    detail["holder_box"] = json!(holder_box);
-                    destination
+                let message = if residence::is_hold(&hold) {
+                    format!("agent {agent} is on another computer; its flows can't be changed here")
                 } else {
-                    String::new()
+                    let destination = holder_box.as_ref().map_or_else(String::new, |id| format!(" ({id})"));
+                    format!("agent {agent} has moved to another computer{destination}; its flows run there now")
                 };
-                Err(reported(OpError::new(
-                    "agent_moved",
-                    format!("agent {agent} has moved to another computer{destination}; its flows run there now"),
-                )
-                .with_detail(Some(detail)), Fact::AgentMoved))
+                if let Some(holder_box) = holder_box {
+                    detail["holder_box"] = json!(holder_box);
+                }
+                Err(reported(OpError::new("agent_moved", message).with_detail(Some(detail)), Fact::AgentMoved))
             }
             Some(Hold::Archived { archive, .. }) => Err(reported(OpError::new(
                 "agent_archived",
@@ -3524,10 +3530,12 @@ impl Module {
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
                     r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,{FLOW_OVER},
                      f.package,t.params,t.expires_at,f.owner,a.approval_kind,a.approval_rule,{BOUND_PARAMS},
-                     {undo_skip} AS undo_skip
+                      {undo_skip} AS undo_skip, residence_hold.agent_id AS residence_owner, residence_hold.at AS residence_at
                     FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
                     LEFT JOIN template_instances t ON t.flow_id=f.flow_id
                     LEFT JOIN installs a ON a.flow_id=f.flow_id AND a.version=f.approved_version
+                     LEFT JOIN agent_move_flow_agents move_owner ON move_owner.flow_id=f.flow_id
+                     LEFT JOIN agent_move_holds residence_hold ON residence_hold.agent_id=move_owner.agent_id AND residence_hold.kind='moved'
                     WHERE {} ORDER BY f.flow_id",
                 listed_flows(ids.is_some())
             ))?;
@@ -3559,11 +3567,15 @@ impl Module {
                         Some(by) => {
                             let stored: Option<String> = r.get(4)?;
                             let replacement = basal_core::flow_actions::replacement_pause(c, &flow_id, &by, stored.as_deref())?;
-                            json!({
+                            let mut disabled = json!({
                                 "by": disabled_kind(&by),
                                 "reason": disabled_reason(&by, stored.as_deref(), moved.get(&flow_id).cloned(), replacement),
                                 "at": r.get::<_, Option<i64>>(5)?,
-                            })
+                            });
+                            if matches!(replacement, basal_core::flow_actions::ReplacementPause::ReturnedWithoutData) {
+                                flow_causes::row(&mut disabled, Fact::ReturnedWithoutData);
+                            }
+                            disabled
                         }
                         None => Value::Null,
                     },
@@ -3575,6 +3587,12 @@ impl Module {
                 });
                 if let Some(reminder) = r.get::<_, Option<bool>>("undo_skip")? {
                     row["over_reason"] = json!(flow_causes::undo_skip(reminder).0);
+                }
+                if row["over"].is_null()
+                    && let Some(mut disabled) = flow_causes::residence_hold(c, r.get("residence_owner")?)?
+                {
+                    disabled["at"] = json!(r.get::<_, Option<i64>>("residence_at")?);
+                    row["disabled"] = disabled;
                 }
                 let instance = r.get::<_, Option<String>>(15)?.map(|package| Ok::<_, rusqlite::Error>((
                     package,r.get::<_,Option<String>>(16)?,r.get::<_,Option<i64>>(17)?,r.get::<_,Option<String>>(18)?,r.get::<_,Option<String>>(21)?,
@@ -4266,7 +4284,7 @@ fn disabled_reason(
             Some("This automation paused because this computer was replaced.".into())
         }
         Ordinary => Some("paused".into()),
-        ReturnedWithoutData => stored.map(str::to_owned),
+        ReturnedWithoutData => Some("This Fonso was on another computer and came back without the newer data. This automation may already have run there. Resume it if it should run here.".into()),
         Unrelated => moved
             .filter(|_| by == basal_core::agent_move::MOVE_ACTOR)
             .or_else(|| stored.map(str::to_owned)),

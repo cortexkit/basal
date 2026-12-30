@@ -359,6 +359,19 @@ fn list_names_temporary_install_holds_without_hiding_enable_state() {
 }
 
 #[test]
+fn lists_why_an_automation_returned_without_data_is_paused() {
+    let reason = "This Fonso was on another computer and came back without the newer data. This automation may already have run there. Resume it if it should run here.";
+    let result = json!({"flows":[{
+        "flow_id":"returned","state":"disabled","approved_version":1,
+        "disabled":{"by":"operator","reason":reason,"causes":[{"code":"returned_without_data","group":"settings"}]}
+    }]});
+    assert_eq!(
+        summary("list", &result),
+        format!("returned: disabled; approved version 1; last run none. {reason}")
+    );
+}
+
+#[test]
 fn list_says_why_a_flow_that_came_with_a_move_waits() {
     let why = "It came along when its Fonso moved here and doesn't run yet, because the person declined its approval card. If they want it after all, its Fonso has to install a new version of it.";
     let text = FlowListText {

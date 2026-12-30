@@ -306,6 +306,12 @@
       "values": []
     },
     {
+      "code": "returned_without_data",
+      "group": "settings",
+      "about": "This Fonso was on another computer and came back without the newer data. This automation may already have run there. Resume it if it should run here.",
+      "values": []
+    },
+    {
       "code": "run_cancelled",
       "group": "other",
       "about": "The run was cancelled. Some steps may have finished.",

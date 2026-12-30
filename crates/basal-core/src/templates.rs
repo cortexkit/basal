@@ -2243,6 +2243,7 @@ impl crate::Runtime {
                 expire_schedules(tx, now)?;
                 let first_catalog_use =
                     from_catalog && !catalog_templates::live_for(tx, template, agent)?;
+                crate::agent_move::residence::changes::before(tx, agent, now)?;
                 // Keep the removal on the exact template instance the person
                 // removed until they resume it. A new watch for the same target
                 // starts paused, but the person never removed that watch.
