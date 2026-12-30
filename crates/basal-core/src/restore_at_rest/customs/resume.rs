@@ -255,8 +255,12 @@ pub(crate) fn prepare_in_tx(
     replacement_stop::clear(tx, flow)?;
     tx.execute(
         "UPDATE flows SET disabled_by='operator:operator',disabled_reason='paused'
-         WHERE flow_id=?1 AND disabled_by=?2",
-        params![flow, replacement_stop::ACTOR],
+         WHERE flow_id=?1 AND disabled_by IN (?2,?3)",
+        params![
+            flow,
+            replacement_stop::ACTOR,
+            replacement_stop::RETURN_ACTOR
+        ],
     )?;
     crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
     agent_move::restored_use::mark_owners_in_tx(

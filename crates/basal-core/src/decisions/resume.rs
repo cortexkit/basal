@@ -18,7 +18,7 @@ fn subject(conn: &Connection, flow: &str, now: i64) -> Result<Option<(u32, Decis
          FROM flows f JOIN template_instances t USING(flow_id)
          WHERE f.flow_id=?1 AND f.state='disabled' AND f.removed=0
            AND f.disabled_by GLOB 'operator:*' AND f.disabled_reason=?2
-           AND f.disabled_by NOT IN ('operator:restore','operator:replacement')
+           AND f.disabled_by NOT IN ('operator:restore','operator:replacement','operator:residence_return')
            AND f.owner IS NOT NULL AND f.package IS NOT NULL AND f.disabled_at IS NOT NULL
            AND t.current_version=f.approved_version AND t.expiry_notified=0 AND t.expires_at>?3
            AND NOT EXISTS (SELECT 1 FROM retired_agent_confirmations r WHERE r.agent_id=f.owner)",

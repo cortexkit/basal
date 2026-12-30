@@ -419,7 +419,7 @@ macro_rules! current_sql {
     ($held:literal, $revoked:literal) => { concat!(
     "WITH flow AS (
     SELECT flow_id,package,owner,approved_version FROM flows
-    WHERE flow_id=?1 AND removed=0 AND approved_version IS NOT NULL
+     WHERE flow_id=?1 AND (removed=0 OR ?2) AND approved_version IS NOT NULL
 ), facts AS (
     SELECT 0 AS priority,'catalog_copy' AS source,f.approved_version AS version,i.code_hash,
         0 AS held,i.revoked_at IS NOT NULL AS revoked,c.serving_install_id AS install_id,
@@ -575,20 +575,30 @@ pub(crate) struct CurrentRow {
 }
 
 pub(crate) fn serving_current(conn: &Connection, flow: &str) -> Result<Option<CurrentRow>> {
-    current(conn, flow, false)
+    current(conn, flow, false, false)
 }
 
 pub(crate) fn current_for_restore_review(
     conn: &Connection,
     flow: &str,
 ) -> Result<Option<CurrentRow>> {
-    current(conn, flow, true)
+    current(conn, flow, true, false)
 }
 
-fn current(conn: &Connection, flow: &str, for_review: bool) -> Result<Option<CurrentRow>> {
+/// A departure tombstone does not itself revoke the approval underneath it.
+pub(crate) fn approved_under_move_tombstone(conn: &Connection, flow: &str) -> Result<bool> {
+    Ok(current(conn, flow, false, true)?.is_some_and(|row| !row.revoked))
+}
+
+fn current(
+    conn: &Connection,
+    flow: &str,
+    for_review: bool,
+    include_removed: bool,
+) -> Result<Option<CurrentRow>> {
     let row = conn
         .prepare_cached(if for_review { STORED_CURRENT } else { CURRENT })?
-        .query_row([flow], |row| {
+        .query_row(params![flow, include_removed], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,

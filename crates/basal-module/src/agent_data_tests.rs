@@ -52,6 +52,77 @@ const SAMPLES: &str =
     include_str!("../../../test-vectors/entorhinal-agent-data-requests-v1/new-format.json");
 
 #[test]
+fn a_residence_hold_blocks_notice_delivery_but_allows_removal() {
+    use basal_core::agent_move::residence;
+    use basal_host::residence::{Location, LocationFacts};
+
+    let computer = Computer::new("residence-cut-id", &FakeDoor::new());
+    computer.flow("f-alpha");
+    let rt = &computer.module.rt;
+    let now = rt.config().clock.now_ms();
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO outbox(at,kind,flow_id,body,bus_retry_at)
+                 VALUES (?1,'flow.owner_notice','f-alpha',?2,?1), (?1,'flow.owner_cards','',?3,?1)",
+                rusqlite::params![
+                    now,
+                    json!({"notice_id":"notice-held"}).to_string(),
+                    json!({"notice_id":"card-held","agent_id":AGENT}).to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let held_notices = || {
+        rt.pending_bus_events(64)
+            .unwrap()
+            .into_iter()
+            .filter(|event| matches!(event.message_id.as_str(), "notice-held" | "card-held"))
+            .count()
+    };
+    assert_eq!(held_notices(), 2);
+    let held = rt
+        .store()
+        .write(|tx| {
+            residence::apply(
+                tx,
+                AGENT,
+                &residence::snapshot(tx, AGENT)?,
+                &LocationFacts {
+                    location: Location::Elsewhere(9),
+                    holder: None,
+                    cut_id: None,
+                    moving: false,
+                },
+                false,
+                rt.config().clock.now_ms(),
+                &rt.config().schedule,
+            )?;
+            agent_move::hold(tx, AGENT)
+        })
+        .unwrap()
+        .unwrap();
+    let agent_move::Hold::Moved { cut_id, .. } = held else {
+        panic!("expected a residence hold");
+    };
+    assert!(cut_id.ends_with(":9"));
+    assert!(cortexkit_role_agent_data::refs::check_cut_id(&cut_id).is_err());
+    assert_eq!(held_notices(), 0);
+    assert_eq!(
+        computer
+            .module
+            .handle(
+                &Caller::Operator,
+                "flow.uninstall",
+                json!({"flow_id":"f-alpha"}),
+            )
+            .unwrap()["changed"],
+        true
+    );
+}
+
+#[test]
 fn carried_trimmed_stream_refuses_before_reading() {
     let door = FakeDoor::new();
     let receiver = Computer::new("carried-floor", &door);

@@ -1597,7 +1597,7 @@ impl AgentData {
                 if cut.side != "receiver"
                     && let Some(agent) = &cut.agent
                 {
-                    agent_move::lift_with_schedule(tx, agent, cut_id, now, &rt.config().schedule)?;
+                    agent_move::abort_freeze(tx, agent, cut_id, now, &rt.config().schedule)?;
                 }
                 agent_move::save_cut(
                     tx,

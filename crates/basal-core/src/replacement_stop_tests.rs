@@ -72,6 +72,7 @@ fn put_stop(
             replacement,
             donor_pause,
             at_ms: NOW - 1,
+            ..Stop::default()
         },
     )
 }
@@ -401,6 +402,7 @@ fn unreadable_stops_refuse_automatic_enable_and_survive_failed_resume() {
         Some(Stop {
             replacement: true,
             donor_pause: false,
+            returned_without_data: false,
             at_ms: 0
         })
     );

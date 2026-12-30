@@ -19,6 +19,7 @@ pub enum ReplacementPause {
     Unrelated,
     Ordinary,
     ComputerReplaced,
+    ReturnedWithoutData,
 }
 
 /// The labels can arrive in copied data. Only a local stop record confirms a
@@ -29,14 +30,22 @@ pub fn replacement_pause(
     actor: &str,
     reason: Option<&str>,
 ) -> Result<ReplacementPause> {
-    if actor != replacement_stop::ACTOR || reason != Some(replacement_stop::REASON) {
+    let labels = (actor, reason);
+    let returned = labels
+        == (
+            replacement_stop::RETURN_ACTOR,
+            Some(replacement_stop::RETURN_REASON),
+        );
+    if !returned && labels != (replacement_stop::ACTOR, Some(replacement_stop::REASON)) {
         return Ok(ReplacementPause::Unrelated);
     }
-    if replacement_stop::read(conn, flow_id)?.is_some_and(|stop| stop.replacement) {
-        Ok(ReplacementPause::ComputerReplaced)
-    } else {
-        Ok(ReplacementPause::Ordinary)
-    }
+    Ok(match replacement_stop::read(conn, flow_id)? {
+        Some(stop) if stop.replacement => ReplacementPause::ComputerReplaced,
+        Some(stop) if returned && stop.returned_without_data => {
+            ReplacementPause::ReturnedWithoutData
+        }
+        _ => ReplacementPause::Ordinary,
+    })
 }
 
 /// The stored facts that decide about a flow's actions.
@@ -55,6 +64,7 @@ pub struct FlowFacts {
     persona_off: bool,
     /// The flow's agent is archived or lives on another computer.
     away: bool,
+    residence_held: bool,
     catalog_waiting: bool,
 }
 
@@ -84,13 +94,15 @@ impl EnableRefusal {
 /// takes no query per flow.
 pub fn columns() -> String {
     let away = crate::agent_move::held("f.flow_id", "hold.kind<>'frozen'");
+    let residence_held =
+        crate::agent_move::held("f.flow_id", &crate::agent_move::residence::hold_sql("hold"));
     let catalog_ready = crate::standing::not_waiting_catalog("f.flow_id");
     format!(
         "f.state='enabled',f.approved_version IS NOT NULL,f.removed,f.removed_by,
          COALESCE(f.agent_retirement,CASE WHEN f.disabled_reason='agent_retired' THEN '{{}}' END),
          f.disabled_by,f.package IS NOT NULL,
          (SELECT i.expires_at FROM template_instances i WHERE i.flow_id=f.flow_id),
-         {},{away},NOT ({catalog_ready})",
+         {},{away},NOT ({catalog_ready}),{residence_held}",
         persona_off::instance_is_off_sql()
     )
 }
@@ -114,6 +126,7 @@ impl FlowFacts {
             persona_off: row.get(first + 8)?,
             away: row.get(first + 9)?,
             catalog_waiting: row.get(first + 10)?,
+            residence_held: row.get(first + 11)?,
         })
     }
 
@@ -167,7 +180,13 @@ impl FlowFacts {
     /// doesn't count, because that refusal ends by itself within the move.
     pub fn allowed(&self, now_ms: i64) -> Vec<&'static str> {
         let mut actions = Vec::new();
-        if self.removed || self.away {
+        if self.removed {
+            return actions;
+        }
+        if self.away {
+            if self.residence_held && !self.managed_by_core() {
+                actions.push(UNINSTALL);
+            }
             return actions;
         }
         let can_run = self.approved && self.expires_at.is_none_or(|at| at > now_ms);

@@ -295,21 +295,37 @@ fn pause_copies(tx: &Transaction<'_>, now_ms: i64, withdraw_questions: bool) -> 
 /// Stop the existing copy without overwriting an independent disable. A
 /// Catalog intent can carry the key even before it has a `flows` row.
 pub(crate) fn mark_copy(tx: &Transaction<'_>, flow_id: &str, now_ms: i64) -> Result<()> {
-    use crate::replacement_stop::{self, ACTOR, REASON, Stop};
+    mark_local_pause(tx, flow_id, now_ms, false)
+}
+
+pub(crate) fn mark_returned(tx: &Transaction<'_>, flow_id: &str, now_ms: i64) -> Result<()> {
+    mark_local_pause(tx, flow_id, now_ms, true)
+}
+
+fn mark_local_pause(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    now_ms: i64,
+    returned: bool,
+) -> Result<()> {
+    use crate::replacement_stop::{self, RETURN_ACTOR, Stop};
 
     crate::restore_at_rest::customs::displace_attempt(tx, flow_id, now_ms)?;
     let mut stop = replacement_stop::read(tx, flow_id)?.unwrap_or(Stop {
         at_ms: now_ms,
         ..Stop::default()
     });
-    if !stop.replacement {
+    if returned {
+        stop.returned_without_data = true;
+    } else {
         stop.replacement = true;
-        replacement_stop::write(tx, flow_id, stop)?;
     }
+    replacement_stop::write(tx, flow_id, stop)?;
+    let (actor, reason) = stop.labels();
     tx.execute(
         "UPDATE flows SET state='disabled', disabled_by=?2, disabled_reason=?3, disabled_at=?4
-         WHERE flow_id=?1 AND state='enabled'",
-        params![flow_id, ACTOR, REASON, now_ms],
+         WHERE flow_id=?1 AND (state='enabled' OR (?2<>?5 AND disabled_by=?5 AND state='disabled'))",
+        params![flow_id, actor, reason, now_ms, RETURN_ACTOR],
     )?;
     Ok(())
 }

@@ -1344,7 +1344,7 @@ impl Runtime {
         let mut targets = Vec::new();
         decide(self, |tx| {
             check_instance_owner(tx, package, caller)?;
-            crate::agent_move::refuse_held(tx, agent)?;
+            crate::agent_move::refuse_agent_removal_while_held(tx, agent)?;
             let id = instance_id(package, agent);
             let now_ms = self.config().clock.now_ms();
             if crate::catalog_consumer::owns(tx, package)? {

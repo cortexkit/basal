@@ -123,8 +123,13 @@ const HELD_PENDING: &str =
 // even in backoff. Use the same filter for the wake timer so a blocked sibling
 // does not keep waking the publisher before the head's retry is due.
 fn publishable() -> String {
+    let residence_held = crate::agent_move::held(
+        "outbox.flow_id",
+        &crate::agent_move::residence::hold_sql("hold"),
+    );
     format!(
         "bus_published_at IS NULL AND kind IN {BUS_KINDS} \
+         AND (kind<>'flow.owner_notice' OR NOT {residence_held}) \
          AND (kind NOT IN {ORDERED_KINDS} OR seq IN (\
              SELECT MIN(seq) FROM outbox WHERE bus_published_at IS NULL \
              AND kind IN {BUS_KINDS} AND kind IN {ORDERED_KINDS} GROUP BY kind,flow_id))"

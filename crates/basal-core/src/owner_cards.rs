@@ -37,11 +37,12 @@ const UNSENT: &str =
     "kind='flow.owner_cards' AND delivered_at IS NULL AND bus_published_at IS NULL";
 
 /// A condition on `outbox`: the messages that may go to the bus. While a move is
-/// being prepared, those to its agent wait. If the move goes ahead, what they say
-/// is no longer so on the next computer, and [`drop_unsent`] ends them.
+/// being prepared, or residence is elsewhere, those to its agent wait. If a
+/// move goes ahead, the messages no longer apply and [`drop_unsent`] ends them.
 pub(crate) fn sendable() -> String {
+    let residence_held = crate::agent_move::residence::hold_sql("hold");
     format!(
-        "{UNSENT} AND NOT EXISTS (SELECT 1 FROM agent_move_holds hold WHERE hold.kind='frozen'
+        "{UNSENT} AND NOT EXISTS (SELECT 1 FROM agent_move_holds hold WHERE (hold.kind='frozen' OR ({residence_held}))
            AND hold.agent_id=CASE WHEN json_valid(body) THEN json_extract(body,'$.agent_id') END)"
     )
 }

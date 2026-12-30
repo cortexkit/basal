@@ -34,7 +34,7 @@ pub(super) fn convert_donor_stops(tx: &Transaction<'_>, restored_at_ms: i64) -> 
     for (id, has_row, disabled_by) in rows {
         let independent = disabled_by
             .as_deref()
-            .filter(|&by| by != RESTORE_HOLD && by != stop::ACTOR);
+            .filter(|&by| !matches!(by, RESTORE_HOLD | stop::ACTOR | stop::RETURN_ACTOR));
         if independent.is_some_and(install::is_operator) {
             stop::clear(tx, &id)?;
         } else if independent.is_some() || !has_row {
@@ -47,6 +47,7 @@ pub(super) fn convert_donor_stops(tx: &Transaction<'_>, restored_at_ms: i64) -> 
                     Stop {
                         replacement: false,
                         donor_pause: true,
+                        returned_without_data: false,
                         ..old
                     },
                 )?;

@@ -297,6 +297,7 @@ fn stops_all_old_copies_and_discards_only_their_unadmitted_work() {
         Some(replacement_stop::Stop {
             replacement: true,
             donor_pause: true,
+            returned_without_data: false,
             at_ms: 5,
         })
     );
