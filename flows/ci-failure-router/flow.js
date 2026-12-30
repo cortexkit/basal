@@ -83,6 +83,11 @@ const WAKE_BRANCHES_BY_REPO = {
   'cortexkit/magic-context': ['master', 'train/*', 'bench/*'],
 };
 
+// Owners already watch these branches while CI is running.
+const REPORT_AT_END_BRANCHES_BY_REPO = {
+  'cortexkit/aft': ['train/early*'],
+};
+
 const QUIET_REPOS = {
   'cortexkit/cerebellum': 'CI is off by owner decision: GitHub billing refuses its jobs',
 };
@@ -388,11 +393,12 @@ if (!jobEvent && !green && !['failure', 'cancelled', 'startup_failure', null].in
   return;
 }
 const run = existing ?? { jobs: {}, links: [], completed: Number.isFinite(completed) ? completed : memory.newest };
+const jobKey = jobEvent ? String(body.id ?? event.event_key) : null;
 if (run.superseded) {
   await saveMemory(memory);
   return;
 }
-if (jobEvent && Object.hasOwn(run.jobs, String(body.id ?? event.event_key))) {
+if (jobEvent && Object.hasOwn(run.jobs, jobKey)) {
   await saveMemory(memory);
   return;
 }
@@ -428,23 +434,26 @@ const validUrl = url => typeof url === 'string' && bytes(url) <= 1024 && /^https
 // or a job that failed during runner setup (a runner, no steps), still wakes.
 const notStarted = jobEvent && body.conclusion === 'failure' &&
   Object.hasOwn(body, 'runner_name') && body.runner_name === null;
+const jobUrl = jobEvent && validUrl(body.url) ? body.url : null;
 if (jobEvent) {
-  const id = String(body.id ?? event.event_key);
-  run.jobs[id] = notStarted ? `${short(body.name, 240)} (not started)` : short(body.name, 256);
-  if (notStarted) run.notStarted = [...(run.notStarted ?? []), id];
-  if (validUrl(body.url) && run.links.length < 8 && !run.links.includes(body.url)) run.links.push(body.url);
+  run.jobs[jobKey] = notStarted ? `${short(body.name, 240)} (not started)` : short(body.name, 256);
+  if (notStarted) run.notStarted = [...(run.notStarted ?? []), jobKey];
+  if (jobUrl && run.links.length < 8 && !run.links.includes(jobUrl)) run.links.push(jobUrl);
 } else {
   if (validUrl(body.url)) run.url = body.url;
   run.finished = green ? 'now green' : run.conclusion === 'unknown' ? 'run finished (unknown)' :
     `run finished red (${run.conclusion})`;
 }
 const endedGreen = run.finished === 'now green';
-const names = Object.values(run.jobs);
+const jobIds = Object.keys(run.jobs);
+const names = jobIds.map(id => run.jobs[id]);
 const hasFirstNotice = Array.isArray(run.firstWakeJobIds);
 const firstWakeJobIds = new Set(hasFirstNotice ? run.firstWakeJobIds : []);
-const jobsSinceFirstNotice = hasFirstNotice ?
-  Object.keys(run.jobs).filter(id => !firstWakeJobIds.has(id)) : [];
+const jobsSinceFirstNotice = hasFirstNotice ? jobIds.filter(id => !firstWakeJobIds.has(id)) : [];
 const newNames = jobsSinceFirstNotice.map(id => run.jobs[id]);
+const smallJobNotice = jobEvent && hasFirstNotice;
+const endingAfterWake = !jobEvent && hasFirstNotice;
+const noNewJobs = endingAfterWake && newNames.length === 0;
 const workflow = short(knownWorkflow ? workflowName : 'CI', Math.max(4, 60 - Array.from(repo).length));
 const titlePrefix = endedGreen ? `${repo}: ${workflow} green again on ` : `${repo}: ${workflow} failed on `;
 const branchLimit = Math.max(1, 80 - Array.from(titlePrefix).length);
@@ -452,24 +461,17 @@ const branch = Array.from(run.branch ?? 'unknown');
 const titleBranch = branch.length > branchLimit ?
   `${branch.slice(0, Math.max(0, branchLimit - 1)).join('')}…` : branch.join('');
 const title = `${titlePrefix}${titleBranch}`;
-const links = run.url ? [run.url, ...run.links.filter(url => url !== run.url).slice(0, 3)] : run.links.slice(0, 3);
-const item = boundedDigest(title, {
-  repo, workflow: workflowName, run_id: runId, run_attempt: attempt, branch: run.branch, head_sha: body.head_sha,
-  conclusion: run.conclusion, failed_jobs: names.join(', '),
-  failed_jobs_since_first_notice: !jobEvent && hasFirstNotice ? newNames.join(', ') : '',
-  status: run.finished ?? 'jobs arriving',
-}, links.map(url => ({ kind: 'url', url })));
-// data.observed.failed_jobs retains the job list beyond the short body summary;
-// boundedDigest records any metadata truncation in data.truncated.
-const bodyJobIds = !endedGreen && !jobEvent && newNames.length ? jobsSinceFirstNotice : Object.keys(run.jobs);
+const links = smallJobNotice ? (jobUrl ? [jobUrl] : []) :
+  noNewJobs ? (run.url ? [run.url] : []) :
+    run.url ? [run.url, ...run.links.filter(url => url !== run.url).slice(0, 3)] : run.links.slice(0, 3);
+const bodyJobIds = smallJobNotice ? [jobKey] : endingAfterWake ? jobsSinceFirstNotice : jobIds;
 const bodyJobs = bodyJobIds.map(id => run.jobs[id]);
 // A green run's jobs are the ones that were failing before; call them that,
 // so the body never reads as a fresh failure.
-const failedJobsLine = endedGreen ?
-  (names.length ? `Previously failed: ${names.join(', ')}` : 'No failed jobs') :
-  bodyJobs.length ?
-    `${!jobEvent && newNames.length ? 'Failed since first notice: ' : 'Failed jobs: '}${bodyJobs.join(', ')}` :
-    'Failed jobs not reported yet';
+const jobsLabel = endedGreen ? (endingAfterWake ? 'Previously failed since first notice' : 'Previously failed') :
+  smallJobNotice ? 'Failed job' : endingAfterWake ? 'Failed since first notice' : 'Failed jobs';
+const failedJobsLine = bodyJobs.length ? `${jobsLabel}: ${bodyJobs.join(', ')}` :
+  endedGreen ? 'No failed jobs' : 'Failed jobs not reported yet';
 const bodyStatus = run.finished ?
   (endedGreen ? 'finished green (success)' : run.finished.replace(/^run /, '')) :
   'jobs arriving';
@@ -481,15 +483,21 @@ const startedAt = Number.isFinite(started) && completed - started > SHOW_START_A
   `, started ${utcDateHHMM(started)}` : '';
 if (!jobEvent) run.finishedAt = Number.isFinite(completed) ? ` at ${utcDateHHMM(completed)}${startedAt}` : '';
 const finishedAt = run.finishedAt ?? '';
-const bodyLines = [
-  `Workflow ${knownWorkflow ? short(workflowName, 240) : 'unknown'}`,
-  short(failedJobsLine, 1400),
-  short(`Run ${runId ?? 'unknown'}, attempt ${attempt ?? 'unknown'}, ${bodyStatus}${finishedAt}`, 240),
-  `Commit ${run.sha}`,
-];
+const runLabel = `Run ${runId ?? 'unknown'}, attempt ${attempt ?? 'unknown'}`;
+const runLine = short(`${runLabel}, ${bodyStatus}${finishedAt}`, 240);
+const jobCount = `${jobIds.length} ${jobIds.length === 1 ? 'job' : 'jobs'}`;
+const bodyLines = smallJobNotice ? [failedJobsLine, late ?
+  short(`${runLabel}: ${jobCount} failed; ${bodyStatus}${finishedAt}`, 240) :
+  short(`${runLabel}: ${jobCount} have failed so far`, 240)] :
+  noNewJobs ? [runLine, `${jobCount} failed in total`] : [
+    `Workflow ${knownWorkflow ? short(workflowName, 240) : 'unknown'}`,
+    short(failedJobsLine, 1400),
+    runLine,
+    `Commit ${run.sha}`,
+  ];
 // A run completion can compare its accumulated job IDs with the first notice,
 // even though Plexus v2 does not include per-job conclusions in that event.
-const runHasReportedJob = Object.keys(run.jobs).length > 0;
+const runHasReportedJob = jobIds.length > 0;
 const needsFirstWake = !hasFirstNotice;
 const startedSinceFirstNotice = jobsSinceFirstNotice.filter(id => !(run.notStarted ?? []).includes(id));
 const runFinishedNeedsWake = !jobEvent && runHasReportedJob &&
@@ -511,14 +519,19 @@ const contributorBranch = wakeBranches ?
 // as when GitHub closes runs that waited for a maintainer's approval. Only
 // startup_failure wakes on the run alone, because no job can run there.
 const runAloneWakes = run.conclusion === 'startup_failure';
+const reportAtEnd = (REPORT_AT_END_BRANCHES_BY_REPO[repo] ?? []).some(pattern => matches(pattern, body.head_branch));
 const action = quiet || endedGreen || mergeQueueRepeat || contributorBranch || notStarted ? 'silent' :
   jobEvent ? (needsFirstWake ? 'wake' : 'silent') :
+    reportAtEnd && needsFirstWake ? (jobIds.some(id => !(run.notStarted ?? []).includes(id)) ? 'wake' : 'silent') :
     runHasReportedJob ? (runFinishedNeedsWake ? 'wake' : 'silent') :
       (needsFirstWake && runAloneWakes ? 'wake' : 'silent');
+// Let a late job wake if completion couldn't announce a failed job.
+const rememberJobOnly = jobEvent && reportAtEnd && (!late || action !== 'wake');
 const refusals = [];
 if (action === 'wake' && !run.supersessionChecked && !hasFirstNotice) {
-  // Check only before the first wake, including when an earlier sink refused
-  // delivery. An unreadable answer must never discard an actionable alert.
+  // Check before the first job that could wake, even if its notice is deferred.
+  // Keep the result through completion or a refusal to send. An unreadable
+  // answer must never discard an actionable alert.
   run.supersessionChecked = true;
   try {
     if (runId == null) throw new Error('github_actions_supersession_unreadable');
@@ -540,12 +553,11 @@ if (action === 'wake' && !run.supersessionChecked && !hasFirstNotice) {
 if (jobEvent && !endedGreen && mainBranch && knownWorkflow) {
   memory.mainFailures[mainFailureKey] = { repo, workflow: workflowName, completed: run.completed };
 }
-// Later jobs still enrich the same digest after the first wake. Policy-silenced
-// jobs do not need a log, and superseded attempts have already returned above.
+// Read logs now, including for jobs held until completion. Jobs that policy
+// would otherwise keep silent do not need a log.
 // A job's log is read once: a repeated notice for the same job reuses what the
 // first read found, or the fact that it found nothing.
 run.failingTests ??= {};
-const jobKey = String(body.id);
 if (jobEvent && !quiet && !mergeQueueRepeat && !contributorBranch && !notStarted && body.id != null &&
   !Object.hasOwn(run.failingTests, jobKey)) {
   run.failingTests[jobKey] = { names: [], more: 0 };
@@ -564,33 +576,65 @@ if (jobEvent && !quiet && !mergeQueueRepeat && !contributorBranch && !notStarted
     refusals.push({repo, owner, code: error.data?.code ?? error.data?.error?.code ?? String(error)});
   }
 }
-const omitted = 'Some test summaries didn\'t fit. Check the full run.';
-const summaryStart = bodyLines.length;
-for (const id of bodyJobIds) {
+if (rememberJobOnly) {
+  memory.runs[key] = run;
+  await saveMemory(memory);
+  return {repo, owner, refusals};
+}
+
+// Full notices retain the job list beyond the short body summary;
+// boundedDigest records any metadata truncation in data.truncated.
+const item = boundedDigest(title, {
+  repo, workflow: workflowName, run_id: runId, run_attempt: attempt, branch: run.branch, head_sha: body.head_sha,
+  conclusion: run.conclusion, failed_jobs: smallJobNotice ? run.jobs[jobKey] : names.join(', '),
+  ...(!smallJobNotice && { failed_jobs_since_first_notice: endingAfterWake ? newNames.join(', ') : '' }),
+  status: run.finished ?? 'jobs arriving',
+}, links.map(url => ({ kind: 'url', url })));
+
+function testSummary(id) {
   const tests = run.failingTests?.[id];
-  if (!tests?.names.length && !tests?.partial) continue;
+  if (!tests?.names.length && !tests?.partial) return '';
   const label = endedGreen ? 'Previously failing tests' : 'Failing tests';
   // Cached names from older versions carry no evidence of a complete log.
   const source = tests.partial === false ? '' : ' (partial log)';
-  const line = tests.names.length ?
+  return tests.names.length ?
     `${label}${source}: ${tests.names.join(', ')}${tests.more ? ` (+${tests.more} more)` : ''}` :
     'Partial log. Check the full job for failures.';
-  const entry = bodyJobIds.length > 1 ? `${run.jobs[id]}\n${line}` : line;
-  // Keep whole per-job summaries rather than cutting a test name mid-line.
-  if (bytes([...bodyLines, entry].join('\n')) > 4096) {
-    while (bodyLines.length > summaryStart && bytes([...bodyLines, omitted].join('\n')) > 4096) bodyLines.pop();
-    bodyLines.push(omitted);
-    break;
+}
+
+if (smallJobNotice) {
+  const line = testSummary(jobKey);
+  if (line) bodyLines[0] += `; ${line}`;
+} else {
+  // Older state has no record of where each test summary was sent. Repeating
+  // those names is better than skipping a summary the reader may never have seen.
+  const testsAlreadySent = new Set(endingAfterWake ? run.jobDigestTestIds ?? [] : []);
+  if (bodyJobIds.some(id => testsAlreadySent.has(id))) {
+    bodyLines.push('Their failing tests are in the earlier notices.');
   }
-  bodyLines.push(entry);
+  const omitted = 'Some test summaries didn\'t fit. Check the full run.';
+  const summaryStart = bodyLines.length;
+  for (const id of bodyJobIds) {
+    if (testsAlreadySent.has(id)) continue;
+    const line = testSummary(id);
+    if (!line) continue;
+    const entry = bodyJobIds.length > 1 ? `${run.jobs[id]}\n${line}` : line;
+    // Keep whole per-job summaries rather than cutting a test name mid-line.
+    if (bytes([...bodyLines, entry].join('\n')) > 4096) {
+      while (bodyLines.length > summaryStart && bytes([...bodyLines, omitted].join('\n')) > 4096) bodyLines.pop();
+      bodyLines.push(omitted);
+      break;
+    }
+    bodyLines.push(entry);
+  }
 }
 item.body = bodyLines.join('\n');
 while (item.links.length && bytes(JSON.stringify(item)) > 16384) item.links.pop();
 let digestItem = item;
-let replaceKey = identified && bytes(key) <= 200 ? key : undefined;
+const digestKey = smallJobNotice ? `${key}:${jobKey}` : key;
+let replaceKey = identified && (!smallJobNotice || body.id != null) && bytes(digestKey) <= 200 ? digestKey : undefined;
 const branchKey = `ci-branch:${repo}:${run.branch}`;
 if (action === 'silent' && !hasFirstNotice && bytes(branchKey) <= 200) {
-  // Already-woken runs keep their per-run key, including later silent updates.
   // Only silent-only attempts share a branch item; never shorten an oversized
   // branch key into a colliding identity, falling back to the per-run key.
   // The sequence breaks equal completion timestamps by latest observation.
@@ -618,8 +662,11 @@ try {
   }
 }
 if (digestSucceeded && action === 'wake') {
-  if (needsFirstWake) run.firstWakeJobIds = Object.keys(run.jobs);
+  if (needsFirstWake) run.firstWakeJobIds = jobIds;
   if (!jobEvent) run.completionWoke = true;
+}
+if (digestSucceeded && smallJobNotice && run.failingTests[jobKey]?.names.length) {
+  (run.jobDigestTestIds ??= []).push(jobKey);
 }
 memory.runs[key] = run;
 await saveMemory(memory);
