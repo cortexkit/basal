@@ -897,6 +897,9 @@ fn an_undecided_run_settles_its_other_unknown_call_and_withdraws_its_card() {
     let run = rig.admit("two").unwrap();
     rig.pass();
     *rig.fake.post_barrier.lock().unwrap() = None;
+    // The second reply can land after the activation has ended.
+    rig.m().rt.quiesce();
+    rig.pass();
     assert_eq!(rig.fake.all_decision_cards().len(), 2);
     let first = rig.settle(&run, None);
     let second = decisions::reconcile_key(FLOW, &run, 1);
