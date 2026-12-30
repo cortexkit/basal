@@ -1447,7 +1447,7 @@ impl Dispatch {
                 // The store failed or the runtime is stopping, as in the check
                 // above: record nothing and let recovery decide about this
                 // call from its synced Intent.
-                Err(error @ (CoreError::Cut | CoreError::Store(_) | CoreError::Unavailable(_))) => {
+                Err(error) if error.is_storage() || matches!(error, CoreError::Unavailable(_)) => {
                     return Err(error);
                 }
                 Err(error) => {

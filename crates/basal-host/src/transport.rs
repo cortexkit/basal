@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use subc_client_rs::RouteHandle;
 use subc_client_rs::consumer::{
-    CallError, CallOptions, ConnectionState, ConsumerOptions, OutcomeUnknownCause,
+    CallError, CallOptions, ConnectionState, ConsumerOptions, NotSentCause, OutcomeUnknownCause,
     RouteCloseDisposition, RouteEndReason, SubcConsumer,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -431,6 +431,27 @@ fn hook_role() -> std::collections::BTreeMap<String, String> {
 /// body does not, and is never read here.
 fn reloading(body: &subc_protocol::ErrorBody) -> Option<crate::flow_refusal::FlowRefusal> {
     (body.code == subc_protocol::error_codes::MODULE_RELOADING).then(|| module_reloading(body))
+}
+
+fn daemon_refused_reload(error: &CallError) -> bool {
+    error.never_forwarded() == Some(true)
+        && matches!(
+            error.not_sent_cause(),
+            Some(NotSentCause::DaemonRefusedBeforeForward { code })
+                if code == subc_protocol::error_codes::MODULE_RELOADING
+        )
+}
+
+fn reloading_error(error: &CallError) -> Option<crate::flow_refusal::FlowRefusal> {
+    if let CallError::Module(body) = error {
+        return reloading(body);
+    }
+    if daemon_refused_reload(error) {
+        // The client keeps the refusal code, but not the daemon's ErrorBody.
+        use crate::flow_refusal::{FlowRefusal, RefusalReason};
+        return Some(FlowRefusal::new(RefusalReason::ModuleReloading, "", ""));
+    }
+    None
 }
 
 /// The refusal that makes a flow run wait and send the same call again.
@@ -985,6 +1006,28 @@ impl SubcTransport {
         })
     }
 
+    fn evict_retry_route(
+        &self,
+        consumer: &SubcConsumer,
+        handle: RouteHandle,
+        close_before_retry: bool,
+        budget: Duration,
+    ) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .closed(handle, false);
+        if close_before_retry {
+            // Evict the client's cached route as well, so opening waits for the
+            // replacement module instead of resending on the draining route.
+            // Default options do not wait for outstanding work to drain.
+            let _ = self.handle.block_on(async {
+                tokio::time::timeout(budget, consumer.close_handle(&handle, Default::default()))
+                    .await
+            });
+        }
+    }
+
     fn call_for_flow(
         &self,
         flow: &str,
@@ -999,18 +1042,15 @@ impl SubcTransport {
             .map_err(|e| contextual(e, module, action))?
         {
             Some(handle) => {
-                let result = self.handle.block_on(
-                    self.consumer()
-                        .map_err(|e| contextual(e, module, action))?
-                        .request(
-                            &handle,
-                            bytes,
-                            CallOptions {
-                                timeout: self.timeout,
-                                ..Default::default()
-                            },
-                        ),
-                );
+                let consumer = self.consumer().map_err(|e| contextual(e, module, action))?;
+                let result = self.handle.block_on(consumer.request(
+                    &handle,
+                    bytes,
+                    CallOptions {
+                        timeout: self.timeout,
+                        ..Default::default()
+                    },
+                ));
                 if result
                     .as_ref()
                     .is_err_and(|e| target_route_ended(flow, e.outcome_cause()))
@@ -1031,15 +1071,15 @@ impl SubcTransport {
                         .unwrap_or_else(|p| p.into_inner())
                         .closed(handle, false);
                 }
-                if let Err(CallError::Module(body)) = &result
-                    && let Some(refusal) = reloading(body)
+                if let Err(error) = &result
+                    && let Some(refusal) = reloading_error(error)
                 {
-                    // The daemon is about to close this route. Reopen it for
-                    // the next attempt instead of asking on it again.
-                    self.routes
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .closed(handle, false);
+                    self.evict_retry_route(
+                        consumer,
+                        handle,
+                        daemon_refused_reload(error),
+                        self.timeout,
+                    );
                     return Err(contextual(WireError::Typed(refusal), module, action));
                 }
                 let mapped = result.map_err(map_error);
@@ -1830,11 +1870,13 @@ impl Transport for SubcTransport {
                     ),
                 )
             },
-            |handle| {
-                self.routes
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .closed(handle, false);
+            |handle, close_before_retry| {
+                self.evict_retry_route(
+                    consumer,
+                    handle,
+                    close_before_retry,
+                    deadline.saturating_duration_since(Instant::now()),
+                );
             },
             |error| run_reply_error(module, error),
             |error| {
@@ -1962,14 +2004,16 @@ impl Transport for SubcTransport {
             // earlier connection, or the module is stopping for a restart.
             let not_sent = match &reply {
                 Err(CallError::StaleRouteHandle(_)) => true,
-                Err(CallError::Module(body)) => reloading(body).is_some(),
-                _ => false,
+                Err(error) => reloading_error(error).is_some(),
+                Ok(_) => false,
             };
             if not_sent {
-                self.routes
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .closed(handle, false);
+                self.evict_retry_route(
+                    consumer,
+                    handle,
+                    !reopened && reply.as_ref().is_err_and(daemon_refused_reload),
+                    deadline.saturating_duration_since(Instant::now()),
+                );
                 if !reopened {
                     reopened = true;
                     continue;
@@ -2420,7 +2464,7 @@ fn routed_bind_error(error: WireError) -> WireError {
 ///   route or to a connection that has since been restored. `evict` drops it
 ///   so the next open binds a fresh route;
 /// - the daemon refused the request because the module is stopping for a
-///   restart; see [`reloading`]. The next open waits for the module.
+///   restart; see [`reloading_error`]. The next open waits for the module.
 ///
 /// Every other failure, including a `scope_changed` error frame the provider
 /// sent after receiving the request, is returned without a resend: that
@@ -2432,7 +2476,7 @@ fn routed_bind_error(error: WireError) -> WireError {
 fn send_run_request<H: Copy>(
     mut open: impl FnMut() -> Result<H, WireError>,
     mut send: impl FnMut(H) -> Result<Vec<u8>, CallError>,
-    mut evict: impl FnMut(H),
+    mut evict: impl FnMut(H, bool),
     map_error: impl Fn(CallError) -> WireError,
     map_open_error: impl Fn(WireError) -> WireError,
 ) -> Result<Vec<u8>, WireError> {
@@ -2452,16 +2496,15 @@ fn send_run_request<H: Copy>(
             }
             Err(error) => return Err(map_open_error(error)),
         };
-        let error = match send(handle) {
+        let (error, marked_reload) = match send(handle) {
             Ok(bytes) => return Ok(bytes),
-            Err(error @ CallError::StaleRouteHandle(_)) => map_error(error),
-            Err(CallError::Module(body)) => match reloading(&body) {
-                Some(refusal) => WireError::Typed(refusal),
-                None => return Err(map_error(CallError::Module(body))),
+            Err(error @ CallError::StaleRouteHandle(_)) => (map_error(error), false),
+            Err(error) => match reloading_error(&error) {
+                Some(refusal) => (WireError::Typed(refusal), daemon_refused_reload(&error)),
+                None => return Err(map_error(error)),
             },
-            Err(error) => return Err(map_error(error)),
         };
-        evict(handle);
+        evict(handle, marked_reload && !reopened);
         if reopened {
             return Err(error);
         }
@@ -3855,7 +3898,7 @@ pub(crate) mod tests {
                 sent += 1;
                 sends.pop().expect("no more sends expected")
             },
-            |_| {},
+            |_, _| {},
             run_scope_error,
             |error| error,
         );
@@ -3878,7 +3921,7 @@ pub(crate) mod tests {
                 })
             },
             |_| panic!("a refused bind must not send"),
-            |_| {},
+            |_, _| {},
             run_scope_error,
             routed_bind_error,
         );
@@ -4008,6 +4051,59 @@ pub(crate) mod tests {
             assert_eq!(opens.lock().unwrap().len(), 1);
             transport.configure_flow("codemode:run", None);
         });
+    }
+
+    #[test]
+    fn run_tool_retries_daemon_marked_reload_on_a_fresh_route() {
+        let mut refused_channel = None;
+        let mut closed = false;
+        with_scripted_daemon(
+            None,
+            Duration::from_secs(5),
+            |_, _| {},
+            move |frame, body| {
+                if frame.header.ty == FrameType::Goodbye
+                    && Some(frame.header.channel) == refused_channel
+                {
+                    closed = true;
+                }
+                if body["name"] != "echo" {
+                    return None;
+                }
+                if let Some(channel) = refused_channel {
+                    assert!(closed, "the draining route must close before retrying");
+                    assert_ne!(frame.header.channel, channel);
+                    return None;
+                }
+                refused_channel = Some(frame.header.channel);
+                let mut reply = reply_frame(
+                    frame,
+                    FrameType::Error,
+                    serde_json::to_vec(&subc_protocol::ErrorBody::new(
+                        subc_protocol::error_codes::MODULE_RELOADING,
+                        "mock is restarting",
+                    ))
+                    .unwrap(),
+                );
+                reply.header.flags = reply.header.flags.with_daemon_origin();
+                Some(vec![reply])
+            },
+            |transport, opens, calls, _| {
+                let options = run_scope(&transport);
+                let result = transport.tool_for_run(
+                    "codemode:run",
+                    "mock",
+                    "echo",
+                    json!({"value": 7}),
+                    "run:call:1",
+                    &options,
+                );
+                assert_eq!(result.unwrap(), json!({"value": 7}));
+                assert_eq!(opens.lock().unwrap().len(), 2);
+                assert_eq!(requests_named(&calls, "echo"), 2);
+                transport.configure_flow("codemode:run", None);
+            },
+        );
     }
 
     /// A cached route that died (closed here; a dropped connection leaves its

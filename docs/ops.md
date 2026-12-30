@@ -324,8 +324,9 @@ never-approved version older than the approved version cannot raise a card.
 `note` is present when the operator removed this flow before and its card is
 waiting: "The operator removed this automation before, so it runs again only if
 they approve this card. Don't install it under another id." The `flow` tool's
-text repeats it. The card itself then carries the fact `Removed before` after the
-version; see the [wire sample](../test-vectors/basal-flow-install-cards-v1.11/).
+text repeats it. The card itself then says so in the first of its top-level
+`warnings`, which the apps show openly below the question; see the
+[wire sample](../test-vectors/basal-flow-install-cards-v1.17/).
 A card filed before the removal stays as it was sent.
 
 Installing a version that was already approved before the removal, by a card or
@@ -439,7 +440,7 @@ forms:
   [Moving an agent's flows](#moving-an-agents-flows-agent-datav1)), so no route
   gives it a scope. The id is the flow's stored owner.
 
-A card for a version that came with a move also has the fact `Came with a move`.
+A card for a version that came with a move says so in the first of its `warnings`.
 
 Use `agent_id` only to place the card, for example in that agent's chat, and to
 show the agent's name and picture. It decides nothing: approval binds to the
@@ -468,8 +469,9 @@ module marks as `mutate`, because the settings are meant for a flow that only
 reports; the card says so under "Why you're asked". So does a flow that the operator removed with `flow.uninstall`,
 whatever the settings say, until its card is approved.
 
-When the setting for the flow's audience is "Don't ask", the card also has a
-"Why you're asked" fact for each check that failed:
+When the setting for the flow's audience is "Don't ask", the first of the card's
+`warnings` starts with "Why you're asked:" and names each check that failed, as
+far as 300 bytes hold them:
 
 - `It reaches <host>, which isn't on your list of allowed websites.` names the
   first such website. The card's permissions list all of them.
@@ -2169,11 +2171,13 @@ Runtime maintenance reclaims eligible sealed run-log segments on its first pass 
 
 ### Backup and restore
 
+**If Automations cannot open its database,** it stays registered with health `failing`. Management calls, watches, and tool calls (including withdrawals) refuse with `store_damaged` for database damage and `store_unavailable` otherwise. Do not retry `store_damaged` until the database has been replaced. `agent-data/v1` keeps its own `unavailable` refusal. The refusal message matches the health summary. Temporary failures retry without a restart; damage or a database from a newer release waits until the database or its WAL changes. Basal does not repair or discard damaged files. Run `ck doctor` for diagnosis, then stop Basal, keep the damaged files, and restore a known-good SQLite backup before starting it again.
+
 **Do not back up or restore `run-log/`.** Restoring that directory by any tool is
 unsupported. Exclude it from OS-level backups and the ENGRAM backup catalog.
 Back up the SQLite store using its supported backup procedure instead. A SQLite
 restore can leave the log missing, foreign, older or newer than the store. Basal
-then reinitializes the log once and marks previously live runs `history_lost`.
+then reinitializes the log once and ends the runs that were live (see below).
 It sees that the log is newer by a file the store doesn't know, or by a run whose
 number the store has yet to give out.
 It also sends every approval and decision card that is open in the restored store
@@ -2207,26 +2211,23 @@ second write, which can also overwrite a change made in between. Before you star
 basal on a restored store, consider what each automation has done since the
 backup.
 
-### Resolving history_lost
+### Runs that lost their log
 
-A `history_lost` run is non-terminal and continues to hold its flow's slot. It
-appears in `diagnostics.findings`; it is not automatically resent. Inspect the
-run, the restore event and downstream effects before choosing a resolution.
-The operator operation is:
+After `ck upgrade --undo` or a restore, the store can name a run whose log is
+gone. Nobody can tell how far such a run got, so it can't go on, and while it
+was live no other run of its flow could start. Every start therefore ends these
+runs before it admits anything: `cancelled` with `error_kind: "history_lost"`.
+Nothing is sent again. The next trigger starts a new run as usual.
 
-```json
-{"op":"flow.reconcile","run_id":"<full run id>","resolution":"cancel"}
-```
+If the run came only once, for example a reminder, no later run makes up for it.
+Its owner then gets a `failing` notice with that `error_kind`. The history row
+has no call detail, and accounting that was only in the log can under-count once.
+Calls to Broca that were saved in the store stay as obligations, so a late answer
+isn't lost.
 
-Use `resolution: "retrigger"` instead only when a new execution is wanted.
-`cancel` records a cancelled history row with unavailable call detail, preserves
-late Broca completions as obligations and releases the slot. `retrigger` first
-cancels, then admits a new run under the normal gate with a fresh run ID and
-idempotency keys. Neither choice reconstructs lost call detail or automatically
-resends an unknown unkeyed write. Reconcile any such external effect manually
-before retriggering. Accounting lost with the log can under-count once; the
-history row records that limitation. This operation applies only to
-`history_lost`, not ordinary unknown-write decision cards.
+If a damaged row keeps a run from being ended, the start goes on, logs an error
+and `diagnostics.findings` reports `history_lost`. `flow.reconcile` with the run
+id and `resolution: "cancel"` or `"retrigger"` tries again.
 
 ### Cutover hold point
 

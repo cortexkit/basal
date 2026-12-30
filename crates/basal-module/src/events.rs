@@ -945,10 +945,7 @@ struct OutboxError {
 impl From<basal_core::CoreError> for OutboxError {
     fn from(error: basal_core::CoreError) -> Self {
         Self {
-            retry_unavailable: matches!(
-                error,
-                basal_core::CoreError::Store(_) | basal_core::CoreError::Cut
-            ),
+            retry_unavailable: error.is_storage(),
             message: error.to_string(),
         }
     }

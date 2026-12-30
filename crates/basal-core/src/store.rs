@@ -144,7 +144,7 @@ pub struct Store {
 }
 
 fn backend(e: StoreError) -> CoreError {
-    CoreError::Store(e.to_string())
+    e.into()
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -161,6 +161,20 @@ impl Store {
     /// schema.
     pub fn open(path: impl AsRef<Path>, durability: Durability) -> Result<Self> {
         Self::open_with_bootstrap_hook(path.as_ref(), STORE_OWNER_NAMESPACE, durability, || Ok(()))
+    }
+
+    /// Run a read-only check after excluding other Basal writers, but before
+    /// opening a writable SQLite connection that can checkpoint the database.
+    pub fn open_checked(
+        path: &Path,
+        durability: Durability,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
+        crate::sqlite::initialize()?;
+        let lease = cortexkit_store::acquire_store_lease(&descriptor(path, STORE_OWNER_NAMESPACE))?;
+        check()?;
+        let inner = lease.open_live(Default::default())?;
+        Self::open_inner(inner, STORE_OWNER_NAMESPACE, durability, || Ok(()))
     }
 
     /// Opens the store of a dry run, which nothing reads after it. Nothing in it
@@ -185,6 +199,15 @@ impl Store {
     ) -> Result<Self> {
         crate::sqlite::initialize()?;
         let inner = open_sqlite(&descriptor(path, storage_namespace)).map_err(backend)?;
+        Self::open_inner(inner, storage_namespace, durability, after_bootstrap)
+    }
+
+    fn open_inner(
+        inner: SqliteStore,
+        storage_namespace: &str,
+        durability: Durability,
+        after_bootstrap: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         let overview_changes =
             std::sync::Arc::new(crate::overview_changes::OverviewChanges::default());
         inner
@@ -229,6 +252,12 @@ impl Store {
             #[cfg(any(test, feature = "test-support"))]
             burst_fence_wait_ns: std::sync::atomic::AtomicU64::new(0),
         };
+        // Check the live schema-version record before migrating. The read-only
+        // check before opening the writer cannot see committed WAL frames.
+        let compatibility = store.read(|c| CHAIN.check(c, NAMESPACE).map_err(backend))?;
+        if !compatibility.can_serve() {
+            return Err(CoreError::newer_store(compatibility));
+        }
         let has_meta = store.read(|c| Ok(has_table(c, "meta")?))?;
         if has_meta {
             // A store killed after bootstrap but before its identity was saved
@@ -278,10 +307,7 @@ impl Store {
             .migrate_marked(NAMESPACE, CHAIN)
             .map_err(backend)?;
         if !outcome.can_serve() {
-            return Err(CoreError::Store(format!(
-                "the store's schema is at version {} but this build knows only up to {}",
-                outcome.migrated.recorded, outcome.migrated.chain_max
-            )));
+            return Err(CoreError::newer_store(outcome));
         }
         store.store_id = store.write(|tx| {
             tx.execute_batch(crate::schema::CODEMODE_CATALOGS)?;

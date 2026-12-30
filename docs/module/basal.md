@@ -153,7 +153,7 @@ If nobody decides within a day, this run ends, its Fonso gets a message, and the
 
 **You restored this computer from a backup.** Automations may then repeat what they did after the backup was made, for example send a message or change a file once more.
 
-**`ck doctor` says that the record of unfinished runs is damaged.** Automations then doesn't start, because that record is the only proof of what an interrupted automation had already changed. `ck doctor` names the folder. In a terminal:
+**`ck doctor` says that the record of unfinished runs is damaged.** Automations stays on, but doesn't run automations, because that record is the only proof of what an interrupted automation had already changed. `ck doctor` names the folder. In a terminal:
 
 1. Run `ck module stop basal`.
 2. Move the folder `run-log` to another place, and keep it.
@@ -161,20 +161,25 @@ If nobody decides within a day, this run ends, its Fonso gets a message, and the
 
 An automation that was in the middle of a run doesn't run again by itself. Check what it had already changed. Then uninstall it under **Automations** and ask the Fonso to set it up again. Approve it, or press **Resume** if it comes back paused. If it has no **Uninstall**, turn it off where you turned it on, and on again.
 
-**`ck doctor` says that Automations' database is damaged.** This version can't repair it. Automations can start again with an empty one. In a terminal:
+**`ck doctor` says that Automations' database is damaged.** Automations stays on but doesn't run automations. It does not repair or delete the damaged database. To get going again:
 
 1. Run `ck module stop basal`.
 2. Move the folder `~/.local/share/cortexkit/basal` (on Windows `%LOCALAPPDATA%\cortexkit\basal`) to another place, and keep it.
-3. Run `ck module start basal`.
+3. If you have a known-good database backup, restore it using the backup's restore procedure. Don't restore the `run-log` folder.
+4. Run `ck module start basal`.
 
-All automations, reminders and their history are gone then. Tell your Fonsos to set up again what they still need. One that you turned on with a persona or from the Catalog comes back by itself; if it doesn't, turn it off where you turned it on, and on again.
+Without a backup, Automations starts empty. Tell your Fonsos to set up again what they still need. An automation you turned on with a persona or from the Catalog comes back by itself; if it doesn't, turn it off where you turned it on, and on again.
 
 **Automations itself has a problem.** `ck doctor` and the list of modules in the Alfonso app show one of these lines:
 
 | What it says | What it means |
 | --- | --- |
 | Starting up: opening its store | It has just started. This passes by itself. |
-| Could not open its store; restarting | It can't read its database, and it starts again to retry. If this stays, run `ck doctor`. |
+| The database of Automations is damaged | Automations waits for you to restore a good database. Run `ck doctor`. |
+| The database of Automations comes from a newer version | Update CortexKit so it can read the database. |
+| The disk is full | Free some space. Automations tries again by itself. |
+| Another copy of Automations has its database open | Wait for that copy to stop. This one tries again by itself. |
+| Automations can't open its database | Automations tries again every 30 seconds. If this stays, run `ck doctor`. |
 | Shutting down | It's stopping. |
 | Store error; restarting to recover | It couldn't read or write its database, and it starts again. Check that the disk isn't full. |
 | Cannot start automation workers, so automations may not run | The part that runs the scripts doesn't start. Run `ck doctor`. |

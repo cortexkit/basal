@@ -331,11 +331,9 @@ fn a_card_names_an_unlisted_website_only_if_the_settings_could_have_waived_it() 
     assert_eq!(install("allowed", &manifest), [UNLISTED, WRITES]);
     // The card keeps its permission rows, and its manifest is the exact text.
     let sent = fake.install_requests().pop().unwrap();
-    assert!(
-        sent["facts"]
-            .as_array()
-            .unwrap()
-            .contains(&json!({"label":"Why you're asked","value":UNLISTED}))
+    assert_eq!(
+        sent["warnings"][0],
+        format!("Why you're asked: {UNLISTED} {WRITES}")
     );
     let permissions = sent["capabilities"].to_string();
     for host in ["listed", "new", "other"] {
@@ -1234,12 +1232,9 @@ fn an_operator_removed_flow_comes_back_only_by_card_whatever_the_policy() {
         assert!(!flow().enabled);
         let requests = fake.install_requests();
         assert_eq!(requests.len(), 1);
-        assert!(
-            requests[0]["facts"]
-                .as_array()
-                .unwrap()
-                .contains(&json!({"label":"Removed before",
-                "value":"You removed this automation. Approving it lets it run again."}))
+        assert_eq!(
+            requests[0]["warnings"][0],
+            "You removed this automation. Approving it lets it run again."
         );
 
         fake.settle_install(FLOW, 2, Some("approve"));
@@ -1313,11 +1308,10 @@ fn a_version_pending_when_its_flow_is_removed_cannot_be_approved_by_policy() {
     );
     let sent = fake.install_requests().pop().unwrap();
     assert!(
-        sent["facts"]
-            .as_array()
+        sent["warnings"][0]
+            .as_str()
             .unwrap()
-            .iter()
-            .any(|fact| fact["label"] == "Removed before")
+            .starts_with("You removed this automation.")
     );
 }
 

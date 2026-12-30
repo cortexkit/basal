@@ -28,6 +28,10 @@ use crate::health_summary::{Unhealthy, health_summary};
 use crate::module::{Hosts, Module, ModuleConfig};
 use crate::pool::{ProcessSpawner, Spawn};
 
+#[path = "store_failure.rs"]
+pub(crate) mod store_failure;
+use store_failure::{StartupFailure, StoreStamp};
+
 /// Builds the module's configuration once the store path is known.
 pub type Configure = Box<dyn Fn(PathBuf) -> ModuleConfig + Send + Sync>;
 /// Builds the hosts the module runs with.
@@ -47,7 +51,7 @@ pub type OnStoreFailure = Box<dyn Fn(String) + Send + Sync>;
 enum Phase {
     Starting,
     Ready(Arc<Module>),
-    Failed(String),
+    Failed(StartupFailure),
     Stopped,
 }
 
@@ -202,6 +206,8 @@ pub struct BasalHandler {
     display: Arc<crate::display::Publisher>,
     on_store_failure: Arc<OnStoreFailure>,
     startup: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    open_retry: Duration,
+    failed_retry: Duration,
     shutdown: Arc<tokio::sync::Mutex<()>>,
     drain_limit: Duration,
     /// Production always drains when its one connection ends. Only a test
@@ -260,6 +266,8 @@ impl BasalHandler {
             display: Arc::default(),
             on_store_failure: Arc::new(Box::new(crate::fatal::exit_after_store_failure)),
             startup: Arc::new(Mutex::new(None)),
+            open_retry: OPEN_RETRY,
+            failed_retry: Duration::from_secs(30),
             shutdown: Arc::new(tokio::sync::Mutex::new(())),
             drain_limit: DRAIN_LIMIT,
             drain_on_connection_end: true,
@@ -269,6 +277,13 @@ impl BasalHandler {
 
     pub fn with_install_settings_file(mut self, path: String) -> Self {
         self.install_settings_file = Some(path);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_startup_retry_intervals(mut self, quick: Duration, failed: Duration) -> Self {
+        self.open_retry = quick;
+        self.failed_retry = failed;
         self
     }
 
@@ -313,6 +328,9 @@ impl BasalHandler {
             _ => None,
         };
         let startup = lock(&self.startup).take();
+        if let Some(startup) = &startup {
+            startup.thread().unpark();
+        }
         let transport = self.event_transport.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(module) = module.as_ref() {
@@ -403,6 +421,12 @@ impl BasalHandler {
         };
         let module = match &*lock(&self.phase) {
             Phase::Ready(m) => m.clone(),
+            Phase::Failed(failure) => {
+                return agent_data_error(ErrorBody::new(
+                    RefusalCode::Unavailable,
+                    failure.sentence(),
+                ));
+            }
             _ => {
                 return agent_data_error(ErrorBody::new(
                     RefusalCode::Unavailable,
@@ -476,6 +500,12 @@ impl BasalHandler {
         );
         let module = match &*lock(&self.phase) {
             Phase::Ready(module) => module.clone(),
+            Phase::Failed(failure) => {
+                return tool_error(subc_protocol::ErrorBody::new(
+                    failure.refusal_code(),
+                    failure.sentence(),
+                ));
+            }
             _ => {
                 return tool_error(subc_protocol::ErrorBody::new(
                     "module_warming",
@@ -721,18 +751,49 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
         event_transport,
         install_settings,
         on_store_failure,
+        open_retry,
+        failed_retry,
         ..
     } = handler.clone();
     *startup = Some(std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + OPEN_RETRY;
-        let started = loop {
+        let deadline = Instant::now() + open_retry;
+        let mut quick = true;
+        let mut first_attempt = true;
+        let mut wait_for_change: Option<(PathBuf, Option<StoreStamp>)> = None;
+        let mut module = loop {
             if matches!(*lock(&phase), Phase::Stopped) {
                 return;
             }
+            if let Some((path, previous)) = &wait_for_change {
+                match StoreStamp::read(path) {
+                    Ok(current) if previous.as_ref() != Some(&current) => (),
+                    _ => {
+                        wait_for_retry(&phase, failed_retry);
+                        continue;
+                    }
+                }
+            }
+            let config = configure(path.clone());
+            let store_path = config.store_path.clone();
+            if first_attempt {
+                first_attempt = false;
+                if let Err(error) = store_failure::cleanup_leftovers(&store_path) {
+                    tracing::warn!(target: "store", %error, "could not clean up an old database inspection copy");
+                }
+            }
+            let stamp = StoreStamp::read(&store_path);
             // Every attempt owns fresh adapters. Retaining a failed attempt's
             // bound Broca store would hold the old write lease across retries.
             let attempt = (|| {
-                let config = configure(path.clone());
+                let stamp = stamp.as_ref().map_err(|error| {
+                    StartupFailure::core(
+                        basal_core::CoreError::from(cortexkit_store::StoreError::Io(
+                            std::io::Error::new(error.kind(), error.to_string()),
+                        )),
+                        &format!("checking the store at {}", store_path.display()),
+                    )
+                })?;
+                store_failure::check_marker(&store_path, stamp)?;
                 let prepared = Module::prepare(&config, startup_hooks())?;
                 let dependencies = hosts();
                 let spawner: Arc<dyn Spawn> = Arc::new(ProcessSpawner::new(&config.pool));
@@ -745,91 +806,115 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                 )
             })();
             match attempt {
-                Ok(module) => break Ok(module),
-                Err(e) if std::time::Instant::now() < deadline => {
-                    tracing::warn!(target: "store", "starting: {e}; retrying");
-                    std::thread::sleep(Duration::from_millis(250));
+                Ok(module) => break module,
+                Err(e) if quick && e.quick_retry() && Instant::now() < deadline => {
+                    tracing::warn!(target: "store", detail = %e.detail, "starting; retrying the store");
+                    wait_for_retry(&phase, Duration::from_millis(250));
                 }
-                Err(e) => break Err(e),
+                Err(e) => {
+                    quick = false;
+                    if e.is_damaged()
+                        && let Err(error) = store_failure::mark_damage(&store_path)
+                    {
+                        tracing::warn!(target: "store", %error, "could not record damage found during startup");
+                    }
+                    wait_for_change = if e.wait_for_file_change() {
+                        let seen = if e.untouched() {
+                            stamp.ok()
+                        } else {
+                            StoreStamp::read(&store_path).ok()
+                        };
+                        Some((store_path, seen))
+                    } else {
+                        None
+                    };
+                    {
+                        let mut phase = lock(&phase);
+                        if matches!(*phase, Phase::Stopped) {
+                            return;
+                        }
+                        tracing::error!(target: "store", detail = %e.detail, "basal could not start");
+                        *phase = Phase::Failed(e);
+                    }
+                    wait_for_retry(&phase, failed_retry);
+                }
             }
         };
-        match started {
-            Ok(mut module) => {
-                let mut phase = lock(&phase);
-                if matches!(*phase, Phase::Stopped) {
-                    drop(phase);
-                    drop(module);
-                    return;
-                }
-                // A vault grant on an install card must be held on this
-                // computer; the filer checks it against the daemon's ID.
-                if let Some(machine_id) = machine_id.as_deref().filter(|id| !id.is_empty()) {
-                    module.consent.set_machine_id(machine_id);
-                }
-                ready();
-                if let Some(transport) = event_transport.as_ref() {
-                    let catalog = crate::catalog_consumer::Worker::start(
-                        module.rt.clone(),
+        {
+            let mut phase = lock(&phase);
+            if matches!(*phase, Phase::Stopped) {
+                drop(phase);
+                drop(module);
+                return;
+            }
+            // A vault grant on an install card must be held on this
+            // computer; the filer checks it against the daemon's ID.
+            if let Some(machine_id) = machine_id.as_deref().filter(|id| !id.is_empty()) {
+                module.consent.set_machine_id(machine_id);
+            }
+            ready();
+            if let Some(transport) = event_transport.as_ref() {
+                let catalog = crate::catalog_consumer::Worker::start(
+                    module.rt.clone(),
+                    module.flow_transport.clone(),
+                    module.catalog_findings.clone(),
+                    module.catalog_filer_sender(),
+                    &module.fatal,
+                );
+                let mut wakes = crate::events::ReaderWakes {
+                    consent: Some(module.consent.clone()),
+                    catalog: Some(catalog.wake()),
+                    mail: None,
+                };
+                let mail = start_assigned_mail(
+                    &module.rt,
+                    &module.flow_transport,
+                    machine_id.as_deref(),
+                    &module.fatal,
+                    &mut wakes,
+                );
+                *lock(&module.event_reader) = Some(crate::events::Reader::start_with_wakes(
+                    module.rt.clone(),
+                    transport.clone(),
+                    Some(module.codemode.supervisor()),
+                    wakes,
+                ));
+                *lock(&module.mail_worker) = mail;
+                *lock(&module.catalog_worker) = Some(catalog);
+                if let Some(machine_id) = machine_id.filter(|id| !id.is_empty()) {
+                    match module.rt.start_catalog_use(
                         module.flow_transport.clone(),
-                        module.catalog_findings.clone(),
-                        module.catalog_filer_sender(),
-                        &module.fatal,
-                    );
-                    let mut wakes = crate::events::ReaderWakes {
-                        consent: Some(module.consent.clone()),
-                        catalog: Some(catalog.wake()),
-                        mail: None,
-                    };
-                    let mail = start_assigned_mail(
-                        &module.rt,
-                        &module.flow_transport,
-                        machine_id.as_deref(),
-                        &module.fatal,
-                        &mut wakes,
-                    );
-                    *lock(&module.event_reader) = Some(crate::events::Reader::start_with_wakes(
-                        module.rt.clone(),
-                        transport.clone(),
-                        Some(module.codemode.supervisor()),
-                        wakes,
-                    ));
-                    *lock(&module.mail_worker) = mail;
-                    *lock(&module.catalog_worker) = Some(catalog);
-                    if let Some(machine_id) = machine_id.filter(|id| !id.is_empty()) {
-                        match module.rt.start_catalog_use(
-                            module.flow_transport.clone(),
-                            machine_id,
-                            module.fatal.on_panic(),
-                        ) {
-                            Ok(worker) => *lock(&module.catalog_use_worker) = Some(worker),
-                            Err(error) => {
-                                tracing::error!(target: "catalog_use", %error, "starting use-index delivery")
-                            }
+                        machine_id,
+                        module.fatal.on_panic(),
+                    ) {
+                        Ok(worker) => *lock(&module.catalog_use_worker) = Some(worker),
+                        Err(error) => {
+                            tracing::error!(target: "catalog_use", %error, "starting use-index delivery")
                         }
-                    } else {
-                        tracing::warn!(target: "catalog_use", "use-index delivery needs the daemon's machine ID");
                     }
+                } else {
+                    tracing::warn!(target: "catalog_use", "use-index delivery needs the daemon's machine ID");
                 }
-                module.use_install_settings(install_settings);
-                let module = Arc::new(module);
-                module.fatal.when_raised(move |why| on_store_failure(why));
-                module.engine.spawn_loop();
-                tracing::info!(target: "engine", "basal is serving");
-                *phase = Phase::Ready(module);
             }
-            Err(e) => {
-                let mut phase = lock(&phase);
-                if matches!(*phase, Phase::Stopped) {
-                    return;
-                }
-                tracing::error!(target: "store", "basal could not start: {e}");
-                *phase = Phase::Failed(e);
-                // Supervision restarts the process; serving on without a
-                // store would only answer every op with an error.
-                std::process::exit(crate::fatal::EXIT_STORE_FAILURE);
-            }
+            module.use_install_settings(install_settings);
+            let module = Arc::new(module);
+            module.fatal.when_raised(move |why| on_store_failure(why));
+            module.engine.spawn_loop();
+            tracing::info!(target: "engine", "basal is serving");
+            *phase = Phase::Ready(module);
         }
     }));
+}
+
+fn wait_for_retry(phase: &Mutex<Phase>, interval: Duration) {
+    let deadline = Instant::now() + interval;
+    while !matches!(*lock(phase), Phase::Stopped) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::park_timeout(remaining);
+    }
 }
 
 #[derive(Deserialize)]
@@ -942,8 +1027,8 @@ impl ModuleHandler for BasalHandler {
             }
             Phase::Failed(e) => {
                 return HandlerOutcome::Error {
-                    code: "storage_unavailable".into(),
-                    message: e.clone(),
+                    code: e.refusal_code().into(),
+                    message: e.sentence(),
                 };
             }
             Phase::Stopped => {
@@ -1081,7 +1166,6 @@ impl ModuleHandler for BasalHandler {
             Ok(path) => start(path, ack.machine_id.clone(), self),
             Err(e) => {
                 tracing::error!(target: "store", "{e}");
-                *lock(&self.phase) = Phase::Failed(e);
                 // A descriptor that cannot name a store cannot become healthy
                 // by serving more requests. Let supervision retry startup.
                 std::process::exit(crate::fatal::EXIT_STORE_FAILURE);
@@ -1109,7 +1193,7 @@ impl BasalHandler {
                 Unhealthy::Starting,
             ),
             Phase::Failed(e) => {
-                HealthSnapshot::not_ready(HealthStatus::Failing, e.clone(), Unhealthy::StartFailed)
+                HealthSnapshot::not_ready(HealthStatus::Failing, e.detail.clone(), e.reason())
             }
             Phase::Stopped => HealthSnapshot::not_ready(
                 HealthStatus::Failing,
@@ -1540,10 +1624,12 @@ mod reader_health_tests {
                 json!({"code": "starting", "group": "wait"}),
             ),
             (
-                Phase::Failed("could not load the store".repeat(200)),
+                Phase::Failed(StartupFailure::other(
+                    "could not load the store".repeat(200),
+                )),
                 HealthStatus::Failing,
                 "could not load the store".repeat(200),
-                "Could not open its store; restarting",
+                "Automations can't open its database, so automations don't run. It tries again every 30 seconds. Run `ck doctor`",
                 json!({"code": "start_failed", "group": "defect"}),
             ),
             (

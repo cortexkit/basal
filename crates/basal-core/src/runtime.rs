@@ -173,6 +173,8 @@ pub enum ActivationEnd {
         kind: String,
         detail: String,
     },
+    /// An activation could not be completed because SQLite reported damage.
+    StoreDamaged(CoreError),
     Suspended {
         awaited: Vec<u64>,
     },
@@ -228,6 +230,7 @@ impl std::fmt::Display for ActivationEnd {
         match self {
             Self::Succeeded { .. } => f.write_str("succeeded"),
             Self::Failed { kind, detail } => write!(f, "failed ({kind}): {detail}"),
+            Self::StoreDamaged(error) => write!(f, "failed (store): {error}"),
             Self::Suspended { awaited } => write!(f, "waiting for calls {}", calls(awaited)),
             Self::Requeued => f.write_str("queued again"),
             Self::NeedsReconcile { positions } => {
@@ -561,6 +564,11 @@ impl Runtime {
                 "removed runs are still closing during startup".into(),
             ));
         }
+        rt.shared
+            .staged_hosts
+            .as_ref()
+            .expect("staged runtime")
+            .end_lost_runs()?;
         rt.lift_replaced_after_update()?;
         crate::packages::catalog_copies::reconcile_schedules_at_startup(&rt)?;
         rt.follow_zone_data()?;
@@ -1283,7 +1291,7 @@ impl Runtime {
                         self.wake_flow(flow);
                     }
                     Ok(false) => {}
-                    Err(error @ (CoreError::Store(_) | CoreError::Cut)) => return Err(error),
+                    Err(error) if error.is_storage() => return Err(error),
                     // Another closer took the run between the check and now.
                     Err(CoreError::Unavailable(_)) if self.close_in_progress(id) => {}
                     Err(error) => self.record_deadline_close_failure(id, now, &error)?,
@@ -1310,7 +1318,7 @@ impl Runtime {
         let failure = match error {
             // Another closer has the run and reports its own result.
             CoreError::OwnerLost { .. } | CoreError::Unavailable(_) => None,
-            CoreError::Store(_) | CoreError::Cut => Some(error),
+            _ if error.is_storage() => Some(error),
             error => self
                 .record_deadline_close_failure(id, self.config.clock.now_ms(), &error)
                 .err(),
