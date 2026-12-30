@@ -103,10 +103,10 @@ fn departure_uses_the_fresh_holder_and_epoch_without_stopping_or_touching_copies
     away_row(&mut conn, 3, None, 100);
     let first = hold(&conn, AGENT).unwrap().unwrap();
     assert!(matches!(&first, Hold::Moved { cut_id, .. } if cut_id == "residence:3"));
-    assert_eq!(named_holder(&first), None);
+    assert_eq!(holder_box(&first), None);
     away_row(&mut conn, 3, Some("pine"), 101);
     let named = hold(&conn, AGENT).unwrap().unwrap();
-    assert_eq!(named_holder(&named), Some("pine"));
+    assert_eq!(holder_box(&named), Some("pine"));
     let count = conn.total_changes();
     away_row(&mut conn, 3, None, 102);
     away_row(&mut conn, 3, Some("pine"), 103);
@@ -218,7 +218,7 @@ fn archive_and_imported_rows_respect_move_checkpoints() {
     );
     let held = hold(&conn, AGENT).unwrap().unwrap();
     assert!(is_archived_hold(&held));
-    assert_eq!(named_holder(&held), None);
+    assert_eq!(holder_box(&held), None);
 
     let tx = conn.transaction().unwrap();
     checkpoint(&tx, CUT, "receiver", "imported", 201);

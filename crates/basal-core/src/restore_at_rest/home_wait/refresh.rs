@@ -103,6 +103,7 @@ impl Runtime {
                         if delete.execute(params![wait.key, wait.run, wait.owner()])? == 0 {
                             continue;
                         }
+                        agent_move::residence::changes::owe(wait.owner());
                         cleared += 1;
                         if agent_move::hold(tx, wait.owner())?.is_none() {
                             catalog_copies::settle_local_hold_with_catalog(

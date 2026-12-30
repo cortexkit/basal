@@ -277,7 +277,7 @@ pub struct AgentData {
     catalog_filer: Option<std::sync::mpsc::SyncSender<()>>,
     /// State-changing ops run one at a time, so two repeats of one request
     /// can't both start its work.
-    serial: Mutex<()>,
+    serial: Arc<Mutex<()>>,
     /// The refusals already logged at WARN, oldest first, so a step Entorhinal
     /// retries every few seconds warns once and repeats log at DEBUG.
     warned: Mutex<std::collections::VecDeque<RefusalKey>>,
@@ -294,6 +294,14 @@ const WARNED_KEYS: usize = 64;
 /// the catalog copies its import reply counted as lost.
 const REPORTED_COPIES: &str = "catalog_copy_flows";
 
+pub(crate) fn wake_hold_ended(rt: &Runtime, filer: Option<&std::sync::mpsc::SyncSender<()>>) {
+    rt.recheck_moved_flows_after(None, None);
+    rt.agent_move_changed();
+    if let Some(sender) = filer {
+        let _ = sender.try_send(());
+    }
+}
+
 impl AgentData {
     pub fn new(door: Arc<dyn Door>, transport: Arc<dyn Transport>, dir: PathBuf) -> Self {
         Self {
@@ -301,7 +309,7 @@ impl AgentData {
             transport,
             dir,
             catalog_filer: None,
-            serial: Mutex::new(()),
+            serial: Arc::new(Mutex::new(())),
             warned: Mutex::new(std::collections::VecDeque::new()),
         }
     }
@@ -318,11 +326,15 @@ impl AgentData {
     /// a held agent, and once it has nothing else to send, no timer starts it.
     /// Moved flows that waited before the hold are looked at again, too.
     fn hold_ended(&self, rt: &Runtime) {
-        rt.recheck_moved_flows_after(None, None);
-        rt.agent_move_changed();
-        if let Some(sender) = &self.catalog_filer {
-            let _ = sender.try_send(());
-        }
+        wake_hold_ended(rt, self.catalog_filer.as_ref());
+    }
+
+    pub(crate) fn residence_serial(&self) -> Arc<Mutex<()>> {
+        self.serial.clone()
+    }
+
+    pub(crate) fn residence_filer(&self) -> Option<std::sync::mpsc::SyncSender<()>> {
+        self.catalog_filer.clone()
     }
 
     /// Replaces the door, for tests that stand one in.

@@ -55,7 +55,7 @@ fn finish(held: Store) -> Runtime {
     held
 }
 
-fn released(path: &Path, owners: &[String]) -> Runtime {
+pub(in crate::engine) fn released(path: &Path, owners: &[String]) -> Runtime {
     drop(finish(staged(path, owners)));
     runtime(Store::open_serving(path, Durability::throwaway()).unwrap())
 }
@@ -83,7 +83,7 @@ impl Spawn for NoWorkers {
     }
 }
 
-fn engine(rt: Runtime) -> Engine {
+pub(in crate::engine) fn engine(rt: Runtime) -> Engine {
     let metrics = Arc::new(Metrics::default());
     let pool = Pool::new(
         PoolConfig::new("missing", WorkerLaunch::Plain),

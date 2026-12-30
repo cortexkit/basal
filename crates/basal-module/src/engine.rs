@@ -31,6 +31,11 @@ use basal_host::identity_watch::{self, Next as IdentityNext};
 use basal_host::transport::Transport;
 use basal_host::{Consent, ConsentError, DecisionPath};
 
+#[allow(
+    dead_code,
+    reason = "the residence reader is not switched on in production"
+)]
+mod residence_reader;
 mod restored_homes;
 
 fn final_withdrawal_refusal(code: &str) -> bool {
@@ -341,6 +346,7 @@ struct Inner {
     /// move. It waits for other modules, which this loop must not do.
     moved_flows: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     identity_stop: tokio::sync::watch::Sender<bool>,
+    residence_signal: tokio::sync::watch::Sender<bool>,
     #[cfg(test)]
     activation_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -475,6 +481,7 @@ impl Engine {
                 flow_scope_authority: Mutex::new(None),
                 moved_flows: Mutex::new(None),
                 identity_stop: tokio::sync::watch::channel(false).0,
+                residence_signal: tokio::sync::watch::channel(false).0,
                 #[cfg(test)]
                 activation_exit: Mutex::new(None),
                 #[cfg(test)]
@@ -1049,6 +1056,7 @@ impl Engine {
 
     /// Stops the loop even when no timer or store work is due.
     pub fn stop(&self) {
+        self.inner.residence_signal.send_replace(true);
         if self.inner.scheduler.is_none() {
             return;
         }

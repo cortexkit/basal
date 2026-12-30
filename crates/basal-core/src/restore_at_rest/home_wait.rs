@@ -88,6 +88,7 @@ pub(crate) fn clear_in_tx(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     if contains(tx, agent)? {
         tx.prepare_cached("DELETE FROM meta WHERE key=?1")?
             .execute([key(agent)])?;
+        crate::agent_move::residence::changes::owe(agent);
     }
     Ok(())
 }

@@ -1,12 +1,12 @@
 //! Operator Flows causes. The legacy fields are rendered separately from the same facts.
 
 use basal_core::RunState;
-use basal_core::agent_move::{MOVE_ACTOR, waiting};
+use basal_core::agent_move::{MOVE_ACTOR, residence, waiting};
 use basal_core::flow_actions::ReplacementPause;
 use basal_core::install::{RUNTIME_ACTOR, basal_disable};
 use basal_host::DisabledReason;
 use cortexkit_causes::{Cause, Causes, Group, MAX_MODULE_CHARS, Started, Value as CauseValue};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{caller::Caller, ops::OpError};
 
@@ -39,6 +39,7 @@ pub(crate) enum Fact {
     PersonaUnknown,
     RatePaused,
     ReminderSkippedByUndo,
+    ReturnedWithoutData,
     RunCancelled,
     RunEngineMismatch,
     RunFailed,
@@ -77,6 +78,7 @@ impl Fact {
             PersonaUnknown => ("persona_unknown", Group::NOT_FOUND),
             RatePaused => ("rate_paused", Group::LIMIT),
             ReminderSkippedByUndo => ("reminder_skipped_by_undo", Group::OTHER),
+            ReturnedWithoutData => ("returned_without_data", Group::SETTINGS),
             RunCancelled => ("run_cancelled", Group::OTHER),
             RunEngineMismatch => ("run_engine_mismatch", Group::UPDATE),
             RunFailed => ("run_failed", Group::OTHER),
@@ -97,6 +99,26 @@ fn on_row(row: &mut Value, cause: Cause) {
 
 pub(crate) fn row(row: &mut Value, fact: Fact) {
     on_row(row, fact.cause());
+}
+
+pub(crate) fn residence_hold(
+    conn: &rusqlite::Connection,
+    owner: Option<String>,
+) -> basal_core::Result<Option<Value>> {
+    if let Some(owner) = owner
+        && let Some(hold) = basal_core::agent_move::hold(conn, &owner)?
+        && residence::is_hold(&hold)
+    {
+        let (reason, fact) = if residence::is_archived_hold(&hold) {
+            ("This Fonso is archived.", Fact::AgentArchived)
+        } else {
+            ("This Fonso is on another computer.", Fact::AgentMoved)
+        };
+        let mut disabled = json!({"by":"move", "reason":reason});
+        row(&mut disabled, fact);
+        return Ok(Some(disabled));
+    }
+    Ok(None)
 }
 
 pub(crate) fn undo_skip(reminder: bool) -> (&'static str, Fact) {
@@ -177,8 +199,10 @@ pub(crate) fn disabled(
     moved: Option<&waiting::Reason>,
     replacement: ReplacementPause,
 ) {
-    if let ReplacementPause::ComputerReplaced = replacement {
-        return self::row(row, Fact::ComputerReplaced);
+    match replacement {
+        ReplacementPause::ComputerReplaced => return self::row(row, Fact::ComputerReplaced),
+        ReplacementPause::ReturnedWithoutData => return self::row(row, Fact::ReturnedWithoutData),
+        _ => {}
     }
     // The actor distinguishes stored codes from a person's free-text reason.
     let fact = match (actor, code) {

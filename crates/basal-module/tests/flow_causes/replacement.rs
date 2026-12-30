@@ -158,3 +158,144 @@ fn flow_causes_phone_replacement_needs_both_labels_and_local_fact() {
         assert_eq!(detail["disabled"], expected, "{flow}");
     }
 }
+
+#[test]
+fn flow_causes_residence_vectors() {
+    use basal_core::agent_move::residence;
+    use basal_host::residence::{Location, LocationFacts};
+
+    let f = setup("phone-causes-residence");
+    let rt = &f.module.rt;
+    for (flow, owner) in [
+        ("returned", OWNER),
+        ("another-computer", TARGET),
+        ("archived", OTHER),
+        ("person-paused", TARGET),
+    ] {
+        seed(&f, flow, None, owner);
+    }
+    rt.store().write(|tx| {
+        tx.execute("UPDATE flows SET state='disabled',disabled_by='operator:local',disabled_reason='Leave paused for now',disabled_at=?1 WHERE flow_id='person-paused'", [T0])?;
+        Ok(())
+    }).unwrap();
+    let apply = |owner: &str, location, holder: Option<&str>| {
+        let facts = LocationFacts {
+            location,
+            holder: holder.map(str::to_owned),
+            cut_id: None,
+            moving: false,
+        };
+        rt.store()
+            .write(|tx| {
+                residence::apply(
+                    tx,
+                    owner,
+                    &residence::snapshot(tx, owner)?,
+                    &facts,
+                    false,
+                    T0,
+                    &rt.config().schedule,
+                )
+            })
+            .unwrap();
+    };
+    apply(OWNER, Location::Elsewhere(2), Some("Pine"));
+    apply(OWNER, Location::Here(3), None);
+    apply(TARGET, Location::Elsewhere(2), None);
+    apply(OTHER, Location::Archived("synthetic-archive".into()), None);
+
+    let unknown = op(&f, "flow.overview", json!({}));
+    assert_eq!(
+        flow_row(&unknown, "another-computer")["disabled"]["reason"],
+        "This Fonso is on another computer."
+    );
+    let unknown_refusal = f
+        .module
+        .handle(
+            &Caller::Operator,
+            "flow.enable",
+            json!({"flow_id":"another-computer"}),
+        )
+        .unwrap_err();
+    assert!(unknown_refusal.detail.unwrap().get("holder_box").is_none());
+    let other_box = "synthetic-computer-box-id";
+    apply(TARGET, Location::Elsewhere(2), Some(other_box));
+    let refusal = f
+        .module
+        .handle(
+            &Caller::Operator,
+            "flow.enable",
+            json!({"flow_id":"another-computer"}),
+        )
+        .unwrap_err();
+    assert_eq!(refusal.code, "agent_moved");
+    assert!(!refusal.message.contains(other_box));
+    assert_eq!(refusal.detail.unwrap()["holder_box"], other_box);
+    let overview = op(&f, "flow.overview", json!({}));
+    let expected = json!({
+        "by": "operator",
+        "reason": "This Fonso was on another computer and came back without the newer data. This automation may already have run there. Resume it if it should run here.",
+        "causes": [{"code": "returned_without_data", "group": "settings"}],
+    });
+    assert_eq!(flow_row(&overview, "returned")["disabled"], expected);
+    for (flow, sentence, state) in [
+        (
+            "another-computer",
+            "This Fonso is on another computer.",
+            "enabled",
+        ),
+        (
+            "person-paused",
+            "This Fonso is on another computer.",
+            "disabled",
+        ),
+        ("archived", "This Fonso is archived.", "enabled"),
+    ] {
+        let row = flow_row(&overview, flow);
+        assert_eq!(row["disabled"]["reason"], sentence);
+        assert_eq!(row["state"], state);
+        assert_eq!(row["allowed_actions"], json!(["uninstall"]));
+    }
+    let details = op(&f, "flow.details", json!({"flow_id":"returned"}));
+    assert_eq!(details["disabled"], expected);
+    let held_details = op(&f, "flow.details", json!({"flow_id":"person-paused"}));
+    assert_eq!(
+        held_details["disabled"],
+        flow_row(&overview, "person-paused")["disabled"]
+    );
+    let list = op(&f, "flow.list", json!({}));
+    let stated = &flow_row(&list, "returned")["disabled"];
+    for key in ["by", "reason", "causes"] {
+        assert_eq!(stated[key], expected[key]);
+    }
+    for flow in ["another-computer", "person-paused", "archived"] {
+        assert_eq!(
+            flow_row(&list, flow)["disabled"]["reason"],
+            flow_row(&overview, flow)["disabled"]["reason"]
+        );
+    }
+    let owner = f
+        .module
+        .handle(&agent(OWNER), "flow.enable", json!({"flow_id":"returned"}))
+        .unwrap_err();
+    assert_eq!(owner.code, "not_permitted");
+    assert!(owner.message.contains("operator:"));
+    for page in [&overview, &details, &held_details, &list] {
+        assert!(!page.to_string().contains(other_box));
+    }
+    cause_samples::legacy_overview(&mut overview.clone());
+    cause_samples::legacy_overview(&mut unknown.clone());
+    cause_samples::legacy_details(&mut details.clone());
+    cause_samples::legacy_details(&mut held_details.clone());
+    cause_samples::legacy_overview(&mut list.clone());
+    cause_samples::pin(
+        "phone-residence.json",
+        &json!({
+            "unknown_holder": flow_row(&unknown, "another-computer"),
+            "overview": overview,
+            "details": details,
+            "held_details": held_details,
+            "list": list,
+        }),
+    );
+}
