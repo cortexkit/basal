@@ -53,10 +53,22 @@ pub(super) fn on_snapshot(
             ..keep
         };
     }
+    // A fence still permits inbox operations. Suspend conflicting identities
+    // before planning those calls, not just before drawing from a source.
+    if let Some(reason) = route.and_then(|route| incompatible(record, route)) {
+        return SnapshotEffect {
+            report: Some(Report::Suspended(reason)),
+            ..keep
+        };
+    }
+    if matches!(record.state, RowState::Live { .. })
+        && route.is_some_and(|route| route.revision == record.revision)
+    {
+        return keep;
+    }
     let mut after = record.clone();
     let mut mark_dirty = false;
     match (&record.state, route) {
-        (RowState::AbsenceFence { .. }, _) | (RowState::EditFence { .. }, Some(_)) => return keep,
         (RowState::Live { work } | RowState::EditFence { work }, None) => {
             after.state = RowState::AbsenceFence {
                 work: fence_work(work),
@@ -71,29 +83,19 @@ pub(super) fn on_snapshot(
                 };
             }
         }
-        (state, Some(route)) => {
-            if let Some(reason) = incompatible(record, route) {
-                return SnapshotEffect {
-                    report: Some(Report::Suspended(reason)),
-                    ..keep
-                };
-            }
-            match state {
-                RowState::Live { work } if route.revision > record.revision => {
-                    after.state = RowState::EditFence {
-                        work: fence_work(work),
-                    };
-                }
-                RowState::Absent {} => {
-                    after.revision = route.revision;
-                    after.state = RowState::Live {
-                        work: Work::default(),
-                    };
-                    mark_dirty = true;
-                }
-                _ => {}
-            }
+        (RowState::Live { work }, Some(_)) => {
+            after.state = RowState::EditFence {
+                work: fence_work(work),
+            };
         }
+        (RowState::Absent {}, Some(route)) => {
+            after.revision = route.revision;
+            after.state = RowState::Live {
+                work: Work::default(),
+            };
+            mark_dirty = true;
+        }
+        _ => return keep,
     }
     SnapshotEffect {
         change: if after == *record {

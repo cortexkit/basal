@@ -670,6 +670,40 @@ fn absence_finishes_older_withdrawal_before_higher_revision_can_return() {
 }
 
 #[test]
+fn a_conflicting_snapshot_suspends_even_a_partly_finished_fence() {
+    let mut other = route(CURRENT + 1);
+    other.identity.agent_id = "other".into();
+    let older = route(CURRENT - 1);
+    for state in [
+        RowState::EditFence {
+            work: Work::default(),
+        },
+        RowState::AbsenceFence {
+            work: Work::default(),
+        },
+    ] {
+        let mut row = live();
+        row.state = state;
+        for (incoming, reason) in [
+            (&other, Suspension::IdentityChanged),
+            (&older, Suspension::RevisionRegressed),
+        ] {
+            let effect = on_snapshot(Some(&row), Some(incoming), "computer", START);
+            assert_eq!(effect.report, Some(Report::Suspended(reason)));
+            assert_eq!(effect.change, SnapshotChange::Keep);
+            assert!(!effect.mark_dirty);
+        }
+        let resumed = on_snapshot(Some(&row), Some(&route(CURRENT + 1)), "computer", START);
+        assert_eq!(resumed.report, None);
+        assert_eq!(resumed.change, SnapshotChange::Keep);
+        assert!(matches!(
+            next_action(&row, Some(&route(CURRENT + 1)), &Progress::default(), START).next,
+            Next::Withdraw { revision, .. } if revision == CURRENT.into()
+        ));
+    }
+}
+
+#[test]
 fn clean_absence_is_pruned_at_snapshot_and_a_foreign_row_is_never_touched() {
     let mut row = live();
     let old_debit = Debit {
