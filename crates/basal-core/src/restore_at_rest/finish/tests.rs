@@ -412,6 +412,51 @@ fn no_review_repeat_after_reopen_has_no_receipt() {
     }
 }
 
+#[test]
+fn finish_discards_all_copied_residence_epochs() {
+    use crate::residence_epoch;
+
+    let mut f = seeded("finish-residence-epochs", false);
+    let agents = ["agent_0000000000000040", "agent_0000000000000041"];
+    f.store()
+        .write(|tx| {
+            residence_epoch::record(tx, agents[0], 31)?;
+            residence_epoch::mark_move_returned(tx, agents[0])?;
+            residence_epoch::record(tx, agents[1], 48)?;
+            binding::save_meta(tx, "residence.epoch-other", "keep")
+        })
+        .unwrap();
+    assert!(prepare(f.store(), INPUTS).unwrap().held_flow_ids.is_empty());
+    let serving = serving(&mut f);
+    serving
+        .read(|conn| {
+            for id in agents {
+                assert!(residence_epoch::read(conn, id)?.is_some());
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(
+        finish(&serving, INPUTS.run_id, FinishDecision::NoReview).unwrap(),
+        FinishOutcome::Recorded { receipt: None }
+    );
+    drop(serving);
+    let reopened = open(f.root()).unwrap();
+    reopened
+        .read(|conn| {
+            for id in agents {
+                assert_eq!(residence_epoch::read(conn, id)?, None);
+            }
+            assert_eq!(
+                binding::meta(conn, "residence.epoch-other")?.as_deref(),
+                Some("keep")
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn check_no_review_after_reopen(inputs: Inputs<'_>) {
     let mut f = Fixture::new("finish-no-review-repeat");
     f.store()

@@ -101,6 +101,7 @@ mod refusal_receipt;
 mod replacement;
 pub mod replacement_decision;
 mod replacement_stop;
+pub mod residence_epoch;
 pub mod restore_at_rest;
 pub mod restore_inventory;
 pub mod retention;

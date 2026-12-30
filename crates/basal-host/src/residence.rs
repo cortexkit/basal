@@ -1,6 +1,9 @@
 //! Fresh Fonso residence evidence and notifications that prompt a fresh read.
 
-use crate::{identity_watch::MODULE, transport::Transport};
+use crate::{
+    identity_watch::MODULE,
+    transport::{Transport, WireError},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +25,39 @@ pub enum Location {
     Archived(String),
 }
 
+/// A fresh claim or archive row whose residence facts are all usable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocationFacts {
+    pub location: Location,
+    pub holder: Option<String>,
+    pub cut_id: Option<String>,
+    /// An in-progress move was reported, regardless of its step.
+    pub moving: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchOutcome {
+    Decoded,
+    Failed,
+    Undecodable,
+    Unsupported,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LocationBatch {
+    pub agent_ids: Vec<String>,
+    pub outcome: BatchOutcome,
+}
+
+#[derive(Debug, Default)]
+pub struct Locations {
+    /// Missing facts are not evidence of a departure or a return.
+    pub facts: BTreeMap<String, LocationFacts>,
+    /// A decoded batch may have no usable facts at all.
+    pub batches: Vec<LocationBatch>,
+    legacy: BTreeMap<String, Location>,
+}
+
 /// A positive epoch is a verified claim. Zero requires separate confirmation
 /// that sharing is disabled. Neither a cached claim nor a missing row counts.
 pub fn confirmed_here<'a>(
@@ -30,6 +66,7 @@ pub fn confirmed_here<'a>(
     deadline: Instant,
 ) -> BTreeMap<String, u64> {
     locations(transport, agents, deadline)
+        .legacy
         .into_iter()
         .filter_map(|(id, location)| match location {
             Location::Here(epoch) => Some((id, epoch)),
@@ -38,45 +75,66 @@ pub fn confirmed_here<'a>(
         .collect()
 }
 
-/// Read fresh residence evidence by the deadline. An absent key says nothing
-/// about an agent's residence.
+/// Read fresh residence evidence by the deadline, along with which batches
+/// need to be retried rather than waiting for the next notification.
 pub fn locations<'a>(
     transport: &dyn Transport,
     agents: impl Iterator<Item = &'a str>,
     deadline: Instant,
-) -> BTreeMap<String, Location> {
+) -> Locations {
     const LIMIT: usize = 64;
     let read = |op, params| {
         let remaining = deadline.checked_duration_since(Instant::now())?;
         if remaining.is_zero() {
             return None;
         }
-        transport
-            .management_with_timeout(MODULE, op, params, remaining)
-            .ok()
+        Some(transport.management_with_timeout(MODULE, op, params, remaining))
     };
     let ids: Vec<_> = agents.collect::<BTreeSet<_>>().into_iter().collect();
-    let mut locations = BTreeMap::new();
+    let mut locations = Locations::default();
     for batch in ids.chunks(LIMIT) {
-        let Some(reply) = read("agent.where_many", json!({"agentIds":batch})) else {
-            continue;
+        let outcome = match read("agent.where_many", json!({"agentIds":batch})) {
+            Some(Ok(reply)) => match decode_locations(batch, &reply) {
+                Some(decoded) => {
+                    locations.legacy.extend(decoded.legacy);
+                    locations.facts.extend(decoded.facts);
+                    BatchOutcome::Decoded
+                }
+                None => BatchOutcome::Undecodable,
+            },
+            Some(Err(error)) if error.refusal_code() == Some("unknown_op") => {
+                BatchOutcome::Unsupported
+            }
+            Some(Err(WireError::Unreadable(_))) => BatchOutcome::Undecodable,
+            Some(Err(_)) | None => BatchOutcome::Failed,
         };
-        if let Some(confirmed) = decode_locations(batch, &reply) {
-            locations.extend(confirmed);
-        }
+        locations.batches.push(LocationBatch {
+            agent_ids: batch.iter().map(|&id| id.to_owned()).collect(),
+            outcome,
+        });
     }
     // A shared computer can report an unclaimed Fonso before it learns
     // which computer holds the claim.
-    if locations.values().any(|loc| *loc == Location::Here(0))
-        && !read("identity_log.status", json!({})).is_some_and(|reply| reply["state"] == "disabled")
+    if locations
+        .legacy
+        .values()
+        .any(|loc| *loc == Location::Here(0))
+        && !read("identity_log.status", json!({}))
+            .is_some_and(|reply| reply.is_ok_and(|reply| reply["state"] == "disabled"))
     {
-        locations.retain(|_, loc| *loc != Location::Here(0));
+        locations.legacy.retain(|_, loc| *loc != Location::Here(0));
     }
     locations
 }
 
-fn decode_locations(batch: &[&str], reply: &Value) -> Option<BTreeMap<String, Location>> {
-    let mut confirmed = BTreeMap::new();
+#[derive(Default)]
+struct DecodedLocations {
+    facts: BTreeMap<String, LocationFacts>,
+    legacy: BTreeMap<String, Location>,
+}
+
+fn decode_locations(batch: &[&str], reply: &Value) -> Option<DecodedLocations> {
+    let mut confirmed = DecodedLocations::default();
     let mut seen = BTreeSet::new();
     for row in reply["agents"].as_array()? {
         let id = row["agent_id"].as_str()?;
@@ -103,7 +161,33 @@ fn decode_locations(batch: &[&str], reply: &Value) -> Option<BTreeMap<String, Lo
             }
             _ => continue,
         };
-        confirmed.insert(id.to_owned(), location);
+        if location != Location::Here(0)
+            && let Some(facts) = decode_facts(row, &location)
+        {
+            confirmed.facts.insert(id.to_owned(), facts);
+        }
+        confirmed.legacy.insert(id.to_owned(), location);
     }
     Some(confirmed)
+}
+
+fn decode_facts(row: &Value, location: &Location) -> Option<LocationFacts> {
+    fn nullable_string(value: &Value) -> Option<Option<String>> {
+        match value {
+            Value::Null => Some(None),
+            Value::String(value) if !value.is_empty() => Some(Some(value.clone())),
+            _ => None,
+        }
+    }
+
+    Some(LocationFacts {
+        location: location.clone(),
+        holder: nullable_string(row.get("holder")?)?,
+        cut_id: nullable_string(row.get("cut_id")?)?,
+        moving: match row.get("moving") {
+            None | Some(Value::Null) => false,
+            Some(Value::Object(_)) => true,
+            _ => return None,
+        },
+    })
 }
