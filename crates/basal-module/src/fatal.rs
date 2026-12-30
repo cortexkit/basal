@@ -6,15 +6,17 @@
 //! would leave that run stuck for as long as the process lives. So the first
 //! storage error anywhere (a loop, an activation, an op, a consent decision)
 //! is raised here, logged, and the process exits non-zero; the supervisor
-//! restarts it and recovery runs before anything else. A panic of a thread that
-//! the whole process depends on is raised here, too.
+//! restarts it. When SQLite reported damage, the next start checks the
+//! database read-only before starting normal recovery. A panic of a thread
+//! that the whole process depends on is raised here, too.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use basal_core::{CoreError, InstallError};
 
-/// The exit status after a storage error: `EX_TEMPFAIL`, a failure a
-/// restart is expected to clear.
+/// The exit status after a fatal storage error while serving, or a startup
+/// without a valid storage descriptor.
 pub const EXIT_STORE_FAILURE: i32 = 75;
 
 /// Startup cannot safely launch workers with their own privacy identity.
@@ -43,7 +45,7 @@ pub fn kill_self() -> ! {
 /// Whether a core error is a failure of the store itself, as opposed to a
 /// refusal or a request the core found invalid.
 pub fn is_storage(e: &CoreError) -> bool {
-    matches!(e, CoreError::Store(_) | CoreError::Cut)
+    e.is_storage()
 }
 
 pub fn install_is_storage(e: &InstallError) -> bool {
@@ -54,11 +56,19 @@ pub fn install_is_storage(e: &InstallError) -> bool {
 #[derive(Clone, Default)]
 pub struct Fatal {
     inner: Arc<(Mutex<Option<String>>, Condvar)>,
+    store_path: Option<Arc<PathBuf>>,
 }
 
 impl Fatal {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn for_store(path: PathBuf) -> Self {
+        Self {
+            store_path: Some(Arc::new(path)),
+            ..Self::default()
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<String>> {
@@ -67,10 +77,25 @@ impl Fatal {
 
     /// Records a fatal error. The first one wins; later ones are logged only.
     pub fn raise(&self, why: impl Into<String>) {
+        self.record(why, false);
+    }
+
+    pub(crate) fn raise_core(&self, error: &CoreError, why: impl Into<String>) {
+        self.record(why, error.is_database_damage());
+    }
+
+    fn record(&self, why: impl Into<String>, damaged: bool) {
         let why = why.into();
         tracing::error!(target: "store", "fatal: {why}");
         let mut slot = self.lock();
         if slot.is_none() {
+            // Write before waking the exit thread; it does not wait for destructors.
+            if damaged
+                && let Some(path) = &self.store_path
+                && let Err(error) = crate::serve::store_failure::mark_damage(path)
+            {
+                tracing::warn!(target: "store", %error, "could not record damage for the next start");
+            }
             *slot = Some(why);
             self.inner.1.notify_all();
         }

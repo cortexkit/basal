@@ -221,7 +221,7 @@
     {
       "code": "start_failed",
       "group": "defect",
-      "about": "Automations could not start.",
+      "about": "Automations could not open its database. It tries again every 30 seconds.",
       "values": []
     },
     {

@@ -78,7 +78,7 @@ fn finding<'a>(output: &'a CheckOutput, id: &str, severity: Severity) -> &'a Fin
             "Automations' worker program is missing. Run `ck setup basal` to put back its current release."
         }
         "store.corrupt" => {
-            "Automations' database is damaged. Run `ck module stop basal`, move its data folder somewhere else, then run `ck module start basal`. It starts empty, and your Fonsos set up their automations again."
+            "Automations' database is damaged. It was not repaired or deleted. Stop Automations, keep a copy of its data folder, then restore a good database from backup before starting it again."
         }
         "run_log.damaged" => {
             "Automations can't start: its record of unfinished runs is damaged. Run `ck module stop basal`, move the folder `run-log` out of its data folder, then run `ck module start basal`."
@@ -246,7 +246,7 @@ fn doctor_unreadable_needed_on_newer_store_fails_check() {
 }
 
 #[test]
-fn doctor_store_corrupt_is_full_only() {
+fn doctor_store_corrupt_checks_pages_in_full_and_unreadable_schemas_in_quick() {
     let f = Fixture::new();
     let conn = seed_store(&f.data());
     // Rewrite the schema after inserting rows so quick_check reports two NULL violations.
@@ -292,11 +292,53 @@ fn doctor_store_corrupt_is_full_only() {
 
     // A malformed database can fail the pragma itself instead of returning rows.
     fs::write(store(&f.data()), [b'x'; 1024]).unwrap();
+    let quick = f.check(Mode::Quick);
+    let corrupt = finding(&quick, "store.corrupt", Severity::Error);
+    assert_cause(corrupt, database_cause("database_damaged", "disk"));
+    assert!(corrupt.evidence().is_empty());
     let output = f.check(Mode::Full);
     let corrupt = finding(&output, "store.corrupt", Severity::Error);
     assert_cause(corrupt, database_cause("database_damaged", "disk"));
     assert_eq!(corrupt.evidence().len(), 1);
     assert_eq!(corrupt.evidence()[0].value(), &EvidenceValue::Count(1));
+}
+
+#[test]
+fn doctor_store_marker_checks_committed_wal_without_touching_it() {
+    let f = Fixture::new();
+    let conn = seed_store(&f.data());
+    let path = store(&f.data());
+    conn.execute_batch(
+        "PRAGMA wal_checkpoint(TRUNCATE);
+         INSERT INTO sample VALUES (NULL);
+         PRAGMA writable_schema=ON;
+         UPDATE sqlite_schema SET sql='CREATE TABLE sample (n INTEGER NOT NULL)' WHERE name='sample';
+         PRAGMA writable_schema=OFF;",
+    )
+    .unwrap();
+    let wal = path.with_file_name("store.db-wal");
+    fs::write(path.with_file_name(".basal-damage-marker"), "1\n1\n").unwrap();
+    let original = fs::read(&path).unwrap();
+    let wal_original = fs::read(&wal).unwrap();
+    assert!(!wal_original.is_empty());
+    for mode in [Mode::Quick, Mode::Full] {
+        let output = f.check(mode);
+        let corrupt = finding(&output, "store.corrupt", Severity::Error);
+        assert_cause(corrupt, database_cause("database_damaged", "disk"));
+        if mode == Mode::Full {
+            assert_eq!(corrupt.evidence()[0].value(), &EvidenceValue::Count(1));
+        } else {
+            assert!(corrupt.evidence().is_empty());
+        }
+        assert!(
+            output
+                .findings()
+                .iter()
+                .all(|finding| finding.id().as_str() != "store.in_use")
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&wal).unwrap(), wal_original);
+    }
 }
 
 #[test]

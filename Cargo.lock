@@ -381,6 +381,7 @@ dependencies = [
  "cortexkit-cli-output",
  "cortexkit-doctor",
  "cortexkit-doctor-conformance",
+ "cortexkit-lease",
  "cortexkit-log",
  "cortexkit-log-manifest",
  "cortexkit-role-agent-data",

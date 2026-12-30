@@ -9,16 +9,21 @@
 
 use std::time::Duration;
 
+use basal_core::error::StoreFault;
 use cortexkit_causes::{Cause, Group, MAX_SAFE_INTEGER, Value};
+use cortexkit_store::StoreError;
+
+use crate::manifest::MODULE_ID;
 
 /// Why basal is not healthy, as far as a person needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unhealthy {
     /// The store is still being opened after start.
     Starting,
-    /// The store could not be opened; the process exits so supervision
-    /// restarts it.
+    /// The store could not be opened and will be tried again.
     StartFailed,
+    /// A specific store failure with advice the operator can act on.
+    StoreStart { kind: StoreFault, untouched: bool },
     /// The module is shutting down.
     Stopping,
     /// A storage error was recorded as fatal; the process exits so recovery
@@ -39,6 +44,17 @@ impl Unhealthy {
         match self {
             Self::Starting => Cause::new("starting", Group::WAIT),
             Self::StartFailed => Cause::new("start_failed", Group::DEFECT),
+            Self::StoreStart { kind, .. } => match kind {
+                StoreFault::Damaged => StoreError::Damaged(String::new()).cause(MODULE_ID),
+                StoreFault::Full => StoreError::StorageFull(String::new()).cause(MODULE_ID),
+                StoreFault::LeaseHeld => StoreError::Lease(cortexkit_lease::LeaseError::Held {
+                    key: cortexkit_lease::LeaseKey::new(MODULE_ID, "sqlite", ""),
+                })
+                .cause(MODULE_ID),
+                StoreFault::Newer(outcome) => outcome
+                    .cause(MODULE_ID)
+                    .expect("a newer store was refused by the migration chain"),
+            },
             Self::Stopping => Cause::new("stopping", Group::WAIT),
             Self::StoreFailed => Cause::new("restarting_after_error", Group::DEFECT),
             Self::WorkerSpawnFailed { x64_on_arm: true } => {
@@ -77,7 +93,12 @@ fn cause_integer(value: u128) -> Option<u64> {
 pub(crate) fn health_summary(reason: Option<Unhealthy>) -> Option<String> {
     let text = match reason? {
         Unhealthy::Starting => "Starting up: opening its store".to_owned(),
-        Unhealthy::StartFailed => "Could not open its store; restarting".to_owned(),
+        Unhealthy::StartFailed => "Automations can't open its database, so automations don't run. It tries again every 30 seconds. Run `ck doctor`".to_owned(),
+        Unhealthy::StoreStart { kind: StoreFault::Damaged, untouched: true } => "The database of Automations is damaged, so automations don't run. Nothing in it was changed. Run `ck doctor`".to_owned(),
+        Unhealthy::StoreStart { kind: StoreFault::Damaged, untouched: false } => "The database of Automations is damaged, so automations don't run. Run `ck doctor`".to_owned(),
+        Unhealthy::StoreStart { kind: StoreFault::Newer(_), .. } => "The database of Automations comes from a newer version, so automations don't run. Update CortexKit.".to_owned(),
+        Unhealthy::StoreStart { kind: StoreFault::Full, .. } => "The disk is full, so Automations can't open its database and automations don't run. Free some space; it goes on by itself.".to_owned(),
+        Unhealthy::StoreStart { kind: StoreFault::LeaseHeld, .. } => "Another copy of Automations has its database open. This one starts as soon as the other one has ended.".to_owned(),
         Unhealthy::Stopping => "Shutting down".to_owned(),
         Unhealthy::StoreFailed => "Store error; restarting to recover".to_owned(),
         Unhealthy::WorkerSpawnFailed { x64_on_arm: true } => {
@@ -142,6 +163,29 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
             json!([entry]),
             "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn full_store_names_the_disk_and_uses_the_shared_cause() {
+        let error =
+            basal_core::CoreError::from(StoreError::Io(std::io::ErrorKind::StorageFull.into()));
+        let basal_core::CoreError::StoreFault { kind, .. } = error else {
+            panic!("disk full lost its storage type: {error}");
+        };
+        let reason = Unhealthy::StoreStart {
+            kind,
+            untouched: false,
+        };
+        assert_eq!(
+            reason.cause(),
+            Cause::new("disk_full", Group::DISK)
+                .with_module("cortexkit-store")
+                .with_value("module", Value::thing("basal"))
+        );
+        assert_eq!(
+            summary(reason),
+            "The disk is full, so Automations can't open its database and automations don't run. Free some space; it goes on by itself."
         );
     }
 
@@ -266,7 +310,7 @@ mod tests {
     fn start_failed() {
         assert_eq!(
             summary(Unhealthy::StartFailed),
-            "Could not open its store; restarting"
+            "Automations can't open its database, so automations don't run. It tries again every 30 seconds. Run `ck doctor`"
         );
     }
 
