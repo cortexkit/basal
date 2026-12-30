@@ -3,6 +3,7 @@
 use std::{sync::Arc, time::Instant};
 
 use basal_core::restore_at_rest::{ReleaseChoice, review::Snapshot};
+use basal_host::install_settings::EntorhinalWorkspaceAuthority;
 use serde::Deserialize;
 use subc_client_rs::ModuleHandle;
 
@@ -25,7 +26,41 @@ mod submit_tests;
 #[path = "restore_request/joined_tests.rs"]
 mod joined_tests;
 
+#[cfg(test)]
+#[path = "restore_request/composed_tests.rs"]
+mod composed_tests;
+
 pub(crate) async fn handle(
+    module: Arc<Module>,
+    caller: &Caller,
+    wire: &WireRequest,
+    frame: &[u8],
+    service: &ModuleHandle,
+) -> OpResult {
+    let checker = module.clone();
+    handle_with_checks(
+        module,
+        caller,
+        wire,
+        frame,
+        service,
+        move |snapshot, deadline| {
+            let settings = checker.install_settings.read();
+            snapshot
+                .restoration_checks(
+                    &checker.rt,
+                    checker.flow_transport.as_ref(),
+                    settings.as_ref(),
+                    &EntorhinalWorkspaceAuthority(checker.flow_transport.clone()),
+                    deadline,
+                )
+                .map_err(|_| ())
+        },
+    )
+    .await
+}
+
+async fn handle_with_checks(
     module: Arc<Module>,
     caller: &Caller,
     wire: &WireRequest,

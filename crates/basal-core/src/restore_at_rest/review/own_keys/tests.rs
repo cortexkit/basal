@@ -20,6 +20,7 @@ use crate::restore_at_rest::{
     stopped::tests::add_flow,
 };
 
+mod composed;
 mod release;
 
 const SCRIPT: &str = "return 1;";

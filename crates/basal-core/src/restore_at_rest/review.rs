@@ -11,6 +11,7 @@ use crate::{CoreError, Result};
 pub(crate) mod candidates;
 #[cfg(test)]
 pub(super) mod cause_tests;
+mod checks;
 mod composition;
 mod custom;
 mod digest;
