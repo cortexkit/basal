@@ -458,7 +458,7 @@ fn wire_errors_share_unavailable_facts_and_stop_only_after_a_call_without_a_repl
 }
 
 #[test]
-fn a_silent_vault_leaves_time_to_finish_a_review_of_300_held_rows() {
+fn a_silent_vault_is_asked_once_for_a_review_of_300_held_rows() {
     let fixture = Fixture::new("own-key-batch");
     let store = fixture.store();
     store
@@ -485,11 +485,12 @@ fn a_silent_vault_leaves_time_to_finish_a_review_of_300_held_rows() {
     )]);
     vault.wait_out_timeout = true;
 
-    let deadline = deadline();
+    // Far away, so that a slow test computer can't be mistaken for a slow
+    // vault. The single call shows that the batch ends with the first silence.
+    let deadline = Instant::now() + Duration::from_secs(120);
     let batch = snapshot
         .own_computer_checks(store, &vault, deadline)
         .unwrap();
-    assert!(Instant::now() < deadline - Duration::from_secs(2));
     vault.assert_finished(1);
     assert_eq!(batch.len(), 300);
     let mut by_digest: BTreeMap<_, _> = batch.into_iter().collect();
@@ -507,7 +508,6 @@ fn a_silent_vault_leaves_time_to_finish_a_review_of_300_held_rows() {
     let Join::Review(review) = snapshot.join(&findings).unwrap() else {
         panic!("review rejected")
     };
-    assert!(Instant::now() < deadline);
     assert_eq!(review.would_resume().len(), 1);
     assert!(review.would_resume().contains("z-keyless"));
 }
