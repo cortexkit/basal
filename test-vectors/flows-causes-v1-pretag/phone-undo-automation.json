@@ -1,0 +1,108 @@
+{
+  "details": {
+    "allowed_actions": [],
+    "audience": null,
+    "causes": [
+      {
+        "code": "automation_skipped_by_undo",
+        "group": "other"
+      }
+    ],
+    "disabled": null,
+    "expires_at_ms": 1778198400000,
+    "flow_id": "undo-once_df29283b8276d00e",
+    "installs": [],
+    "last_run": null,
+    "made_by": {
+      "agent_id": "agent_phone_owner",
+      "kind": "agent"
+    },
+    "manifest": {
+      "explanation": "Exercises the history of a one-time template instance.",
+      "id": "undo-once",
+      "params": {
+        "at": {
+          "max_ahead": "7d",
+          "type": "timestamp"
+        }
+      },
+      "purpose": "Run once at a selected time.",
+      "sinks": [
+        {
+          "kind": "wait"
+        }
+      ],
+      "template": {
+        "max_lifetime": "7d",
+        "max_per_agent": 4
+      },
+      "trigger": {
+        "schedule": {
+          "at": "$params.at",
+          "missed": "once"
+        }
+      },
+      "version": 1
+    },
+    "over_reason": "This automation came due while a restored copy of the data was in use. It may already have run, so it was not run again.",
+    "owner": "agent_phone_owner",
+    "params": {
+      "at": "2026-05-01T00:30:00Z"
+    },
+    "purpose": "Run once at a selected time.",
+    "runs": [],
+    "state": "removed",
+    "template": "undo-once",
+    "title": "undo-once_df29283b8276d00e",
+    "trigger": "at 2026-05-01 00:30:00 UTC",
+    "version": 1,
+    "when": {
+      "repeats": false,
+      "schedule": {
+        "at": "2026-05-01T00:30:00Z"
+      }
+    }
+  },
+  "overview": {
+    "as_of_ms": 1777595400001,
+    "flows": [
+      {
+        "allowed_actions": [],
+        "audience": null,
+        "causes": [
+          {
+            "code": "automation_skipped_by_undo",
+            "group": "other"
+          }
+        ],
+        "disabled": null,
+        "expires_at_ms": 1778198400000,
+        "flow_id": "undo-once_df29283b8276d00e",
+        "last_run": null,
+        "made_by": {
+          "agent_id": "agent_phone_owner",
+          "kind": "agent"
+        },
+        "over_reason": "This automation came due while a restored copy of the data was in use. It may already have run, so it was not run again.",
+        "owner": "agent_phone_owner",
+        "params": {
+          "at": "2026-05-01T00:30:00Z"
+        },
+        "purpose": "Run once at a selected time.",
+        "state": "removed",
+        "template": "undo-once",
+        "title": "undo-once_df29283b8276d00e",
+        "trigger": "at 2026-05-01 00:30:00 UTC",
+        "version": 1,
+        "when": {
+          "repeats": false,
+          "schedule": {
+            "at": "2026-05-01T00:30:00Z"
+          }
+        }
+      }
+    ],
+    "removed_count": 1,
+    "removed_next_cursor": null
+  }
+}

@@ -1,4 +1,4 @@
-use super::{Fixture, OWNER, T0, agent, common, json, op, setup};
+use super::{Fixture, OWNER, T0, agent, cause_samples, common, json, op, setup};
 use basal_core::restore_at_rest::undo::{self, ApplyInputs, ApplyOutcome, UndoEffects};
 use cortexkit_causes::{CauseList, Causes};
 use cortexkit_role_tool_provider::{CallMode, call::ToolCallRequest};
@@ -107,7 +107,7 @@ fn tool_list(f: &Fixture, flow: &str) -> Value {
         .unwrap()
 }
 
-fn assert_skip_history(f: &Fixture, flow: &str, sentence: &str, code: &str) {
+fn assert_skip_history(f: &Fixture, flow: &str, sentence: &str, code: &str, sample: &str) {
     let list = owner_list(f, &[flow]);
     let listed = flow_row(&list, flow);
     assert_eq!(listed["over"], "ended");
@@ -128,6 +128,7 @@ fn assert_skip_history(f: &Fixture, flow: &str, sentence: &str, code: &str) {
         causes.check().unwrap();
         published.allows(&causes.as_slice()[0]).unwrap();
     }
+    cause_samples::pin(sample, &json!({"overview":overview,"details":details}));
 
     let tool = tool_list(f, flow);
     assert_eq!(flow_row(&tool["structuredContent"], flow), listed);
@@ -147,7 +148,13 @@ fn undo_skip_reminder_explains_its_end_in_all_reads() {
     let flow = instantiate_once(&f, DUE);
     apply_used_undo(&f, DUE, DUE + 1);
 
-    assert_skip_history(&f, &flow, REMINDER, "reminder_skipped_by_undo");
+    assert_skip_history(
+        &f,
+        &flow,
+        REMINDER,
+        "reminder_skipped_by_undo",
+        "phone-undo-reminder.json",
+    );
 }
 
 #[test]
@@ -157,7 +164,13 @@ fn undo_skip_automation_uses_automation_wording() {
     let flow = instantiate_once(&f, DUE);
     apply_used_undo(&f, DUE, DUE + 1);
 
-    assert_skip_history(&f, &flow, AUTOMATION, "automation_skipped_by_undo");
+    assert_skip_history(
+        &f,
+        &flow,
+        AUTOMATION,
+        "automation_skipped_by_undo",
+        "phone-undo-automation.json",
+    );
 }
 
 fn end_as_owner(f: &Fixture, flow: &str) {
