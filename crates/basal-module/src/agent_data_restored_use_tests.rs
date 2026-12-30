@@ -230,12 +230,7 @@ fn assert_busy(error: ErrorBody, expected: &str) {
 
 fn assert_used(error: ErrorBody) {
     assert_eq!(error.code, RefusalCode::LocalAdvanced);
-    assert_eq!(
-        error.message,
-        format!(
-            "this computer's flows for agent {AGENT} have data the cut doesn't hold: {USE_REASON}"
-        )
-    );
+    assert_eq!(error.message, USE_REASON);
 }
 
 fn assert_store_error(error: ErrorBody) {
@@ -553,7 +548,10 @@ fn restored_archive_keeps_ordinary_comparison_even_if_activate_omits_the_source_
             .call(Op::Import.method(), archive.clone())
             .unwrap_err();
         assert_eq!(error.code, RefusalCode::LocalAdvanced);
-        assert!(error.message.contains("since its last move"));
+        assert_eq!(
+            error.message,
+            "The destination has changes to this Fonso's automations that the move could overwrite."
+        );
         assert_eq!(checkpoint(&receiver), before);
 
         for later_write in [None, Some(LOCAL_VALUE), Some(LIVE_RUN)] {

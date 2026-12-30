@@ -504,10 +504,29 @@ async fn store_failure_unfinished_undo_wins_over_damage_and_leaves_the_lock_free
     refusals(&mut wire, UNDO, "restore_undo_pending").await;
     assert_eq!(bytes(&fixture.store), before);
     assert!(!data.join(".basal-damage-marker").exists());
-    let undo = basal_module::restore_lock::RestoreLock::acquire(data)
-        .expect("an unfinished Undo can take the lock between startup attempts");
+    let undo = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match basal_module::restore_lock::RestoreLock::acquire(data) {
+                Ok(undo) => break undo,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("locking the folder for Undo: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("an unfinished Undo can take the lock between startup attempts");
     fs::remove_file(pending).unwrap();
     drop(undo);
+    // The failed phase still reports Undo until the next attempt finishes.
+    tokio::time::timeout(TIMEOUT, async {
+        while health(&handler, "failing").await["causes"][0]["code"] != "database_damaged" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup should check SQLite after Undo releases the lock");
     failing(&handler, DAMAGED, "database_damaged").await;
     assert!(data.join(".basal-damage-marker").is_file());
     assert_eq!(bytes(&fixture.store), before);
@@ -610,7 +629,9 @@ async fn store_failure_newer_schema_in_wal_is_never_opened_for_writes() {
     failing(&handler, NEWER, "database_newer").await;
     assert_restore_here_unreadable(&mut wire).await;
     stop(handler, wire).await;
-    assert_eq!(bytes(&fixture.store), before);
+    let after = bytes(&fixture.store);
+    assert!(after.1 == before.1, "startup changed the WAL");
+    assert!(after.0 == before.0, "startup changed the database");
 }
 
 #[tokio::test]

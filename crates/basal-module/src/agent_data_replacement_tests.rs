@@ -7,7 +7,8 @@ mod outbound;
 
 const MACHINE: &str = "fixture-replaced-computer";
 const NEW_WORDS: &str = "The destination has automation data from before it was replaced. Moving this Fonso there could overwrite that data.";
-const SINCE_CUT: &str = "this Fonso's automations changed on this computer since its last move";
+const SINCE_CUT: &str =
+    "The destination has changes to this Fonso's automations that the move could overwrite.";
 
 pub(super) fn decision() -> ReplacementDecision {
     ReplacementDecision::from_registration(Some(MACHINE), Some(10))
@@ -42,10 +43,6 @@ fn refused_move(on: &Computer, cut: &str) -> (String, String) {
     )
 }
 
-fn advanced_message(why: &str) -> String {
-    format!("this computer's flows for agent {AGENT} have data the cut doesn't hold: {why}")
-}
-
 #[test]
 fn replacement_changes_only_the_explanation_for_a_named_stopped_copy() {
     let door = FakeDoor::new();
@@ -63,7 +60,7 @@ fn replacement_changes_only_the_explanation_for_a_named_stopped_copy() {
     receiver.flow("f-post");
     assert_eq!(
         refused_move(&receiver, CUT),
-        (NEW_WORDS.into(), advanced_message(NEW_WORDS))
+        (NEW_WORDS.into(), NEW_WORDS.into())
     );
     assert_eq!(receiver.sql("SELECT value FROM kv"), ["4"]);
     assert!(
@@ -85,7 +82,7 @@ fn replacement_changes_only_the_explanation_for_a_named_stopped_copy() {
     assert_eq!(stopped_keys(&fresh), ["replacement_stop:f-old"]);
     let (why, refusal) = refused_move(&fresh, CUT);
     assert!(why.contains("f-post"), "{why}");
-    assert_eq!(refusal, advanced_message(&why));
+    assert_eq!(refusal, why);
     assert_eq!(fresh.sql("SELECT value FROM kv"), ["8"]);
 }
 
@@ -144,7 +141,7 @@ fn a_replaced_destination_accepts_an_unchanged_copy_but_refuses_after_a_run_ende
             assert_eq!(receiver.sql("SELECT CAST(script_started AS TEXT) FROM run_history WHERE trigger_id='before-replacement'"), [if begun { "1" } else { "0" }]);
             assert_eq!(
                 refused_move(&receiver, BACK),
-                (NEW_WORDS.into(), advanced_message(NEW_WORDS)),
+                (NEW_WORDS.into(), NEW_WORDS.into()),
                 "{tag}"
             );
             assert_eq!(receiver.sql("SELECT value FROM kv"), ["4"]);
@@ -152,7 +149,7 @@ fn a_replaced_destination_accepts_an_unchanged_copy_but_refuses_after_a_run_ende
             assert_eq!(stopped_keys(&receiver), ["replacement_stop:f-beta"]);
             assert_eq!(
                 refused_move(&receiver, BACK),
-                (SINCE_CUT.into(), advanced_message(SINCE_CUT)),
+                (SINCE_CUT.into(), SINCE_CUT.into()),
                 "{tag}"
             );
         } else {
