@@ -1,5 +1,10 @@
 //! Typed boundary, scheduling policy and durable state for the built-in mail notice driver.
 
+#[allow(
+    dead_code,
+    reason = "the mail notice driver will dispatch these transitions"
+)]
+mod fences;
 mod policy;
 mod record;
 #[allow(

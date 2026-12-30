@@ -37,12 +37,18 @@ pub(super) enum Next {
         proof_read: bool,
     },
     PositionReset,
+    ReconcileFence,
+    SettlePrevious,
+    ProbePrevious,
+    AwaitSnapshot,
+    ReconcileSnapshotRow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Report {
     RefusedAnswer(ValidationError),
     ReceiptExpired,
+    PositionReset,
     Suspended(Suspension),
 }
 
@@ -50,6 +56,10 @@ pub(super) enum Report {
 pub(super) enum Suspension {
     ClosedAfterAcceptance,
     CloseConflict,
+    ForeignComputer,
+    IdentityChanged,
+    RevisionRegressed,
+    EditRevisionNotCurrent,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -63,7 +73,7 @@ pub(super) struct Transition {
 }
 
 impl Transition {
-    fn next(next: Next) -> Self {
+    pub(super) fn next(next: Next) -> Self {
         Self {
             replacement: None,
             next,
@@ -73,26 +83,26 @@ impl Transition {
         }
     }
 
-    fn with_record(mut self, before: &Record, after: Record) -> Self {
+    pub(super) fn with_record(mut self, before: &Record, after: Record) -> Self {
         if *before != after {
             self.replacement = Some(after);
         }
         self
     }
 
-    fn retry(next: Next) -> Self {
+    pub(super) fn retry(next: Next) -> Self {
         Self {
             backoff: true,
             ..Self::next(next)
         }
     }
 
-    fn report(mut self, report: Report) -> Self {
+    pub(super) fn report(mut self, report: Report) -> Self {
         self.report = Some(report);
         self
     }
 
-    fn refuse(next: Next, error: ValidationError) -> Self {
+    pub(super) fn refuse(next: Next, error: ValidationError) -> Self {
         Self::retry(next).report(Report::RefusedAnswer(error))
     }
 }
