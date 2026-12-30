@@ -386,13 +386,7 @@ impl Fixture {
         let sends = self.provider.sends.lock().unwrap();
         assert_eq!(sends.len(), before + 1);
         let card = &sends[before];
-        assert!(
-            card["facts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|fact| { fact["label"] == "Why you're asked" && fact["value"] == reason })
-        );
+        assert_eq!(card["warnings"][0], format!("Why you're asked: {reason}"));
         assert!(
             card["capabilities"]["rows"]
                 .as_array()

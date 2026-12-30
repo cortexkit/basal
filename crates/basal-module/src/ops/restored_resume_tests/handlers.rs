@@ -427,10 +427,10 @@ fn restored_resume_handler_names_a_wait_from_this_computer() {
     let sends = provider.sends.lock().unwrap();
     assert_eq!(sends.len(), 1);
     let sent = &sends[0];
-    assert!(sent["facts"].as_array().unwrap().iter().any(|fact| {
-        fact["label"] == "Why you're asked"
-            && fact["value"] == "This automation was restored from a backup. It needs your approval again to use its saved key."
-    }));
+    assert_eq!(
+        sent["warnings"][0],
+        "Why you're asked: This automation was restored from a backup. It needs your approval again to use its saved key."
+    );
     assert!(
         sent["capabilities"]["rows"]
             .as_array()

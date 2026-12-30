@@ -345,10 +345,17 @@ fn restored_resume_filer_keeps_the_saved_bytes_author_and_loop_warning() {
                 row["label"] == "Reaches the web" && row["value"] == "report.example (GET)"
             })
     );
-    let facts = sent["facts"].as_array().unwrap();
-    assert!(facts.iter().any(|fact| fact["value"]
-        == "This automation came from another computer. Approve it before it can run here."));
-    assert!(!facts.iter().any(|fact| fact["label"] == "Came with a move"));
+    let warnings = sent["warnings"].as_array().unwrap();
+    assert_eq!(
+        warnings[0],
+        "Why you're asked: This automation came from another computer. Approve it before it can run here."
+    );
+    // It didn't move here, so the card doesn't say so.
+    assert!(!warnings.iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .starts_with("This automation ran on another computer.")
+    }));
     assert!(!module.rt.flow(FLOW).unwrap().unwrap().enabled);
     drop(sends);
     drop(module);
