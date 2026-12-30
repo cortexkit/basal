@@ -375,12 +375,20 @@ The error for a missing tool also advises to call it directly, outside the progr
 In a [worker run](#worker-runs) it leaves that out and ends with `Workers have no
 tools from plugins. If you need one, tell your Fonso what you need.`
 
-`Object.keys(tools)`, `name in tools` and `typeof tools.<listed name>` work as
-usual, and `then`, `toJSON` and symbol keys read as undefined, so `await tools`
-and `JSON.stringify(tools)` don't throw. A caught tool refusal does not turn a
-successfully completed program into a failure; the call summary still records
-the refusal. Persisted terminal run-scope failures also retain their codes and
-details in the tool result.
+`Object.keys(tools)`, `name in tools`, own-property checks, and suggestions use
+only the tools available to the program. If admission dropped a tool but kept
+its name for diagnostics, or if a check requires a person's approval for every
+call, the name is absent from those listings. A call by its exact program name
+still returns the parent's typed refusal without sending the call to the
+provider. The same applies to ability namespaces and actions whose admitted
+backing tool requires approval.
+
+`typeof tools.<listed name>` works as usual. Unknown `then`, `toJSON`, and
+symbol keys read as undefined, so `await tools` and `JSON.stringify(tools)`
+don't throw on a missing tool. A caught tool refusal does not turn a successfully
+completed program into a failure; the call summary still records the refusal.
+Persisted terminal run-scope failures also retain their codes and details in the
+tool result.
 
 When a provider reports why it removed a tool, an uncaught missing-tool error
 includes a quoted provider note after the first sentence. If the program uses

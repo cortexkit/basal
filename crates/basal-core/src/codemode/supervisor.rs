@@ -1263,29 +1263,19 @@ impl Driver {
             return Ok(());
         }
         self.start.times.log(&self.run.run_id, self.worker_took);
+        let (tools, diagnostic_only_tools) = self.worker_catalog();
         let request = ActivationRequest {
             activation_id: 1,
             profile: Profile::Codemode,
-            // Dropped tools keep their names so a call to one reaches the
-            // parent and rejects with a typed reason, not a TypeError.
-            tools: self
-                .start
-                .tools
-                .keys()
-                .chain(self.start.unavailable.keys())
-                .cloned()
-                .chain(self.start.abilities.worker_names())
-                .collect(),
+            tools,
             prelude_hash: self.shared.prelude_hash,
             script: self.run.program.clone(),
             trigger: JsonText::null(),
-            // A worker session's run belongs to no agent. The worker words the
-            // error about a missing tool by it.
-            self_input: if self.run.agent_id.is_empty() {
-                JsonText::new(r#"{"worker":true}"#).expect("static JSON")
-            } else {
-                JsonText::null()
-            },
+            self_input: JsonText::new(
+                json!({"worker": self.run.agent_id.is_empty(), "diagnostic_only_tools": diagnostic_only_tools})
+                    .to_string(),
+            )
+            .expect("codemode metadata fits in a JSON value"),
             params_input: JsonText::null(),
             budgets: Budgets {
                 js_time_micros: 10_000_000,
@@ -2390,6 +2380,42 @@ impl Driver {
         }
     }
 
+    fn asks_a_person(&self, tool: &super::admission::Tool) -> bool {
+        self.start
+            .checks
+            .as_ref()
+            .is_some_and(|checks| checks.plan.asks_a_person(&tool.op))
+    }
+
+    fn worker_catalog(&self) -> (Vec<String>, usize) {
+        let mut usable = Vec::new();
+        let mut diagnostic_only = Vec::new();
+        for (name, tool) in &self.start.tools {
+            if self.asks_a_person(tool) {
+                diagnostic_only.push(name.clone());
+            } else {
+                usable.push(name.clone());
+            }
+        }
+        let abilities = self.start.abilities.worker_names();
+        if self
+            .start
+            .tools
+            .get(super::abilities::TOOL)
+            .is_some_and(|tool| self.asks_a_person(tool))
+        {
+            diagnostic_only.extend(abilities);
+        } else {
+            usable.extend(abilities);
+        }
+        // The prelude hides this suffix from discovery. Calls by exact name
+        // still reach the parent on the usual path for their typed refusal.
+        diagnostic_only.extend(self.start.unavailable.keys().cloned());
+        let count = diagnostic_only.len();
+        usable.extend(diagnostic_only);
+        (usable, count)
+    }
+
     fn hint_for_original_name(&self, message: &mut String) {
         let Some((original, rest)) = message
             .strip_prefix("TypeError: tools.")
@@ -2405,6 +2431,7 @@ impl Driver {
             .start
             .tools
             .get(name.as_ref())
+            .filter(|tool| !self.asks_a_person(tool))
             .and_then(|tool| tool.original_name.as_deref())
             == Some(original)
         {
@@ -2561,9 +2588,7 @@ impl Driver {
             let message = format!("{name} was not admitted for this program");
             return self.refuse(call, Outcome::Refused, "unknown_tool", &message, true);
         };
-        if let Some(checks) = &self.start.checks
-            && checks.plan.asks_a_person(&tool.op)
-        {
+        if self.asks_a_person(tool) {
             let message = format!(
                 "{name} isn't available in programs: a module asks a person to approve this tool's calls, and a program can't wait for that."
             );
@@ -3597,6 +3622,12 @@ fn input_error(error: &jsonschema::ValidationError<'_>, schema: &InputSchema) ->
                 .and_then(|pointer| schema.source.pointer(pointer))
                 .and_then(|object| object.get("properties"))
                 .and_then(|properties| properties.get(name))
+                // An action's form can require a field that the schema
+                // describes only at the top.
+                .or_else(|| {
+                    let top = schema.source.get("properties")?.get(name)?;
+                    path.is_empty().then_some(top)
+                })
                 .and_then(|property| property.get("description"))
                 .and_then(Value::as_str)
                 .map(|description| diagnostic_text(description, 120));
