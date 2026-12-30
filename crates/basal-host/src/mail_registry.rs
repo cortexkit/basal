@@ -55,7 +55,7 @@ struct Page {
     #[serde(deserialize_with = "counter")]
     log_position: u64,
     assignments: Vec<Assignment>,
-    next_cursor: Option<String>,
+    next_cursor: Option<Value>,
 }
 
 fn counter<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
@@ -67,8 +67,12 @@ fn counter<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u64, D::Error> 
 }
 
 /// A single deadline covers the entire read, not one timeout per page.
-pub fn active(transport: &dyn Transport, deadline: Instant) -> Result<Snapshot, Unavailable> {
-    collect(deadline, |params, remaining| {
+pub fn active(
+    transport: &dyn Transport,
+    local_machine_id: &str,
+    deadline: Instant,
+) -> Result<Snapshot, Unavailable> {
+    collect(local_machine_id, deadline, |params, remaining| {
         transport
             .management_with_timeout("entorhinal", "mail.active", params, remaining)
             .map_err(|_| Unavailable::Transport)
@@ -76,11 +80,18 @@ pub fn active(transport: &dyn Transport, deadline: Instant) -> Result<Snapshot, 
 }
 
 fn collect(
+    local_machine_id: &str,
     deadline: Instant,
     mut read: impl FnMut(Value, Duration) -> Result<Value, Unavailable>,
 ) -> Result<Snapshot, Unavailable> {
+    if local_machine_id.len() != 32
+        || !local_machine_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Unavailable::Invalid);
+    }
     let mut params = json!({});
-    let mut seen = HashSet::new();
     let mut ids = HashSet::new();
     let mut addresses = HashSet::new();
     let mut assignments: Vec<Assignment> = Vec::new();
@@ -96,7 +107,7 @@ fn collect(
         if !value["assignments"]
             .as_array()
             .is_some_and(|rows| rows.iter().all(Value::is_object))
-            || value.get("next_cursor").is_some_and(|v| !v.is_string())
+            || value.get("next_cursor").is_some_and(|v| !v.is_object())
         {
             return Err(Unavailable::Invalid);
         }
@@ -112,16 +123,14 @@ fn collect(
             if row.source.module_id() != row.module_id
                 || !valid_id(&row.assignment_id)
                 || !valid_id(&row.agent_id)
-                || !valid_id(&row.computer_id)
+                || row.computer_id != local_machine_id
                 || row.address.is_empty()
                 || row.address.len() > 100
                 || !row.address.bytes().all(|b| b.is_ascii_graphic())
                 || !ids.insert(row.assignment_id.clone())
                 || !addresses.insert(row.address.to_ascii_lowercase())
                 || assignments.last().is_some_and(|last| {
-                    last.computer_id != row.computer_id
-                        || (&last.agent_id, &last.assignment_id)
-                            >= (&row.agent_id, &row.assignment_id)
+                    (&last.agent_id, &last.assignment_id) >= (&row.agent_id, &row.assignment_id)
                 })
             {
                 return Err(Unavailable::Invalid);
@@ -137,7 +146,10 @@ fn collect(
                 assignments,
             });
         };
-        if cursor.is_empty() || !seen.insert(cursor.clone()) {
+        // A cursor before the last row can repeat a page; one beyond it can
+        // silently omit assignments. Require exactly the consumed boundary.
+        let last = assignments.last().ok_or(Unavailable::Incomplete)?;
+        if cursor != json!({"agent_id":last.agent_id,"assignment_id":last.assignment_id}) {
             return Err(Unavailable::Incomplete);
         }
         params = json!({"cursor":cursor});
