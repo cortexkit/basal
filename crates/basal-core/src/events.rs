@@ -448,7 +448,9 @@ pub(crate) fn offer_with(
             receipt(tx, flow, notice, "admitted", ctx.now_ms)?;
             report.admitted += 1;
         }
-        Admission::Duplicate { .. } | Admission::Tombstoned { .. } => report.duplicate += 1,
+        Admission::Duplicate { .. }
+        | Admission::Tombstoned { .. }
+        | Admission::ExchangedEventDuplicate => report.duplicate += 1,
         Admission::RateLimited
         | Admission::Draining
         | Admission::StateBusy

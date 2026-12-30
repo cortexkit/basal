@@ -48,6 +48,8 @@ pub enum Admission {
     Duplicate { run_id: String },
     /// The trigger's run was pruned; its tombstone refuses it again.
     Tombstoned { run_id: String },
+    /// The event was admitted by a store that has since been exchanged.
+    ExchangedEventDuplicate,
     /// Admission is stopped (`drain`).
     Draining,
     /// The script and manifest are not the flow's approved version.
@@ -79,6 +81,9 @@ impl std::fmt::Display for Admission {
                 f,
                 "this trigger has already started run {run_id}, which is no longer kept"
             ),
+            Self::ExchangedEventDuplicate => {
+                f.write_str("this event was already admitted before the store was exchanged")
+            }
             Self::Draining => f.write_str("Basal is being drained and starts no runs"),
             Self::NotApproved => f.write_str("this is not the flow's approved version"),
             Self::Disabled => f.write_str("the flow is disabled"),
@@ -96,7 +101,8 @@ impl Admission {
             Self::Admitted { run_id }
             | Self::Duplicate { run_id }
             | Self::Tombstoned { run_id } => Some(run_id),
-            Self::Draining
+            Self::ExchangedEventDuplicate
+            | Self::Draining
             | Self::NotApproved
             | Self::Disabled
             | Self::RateLimited

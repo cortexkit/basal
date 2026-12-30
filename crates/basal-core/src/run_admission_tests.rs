@@ -376,6 +376,83 @@ fn waiting_catalog_events_queue_until_confirmation() {
 }
 
 #[test]
+fn undo_events_delivered_while_deferred_settle_as_duplicates_at_drain() {
+    use crate::exchanged_requests::{Identity, insert};
+
+    for catalog_wait in [false, true] {
+        let tag = if catalog_wait {
+            "exchanged-catalog"
+        } else {
+            "exchanged-backlog"
+        };
+        let f = Fixture::new(tag);
+        let flow = "waiting";
+        f.event(flow);
+        f.schema();
+        let path = f.path(Arc::new(NoHooks));
+        let context = ctx(100);
+        let different = notice(1);
+        let carried = notice(2);
+        let trigger_key = admission::trigger_key(flow, &carried.trigger_id());
+        let identity = Identity::Event {
+            trigger_key: &trigger_key,
+        };
+        f.store
+            .write(|tx| insert(tx, identity.kind(), identity.digest(), 999))
+            .unwrap();
+
+        if catalog_wait {
+            f.catalog_copy(flow);
+            f.catalog_wait(true);
+        } else {
+            f.store
+                .write(|tx| admission::set_draining(tx, true))
+                .unwrap();
+            assert_eq!(
+                path.admit_events(&[different], &context, || Ok(()))
+                    .unwrap()
+                    .queued,
+                1
+            );
+            f.store
+                .write(|tx| admission::set_draining(tx, false))
+                .unwrap();
+        }
+        let report = path
+            .admit_events(std::slice::from_ref(&carried), &context, || Ok(()))
+            .unwrap();
+        assert_eq!((report.queued, report.admitted), (1, 0), "{tag}");
+        if catalog_wait {
+            assert_eq!(path.drain_event_backlog(&context).unwrap(), 0);
+            f.catalog_wait(false);
+        }
+        assert_eq!(
+            path.drain_event_backlog(&context).unwrap(),
+            usize::from(!catalog_wait),
+            "{tag}"
+        );
+        assert_eq!(path.drain_event_backlog(&context).unwrap(), 0);
+        f.store
+            .read(|conn| {
+                let state: String = conn.query_row(
+                    "SELECT state FROM event_receipts WHERE flow_id=?1 AND event_key=?2",
+                    params![flow, carried.event_key],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(state, "admitted", "{tag}");
+                let ran: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?2)",
+                    params![flow, carried.trigger_id()],
+                    |r| r.get(0),
+                )?;
+                assert!(!ran, "{tag}");
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn recurring_schedule_cap_does_not_count_or_coalesce_events() {
     let f = Fixture::new("schedule-with-events");
     f.approve(

@@ -230,6 +230,71 @@ fn undo_requests_capture_unused_replacement_and_use_the_undo_cutoff() {
 }
 
 #[test]
+fn undo_events_capture_only_event_history_at_or_after_place() {
+    use crate::admission::trigger_key;
+    use crate::exchanged_requests::{self, Identity};
+
+    let f = staged();
+    let at = INPUTS.restored_at_ms;
+    let flow = "雪:\0event:inside-flow-id";
+    let inbox = [
+        ("event:inbox", at),
+        ("event:old-inbox", at - 1),
+        ("schedule:fire", at),
+    ];
+    let tombstones = [
+        ("event:tombstone", at),
+        ("event:old-tombstone", at - 1),
+        ("created:1", at),
+        ("manual:one", at),
+    ];
+    f.store()
+        .write(|tx| {
+            for (trigger, admitted_at) in inbox {
+                tx.execute(
+                    "INSERT INTO trigger_inbox VALUES (?1,?2,1,?2,?3)",
+                    params![flow, trigger, admitted_at],
+                )?;
+            }
+            for (trigger, pruned_at) in tombstones {
+                tx.execute(
+                    "INSERT INTO tombstones VALUES ('trigger',?1,?2,?3)",
+                    params![trigger_key(flow, trigger), trigger, pruned_at],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO tombstones VALUES ('idempotency_key',?1,'not-a-trigger',?2)",
+                params![trigger_key(flow, "event:not-a-trigger"), at],
+            )?;
+            crate::restore_at_rest::undo::mark_used_in_tx(tx)
+        })
+        .unwrap();
+    assert!(
+        exchanged_requests::capture(&read_only(&f), 79, at, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut expected = ["event:inbox", "event:tombstone"].map(|trigger| {
+        Identity::Event {
+            trigger_key: &trigger_key(flow, trigger),
+        }
+        .digest()
+    });
+    expected.sort_unstable();
+    let expected = expected
+        .iter()
+        .map(|digest| crate::ids::hex(digest))
+        .collect::<String>();
+    let captured = read(&f).unwrap();
+    assert_eq!(captured.effects.replacement_use(), ReplacementUse::Used);
+    assert_eq!(
+        serde_json::to_value(&captured.effects).unwrap()["requests"]["event"],
+        expected
+    );
+}
+
+#[test]
 fn outstanding_job_is_waiting_with_exact_scope() {
     let f = staged();
     let seq = queue(f.store());

@@ -3855,23 +3855,35 @@ impl Module {
                 .rt
                 .reconcile_history_lost(&p.run_id, retrigger, &caller.label())
                 .map_err(|e| self.core_error(e))?;
-            let admission = admission.map(|a| {
-                use basal_core::admission::Admission;
-                match a {
-                    Admission::Admitted { run_id } => json!({"state":"admitted","run_id":run_id}),
-                    Admission::Duplicate { run_id } => json!({"state":"duplicate","run_id":run_id}),
-                    Admission::Tombstoned { run_id } => {
-                        json!({"state":"tombstoned","run_id":run_id})
-                    }
-                    Admission::Draining => json!({"state":"draining"}),
-                    Admission::NotApproved => json!({"state":"not_approved"}),
-                    Admission::Disabled => json!({"state":"disabled"}),
-                    Admission::RateLimited => json!({"state":"rate_limited"}),
-                    Admission::StateBusy => json!({"state":"state_busy"}),
-                    Admission::Frozen => json!({"state":"frozen"}),
-                    Admission::RestorePending => json!({"state":"restore_pending"}),
-                }
-            });
+            let admission = admission
+                .map(|a| {
+                    use basal_core::admission::Admission;
+                    Ok(match a {
+                        Admission::Admitted { run_id } => {
+                            json!({"state":"admitted","run_id":run_id})
+                        }
+                        Admission::Duplicate { run_id } => {
+                            json!({"state":"duplicate","run_id":run_id})
+                        }
+                        Admission::Tombstoned { run_id } => {
+                            json!({"state":"tombstoned","run_id":run_id})
+                        }
+                        Admission::Draining => json!({"state":"draining"}),
+                        Admission::NotApproved => json!({"state":"not_approved"}),
+                        Admission::Disabled => json!({"state":"disabled"}),
+                        Admission::RateLimited => json!({"state":"rate_limited"}),
+                        Admission::StateBusy => json!({"state":"state_busy"}),
+                        Admission::Frozen => json!({"state":"frozen"}),
+                        Admission::RestorePending => json!({"state":"restore_pending"}),
+                        Admission::ExchangedEventDuplicate => {
+                            return Err(OpError::new(
+                                "internal",
+                                "manual reconciliation returned an event duplicate",
+                            ));
+                        }
+                    })
+                })
+                .transpose()?;
             return Ok(json!({"run_id": p.run_id, "state": "cancelled", "admission": admission}));
         };
         let resolution = match &p.resolution {

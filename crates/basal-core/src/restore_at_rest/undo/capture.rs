@@ -60,6 +60,7 @@ pub fn capture(
         snapshot,
         i64::from(crate::schema::program_version()),
         undone_at_ms,
+        (replacement_use == ReplacementUse::Used).then_some(restored_at_ms),
     )?;
     let effects = UndoEffects::from_parts(
         run_id.into(),

@@ -17,6 +17,7 @@ use crate::agent_move::restored_use;
 use crate::display::BOUND_PARAMS;
 use crate::dry_run_runtime::PreparedPreview;
 use crate::events::{self, HeaderMatch, Notice};
+use crate::exchanged_requests::{self, Identity};
 use crate::run_store_sql::{self as sql, EpochLsn, LiveRun, RunIdentity};
 use crate::schedule::tick::FireOutcome;
 use crate::schedule::{self, SchedulerConfig, TickReport};
@@ -259,9 +260,10 @@ impl RunAdmission {
         preview_inputs: Option<&RunInputs>,
     ) -> Result<Admission> {
         if retry.is_none() {
+            let trigger_key = admission::trigger_key(flow, trigger_id);
             let tomb: Option<String> = tx
                 .prepare_cached("SELECT run_id FROM tombstones WHERE kind='trigger' AND key=?1")?
-                .query_row([admission::trigger_key(flow, trigger_id)], |r| r.get(0))
+                .query_row([&trigger_key], |r| r.get(0))
                 .optional()?;
             if let Some(run_id) = tomb {
                 return Ok(Admission::Tombstoned { run_id });
@@ -273,6 +275,16 @@ impl RunAdmission {
         ).optional()?;
             if let Some(run_id) = existing {
                 return Ok(Admission::Duplicate { run_id });
+            }
+            if kind == "event"
+                && exchanged_requests::contains(
+                    tx,
+                    Identity::Event {
+                        trigger_key: &trigger_key,
+                    },
+                )?
+            {
+                return Ok(Admission::ExchangedEventDuplicate);
             }
         }
         if crate::standing::flow_catalog_wait(tx, flow)? {
@@ -770,7 +782,7 @@ impl RunAdmission {
                     });
                     let state = match outcome {
                         Ok(Some(Admission::Admitted { .. })) => { admitted += 1; "admitted" }
-                        Ok(Some(Admission::Duplicate { .. } | Admission::Tombstoned { .. })) => "admitted",
+                        Ok(Some(Admission::Duplicate { .. } | Admission::Tombstoned { .. } | Admission::ExchangedEventDuplicate)) => "admitted",
                         Ok(Some(_)) => { blocked.insert(flow); continue; }
                         Ok(None) => "refused",
                         Err(error) if fire_error(&error) => {
