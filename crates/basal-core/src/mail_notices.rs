@@ -10,6 +10,8 @@ mod types;
 #[cfg(test)]
 mod delivery_tests;
 #[cfg(test)]
+mod expiry_tests;
+#[cfg(test)]
 mod test_port;
 
 pub use driver::{AssignmentReport, Driver, Report, Step, Suspension};
