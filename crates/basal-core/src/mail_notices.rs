@@ -7,6 +7,11 @@ mod record;
 mod transitions;
 mod types;
 
+#[cfg(test)]
+mod delivery_tests;
+#[cfg(test)]
+mod test_port;
+
 pub use driver::{AssignmentReport, Driver, Report, Step, Suspension};
 pub use policy::{
     Age, Backoff, BatchTime, Deadline, Debit, MAX_DEBITS, NOTICE_INTERVAL_MS, age, batch_id,
