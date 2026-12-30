@@ -20,6 +20,9 @@ use crate::pool::{PoolConfig, Spawn};
 use crate::process::{SpawnError, WorkerLaunch, WorkerProcess};
 use crate::tool::{Context, InvocationRefusal};
 
+#[path = "swap_undo_requests_tests.rs"]
+mod undo_requests_tests;
+
 const NOW: i64 = 4_000_000_000;
 const CARRIER: &str = "reserved:broca";
 const AGENT: &str = "fixture-agent";
@@ -121,14 +124,18 @@ fn start_placed(run: &RunFixture) -> Module {
             FinishOutcome::Recorded { receipt: None },
         );
     }
+    start_module(run, NOW)
+}
+
+fn start_module(run: &RunFixture, now: i64) -> Module {
     let mut pool = PoolConfig::new(run.data.join("unused-worker"), WorkerLaunch::Plain);
     pool.warm_spares = 0;
     Module::start(
         ModuleConfig {
-            store_path: path,
+            store_path: run.data.join(STORE_FILE),
             durability: Durability::default(),
             runtime: basal_core::Config {
-                clock: basal_core::Clock::manual(NOW),
+                clock: basal_core::Clock::manual(now),
                 ..Default::default()
             },
             pool,

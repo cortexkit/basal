@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use crate::restore_command::inventory::undo_bindings::{
     AtPlace, OriginalLocation, bind_original, check_original,
 };
-use crate::restore_command::undo_handoff::{CaptureWindow, HandoffRecord};
+use crate::restore_command::undo_handoff::{CaptureWindow, HandoffRecord, tests::empty_requests};
 
 use super::super::super::undo_impl::{
     HandoffCapture, PrivateUndoOutcome, ReplacementStart, undo_private,
@@ -44,7 +44,8 @@ fn effects_at(undone_at_ms: i64) -> CapturedUndoEffects {
         "restored_at_ms": RESTORED,
         "undone_at_ms": undone_at_ms,
         "replacement_use": "used",
-        "removals": []
+        "removals": [],
+        "requests": empty_requests(undone_at_ms),
     }))
     .unwrap();
     CapturedUndoEffects {

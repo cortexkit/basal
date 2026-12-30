@@ -8,7 +8,8 @@ use crate::restore_at_rest::{
     stopped::tests::run,
     undo::{
         RemovalDisposition::{self, Confirmed, DefiniteFailure, DenialOnly, Unknown, Waiting},
-        RemovalRecord, RemovalScope, RemovalSource, ReplacementUse, UndoEffects, capture, denial,
+        RemovalRecord, RemovalScope, RemovalSource, ReplacementUse, Requests, UndoEffects, capture,
+        denial,
         tracking::transfer,
     },
 };
@@ -39,7 +40,15 @@ fn removal(seq: i64, flow: &str, id: &str, disposition: RemovalDisposition) -> R
 }
 
 fn effects(replacement_use: ReplacementUse, records: Vec<RemovalRecord>) -> UndoEffects {
-    UndoEffects::from_parts("outgoing".into(), NOW - 10, NOW, replacement_use, records).unwrap()
+    UndoEffects::from_parts(
+        "outgoing".into(),
+        NOW - 10,
+        NOW,
+        replacement_use,
+        records,
+        Requests::empty(NOW).unwrap(),
+    )
+    .unwrap()
 }
 
 fn apply(tx: &Transaction<'_>, exchange: &str, effects: &UndoEffects) -> Result<()> {

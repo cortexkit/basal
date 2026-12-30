@@ -6,6 +6,7 @@ mod encoding;
 pub(crate) mod ended_attempts;
 mod permissions;
 pub(crate) mod regrant;
+mod requests;
 mod timing;
 mod transaction;
 pub(in crate::restore_at_rest) mod use_mark;
@@ -18,6 +19,7 @@ pub use use_mark::ReplacementUse;
 pub(crate) use use_mark::mark_used_in_tx;
 
 use encoding::Named;
+use requests::Requests;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
 
@@ -43,8 +45,8 @@ pub struct CapturedUndoEffects {
     pub digest: UndoEffectsDigest,
 }
 
-/// Versioned, ordered evidence from exactly one restore. It contains neither
-/// paths nor requests read from the backup.
+/// Versioned, ordered evidence from exactly one restore. Request identifiers
+/// are digests only; neither request contents nor results are carried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UndoEffects {
     version: u32,
@@ -53,6 +55,7 @@ pub struct UndoEffects {
     undone_at_ms: i64,
     replacement_use: ReplacementUse,
     removals: Vec<RemovalRecord>,
+    requests: Requests,
 }
 
 impl UndoEffects {
@@ -70,6 +73,7 @@ impl UndoEffects {
             undone_at_ms,
             ReplacementUse::Unused,
             Vec::new(),
+            Requests::empty(undone_at_ms)?,
         )
         .map_err(|reason| CoreError::Invalid(reason.into()))?;
         Ok(CapturedUndoEffects {
@@ -108,12 +112,13 @@ impl UndoEffects {
         Sha256::digest(self.canonical_json()).into()
     }
 
-    pub(super) fn from_parts(
+    fn from_parts(
         run_id: String,
         restored_at_ms: i64,
         undone_at_ms: i64,
         replacement_use: ReplacementUse,
         removals: Vec<RemovalRecord>,
+        requests: Requests,
     ) -> std::result::Result<Self, &'static str> {
         let effects = Self {
             version: VERSION,
@@ -122,6 +127,7 @@ impl UndoEffects {
             undone_at_ms,
             replacement_use,
             removals,
+            requests,
         };
         effects.validate()?;
         Ok(effects)
@@ -132,6 +138,7 @@ impl UndoEffects {
             return Err("Undo run id is empty");
         }
         timing::validate_times(self.restored_at_ms, self.undone_at_ms)?;
+        self.requests.validate(self.undone_at_ms)?;
         for record in &self.removals {
             record.validate()?;
         }
@@ -157,6 +164,7 @@ impl<'de> Deserialize<'de> for UndoEffects {
             undone_at_ms: i64,
             replacement_use: ReplacementUse,
             removals: Vec<Named<RemovalRecord>>,
+            requests: Named<Requests>,
         }
 
         let Named(fields) = Named::<Fields>::deserialize(deserializer)?;
@@ -173,6 +181,7 @@ impl<'de> Deserialize<'de> for UndoEffects {
                 .into_iter()
                 .map(|Named(record)| record)
                 .collect(),
+            fields.requests.0,
         )
         .map_err(de::Error::custom)
     }

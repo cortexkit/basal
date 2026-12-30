@@ -1,9 +1,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::num::NonZeroU32;
 
+use basal_core::exchanged_requests::carried_expiry;
 use basal_core::restore_at_rest::undo::{
     RemovalDisposition, RemovalRecord, RemovalScope, RemovalSource, ReplacementUse,
 };
+use serde_json::{Value, json};
 
 use super::*;
 use crate::restore_command::test_support::{PRIVATE_NOTE, RUN_ID, private_tempdir};
@@ -54,13 +56,13 @@ fn outgoing() -> OutgoingFingerprint {
     }
 }
 
-fn removal(index: usize, extra: usize) -> RemovalRecord {
+fn removal(index: usize) -> RemovalRecord {
     let version = NonZeroU32::MIN;
     RemovalRecord {
         source: RemovalSource::LocalJob {
             seq: 1_000_000 + i64::try_from(index).unwrap(),
         },
-        flow_id: format!("flow-a{}", "a".repeat(extra)),
+        flow_id: "flow-a".to_owned(),
         install_id: "install-b".to_owned(),
         scope: RemovalScope::OneVersion { version },
         version,
@@ -79,6 +81,7 @@ pub(in crate::restore_command) fn capture(count: usize, extra: usize) -> Capture
         undone_at_ms: i64,
         replacement_use: ReplacementUse,
         removals: Vec<RemovalRecord>,
+        requests: Value,
     }
 
     let fixture = EffectsFixture {
@@ -87,16 +90,29 @@ pub(in crate::restore_command) fn capture(count: usize, extra: usize) -> Capture
         restored_at_ms: RESTORED,
         undone_at_ms: UNDONE,
         replacement_use: ReplacementUse::Used,
-        removals: (0..count)
-            .map(|index| removal(index, if index + 1 == count { extra } else { 0 }))
-            .collect(),
+        removals: (0..count).map(removal).collect(),
+        requests: empty_requests(UNDONE),
     };
-    let effects: UndoEffects =
-        serde_json::from_slice(&serde_json::to_vec(&fixture).unwrap()).unwrap();
+    let mut value = serde_json::to_value(fixture).unwrap();
+    if extra != 0 {
+        let flow_id = &mut value["removals"][count - 1]["flow_id"];
+        *flow_id = Value::String("a".repeat(flow_id.as_str().unwrap().len() + extra));
+    }
+    let effects: UndoEffects = serde_json::from_value(value).unwrap();
     CapturedUndoEffects {
         digest: effects.digest(),
         effects,
     }
+}
+
+pub(in crate::restore_command) fn empty_requests(undone_at_ms: i64) -> Value {
+    json!({
+        "expires_at": carried_expiry(undone_at_ms).unwrap(),
+        "flow_call": "",
+        "program_call": "",
+        "program_run": "",
+        "event": "",
+    })
 }
 
 fn record(destination: &Path, original: Original, captured: CapturedUndoEffects) -> HandoffRecord {
@@ -468,22 +484,21 @@ fn reads_multi_removal_record_larger_than_a_move_receipt() {
 fn enforces_inclusive_limit_on_write_read_and_excess_trailing_bytes() {
     let dir = private_tempdir();
     let path = dir.path().join("record");
-    assert_eq!(HANDOFF_RECORD_LIMIT, 16 * 1024 * 1024);
+    assert_eq!(HANDOFF_RECORD_LIMIT, 256 * 1024 * 1024);
 
-    let empty = record(dir.path(), database(), capture(0, 0))
+    let base = record(dir.path(), database(), capture(1, 0))
         .encode()
-        .unwrap();
-    let row_with_comma = serde_json::to_vec(&removal(0, 0)).unwrap().len() + 1;
-    let budget = HANDOFF_RECORD_LIMIT - empty.as_bytes().len() + 1;
-    let count = budget / row_with_comma;
-    let extra = budget % row_with_comma;
+        .unwrap()
+        .as_bytes()
+        .len();
+    let extra = HANDOFF_RECORD_LIMIT - base;
     let write = |record: HandoffRecord| -> io::Result<usize> {
         let encoded = record.encode()?;
         fs::write(&path, encoded.as_bytes())?;
         Ok(encoded.as_bytes().len())
     };
 
-    let over = record(dir.path(), database(), capture(count, extra + 1));
+    let over = record(dir.path(), database(), capture(1, extra + 1));
     assert_eq!(
         serde_json::to_vec(&over).unwrap().len(),
         HANDOFF_RECORD_LIMIT + 1
@@ -491,10 +506,10 @@ fn enforces_inclusive_limit_on_write_read_and_excess_trailing_bytes() {
     assert_eq!(write(over).unwrap_err().kind(), ErrorKind::InvalidData);
     assert!(!path.exists());
 
-    let exact = record(dir.path(), database(), capture(count, extra));
+    let exact = record(dir.path(), database(), capture(1, extra));
     assert_eq!(write(exact).unwrap(), HANDOFF_RECORD_LIMIT);
     let (decoded, _) = HandoffRecord::read(File::open(&path).unwrap()).unwrap();
-    assert_eq!(decoded.effects().removals().len(), count);
+    assert_eq!(decoded.effects().removals().len(), 1);
     OpenOptions::new()
         .append(true)
         .open(&path)

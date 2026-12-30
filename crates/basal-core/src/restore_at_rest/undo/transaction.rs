@@ -57,6 +57,7 @@ pub fn apply(
         }
         transfer::apply_in_tx(tx, inputs.exchange_id, effects)?;
         timing::apply_in_tx(tx, inputs.exchange_id, effects)?;
+        effects.requests.apply_in_tx(tx)?;
         Ok(ApplyOutcome::Applied)
     })
 }
