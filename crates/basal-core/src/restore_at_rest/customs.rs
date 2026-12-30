@@ -1,11 +1,27 @@
 use std::collections::BTreeSet;
 
 use basal_host::consent::InstallKind;
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, types};
 
 use crate::{Result, cards};
 
 pub(crate) mod resume;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoredCustomOrigin {
+    OwnComputer,
+    AnotherComputer,
+}
+
+impl types::FromSql for RestoredCustomOrigin {
+    fn column_result(value: types::ValueRef<'_>) -> types::FromSqlResult<Self> {
+        match value.as_str()? {
+            "own_computer" => Ok(Self::OwnComputer),
+            "another_computer" => Ok(Self::AnotherComputer),
+            _ => Err(types::FromSqlError::InvalidType),
+        }
+    }
+}
 
 pub(crate) fn pin(conn: &Connection, flow: &str) -> Result<Option<u32>> {
     Ok(conn
@@ -66,10 +82,12 @@ pub(super) fn finish(
 ) -> Result<()> {
     // Restore release has already closed copied approval cards and cleared
     // their providers. Keep each wait, but detach its attempt without adding
-    // a withdrawal in the new store.
+    // a withdrawal in the new store. A replacement supersedes the old origin;
+    // a restore on this computer must not erase a previous move to it.
     tx.execute(
-        "UPDATE restored_customs SET install_id=NULL, revision=revision+1",
-        [],
+        "UPDATE restored_customs SET install_id=NULL, revision=revision+1,
+             origin=CASE WHEN ?1 THEN 'another_computer' ELSE origin END",
+        [replacement_checks_pending],
     )?;
     if !replacement_checks_pending {
         return Ok(());
@@ -89,8 +107,8 @@ pub(super) fn finish(
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut save = tx.prepare(
-        "INSERT INTO restored_customs (flow_id,version,code_hash)
-         SELECT flow_id,version,code_hash FROM installs
+        "INSERT INTO restored_customs (flow_id,version,code_hash,origin)
+         SELECT flow_id,version,code_hash,'another_computer' FROM installs
          WHERE flow_id=?1 AND version=(SELECT approved_version FROM flows WHERE flow_id=?1)",
     )?;
     let mut clear_head = tx.prepare("UPDATE flows SET approved_version=NULL WHERE flow_id=?1")?;

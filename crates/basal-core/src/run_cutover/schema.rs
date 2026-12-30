@@ -40,7 +40,7 @@ pub(crate) fn check_restored_customs_layout(conn: &rusqlite::Connection) -> crat
     let supported: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='restored_customs')
             AND (SELECT COUNT(*) FROM pragma_table_info('restored_customs')
-                 WHERE name IN ('flow_id', 'version', 'code_hash', 'install_id', 'revision')) = 5
+                  WHERE name IN ('flow_id', 'version', 'code_hash', 'install_id', 'revision', 'origin')) = 6
             AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='restored_customs'
                  AND name IN ('restored_customs_ordinary_pin', 'restored_customs_immutable_pin')) = 2",
         [],

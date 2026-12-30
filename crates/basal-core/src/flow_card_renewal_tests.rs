@@ -198,8 +198,8 @@ fn a_restored_pin_with_an_expired_card_is_not_renewed() {
     rt.store()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO restored_customs (flow_id,version,code_hash,revision)
-                 SELECT flow_id,version,code_hash,2 FROM installs WHERE flow_id=?1",
+                "INSERT INTO restored_customs (flow_id,version,code_hash,revision,origin)
+                 SELECT flow_id,version,code_hash,2,'another_computer' FROM installs WHERE flow_id=?1",
                 [FLOW],
             )?;
             Ok(())

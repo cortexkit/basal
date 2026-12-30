@@ -380,6 +380,66 @@ fn restored_resume_handler_pins_reads_and_refuses_non_operator_or_removed() {
 }
 
 #[test]
+fn restored_resume_handler_names_a_wait_from_this_computer() {
+    let (module, dir, saved, _, provider) =
+        restored_fixture("restored-handler-own-origin", true, true);
+    // Model a wait for a keyed automation from a backup of this computer.
+    module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE restored_customs SET origin='own_computer' WHERE flow_id=?1",
+                [FLOW],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let agent = Caller::Agent {
+        agent_id: "ALF".into(),
+        scope_ref: "scope-fixture".into(),
+        scope_kind: subc_protocol::scope::ScopeKind::Head,
+    };
+    let error = module
+        .handle(
+            &agent,
+            "flow.install",
+            json!({"script":saved.script,"manifest":saved.manifest}),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "not_permitted");
+    assert_eq!(
+        error.message,
+        "This automation was restored from a backup. The operator has to resume it in Automations."
+    );
+    assert!(provider.sends.lock().unwrap().is_empty());
+
+    *provider.replies.lock().unwrap() = [Ok("own-computer-card".into())].into();
+    let error = enable(&module, &Caller::OperatorApp).unwrap_err();
+    assert_eq!(error.code, "waiting_for_card");
+    let sends = provider.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    let sent = &sends[0];
+    assert!(sent["facts"].as_array().unwrap().iter().any(|fact| {
+        fact["label"] == "Why you're asked"
+            && fact["value"] == "This automation was restored from a backup. It needs your approval again to use its saved key."
+    }));
+    assert!(
+        sent["capabilities"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["label"] == "Uses secrets"
+                    && row["value"] == "saved-key (credential key:report) for x.test"
+            })
+    );
+    drop(sends);
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn restored_resume_handler_agrees_with_both_views_while_the_owner_is_away() {
     let (module, dir, _, _, provider) = restored_fixture("restored-handler-owner", false, true);
     saved_row(&module, None, &["resume", "uninstall"]);

@@ -23,6 +23,7 @@ use crate::error::{CoreError, Result};
 use crate::flow_actions::FlowFacts;
 use crate::ids::code_hash;
 use crate::manifest::{Audience, Manifest, ManifestError, OpRef, TargetAuthority};
+use crate::restore_at_rest::RestoredCustomOrigin;
 use crate::restore_at_rest::undo::mark_used_in_tx as mark_replacement_used;
 use crate::runtime::Runtime;
 use crate::schedule::{self, Approval, ScheduledFlow, SchedulerConfig};
@@ -194,7 +195,7 @@ pub enum InstallError {
     },
     CatalogCheckPending,
     CatalogPinNotInstalled,
-    RestoredApprovalRequired,
+    RestoredApprovalRequired(RestoredCustomOrigin),
     RestoredVersionRemoved,
     /// An agent tried to enable a flow whose current disable it did not
     /// make itself (the operator's, or the runtime's auto-disable).
@@ -367,10 +368,13 @@ impl std::fmt::Display for InstallError {
                 f,
                 "{flow_id} v{version} was revoked and can't be approved again; install a new version"
             )?,
-            Self::RestoredApprovalRequired => {
-                return f.write_str(
-                    "This automation came from another computer. The operator has to resume it in Automations.",
-                );
+            Self::RestoredApprovalRequired(origin) => {
+                return f.write_str(match origin {
+                    RestoredCustomOrigin::OwnComputer =>
+                        "This automation was restored from a backup. The operator has to resume it in Automations.",
+                    RestoredCustomOrigin::AnotherComputer =>
+                        "This automation came from another computer. The operator has to resume it in Automations.",
+                });
             }
             Self::RestoredVersionRemoved => {
                 f.write_str("the operator removed this saved version")?
@@ -1326,14 +1330,14 @@ pub(crate) fn refuse_restored_install(
 ) -> std::result::Result<(), InstallError> {
     let restored = conn
         .query_row(
-            "SELECT w.version,i.state='approved' OR i.approved_at IS NOT NULL,i.revoked_at IS NOT NULL
+            "SELECT w.version,i.state='approved' OR i.approved_at IS NOT NULL,i.revoked_at IS NOT NULL,w.origin
              FROM restored_customs w JOIN installs i USING(flow_id)
              WHERE w.flow_id=?1 AND i.version=?2 AND i.version<=w.version",
             params![flow_id, version],
-            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)),
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((pin, previously_approved, revoked)) = restored else {
+    let Some((pin, previously_approved, revoked, origin)) = restored else {
         return Ok(());
     };
     Err(if revoked {
@@ -1345,7 +1349,7 @@ pub(crate) fn refuse_restored_install(
         if uninstalled(conn, flow_id)? {
             InstallError::RestoredVersionRemoved
         } else {
-            InstallError::RestoredApprovalRequired
+            InstallError::RestoredApprovalRequired(origin)
         }
     } else {
         InstallError::StaleVersion {
@@ -3175,14 +3179,21 @@ fn refuse_restored_enable(
     conn: &Connection,
     flow_id: &str,
 ) -> std::result::Result<(), InstallError> {
-    if let Some(version) = crate::restore_at_rest::customs::pin(conn, flow_id)? {
+    let wait = conn
+        .query_row(
+            "SELECT version,origin FROM restored_customs WHERE flow_id=?1",
+            [flow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((version, origin)) = wait {
         return Err(if revocation(conn, flow_id, version)?.is_some() {
             InstallError::Revoked {
                 flow_id: flow_id.to_owned(),
                 version,
             }
         } else {
-            InstallError::RestoredApprovalRequired
+            InstallError::RestoredApprovalRequired(origin)
         });
     }
     Ok(())
