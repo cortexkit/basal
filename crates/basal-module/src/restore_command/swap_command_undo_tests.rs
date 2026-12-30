@@ -117,7 +117,8 @@ async fn undo_command_resumes_every_observed_cut_with_one_applied_exchange() {
                         Arc::new(basal_core::NoHooks)
                     )
                     .err()
-                    .unwrap(),
+                    .unwrap()
+                    .detail,
                     "an unfinished Undo must complete before Automations can start"
                 );
                 assert_eq!(snapshot(run.root.path()), before);
