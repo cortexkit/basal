@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json};
 
-use super::super::{ReplacementUse, UndoEffects, capture};
+use super::super::{ApplyInputs, ApplyOutcome, ReplacementUse, UndoEffects, capture};
 use super::apply_in_tx;
 use crate::restore_at_rest::{Inputs, interrupted::tests::Fixture, prepare};
 use crate::runtime_authorization_regressions::TestRuntime;
@@ -361,55 +361,159 @@ fn lifecycle(rt: &Runtime) -> Vec<(String, Value)> {
 }
 
 #[test]
-fn schedule_undo_apply_one_shots_keep_instance_and_skip_even_on_resume() {
+fn schedule_undo_apply_ends_active_one_shot_with_next_due() {
+    ends_active_one_shot(false);
+}
+
+#[test]
+fn schedule_undo_apply_ends_active_one_shot_with_only_a_plan() {
+    ends_active_one_shot(true);
+}
+
+fn register_reminder(rt: &Runtime, fire_is_due: bool) {
+    let mut manifest = json!({
+        "id":"remind-at","version":1,"purpose":"Send a reminder.",
+        "explanation":"Exercises the next date announced by a resumed reminder.",
+        "trigger":{"schedule":{"at":"$params.at","missed":"once"}},
+        "params":{"at":{"type":"timestamp","max_ahead":"7d"}},
+        "template":{"max_per_agent":4,"max_lifetime":"7d"},
+        "sinks":[{"kind":"wait"}]
+    });
+    if fire_is_due {
+        manifest["template"]["fire_is_due"] = json!(true);
+    }
+    rt.register_approved_package_fixture("return true;", &manifest.to_string())
+        .unwrap();
+}
+
+fn instantiate_reminder(rt: &Runtime, due: i64) -> String {
+    let reply = rt
+        .instantiate(
+            "remind-at",
+            1,
+            "BASAL",
+            &json!({"at":at(due).to_string()}),
+            "1h",
+        )
+        .unwrap();
+    reply["flow_id"].as_str().unwrap().into()
+}
+
+fn apply_exchange(rt: &Runtime, exchange_id: &str, effects: &UndoEffects) -> ApplyOutcome {
+    super::super::apply(
+        rt.store(),
+        ApplyInputs {
+            exchange_id,
+            run_id: effects.run_id(),
+            restored_at_ms: effects.restored_at_ms(),
+            undone_at_ms: effects.undone_at_ms(),
+            effects_digest: effects.digest(),
+        },
+        effects,
+    )
+    .unwrap()
+}
+
+fn ends_active_one_shot(planned_only: bool) {
+    let now = 1_000_000;
+    let due = now + 3_600_000;
+    let cutoff = due + 1;
+    let f = runtime(now);
+    let rt = &f.rt;
+    register_reminder(rt, true);
+    let flow = instantiate_reminder(rt, due);
+    if planned_only {
+        rt.store()
+            .write(|tx| {
+                schedule::tick::plan_flow(
+                    tx,
+                    &flow,
+                    at(due),
+                    &schedule::SchedulerConfig::default(),
+                )?;
+                assert_eq!(planned(tx, &flow)?, [due]);
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        stored(rt, &flow).0.next_due,
+        (!planned_only).then(|| at(due))
+    );
+    let before = lifecycle(rt);
+    assert_eq!(before.len(), 1);
+    let effects = used("restore", due, cutoff);
+    assert_eq!(
+        apply_exchange(rt, "exchange", &effects),
+        ApplyOutcome::Applied
+    );
+
+    let notices = lifecycle(rt);
+    assert_eq!(
+        notices.len(),
+        2,
+        "expected one lifecycle event for the skipped reminder"
+    );
+    assert_eq!(&notices[..1], before);
+    let (name, body) = &notices[1];
+    assert_eq!(name, "flow_instance_ended");
+    let seq = body["seq"].as_i64().unwrap();
+    assert!(seq > before[0].1["seq"].as_i64().unwrap() && seq >= cutoff);
+    assert_eq!(
+        body,
+        &json!({
+            "flow_id": flow, "template": "remind-at", "version": 1, "agent_id": "BASAL",
+            "expires_at": before[0].1["expires_at"], "seq": seq, "next_fire_at_ms": null,
+            "fire_is_due": true,
+        })
+    );
+    assert_eq!(rt.live_instances().unwrap()["instances"], json!([]));
+    let ended = stored(rt, &flow);
+    assert_eq!(ended.0.state, schedule::ScheduleState::Disabled);
+    assert_eq!(ended.0.next_due, None);
+    assert!(rt.store().read(|c| planned(c, &flow)).unwrap().is_empty());
+
+    rt.config().clock.set(cutoff);
+    let f = f.reopen_serving();
+    let rt = &f.rt;
+    assert!(fire_times(rt, cutoff).is_empty());
+    assert_eq!(
+        apply_exchange(rt, "exchange", &effects),
+        ApplyOutcome::AlreadyApplied
+    );
+    assert_eq!(
+        apply_exchange(rt, "later", &used("another-restore", due, cutoff + 1)),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(stored(rt, &flow), ended);
+    assert!(fire_times(rt, cutoff + 1).is_empty());
+    assert_eq!(lifecycle(rt), notices);
+    rt.store()
+        .read(|c| {
+            for table in ["trigger_inbox", "live_runs", "run_history"] {
+                assert_eq!(
+                    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))?,
+                    0,
+                    "{table}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn schedule_undo_apply_paused_one_shots_keep_instance_and_skip_even_on_resume() {
     let now = 1_000_000;
     let due = now + 3_600_000;
     let operator = Actor::Operator("operator".into());
-    for (paused, planned_only, before_placement) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, false, true),
-    ] {
+    for before_placement in [false, true] {
         let f = runtime(now);
         let rt = &f.rt;
-        let manifest = json!({
-            "id":"remind-at","version":1,"purpose":"Send a reminder.",
-            "explanation":"Exercises the next date announced by a resumed reminder.",
-            "trigger":{"schedule":{"at":"$params.at","missed":"once"}},
-            "params":{"at":{"type":"timestamp","max_ahead":"7d"}},
-            "template":{"max_per_agent":4,"max_lifetime":"7d","fire_is_due":true},
-            "sinks":[{"kind":"wait"}]
-        });
-        rt.register_approved_package_fixture("return true;", &manifest.to_string())
-            .unwrap();
-        let reply = rt
-            .instantiate(
-                "remind-at",
-                1,
-                "BASAL",
-                &json!({"at":at(due).to_string()}),
-                "1h",
-            )
-            .unwrap();
-        let flow = reply["flow_id"].as_str().unwrap();
-        if paused {
-            assert!(rt.disable_flow(flow, &operator, "manual stop").unwrap());
-        }
-        if planned_only {
-            rt.store()
-                .write(|tx| {
-                    schedule::tick::plan_flow(
-                        tx,
-                        flow,
-                        at(due),
-                        &schedule::SchedulerConfig::default(),
-                    )?;
-                    assert_eq!(planned(tx, flow)?, [due]);
-                    Ok(())
-                })
-                .unwrap();
-        }
+        register_reminder(rt, true);
+        let flow = &instantiate_reminder(rt, due);
+        assert!(rt.disable_flow(flow, &operator, "manual stop").unwrap());
         let notices = lifecycle(rt);
         let state = stored(rt, flow).0.state;
         let cutoff = due + 1;
@@ -418,14 +522,12 @@ fn schedule_undo_apply_one_shots_keep_instance_and_skip_even_on_resume() {
         assert_eq!(stored(rt, flow).0.state, state);
         assert_eq!(lifecycle(rt), notices);
         let live = rt.live_instances().unwrap();
-        assert_eq!(live["instances"][0]["flow_id"], flow);
+        assert_eq!(live["instances"][0]["flow_id"], flow.as_str());
         assert_eq!(live["instances"][0]["next_fire_at_ms"], Value::Null);
         assert!(rt.store().read(|c| planned(c, flow)).unwrap().is_empty());
 
         rt.config().clock.set(cutoff);
-        if paused {
-            assert!(rt.enable_flow_as(flow, &operator).unwrap());
-        }
+        assert!(rt.enable_flow_as(flow, &operator).unwrap());
         if before_placement {
             assert_eq!(stored(rt, flow).0.next_due, Some(at(due)));
             assert_eq!(fire_times(rt, cutoff), [due]);

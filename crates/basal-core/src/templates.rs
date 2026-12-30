@@ -2767,6 +2767,15 @@ pub(crate) fn expired(conn: &rusqlite::Connection, flow_id: &str, now: i64) -> c
 
 pub(crate) fn end(tx: &rusqlite::Transaction<'_>, flow_id: &str, now: i64) -> crate::Result<bool> {
     expire_schedules(tx, now)?;
+    end_without_expiry_pass(tx, flow_id, now)
+}
+
+/// Ends just the selected instance, without running global expiry maintenance.
+pub(crate) fn end_without_expiry_pass(
+    tx: &rusqlite::Transaction<'_>,
+    flow_id: &str,
+    now: i64,
+) -> crate::Result<bool> {
     let changed = mark_instance_removed(tx, flow_id, now)?;
     if changed {
         crate::decisions::close_stale_reenable(tx, flow_id, now)?;

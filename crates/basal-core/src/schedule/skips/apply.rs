@@ -1,10 +1,10 @@
 use jiff::Timestamp;
 use rusqlite::{Transaction, params};
 
-use super::{Windows, suppressed_plan_sql};
+use super::{Windows, planned_generation_sql, suppressed_plan_sql};
 use crate::Result;
-use crate::schedule::When;
-use crate::schedule::table::{self, ScheduleRow, due_error, from_ms, to_ms};
+use crate::schedule::table::{self, ScheduleRow, due_error, from_ms, to_ms, version_sql};
+use crate::schedule::{ScheduleState, When, fire_trigger_id};
 
 pub(crate) fn apply_undo(
     tx: &Transaction<'_>,
@@ -18,8 +18,11 @@ pub(crate) fn apply_undo(
     let before = from
         .map(|from| from_ms(from - 1, "Undo timer lower bound"))
         .transpose()?;
+    let mut skipped_one_times = Vec::new();
     for row in table::list(tx)? {
-        skip_schedule(tx, exchange_id, &row, before, from, through)?;
+        if let Some(due) = skip_schedule(tx, exchange_id, &row, before, from, through)? {
+            skipped_one_times.push((row.flow_id, due));
+        }
     }
 
     // Some fires outlive their schedule, and others remain after the next due
@@ -48,6 +51,9 @@ pub(crate) fn apply_undo(
             delete.execute([flow])?;
         }
     }
+    for (flow, due) in skipped_one_times {
+        end_skipped_instance(tx, &flow, due, cutoff)?;
+    }
     Ok(())
 }
 
@@ -58,7 +64,7 @@ fn skip_schedule(
     before: Option<Timestamp>,
     from: Option<i64>,
     through: Timestamp,
-) -> Result<()> {
+) -> Result<Option<Timestamp>> {
     let compiled = row.compiled()?;
     let next_after = |after: Timestamp| {
         compiled
@@ -78,7 +84,7 @@ fn skip_schedule(
         .next_due
         .is_some_and(|at| contains(current_from, cutoff, at));
     if !has_regular && !skip_next {
-        return Ok(());
+        return Ok(None);
     }
     tx.execute(
         "INSERT INTO undo_schedule_skips
@@ -93,9 +99,16 @@ fn skip_schedule(
             cutoff
         ],
     )?;
-    if skip_next && !crate::agent_move::flow_held(tx, &row.flow_id)? {
-        // A one-shot is cleared, not fired or ended. The durable skip keeps
-        // a paused reminder from getting this due time back on Resume.
+    let one_time = match compiled.when {
+        When::At { at } if has_regular && row.state == ScheduleState::Active => Some(at),
+        _ => None,
+    };
+    if (!skip_next && one_time.is_none()) || crate::agent_move::flow_held(tx, &row.flow_id)? {
+        return Ok(None);
+    }
+    if skip_next {
+        // The durable skip also keeps a paused reminder from getting this due
+        // time back on Resume.
         let mut next = next_after(through)?;
         if next.is_some() {
             // A previous exchange may also cover the first candidate after this
@@ -106,7 +119,70 @@ fn skip_schedule(
             "UPDATE schedules SET next_due_ms=?2, updated_at=?3 WHERE flow_id=?1",
             params![row.flow_id, next.map(to_ms), cutoff],
         )?;
-        crate::template_events::enqueue_rescheduled(tx, &row.flow_id, cutoff)?;
+        if next.is_some() {
+            crate::template_events::enqueue_rescheduled(tx, &row.flow_id, cutoff)?;
+        }
+    }
+    let Some(due) = one_time else {
+        return Ok(None);
+    };
+    // Planning clears a one-time cursor before admission. A missing cursor
+    // alone does not tell us that Undo skipped this occurrence.
+    if row.next_due == Some(due) || (row.next_due.is_none() && has_current_plan(tx, row, due)?) {
+        Ok(Some(due))
+    } else {
+        Ok(None)
+    }
+}
+
+fn has_current_plan(tx: &Transaction<'_>, row: &ScheduleRow, due: Timestamp) -> Result<bool> {
+    let generation = planned_generation_sql("fire");
+    Ok(tx
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM schedule_fires fire
+             WHERE fire.flow_id=?1 AND fire.due_ms=?2 AND fire.version=?3 AND {generation}=?4)"
+        ))?
+        .query_row(
+            params![
+                row.flow_id,
+                to_ms(due),
+                version_sql(row.version)?,
+                row.generation
+            ],
+            |r| r.get(0),
+        )?)
+}
+
+fn end_skipped_instance(
+    tx: &Transaction<'_>,
+    flow: &str,
+    due: Timestamp,
+    cutoff: i64,
+) -> Result<()> {
+    let trigger = fire_trigger_id(due);
+    // End deletes all plans and captures live runs. Leave the instance open
+    // if any work is still owed or a run for this date was already admitted.
+    let can_end = tx
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM template_instances t JOIN flows f USING(flow_id)
+             WHERE f.flow_id=?1 AND f.state='enabled' AND f.removed=0 AND t.expires_at>?2
+             AND NOT EXISTS (SELECT 1 FROM schedule_fires WHERE flow_id=?1)
+             AND NOT EXISTS (SELECT 1 FROM live_runs WHERE flow_id=?1)
+             AND NOT EXISTS (SELECT 1 FROM trigger_inbox WHERE flow_id=?1 AND trigger_id=?3)
+             AND NOT EXISTS (SELECT 1 FROM run_history WHERE flow_id=?1 AND trigger_id=?3)
+             AND NOT EXISTS (SELECT 1 FROM tombstones WHERE kind='trigger' AND key=?4))",
+        )?
+        .query_row(
+            params![
+                flow,
+                cutoff,
+                trigger,
+                crate::admission::trigger_key(flow, &trigger)
+            ],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if can_end {
+        crate::templates::end_without_expiry_pass(tx, flow, cutoff)?;
     }
     Ok(())
 }
