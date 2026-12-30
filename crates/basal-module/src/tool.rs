@@ -17,6 +17,27 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use subc_protocol::{ErrorBody, Principal, scope::ScopeStamp};
 
+/// A restore refusal goes to the caller without updating the tool display.
+#[derive(Debug)]
+pub(crate) enum InvocationRefusal {
+    Ordinary(ErrorBody),
+    Restored(ErrorBody),
+}
+
+impl InvocationRefusal {
+    pub(crate) fn into_error(self) -> ErrorBody {
+        match self {
+            Self::Ordinary(error) | Self::Restored(error) => error,
+        }
+    }
+}
+
+impl From<ErrorBody> for InvocationRefusal {
+    fn from(error: ErrorBody) -> Self {
+        Self::Ordinary(error)
+    }
+}
+
 const SYSTEM_TEXT: &str = include_str!("codemode_system_text.md");
 const FLOWS_SKILL: &str = include_str!("../../../skills/flows/SKILL.md");
 

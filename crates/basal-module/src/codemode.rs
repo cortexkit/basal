@@ -11,6 +11,7 @@ use basal_core::channel::{ChannelError, WorkerChannel, WorkerSource};
 use basal_core::codemode::admission::{self, Admission};
 use basal_core::codemode::supervisor::{Hold, Supervisor};
 use basal_core::codemode::{READ_ON, RESULT_NOT_KEPT, store};
+use basal_core::exchanged_requests;
 use basal_core::{Clock, CoreError, Store};
 use basal_host::Host;
 use basal_host::tool_reply::omit_app_causes;
@@ -23,6 +24,7 @@ use subc_protocol::ErrorBody;
 
 use crate::key_lock::KeyLocks;
 use crate::pool::{Binding, Pool};
+use crate::tool::InvocationRefusal;
 
 mod admission_wait;
 mod large_result;
@@ -58,28 +60,6 @@ pub(crate) struct Invocation {
     record: Option<CallRecord>,
 }
 
-/// The wire replies are identical to ordinary misses. Only the serving code
-/// needs to know that there must be no display write or observer.
-#[derive(Debug)]
-pub(crate) enum InvocationRefusal {
-    Ordinary(ErrorBody),
-    Restored(ErrorBody),
-}
-
-impl InvocationRefusal {
-    pub(crate) fn into_error(self) -> ErrorBody {
-        match self {
-            Self::Ordinary(error) | Self::Restored(error) => error,
-        }
-    }
-}
-
-impl From<ErrorBody> for InvocationRefusal {
-    fn from(error: ErrorBody) -> Self {
-        Self::Ordinary(error)
-    }
-}
-
 impl From<admission::Refusal> for InvocationRefusal {
     fn from(refusal: admission::Refusal) -> Self {
         let error = if let Some(field) = refusal.field {
@@ -89,7 +69,8 @@ impl From<admission::Refusal> for InvocationRefusal {
         };
         match refusal.origin {
             admission::RefusalOrigin::Ordinary => Self::Ordinary(error),
-            admission::RefusalOrigin::RestoredProgram => Self::Restored(error),
+            admission::RefusalOrigin::RestoredProgram
+            | admission::RefusalOrigin::ExchangedRequest => Self::Restored(error),
         }
     }
 }
@@ -558,7 +539,7 @@ impl Codemode {
         // core and providers, so withdrawals of other calls don't wait.
         let withdrawal = self.withdrawals.key(run_id(carrier, &arguments.call_key));
         let _same_call = withdrawal.lock();
-        let (record, restored_derived) = self
+        let (record, restored_derived, exchanged) = self
             .store
             .read(|conn| {
                 let record = conn
@@ -584,12 +565,20 @@ impl Codemode {
                     .map(|id| store::is_restored_program(conn, id))
                     .transpose()?
                     .unwrap_or(false);
-                Ok((record, restored_derived))
+                let exchanged = record.is_none()
+                    && !restored_derived
+                    && exchanged_requests::contains_program(
+                        conn,
+                        carrier,
+                        &arguments.call_key,
+                        derived.as_deref(),
+                    )?;
+                Ok((record, restored_derived, exchanged))
             })
             .map_err(storage)?;
         let Some((id, record_scope, answer, retained, restored_record)) = record else {
-            return if restored_derived {
-                Ok(pruned_withdrawal())
+            return if restored_derived || exchanged {
+                Ok(unknown_withdrawal())
             } else if matches!(resolution, withdraw::CarrierResolution::OwnerAsCarrier(_)) {
                 Err(withdraw::CallerProblem::CarrierRequired.error())
             } else {
@@ -602,13 +591,13 @@ impl Codemode {
         withdraw::check_record_scope(record_scope.as_ref(), scope.as_ref())
             .map_err(|e| e.error())?;
         if restored_record || restored_derived {
-            return Ok(pruned_withdrawal());
+            return Ok(unknown_withdrawal());
         }
         if let Some(answer) = answer {
             let answer: Value = serde_json::from_str(&answer)
                 .map_err(|e| crate::tool::invalid("record", e.to_string()))?;
             return Ok(if !retained && answer["result_retained"] == true {
-                pruned_withdrawal()
+                unknown_withdrawal()
             } else {
                 answer
             });
@@ -634,14 +623,14 @@ impl Codemode {
                 json!({"answer":"completed","result":render(&id, result),"result_retained":true})
             }
         } else {
-            json!({"answer":"completed","outcome":"unknown","result_retained":false})
+            unknown_withdrawal()
         };
         self.store.write(|tx| {
             // Retention can prune the run between rendering and saving the reply.
             let answer = if answer["result_retained"] == true && !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM codemode_runs WHERE run_id=?1)", [&id], |r| r.get::<_, bool>(0),
             )? {
-                pruned_withdrawal()
+                unknown_withdrawal()
             } else {
                 answer
             };
@@ -864,7 +853,7 @@ fn runner(
     }
 }
 
-fn pruned_withdrawal() -> Value {
+fn unknown_withdrawal() -> Value {
     json!({"answer":"completed","outcome":"unknown","result_retained":false})
 }
 
