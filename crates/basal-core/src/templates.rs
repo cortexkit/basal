@@ -1564,6 +1564,11 @@ fn creation_refused(
         ),
         Admission::Frozen => ("frozen", "the instance is held for an agent move"),
         Admission::RestorePending => return Err(crate::CoreError::RestoreHomePending),
+        Admission::ExchangedEventDuplicate => {
+            return Err(crate::CoreError::Store(
+                "creation admission returned an event duplicate".into(),
+            ));
+        }
     };
     refused(
         reason,

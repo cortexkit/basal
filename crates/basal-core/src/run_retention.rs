@@ -232,6 +232,15 @@ fn prune_in(tx: &Transaction<'_>, cutoff: i64, now: i64, run_id: &str) -> Result
         });
     }
     tombstone_trigger(tx, &flow, &trigger, run_id, now)?;
+    if trigger.starts_with("event:") {
+        // Closing the run writes a tombstone so its run log can be reclaimed.
+        // Undo also needs to know when retention actually pruned the history,
+        // which may happen after a restore even if the run closed before it.
+        tx.execute(
+            "UPDATE tombstones SET pruned_at=?2 WHERE kind='trigger' AND key=?1 AND pruned_at<?2",
+            params![trigger_key(&flow, &trigger), now],
+        )?;
+    }
     // Only acknowledged Broca snapshots pass the pruning check. Deleting their
     // broca_calls rows fires a trigger that removes waits and wakes before the
     // run identity is deleted.

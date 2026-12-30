@@ -259,7 +259,7 @@ impl LockedStep {
                 let tx = conn.unchecked_transaction()?;
                 let version = check_schema(&tx)?;
                 let here = read_rows(&tx, now_ms)?;
-                let requests = exchanged_requests::capture(&tx, version, reference_ms)
+                let requests = exchanged_requests::capture(&tx, version, reference_ms, None)
                     .map_err(|_| Error::InvalidQuery)?;
                 let settings = read_install_settings(&tx)?;
                 tx.commit()?;

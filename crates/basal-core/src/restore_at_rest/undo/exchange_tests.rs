@@ -19,6 +19,8 @@ use serde_json::json;
 
 #[path = "exchange_tests/copied.rs"]
 mod copied;
+#[path = "exchange_tests/events.rs"]
+mod events;
 #[path = "exchange_tests/transferred.rs"]
 mod transferred;
 #[path = "exchange_tests/used.rs"]

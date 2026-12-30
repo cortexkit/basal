@@ -123,9 +123,14 @@ pub fn insert(tx: &Transaction<'_>, kind: Kind, digest: [u8; 32], expires_at: i6
 }
 
 /// Reads the identities a store leaves behind, without migrating it. The caller
-/// holds the same read transaction as for its other exchange evidence. Raw
-/// event history is not part of this read; prior exchanged event digests are.
-pub fn capture(conn: &Connection, schema_version: i64, reference_ms: i64) -> Result<RequestSet> {
+/// holds the same read transaction as for its other exchange evidence. Only
+/// Undo of a used replacement supplies a restore time to read raw event history.
+pub fn capture(
+    conn: &Connection,
+    schema_version: i64,
+    reference_ms: i64,
+    events_since_ms: Option<i64>,
+) -> Result<RequestSet> {
     let mut requests = RequestSet::new();
     // Both call tables predate the oldest supported destination (77). Check
     // the real tables and their identity columns even if they contain no rows.
@@ -176,7 +181,53 @@ pub fn capture(conn: &Connection, schema_version: i64, reference_ms: i64) -> Res
             requests.insert((kind, digest));
         }
     }
+    if let Some(restored_at_ms) = events_since_ms {
+        capture_events(conn, restored_at_ms, &mut requests)?;
+    }
     Ok(requests)
+}
+
+fn capture_events(conn: &Connection, restored_at_ms: i64, requests: &mut RequestSet) -> Result<()> {
+    let mut inbox = conn.prepare(
+        "SELECT flow_id, trigger_id FROM main.trigger_inbox
+         WHERE admitted_at >= ?1 AND trigger_id GLOB 'event:*'
+         ORDER BY flow_id, trigger_id, attempt",
+    )?;
+    let mut rows = inbox.query([restored_at_ms])?;
+    while let Some(row) = rows.next()? {
+        let flow_id: String = row.get(0)?;
+        let trigger_id: String = row.get(1)?;
+        let trigger_key = crate::admission::trigger_key(&flow_id, &trigger_id);
+        requests.insert((
+            Kind::Event,
+            Identity::Event {
+                trigger_key: &trigger_key,
+            }
+            .digest(),
+        ));
+    }
+
+    // Tombstones have no admission time. A run from the backup whose
+    // tombstone is new since the restore must also be carried.
+    let mut tombstones = conn.prepare(
+        "SELECT key FROM main.tombstones WHERE kind = 'trigger' AND pruned_at >= ?1 ORDER BY key",
+    )?;
+    let mut rows = tombstones.query([restored_at_ms])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        if is_event_trigger_key(&key) {
+            requests.insert((Kind::Event, Identity::Event { trigger_key: &key }.digest()));
+        }
+    }
+    Ok(())
+}
+
+fn is_event_trigger_key(key: &str) -> bool {
+    // The length is in bytes, so delimiters inside a flow ID are not part of
+    // the trigger ID. Parse in Rust because SQLite text functions stop at NUL.
+    key.split_once(':')
+        .and_then(|(len, tail)| tail.get(len.parse::<usize>().ok()?..))
+        .is_some_and(|trigger| trigger.starts_with("\0event:"))
 }
 
 fn check_call_layout(conn: &Connection, table: &str, needs_run_id: bool) -> Result<()> {
