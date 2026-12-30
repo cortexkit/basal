@@ -283,57 +283,62 @@ fn apple_management_examples() {
 }
 
 #[test]
-fn gmail_batch_examples_in_management_envelopes() {
-    // The frozen Gmail examples predate the management envelope. Wrap their
-    // synthetic body for the test, not in the adapter.
-    examples(
-        Source::Gmail,
-        "plexus",
-        [
-            first_result("batch"),
-            first_result("batch-repeated"),
-            result(
-                "batch-changed",
-                FIRST,
-                ordinary_params("7", None),
-                changed_result(None),
-                changed(7),
-            ),
-            result(
-                "batch-discarded",
-                DISCARD,
-                discard_params(),
-                batch_result("pos-8", "batch-b", 1, FIRST_CHECK),
-                batch("pos-8", "batch-b", 1, FIRST_CHECK),
-            ),
-            result(
-                "not-now",
-                from_position(Some("pos-7")),
-                ordinary_params("7", Some("pos-7")),
-                wait_result(json!({"code":"sign_in_needed"})),
-                Outcome::Wait,
-            ),
-            result(
-                "nothing",
-                from_position(Some("pos-7")),
-                ordinary_params("7", Some("pos-7")),
-                json!({"outcome":"nothing", "position":"pos-9", "more":false}),
-                nothing(Some("pos-9"), false),
-            ),
-            result(
-                "position-reset",
-                from_position(Some("pos-7")),
-                ordinary_params("7", Some("pos-7")),
-                wait_result(json!({"code":"position_reset"})),
-                Outcome::PositionReset,
-            ),
-            stale(
-                "stale-revision",
-                "This address is no longer assigned to you, or the user changed its rule. Use the latest notice for this address, if there is one.",
-                true,
-            ),
-        ],
-    );
+fn gmail_handler_replies_and_repeated_settlements() {
+    // The Gmail handler recorded synthetic mail and replaced its opaque
+    // references consistently. Keep requests paired with the replies to catch
+    // a change in either the cursor or the earlier revision being settled.
+    let mut cases = 0;
+    for line in include_str!("gmail.jsonl").lines() {
+        let (name, params, envelope): (String, Value, Value) = serde_json::from_str(line).unwrap();
+        let peer = Peer::new("plexus", envelope);
+        let revision = params["revision"].as_str().unwrap().parse().unwrap();
+        let mut route = assignment(Source::Gmail, revision);
+        route.assignment_id = params["assignment_id"].as_str().unwrap().into();
+        let request = match params.get("settle_previous") {
+            Some(old) => Request::SettlePrevious {
+                revision: old["revision"].as_str().unwrap().parse().unwrap(),
+                position: old["position"].as_str().unwrap(),
+                batch_ref: old["batch_ref"].as_str().unwrap(),
+                disposition: match old["disposition"].as_str().unwrap() {
+                    "accepted" => Disposition::Accepted,
+                    "discard" => Disposition::Discard,
+                    _ => panic!("unknown settlement"),
+                },
+            },
+            None => Request::FromPosition {
+                accepted_position: params["accepted_position"].as_str(),
+                discard_batch_ref: params["discard_batch_ref"].as_str(),
+            },
+        };
+        let expected = match name.as_str() {
+            "batch" | "batch-repeated" => Ok(batch("opaque-4", "opaque-3", 2, 1_798_586_160_000)),
+            "batch-discarded" => Ok(batch("opaque-8", "opaque-7", 1, 1_798_586_160_000)),
+            "nothing" => Ok(nothing(Some("opaque-8"), false)),
+            "position-reset" | "expired-proof" => Ok(Outcome::PositionReset),
+            "not-now" => Ok(Outcome::Wait),
+            "stale-revision" => Err(Error::AssignmentNotCurrent),
+            "settlement-refused" => Err(Error::SettlementRefused),
+            "batch-changed" => Ok(Outcome::Changed {
+                revision: 7,
+                position: "opaque-4".into(),
+                batch_ref: "opaque-3".into(),
+            }),
+            "edited-twice" | "wrong-old-reference" => Ok(Outcome::Changed {
+                revision: 7,
+                position: "opaque-11".into(),
+                batch_ref: "opaque-10".into(),
+            }),
+            "delivered" | "delivered-repeat" => Ok(nothing(None, false)),
+            "withdrawn-or-closed" | "withdrawn-or-closed-repeat" => {
+                Ok(batch("opaque-15", "opaque-14", 1, 1_798_586_160_000))
+            }
+            _ => panic!("unexpected case: {name}"),
+        };
+        assert!(run(&peer, &route, &request) == expected, "{name}");
+        peer.assert_call("plexus", params);
+        cases += 1;
+    }
+    assert_eq!(cases, 16);
 }
 
 fn settlement(batch_ref: &str, disposition: Disposition) -> Request<'_> {
