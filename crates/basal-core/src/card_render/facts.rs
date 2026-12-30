@@ -101,21 +101,6 @@ pub(super) fn manifest_facts(
         fact_text::scalar(raw.get("id")),
     );
     push(&mut facts, "Version", fact_text::scalar(raw.get("version")));
-    if flow.is_some_and(|details| details.removed_before) {
-        push(
-            &mut facts,
-            "Removed before",
-            "You removed this automation. Approving it lets it run again.".to_owned(),
-        );
-    }
-    if flow.is_some_and(|details| details.came_along) {
-        push(
-            &mut facts,
-            "Came with a move",
-            "This automation ran on another computer. Approving it lets it run here too."
-                .to_owned(),
-        );
-    }
     if let Some(providers) = raw["private_content_providers"]
         .as_array()
         .and_then(|entries| {
@@ -210,7 +195,11 @@ pub(super) fn manifest_facts(
             Author::Moved { name, .. } | Author::Restored { name, .. } => (*name).to_owned(),
         };
         push(&mut facts, "Author", author);
-        push(&mut facts, "Warnings", fact_text::warnings(flow.warnings));
+        push(
+            &mut facts,
+            "Warnings",
+            fact_text::other_warnings(flow.warnings),
+        );
     }
     Ok(facts)
 }

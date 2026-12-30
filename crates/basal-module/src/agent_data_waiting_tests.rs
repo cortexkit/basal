@@ -232,8 +232,10 @@ fn a_moved_flow_is_asked_about_once_in_the_name_of_its_fonso() {
     assert_eq!(request["flow_install"]["author"], json!({"agent_id":AGENT}));
     let facts = request["facts"].as_array().unwrap();
     assert!(facts.contains(&json!({"label":"Author","value":"Moved agent"})));
-    assert!(facts.contains(&json!({"label":"Came with a move",
-        "value":"This automation ran on another computer. Approving it lets it run here too."})));
+    assert_eq!(
+        request["warnings"][0],
+        "This automation ran on another computer. Approving it lets it run here too."
+    );
 
     // The Fonso reads the same reason in the list and when it tries to help.
     let why = "It came along when its Fonso moved here and doesn't run yet, because its approval card has no answer yet. The person finds the card under Approvals.";
