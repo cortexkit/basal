@@ -78,7 +78,8 @@ fn pending_batch(record: &Record) -> &PendingBatch {
 
 struct Scenario {
     store: Store,
-    path: PathBuf,
+    // Drop the database before removing its directory on Windows.
+    _scratch: Scratch,
     records: Records,
     now: i64,
 }
@@ -92,7 +93,7 @@ impl Scenario {
         records.commit(&store, row, START).unwrap();
         Self {
             store,
-            path,
+            _scratch: Scratch(path),
             records,
             now: START,
         }
@@ -140,9 +141,11 @@ impl Scenario {
     }
 }
 
-impl Drop for Scenario {
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
     fn drop(&mut self) {
-        let result = std::fs::remove_dir_all(&self.path);
+        let result = std::fs::remove_dir_all(&self.0);
         if !std::thread::panicking() {
             result.unwrap();
         }
@@ -688,6 +691,43 @@ fn accept_wait_and_deliver_or_withdraw_with_one_original_debit() {
         let step = scenario.source(&mut port);
         assert!(step.backoff && step.replacement.is_none());
     }
+}
+
+#[test]
+fn submit_reply_crossing_expiry_rechecks_delivery_without_waiting_for_eligibility() {
+    let expires = START + 30 * DAY;
+    let row = intent();
+    assert_eq!(
+        age_gate(
+            pending_batch(&row),
+            expires - 1,
+            GuardedAction::SubmitOrRevalidate
+        ),
+        AgeGate::Ready
+    );
+    let step = on_submit(
+        &row,
+        Ok(SubmitAnswer::Accepted {
+            accepted_at_ms: expires - 1,
+            replayed: false,
+        }),
+        expires,
+    );
+    let saved = step.replacement.unwrap();
+    assert_eq!(saved.debits[0].accepted_at_ms, expires - 1);
+    assert!(matches!(
+        work(&saved).phase,
+        Phase::Accepted { obsolete: true, .. }
+    ));
+    assert_eq!(step.next, Next::ReadReceipt);
+    let waiting = ReadAnswer::Receipt(receipt(Delivery::Waiting, expires - 1));
+    assert_eq!(
+        on_current_read(&saved, Ok(waiting), false, expires).next,
+        Next::Withdraw {
+            revision: REVISION.into(),
+            proof_read: false,
+        }
+    );
 }
 
 #[test]

@@ -668,6 +668,10 @@ pub(super) fn on_submit(
                 current_receipt(record, ReadAnswer::Receipt(receipt), false, false, now_ms);
             effect.next = if effect.report.is_some() {
                 Next::ReconcileSubmit { immediate: false }
+            } else if matches!(effect.next, Next::Withdraw { .. }) {
+                // The batch expired during submit. Acceptance alone does not
+                // tell us whether the notice is still waiting or was delivered.
+                Next::ReadReceipt
             } else {
                 Next::ReadAtEligibility
             };
