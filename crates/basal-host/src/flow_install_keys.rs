@@ -129,11 +129,12 @@ pub fn read_for_review(
     if left.is_zero() {
         return Err(WireError::NeverSent("the review deadline passed".into()));
     }
-    let reply = transport.management_with_timeout(VAULT, OP, request, left)?;
+    let reply = transport.management_with_timeout(VAULT, OP, request, left);
+    // A late refusal must stop the batch just like a late status reply.
     if Instant::now() >= deadline {
         return Err(WireError::TimedOut("the review deadline passed".into()));
     }
-    decode(reply)
+    decode(reply?)
 }
 
 fn check_support(snapshot: &crate::catalog_snapshot::CatalogSnapshot) -> Result<(), WireError> {
