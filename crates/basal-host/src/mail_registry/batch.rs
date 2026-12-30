@@ -58,6 +58,7 @@ pub enum Error {
     Unavailable,
     Refused,
     AssignmentNotCurrent,
+    SettlementRefused,
     InvalidReply,
 }
 
@@ -89,7 +90,8 @@ pub fn next_batch(
     if Instant::now() >= deadline {
         return Err(Error::Unavailable);
     }
-    decode(reply.map_err(wire_error)?, assignment.revision, request)
+    let value = reply.map_err(|error| wire_error(error, request))?;
+    decode(value, assignment.revision, request)
 }
 
 fn params(assignment: &Assignment, request: &Request<'_>) -> Result<Value, Error> {
@@ -137,8 +139,16 @@ fn params(assignment: &Assignment, request: &Request<'_>) -> Result<Value, Error
     Ok(params)
 }
 
-fn wire_error(error: WireError) -> Error {
+fn wire_error(error: WireError, request: &Request<'_>) -> Error {
     match error {
+        // Only a definite mismatch lets us ask which batch is still pending.
+        // A lost reply requires repeating the same settlement.
+        WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
+            if code == "settlement_refused"
+                && matches!(request, Request::SettlePrevious { .. }) =>
+        {
+            Error::SettlementRefused
+        }
         WireError::Refused { code, .. } | WireError::RefusedDetails { code, .. }
             if code == "assignment_not_current" =>
         {
@@ -181,7 +191,7 @@ fn decode(value: Value, revision: u64, request: &Request<'_>) -> Result<Outcome,
             if accepted == Some(position.as_str())
                 || previous == Some(position.as_str())
                 || old_ref == Some(batch_ref.as_str())
-                || count == 0
+                || !(1..=9_999).contains(&count)
                 || checked_at_ms > MAX_CHECKED_AT_MS
             {
                 return Err(Error::InvalidReply);
