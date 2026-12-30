@@ -8,7 +8,7 @@ use std::{
 use basal_host::catalog_consumer::{map_name, sha256};
 use serde_json::{Value, json};
 
-const BUILT_INS: [&str; 10] = [
+const BUILT_INS: [&str; 9] = [
     "remind-at",
     "watch-file",
     "watch-git",
@@ -18,7 +18,6 @@ const BUILT_INS: [&str; 10] = [
     "github-ci-watch",
     "board-tidy",
     "daily-check-in",
-    "mail-address",
 ];
 /// The page that names the Catalog version of each flow version.
 const PAGE: &str = "script/README.catalog-packages.md";
@@ -185,7 +184,6 @@ impl Package {
             .map_or(named, |value| value.semver);
         // A computer without a required capability skips the flow.
         let mut capabilities = match flow_name {
-            "mail-address" => vec!["cap/mail.address@1"],
             "watch-file" | "watch-git" => vec!["cap/basal.projects@1"],
             _ => Vec::new(),
         };
