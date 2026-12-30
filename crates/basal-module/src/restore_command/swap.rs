@@ -356,7 +356,7 @@ fn sync_record_temporary(
     }
     file.write_all(bytes)?;
     disk::observe(observer, disk::Operation::SyncFile, temporary, || {
-        file.sync_all()
+        disk::sync_file(&file)
     })
 }
 

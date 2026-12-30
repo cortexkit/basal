@@ -79,7 +79,7 @@ fn consume(
     consume_ready(
         RestoreLock::acquire(&run.data).unwrap(),
         Some(binding),
-        Durability::default(),
+        disk::sqlite_durability(),
         apply,
         observer,
     )

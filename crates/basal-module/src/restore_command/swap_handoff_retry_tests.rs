@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use basal_core::{Clock, Config, Durability, NoHooks};
+use basal_core::{Clock, Config, NoHooks};
 
 use crate::dryrun::DryRunConfig;
 use crate::engine::EngineConfig;
@@ -45,7 +45,7 @@ fn siblings(run: &RunFixture) -> (PathBuf, PathBuf) {
 fn startup_config(run: &RunFixture) -> ModuleConfig {
     ModuleConfig {
         store_path: run.data.join(STORE_FILE),
-        durability: Durability::throwaway(),
+        durability: disk::sqlite_durability(),
         runtime: Config {
             clock: Clock::manual(LATER),
             ..Config::default()
@@ -70,159 +70,167 @@ fn assert_startup_refused(run: &RunFixture) {
     assert_eq!(snapshot(run.root.path()), before);
 }
 
-#[tokio::test]
-async fn started_undo_retries_every_cut_with_the_published_exchange() {
-    for origin in [PlacementOrigin::Moved, PlacementOrigin::Installed] {
-        for original_kind in ["absent", "database", "empty"] {
-            let original_present = original_kind != "absent";
-            let timeline = Timeline::undo(original_present);
-            for stop in 0..PENDING_EDGES + timeline.cuts().count() {
-                let run = matrix_run(original_kind == "database");
-                if original_kind == "empty" {
-                    fs::create_dir(&run.data).unwrap();
-                }
-                let original = optional_tree(&run.data);
-                let (stage, replacement) = origin.cut(&run, original_present).await;
-                let (pending, ready) = siblings(&run);
-                let tail_stop = stop.checked_sub(PENDING_EDGES);
-                let mut tail_cut = Cut::new(&timeline, tail_stop.unwrap_or(0));
-                let mut seen = 0;
-                let cut = attempt(
-                    &run,
-                    UNDONE_AT,
-                    |_| Ok(effects()),
-                    &mut |op, edge, path: &Path| {
-                        let index = seen;
-                        seen += 1;
-                        if index >= PENDING_EDGES {
-                            return tail_cut.observe(&run, &stage, op, edge, path);
-                        }
-                        assert_locked(&run);
-                        assert_eq!(edge == Edge::After, index % 2 == 1);
-                        match index / 2 {
-                            0 => {
-                                assert_eq!(op, Operation::SyncFile);
-                                assert_eq!(path.parent(), pending.parent());
-                                assert_ne!(path, pending);
-                            }
-                            1 => assert_eq!((op, path), (Operation::Rename, pending.as_path())),
-                            2 => assert_eq!((op, path), (Operation::SyncParent, pending.as_path())),
-                            _ => unreachable!(),
-                        }
-                        if index == stop {
-                            Err(ErrorKind::Interrupted.into())
-                        } else {
-                            Ok(())
-                        }
-                    },
-                )
-                .await;
-                assert_refusal(cut.unwrap_err(), RestoreErrorKind::SwapFailed);
-                assert_eq!(seen, stop + 1);
+mod started_undo_retries_every_cut_with_the_published_exchange {
+    use super::*;
 
-                let renamed = |site| tail_stop.is_some_and(|stop| timeline.renamed(stop, site));
-                let taken = renamed(Site::Undo(TAKEN_BACK));
-                let returned = original_present && renamed(Site::Data);
-                let done = renamed(Site::Undo(UNDONE));
-                assert_eq!(pending.exists(), stop >= 3);
-                assert_eq!(
-                    run.undo.join(UNDOING).exists(),
-                    renamed(Site::Undo(UNDOING))
-                );
-                assert_eq!(run.undo.join(UNDONE).exists(), done);
-                assert_eq!(
-                    optional_tree(&run.undo.join(ORIGINAL)).as_ref(),
-                    if returned { None } else { original.as_ref() }
-                );
-                assert_eq!(
-                    optional_tree(&run.undo.join(TAKEN_BACK)).as_ref(),
-                    taken.then_some(&replacement)
-                );
-                assert_eq!(
-                    optional_tree(&run.data).as_ref(),
-                    if returned {
-                        original.as_ref()
-                    } else if taken {
-                        None
-                    } else {
-                        Some(&replacement)
-                    }
-                );
-                if tail_stop
-                    == Some(timeline.index(Operation::Rename, Site::Undo(TAKEN_BACK), Edge::After))
-                {
-                    assert_startup_refused(&run);
-                }
+    cut_shards!(retry;
+        moved_absent: (PlacementOrigin::Moved, "absent") => [first, second],
+        moved_database: (PlacementOrigin::Moved, "database") => [first, second],
+        moved_empty: (PlacementOrigin::Moved, "empty") => [first, second],
+        installed_absent: (PlacementOrigin::Installed, "absent") => [first, second],
+        installed_database: (PlacementOrigin::Installed, "database") => [first, second],
+        installed_empty: (PlacementOrigin::Installed, "empty") => [first, second],
+    );
 
-                let previous = pending.exists().then(|| fs::read(&pending).unwrap());
-                let previous_proofs = snapshot(&run.undo);
-                let mut observed = Vec::new();
-                let result = attempt(
-                    &run,
-                    LATER,
-                    |_| {
-                        assert!(
-                            previous.is_none(),
-                            "a visible pending record must prevent recapture"
-                        );
-                        Ok(effects_at(LATER))
-                    },
-                    &mut |op, edge, path: &Path| {
-                        assert_locked(&run);
-                        observed.push((op, edge, path.to_owned()));
-                        Ok(())
-                    },
-                )
-                .await;
-                let PrivateUndoOutcome::Ready(binding) = result.unwrap_or_else(|error| {
-                    panic!("{origin:?}/{original_kind} cut {stop}: {error:?}")
-                }) else {
-                    panic!("a completed started Undo must return the ready exchange");
-                };
-                let bytes = fs::read(&ready).unwrap();
-                if let Some(previous) = &previous {
-                    assert_eq!(&bytes, previous);
-                    let expected_sync = if done {
-                        run.undo.join(UNDONE)
-                    } else {
-                        pending.clone()
-                    };
-                    assert_eq!(
-                        observed[0],
-                        (Operation::SyncParent, Edge::Before, expected_sync)
-                    );
-                }
-                if done {
-                    assert_eq!(
-                        observed,
-                        [
-                            (Operation::SyncParent, Edge::Before, run.undo.join(UNDONE)),
-                            (Operation::SyncParent, Edge::After, run.undo.join(UNDONE)),
-                            (Operation::Rename, Edge::Before, ready.clone()),
-                            (Operation::Rename, Edge::After, ready.clone()),
-                            (Operation::SyncParent, Edge::Before, ready.clone()),
-                            (Operation::SyncParent, Edge::After, ready.clone()),
-                        ],
-                        "a completed receipt only needs promotion"
-                    );
-                }
-                let (record, digest) = HandoffRecord::read(bytes.as_slice()).unwrap();
-                let expected_time = if previous.is_some() { UNDONE_AT } else { LATER };
-                assert_eq!(record.apply_inputs().restored_at_ms, RESTORED);
-                assert_eq!(record.apply_inputs().undone_at_ms, expected_time);
-                assert!(
-                    record.effects().canonical_json()
-                        == effects_at(expected_time).effects.canonical_json()
-                );
-                assert!(binding.exchange_id == *record.exchange_id());
-                assert!(binding.handoff_digest == digest);
-                assert!(!pending.exists());
-                assert!(!run.undo.join(ORIGINAL).exists());
-                assert_eq!(optional_tree(&run.data), original);
-                assert_eq!(snapshot(&run.undo.join(TAKEN_BACK)), replacement);
-                assert_records_retained(&previous_proofs, &snapshot(&run.undo));
-                assert!(run.undo.join(UNDONE).is_file());
+    async fn retry((origin, original_kind): (PlacementOrigin, &str), shard: CutShard) {
+        let original_present = original_kind != "absent";
+        let timeline = Timeline::undo(original_present);
+        for stop in shard.indices(PENDING_EDGES + timeline.cuts().count()) {
+            let run = matrix_run(original_kind == "database");
+            if original_kind == "empty" {
+                fs::create_dir(&run.data).unwrap();
             }
+            let original = optional_tree(&run.data);
+            let (stage, replacement) = origin.cut(&run, original_present).await;
+            let (pending, ready) = siblings(&run);
+            let tail_stop = stop.checked_sub(PENDING_EDGES);
+            let mut tail_cut = Cut::new(&timeline, tail_stop.unwrap_or(0));
+            let mut seen = 0;
+            let cut = attempt(
+                &run,
+                UNDONE_AT,
+                |_| Ok(effects()),
+                &mut |op, edge, path: &Path| {
+                    let index = seen;
+                    seen += 1;
+                    if index >= PENDING_EDGES {
+                        return tail_cut.observe(&run, &stage, op, edge, path);
+                    }
+                    assert_locked(&run);
+                    assert_eq!(edge == Edge::After, index % 2 == 1);
+                    match index / 2 {
+                        0 => {
+                            assert_eq!(op, Operation::SyncFile);
+                            assert_eq!(path.parent(), pending.parent());
+                            assert_ne!(path, pending);
+                        }
+                        1 => assert_eq!((op, path), (Operation::Rename, pending.as_path())),
+                        2 => assert_eq!((op, path), (Operation::SyncParent, pending.as_path())),
+                        _ => unreachable!(),
+                    }
+                    if index == stop {
+                        Err(ErrorKind::Interrupted.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert_refusal(cut.unwrap_err(), RestoreErrorKind::SwapFailed);
+            assert_eq!(seen, stop + 1);
+
+            let renamed = |site| tail_stop.is_some_and(|stop| timeline.renamed(stop, site));
+            let taken = renamed(Site::Undo(TAKEN_BACK));
+            let returned = original_present && renamed(Site::Data);
+            let done = renamed(Site::Undo(UNDONE));
+            assert_eq!(pending.exists(), stop >= 3);
+            assert_eq!(
+                run.undo.join(UNDOING).exists(),
+                renamed(Site::Undo(UNDOING))
+            );
+            assert_eq!(run.undo.join(UNDONE).exists(), done);
+            assert_eq!(
+                optional_tree(&run.undo.join(ORIGINAL)).as_ref(),
+                if returned { None } else { original.as_ref() }
+            );
+            assert_eq!(
+                optional_tree(&run.undo.join(TAKEN_BACK)).as_ref(),
+                taken.then_some(&replacement)
+            );
+            assert_eq!(
+                optional_tree(&run.data).as_ref(),
+                if returned {
+                    original.as_ref()
+                } else if taken {
+                    None
+                } else {
+                    Some(&replacement)
+                }
+            );
+            if tail_stop
+                == Some(timeline.index(Operation::Rename, Site::Undo(TAKEN_BACK), Edge::After))
+            {
+                assert_startup_refused(&run);
+            }
+
+            let previous = pending.exists().then(|| fs::read(&pending).unwrap());
+            let previous_proofs = snapshot(&run.undo);
+            let mut observed = Vec::new();
+            let result = attempt(
+                &run,
+                LATER,
+                |_| {
+                    assert!(
+                        previous.is_none(),
+                        "a visible pending record must prevent recapture"
+                    );
+                    Ok(effects_at(LATER))
+                },
+                &mut |op, edge, path: &Path| {
+                    assert_locked(&run);
+                    observed.push((op, edge, path.to_owned()));
+                    Ok(())
+                },
+            )
+            .await;
+            let PrivateUndoOutcome::Ready(binding) = result
+                .unwrap_or_else(|error| panic!("{origin:?}/{original_kind} cut {stop}: {error:?}"))
+            else {
+                panic!("a completed started Undo must return the ready exchange");
+            };
+            let bytes = fs::read(&ready).unwrap();
+            if let Some(previous) = &previous {
+                assert_eq!(&bytes, previous);
+                let expected_sync = if done {
+                    run.undo.join(UNDONE)
+                } else {
+                    pending.clone()
+                };
+                assert_eq!(
+                    observed[0],
+                    (Operation::SyncParent, Edge::Before, expected_sync)
+                );
+            }
+            if done {
+                assert_eq!(
+                    observed,
+                    [
+                        (Operation::SyncParent, Edge::Before, run.undo.join(UNDONE)),
+                        (Operation::SyncParent, Edge::After, run.undo.join(UNDONE)),
+                        (Operation::Rename, Edge::Before, ready.clone()),
+                        (Operation::Rename, Edge::After, ready.clone()),
+                        (Operation::SyncParent, Edge::Before, ready.clone()),
+                        (Operation::SyncParent, Edge::After, ready.clone()),
+                    ],
+                    "a completed receipt only needs promotion"
+                );
+            }
+            let (record, digest) = HandoffRecord::read(bytes.as_slice()).unwrap();
+            let expected_time = if previous.is_some() { UNDONE_AT } else { LATER };
+            assert_eq!(record.apply_inputs().restored_at_ms, RESTORED);
+            assert_eq!(record.apply_inputs().undone_at_ms, expected_time);
+            assert!(
+                record.effects().canonical_json()
+                    == effects_at(expected_time).effects.canonical_json()
+            );
+            assert!(binding.exchange_id == *record.exchange_id());
+            assert!(binding.handoff_digest == digest);
+            assert!(!pending.exists());
+            assert!(!run.undo.join(ORIGINAL).exists());
+            assert_eq!(optional_tree(&run.data), original);
+            assert_eq!(snapshot(&run.undo.join(TAKEN_BACK)), replacement);
+            assert_records_retained(&previous_proofs, &snapshot(&run.undo));
+            assert!(run.undo.join(UNDONE).is_file());
         }
     }
 }

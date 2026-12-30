@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY;
 use basal_core::restore_at_rest::{self, Counts, Inputs, PlacementIdentity, Summary};
-use basal_core::{CoreError, Durability, Store, exchanged_requests, run_cutover, schema};
+use basal_core::{CoreError, Store, exchanged_requests, run_cutover, schema};
 use cortexkit_restore::run::Phase;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use super::handoff::{LEASE_FILE, STORE_FILE, VerifiedEntry, VerifiedHandoff};
 use super::inventory::{InventoryScratch, LocalInstallSettings, PlaceSnapshot, file_location};
 use super::run::{LockedStep, folder_key, is_absolute_clean, is_link_or_reparse, overlaps};
+use super::swap::disk;
 use super::{RestoreError, RestoreErrorKind};
 
 /// A prepared pair of files, bound to the exact handoff used to build it.
@@ -153,7 +154,7 @@ fn prepare_stage(
     preflight(&store_path)?;
 
     // Core's store errors do not preserve a typed SQLite storage-full code.
-    let store = Store::open(&store_path, Durability::default()).map_err(|_| stage_failed())?;
+    let store = Store::open(&store_path, disk::sqlite_durability()).map_err(|_| stage_failed())?;
     if !matches!(run_cutover::phase(&store), Ok(run_cutover::Phase::Done)) {
         return Err(unreadable());
     }
@@ -481,7 +482,7 @@ pub(super) fn checkpoint(path: &Path) -> Result<(), RestoreError> {
     // best effort. Checkpoint again on a literal path and check close ourselves.
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|_| stage_failed())?;
-    conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")
+    conn.execute_batch(disk::checkpoint_pragmas())
         .map_err(checkpoint_error)?;
     let busy: i64 = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
@@ -526,13 +527,13 @@ fn sync_staged_pair(scratch: &Path, paths: [&Path; 2]) -> Result<(), RestoreErro
     for path in paths {
         // FlushFileBuffers on Windows requires a handle opened for writing.
         let file = open_regular(path, true).map_err(|_| stage_failed())?;
-        file.sync_all().map_err(|error| write_error(error, None))?;
+        disk::sync_file(&file).map_err(|error| write_error(error, None))?;
     }
     #[cfg(unix)]
-    File::open(scratch)
-        .map_err(|_| stage_failed())?
-        .sync_all()
-        .map_err(|error| write_error(error, None))?;
+    {
+        let directory = File::open(scratch).map_err(|_| stage_failed())?;
+        disk::sync_file(&directory).map_err(|error| write_error(error, None))?;
+    }
     #[cfg(not(unix))]
     let _ = scratch;
     Ok(())

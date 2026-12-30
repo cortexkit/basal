@@ -29,7 +29,7 @@ fn consume_fresh(
     consume_ready(
         RestoreLock::acquire(&run.data).unwrap(),
         Some(binding),
-        Durability::default(),
+        disk::sqlite_durability(),
         |store, effects, inputs| apply_undo(store, inputs, effects).map_err(io::Error::other),
         observer,
     )
@@ -58,7 +58,7 @@ async fn consume_fresh_original_without_effects_keeps_the_bound_place() {
         let lock = consume_ready(
             RestoreLock::acquire(&run.data).unwrap(),
             Some(&binding),
-            Durability::default(),
+            disk::sqlite_durability(),
             |_, _, _| panic!("an unused replacement with no effects must not open a store"),
             &mut |op, _, path: &Path| {
                 assert!(matches!(
@@ -97,9 +97,15 @@ fn assert_published(run: &RunFixture, binding: &HandoffBinding, stage: &Path) {
     assert_eq!(exchange, binding.exchange_id.as_str());
 }
 
-#[tokio::test]
-async fn consume_fresh_original_retries_every_disk_edge() {
-    for empty in [false, true] {
+mod consume_fresh_original_retries_every_disk_edge {
+    use super::*;
+
+    cut_shards!(retry;
+        absent: false => [first, second, third, fourth],
+        empty: true => [first, second, third, fourth],
+    );
+
+    async fn retry(empty: bool, shard: CutShard) {
         let (run, binding, stage) = fresh_ready(empty).await;
         let mut edges = Vec::new();
         drop(
@@ -111,7 +117,8 @@ async fn consume_fresh_original_retries_every_disk_edge() {
         );
         assert_published(&run, &binding, &stage);
 
-        for (stop, target) in edges.iter().copied().enumerate() {
+        for stop in shard.indices(edges.len()) {
+            let target = edges[stop];
             let (run, binding, stage) = fresh_ready(empty).await;
             let mut observed = 0;
             let first = consume_fresh(&run, &binding, &mut |op, edge, _: &Path| {
@@ -209,7 +216,7 @@ fn assert_fresh_refused_unchanged(run: &RunFixture, binding: &HandoffBinding) {
     let error = consume_ready(
         RestoreLock::acquire(&run.data).unwrap(),
         Some(binding),
-        Durability::default(),
+        disk::sqlite_durability(),
         |_, _, _| panic!("a foreign place reached application"),
         &mut disk::unobserved,
     )
@@ -294,7 +301,7 @@ async fn consume_fresh_original_refuses_a_foreign_store_and_conflicting_receipts
         .0;
     let mut inputs = record.apply_inputs();
     inputs.exchange_id = "a-different-exchange";
-    let store = Store::open(&path, Durability::default()).unwrap();
+    let store = Store::open(&path, disk::sqlite_durability()).unwrap();
     assert_eq!(
         apply_undo(&store, inputs, record.effects()).unwrap(),
         ApplyOutcome::Applied
@@ -308,7 +315,7 @@ async fn consume_fresh_original_refuses_a_foreign_store_and_conflicting_receipts
     let record = HandoffRecord::read(fs::read(ready).unwrap().as_slice())
         .unwrap()
         .0;
-    let store = Store::open(&path, Durability::default()).unwrap();
+    let store = Store::open(&path, disk::sqlite_durability()).unwrap();
     apply_undo(&store, record.apply_inputs(), record.effects()).unwrap();
     drop(store);
     let conn = Connection::open(path).unwrap();

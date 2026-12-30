@@ -1,6 +1,6 @@
 use std::io::{Read, SeekFrom, Write};
 
-use basal_core::{Durability, Store};
+use basal_core::Store;
 use cortexkit_restore::answer::{MAX_LINE_BYTES, codes, read_lines};
 use cortexkit_restore::plan::LostHere;
 use rusqlite::ErrorCode;
@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::restore_command::run::check_step;
+use crate::restore_command::swap::disk;
 use crate::restore_command::test_support::{
     RUN_ID, RunFixture, run_call, seed_pending_revocation, seed_store, set_layout, sign_plan,
     snapshot,
@@ -345,7 +346,7 @@ async fn placement_refuses_a_store_that_cannot_record_undo() {
     let path = run.data.join(STORE_FILE);
     // Opening the database creates the tables for settings and inventory,
     // but a crash before runtime startup leaves the run conversion unfinished.
-    drop(Store::open(&path, Durability::default()).unwrap());
+    drop(Store::open(&path, disk::sqlite_durability()).unwrap());
     let locked = lock(&run).await;
     let before = snapshot(&run.data);
     assert_unreadable(locked.check_local_loss(NOW, scratch(&run).path()));

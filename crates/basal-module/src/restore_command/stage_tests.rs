@@ -50,7 +50,7 @@ fn fixture_with_db(
 ) -> HandoffFixture {
     let temporary = tempfile::tempdir().unwrap();
     let path = temporary.path().join(STORE_FILE);
-    let store = Arc::new(Store::open(&path, Durability::default()).unwrap());
+    let store = Arc::new(Store::open(&path, disk::sqlite_durability()).unwrap());
     if converted {
         run_cutover::Migration::new(
             store.clone(),
@@ -194,7 +194,7 @@ fn stages_renamed_pair_migrates_v77_and_v78_and_preserves_bound_inputs() {
         assert_eq!(saved.restored_at_ms, RESTORED_AT_MS);
         assert_eq!(saved.read_at_ms, i64::try_from(STORE_READ_AT_MS).unwrap());
         assert_eq!(saved.counts, *staged.counts());
-        let reopened = Store::open(fresh_store, Durability::default()).unwrap();
+        let reopened = Store::open(fresh_store, disk::sqlite_durability()).unwrap();
         let RestoreHold::Held(held) = reopened.restore_hold() else {
             panic!("the pair alone must load the restore hold");
         };

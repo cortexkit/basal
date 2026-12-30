@@ -44,7 +44,11 @@ fn store_call(conn: &Connection, key: &str, result: Option<&str>, saved_at: i64)
 
 fn backup(this_computer: bool, seed: impl FnOnce(&Store)) -> HandoffFixture {
     let (main, lease) = converted_store_pair(seed);
-    let fixture = HandoffFixture::with_files(Phase::Place, this_computer, None, &main, &lease);
+    backup_with_pair(this_computer, &main, &lease)
+}
+
+fn backup_with_pair(this_computer: bool, main: &[u8], lease: &[u8]) -> HandoffFixture {
+    let fixture = HandoffFixture::with_files(Phase::Place, this_computer, None, main, lease);
     private_dir(fixture.run.undo.clone());
     fixture
 }
@@ -118,7 +122,7 @@ impl Consent for NoExecution {
 fn start_placed(run: &RunFixture) -> Module {
     let path = run.data.join(STORE_FILE);
     {
-        let held = Store::open_serving(&path, Durability::default()).unwrap();
+        let held = Store::open_serving(&path, disk::sqlite_durability()).unwrap();
         assert_eq!(
             restore_at_rest::finish(&held, RUN_ID, FinishDecision::NoReview).unwrap(),
             FinishOutcome::Recorded { receipt: None },
@@ -136,7 +140,7 @@ fn module_config(run: &RunFixture, now: i64) -> ModuleConfig {
     pool.warm_spares = 0;
     ModuleConfig {
         store_path: run.data.join(STORE_FILE),
-        durability: Durability::default(),
+        durability: disk::sqlite_durability(),
         runtime: basal_core::Config {
             clock: basal_core::Clock::manual(now),
             ..Default::default()
