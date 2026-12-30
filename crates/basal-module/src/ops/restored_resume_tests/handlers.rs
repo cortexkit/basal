@@ -56,6 +56,15 @@ pub(super) fn assert_saved_row(
 }
 
 pub(super) fn answer(rt: &basal_core::Runtime, request: &Value, id: &str, choice: InstallChoice) {
+    assert!(apply_answer(rt, request, id, choice));
+}
+
+pub(super) fn apply_answer(
+    rt: &basal_core::Runtime,
+    request: &Value,
+    id: &str,
+    choice: InstallChoice,
+) -> bool {
     let binding = &request["binding"];
     let answer = InstallAnswer {
         kind: InstallKind::Flow,
@@ -72,10 +81,8 @@ pub(super) fn answer(rt: &basal_core::Runtime, request: &Value, id: &str, choice
         choice,
         presence_verified: true,
     };
-    assert!(
-        rt.answer_install_on(&DecisionPath::Consent(PROVIDER.into()), &answer)
-            .unwrap()
-    );
+    rt.answer_install_on(&DecisionPath::Consent(PROVIDER.into()), &answer)
+        .unwrap()
 }
 
 #[test]
