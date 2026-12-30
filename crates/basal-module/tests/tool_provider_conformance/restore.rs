@@ -360,10 +360,15 @@ async fn real_starts_quarantine_the_backup_and_only_unmarked_start_recovers() {
             } else {
                 assert!(data.join("run-log").is_dir());
                 let recovered = inspection.read(|c| Ok(rows(c,
-                    "SELECT state,history_lost FROM flows JOIN live_runs USING(flow_id) WHERE run_id='copied-flow-run'"))).unwrap();
+                    "SELECT f.state,h.history_lost,(SELECT count(*) FROM live_runs WHERE run_id=h.run_id) FROM flows f JOIN run_history h USING(flow_id) WHERE h.run_id='copied-flow-run'"))).unwrap();
+                // The run's log isn't in the copy, so the start ends the run.
                 assert_eq!(
                     recovered,
-                    vec![vec![SqlValue::Text("enabled".into()), SqlValue::Integer(1)]]
+                    vec![vec![
+                        SqlValue::Text("enabled".into()),
+                        SqlValue::Integer(1),
+                        SqlValue::Integer(0)
+                    ]]
                 );
             }
         }

@@ -845,10 +845,10 @@ fn unreadable_store_returns_a_read_error_without_effects() {
     let path = f.root().join("not-a-database");
     std::fs::write(&path, b"this file has no SQLite header").unwrap();
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    assert!(matches!(
-        capture(&conn, INPUTS.run_id, INPUTS.restored_at_ms, NOW),
-        Err(CoreError::Store(_))
-    ));
+    let error = capture(&conn, INPUTS.run_id, INPUTS.restored_at_ms, NOW)
+        .err()
+        .unwrap();
+    assert!(error.is_storage(), "{error}");
     assert!(conn.is_autocommit());
 }
 
