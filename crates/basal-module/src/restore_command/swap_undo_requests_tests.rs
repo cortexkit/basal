@@ -1,8 +1,11 @@
 use std::io;
+use std::sync::Mutex;
 
 use basal_core::restore_at_rest::undo::{
     self, ApplyInputs, ApplyOutcome, CapturedUndoEffects, ReplacementUse, UndoEffects,
 };
+use basal_host::{CallClass, CallRequest, CompletionSink, Dispatched, Host, TransportError};
+use basal_proto::CallKind;
 
 use super::super::undo_tests::{hold_undo, run_undo, undo_reply};
 use super::*;
@@ -31,6 +34,16 @@ async fn take_back(
     capture: impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>,
     observer: &mut impl disk::Observe,
 ) -> Result<PrivateUndoOutcome, RestoreError> {
+    take_back_at(run, AtPlace::Unspecified, undone_at_ms, capture, observer).await
+}
+
+async fn take_back_at(
+    run: &RunFixture,
+    at_place: AtPlace,
+    undone_at_ms: i64,
+    capture: impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>,
+    observer: &mut impl disk::Observe,
+) -> Result<PrivateUndoOutcome, RestoreError> {
     let (call, reply) = undo_reply(run);
     let held = hold_undo(&call, &reply).await;
     undo_private(
@@ -38,7 +51,7 @@ async fn take_back(
         &call,
         ReplacementStart::Started,
         HandoffCapture {
-            at_place: AtPlace::Unspecified,
+            at_place,
             window: CaptureWindow {
                 restored_at_ms: NOW,
                 undone_at_ms,
@@ -286,6 +299,169 @@ async fn undo_request_handoff_on_an_empty_computer_contains_backup_and_new_calls
             "event": "",
         })
     );
+}
+
+struct ScriptedVault(Mutex<Option<Value>>);
+
+impl Host for ScriptedVault {
+    fn classify(&self, _: &CallKind) -> CallClass {
+        panic!("a carried request reached dispatch classification");
+    }
+
+    fn dispatch(&self, _: &CallRequest) -> Result<Dispatched, TransportError> {
+        panic!("a carried request reached dispatch");
+    }
+
+    fn now_ms(&self) -> f64 {
+        UNDONE as f64
+    }
+
+    fn random(&self) -> f64 {
+        0.5
+    }
+
+    fn attach(&self, _: Arc<dyn CompletionSink>) {}
+
+    fn secret_revoke(&self, request: Value) -> Result<Value, WireError> {
+        let expected = self
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected vault call");
+        assert_eq!(request, expected);
+        Ok(json!({"status":"revoked","grants":1}))
+    }
+}
+
+#[tokio::test]
+async fn undo_request_replays_and_vault_on_a_fresh_original() {
+    for empty in [false, true] {
+        let fixture = backup(true, |_| {});
+        let run = &fixture.run;
+        let original = if empty {
+            fs::create_dir(&run.data).unwrap();
+            AtPlace::ProvenEmpty
+        } else {
+            AtPlace::Unspecified
+        };
+        place(run, NOW).await;
+        let module = start_placed(run);
+        let old_store_id = module.rt.store().store_id().to_owned();
+        module
+            .flow_tool(&context(), &flow_request("accepted"))
+            .unwrap();
+        seed_programs_in_replacement(&module);
+        let trigger_key = basal_core::admission::trigger_key("example-flow", "event:from-exchange");
+        let event = Identity::Event {
+            trigger_key: &trigger_key,
+        };
+        module
+            .rt
+            .store()
+            .write(|tx| {
+                insert(tx, event.kind(), event.digest(), UNDONE + 1)?;
+                Ok(())
+            })
+            .unwrap();
+        queue_permission_removal(&module);
+        drop(module);
+
+        let binding = ready(
+            take_back_at(run, original, UNDONE, capture, &mut disk::unobserved)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(run.data.exists(), empty);
+        assert_eq!(
+            Module::prepare(
+                &module_config(run, UNDONE),
+                None,
+                Arc::new(basal_core::NoHooks)
+            )
+            .err()
+            .unwrap(),
+            "an unfinished Undo must complete before Automations can start",
+        );
+        drop(
+            consume(
+                run,
+                &binding,
+                |store, effects, inputs| {
+                    assert_eq!(effects.replacement_use(), ReplacementUse::Used);
+                    assert_eq!(effects.removals().len(), 1);
+                    assert_eq!(
+                        effects.removals()[0].disposition,
+                        undo::RemovalDisposition::Waiting
+                    );
+                    undo::apply(store, inputs, effects).map_err(io::Error::other)
+                },
+                &mut disk::unobserved,
+            )
+            .unwrap(),
+        );
+
+        let vault = Arc::new(ScriptedVault(Mutex::new(Some(json!({
+            "flow_install_id":"test-install-id"
+        })))));
+        let module = start_module_with_host(run, UNDONE, vault.clone());
+        let store = module.rt.store();
+        assert_ne!(store.store_id(), old_store_id);
+        let before = store.write_transactions_for_test();
+        assert_unknown_flow(&module, "accepted");
+        for key in PROGRAM_KEYS {
+            let request =
+                ToolCallRequest::new("codemode", json!({"code":"return 2;"})).with_call_key(key);
+            let refusal = module
+                .codemode
+                .begin_watched(
+                    &context(),
+                    &request,
+                    || false,
+                    |_| {
+                        panic!("a carried program entered admission");
+                    },
+                )
+                .err()
+                .unwrap();
+            assert!(matches!(refusal, InvocationRefusal::Restored(refusal)
+                if refusal.code == "outcome_unknown"));
+        }
+        assert_eq!(store.write_transactions_for_test(), before);
+        assert!(
+            module
+                .flow_tool(&context(), &flow_request("new-call"))
+                .is_ok()
+        );
+        store
+            .read(|conn| {
+                // This identifier was carried into the replacement by an earlier exchange.
+                assert_eq!(expiry(conn, event), carried_expiry(UNDONE).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        module.rt.drain_secret_revocations().unwrap();
+        assert!(vault.0.lock().unwrap().is_none());
+        drop(module);
+
+        let restarted = start_module_with_host(run, UNDONE, vault);
+        restarted.rt.drain_secret_revocations().unwrap();
+        restarted
+            .rt
+            .store()
+            .read(|conn| {
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT delivered_at FROM outbox WHERE kind='secret.revoke_flow_grants'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    UNDONE
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 #[tokio::test]

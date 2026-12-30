@@ -7,11 +7,14 @@ use rusqlite::ffi;
 
 use crate::restore_command::inventory::undo_bindings::capture_outgoing;
 use crate::restore_command::swap::undo_consume::consume_ready;
+use crate::restore_command::swap::undo_consume::undo_stage::Stage;
 use crate::restore_command::swap::undo_impl::HandoffBinding;
 use crate::restore_command::undo_handoff::tests::capture as removal_fixture;
 
 use super::*;
 
+#[path = "swap_fresh_consume_tests.rs"]
+mod fresh_tests;
 #[path = "swap_retirement_tests.rs"]
 mod retirement_tests;
 
@@ -142,7 +145,7 @@ async fn consume_requires_both_expected_values_even_for_the_same_original() {
 }
 
 #[tokio::test]
-async fn consume_refuses_absent_empty_or_substituted_main_before_open() {
+async fn consume_fresh_original_applies_to_a_new_store() {
     for empty in [false, true] {
         let run = matrix_run(false);
         let at_place = if empty {
@@ -152,11 +155,43 @@ async fn consume_refuses_absent_empty_or_substituted_main_before_open() {
             AtPlace::Unspecified
         };
         let expected = completed(&run, empty, at_place).await;
-        assert_consume_refused(&run, Some(&expected));
         assert_eq!(run.data.exists(), empty);
         assert!(!run.data.join(STORE_FILE).exists());
+        let (_, ready) = siblings(&run);
+        let lock = consume_ready(
+            RestoreLock::acquire(&run.data).unwrap(),
+            Some(&expected),
+            Durability::default(),
+            |store, effects, inputs| Ok(apply_undo(store, inputs, effects).unwrap()),
+            &mut disk::unobserved,
+        )
+        .unwrap();
+        assert!(!ready.exists());
+        Stage::complete(&lock, lock.canonical_folder()).unwrap();
+        let store = Store::open(run.data.join(STORE_FILE), Durability::default()).unwrap();
+        store
+            .read(|conn| {
+                assert_eq!(
+                    conn.query_row("SELECT exchange_id FROM undo_exchanges", [], |row| {
+                        row.get::<_, String>(0)
+                    })?,
+                    expected.exchange_id.as_str(),
+                );
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM undo_denials", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    1,
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(lock);
     }
+}
 
+#[tokio::test]
+async fn consume_refuses_substituted_main_before_open() {
     let run = matrix_run(true);
     let expected = completed(&run, true, AtPlace::Unspecified).await;
     let main = run.data.join(STORE_FILE);
