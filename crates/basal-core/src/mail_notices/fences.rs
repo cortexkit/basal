@@ -53,9 +53,11 @@ pub(super) fn on_snapshot(
             ..keep
         };
     }
-    // A fence still permits inbox operations. Suspend conflicting identities
-    // before planning those calls, not just before drawing from a source.
-    if let Some(reason) = route.and_then(|route| incompatible(record, route)) {
+    // A fence saved to the Store must still reconcile and withdraw notices of
+    // the stored revision. Check the incoming route after that inbox work.
+    if matches!(record.state, RowState::Live { .. } | RowState::Absent {})
+        && let Some(reason) = route.and_then(|route| incompatible(record, route))
+    {
         return SnapshotEffect {
             report: Some(Report::Suspended(reason)),
             ..keep

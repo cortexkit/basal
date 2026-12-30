@@ -8,6 +8,8 @@ mod transitions;
 mod types;
 
 #[cfg(test)]
+mod absence_tests;
+#[cfg(test)]
 mod delivery_tests;
 #[cfg(test)]
 mod edit_tests;

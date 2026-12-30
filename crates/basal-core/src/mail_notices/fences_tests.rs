@@ -670,7 +670,7 @@ fn absence_finishes_older_withdrawal_before_higher_revision_can_return() {
 }
 
 #[test]
-fn a_conflicting_snapshot_suspends_even_a_partly_finished_fence() {
+fn a_conflicting_snapshot_leaves_committed_fence_work_ready() {
     let mut other = route(CURRENT + 1);
     other.identity.agent_id = "other".into();
     let older = route(CURRENT - 1);
@@ -684,14 +684,15 @@ fn a_conflicting_snapshot_suspends_even_a_partly_finished_fence() {
     ] {
         let mut row = live();
         row.state = state;
-        for (incoming, reason) in [
-            (&other, Suspension::IdentityChanged),
-            (&older, Suspension::RevisionRegressed),
-        ] {
+        for incoming in [&other, &older] {
             let effect = on_snapshot(Some(&row), Some(incoming), "computer", START);
-            assert_eq!(effect.report, Some(Report::Suspended(reason)));
+            assert_eq!(effect.report, None);
             assert_eq!(effect.change, SnapshotChange::Keep);
             assert!(!effect.mark_dirty);
+            assert!(matches!(
+                next_action(&row, Some(incoming), &Progress::default(), START).next,
+                Next::Withdraw { revision, .. } if revision == CURRENT.into()
+            ));
         }
         let resumed = on_snapshot(Some(&row), Some(&route(CURRENT + 1)), "computer", START);
         assert_eq!(resumed.report, None);
