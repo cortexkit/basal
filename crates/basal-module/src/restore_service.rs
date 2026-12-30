@@ -29,6 +29,10 @@ impl Connection {
         }
     }
 
+    pub(crate) fn handle(&self) -> &ModuleHandle {
+        &self.handle
+    }
+
     // The handler starts at most one job while it owns the transition to Ready.
     pub(crate) fn start(&self, store: Weak<Store>) {
         self.start_job(|stopped| acknowledge(self.handle.clone(), store, stopped));

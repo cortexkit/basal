@@ -4,7 +4,7 @@ use std::fmt;
 
 use rusqlite::Transaction;
 
-use super::{CatalogEpoch, advance, compose};
+use super::{CatalogEpoch, Snapshot, advance, compose};
 use crate::catalog_consumer::held::release::ReleaseEvidence;
 use crate::restore_at_rest::review::{Finding, Rejection, Review, findings};
 use crate::{Result, Store};
@@ -71,15 +71,20 @@ fn recompute_inner(
     };
 
     let snapshot = compose(tx, epoch, binding, effective_cutoff, next_due_ms, evidence)?;
-    let validated = match findings::validate(&snapshot.candidates, findings) {
-        Ok(validated) => validated,
-        Err(Rejection::DigestMismatch) => return Ok(Recompute::Stale),
-        Err(rejection) => return Ok(Recompute::Rejected(rejection)),
-    };
-    let review = validated.review()?;
-    Ok(if review.review_id() == old_review_id {
-        Recompute::Current(review)
-    } else {
-        Recompute::Stale
-    })
+    snapshot.recheck(old_review_id, findings)
+}
+
+impl Snapshot {
+    /// Reuse findings only for the same candidates and review revision.
+    pub fn recheck(&self, review_id: &str, findings: &[Finding]) -> Result<Recompute> {
+        Ok(match self.join(findings)? {
+            findings::Join::Review(review) if review.review_id() == review_id => {
+                Recompute::Current(review)
+            }
+            findings::Join::Review(_) | findings::Join::Rejected(Rejection::DigestMismatch) => {
+                Recompute::Stale
+            }
+            findings::Join::Rejected(rejection) => Recompute::Rejected(rejection),
+        })
+    }
 }

@@ -856,6 +856,10 @@ Future reminders keep their date. Repeating schedules and event triggers do
 not catch up on work missed while paused. Other re-enables, such as a restore
 or routine approval, do not catch up an overdue reminder.
 
+A held automation can't be enabled while a restore review is pending:
+`flow.enable` returns `restore_pending` (`detail.retryable: true`), and the row's
+`allowed_actions` does not offer `resume`. See [Restore review](#flowrestore_status).
+
 A restored automation with no approval on this computer stays paused. After
 home confirmation, an operator's `flow.enable` asks for a fresh approval of
 the saved version. There is no version parameter and no automatic request.
@@ -1135,7 +1139,7 @@ Like `flow.overview`, it is available to paired phones and separately paired
 Alfonso desktop apps. Connected Devices checks each app's own pairing and
 permissions. Pairing its computer alone does not give the app access.
 The same rule applies to `flow.details`, `flow.templates`, `flow.disable`,
-`flow.enable` and `flow.uninstall`.
+`flow.enable`, `flow.uninstall`, `flow.restore_status` and `flow.restore_resume`.
 It accepts the params of `flow.overview` and `changes`, and validates them under
 the same caller admission, including the admitted desktop app. Its snapshots
 carry `removed_count` and, by default, omit removed rows. A request can still
@@ -1286,6 +1290,86 @@ Params:
   detail is rendered as one plain line of at most 200 UTF-8 bytes, removing
   terminal escape sequences and control characters. No script, run output,
   result payload or call journal is returned.
+
+## flow.restore_status
+
+This management query is for the same operator routes as `flow.overview`:
+Callosum on an attested, unscoped route, or a daemon-stamped operator app.
+Fonsos, flows, code programs, other modules, untrusted `direct` routes and
+scoped routes cannot call it or `flow.restore_resume`. The manifest offers
+both ops to phones and desktop apps, never to flows or programs. The app must
+also have `flow.overview` and `flow.details` to use `flow.restore_status`.
+
+Pass `{}` for the current review, or `{"run":"restore-run"}` for a named
+run. A pending review returns the number of automations that would resume and
+the number of missed reminders:
+
+```json
+{"restore":{"run":"restore-run","review_id":"opaque-review-id","count":1,"missed":2}}
+```
+
+When no review is pending, `{}` returns `{"restore":null}`. A named run
+that already released returns its saved receipt (see below). A page request
+passes `{"run":"restore-run","review_id":"opaque-review-id","offset":0}`.
+The page repeats `restore` and adds `reminders` and `next_offset`:
+
+```json
+{
+  "restore":{"run":"restore-run","review_id":"opaque-review-id","count":1,"missed":2},
+  "reminders":[
+    {"flow_id":"reminder-a","at_ms":100,"outcome":"not_started"},
+    {"flow_id":"reminder-b","at_ms":105,"outcome":"started_unknown"}
+  ],
+  "next_offset":null
+}
+```
+
+Reminder rows may also have `agent_id`, `title` and `note`. A page has up to
+100 reminders and its compact result is at most 64 KiB. Start at offset zero;
+follow `next_offset` until it is `null`. A mismatched run or review id returns
+`restore_changed`; offsets outside the current list are `invalid_params`
+(offset zero is valid for an empty list).
+
+The operator's unfiltered `flow.overview` and `flow.details` can show the
+held row's `restore` alongside its state and `allowed_actions`:
+
+```json
+{"run":"restore-run","review_id":"opaque-review-id","would_resume":false,"causes":[{"code":"restore_not_verified","group":"other"}]}
+```
+
+Rows that would resume omit `causes`. The `restore` member is absent before a
+review has been computed, when its local inputs no longer match, and after
+release or restart. The list and details don't gather restore evidence from other modules:
+call `flow.restore_status` to refresh it. An open `flow.overview_watch` is
+woken when a stored review appears, changes revision, or ends, not when the
+same review is read again. See `test-vectors/restore-rows-v1-pretag` for full
+replies and `test-vectors/restore-review-v1-pretag2` for the other row causes.
+
+## flow.restore_resume
+
+This management mutation requires `flow.restore_status` and `flow.enable` in
+the app's operation permissions. Submit the exact run, review id and choice:
+
+```json
+{"run":"restore-run","review_id":"opaque-review-id","choice":"switch_back_on"}
+```
+
+`switch_back_on` resumes only the reviewed eligible automations; `keep_all_off`
+resumes none. A changed review refuses the choice with `restore_changed`; read
+the current review and show it to the operator again. If the restore service
+cannot verify the run is finished and no restore is active, the op returns
+`restore_pending`. Both operations require object params and refuse duplicate
+keys in them.
+
+The durable receipt records the accepted choice. The module requests a restart
+after recording it. Sending the exact same request after restart returns the
+same receipt without applying the choice again:
+
+```json
+{"restore":null,"released":true,"run":"restore-run","review_id":"opaque-review-id","choice":"switch_back_on"}
+```
+
+Successful management replies wrap the result in `{"result":…}`.
 
 ## flow.display
 

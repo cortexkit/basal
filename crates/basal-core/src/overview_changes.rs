@@ -257,7 +257,7 @@ impl OverviewChanges {
 
     /// Wake subscribers only; callers may hold runtime locks, so no reader or
     /// observer callback executes here. With no watch, no mutex is acquired.
-    pub(crate) fn publish(&self) {
+    pub fn publish(&self) {
         if self.subscribers.load(Ordering::Acquire) == 0 {
             return;
         }

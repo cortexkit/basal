@@ -208,9 +208,7 @@ impl Module {
         let mut removed_page = Vec::new();
         let mut removed_flows = Vec::new();
         let mut entries = self
-            .rt
-            .store()
-            .read(|c| {
+            .read_restore_rows(held && !filtered && !p.only_removed, |c, review| {
                 let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
                 let mut rows = if p.only_removed {
                     Vec::new()
@@ -225,6 +223,11 @@ impl Module {
                         removed_page = newest_removed(c, cursor.as_ref(), removed_limit + 1, now)?;
                         let shown = page_ids(&removed_page, removed_limit);
                         rows.extend(entries(c, Rows::Flows(&shown), &reconcile, now, held)?);
+                    }
+                }
+                if let Some(review) = review {
+                    for entry in &mut rows {
+                        add_restore_row(&mut entry.value, review);
                     }
                 }
                 Ok(rows)
@@ -424,15 +427,16 @@ impl Module {
         let last_runs_ms = last_runs_start.elapsed().as_millis() as u64;
         let entries_start = Instant::now();
         let result = self
-            .rt
-            .store()
-            .read(|c| {
+            .read_restore_rows(held, |c, review| {
                 let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
                 let flow = std::slice::from_ref(&p.flow_id);
                 let Some(mut entry) = entries(c, Rows::Flows(flow), &reconcile, now, held)?.pop()
                 else {
                     return Ok(None);
                 };
+                if let Some(review) = review {
+                    add_restore_row(&mut entry.value, review);
+                }
                 last_runs(c, std::slice::from_mut(&mut entry.value))?;
                 entry.value["manifest"] = entry.raw_manifest.clone();
                 let mut history = if let Some(card_id) = entry.catalog_approved_card.as_deref() {
@@ -1009,6 +1013,12 @@ fn removed_reach(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<R
         });
     }
     Ok(removed)
+}
+
+fn add_restore_row(value: &mut Value, review: &basal_core::restore_at_rest::review::Review) {
+    if let Some(restore) = value["flow_id"].as_str().and_then(|id| review.row(id)) {
+        value["restore"] = restore;
+    }
 }
 
 fn entries(

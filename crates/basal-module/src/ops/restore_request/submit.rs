@@ -13,11 +13,12 @@ pub(super) async fn record(
     review_id: String,
     choice: ReleaseChoice,
     findings: Vec<Finding>,
+    computed_id: String,
 ) -> OpResult {
     // Keep the restart with the commit so losing the request cannot separate them.
     tokio::spawn(async move {
         let outcome = evidence::blocking(move || {
-            module
+            let outcome = module
                 .finish_restore(
                     &run,
                     FinishDecision::Reviewed {
@@ -26,7 +27,16 @@ pub(super) async fn record(
                         findings: &findings,
                     },
                 )
-                .map_err(|error| evidence::core_error(&module, error))
+                .map_err(|error| evidence::core_error(&module, error))?;
+            match outcome {
+                FinishOutcome::Recorded { .. } => module.forget_restore_review(),
+                FinishOutcome::Changed => {
+                    // A stale choice can still have produced the current review.
+                    module.remember_restore_review(&run, &computed_id, &findings)?;
+                }
+                FinishOutcome::Repeat { .. } => {}
+            }
+            Ok(outcome)
         })
         .await?;
         match outcome {

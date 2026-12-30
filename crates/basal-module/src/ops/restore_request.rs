@@ -12,7 +12,10 @@ use crate::{module::Module, restore_service, serve::WireRequest};
 
 mod evidence;
 mod read;
+mod rows;
 mod submit;
+
+pub(crate) use rows::RowReviewCache;
 
 #[cfg(test)]
 #[path = "restore_request/read_tests.rs"]
@@ -92,6 +95,7 @@ async fn handle_with_checks(
                         review_id,
                         (&choice).into(),
                         findings,
+                        review.review_id().to_owned(),
                     )
                     .await
                 }

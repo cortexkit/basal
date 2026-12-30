@@ -53,6 +53,16 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
         "What one automation may do, how it was approved, and its recent runs.",
     ),
     (
+        "flow.restore_status",
+        ManagementOperationKind::Query,
+        "Review which automations can be switched back on after a restore.",
+    ),
+    (
+        "flow.restore_resume",
+        ManagementOperationKind::Mutate,
+        "After reviewing a restore, switch eligible automations back on or keep them all off.",
+    ),
+    (
         "flow.templates",
         ManagementOperationKind::Query,
         "Ready-made automations, their settings and how many copies of each are on.",
@@ -191,10 +201,12 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
 
 /// Shown to people who choose what a paired phone may do: one title for each
 /// operation declared for phones. The operation's description stands below it.
-const OPERATION_TITLES: [(&str, &str); 7] = [
+const OPERATION_TITLES: [(&str, &str); 9] = [
     ("flow.overview", "See automations"),
     ("flow.overview_watch", "Follow changes to automations"),
     ("flow.details", "See an automation's details"),
+    ("flow.restore_status", "Review automations after a restore"),
+    ("flow.restore_resume", "Confirm what runs after a restore"),
     ("flow.templates", "See ready-made automations"),
     ("flow.disable", "Pause automations"),
     ("flow.enable", "Resume automations"),
@@ -345,6 +357,8 @@ pub fn manifest() -> ModuleManifest {
                     {"surface": "management", "name": "flow.enable", "audience": ["phone", "app"]},
                     {"surface": "management", "name": "flow.overview", "audience": ["phone", "app"]},
                     {"surface": "management", "name": "flow.overview_watch", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.restore_resume", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.restore_status", "audience": ["phone", "app"]},
                     {"surface": "management", "name": "flow.templates", "audience": ["phone", "app"]},
                     {"surface": "management", "name": "flow.uninstall", "audience": ["phone", "app"]}
                 ]
@@ -369,7 +383,17 @@ pub fn manifest() -> ModuleManifest {
                 .chain(std::iter::once(copy_changed_event()))
                 .collect(),
         ))
-        .provenance(Some(build_provenance()));
+        .provenance(Some(build_provenance()))
+        .operation_requires(
+            "flow.restore_status",
+            vec!["flow.details".into(), "flow.overview".into()],
+        )
+        .expect("static restore status requirements")
+        .operation_requires(
+            "flow.restore_resume",
+            vec!["flow.enable".into(), "flow.restore_status".into()],
+        )
+        .expect("static restore resume requirements");
     // Titles name operations, so they come after the operations' declaration.
     OPERATION_TITLES
         .into_iter()

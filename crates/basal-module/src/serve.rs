@@ -1184,6 +1184,27 @@ impl ModuleHandler for BasalHandler {
                 };
             }
         };
+        if matches!(
+            request.method.as_str(),
+            "flow.restore_status" | "flow.restore_resume"
+        ) {
+            let Some(service) = self.restore_service.get() else {
+                return op_error_outcome(crate::ops::OpError::restore_pending());
+            };
+            // The restore decoder needs the original params to reject duplicate keys.
+            return match crate::ops::restore_request::handle(
+                module,
+                &caller,
+                &request,
+                &body,
+                service.handle(),
+            )
+            .await
+            {
+                Ok(result) => management_response(json!({ "result": result })),
+                Err(error) => op_error_outcome(error),
+            };
+        }
         let method = request.method;
         let params = request.params;
         if is_restore_here && !self.routes.restore_here_admitted(&ctx.route_handle()) {
@@ -1218,17 +1239,10 @@ impl ModuleHandler for BasalHandler {
                 // restore.here's caller reads the object itself, including
                 // refusals, straight from the response body; other ops wrap
                 // their reply in `result`.
-                let encoded = if is_restore_here {
-                    serde_json::to_vec(&result)
+                if is_restore_here {
+                    management_response(result)
                 } else {
-                    serde_json::to_vec(&json!({ "result": result }))
-                };
-                match encoded {
-                    Ok(bytes) => HandlerOutcome::Response(bytes),
-                    Err(e) => HandlerOutcome::Error {
-                        code: "encode_failed".into(),
-                        message: e.to_string(),
-                    },
+                    management_response(json!({ "result": result }))
                 }
             }
             Ok(Err(e)) => op_error_outcome(e),
@@ -1337,6 +1351,16 @@ impl ModuleHandler for BasalHandler {
 
     async fn health_answer(&self) -> HealthAnswer {
         self.health_snapshot().into_answer()
+    }
+}
+
+fn management_response(value: Value) -> HandlerOutcome {
+    match serde_json::to_vec(&value) {
+        Ok(bytes) => HandlerOutcome::Response(bytes),
+        Err(e) => HandlerOutcome::Error {
+            code: "encode_failed".into(),
+            message: e.to_string(),
+        },
     }
 }
 
@@ -3843,3 +3867,7 @@ mod shutdown_tests {
 #[cfg(test)]
 #[path = "serve_config_retry_tests.rs"]
 mod config_retry_tests;
+
+#[cfg(test)]
+#[path = "restore_review_wiring_tests.rs"]
+mod restore_review_wiring_tests;
