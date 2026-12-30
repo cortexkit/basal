@@ -47,6 +47,15 @@ pub(crate) fn cleared(snapshot: &Snapshot) -> Vec<Finding> {
     findings_with_permission(snapshot, |_| Permission::Cleared)
 }
 
+pub(crate) fn confirm_fixture_key(findings: &mut [Finding], flow_id: &str) {
+    if let Some(finding) = findings
+        .iter_mut()
+        .find(|finding| finding.flow_id == flow_id)
+    {
+        finding.key_confirmed = true;
+    }
+}
+
 pub(in crate::restore_at_rest) fn findings_with_permission(
     snapshot: &Snapshot,
     permission: impl Fn(&str) -> Permission,

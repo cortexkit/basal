@@ -76,7 +76,11 @@ fn exchange_own_backup_uninstall_before_or_after_resume_denies_locally_on_restar
         };
         drop(rt);
 
-        backup.prepare(PLACEMENT, ReleaseChoice::KeepAllOff);
+        backup.prepare_with_confirmed_key(
+            PLACEMENT,
+            ReleaseChoice::KeepAllOff,
+            Some("copied-keys"),
+        );
         let replacement = backup.runtime(&vault, PLACED + 2);
         assert!(!replacement.flow("copied-keys").unwrap().unwrap().enabled);
         if after_resume {
@@ -144,7 +148,7 @@ fn exchange_review_rotation_startup_update_and_local_uninstall_carry_no_denial()
     let backup = Disk::backup(rt.store(), "update-backup");
     drop(rt);
 
-    backup.prepare(PLACEMENT, ReleaseChoice::KeepAllOff);
+    backup.prepare_with_confirmed_key(PLACEMENT, ReleaseChoice::KeepAllOff, Some("copied-keys"));
     let replacement = backup.runtime(&vault, PLACED + 2);
     replacement.recover_unprepared_install_attempts().unwrap();
     let rotation = begin_ordinary(&replacement, "rotate");

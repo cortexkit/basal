@@ -20,6 +20,8 @@ use crate::restore_at_rest::{
     stopped::tests::add_flow,
 };
 
+mod release;
+
 const SCRIPT: &str = "return 1;";
 const RECORD: &str = "fixture-grant-record";
 // {"id":"fixture-grant-record","kind":"fleet-grant/v1"}

@@ -25,7 +25,7 @@ use reason::Reason;
 pub use candidates::{Kind, Owner};
 pub(super) use composition::recompute_with_evidence;
 #[cfg(test)]
-pub(crate) use composition::tests::cleared;
+pub(crate) use composition::tests::{cleared, confirm_fixture_key};
 #[cfg(test)]
 pub(super) use composition::tests::{findings_with_permission, own_payload};
 pub use composition::{
@@ -97,6 +97,10 @@ impl fmt::Display for PageError {
 impl std::error::Error for PageError {}
 
 impl Review {
+    pub(super) fn is_held(&self, flow_id: &str) -> bool {
+        self.held_flow_ids.contains(flow_id)
+    }
+
     /// Whether the copied installation's keys were confirmed, independently
     /// of whether the automation can resume.
     pub fn key_confirmed(&self, flow_id: &str) -> bool {

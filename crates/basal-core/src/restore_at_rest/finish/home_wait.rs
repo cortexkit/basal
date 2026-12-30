@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::{
     FinishDecision, FinishOutcome, INPUTS, Join, REVIEW_ID, ReleaseChoice, add_flow, check_repeat,
-    finish, finish_unchanged, open, restart, review,
+    finish, finish_unchanged, keyless_manifest, open, restart, review,
 };
 use crate::{
     Clock, Result, Store, agent_move,
@@ -82,7 +82,8 @@ fn reviewed_backup() -> Fixture {
             ("operator", Some("operator")), ("unclaimed", Some("unclaimed")),
         ] {
             add_flow(tx, flow, "own", None, false);
-            review::own_payload(tx, flow, "return 1;", "{}")?;
+            let manifest = keyless_manifest(flow, r#"{"interval":"1h"}"#);
+            review::own_payload(tx, flow, "return 1;", &manifest)?;
             tx.execute("UPDATE flows SET owner=?2 WHERE flow_id=?1", params![flow, owner])?;
             tx.execute("UPDATE installs SET author=?2 WHERE flow_id=?1",
                 params![flow, if flow == "local" { "local:author" } else { flow }])?;
