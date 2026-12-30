@@ -151,6 +151,7 @@ fn a_separate_stop_prevents_the_entire_selection_from_starting() {
         let stop = Stop {
             replacement,
             donor_pause: !replacement,
+            returned_without_data: false,
             at_ms: 15_000,
         };
         f.store()

@@ -20,7 +20,12 @@ pub(super) fn person_stop(flow: &Map<String, Value>) -> Option<[Value; 3]> {
             .and_then(Value::as_str)
             .is_some_and(|actor| {
                 actor.starts_with(crate::install::OPERATOR_ACTOR_PREFIX)
-                    && !matches!(actor, "operator:restore" | replacement_stop::ACTOR)
+                    && !matches!(
+                        actor,
+                        "operator:restore"
+                            | replacement_stop::ACTOR
+                            | replacement_stop::RETURN_ACTOR
+                    )
             }))
     .then(|| disable_fields(flow))
 }
@@ -115,6 +120,7 @@ pub(super) fn clear_replaced_intents(
     tx: &Transaction,
     agent: &str,
     incoming: &BTreeSet<String>,
+    replacement_recorded: bool,
 ) -> Result<()> {
     let mut stmt = tx.prepare(
         "SELECT c.flow_id, c.removed_by IS NULL FROM catalog_copies c
@@ -124,7 +130,11 @@ pub(super) fn clear_replaced_intents(
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         if row.get::<_, bool>(1)? || incoming.contains(&id) {
-            replacement_stop::clear(tx, &id)?;
+            if replacement_recorded {
+                replacement_stop::clear_returned(tx, &id)?;
+            } else {
+                replacement_stop::clear(tx, &id)?;
+            }
         }
     }
     Ok(())

@@ -1927,12 +1927,16 @@ fn install_reminder(rt: &Runtime, version: u32) {
 
 /// [`install_reminder`] with a version that takes other settings.
 fn install_reminder_taking(rt: &Runtime, version: u32, params: Value) {
+    install_one_shot(rt, REMINDER, version, params);
+}
+
+fn install_one_shot(rt: &Runtime, package: &str, version: u32, params: Value) {
     install_template(
         rt,
-        REMINDER,
+        package,
         version,
         json!({
-            "id":REMINDER,"version":version,"purpose":"Remind once.",
+            "id":package,"version":version,"purpose":"Remind once.",
             "explanation":"Runs once at the requested time.","changes":"Another version.",
             "trigger":{"schedule":{"at":"$params.at"}},
             "params":params,
@@ -2001,6 +2005,87 @@ fn runs_at(rt: &Runtime, now: i64) -> usize {
     let runs = rt.scheduler().unwrap().tick().unwrap().new_runs().len();
     assert_eq!(count(rt, "SELECT count(*) FROM schedule_dropped"), 0);
     runs
+}
+
+#[test]
+fn residence_return_restores_catalog_reminder_but_not_catalog_copy_after_release() {
+    use basal_host::residence::{Location, LocationFacts};
+
+    let f = clocked();
+    let rt = &f.rt;
+    let package = "remind-at";
+    install_one_shot(
+        rt,
+        package,
+        1,
+        json!({"at":{"type":"timestamp","max_ahead":"365d"}}),
+    );
+    let created = rt
+        .instantiate(package, 1, AGENT, &json!({"at":DUE}), "1d")
+        .unwrap();
+    let reminder = created["flow_id"].as_str().unwrap();
+    roots(rt, 1, Some((1, 1, false)));
+    approve(rt, 1, false);
+    let copy = instance_id(PACKAGE, AGENT);
+    let released_at = DUE_MS - 1;
+    rt.store()
+        .write(|tx| {
+            let fingerprint = fingerprint(tx, AGENT)?;
+            release(tx, AGENT, CUT, "pine", released_at)?;
+            save_cut(
+                tx,
+                &Cut {
+                    cut_id: CUT.into(),
+                    agent: Some(AGENT.into()),
+                    side: "source".into(),
+                    step: "released".into(),
+                    refs: json!([]),
+                    session_ref: None,
+                    end_offset: None,
+                    digest: None,
+                    fingerprint: Some(fingerprint),
+                    dropped: None,
+                },
+                released_at,
+            )
+        })
+        .unwrap();
+    assert_eq!(runs_at(rt, DUE_MS), 0);
+    assert_eq!(
+        rt.store()
+            .write(|tx| residence::apply(
+                tx,
+                AGENT,
+                &residence::snapshot(tx, AGENT)?,
+                &LocationFacts {
+                    location: Location::Here(3),
+                    holder: None,
+                    cut_id: None,
+                    moving: false
+                },
+                false,
+                DUE_MS + 1,
+                &rt.config().schedule,
+            ))
+            .unwrap(),
+        residence::Applied::HoldEnded
+    );
+    rt.store()
+        .read(|conn| {
+            assert!(crate::packages::removed(conn, &copy)?);
+            assert!(!crate::packages::removed(conn, reminder)?);
+            assert_eq!(local(conn, AGENT)?, Local::AtCut);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(runs_at(rt, DUE_MS + 2), 0);
+    assert!(!rt.enable_flow(reminder).unwrap());
+    assert!(
+        rt.enable_flow_as(reminder, &crate::Actor::Operator("operator".into()))
+            .unwrap()
+    );
+    assert_eq!(runs_at(rt, DUE_MS + 3), 1);
+    assert_eq!(runs_at(rt, DUE_MS + 4), 0);
 }
 
 #[test]

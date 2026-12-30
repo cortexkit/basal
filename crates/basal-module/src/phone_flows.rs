@@ -572,7 +572,9 @@ impl Module {
             flow_id: String,
         }
         let p: Params = serde_json::from_value(params).map_err(invalid_params)?;
-        self.refuse_moving_flow_for(&p.flow_id, Some(caller))?;
+        self.check_removal_hold(Some(caller), |conn| {
+            basal_core::agent_move::refuse_removal_while_held(conn, &p.flow_id)
+        })?;
         let changed = self
             .rt
             .uninstall_flow_as(&p.flow_id, &actor)

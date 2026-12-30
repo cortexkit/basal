@@ -1002,10 +1002,6 @@ impl Module {
     /// [`Self::refuse_moving`] for the agent `flow_id` belongs to, decided by
     /// the same rule that picks the flows a move carries: its owner, or
     /// before any approval the single author of its versions.
-    pub(crate) fn refuse_moving_flow(&self, flow_id: &str) -> Result<(), OpError> {
-        self.refuse_moving_flow_for(flow_id, None)
-    }
-
     fn refuse_moving_flow_for(
         &self,
         flow_id: &str,
@@ -1027,6 +1023,28 @@ impl Module {
         match agent {
             Some(agent) => self.install_filer.refuse_moving_for(&agent, caller),
             None => Ok(()),
+        }
+    }
+
+    fn check_removal_hold(
+        &self,
+        caller: Option<&Caller>,
+        check: impl FnOnce(&rusqlite::Connection) -> basal_core::Result<()>,
+    ) -> Result<(), OpError> {
+        match self.rt.store().read(check) {
+            Ok(()) => Ok(()),
+            Err(CoreError::AgentHeld(agent)) => {
+                self.install_filer.refuse_moving_for(&agent, caller)
+            }
+            Err(error) => {
+                let error = self.core_error(error);
+                Err(match caller {
+                    Some(caller) => {
+                        flow_causes::error(caller, error, Fact::ReadFailed, Stage::BeforeChange)
+                    }
+                    None => error,
+                })
+            }
         }
     }
 
@@ -1268,7 +1286,9 @@ impl Module {
         {
             return Err(OpError::new("not_found", format!("no flow {}", p.flow_id)));
         }
-        self.refuse_moving_flow(&p.flow_id)?;
+        self.check_removal_hold(None, |conn| {
+            basal_core::agent_move::refuse_removal_while_held(conn, &p.flow_id)
+        })?;
         self.rt
             .end_instance(&p.flow_id)
             .map_err(|e| self.template_error(e))
@@ -1456,7 +1476,9 @@ impl Module {
                 self.rt
                     .check_package_instance_owner(reconciler, &p.package)
                     .map_err(|e| self.package_error(e))?;
-                self.refuse_moving(&p.agent_id)?;
+                self.check_removal_hold(None, |conn| {
+                    basal_core::agent_move::refuse_agent_removal_while_held(conn, &p.agent_id)
+                })?;
                 self.rt
                     .remove_instance_as(reconciler, &p.package, &p.agent_id, p.generation)
             }
@@ -4244,6 +4266,7 @@ fn disabled_reason(
             Some("This automation paused because this computer was replaced.".into())
         }
         Ordinary => Some("paused".into()),
+        ReturnedWithoutData => stored.map(str::to_owned),
         Unrelated => moved
             .filter(|_| by == basal_core::agent_move::MOVE_ACTOR)
             .or_else(|| stored.map(str::to_owned)),

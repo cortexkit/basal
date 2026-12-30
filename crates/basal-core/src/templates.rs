@@ -2729,7 +2729,7 @@ impl crate::Runtime {
             if !is_instance(tx, flow_id)? {
                 return Ok(None);
             }
-            crate::agent_move::refuse_held_flow(tx, flow_id)?;
+            crate::agent_move::refuse_removal_while_held(tx, flow_id)?;
             let owner = crate::agent_move::restored_use::flow_owner(tx, flow_id)?;
             let ended = end(tx, flow_id, now)?;
             targets = crate::run_removal::capture(tx, flow_id, now)?;

@@ -277,6 +277,7 @@ fn fresh_arrival_clears_both_stop_facts_only_on_replaced_flows() {
         BETA,
         Stop {
             donor_pause: true,
+            returned_without_data: false,
             at_ms: AT,
             ..Stop::default()
         },
@@ -339,6 +340,7 @@ fn recorded_arrival_keeps_replaced_copy_not_in_the_stream_stopped() {
     .unwrap();
     let donor = Stop {
         donor_pause: true,
+        returned_without_data: false,
         at_ms: AT - 1,
         ..Stop::default()
     };
@@ -406,6 +408,7 @@ fn conflict_words_require_a_replacement_stop_on_the_named_flow_or_all_live_flows
         INSTANCE_ID,
         Stop {
             donor_pause: true,
+            returned_without_data: false,
             at_ms: AT,
             ..Stop::default()
         },

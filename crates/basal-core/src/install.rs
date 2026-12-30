@@ -2890,7 +2890,7 @@ impl Runtime {
         let now = self.config().clock.now_ms();
         let mut removal_targets = Vec::new();
         decide(self, |tx| {
-            crate::agent_move::refuse_held_flow(tx, flow_id)?;
+            crate::agent_move::refuse_removal_while_held(tx, flow_id)?;
             let Some(facts) = FlowFacts::load(tx, flow_id)? else {
                 return Err(InstallError::NoSuchFlow(flow_id.to_owned()));
             };
@@ -3260,7 +3260,7 @@ pub(crate) fn restore_enable_flag(
             "UPDATE flows SET disabled_by=?2, disabled_reason=?3, disabled_at=?4 WHERE flow_id=?1",
             params![flow_id, by, reason, now_ms],
         )?;
-        if !stop.replacement {
+        if !stop.replacement && !stop.returned_without_data {
             crate::replacement_stop::clear(tx, flow_id)?;
         }
         if prior_by.as_deref().is_some_and(basal_disable)

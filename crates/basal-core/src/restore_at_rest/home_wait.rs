@@ -4,7 +4,7 @@ pub(super) mod refresh;
 
 use std::collections::BTreeSet;
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{CoreError, Result, agent_move::restored_use, agent_retirement::is_agent};
 
@@ -20,6 +20,13 @@ pub(crate) fn contains(conn: &Connection, agent: &str) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT EXISTS (SELECT 1 FROM meta WHERE key=?1)")?
         .query_row([key(agent)], |row| row.get(0))?)
+}
+
+pub(crate) fn recorded_wait(conn: &Connection, agent: &str) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT value FROM meta WHERE key=?1")?
+        .query_row([key(agent)], |row| row.get(0))
+        .optional()?)
 }
 
 pub(crate) fn refuse_owner(conn: &Connection, agent: &str) -> Result<()> {

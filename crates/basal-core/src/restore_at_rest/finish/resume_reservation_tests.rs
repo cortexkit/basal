@@ -60,7 +60,7 @@ fn restored_resume_reservation_is_atomic_and_replaces_an_interrupted_preparation
     let original_card = rt.cards(FLOW).unwrap();
     rt.store().write(|tx| {
         crate::replacement_stop::write(tx, FLOW, crate::replacement_stop::Stop {
-            at_ms: 99, replacement: true, donor_pause: false,
+            at_ms: 99, replacement: true, donor_pause: false, returned_without_data: false,
         })?;
         tx.execute_batch("UPDATE flows SET disabled_by='operator:replacement',disabled_reason='computer_replaced',disabled_at=99 WHERE flow_id='paused';
             CREATE TRIGGER reject_test_reservation BEFORE UPDATE OF install_id ON restored_customs WHEN NEW.install_id IS NOT NULL

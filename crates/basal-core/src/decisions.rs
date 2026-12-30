@@ -1004,13 +1004,13 @@ pub fn answer_on(
         (card.kind, answer.choice.as_deref()),
         (DecisionKind::Reenable, Some(REENABLE)) | (DecisionKind::GrantLost, Some(CHECK_NOW))
     );
-    // A card that still stands cannot have been raised for an owner waiting
-    // after release. Treat the inconsistent answer as unmatched, without
-    // settling the card or preventing the rest of the answer page from applying.
-    // A genuinely obsolete card still takes the ordinary stale path below.
+    // A standing card can predate a departure. Treat an answer that would
+    // switch its flow on as unmatched until the owner's home is confirmed.
+    // A home wait still leaves genuinely obsolete cards to the stale path.
     if positive
-        && crate::restore_at_rest::home_wait::blocks_execution(tx, &card.flow_id)?
-        && stands_at(tx, &card, now_ms)?
+        && (crate::agent_move::residence::flow_held(tx, &card.flow_id)?
+            || (crate::restore_at_rest::home_wait::blocks_execution(tx, &card.flow_id)?
+                && stands_at(tx, &card, now_ms)?))
     {
         return Ok((Answered::NoSuchCard, None));
     }

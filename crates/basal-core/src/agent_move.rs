@@ -34,6 +34,7 @@
 //! repeated request is answered the same way.
 
 mod replacement;
+pub mod residence;
 pub mod restored_use;
 pub mod stream;
 pub mod waiting;
@@ -70,7 +71,7 @@ const REPLACED_REASON: &str = "replaced_by_move";
 /// same template here again, and the person's stop then still holds. Stops
 /// imposed by restore or replacement belong to the old copy, not the person.
 const STOPPED_BY_PERSON: &str = "(state='disabled' AND disabled_by LIKE 'operator:%'
-    AND disabled_by NOT IN ('operator:restore','operator:replacement'))";
+     AND disabled_by NOT IN ('operator:restore','operator:replacement','operator:residence_return'))";
 
 /// A SQL condition: the agent of the flow `flow` is held, by a row of
 /// `agent_move_holds` that `which` accepts. `flow` is SQL for a flow id, and
@@ -120,9 +121,10 @@ fn own_flows() -> String {
 // First-use intents have no flows row yet. Carry their last ensure generation
 // anyway so the receiver can refuse requests that replay it.
 fn live_catalog_copies() -> String {
+    let residence = residence::hold_sql("agent_move_holds");
     format!(
         "c.agent_id=?1 AND c.removed_by IS NULL
-     AND NOT EXISTS (SELECT 1 FROM agent_move_holds WHERE agent_id=?1 AND kind='moved')
+     AND NOT EXISTS (SELECT 1 FROM agent_move_holds WHERE agent_id=?1 AND kind='moved' AND NOT ({residence}))
      AND (NOT EXISTS (SELECT 1 FROM flows WHERE flow_id=c.flow_id)
           OR c.flow_id IN ({LIVE_FLOWS}))"
     )
@@ -175,6 +177,29 @@ pub(crate) fn refuse_held_flow(conn: &Connection, flow_id: &str) -> Result<()> {
         Some(agent) => refuse_held(conn, &agent),
         None => Ok(()),
     }
+}
+
+/// Local removal does not need the home computer. A cut or recorded move
+/// still blocks it so removal can't race an export or change the moved copy.
+pub fn refuse_agent_removal_while_held(conn: &Connection, agent: &str) -> Result<()> {
+    if let Some(held) = hold(conn, agent)?
+        && (!residence::is_hold(&held)
+            || residence::latest_source_in_progress(conn, agent)?.is_some())
+    {
+        return Err(CoreError::AgentHeld(agent.to_owned()));
+    }
+    Ok(())
+}
+
+pub fn refuse_removal_while_held(conn: &Connection, flow_id: &str) -> Result<()> {
+    if let Some(agent) = flow_agent(conn, flow_id)? {
+        refuse_agent_removal_while_held(conn, &agent)?;
+    }
+    Ok(())
+}
+
+fn move_hold(conn: &Connection, agent: &str) -> Result<Option<Hold>> {
+    Ok(hold(conn, agent)?.filter(|hold| !residence::is_hold(hold)))
 }
 
 /// Whether `flow_id` belongs to an agent that holds a freeze or tombstone.
@@ -558,7 +583,7 @@ pub fn can_replace_restored(conn: &Connection, agent: &str, kind: ArrivalKind) -
     let restored = restored_use::read(conn, agent)?;
     Ok(kind == ArrivalKind::DirectMove
         && restored == Some(RestoreUse::Unused)
-        && hold(conn, agent)?.is_none())
+        && move_hold(conn, agent)?.is_none())
 }
 
 /// The flow ids a cut of the agent (`?1`) would carry: live flows and live
@@ -628,7 +653,7 @@ pub fn local_for_arrival(conn: &Connection, agent: &str, kind: ArrivalKind) -> R
     match restored_use::read(conn, agent)? {
         Some(RestoreUse::Used) => Ok(Local::Advanced),
         Some(RestoreUse::Unused)
-            if kind == ArrivalKind::DirectMove && hold(conn, agent)?.is_none() =>
+            if kind == ArrivalKind::DirectMove && move_hold(conn, agent)?.is_none() =>
         {
             Ok(Local::AtCut)
         }
@@ -817,7 +842,19 @@ pub fn freeze(
     if let Some(busy) = cut_busy(tx, agent, now_ms)? {
         return Ok(Err(busy));
     }
-    match hold(tx, agent)? {
+    let prior = hold(tx, agent)?;
+    let residence_held = prior.as_ref().is_some_and(residence::is_hold);
+    match &prior {
+        _ if residence_held => {
+            if let Some(other) = residence::latest_source_in_progress(tx, agent)?
+                && other != cut_id
+            {
+                return Ok(Err(Busy {
+                    code: "move_in_progress",
+                    reason: format!("another move of this agent (cut {other}) has not finished"),
+                }));
+            }
+        }
         Some(Hold::Moved { .. } | Hold::Archived { .. }) => {}
         Some(Hold::Frozen { cut_id: other }) if other != cut_id => {
             return Ok(Err(Busy {
@@ -825,20 +862,23 @@ pub fn freeze(
                 reason: format!("another move of this agent (cut {other}) has not finished"),
             }));
         }
-        _ => {
-            // A Resume approval that could be visible in Approvals already
-            // blocked the freeze. Cancel unsent attempts and invalidate work
-            // that has not reserved an attempt yet.
-            let waiting = tx
-                .prepare(&format!(
-                    "SELECT w.flow_id FROM restored_customs w JOIN installs i USING(flow_id,version)
+        _ => {}
+    }
+    if residence_held || !matches!(prior, Some(Hold::Moved { .. } | Hold::Archived { .. })) {
+        // A Resume approval that could be visible in Approvals already
+        // blocked the freeze. Cancel unsent attempts and invalidate work
+        // that has not reserved an attempt yet.
+        let waiting = tx
+            .prepare(&format!(
+                "SELECT w.flow_id FROM restored_customs w JOIN installs i USING(flow_id,version)
                      WHERE w.flow_id IN ({LIVE_FLOWS}) OR i.author=?1"
-                ))?
-                .query_map([agent], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for flow in waiting {
-                customs::displace_attempt(tx, &flow, now_ms)?;
-            }
+            ))?
+            .query_map([agent], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for flow in waiting {
+            customs::displace_attempt(tx, &flow, now_ms)?;
+        }
+        if !residence_held {
             tx.execute(
                 "INSERT INTO agent_move_holds(agent_id,kind,cut_id,holder,at) VALUES (?1,'frozen',?2,NULL,?3)
                  ON CONFLICT(agent_id) DO UPDATE SET kind='frozen',cut_id=excluded.cut_id,holder=NULL,at=excluded.at",
@@ -864,15 +904,49 @@ pub fn lift_with_schedule(
     now: i64,
     schedule: &SchedulerConfig,
 ) -> Result<()> {
+    lift_freeze(tx, agent, cut_id, now, schedule)?;
+    Ok(())
+}
+
+/// An abort only affects the residence epoch if it actually lifts this freeze.
+pub fn abort_freeze(
+    tx: &Transaction,
+    agent: &str,
+    cut_id: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> Result<()> {
+    if lift_freeze(tx, agent, cut_id, now, schedule)? {
+        crate::residence_epoch::mark_move_returned(tx, agent)?;
+    }
+    Ok(())
+}
+
+fn lift_freeze(
+    tx: &Transaction,
+    agent: &str,
+    cut_id: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> Result<bool> {
     let lifted = tx.execute(
         "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind='frozen' AND cut_id=?2",
         params![agent, cut_id],
     )?;
     if lifted != 0 {
-        catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
-        // Nothing could change these rows during the hold.
-        crate::templates::raise_early_ends(tx, now)?;
+        catch_up_hold_ended(tx, agent, now, schedule)?;
     }
+    Ok(lifted != 0)
+}
+
+fn catch_up_hold_ended(
+    tx: &Transaction,
+    agent: &str,
+    now: i64,
+    schedule: &SchedulerConfig,
+) -> Result<()> {
+    catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
+    crate::templates::raise_early_ends(tx, now)?;
     Ok(())
 }
 
@@ -1307,7 +1381,9 @@ pub fn release(
     holder: &str,
     now_ms: i64,
 ) -> Result<Released> {
-    let already_moved = matches!(hold(tx, agent)?, Some(Hold::Moved { .. }));
+    let prior = move_hold(tx, agent)?;
+    let already_moved = matches!(prior, Some(Hold::Moved { .. }));
+    residence::receipt::release(tx, agent, cut_id, prior.as_ref(), holder, now_ms)?;
     let queued_events = queued_events(tx, agent)?;
     let flows: Vec<String> = {
         let mut stmt = tx.prepare(&format!("{LIVE_FLOWS} ORDER BY flow_id"))?;
@@ -1381,6 +1457,7 @@ pub fn archive(
     archive: &str,
     now_ms: i64,
 ) -> Result<Released> {
+    residence::receipt::archive(tx, agent, cut_id, move_hold(tx, agent)?.as_ref())?;
     let queued_events = queued_events(tx, agent)?;
     let flows: Vec<String> = {
         let mut stmt = tx.prepare(&format!("{LIVE_FLOWS} ORDER BY flow_id"))?;
@@ -1450,8 +1527,8 @@ pub fn reopen_with_schedule(
     )? > 0;
     if reopened {
         home_wait::clear_in_tx(tx, agent)?;
-        catalog_copies::settle_local_hold(tx, agent, now, schedule)?;
-        crate::templates::raise_early_ends(tx, now)?;
+        residence::receipt::clear(tx, agent)?;
+        catch_up_hold_ended(tx, agent, now, schedule)?;
         restored_use::clear_in_tx(tx, agent)?;
     }
     Ok(reopened)
@@ -1697,7 +1774,7 @@ fn write_staged(
     if kind == ArrivalKind::DirectMove && restored == Some(RestoreUse::Used) {
         return Ok(Err(ActivateRefusal::Advanced));
     }
-    let prior_hold = hold(tx, agent)?;
+    let prior_hold = move_hold(tx, agent)?;
     let unused_restore_move =
         kind == ArrivalKind::DirectMove && restored == Some(RestoreUse::Unused);
     let replace_restored = unused_restore_move && prior_hold.is_none();
@@ -1725,9 +1802,7 @@ fn write_staged(
     }
     let recorded = replacement::take_arrival(tx, cut_id)?;
     let incoming: BTreeSet<String> = staged.flow_ids().into_iter().collect();
-    if !recorded {
-        replacement::clear_replaced_intents(tx, agent, &incoming)?;
-    }
+    replacement::clear_replaced_intents(tx, agent, &incoming, recorded)?;
     // Settle local detaches before writing the incoming copy's values.
     let departed = matches!(prior_hold, Some(Hold::Moved { .. } | Hold::Archived { .. }));
     if departed {
@@ -1775,7 +1850,9 @@ fn write_staged(
             continue;
         }
         clear_old_copy(tx, flow, now_ms)?;
-        if !recorded {
+        if recorded {
+            crate::replacement_stop::clear_returned(tx, flow)?;
+        } else {
             crate::replacement_stop::clear(tx, flow)?;
         }
         if !incoming.contains(flow) {
@@ -2203,6 +2280,7 @@ fn write_staged(
         "DELETE FROM agent_move_holds WHERE agent_id=?1 AND kind IN ('moved','archived')",
         [agent],
     )?;
+    residence::receipt::clear(tx, agent)?;
     catalog_use::request_sync(tx)?;
     restored_use::clear_in_tx(tx, agent)?;
     home_wait::clear_in_tx(tx, agent)?;
