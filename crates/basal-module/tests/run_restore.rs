@@ -18,7 +18,7 @@ use std::sync::Arc;
 const OWNER: &str = "SYNAPSE";
 
 #[test]
-fn restored_runs_appear_in_diagnostics_and_operator_can_cancel_or_retrigger_without_resend() {
+fn a_lost_run_the_start_cannot_end_stays_in_diagnostics_until_the_operator_ends_it() {
     for (resolution, disabled) in [("cancel", false), ("retrigger", false), ("retrigger", true)] {
         let mut f = fixture(&format!("restore-{resolution}"), Options::default());
         let store = Arc::new(
@@ -97,6 +97,22 @@ fn restored_runs_appear_in_diagnostics_and_operator_can_cancel_or_retrigger_with
             hosts.registry().snapshot().is_empty(),
             "a lost run must not resume"
         );
+        // A start ends a lost run by itself. Only a damaged row keeps one for
+        // the operator, and only its own flow waits for that.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO broca_calls VALUES(?1,?1,0,?2)",
+                    [
+                        &run_id,
+                        // SQLite's index takes unquoted names, our decoder
+                        // refuses them.
+                        "{acknowledged:false}",
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         f.module.rt = Runtime::new_staged(
             hosts.clone(),
             Arc::new(f.mock.clone()),
@@ -130,6 +146,12 @@ fn restored_runs_appear_in_diagnostics_and_operator_can_cancel_or_retrigger_with
             .unwrap_err()
             .contains("not_permitted")
         );
+        store
+            .write(|tx| {
+                tx.execute("DELETE FROM broca_calls WHERE run_id=?1", [&run_id])?;
+                Ok(())
+            })
+            .unwrap();
         if disabled {
             store
                 .write(|tx| {
@@ -152,7 +174,12 @@ fn restored_runs_appear_in_diagnostics_and_operator_can_cancel_or_retrigger_with
         assert!(store.read(|c| sql::live(c, &run_id)).unwrap().is_none());
         let history = store.read(|c| sql::history(c, &run_id)).unwrap().unwrap();
         assert!(history.history_lost);
-        assert!(history.error_detail.unwrap().contains("accounting"));
+        assert!(
+            history
+                .error_detail
+                .unwrap()
+                .contains("nothing was sent again")
+        );
         assert_eq!(
             store
                 .read(|c| Ok(c.query_row(
