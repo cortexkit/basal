@@ -6,6 +6,8 @@ mod common;
 mod flow_causes;
 #[path = "flow_causes/replacement.rs"]
 mod replacement_causes;
+#[path = "phone_flows/undo_skip.rs"]
+mod undo_skip;
 
 use basal_host::{CardDecision, transport::WireError};
 use basal_module::caller::Caller;

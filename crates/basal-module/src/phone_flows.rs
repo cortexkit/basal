@@ -1031,6 +1031,7 @@ fn entries(
     let reconcile_sql = { "0" };
     let action_facts = basal_core::flow_actions::columns();
     let resume_blocked = basal_core::install::restored_resume_blocked_sql();
+    let undo_skip = basal_core::templates::undo_skip_is_reminder_sql();
     // An agent can also instantiate its own copies of the package. Only the
     // flow id in the current ensure reply identifies the reconciled copy.
     // `first_use` holds the copies whose approved card still waits for keys, or
@@ -1073,7 +1074,7 @@ fn entries(
                    COALESCE(local_card.state='pending' AND local_card.disposition IS NULL
                       AND local_card.sending=0 AND local_card.send_result='filed',0) AS card_waiting,
                     pin.version IS NOT NULL AS restored, {resume_blocked} AS resume_blocked,
-                    {CARD_COLUMNS}
+                     {CARD_COLUMNS}, {undo_skip} AS undo_skip
           FROM flow_rows f
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
@@ -1232,6 +1233,11 @@ fn entries(
             } else if state == "needs_reconcile" {
                 flow_causes::row(&mut value, Fact::NeedsReconcile);
             }
+        }
+        if let Some(reminder) = r.get::<_, Option<bool>>("undo_skip")? {
+            let (sentence, fact) = flow_causes::undo_skip(reminder);
+            value["over_reason"] = json!(sentence);
+            flow_causes::row(&mut value, fact);
         }
         value["allowed_actions"] = json!(actions);
         let persona_title: Option<String> = r.get(22)?;

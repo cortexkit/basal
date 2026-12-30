@@ -510,6 +510,9 @@ pub(super) fn summary(
                     state,
                     version(&flow["approved_version"])
                 );
+                if let Some(reason) = flow["over_reason"].as_str() {
+                    line.push_str(&format!(". {reason}"));
+                }
                 // Somebody else's stop of such a flow has a reason of its own.
                 if let Some(why) = list_text.waiting.get(id)
                     && flow["disabled"]["reason"] == why.as_str()

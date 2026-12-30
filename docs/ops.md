@@ -931,6 +931,12 @@ Reply (machine-checked by `list_contract`):
 
 For a flow that came with its agent from another computer and doesn't run here yet, `disabled.reason` is a sentence that says why and what helps. The `flow` tool's text repeats it.
 
+A one-time template instance that Undo skipped still has `over: "ended"`.
+Only those instances also have `over_reason`, a sentence explaining that the
+reminder or automation came due while a restored copy was in use and wasn't
+sent or run again because it might already have been. The `flow` tool's list
+text shows the sentence when the instance is requested.
+
 Template instance entries additionally contain `template`, `version`, canonical `params` and `expires_at` in Unix milliseconds. Persona and ordinary entries omit those keys. Expired and ended instances remain visible to their owner and the operator. The enable state is independent of ending and expiry; enabling cannot reopen an ended or expired instance.
 
 `install_cards` is always an array of `{version, attempt, state, rejected_reason, disposition}` records, including declined, expired and rejected requests; `rejected_reason` and `disposition` are null unless core reported a rejected status, and each is limited to 256 bytes. An attempt is null when no core card key was received. Both `flow.list` and `flow.health` also report `approval` for the current approved version: null when none is approved, `{kind: card}`, `{kind: policy, rule: string}`, or `{kind: unknown}` for approval whose provenance core did not supply. `install_checks` is always an array of `{version: integer, error: string}` records for pending versions whose last confirmation failed; a successful card raise or approval clears that version's error.
@@ -1091,6 +1097,11 @@ that sort before the cursor don't shift later pages; start without a cursor to
 see them. `removed_next_cursor` is null when no more removed rows follow or
 when they were not requested. An out-of-range limit or malformed cursor is
 `invalid_params`.
+
+If Undo skipped a one-time template instance, its removed row and
+`flow.details` both keep `state: "removed"` and include the same `over_reason`
+as `flow.list`, plus a `causes` entry with code `reminder_skipped_by_undo` or
+`automation_skipped_by_undo`.
 
 `workspace_id` selects only that workspace audience, not global reach.
 `agent_id` must be a stable `agent_…` id, not a display name; it selects global

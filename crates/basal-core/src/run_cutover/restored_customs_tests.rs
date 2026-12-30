@@ -189,6 +189,27 @@ fn undo_layout_indexes_the_admission_and_schedule_predicates() {
 }
 
 #[test]
+fn undo_skip_projection_searches_the_skip_primary_key() {
+    let conn = migrated_store();
+    let projection = crate::templates::undo_skip_is_reminder_sql();
+    let plan = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN SELECT {projection} FROM flows f
+             LEFT JOIN template_instances t ON t.flow_id=f.flow_id"
+        ))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|line| line == "SEARCH undo_schedule_skips USING PRIMARY KEY (flow_id=?)"),
+        "{plan:?}"
+    );
+}
+
+#[test]
 fn undo_layout_requires_disjoint_keys_and_exact_explicit_scopes() {
     let conn = migrated_store();
     let insert = "INSERT INTO undo_removals(seq,exchange_id,position,flow_id,install_id,scope,scope_version,version,catalog,retirement,disposition,digest)

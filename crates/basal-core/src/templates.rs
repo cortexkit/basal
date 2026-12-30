@@ -2757,6 +2757,19 @@ pub fn is_instance(conn: &rusqlite::Connection, flow_id: &str) -> crate::Result<
     )?)
 }
 
+/// SQL for a flow `f` left joined to its template instance `t`. NULL means the
+/// instance was not ended by Undo; otherwise the result says whether it was a
+/// reminder. A skip from an earlier Undo does not explain a later end.
+pub fn undo_skip_is_reminder_sql() -> &'static str {
+    "CASE WHEN f.removed=1 AND f.removed_by IS NULL AND t.flow_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM undo_schedule_skips
+                     WHERE flow_id=f.flow_id AND through_ms=f.removed_at)
+     THEN COALESCE(json_type(COALESCE(
+         (SELECT manifest FROM package_versions WHERE package=f.package AND version=t.current_version),
+         (SELECT manifest FROM catalog_installs WHERE package=f.package AND version=t.current_version)
+     ), '$.template.fire_is_due')='true', 0) END"
+}
+
 pub(crate) fn expired(conn: &rusqlite::Connection, flow_id: &str, now: i64) -> crate::Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1 AND expires_at<=?2)",

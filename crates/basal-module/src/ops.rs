@@ -3492,11 +3492,13 @@ impl Module {
                 ids
             };
             let moved = basal_core::agent_move::waiting::sentences(c, ids.as_deref(), as_of)?;
+            let undo_skip = basal_core::templates::undo_skip_is_reminder_sql();
             let mut stmt = c.prepare(&format!(
                 "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
                     r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,{FLOW_OVER},
-                    f.package,t.params,t.expires_at,f.owner,a.approval_kind,a.approval_rule,{BOUND_PARAMS}
+                     f.package,t.params,t.expires_at,f.owner,a.approval_kind,a.approval_rule,{BOUND_PARAMS},
+                     {undo_skip} AS undo_skip
                     FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
                     LEFT JOIN template_instances t ON t.flow_id=f.flow_id
                     LEFT JOIN installs a ON a.flow_id=f.flow_id AND a.version=f.approved_version
@@ -3522,7 +3524,7 @@ impl Module {
                     last_run["error_kind"] = json!(kind);
                     last_run["error"] = json!(detail.map(|d| phone_flows::failure_line(&d)));
                 }
-                let row = json!({
+                let mut row = json!({
                     "flow_id": flow_id,
                     "state": flow_state(approved, r.get(2)?),
                     "approved_version": approved,
@@ -3545,6 +3547,9 @@ impl Module {
                     "state_epoch": r.get::<_, u32>(11)?,
                     "over": r.get::<_, Option<String>>(14)?,
                 });
+                if let Some(reminder) = r.get::<_, Option<bool>>("undo_skip")? {
+                    row["over_reason"] = json!(flow_causes::undo_skip(reminder).0);
+                }
                 let instance = r.get::<_, Option<String>>(15)?.map(|package| Ok::<_, rusqlite::Error>((
                     package,r.get::<_,Option<String>>(16)?,r.get::<_,Option<i64>>(17)?,r.get::<_,Option<String>>(18)?,r.get::<_,Option<String>>(21)?,
                 ))).transpose()?;

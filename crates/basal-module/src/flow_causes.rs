@@ -18,6 +18,7 @@ pub(crate) enum Fact {
     AgentRetired,
     ApprovalDeclined,
     ApprovalExpired,
+    AutomationSkippedByUndo,
     ComputerReplaced,
     ChangeUnknown,
     NeedsReconcile,
@@ -37,6 +38,7 @@ pub(crate) enum Fact {
     PersonaOff,
     PersonaUnknown,
     RatePaused,
+    ReminderSkippedByUndo,
     RunCancelled,
     RunEngineMismatch,
     RunFailed,
@@ -54,6 +56,7 @@ impl Fact {
             AgentRetired => ("agent_retired", Group::NOT_FOUND),
             ApprovalDeclined => ("approval_declined", Group::PERMISSION),
             ApprovalExpired => ("approval_expired", Group::WAIT),
+            AutomationSkippedByUndo => ("automation_skipped_by_undo", Group::OTHER),
             ComputerReplaced => ("computer_replaced", Group::SETTINGS),
             ChangeUnknown => ("flow_change_unknown", Group::OTHER),
             NeedsReconcile => ("flow_needs_reconcile", Group::OTHER),
@@ -73,6 +76,7 @@ impl Fact {
             PersonaOff => ("persona_off", Group::SETTINGS),
             PersonaUnknown => ("persona_unknown", Group::NOT_FOUND),
             RatePaused => ("rate_paused", Group::LIMIT),
+            ReminderSkippedByUndo => ("reminder_skipped_by_undo", Group::OTHER),
             RunCancelled => ("run_cancelled", Group::OTHER),
             RunEngineMismatch => ("run_engine_mismatch", Group::UPDATE),
             RunFailed => ("run_failed", Group::OTHER),
@@ -93,6 +97,20 @@ fn on_row(row: &mut Value, cause: Cause) {
 
 pub(crate) fn row(row: &mut Value, fact: Fact) {
     on_row(row, fact.cause());
+}
+
+pub(crate) fn undo_skip(reminder: bool) -> (&'static str, Fact) {
+    if reminder {
+        (
+            "This reminder came due while a restored copy of the data was in use. It may already have been sent, so it was not sent again.",
+            Fact::ReminderSkippedByUndo,
+        )
+    } else {
+        (
+            "This automation came due while a restored copy of the data was in use. It may already have run, so it was not run again.",
+            Fact::AutomationSkippedByUndo,
+        )
+    }
 }
 
 /// What the handler knows about effects at the point where it failed.

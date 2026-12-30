@@ -39,6 +39,12 @@
       "values": []
     },
     {
+      "code": "automation_skipped_by_undo",
+      "group": "other",
+      "about": "This automation came due while a restored copy of the data was in use. It may already have run, so it was not run again.",
+      "values": []
+    },
+    {
       "code": "bus_unreachable",
       "group": "connection",
       "about": "The message bus cannot be reached. The duration is the length of the outage, when known.",
@@ -192,6 +198,12 @@
       "code": "rate_paused",
       "group": "limit",
       "about": "Automations paused this automation because it repeatedly reached its limit.",
+      "values": []
+    },
+    {
+      "code": "reminder_skipped_by_undo",
+      "group": "other",
+      "about": "This reminder came due while a restored copy of the data was in use. It may already have been sent, so it was not sent again.",
       "values": []
     },
     {
