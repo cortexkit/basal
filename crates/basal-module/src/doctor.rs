@@ -1,7 +1,6 @@
 //! Offline checks. This entry point must not start a store, logger, or daemon connection.
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -17,13 +16,17 @@ use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
 use cortexkit_store::StoreError;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
+
+#[path = "store_failure/readonly.rs"]
+mod readonly;
+use readonly::{check_integrity, cleanup_leftovers, damage_marker, open_immutable, sidecar};
 
 const STORE_IN_USE: &str = "Automations' store is in use, so this check skipped it.";
 const STORE_NEWER: &str = "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release.";
 const WORKER_MISSING: &str =
     "Automations' worker program is missing. Run `ck setup basal` to put back its current release.";
-const STORE_CORRUPT: &str = "Automations' database is damaged. Run `ck module stop basal`, move its data folder somewhere else, then run `ck module start basal`. It starts empty, and your Fonsos set up their automations again.";
+const STORE_CORRUPT: &str = "Automations' database is damaged. It was not repaired or deleted. Stop Automations, keep a copy of its data folder, then restore a good database from backup before starting it again.";
 const RUN_LOG_DAMAGED: &str = "Automations can't start: its record of unfinished runs is damaged. Run `ck module stop basal`, move the folder `run-log` out of its data folder, then run `ck module start basal`.";
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
@@ -115,12 +118,27 @@ fn store_path() -> Result<Option<PathBuf>, CheckError> {
     // Keep the daemon's layout, but join native components: a Windows
     // verbatim home (\\?\...) does not accept forward-slash separators.
     let path = home.join("cortexkit").join(MODULE_ID).join("store.db");
+    let root = fs::canonicalize(home);
     let path = match fs::canonicalize(path) {
         Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let directory = home.join("cortexkit").join(MODULE_ID);
+            if present(fs::symlink_metadata(damage_marker(
+                &directory.join("store.db"),
+            )))?
+            .is_none()
+            {
+                return Ok(None);
+            }
+            let directory = fs::canonicalize(directory).map_err(|_| CheckError)?;
+            if !directory.starts_with(root.map_err(|_| CheckError)?) {
+                return Err(CheckError);
+            }
+            return Ok(Some(directory.join("store.db")));
+        }
         Err(_) => return Err(CheckError),
     };
-    let root = fs::canonicalize(home).map_err(|_| CheckError)?;
+    let root = root.map_err(|_| CheckError)?;
     if !path.starts_with(root) || !fs::metadata(&path).map_err(|_| CheckError)?.is_file() {
         return Err(CheckError);
     }
@@ -128,22 +146,41 @@ fn store_path() -> Result<Option<PathBuf>, CheckError> {
 }
 
 fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(), CheckError> {
-    let header = header_version(path);
-    if in_use(path)? {
-        findings.push(store_in_use()?);
+    let marked = present(fs::symlink_metadata(damage_marker(path)))?.is_some();
+    if marked && (mode == Mode::Quick || present(fs::metadata(path))?.is_none()) {
+        findings.push(store_corrupt(None)?);
         return Ok(());
     }
+    let before = readonly::StoreStamp::read(path).map_err(|_| CheckError)?;
+    let sidecars_present = in_use(path)?;
     // SQLite reserves user_version for clients, but Basal's startup reads the
     // migration ledger instead. A header value cannot tell which schema Basal uses.
-    let _user_version = header.map_err(|_| CheckError)?;
+    let _user_version = header_version(path).map_err(|_| CheckError)?;
 
     let conn = open_immutable(path).map_err(|_| CheckError)?;
     let outcome = match CHAIN.check(&conn, NAMESPACE) {
         Ok(outcome) => Some(outcome),
-        // A damaged file is assessed by the full integrity check instead.
         Err(StoreError::Damaged(_)) => None,
+        Err(_) if marked => None,
+        Err(_) if sidecars_present && !marked => {
+            findings.push(store_in_use()?);
+            return Ok(());
+        }
         Err(_) => return Err(CheckError),
     };
+    if sidecars_present && !marked && outcome.is_some_and(|outcome| outcome.can_serve()) {
+        findings.push(store_in_use()?);
+        return Ok(());
+    }
+    if mode == Mode::Quick && outcome.is_none() {
+        // A checkpoint can make the main file look corrupt until the WAL is read.
+        if before.has_wal() || before.require_unchanged(path).is_err() {
+            findings.push(store_in_use()?);
+        } else {
+            findings.push(store_corrupt(None)?);
+        }
+        return Ok(());
+    }
     if let Some(outcome) = outcome
         && let Some(cause) = outcome.cause(MODULE_ID)
     {
@@ -165,32 +202,44 @@ fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(
         )?);
     }
     if mode == Mode::Full {
-        let problems = integrity_problems(&conn);
+        cleanup_leftovers(path).map_err(|_| CheckError)?;
+        let problems = match check_integrity(path, &before) {
+            Ok(problems) => problems,
+            Err(basal_core::CoreError::StoreFault {
+                kind: basal_core::error::StoreFault::Damaged,
+                ..
+            }) => 1,
+            Err(_) => return Err(CheckError),
+        };
         if problems != 0 {
-            findings.push(finding(
-                "store.corrupt",
-                Severity::Error,
-                STORE_CORRUPT,
-                [("problems", EvidenceValue::Count(problems))],
-                vec![StoreError::Damaged(String::new()).cause(MODULE_ID)],
-            )?);
+            findings.push(store_corrupt(Some(problems))?);
             return Ok(());
         }
     }
     // A store without a recorded Basal migration has no Basal log to check.
-    if outcome.is_some_and(|outcome| outcome.migrated.recorded != 0 && outcome.can_serve()) {
+    if !sidecars_present
+        && outcome.is_some_and(|outcome| outcome.migrated.recorded != 0 && outcome.can_serve())
+    {
         check_run_log(path, &conn, findings)?;
     }
     Ok(())
+}
+
+fn store_corrupt(problems: Option<u64>) -> Result<Finding, CheckError> {
+    finding(
+        "store.corrupt",
+        Severity::Error,
+        STORE_CORRUPT,
+        problems.map(|problems| ("problems", EvidenceValue::Count(problems))),
+        vec![StoreError::Damaged(String::new()).cause(MODULE_ID)],
+    )
 }
 
 /// SQLite keeps these files beside the store for as long as it is open. Even a
 /// read-only WAL connection can write read marks to the shm file.
 fn in_use(path: &Path) -> Result<bool, CheckError> {
     for suffix in ["-wal", "-shm"] {
-        let mut sidecar = path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        if present(fs::symlink_metadata(sidecar))?.is_some() {
+        if present(fs::symlink_metadata(sidecar(path, suffix)))?.is_some() {
             return Ok(true);
         }
     }
@@ -237,45 +286,4 @@ fn header_version(path: &Path) -> io::Result<Option<u32>> {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
-    let mut uri = String::from("file:");
-    let path = path
-        .to_str()
-        .ok_or(rusqlite::Error::InvalidPath(path.to_owned()))?;
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/:-_.".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            // Paths can contain SQLite URI delimiters, including '%' itself.
-            write!(uri, "%{byte:02X}").expect("writing to a String");
-        }
-    }
-    uri.push_str("?mode=ro&immutable=1");
-    let conn = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )?;
-    conn.pragma_update(None, "temp_store", "MEMORY")?;
-    Ok(conn)
-}
-
-fn integrity_problems(conn: &Connection) -> u64 {
-    let count = || -> rusqlite::Result<u64> {
-        let mut stmt = conn.prepare("PRAGMA quick_check")?;
-        let mut rows = stmt.query([])?;
-        let mut problems = 0;
-        let mut saw_ok = false;
-        while let Some(row) = rows.next()? {
-            if row.get::<_, String>(0)? == "ok" {
-                saw_ok = true;
-            } else {
-                problems += 1;
-            }
-        }
-        Ok(if saw_ok { problems } else { problems.max(1) })
-    };
-    // SQLite can fail the pragma instead of returning a row (e.g. not a database).
-    count().unwrap_or(1)
 }

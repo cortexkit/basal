@@ -379,12 +379,7 @@ impl Activation {
         let result = self.drive_inner(&mut io, &mut request, &effects, timeout);
         io.stop(reusable_end(&result))?;
         let result = match result {
-            Err(error)
-                if !matches!(
-                    error,
-                    CoreError::Cut | CoreError::Store(_) | CoreError::OwnerLost { .. }
-                ) =>
-            {
+            Err(error) if !error.is_storage() && !matches!(error, CoreError::OwnerLost { .. }) => {
                 io.kill();
                 let kind = if matches!(&error,CoreError::Worker(detail) if detail.starts_with("run_limit:"))
                 {

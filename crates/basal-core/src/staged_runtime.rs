@@ -1842,13 +1842,11 @@ impl Runtime {
         })();
         let result = match result {
             Err(error)
-                if !matches!(
-                    error,
-                    CoreError::Store(_)
-                        | CoreError::Cut
-                        | CoreError::OwnerLost { .. }
-                        | CoreError::Unavailable(_)
-                ) =>
+                if !error.is_storage()
+                    && !matches!(
+                        error,
+                        CoreError::OwnerLost { .. } | CoreError::Unavailable(_)
+                    ) =>
             {
                 worker.kill();
                 let detail = error.to_string();
@@ -1922,6 +1920,10 @@ impl Runtime {
             Err(CoreError::Cut) => {
                 worker.kill();
                 ActivationEnd::Crashed
+            }
+            Err(error) if error.is_database_damage() => {
+                worker.kill();
+                ActivationEnd::StoreDamaged(error)
             }
             Err(e) => {
                 worker.kill();

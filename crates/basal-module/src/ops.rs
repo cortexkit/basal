@@ -78,7 +78,7 @@ use sha2::{Digest, Sha256};
 use crate::caller::{CORE_MODULE, Caller, OPERATOR_MODULE, PACKAGE_OWNER_MODULES};
 use crate::card::{self, CardInput, code_hash_hex};
 use crate::dryrun::{DryRunError, DryRunRequest, DryRunner, DryTrigger, Mode};
-use crate::fatal::{Fatal, install_is_storage, is_storage};
+use crate::fatal::{Fatal, is_storage};
 use crate::flow_causes::{self, Fact, Stage};
 use crate::module::Module;
 
@@ -503,7 +503,7 @@ impl InstallFiler {
     /// latch, which ends the process.
     fn core_error(&self, e: CoreError) -> OpError {
         if is_storage(&e) {
-            self.fatal.raise(e.to_string());
+            self.fatal.raise_core(&e, e.to_string());
             return OpError::new("store_failure", e.to_string());
         }
         match e {
@@ -525,9 +525,11 @@ impl InstallFiler {
     }
 
     fn install_error(&self, e: InstallError) -> OpError {
-        if install_is_storage(&e) {
+        if let InstallError::Store(ref inner) = e
+            && is_storage(inner)
+        {
             let text = e.to_string();
-            self.fatal.raise(text.clone());
+            self.fatal.raise_core(inner, text.clone());
             return OpError::new("store_failure", text);
         }
         match e {

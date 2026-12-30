@@ -38,6 +38,7 @@ cortexkit-bus-naming.workspace = true
 cortexkit-bus-trait.workspace = true
 cortexkit-bus-nats.workspace = true
 cortexkit-causes = "=0.1.1"
+cortexkit-lease = "=0.1.16"
 cortexkit-cli-output.workspace = true
 cortexkit-doctor = "=0.7.8"
 cortexkit-log.workspace = true

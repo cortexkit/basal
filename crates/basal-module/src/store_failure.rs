@@ -1,0 +1,174 @@
+//! Startup failures keep the writer closed until it is safe to try again.
+
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::Path;
+
+use basal_core::CoreError;
+use basal_core::error::StoreFault;
+use basal_core::schema::{CHAIN, NAMESPACE};
+use cortexkit_store::StoreError;
+
+use crate::health_summary::{Unhealthy, health_summary};
+
+#[path = "store_failure/readonly.rs"]
+mod readonly;
+pub(super) use readonly::{StoreStamp, cleanup_leftovers};
+
+pub(crate) struct StartupFailure {
+    kind: Option<StoreFault>,
+    untouched: bool,
+    slow_retry: bool,
+    pub(crate) detail: String,
+}
+
+impl StartupFailure {
+    pub(crate) fn other(detail: String) -> Self {
+        Self {
+            kind: None,
+            untouched: false,
+            slow_retry: false,
+            detail,
+        }
+    }
+
+    pub(crate) fn core(error: CoreError, context: &str) -> Self {
+        Self::from_core(error, context, false)
+    }
+
+    pub(crate) fn from_core(error: CoreError, context: &str, untouched: bool) -> Self {
+        let detail = format!("{context}: {error}");
+        let kind = match error {
+            CoreError::StoreFault { kind, .. } => Some(kind),
+            CoreError::Corrupt(_) => Some(StoreFault::Damaged),
+            _ => None,
+        };
+        Self {
+            kind,
+            untouched,
+            slow_retry: false,
+            detail,
+        }
+    }
+
+    pub(super) fn wait_for_file_change(&self) -> bool {
+        matches!(self.kind, Some(StoreFault::Damaged | StoreFault::Newer(_)))
+    }
+
+    pub(super) fn untouched(&self) -> bool {
+        self.untouched
+    }
+
+    pub(super) fn quick_retry(&self) -> bool {
+        !self.slow_retry && !self.wait_for_file_change()
+    }
+
+    pub(crate) fn without_quick_retry(mut self) -> Self {
+        self.slow_retry = true;
+        self
+    }
+
+    pub(super) fn is_damaged(&self) -> bool {
+        self.kind == Some(StoreFault::Damaged)
+    }
+
+    pub(super) fn reason(&self) -> Unhealthy {
+        match self.kind {
+            Some(kind) => Unhealthy::StoreStart {
+                kind,
+                untouched: self.untouched,
+            },
+            None => Unhealthy::StartFailed,
+        }
+    }
+
+    pub(super) fn sentence(&self) -> String {
+        health_summary(Some(self.reason())).expect("a startup failure has a health summary")
+    }
+
+    pub(super) fn refusal_code(&self) -> &'static str {
+        if self.is_damaged() {
+            "store_damaged"
+        } else {
+            "store_unavailable"
+        }
+    }
+}
+
+pub(crate) fn mark_damage(path: &Path) -> io::Result<()> {
+    let path = readonly::damage_marker(path);
+    let mut marker = match cortexkit_lease::create_private_file(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let result = writeln!(marker, "1\n{}", basal_proto::util::unix_millis())
+        .and_then(|()| marker.sync_all());
+    if result.is_err() {
+        drop(marker);
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+pub(super) fn check_marker(path: &Path, stamp: &StoreStamp) -> Result<(), StartupFailure> {
+    let context = || format!("checking the store at {}", path.display());
+    let marker_check = || -> Result<(), CoreError> {
+        let marker = readonly::damage_marker(path);
+        if marker.try_exists().map_err(StoreError::Io)? {
+            if stamp.has_database() {
+                let problems = readonly::check_integrity(path, stamp)?;
+                if problems != 0 {
+                    return Err(StoreError::Damaged(format!(
+                        "SQLite quick_check found {problems} problem(s) after damage was reported"
+                    ))
+                    .into());
+                }
+            }
+            stamp.require_unchanged(path)?;
+            match fs::remove_file(marker) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                result => result.map_err(StoreError::Io)?,
+            }
+        }
+        Ok(())
+    };
+    marker_check()
+        .map_err(|error| StartupFailure::from_core(error, &context(), true).without_quick_retry())
+}
+
+pub(crate) fn check_schema(path: &Path, confirming: &mut bool) -> Result<(), CoreError> {
+    let before = StoreStamp::read(path).map_err(StoreError::Io)?;
+    if !before.has_database() {
+        return Ok(());
+    }
+    let read = |conn: &rusqlite::Connection| {
+        let outcome = CHAIN.check(conn, NAMESPACE)?;
+        if !outcome.can_serve() {
+            return Err(CoreError::newer_store(outcome));
+        }
+        Ok(())
+    };
+    let result = readonly::open_immutable(path)
+        .map_err(CoreError::from)
+        .and_then(|conn| read(&conn));
+    if let Err(error) = &result
+        && (error.is_database_damage()
+            || matches!(
+                error,
+                CoreError::StoreFault {
+                    kind: StoreFault::Newer(_),
+                    ..
+                }
+            ))
+    {
+        // An interrupted checkpoint can leave old and new pages mixed in the
+        // main file. Only a read that sees the WAL can confirm the refusal.
+        if before.has_wal() {
+            *confirming = true;
+            return readonly::inspect(path, &before, read);
+        }
+        before.require_unchanged(path)?;
+    }
+    result
+}

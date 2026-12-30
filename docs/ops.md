@@ -2169,6 +2169,8 @@ Runtime maintenance reclaims eligible sealed run-log segments on its first pass 
 
 ### Backup and restore
 
+**If Automations cannot open its database,** it stays registered with health `failing`. Management calls, watches, and tool calls (including withdrawals) refuse with `store_damaged` for database damage and `store_unavailable` otherwise. Do not retry `store_damaged` until the database has been replaced. `agent-data/v1` keeps its own `unavailable` refusal. The refusal message matches the health summary. Temporary failures retry without a restart; damage or a database from a newer release waits until the database or its WAL changes. Basal does not repair or discard damaged files. Run `ck doctor` for diagnosis, then stop Basal, keep the damaged files, and restore a known-good SQLite backup before starting it again.
+
 **Do not back up or restore `run-log/`.** Restoring that directory by any tool is
 unsupported. Exclude it from OS-level backups and the ENGRAM backup catalog.
 Back up the SQLite store using its supported backup procedure instead. A SQLite

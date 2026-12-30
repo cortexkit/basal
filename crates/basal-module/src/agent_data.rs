@@ -209,7 +209,7 @@ fn waiting_read_failed(agent: &str, cause: &str, message: &str) -> Refusal {
 /// The kind of a store error, for the refusal's log line.
 fn store_cause(error: &CoreError) -> &'static str {
     match error {
-        CoreError::Store(_) => "store",
+        CoreError::Store(_) | CoreError::StoreFault { .. } => "store",
         CoreError::TerminalConstraint(_) => "terminal_constraint",
         CoreError::Cut => "store_cut",
         CoreError::RunRecordTooLarge { .. } => "run_record_too_large",
