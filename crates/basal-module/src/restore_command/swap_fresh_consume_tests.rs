@@ -6,18 +6,16 @@ use crate::restore_command::stage::open_immutable;
 use crate::restore_command::swap::undo_consume::fresh_stage_path;
 use crate::restore_command::test_support::seed_store;
 
-fn at_place(run: &RunFixture, empty: bool) -> AtPlace {
+fn seed_empty(run: &RunFixture, empty: bool) {
     if empty {
         fs::create_dir(&run.data).unwrap();
-        AtPlace::ProvenEmpty
-    } else {
-        AtPlace::Unspecified
     }
 }
 
 async fn fresh_ready(empty: bool) -> (RunFixture, HandoffBinding, PathBuf) {
     let run = matrix_run(false);
-    let binding = completed(&run, empty, at_place(&run, empty)).await;
+    seed_empty(&run, empty);
+    let binding = completed(&run, empty).await;
     let lock = RestoreLock::acquire(&run.data).unwrap();
     let stage = fresh_stage_path(&lock, &binding.exchange_id).unwrap();
     (run, binding, stage)
@@ -41,13 +39,12 @@ fn consume_fresh(
 async fn consume_fresh_original_without_effects_keeps_the_bound_place() {
     for empty in [false, true] {
         let run = matrix_run(false);
-        let origin = at_place(&run, empty);
+        seed_empty(&run, empty);
         PlacementOrigin::Installed.cut(&run, empty).await;
         let PrivateUndoOutcome::Ready(binding) = attempt(
             &run,
-            origin,
             UNDONE_AT,
-            |_| Ok(UndoEffects::never_started(RUN_ID, 10, UNDONE_AT).unwrap()),
+            |_| Ok(UndoEffects::never_started(RUN_ID, RESTORED, UNDONE_AT).unwrap()),
             &mut disk::unobserved,
         )
         .await

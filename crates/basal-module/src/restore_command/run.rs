@@ -137,10 +137,6 @@ pub struct LockedStep {
 }
 
 impl LockedStep {
-    pub async fn acquire(call: &Call) -> Result<Self, RestoreError> {
-        Self::acquire_with(call, current_step).await
-    }
-
     #[cfg(feature = "test-support")]
     pub async fn acquire_fixture(call: &Call, step: &CheckedStep) -> Result<Self, RestoreError> {
         Self::acquire_with(call, async |_| Ok(step.clone())).await

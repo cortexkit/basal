@@ -2,13 +2,11 @@ use basal_core::restore_at_rest::undo::{CapturedUndoEffects, UndoEffects};
 use rusqlite::Connection;
 
 use crate::restore_command::inventory::undo_bindings::{
-    AtPlace, OriginalLocation, bind_original, check_original,
+    OriginalLocation, bind_original, check_original,
 };
-use crate::restore_command::undo_handoff::{CaptureWindow, HandoffRecord, tests::empty_requests};
+use crate::restore_command::undo_handoff::{HandoffRecord, tests::empty_requests};
 
-use super::super::super::undo_impl::{
-    HandoffCapture, PrivateUndoOutcome, ReplacementStart, undo_private,
-};
+use super::super::super::undo_impl::{PrivateUndoOutcome, undo_private};
 use super::no_handoff_tests::{PlacementOrigin, assert_no_siblings};
 use super::*;
 
@@ -16,22 +14,8 @@ use super::*;
 mod retry_tests;
 
 const WAL: &str = "store.db-wal";
-const RESTORED: i64 = 10;
-const UNDONE_AT: i64 = 20;
-
-fn capture_input<F>(at_place: AtPlace, capture: F) -> HandoffCapture<F>
-where
-    F: FnOnce(&Connection) -> io::Result<CapturedUndoEffects>,
-{
-    HandoffCapture {
-        at_place,
-        window: CaptureWindow {
-            restored_at_ms: RESTORED,
-            undone_at_ms: UNDONE_AT,
-        },
-        capture,
-    }
-}
+const RESTORED: i64 = 123;
+const UNDONE_AT: i64 = 200;
 
 fn effects() -> CapturedUndoEffects {
     effects_at(UNDONE_AT)
@@ -107,12 +91,10 @@ async fn first_exchange_binds_v2_proofs_and_returns_all_original_layouts() {
     ] {
         for original_kind in ["absent", "database", "empty"] {
             let run = matrix_run(original_kind == "database");
-            let at_place = || {
-                if original_kind == "empty" {
-                    AtPlace::ProvenEmpty
-                } else {
-                    AtPlace::Unspecified
-                }
+            let at_place = match original_kind {
+                "empty" => AtPlace::Empty,
+                "database" => AtPlace::Database,
+                _ => AtPlace::Absent,
             };
             if original_kind == "empty" {
                 fs::create_dir(&run.data).unwrap();
@@ -120,13 +102,7 @@ async fn first_exchange_binds_v2_proofs_and_returns_all_original_layouts() {
             let original_present = original_kind != "absent";
             let expected_original = {
                 let lock = RestoreLock::acquire(&run.data).unwrap();
-                bind_original(
-                    &lock,
-                    OriginalLocation::Destination,
-                    original_present,
-                    at_place(),
-                )
-                .unwrap()
+                bind_original(&lock, OriginalLocation::Destination, at_place).unwrap()
             };
             let original_tree = optional_tree(&run.data);
             let (stage, replacement) = origin.cut(&run, original_present).await;
@@ -140,12 +116,12 @@ async fn first_exchange_binds_v2_proofs_and_returns_all_original_layouts() {
             let outcome = undo_private(
                 &held,
                 &call,
-                ReplacementStart::Started,
-                capture_input(at_place(), |_| {
+                || Ok(UNDONE_AT),
+                |_, _| {
                     assert_locked(&run);
                     assert_eq!(capture_then_recheck.replace(1), 0);
                     Ok(effects())
-                }),
+                },
                 &async |call| {
                     assert_locked(&run);
                     assert_eq!(capture_then_recheck.replace(2), 1);
@@ -197,7 +173,7 @@ async fn first_exchange_binds_v2_proofs_and_returns_all_original_layouts() {
             );
             let (record, _) = HandoffRecord::read(ready_bytes.as_slice()).unwrap();
             assert!(binding.exchange_id == *record.exchange_id());
-            record.check_original(&expected_original).unwrap();
+            assert!(record.original() == &expected_original);
             check_original(lock, OriginalLocation::Destination, record.original()).unwrap();
             let intent_digest = format!(
                 "{:x}",
@@ -241,11 +217,11 @@ async fn changed_service_step_after_capture_leaves_no_evidence_or_move() {
     let result = undo_private(
         &held,
         &call,
-        ReplacementStart::Started,
-        capture_input(AtPlace::Unspecified, |_| {
+        || Ok(UNDONE_AT),
+        |_, _| {
             captured.set(true);
             Ok(effects())
-        }),
+        },
         &async |call| {
             assert!(captured.get());
             check_step(call, reply.clone())
@@ -272,11 +248,11 @@ async fn installed_capture_accepts_a_prior_wal_only_edit() {
     let result = undo_private(
         &held,
         &call,
-        ReplacementStart::Started,
-        capture_input(AtPlace::Unspecified, |conn| {
+        || Ok(UNDONE_AT),
+        |conn, _| {
             assert_wal_probe(conn, "before capture");
             Ok(effects())
-        }),
+        },
         &async |call| check_step(call, reply.clone()),
         &mut disk::unobserved,
     )
@@ -299,11 +275,11 @@ async fn wal_only_mutation_after_capture_refuses_before_pending_publication() {
     let result = undo_private(
         &held,
         &call,
-        ReplacementStart::Started,
-        capture_input(AtPlace::Unspecified, |conn| {
+        || Ok(UNDONE_AT),
+        |conn, _| {
             assert_wal_probe(conn, "captured");
             Ok(effects())
-        }),
+        },
         &async |call| {
             producer.edit(&run, PRIVATE_NOTE);
             check_step(call, reply.clone())
@@ -332,11 +308,11 @@ async fn wal_only_mutation_after_both_publications_refuses_before_a_move() {
     let result = undo_private(
         &held,
         &call,
-        ReplacementStart::Started,
-        capture_input(AtPlace::Unspecified, |conn| {
+        || Ok(UNDONE_AT),
+        |conn, _| {
             assert_wal_probe(conn, "captured");
             Ok(effects())
-        }),
+        },
         &async |call| check_step(call, reply.clone()),
         &mut |op, edge, path: &Path| {
             assert!(
@@ -363,53 +339,19 @@ async fn wal_only_mutation_after_both_publications_refuses_before_a_move() {
 }
 
 #[tokio::test]
-async fn production_undo_refuses_the_v2_proof_even_without_the_sibling() {
-    let run = matrix_run(false);
-    PlacementOrigin::Moved.cut(&run, false).await;
-    let (call, reply) = undo_reply(&run);
-    let held = hold_undo(&call, &reply).await;
-    let ready = held.restore_lock().ready_path().unwrap();
-    let result = undo_private(
-        &held,
-        &call,
-        ReplacementStart::Started,
-        capture_input(AtPlace::Unspecified, |_| Ok(effects())),
-        &async |call| check_step(call, reply.clone()),
-        &mut disk::unobserved,
-    )
-    .await;
-    assert!(matches!(result.unwrap(), PrivateUndoOutcome::Ready(_)));
-    drop(held);
-
-    for remove_ready in [false, true] {
-        if remove_ready {
-            fs::remove_file(&ready).unwrap();
-            assert_no_siblings(&run);
-        }
-        let before = snapshot(run.root.path());
-        assert_refusal(
-            run_undo(&run).await.unwrap_err(),
-            RestoreErrorKind::SwapRunUnknown,
-        );
-        assert_eq!(snapshot(run.root.path()), before);
-    }
-}
-
-#[tokio::test]
-async fn empty_saved_original_requires_the_callers_positive_proof() {
+async fn saved_original_must_match_the_place_inventory() {
     let run = matrix_run(false);
     fs::create_dir(&run.data).unwrap();
     PlacementOrigin::Moved.cut(&run, true).await;
+    fs::write(run.undo.join(ORIGINAL).join("foreign"), b"not empty").unwrap();
     let (call, reply) = undo_reply(&run);
     let held = hold_undo(&call, &reply).await;
     let before = snapshot(run.root.path());
     let result = undo_private(
         &held,
         &call,
-        ReplacementStart::Started,
-        capture_input(AtPlace::Unspecified, |_| {
-            panic!("the original is not bound")
-        }),
+        || Ok(UNDONE_AT),
+        |_, _| panic!("the original is not bound"),
         &async |_| panic!("the original is not bound"),
         &mut no_disk_operation,
     )

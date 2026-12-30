@@ -8,7 +8,7 @@ pub mod run;
 pub mod stage;
 pub mod swap;
 
-pub use command::check_or_place;
+pub use command::{check_or_place, undo};
 pub use error::{RestoreError, RestoreErrorKind};
 pub use inventory::here_before_plan;
 
@@ -23,5 +23,4 @@ fn require_no_undo_handoff(lock: &crate::restore_lock::RestoreLock) -> Result<()
 mod proof_tests;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
 pub(crate) mod undo_handoff;

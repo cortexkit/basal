@@ -31,7 +31,6 @@ impl Site {
         }
     }
 }
-
 // Specify the expected operation order independently of the observer. Deriving
 // cuts from a trace alone would let a missing rename or sync go untested.
 #[derive(Default)]
@@ -254,6 +253,7 @@ async fn cut_undo(run: &RunFixture, folder: &Path, timeline: &Timeline, stop: us
         &held,
         &call,
         &async |call| check_step(call, reply.clone()),
+        || Ok(300),
         &mut |op, edge, path: &Path| cut.observe(run, folder, op, edge, path),
     )
     .await;
@@ -317,7 +317,7 @@ async fn same_run_after_service_rotation(run: &RunFixture, folder: &Path, origin
             snapshot(folder),
             Tree::from([(PathBuf::new(), TreeEntry::Directory)])
         );
-        let staged = stage(run, &held);
+        let staged = try_stage(run, &held, 124).unwrap();
         let pair = snapshot(folder);
         let scratch = tempfile::tempdir_in(run.root.path()).unwrap();
         let counts = run_place(
@@ -334,7 +334,11 @@ async fn same_run_after_service_rotation(run: &RunFixture, folder: &Path, origin
         pair
     };
     assert_eq!(run_undo(run).await.unwrap(), UndoOutcome::Undone);
-    assert_eq!(optional_tree(&run.data).as_ref(), original);
+    if original.is_some() {
+        assert_returned_local(run);
+    } else {
+        assert!(!run.data.exists());
+    }
     assert_eq!(snapshot(&run.handoff), handoff);
     assert_undo_layout(
         run,
@@ -391,7 +395,7 @@ async fn interruption_matrix_place() {
 
             refuse_fresh_place(&run, &folder).await;
             let placed = snapshot(&run.undo);
-            if intent {
+            if intent && !moved {
                 // Interrupt recovery as well, once its decision is on disk but
                 // before it makes either directory move.
                 let mut recovery = Timeline::default();
@@ -402,6 +406,8 @@ async fn interruption_matrix_place() {
                 cut_undo(&run, &folder, &recovery, stop).await;
                 refuse_fresh_place(&run, &folder).await;
                 records.extend([UNDOING, UNDONE]);
+            } else if intent {
+                records.extend([UNDOING, UNDONE]);
             }
             let before = snapshot(&run.undo);
             assert_records_retained(&placed, &before);
@@ -411,7 +417,11 @@ async fn interruption_matrix_place() {
                 UndoOutcome::Nothing
             };
             assert_eq!(run_undo(&run).await.unwrap(), outcome, "Place cut {stop}");
-            assert_eq!(optional_tree(&run.data), original);
+            if moved && original_present {
+                assert_returned_local(&run);
+            } else {
+                assert_eq!(optional_tree(&run.data), original);
+            }
             assert_eq!(optional_tree(&folder).as_ref(), (!ready).then_some(&pair));
             assert_undo_layout(
                 &run,
@@ -421,130 +431,13 @@ async fn interruption_matrix_place() {
                 records,
             );
             let recovered = snapshot(&run.undo);
+            let returned = optional_tree(&run.data);
             assert_records_retained(&before, &recovered);
             assert_eq!(run_undo(&run).await.unwrap(), outcome);
-            assert_eq!(optional_tree(&run.data), original);
+            assert_eq!(optional_tree(&run.data), returned);
             assert_eq!(snapshot(&run.undo), recovered);
             assert_eq!(snapshot(&run.handoff), handoff);
 
-            same_run_after_service_rotation(&run, &folder, original.as_ref()).await;
-        }
-    }
-}
-
-fn remove_handoff(run: &RunFixture, handoff: &Tree) -> Vec<(PathBuf, Vec<u8>)> {
-    let files = handoff
-        .iter()
-        .filter_map(|(path, entry)| match entry {
-            TreeEntry::Directory => None,
-            TreeEntry::File(_) => Some((path.clone(), fs::read(run.handoff.join(path)).unwrap())),
-            TreeEntry::Link(_) => panic!("the handoff fixture must not contain links"),
-        })
-        .collect();
-    fs::remove_dir_all(&run.handoff).unwrap();
-    files
-}
-
-fn resupply_handoff(run: &RunFixture, files: Vec<(PathBuf, Vec<u8>)>, handoff: &Tree) {
-    private_dir(run.handoff.clone());
-    for (path, bytes) in files {
-        let target = run.handoff.join(path);
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::write(target, bytes).unwrap();
-    }
-    assert_eq!(&snapshot(&run.handoff), handoff);
-}
-
-#[tokio::test]
-async fn interruption_matrix_undo_modified_install() {
-    for original_present in [false, true] {
-        let timeline = Timeline::undo(original_present);
-        for stop in timeline.cuts() {
-            let run = matrix_run(original_present);
-            let original = optional_tree(&run.data);
-            let folder = {
-                let held = lock(&run).await;
-                let staged = stage(&run, &held);
-                run_place(&run, &held, &staged, &inventory(&run))
-                    .await
-                    .unwrap();
-                staged.scratch_folder().to_owned()
-            };
-            let handoff = snapshot(&run.handoff);
-            let source = remove_handoff(&run, &handoff);
-
-            change_installed_store(&run, "INSERT INTO meta VALUES('test.after_place','1')");
-            fs::create_dir(run.data.join("programs")).unwrap();
-            fs::write(run.data.join("programs/new"), b"new program data").unwrap();
-            fs::write(run.data.join("unrelated"), PRIVATE_NOTE).unwrap();
-            let replacement = snapshot(&run.data);
-            let installed = snapshot(&run.undo);
-
-            cut_undo(&run, &folder, &timeline, stop).await;
-            let taken = timeline.renamed(stop, Site::Undo(TAKEN_BACK));
-            let returned = original_present && timeline.renamed(stop, Site::Data);
-            let undoing = timeline.renamed(stop, Site::Undo(UNDOING));
-            let undone = timeline.renamed(stop, Site::Undo(UNDONE));
-            let temporary = timeline
-                .temporary(stop, ".undoing.tmp", UNDOING)
-                .or_else(|| timeline.temporary(stop, ".undone.tmp", UNDONE));
-            let dirs = taken
-                .then_some((TAKEN_BACK, &replacement))
-                .into_iter()
-                .chain((!returned).then_some(ORIGINAL).zip(original.as_ref()));
-            assert_undo_layout(
-                &run,
-                dirs,
-                [INTENT, INSTALLED]
-                    .into_iter()
-                    .chain(undoing.then_some(UNDOING))
-                    .chain(undone.then_some(UNDONE))
-                    .chain(temporary),
-            );
-            let destination = if !taken {
-                Some(&replacement)
-            } else if returned {
-                original.as_ref()
-            } else {
-                None
-            };
-            assert_eq!(
-                optional_tree(&run.data).as_ref(),
-                destination,
-                "Undo cut {stop}"
-            );
-            assert!(!folder.exists());
-            refuse_fresh_place(&run, &folder).await;
-            let interrupted = snapshot(&run.undo);
-            assert_records_retained(&installed, &interrupted);
-
-            if stop >= timeline.index(Operation::SyncParent, Site::Undo(UNDONE), Edge::Before) {
-                // If `undone` is visible, the repeat syncs its parent before
-                // returning the outcome without any directory moves.
-                let repeat = Timeline(vec![(Operation::SyncParent, Site::Undo(UNDONE))]);
-                cut_undo(&run, &folder, &repeat, stop % 2).await;
-                assert_eq!(snapshot(&run.undo), interrupted);
-                refuse_fresh_place(&run, &folder).await;
-            }
-            assert!(!run.handoff.exists());
-            assert_eq!(run_undo(&run).await.unwrap(), UndoOutcome::Undone);
-            assert_eq!(optional_tree(&run.data), original);
-            assert_undo_layout(
-                &run,
-                [(TAKEN_BACK, &replacement)],
-                [INTENT, INSTALLED, UNDOING, UNDONE]
-                    .into_iter()
-                    .chain(temporary),
-            );
-            let recovered = snapshot(&run.undo);
-            assert_records_retained(&interrupted, &recovered);
-            assert_eq!(run_undo(&run).await.unwrap(), UndoOutcome::Undone);
-            assert_eq!(optional_tree(&run.data), original);
-            assert_eq!(snapshot(&run.undo), recovered);
-            assert!(!run.handoff.exists());
-            assert!(!folder.exists());
-
-            resupply_handoff(&run, source, &handoff);
             same_run_after_service_rotation(&run, &folder, original.as_ref()).await;
         }
     }

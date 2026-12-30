@@ -1,5 +1,12 @@
-use super::super::undo_impl::undo_with;
 use super::*;
+
+async fn undo_with(
+    held: &LockedStep,
+    call: &Call,
+    read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+) -> Result<UndoOutcome, RestoreError> {
+    undo_observed(held, call, read, || Ok(300), &mut disk::unobserved).await
+}
 
 const UNDOING: &str = "undoing";
 const UNDONE: &str = "undone";
@@ -55,7 +62,8 @@ fn intent_value(run: &RunFixture, present: bool, staged: Option<&StagedRestore>)
         "undo": path_identity(&run.undo),
         "handoff": path_identity(&run.handoff),
         "document_sha256": run.reply["step"]["document_sha256"],
-        "original_present": present,
+        "original": if present { "database" } else { "absent" },
+        "restored_at_ms": staged.map_or(123, |s| s.summary().restored_at_ms),
         "store_sha256": staged.map_or_else(|| "1".repeat(64), |s| s.store_sha256().into()),
         "writer_lease_sha256": staged.map_or_else(|| "2".repeat(64), |s| s.writer_lease_sha256().into()),
         "counts": staged.map_or_else(Counts::default, |s| s.counts().clone()),
@@ -81,7 +89,6 @@ enum Row {
     Saved,
     Moved,
     Installed,
-    Undoing,
     Undone,
 }
 
@@ -96,7 +103,6 @@ async fn undo_recognizes_every_legal_row_and_place_refuses_all_nonempty_rows() {
         Saved,
         Moved,
         Installed,
-        Undoing,
         Undone,
     ] {
         for original_present in [false, true] {
@@ -106,8 +112,7 @@ async fn undo_recognizes_every_legal_row_and_place_refuses_all_nonempty_rows() {
             let fixture = fixture();
             let run = &fixture.run;
             if original_present {
-                fs::create_dir(&run.data).unwrap();
-                fs::write(run.data.join("private original log"), PRIVATE_NOTE).unwrap();
+                private_dir(run.data.clone());
             }
             let original = optional_tree(&run.data);
             let identity_before = path_identity(&run.data);
@@ -117,10 +122,11 @@ async fn undo_recognizes_every_legal_row_and_place_refuses_all_nonempty_rows() {
             let staged = stage_at(run, &reserve_stage(&held, &run.call).unwrap());
             let replacement = snapshot(staged.scratch_folder());
             if !matches!(row, Empty | Temporaries) {
-                write_json(
-                    &run.undo.join(INTENT),
-                    &intent_value(run, original_present, Some(&staged)),
-                );
+                let mut intent = intent_value(run, original_present, Some(&staged));
+                if original_present {
+                    intent["original"] = json!("empty");
+                }
+                write_json(&run.undo.join(INTENT), &intent);
             }
             if row == Temporaries {
                 private_record(&run.undo.join(".intent.json.tmp"), b"not a record");
@@ -138,21 +144,17 @@ async fn undo_recognizes_every_legal_row_and_place_refuses_all_nonempty_rows() {
                     .unwrap();
                 }
             }
-            if matches!(row, Ready | Saved | Moved | Installed | Undoing | Undone) {
+            if matches!(row, Ready | Saved | Moved | Installed | Undone) {
                 fs::rename(staged.scratch_folder(), run.undo.join(READY)).unwrap();
             }
-            if original_present && matches!(row, Saved | Moved | Installed | Undoing | Undone) {
+            if original_present && matches!(row, Saved | Moved | Installed | Undone) {
                 fs::rename(&run.data, run.undo.join(ORIGINAL)).unwrap();
             }
-            if matches!(row, Moved | Installed | Undoing | Undone) {
+            if matches!(row, Moved | Installed | Undone) {
                 fs::rename(run.undo.join(READY), &run.data).unwrap();
             }
-            if matches!(row, Installed | Undoing | Undone) {
+            if matches!(row, Installed | Undone) {
                 marker(run, INSTALLED, None);
-            }
-            if row == Undoing {
-                marker(run, UNDOING, Some("installed"));
-                fs::rename(&run.data, run.undo.join(TAKEN_BACK)).unwrap();
             }
             assert_eq!(path_identity(&run.data), identity_before);
             drop(held);
@@ -185,7 +187,7 @@ async fn undo_recognizes_every_legal_row_and_place_refuses_all_nonempty_rows() {
             assert_eq!(path_identity(&run.data), identity_before);
             assert_eq!(
                 optional_tree(&run.undo.join(TAKEN_BACK)),
-                matches!(row, Moved | Installed | Undoing | Undone).then_some(replacement)
+                matches!(row, Moved | Installed | Undone).then_some(replacement)
             );
             assert_eq!(trees(run, &staged)[2..], state[2..]);
             let completed = trees(run, &staged);
@@ -316,7 +318,11 @@ async fn undo_takes_back_an_entire_modified_install_without_the_backup() {
 
         for _ in 0..2 {
             assert_eq!(run_undo(run).await.unwrap(), UndoOutcome::Undone);
-            assert_eq!(optional_tree(&run.data), original);
+            if original_present {
+                assert_returned_local(run);
+            } else {
+                assert_eq!(optional_tree(&run.data), original);
+            }
             assert_eq!(snapshot(&run.undo.join(TAKEN_BACK)), replacement);
             assert!(!run.undo.join(ORIGINAL).exists());
         }
@@ -325,13 +331,14 @@ async fn undo_takes_back_an_entire_modified_install_without_the_backup() {
         // if its leaf no longer has the type it had when we locked it.
         let (call, reply) = undo_reply(run);
         let held = hold_undo(&call, &reply).await;
+        let step = held.checked_step().clone();
         if original_present {
             fs::rename(&run.data, run.root.path().join("already restored")).unwrap();
         }
         fs::write(&run.data, b"not an installed directory anymore").unwrap();
         let after = snapshot(&run.undo);
         assert_eq!(
-            undo_with(&held, &call, &async |_| unreachable!())
+            undo_with(&held, &call, &async |_| Ok(step.clone()))
                 .await
                 .unwrap(),
             UndoOutcome::Undone
@@ -423,13 +430,17 @@ async fn undo_binds_each_supplied_service_field_without_opening_the_handoff() {
 
 #[tokio::test]
 async fn undo_rechecks_before_receipts_or_moves_and_reports_unreadable_undo() {
-    let run = record_fixture(true);
-    write_json(&run.undo.join(INTENT), &intent_value(&run, true, None));
-    fs::rename(&run.data, run.undo.join(ORIGINAL)).unwrap();
-    fs::create_dir(&run.data).unwrap();
-    drop(Store::open(run.data.join(STORE_FILE), Durability::default()).unwrap());
-    marker(&run, INSTALLED, None);
-    let (call, reply) = undo_reply(&run);
+    let mut fixture = fixture();
+    let run = &mut fixture.run;
+    seed_local(run);
+    allow_local_loss(run);
+    let lock = lock(run).await;
+    let staged = stage(run, &lock);
+    run_place(run, &lock, &staged, &inventory(run))
+        .await
+        .unwrap();
+    drop(lock);
+    let (call, reply) = undo_reply(run);
     let held = hold_undo(&call, &reply).await;
     let mut changed = reply.clone();
     changed["confirmed_at_ms"] = json!(43);
@@ -438,7 +449,7 @@ async fn undo_rechecks_before_receipts_or_moves_and_reports_unreadable_undo() {
     let reads = Cell::new(0);
     assert_refusal(
         undo_with(&held, &call, &async |call| {
-            assert_locked(&run);
+            assert_locked(run);
             reads.set(reads.get() + 1);
             assert_eq!(snapshot(&run.data), data);
             assert_eq!(snapshot(&run.undo), records);
@@ -510,6 +521,9 @@ async fn undo_refuses_strictly_invalid_or_foreign_proofs() {
     }
     let mut bad_counts = intent.clone();
     bad_counts["counts"]["extra"] = json!(PRIVATE_NOTE);
+    let mut old_intent = intent.clone();
+    old_intent.as_object_mut().unwrap().remove("original");
+    old_intent["original_present"] = json!(true);
     let duplicate = serde_json::to_string(&intent)
         .unwrap()
         .replacen('{', "{\"version\":1,", 1);
@@ -517,6 +531,7 @@ async fn undo_refuses_strictly_invalid_or_foreign_proofs() {
         b"not json".to_vec(),
         vec![b' '; RECORD_LIMIT + 1],
         serde_json::to_vec(&bad_counts).unwrap(),
+        serde_json::to_vec(&old_intent).unwrap(),
         duplicate.into_bytes(),
     ] {
         private_record(&path, &bytes);

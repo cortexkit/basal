@@ -5,7 +5,6 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use basal_core::restore_at_rest::undo::CapturedUndoEffects;
-#[cfg(test)]
 use basal_core::restore_at_rest::undo::{self, ApplyInputs, UndoEffects};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Error};
@@ -18,10 +17,11 @@ use crate::restore_command::undo_handoff::{
 use crate::restore_lock::RestoreLock;
 
 use super::{
-    FileFingerprint, InventoryScratch, STORE_FILE, StoreFiles, check_connection, check_copy,
-    check_empty_scratch, copy_entry, directory_volume, file_location, fingerprint, open_immutable,
-    require_meta_table,
+    AtPlace, FileFingerprint, InventoryScratch, STORE_FILE, StoreFiles, check_connection,
+    check_copy, check_empty_scratch, copy_entry, directory_volume, file_location, fingerprint,
+    open_immutable, require_meta_table,
 };
+use crate::restore_command::{RestoreError, RestoreErrorKind};
 
 pub(crate) enum OriginalLocation<'a> {
     Destination,
@@ -29,29 +29,21 @@ pub(crate) enum OriginalLocation<'a> {
     Saved(&'a Path),
 }
 
-pub(crate) enum AtPlace {
-    Unspecified,
-    /// The stopped caller positively established an empty directory at Place.
-    ProvenEmpty,
-}
-
-pub(crate) fn bind_original(
+pub(in crate::restore_command) fn bind_original(
     lock: &RestoreLock,
     location: OriginalLocation<'_>,
-    original_present: bool,
     at_place: AtPlace,
 ) -> io::Result<Original> {
-    match (original_present, at_place) {
-        (false, AtPlace::ProvenEmpty) => Err(invalid()),
-        (false, AtPlace::Unspecified) => {
+    match at_place {
+        AtPlace::Absent => {
             check_absent(&location.folder(lock))?;
             Ok(Original::Absent {})
         }
-        (true, AtPlace::ProvenEmpty) => {
+        AtPlace::Empty => {
             let directory = empty_identity(lock, &location.folder(lock))?;
             Ok(Original::Empty { directory })
         }
-        (true, AtPlace::Unspecified) => {
+        AtPlace::Database => {
             let (store_id, main) = database_identity(lock, &location, None)?;
             Ok(Original::Database { store_id, main })
         }
@@ -102,12 +94,10 @@ pub(crate) fn check_consume_original<'record>(
     Ok(store_id)
 }
 
-#[cfg(test)]
 pub(crate) fn check_consume_stage_volume(lock: &RestoreLock, stage: &Path) -> io::Result<()> {
     require(directory_volume(stage)? == destination_volume(lock)?)
 }
 
-#[cfg(test)]
 pub(crate) fn check_consume_applied(
     lock: &RestoreLock,
     folder: &Path,
@@ -166,10 +156,10 @@ fn snapshot_store_id(
     files: &mut StoreFiles,
     undo: Option<&Path>,
 ) -> io::Result<StoreId> {
-    let scratch = InventoryScratch::create(lock.canonical_folder(), undo).map_err(|_| invalid())?;
+    let scratch = InventoryScratch::reserve(lock.canonical_folder(), undo)?;
     let (conn, _) = files
         .snapshot(None, undo, scratch.path(), |_| Ok(()))
-        .map_err(|_| invalid())?;
+        .map_err(snapshot_error)?;
     read_store_id(&conn).map_err(|_| invalid())
 }
 
@@ -273,11 +263,11 @@ pub(crate) fn capture_outgoing<'lock>(
     let destination = lock.canonical_folder();
     let mut files = open_store(destination)?;
     main_identity(lock, &files)?;
-    let scratch = InventoryScratch::create(destination, [undo]).map_err(|_| invalid())?;
+    let scratch = InventoryScratch::reserve(destination, [undo])?;
     let (conn, fingerprint) = if files.wal.is_some() {
         let (conn, copied) = files
             .snapshot(None, Some(undo), scratch.path(), |_| Ok(()))
-            .map_err(|_| invalid())?;
+            .map_err(snapshot_error)?;
         // These are the hashes compared with the private pair before SQLite opened it.
         let (main, wal) = copied.ok_or_else(invalid)?;
         (conn, outgoing(main, Some(wal))?)
@@ -287,18 +277,44 @@ pub(crate) fn capture_outgoing<'lock>(
         let path = scratch.path().join(STORE_FILE);
         let main = fingerprint(&mut files.main).map_err(|error| error.kind())?;
         check_empty_scratch(scratch.path()).map_err(|_| invalid())?;
-        copy_entry(files.main, &path, main.0).map_err(|_| invalid())?;
+        copy_entry(files.main, &path, main.0).map_err(snapshot_error)?;
         check_copy(&path, main).map_err(|_| invalid())?;
         let conn = open_immutable(&path).map_err(|_| invalid())?;
         check_connection(&conn).map_err(|_| invalid())?;
         (conn, outgoing(main, None)?)
     };
+    check_outgoing_connection(&conn).map_err(|_| invalid())?;
     let effects = capture(&conn).map_err(|error| error.kind())?;
     Ok(CapturedOutgoing {
         lock,
         fingerprint,
         effects,
     })
+}
+
+fn check_outgoing_connection(conn: &Connection) -> rusqlite::Result<()> {
+    let intact: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    // A structurally intact database may still be missing a table that
+    // records an accepted request or a pending removal.
+    let tables: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND rootpage>0
+         AND name IN ('flow_tool_calls','codemode_runs','codemode_tool_calls','outbox')",
+        [],
+        |row| row.get(0),
+    )?;
+    if intact == "ok" && tables == 4 {
+        Ok(())
+    } else {
+        Err(Error::InvalidQuery)
+    }
+}
+
+fn snapshot_error(error: RestoreError) -> io::Error {
+    if error.kind() == RestoreErrorKind::NoRoom {
+        ErrorKind::StorageFull.into()
+    } else {
+        invalid()
+    }
 }
 
 /// Read under the same lock, before first publication or before moving the outgoing store.

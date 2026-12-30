@@ -5,8 +5,8 @@ use std::ffi::OsString;
 use std::io;
 use std::process::ExitCode;
 
-use basal_module::restore_command::{check_or_place, run::LockedStep, swap};
-use cortexkit_restore::answer::{Answer, AnswerResult, codes};
+use basal_module::restore_command::{check_or_place, undo};
+use cortexkit_restore::answer::{Answer, codes};
 use cortexkit_restore::call::Call;
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -36,24 +36,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
 }
 
 async fn execute(call: &Call) -> Answer {
-    if !call.is_undo() {
-        return check_or_place(call).await;
-    }
-    let locked = match LockedStep::acquire(call).await {
-        Ok(locked) => locked,
-        Err(error) => {
-            // A previous attempt at undo may have moved part of the data.
-            return Answer::refused(error.code(), "Automations could not start undo.");
-        }
-    };
-    match swap::undo(&locked, call).await {
-        Ok(swap::UndoOutcome::Nothing) => {
-            Answer::new(AnswerResult::Nothing, "There was nothing to undo.")
-        }
-        Ok(swap::UndoOutcome::Undone) => Answer::new(
-            AnswerResult::Undone,
-            "Automations has its earlier data again. Undo did not reverse any actions taken since the restore. Check what ran before repeating a request.",
-        ),
-        Err(error) => error.refusal(),
+    if call.is_undo() {
+        undo(call).await
+    } else {
+        check_or_place(call).await
     }
 }

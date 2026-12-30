@@ -73,6 +73,15 @@ fn removal(index: usize) -> RemovalRecord {
 }
 
 pub(in crate::restore_command) fn capture(count: usize, extra: usize) -> CapturedUndoEffects {
+    capture_at(count, extra, RESTORED, UNDONE)
+}
+
+pub(in crate::restore_command) fn capture_at(
+    count: usize,
+    extra: usize,
+    restored_at_ms: i64,
+    undone_at_ms: i64,
+) -> CapturedUndoEffects {
     #[derive(Serialize)]
     struct EffectsFixture {
         version: u8,
@@ -87,11 +96,11 @@ pub(in crate::restore_command) fn capture(count: usize, extra: usize) -> Capture
     let fixture = EffectsFixture {
         version: 1,
         run_id: RUN_ID,
-        restored_at_ms: RESTORED,
-        undone_at_ms: UNDONE,
+        restored_at_ms,
+        undone_at_ms,
         replacement_use: ReplacementUse::Used,
         removals: (0..count).map(removal).collect(),
-        requests: empty_requests(UNDONE),
+        requests: empty_requests(undone_at_ms),
     };
     let mut value = serde_json::to_value(fixture).unwrap();
     if extra != 0 {
@@ -173,7 +182,7 @@ fn round_trips_original_states_and_stable_apply_inputs() {
         let (first, file_digest) = HandoffRecord::read(File::open(&path).unwrap()).unwrap();
         let (second, retry_digest) = HandoffRecord::read(File::open(&path).unwrap()).unwrap();
 
-        first.check_original(&expected).unwrap();
+        assert!(first.original() == &expected);
         first.check_step(step(&canonical)).unwrap();
         first.check_outgoing(&snapshot()).unwrap();
         assert_eq!(first.effects().canonical_json(), effects_json);
@@ -308,7 +317,7 @@ fn rejects_conflicting_step_store_and_outgoing_bindings() {
         },
         Original::Absent {},
     ] {
-        assert!(decoded.check_original(&wrong).is_err());
+        assert!(decoded.original() != &wrong);
     }
     let without_wal = OutgoingFingerprint {
         wal: WalFingerprint::AbsentOrEmpty {},

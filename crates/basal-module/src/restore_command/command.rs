@@ -24,7 +24,35 @@ pub async fn check_or_place(call: &Call) -> Answer {
     .await
 }
 
-async fn check_or_place_with(
+/// Puts the earlier data back and carries over effects from the replacement before returning.
+pub async fn undo(call: &Call) -> Answer {
+    undo_with(call, &current_step, now_ms, &mut swap::disk::unobserved).await
+}
+
+pub(super) async fn undo_with(
+    call: &Call,
+    read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+    now: impl FnOnce() -> Result<i64, RestoreError>,
+    observer: &mut impl swap::disk::Observe,
+) -> Answer {
+    let locked = match LockedStep::acquire_with(call, read).await {
+        Ok(locked) => locked,
+        // A previous attempt at undo may have moved part of the data.
+        Err(error) => return Answer::refused(error.code(), "Automations could not start undo."),
+    };
+    match swap::undo_observed(&locked, call, read, now, observer).await {
+        Ok(swap::UndoOutcome::Nothing) => {
+            Answer::new(AnswerResult::Nothing, "There was nothing to undo.")
+        }
+        Ok(swap::UndoOutcome::Undone) => Answer::new(
+            AnswerResult::Undone,
+            "Automations has its earlier data again. Undo did not reverse any actions taken since the restore. Check what ran before repeating a request.",
+        ),
+        Err(error) => error.refusal(),
+    }
+}
+
+pub(super) async fn check_or_place_with(
     call: &Call,
     store_path: impl FnOnce() -> PathBuf,
     read: impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
@@ -62,7 +90,7 @@ async fn execute(
         }
         (Some(_), CallKind::TakeOver { replace: false, .. }) => {
             let locked = LockedStep::acquire_with(call, read).await?;
-            place(&locked, call, now_ms()?).await
+            place(&locked, call, now_ms()?, read).await
         }
         _ => Err(run_unknown()),
     }
@@ -100,14 +128,19 @@ async fn check(
     Ok(answer)
 }
 
-async fn place(locked: &LockedStep, call: &Call, now: i64) -> Result<Answer, RestoreError> {
+async fn place(
+    locked: &LockedStep,
+    call: &Call,
+    now: i64,
+    read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+) -> Result<Answer, RestoreError> {
     let step = locked.checked_step();
     let undo = step.undo_folder().ok_or_else(run_unknown)?;
     let handoff = verify_handoff(step.clone())?;
     let stage = swap::reserve_stage(locked, call)?;
     let scratch = inventory_scratch(step, Some(&stage))?;
     let staged = stage_restore(locked, handoff, now, &stage)?;
-    let counts = swap::place(locked, call, &staged, scratch.path()).await?;
+    let counts = swap::place_with(locked, call, &staged, scratch.path(), read).await?;
     Ok(placed_answer(undo, &counts, staged.summary()))
 }
 

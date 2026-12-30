@@ -13,7 +13,6 @@ use basal_core::store::RestoreLockFile;
 pub struct RestoreLock {
     file: RestoreLockFile,
     folder: PathBuf,
-    #[cfg(test)]
     canonical_leaf_supplied: bool,
 }
 
@@ -34,7 +33,6 @@ impl RestoreLock {
         sibling_path(self.canonical_folder(), ".undo.ready")
     }
 
-    #[cfg(test)]
     pub(crate) fn check_publication_leaf(&self) -> io::Result<()> {
         // Once the destination is absent, a new lock has only the supplied leaf
         // to reconstruct its sibling names. An alias cannot do that reliably.
@@ -61,7 +59,6 @@ impl RestoreLock {
         let file = open_private(&sibling_path(&folder, ".restore.lock")?)?;
         Ok(Self {
             file: RestoreLockFile::try_lock(file)?,
-            #[cfg(test)]
             canonical_leaf_supplied: data_folder.file_name() == folder.file_name(),
             folder,
         })

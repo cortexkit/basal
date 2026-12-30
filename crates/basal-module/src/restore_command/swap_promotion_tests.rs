@@ -137,19 +137,13 @@ async fn promotion_retries_every_cut_with_the_same_record() {
         assert_eq!(ready.exists(), renamed);
 
         let mut retry_ops = Vec::new();
-        let result = attempt(
-            &run,
-            AtPlace::Unspecified,
-            LATER,
-            never_capture,
-            &mut |op, edge, path: &Path| {
-                assert_locked(&run);
-                if edge == Edge::After {
-                    retry_ops.push((op, path.to_owned()));
-                }
-                Ok(())
-            },
-        )
+        let result = attempt(&run, LATER, never_capture, &mut |op, edge, path: &Path| {
+            assert_locked(&run);
+            if edge == Edge::After {
+                retry_ops.push((op, path.to_owned()));
+            }
+            Ok(())
+        })
         .await
         .unwrap();
         let PrivateUndoOutcome::Ready(binding) = result else {
@@ -176,75 +170,62 @@ async fn promotion_retries_every_cut_with_the_same_record() {
 }
 
 #[tokio::test]
-async fn ready_requires_the_returned_original_but_consumed_repeat_does_not() {
+async fn ready_binding_is_verified_without_opening_the_returned_original() {
     for (database, empty) in [(true, false), (false, true), (false, false)] {
         let run = matrix_run(database);
-        let at_place = if empty {
+        if empty {
             fs::create_dir(&run.data).unwrap();
-            AtPlace::ProvenEmpty
-        } else {
-            AtPlace::Unspecified
-        };
+        }
         PlacementOrigin::Installed
             .cut(&run, database || empty)
             .await;
         let (pending, ready) = siblings(&run);
-        let result = attempt(
-            &run,
-            at_place,
-            UNDONE_AT,
-            |_| Ok(effects()),
-            &mut disk::unobserved,
-        )
-        .await
-        .unwrap();
+        let result = attempt(&run, UNDONE_AT, |_| Ok(effects()), &mut disk::unobserved)
+            .await
+            .unwrap();
         let PrivateUndoOutcome::Ready(binding) = result else {
             panic!("the completed exchange must reach ready");
         };
 
         for interrupted_at in [Edge::Before, Edge::After] {
-            let error = attempt(
-                &run,
-                AtPlace::Unspecified,
-                LATER,
-                never_capture,
-                &mut |op, edge, path: &Path| {
-                    assert_locked(&run);
-                    assert_eq!((op, path), (Operation::SyncParent, ready.as_path()));
-                    if edge == interrupted_at {
-                        Err(ErrorKind::Interrupted.into())
-                    } else {
-                        Ok(())
-                    }
-                },
-            )
+            let error = attempt(&run, LATER, never_capture, &mut |op, edge, path: &Path| {
+                assert_locked(&run);
+                assert_eq!((op, path), (Operation::SyncParent, ready.as_path()));
+                if edge == interrupted_at {
+                    Err(ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            })
             .await
             .unwrap_err();
             assert_refusal(error, RestoreErrorKind::SwapFailed);
         }
-        assert_eq!(
-            attempt(
-                &run,
-                AtPlace::Unspecified,
-                LATER + 1,
-                never_capture,
-                &mut disk::unobserved
-            )
+        let binding_check = attempt(&run, LATER + 1, never_capture, &mut disk::unobserved)
             .await
-            .unwrap(),
-            PrivateUndoOutcome::Ready(binding)
+            .unwrap();
+        assert_eq!(
+            binding_check,
+            PrivateUndoOutcome::Ready(HandoffBinding {
+                exchange_id: binding.exchange_id.clone(),
+                handoff_digest: binding.handoff_digest,
+            })
         );
 
         let original = run.root.path().join("returned-original");
         if database || empty {
             fs::rename(&run.data, &original).unwrap();
-            assert_retry_refused(&run).await;
         }
         fs::create_dir(&run.data).unwrap();
         if database {
             fs::copy(original.join(STORE_FILE), run.data.join(STORE_FILE)).unwrap();
         }
-        assert_retry_refused(&run).await;
+        assert_eq!(
+            attempt(&run, LATER, never_capture, &mut disk::unobserved)
+                .await
+                .unwrap(),
+            PrivateUndoOutcome::Ready(binding)
+        );
 
         // Model the file layout after the handoff is retired without simulating an application.
         fs::remove_file(&ready).unwrap();
@@ -257,15 +238,9 @@ async fn ready_requires_the_returned_original_but_consumed_repeat_does_not() {
 
         let before = snapshot(run.root.path());
         assert_eq!(
-            attempt(
-                &run,
-                AtPlace::Unspecified,
-                LATER + 2,
-                never_capture,
-                &mut disk::unobserved
-            )
-            .await
-            .unwrap(),
+            attempt(&run, LATER + 2, never_capture, &mut disk::unobserved)
+                .await
+                .unwrap(),
             PrivateUndoOutcome::AlreadyConsumed
         );
         assert!(!pending.exists());
