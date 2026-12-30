@@ -130,9 +130,12 @@ async fn fresh_place_refuses_approval_settings_changed_after_staging_before_any_
     let error = run_place(run, &locked, &staged, &inventory(run))
         .await
         .unwrap_err();
-    let refusal = assert_refusal(error, RestoreErrorKind::HereUnreadable);
-    assert!(!refusal.to_string().contains("local.example"));
-    assert!(!refusal.to_string().contains("backup.example"));
+    assert_eq!(error.kind(), RestoreErrorKind::PlanChanged);
+    let refusal = error.refusal();
+    assert_eq!(refusal.code, "plan_changed");
+    assert!(refusal.sentence.contains("Make a new restore plan"));
+    let shown = format!("{} {error:?}", refusal.sentence);
+    assert!(!shown.contains("local.example") && !shown.contains("backup.example"));
     assert_eq!(trees(run, &staged), unchanged);
 }
 

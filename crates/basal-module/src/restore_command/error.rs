@@ -139,7 +139,7 @@ impl RestoreError {
                 "An earlier Undo must finish before another restore can start."
             }
             RestoreErrorKind::HereUnreadable => {
-                "Could not read the local automation records. The original data is unchanged."
+                "Automations can't read its data on this computer, so nobody can tell what already ran. Nothing was changed. Stop it with `ck module stop basal`, move its data folder away, then restore again."
             }
             RestoreErrorKind::Undelivered => {
                 "The vault has not confirmed that it removed access to a saved key. No data was replaced."

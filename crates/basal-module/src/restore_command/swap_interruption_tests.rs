@@ -317,7 +317,7 @@ async fn same_run_after_service_rotation(run: &RunFixture, folder: &Path, origin
             snapshot(folder),
             Tree::from([(PathBuf::new(), TreeEntry::Directory)])
         );
-        let staged = stage_at(run, folder);
+        let staged = stage(run, &held);
         let pair = snapshot(folder);
         let scratch = tempfile::tempdir_in(run.root.path()).unwrap();
         let counts = run_place(

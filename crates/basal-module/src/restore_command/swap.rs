@@ -162,11 +162,8 @@ async fn place_observed(
         .ok_or_else(here_unreadable)?;
     let (here, local) =
         locked.read_place_snapshot(now, staged.summary().restored_at_ms, inventory_scratch)?;
-    if local.requests != staged.local().requests {
+    if &local != staged.local() {
         return Err(RestoreError::requests_changed());
-    }
-    if local.settings != staged.local().settings {
-        return Err(here_unreadable());
     }
     step.check_loss(&here)?;
     let temporary =

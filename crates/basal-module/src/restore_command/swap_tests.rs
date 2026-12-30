@@ -180,7 +180,7 @@ fn assert_refusal(error: RestoreError, expected: RestoreErrorKind) -> Value {
         HereUnreadable => (
             "here_unreadable",
             false,
-            "Could not read the local automation records. The original data is unchanged.",
+            "Automations can't read its data on this computer, so nobody can tell what already ran. Nothing was changed. Stop it with `ck module stop basal`, move its data folder away, then restore again.",
         ),
         Undelivered => (
             "undelivered",

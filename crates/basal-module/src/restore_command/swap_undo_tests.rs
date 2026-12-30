@@ -112,7 +112,9 @@ async fn undo_recognizes_every_legal_row_and_place_refuses_all_nonempty_rows() {
             let original = optional_tree(&run.data);
             let identity_before = path_identity(&run.data);
             let held = lock(run).await;
-            let staged = stage(run, &held);
+            // Place refuses a folder with only a foreign file. Undo has to
+            // recognize its rows anyway, so stage without reading the place.
+            let staged = stage_at(run, &reserve_stage(&held, &run.call).unwrap());
             let replacement = snapshot(staged.scratch_folder());
             if !matches!(row, Empty | Temporaries) {
                 write_json(

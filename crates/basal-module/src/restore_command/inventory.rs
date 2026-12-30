@@ -42,7 +42,7 @@ pub enum LocalInstallSettings {
 }
 
 /// Local evidence that must still match when the prepared pair is placed.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct PlaceSnapshot {
     pub(super) requests: RequestSet,
     pub(super) settings: LocalInstallSettings,
