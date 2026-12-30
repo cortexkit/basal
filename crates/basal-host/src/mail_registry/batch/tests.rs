@@ -510,6 +510,7 @@ fn malformed_results_cannot_advance_or_reuse_a_reference() {
         ("batch_ref", json!("")),
         ("batch_ref", json!("a".repeat(257))),
         ("count", json!(0)),
+        ("count", json!(10_000)),
         ("count", json!(-1)),
         ("count", json!(4_294_967_296_u64)),
         ("count", json!(1.5)),
@@ -563,11 +564,27 @@ fn malformed_results_cannot_advance_or_reuse_a_reference() {
 #[test]
 fn batch_count_and_checked_time_include_their_endpoints() {
     let assignment = assignment(Source::Gmail, 7);
-    for (count, time) in [(1, 0), (u32::MAX, 253_402_300_799_999)] {
+    for (count, time) in [(1, 0), (9_999, 253_402_300_799_999)] {
         let body = batch_result("pos-7", "batch-a", count, time);
         let peer = Peer::new("plexus", json!({"result":body}));
         assert!(run(&peer, &assignment, &FIRST) == Ok(batch("pos-7", "batch-a", count, time)));
     }
+}
+
+#[test]
+fn a_refused_settlement_is_not_an_outage_or_a_caller_refusal() {
+    let assignment = assignment(Source::AppleMail, 9);
+    let peer = Peer::new(
+        "cerebellum",
+        json!({"error":{"code":"settlement_refused","message":"The old batch is no longer pending."}}),
+    );
+    let request = settlement("batch-a", Disposition::Discard);
+    assert_eq!(
+        run(&peer, &assignment, &request).err(),
+        Some(Error::SettlementRefused)
+    );
+    peer.assert_call("cerebellum", settlement_params("batch-a", "discard"));
+    assert_eq!(run(&peer, &assignment, &FIRST).err(), Some(Error::Refused));
 }
 
 #[test]
