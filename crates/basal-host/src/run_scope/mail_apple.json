@@ -1,0 +1,68 @@
+{
+  "capabilities": [
+    "mail.read/v1"
+  ],
+  "description": "Read the mail that the user assigned to you at one of their addresses in Apple Mail. You see only messages that match the rule the user set, each one by itself, never the rest of the mailbox or of a conversation. It can't send, answer, move or delete mail.",
+  "emits_events": false,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "description": "`list` shows sender, subject and time, `open` the text of one message",
+        "enum": [
+          "list",
+          "open"
+        ],
+        "type": "string"
+      },
+      "assignment_id": {
+        "description": "from the notice",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "batch_ref": {
+        "description": "with `list`: only the messages of this notice. Leave it out for the matching messages that are still available",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "cursor": {
+        "description": "with `list`: `next_cursor` of the previous page, with the same other fields",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "message_ref": {
+        "description": "with `open`: from the list",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "revision": {
+        "description": "from the notice; it changes when the user changes the rule",
+        "maxLength": 20,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "action",
+      "assignment_id",
+      "revision"
+    ],
+    "type": "object"
+  },
+  "modes": [
+    "classic",
+    "codemode"
+  ],
+  "name": "mail_apple",
+  "reply": {
+    "max_ms": 1091001
+  },
+  "result_format": "tool-result/v1",
+  "schema_digest": "a93113902938f889975cc43c0a076bd5c8411148fb5f53ac53bc8cf6bd96b2cd",
+  "semantics": 1,
+  "version": "1.0.0"
+}
