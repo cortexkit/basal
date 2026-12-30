@@ -38,6 +38,7 @@ pub struct Assignment {
 
 pub struct Snapshot {
     pub log_position: u64,
+    pub residence_revision: u64,
     pub assignments: Vec<Assignment>,
 }
 
@@ -54,6 +55,8 @@ struct Page {
     sync_state: String,
     #[serde(deserialize_with = "counter")]
     log_position: u64,
+    #[serde(deserialize_with = "counter")]
+    residence_revision: u64,
     assignments: Vec<Assignment>,
     next_cursor: Option<Value>,
 }
@@ -112,10 +115,13 @@ fn collect(
             return Err(Unavailable::Invalid);
         }
         let page: Page = serde_json::from_value(value).map_err(|_| Unavailable::Invalid)?;
-        if page.sync_state != "current" || position.is_some_and(|p| p != page.log_position) {
+        // The recipient can move to another computer and back between pages
+        // without changing the assignment log. Check both versions.
+        let version = (page.log_position, page.residence_revision);
+        if page.sync_state != "current" || position.is_some_and(|p| p != version) {
             return Err(Unavailable::NotCurrent);
         }
-        position = Some(page.log_position);
+        position = Some(version);
         if page.assignments.is_empty() && page.next_cursor.is_some() {
             return Err(Unavailable::Incomplete);
         }
@@ -143,6 +149,7 @@ fn collect(
         let Some(cursor) = page.next_cursor else {
             return Ok(Snapshot {
                 log_position: page.log_position,
+                residence_revision: page.residence_revision,
                 assignments,
             });
         };

@@ -3,8 +3,8 @@ use super::*;
 const LOCAL: &str = "01010101010101010101010101010101";
 
 fn recorded_pair() -> (Value, Value) {
-    let first = br#"{"result":{"assignments":[{"address":"billing+uk@example.com","agent_id":"agent_0123456789abcdef","assignment_id":"00000000000000000000000000000004","computer_id":"01010101010101010101010101010101","module_id":"cerebellum","revision":"2","source":"apple_mail"}],"log_position":"11","next_cursor":{"agent_id":"agent_0123456789abcdef","assignment_id":"00000000000000000000000000000004"},"sync_state":"current"}}"#;
-    let second = br#"{"result":{"assignments":[{"address":"billing@example.com","agent_id":"agent_1123456789abcdef","assignment_id":"00000000000000000000000000000006","computer_id":"01010101010101010101010101010101","module_id":"plexus","revision":"1","source":"gmail"}],"log_position":"11","sync_state":"current"}}"#;
+    let first = br#"{"result":{"assignments":[{"address":"billing+uk@example.com","agent_id":"agent_0123456789abcdef","assignment_id":"00000000000000000000000000000004","computer_id":"01010101010101010101010101010101","module_id":"cerebellum","revision":"2","source":"apple_mail"}],"log_position":"11","next_cursor":{"agent_id":"agent_0123456789abcdef","assignment_id":"00000000000000000000000000000004"},"residence_revision":"0","sync_state":"current"}}"#;
+    let second = br#"{"result":{"assignments":[{"address":"billing@example.com","agent_id":"agent_1123456789abcdef","assignment_id":"00000000000000000000000000000006","computer_id":"01010101010101010101010101010101","module_id":"plexus","revision":"1","source":"gmail"}],"log_position":"11","residence_revision":"0","sync_state":"current"}}"#;
     (
         crate::transport::decode_response(first, true).unwrap(),
         crate::transport::decode_response(second, true).unwrap(),
@@ -16,6 +16,7 @@ fn recorded_pages_and_caller_refusal() {
     let (a, b) = recorded_pair();
     let snapshot = read(vec![a, b]).unwrap();
     assert_eq!(snapshot.log_position, 11);
+    assert_eq!(snapshot.residence_revision, 0);
     assert_eq!(snapshot.assignments.len(), 2);
     assert_eq!(snapshot.assignments[1].computer_id, LOCAL);
     // Requests made directly and within a flow received identical refusals.
@@ -55,6 +56,31 @@ fn only_complete_current_snapshot_replaces_local_routes() {
     let mut empty = recorded_pair().1;
     empty["assignments"] = json!([]);
     assert!(read(vec![empty]).unwrap().assignments.is_empty());
+}
+
+#[test]
+fn a_move_without_a_rule_edit_invalidates_a_partial_list() {
+    let (mut first, mut second) = recorded_pair();
+    assert_eq!(first["log_position"], second["log_position"]);
+    first["residence_revision"] = json!("9007199254740992");
+    second["residence_revision"] = json!("9007199254740993");
+    assert_eq!(
+        read(vec![first, second]).err(),
+        Some(Unavailable::NotCurrent)
+    );
+}
+
+#[test]
+fn even_a_single_page_requires_a_canonical_residence_revision() {
+    let mut page = recorded_pair().1;
+    page.as_object_mut().unwrap().remove("residence_revision");
+    assert_eq!(read(vec![page.clone()]).err(), Some(Unavailable::Invalid));
+    for bad in [json!(null), json!(0), json!("00"), json!("+1")] {
+        page["residence_revision"] = bad;
+        assert_eq!(read(vec![page.clone()]).err(), Some(Unavailable::Invalid));
+    }
+    page["residence_revision"] = json!("18446744073709551615");
+    assert_eq!(read(vec![page]).unwrap().residence_revision, u64::MAX);
 }
 
 #[test]
