@@ -683,6 +683,30 @@ fn store_path(ack: &ModuleHelloAckBody) -> Result<PathBuf, String> {
 /// lease a predecessor still holds while it exits.
 const OPEN_RETRY: Duration = Duration::from_secs(10);
 
+pub(super) fn start_assigned_mail(
+    rt: &basal_core::Runtime,
+    transport: &Arc<dyn basal_host::transport::Transport>,
+    machine_id: Option<&str>,
+    fatal: &crate::fatal::Fatal,
+    wakes: &mut crate::events::ReaderWakes,
+) -> Option<crate::mail_worker::Worker> {
+    if !cfg!(feature = "assigned-mail") {
+        return None;
+    }
+    let Some(machine_id) = machine_id.filter(|id| !id.is_empty()) else {
+        tracing::warn!(target: "mail", "assigned Mail notices need the daemon's machine ID");
+        return None;
+    };
+    let worker = crate::mail_worker::Worker::start(
+        rt.clone(),
+        transport.clone(),
+        machine_id.to_owned(),
+        fatal,
+    );
+    wakes.mail = Some(worker.signals());
+    Some(worker)
+}
+
 /// Opens the store and starts the module on its own thread: opening can wait
 /// for an exiting predecessor's lease, and HELLO_ACK must not wait with it.
 fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
@@ -751,13 +775,25 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                         module.catalog_filer_sender(),
                         &module.fatal,
                     );
-                    *lock(&module.event_reader) = Some(crate::events::Reader::start_with_catalog(
+                    let mut wakes = crate::events::ReaderWakes {
+                        consent: Some(module.consent.clone()),
+                        catalog: Some(catalog.wake()),
+                        mail: None,
+                    };
+                    let mail = start_assigned_mail(
+                        &module.rt,
+                        &module.flow_transport,
+                        machine_id.as_deref(),
+                        &module.fatal,
+                        &mut wakes,
+                    );
+                    *lock(&module.event_reader) = Some(crate::events::Reader::start_with_wakes(
                         module.rt.clone(),
                         transport.clone(),
                         Some(module.codemode.supervisor()),
-                        Some(module.consent.clone()),
-                        Some(catalog.wake()),
+                        wakes,
                     ));
+                    *lock(&module.mail_worker) = mail;
                     *lock(&module.catalog_worker) = Some(catalog);
                     if let Some(machine_id) = machine_id.filter(|id| !id.is_empty()) {
                         match module.rt.start_catalog_use(

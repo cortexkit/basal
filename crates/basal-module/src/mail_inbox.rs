@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) const INBOX_CAPABILITY: &str = "mail-notices/v1";
+
 pub struct MailInbox {
     transport: Arc<dyn Transport>,
 }
@@ -34,7 +36,7 @@ impl MailInbox {
         let Some(module) = catalog.module(CORE_MODULE) else {
             return Err(Failure::Lost);
         };
-        if module.registration().is_none() || !module.provides("mail-notices/v1") {
+        if module.registration().is_none() || !module.provides(INBOX_CAPABILITY) {
             return Err(Failure::Lost);
         }
         let body = self

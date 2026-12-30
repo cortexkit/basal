@@ -45,7 +45,14 @@ pub enum MailWait {
 struct Pending {
     hints: BTreeSet<MailHint>,
     refresh: bool,
+    catalog_changed: bool,
     stopped: bool,
+}
+
+impl Pending {
+    fn ready(&self) -> bool {
+        self.refresh || self.catalog_changed || !self.hints.is_empty()
+    }
 }
 
 /// A bounded inbox shared by the reader and a Mail driver. Producers never wait
@@ -62,6 +69,7 @@ impl MailSignals {
     pub fn drain(&self) -> Option<MailBatch> {
         let hints = {
             let mut pending = self.lock();
+            pending.catalog_changed = false;
             if std::mem::take(&mut pending.refresh) {
                 return Some(MailBatch::Refresh);
             }
@@ -73,15 +81,26 @@ impl MailSignals {
     /// Block until work is pending, the timeout elapses, or the inbox stops.
     /// Waiting does not consume any work. Stop takes precedence over readiness.
     pub fn wait(&self, timeout: Duration) -> MailWait {
-        let (pending, _) = self
-            .changed
-            .wait_timeout_while(self.lock(), timeout, |pending| {
-                !pending.stopped && !pending.refresh && pending.hints.is_empty()
-            })
-            .unwrap_or_else(|p| p.into_inner());
+        self.wait_for(Some(timeout))
+    }
+
+    pub(crate) fn wait_for(&self, timeout: Option<Duration>) -> MailWait {
+        let idle = |pending: &mut Pending| !pending.stopped && !pending.ready();
+        let pending = match timeout {
+            Some(timeout) => {
+                self.changed
+                    .wait_timeout_while(self.lock(), timeout, idle)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0
+            }
+            None => self
+                .changed
+                .wait_while(self.lock(), idle)
+                .unwrap_or_else(|p| p.into_inner()),
+        };
         if pending.stopped {
             MailWait::Stopped
-        } else if pending.refresh || !pending.hints.is_empty() {
+        } else if pending.ready() {
             MailWait::Ready
         } else {
             MailWait::TimedOut
@@ -93,6 +112,15 @@ impl MailSignals {
         self.lock().stopped = true;
         self.changed.notify_all();
         self.stopped.notify_waiters();
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.lock().stopped
+    }
+
+    pub(crate) fn catalog_changed(&self) {
+        self.lock().catalog_changed = true;
+        self.changed.notify_all();
     }
 
     fn lock(&self) -> MutexGuard<'_, Pending> {
@@ -119,7 +147,7 @@ impl MailSignals {
         drop(hints);
     }
 
-    fn hint(&self, hint: MailHint) {
+    pub(crate) fn hint(&self, hint: MailHint) {
         let mut pending = self.lock();
         if pending.stopped || pending.refresh {
             return;

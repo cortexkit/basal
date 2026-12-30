@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CALL_BUDGET: Duration = Duration::from_secs(5);
-const REGISTRY_CAPABILITY: &str = "mail-assignments/v1";
+pub(crate) const REGISTRY_CAPABILITY: &str = "mail-assignments/v1";
 
 /// Agent Coordination inbox calls, independent of how the inbox is reached.
 pub trait Inbox {
@@ -41,6 +41,14 @@ impl<I: Inbox> MailPort<I> {
             inbox,
             assignments: None,
         }
+    }
+
+    /// `None` means the registry has not supplied a current assignment list.
+    pub(crate) fn hint_matches(&self, assignment_id: &str, module_id: &str) -> Option<bool> {
+        self.assignments.as_ref().map(|rows| {
+            rows.get(assignment_id)
+                .is_some_and(|row| row.source.module_id() == module_id)
+        })
     }
 }
 

@@ -43,6 +43,7 @@ mod health_summary;
 mod key_lock;
 pub mod mail_inbox;
 pub mod mail_port;
+mod mail_worker;
 pub mod manifest;
 pub mod metrics;
 pub mod module;

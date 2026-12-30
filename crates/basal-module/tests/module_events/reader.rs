@@ -650,7 +650,7 @@ fn restart_server(server: &mut Server) {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_hints_survive_a_broker_restart_without_becoming_flow_events() {
-    use basal_module::events::{MailBatch, MailSignals, MailWait};
+    use basal_module::events::{MailBatch, MailSignals, MailWait, ReaderWakes};
     use cortexkit_bus_naming::AccountNames;
 
     let mut server = Server::start().await;
@@ -665,8 +665,12 @@ async fn mail_hints_survive_a_broker_restart_without_becoming_flow_events() {
         .unwrap();
     let (rt, transport) = fixture(&server).await;
     let signals = Arc::new(MailSignals::default());
-    let reader =
-        Reader::start_with_mail(rt.clone(), transport.clone(), None, None, signals.clone());
+    let reader = Reader::start_with_wakes(
+        rt.clone(),
+        transport.clone(),
+        None,
+        ReaderWakes::default().with_mail(signals.clone()),
+    );
     for pass in 0..2 {
         if pass == 1 {
             server.child.kill().unwrap();
