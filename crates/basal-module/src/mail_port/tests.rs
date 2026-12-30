@@ -31,6 +31,7 @@ impl Peer {
     fn ready(&self) {
         self.set_catalog(json!([
             registry_entry("running", json!(["mail-assignments/v1"])),
+            {"module_id":"prefrontal", "state":"running", "capabilities":{"provides":["mail-notices/v1"]}},
             {"module_id":"plexus", "state":"running", "capabilities":{"provides":["mail-source/v1"]}},
             {"module_id":"cerebellum", "state":"running", "capabilities":{"provides":["mail-source/v1"]}},
         ]));
@@ -274,6 +275,90 @@ fn complete_paged_snapshot_routes_both_sources_and_preserves_typed_submissions()
         ("delivery-test", 2, 100, "ref-new")
     );
     peer.assert_done();
+}
+
+#[test]
+fn lost_submission_is_reconciled_after_reopening_before_either_source_advances() {
+    use crate::mail_inbox::MailInbox;
+    use basal_core::mail_notices::{BatchTuple, Driver, batch_id};
+    use basal_core::{Durability, Store};
+
+    for (assignment, module) in [(gmail(), "plexus"), (apple(), "cerebellum")] {
+        let home = tempfile::tempdir().unwrap();
+        let open = || Store::open(home.path().join("store.db"), Durability::throwaway()).unwrap();
+        let peer = Arc::new(Peer::default());
+        peer.ready();
+        let connect = || MailPort::new(peer.clone(), LOCAL.into(), MailInbox::new(peer.clone()));
+        let key = assignment["assignment_id"].as_str().unwrap();
+        let rev = assignment["revision"].as_str().unwrap();
+        let inbox = |op, params, reply| {
+            peer.expected
+                .lock()
+                .unwrap()
+                .push_back(("prefrontal", op, params, reply));
+        };
+        let id = {
+            let store = open();
+            let mut driver = Driver::new(&store, LOCAL.into());
+            let mut port = connect();
+            peer.expect_snapshot(json!({}), Ok(page([assignment.clone()])));
+            driver.step(&mut port, 100);
+            let row = to_core(&port.assignments.as_ref().unwrap()[key]);
+            let id = batch_id(
+                &row.identity,
+                BatchTuple {
+                    revision: row.revision,
+                    position: "position-new",
+                    batch_ref: "ref-new",
+                },
+            );
+            peer.expect_batch(
+                module,
+                params(key, rev, None),
+                Ok(json!({"outcome":"batch", "count":2, "checked_at_ms":100,
+                    "batch_ref":"ref-new", "position":"position-new"})),
+            );
+            inbox(
+                "mail_notice.read",
+                json!({"batch_id":id}),
+                Ok(json!({"state":"unknown"})),
+            );
+            inbox(
+                "mail_notice.submit",
+                json!({"batch_id":id, "assignment_id":key, "revision":rev,
+                    "address":assignment["address"], "source":assignment["source"],
+                    "count":2, "checked_at_ms":100, "reference":"ref-new"}),
+                Err(WireError::TimedOut("reply lost".into())),
+            );
+            for _ in 0..3 {
+                assert!(driver.step(&mut port, 100).reports.is_empty());
+            }
+            peer.assert_done();
+            id
+        };
+
+        // A lost submit reply is not permission to re-send. Only a delivered
+        // receipt lets the next source read acknowledge the pending position.
+        let store = open();
+        let mut driver = Driver::new(&store, LOCAL.into());
+        let mut port = connect();
+        peer.expect_snapshot(json!({}), Ok(page([assignment.clone()])));
+        inbox(
+            "mail_notice.read",
+            json!({"batch_id":id}),
+            Ok(json!({"state":"delivered", "accepted_at_ms":101})),
+        );
+        peer.expect_batch(
+            module,
+            params(key, rev, Some("position-new")),
+            Ok(json!({"outcome":"nothing", "position":"position-new", "more":false})),
+        );
+        for _ in 0..3 {
+            let now = 101 + notices::NOTICE_INTERVAL_MS;
+            assert!(driver.step(&mut port, now).reports.is_empty());
+        }
+        peer.assert_done();
+    }
 }
 
 #[test]
