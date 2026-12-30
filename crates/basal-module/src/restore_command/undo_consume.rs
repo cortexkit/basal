@@ -3,12 +3,14 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use basal_core::error::StoreFault;
 use basal_core::restore_at_rest::undo::{ApplyInputs, ApplyOutcome, UndoEffects};
 use basal_core::store::{Durability, RestoreHold, Store};
 use basal_core::{NoHooks, run_cutover};
 
 use crate::restore_lock::RestoreLock;
 
+use super::super::error::ConsumeError;
 use super::super::inventory::undo_bindings::{
     OriginalLocation, check_consume_applied, check_consume_original, check_original,
 };
@@ -23,42 +25,43 @@ use undo_stage::{RUN_LOG, Stage};
 
 /// Apply with the independently supplied exchange binding and keep the lock
 /// through the inspection close and durable retirement of the ready record.
-pub(crate) fn consume_ready(
+pub(super) fn consume_ready(
     lock: &RestoreLock,
     expected: Option<&HandoffBinding>,
     durability: Durability,
-    apply: impl FnOnce(&Store, &UndoEffects, ApplyInputs<'_>) -> io::Result<ApplyOutcome>,
+    apply: impl FnOnce(&Store, &UndoEffects, ApplyInputs<'_>) -> Result<ApplyOutcome, ConsumeError>,
     observer: &mut impl disk::Observe,
-) -> io::Result<()> {
-    (|| {
-        let expected = expected.ok_or(ErrorKind::InvalidData)?;
-        let ready = undo_pending::reopen_ready(lock)?;
-        let record = ready.record();
-        if record.exchange_id() != &expected.exchange_id
-            || ready.digest() != expected.handoff_digest
-        {
-            return Err(ErrorKind::InvalidData.into());
+) -> Result<(), ConsumeError> {
+    let expected = expected.ok_or(ErrorKind::InvalidData)?;
+    let ready = undo_pending::reopen_ready(lock)?;
+    let record = ready.record();
+    if record.exchange_id() != &expected.exchange_id || ready.digest() != expected.handoff_digest {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    match record.original() {
+        Original::Database { .. } => consume_database(lock, record, durability, apply, observer)?,
+        Original::Absent {} | Original::Empty { .. } => {
+            // A fault in a new staging store does not describe the earlier data.
+            consume_fresh(lock, record, durability, apply, observer).map_err(
+                |error| match error {
+                    ConsumeError::Store(StoreFault::Damaged | StoreFault::Newer(_)) => {
+                        ErrorKind::InvalidData.into()
+                    }
+                    other => other,
+                },
+            )?;
         }
-        match record.original() {
-            Original::Database { .. } => {
-                consume_database(lock, record, durability, apply, observer)?
-            }
-            Original::Absent {} | Original::Empty { .. } => {
-                consume_fresh(lock, record, durability, apply, observer)?;
-            }
-        }
-        ready.retire_ready(observer)
-    })()
-    .map_err(|error: io::Error| io::Error::from(error.kind()))
+    }
+    Ok(ready.retire_ready(observer)?)
 }
 
 fn consume_database(
     lock: &RestoreLock,
     record: &HandoffRecord,
     durability: Durability,
-    apply: impl FnOnce(&Store, &UndoEffects, ApplyInputs<'_>) -> io::Result<ApplyOutcome>,
+    apply: impl FnOnce(&Store, &UndoEffects, ApplyInputs<'_>) -> Result<ApplyOutcome, ConsumeError>,
     observer: &mut impl disk::Observe,
-) -> io::Result<()> {
+) -> Result<(), ConsumeError> {
     let store_id = check_consume_original(lock, record.original())?;
     let path = lock.canonical_folder().join(STORE_FILE);
     let store = open_store(&path, durability, observer)?;
@@ -67,9 +70,13 @@ fn consume_database(
     {
         return Err(ErrorKind::InvalidData.into());
     }
-    let applied = disk::observe(observer, disk::Operation::ApplyUndoEffects, &path, || {
-        apply(&store, record.effects(), record.apply_inputs())
-    });
+    let applied = disk::observe_with(
+        observer,
+        disk::Operation::ApplyUndoEffects,
+        &path,
+        || apply(&store, record.effects(), record.apply_inputs()),
+        ConsumeError::store_io,
+    );
     close_store(store, &path, observer)?;
     match applied? {
         ApplyOutcome::Applied | ApplyOutcome::AlreadyApplied => Ok(()),
@@ -80,12 +87,12 @@ fn consume_fresh(
     lock: &RestoreLock,
     record: &HandoffRecord,
     durability: Durability,
-    apply: impl FnOnce(&Store, &UndoEffects, ApplyInputs<'_>) -> io::Result<ApplyOutcome>,
+    apply: impl FnOnce(&Store, &UndoEffects, ApplyInputs<'_>) -> Result<ApplyOutcome, ConsumeError>,
     observer: &mut impl disk::Observe,
-) -> io::Result<()> {
+) -> Result<(), ConsumeError> {
     let check_original = || check_original(lock, OriginalLocation::Destination, record.original());
     if !record.effects().needs_store() {
-        return check_original();
+        return Ok(check_original()?);
     }
 
     let destination = lock.canonical_folder();
@@ -99,7 +106,7 @@ fn consume_fresh(
             return Err(ErrorKind::InvalidData.into());
         }
         inspect_applied(lock, destination, record, observer)?;
-        return disk::sync_parent(destination, observer);
+        return Ok(disk::sync_parent(destination, observer)?);
     }
 
     if empty && !present {
@@ -127,7 +134,7 @@ fn consume_fresh(
             check_original()?;
         }
     }
-    disk::move_directory(&stage, destination, observer)
+    Ok(disk::move_directory(&stage, destination, observer)?)
 }
 
 pub(super) fn fresh_stage_path(lock: &RestoreLock, exchange: &ExchangeId) -> io::Result<PathBuf> {
@@ -143,9 +150,9 @@ fn build_stage(
     stage: &Path,
     record: &HandoffRecord,
     durability: Durability,
-    apply: impl FnOnce(&Store, &UndoEffects, ApplyInputs<'_>) -> io::Result<ApplyOutcome>,
+    apply: impl FnOnce(&Store, &UndoEffects, ApplyInputs<'_>) -> Result<ApplyOutcome, ConsumeError>,
     observer: &mut impl disk::Observe,
-) -> io::Result<()> {
+) -> Result<(), ConsumeError> {
     disk::observe(observer, disk::Operation::CreateUndoStage, stage, || {
         subc_os::create_private_directory_exclusive(stage)
     })?;
@@ -159,9 +166,13 @@ fn build_stage(
             .run()
             .map_err(|_| ErrorKind::InvalidData.into())
     })?;
-    let outcome = disk::observe(observer, disk::Operation::ApplyUndoEffects, &path, || {
-        apply(&store, record.effects(), record.apply_inputs())
-    })?;
+    let outcome = disk::observe_with(
+        observer,
+        disk::Operation::ApplyUndoEffects,
+        &path,
+        || apply(&store, record.effects(), record.apply_inputs()),
+        ConsumeError::store_io,
+    )?;
     let store = Arc::try_unwrap(store).map_err(|_| ErrorKind::InvalidData)?;
     close_store(store, &path, observer)?;
     if outcome != ApplyOutcome::Applied {
@@ -173,17 +184,21 @@ fn build_stage(
         &path,
         || checkpoint(&path).map_err(|_| ErrorKind::InvalidData.into()),
     )?;
-    Stage::complete(lock, stage)?.sync(observer)
+    Ok(Stage::complete(lock, stage)?.sync(observer)?)
 }
 
 fn open_store(
     path: &Path,
     durability: Durability,
     observer: &mut impl disk::Observe,
-) -> io::Result<Store> {
-    disk::observe(observer, disk::Operation::OpenInspection, path, || {
-        Store::open(path, durability).map_err(|_| ErrorKind::InvalidData.into())
-    })
+) -> Result<Store, ConsumeError> {
+    disk::observe_with(
+        observer,
+        disk::Operation::OpenInspection,
+        path,
+        || Store::open(path, durability).map_err(ConsumeError::from),
+        ConsumeError::store_io,
+    )
 }
 
 fn close_store(store: Store, path: &Path, observer: &mut impl disk::Observe) -> io::Result<()> {

@@ -5,6 +5,7 @@ use cortexkit_restore::answer::AnswerResult;
 use cortexkit_restore::plan::LostHere;
 use serde_json::{Value, json};
 
+use super::super::error::ConsumeError;
 use super::super::handoff::verify_handoff;
 use super::super::run::check_step;
 use super::super::stage::{stage_restore, stage_test_copy};
@@ -26,7 +27,17 @@ fn consume_ready(
     ) -> io::Result<basal_core::restore_at_rest::undo::ApplyOutcome>,
     observer: &mut impl disk::Observe,
 ) -> io::Result<RestoreLock> {
-    undo_consume::consume_ready(&lock, expected, durability, apply, observer)?;
+    undo_consume::consume_ready(
+        &lock,
+        expected,
+        durability,
+        |store, effects, inputs| apply(store, effects, inputs).map_err(ConsumeError::from),
+        observer,
+    )
+    .map_err(|error| match error {
+        ConsumeError::Io(kind) => kind,
+        ConsumeError::Store(_) => ErrorKind::InvalidData,
+    })?;
     Ok(lock)
 }
 

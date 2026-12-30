@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use basal_core::restore_at_rest::undo::CapturedUndoEffects;
 use basal_core::restore_at_rest::undo::{self, ApplyInputs, UndoEffects};
+use basal_core::{CoreError, schema};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Error};
 
@@ -17,10 +18,11 @@ use crate::restore_command::undo_handoff::{
 use crate::restore_lock::RestoreLock;
 
 use super::{
-    AtPlace, FileFingerprint, InventoryScratch, STORE_FILE, StoreFiles, check_connection,
-    check_copy, check_empty_scratch, copy_entry, directory_volume, file_location, fingerprint,
-    open_immutable, require_meta_table,
+    AtPlace, FileFingerprint, InventoryScratch, STORE_FILE, SnapshotError, StoreFiles,
+    check_connection, check_copy, check_empty_scratch, check_schema, configure_snapshot,
+    copy_entry, directory_volume, file_location, fingerprint, open_immutable, require_meta_table,
 };
+use crate::restore_command::error::ConsumeError;
 use crate::restore_command::{RestoreError, RestoreErrorKind};
 
 pub(crate) enum OriginalLocation<'a> {
@@ -67,12 +69,12 @@ pub(crate) fn check_original(
     }
 }
 
-pub(crate) fn check_consume_original<'record>(
+pub(in crate::restore_command) fn check_consume_original<'record>(
     lock: &RestoreLock,
     expected: &'record Original,
-) -> io::Result<&'record StoreId> {
+) -> Result<&'record StoreId, ConsumeError> {
     let Original::Database { store_id, main } = expected else {
-        return Err(invalid());
+        return Err(invalid().into());
     };
     let mut files = StoreFiles::open_main(lock.canonical_folder())
         .map_err(|_| invalid())?
@@ -90,7 +92,27 @@ pub(crate) fn check_consume_original<'record>(
     if let Some(wal) = &files.wal {
         check_sidecar_volume(wal, main.volume)?;
     }
-    require(&snapshot_store_id(lock, &mut files, None)? == store_id)?;
+    let scratch =
+        InventoryScratch::reserve(lock.canonical_folder(), None).map_err(ConsumeError::store_io)?;
+    let (conn, _) = files
+        .open_snapshot(None, None, scratch.path(), |_| Ok(()))
+        .map_err(|error| match error {
+            SnapshotError::Preparation(error) => ConsumeError::store_io(snapshot_error(error)),
+            SnapshotError::Immutable(error) | SnapshotError::Sqlite(error) => {
+                CoreError::from(error).into()
+            }
+        })?;
+    configure_snapshot(&conn).map_err(CoreError::from)?;
+    require(&read_store_id(&conn).map_err(CoreError::from)? == store_id)?;
+    // The inventory has a fixed schema allowlist. Check compatibility on the
+    // bound snapshot first so a newer schema can be explained without opening it for writes.
+    let compatibility = schema::CHAIN
+        .check(&conn, schema::NAMESPACE)
+        .map_err(CoreError::from)?;
+    if !compatibility.can_serve() {
+        return Err(CoreError::newer_store(compatibility).into());
+    }
+    check_schema(&conn).map_err(CoreError::from)?;
     Ok(store_id)
 }
 

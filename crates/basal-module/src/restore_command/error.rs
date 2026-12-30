@@ -1,10 +1,15 @@
 use std::fmt;
+use std::io::{self, ErrorKind};
 
+use basal_core::CoreError;
+use basal_core::error::StoreFault;
 use cortexkit_causes::{Cause, Causes};
 use cortexkit_restore::answer::{Answer, WaitsFor, codes};
 use cortexkit_restore::plan::NotInPlan;
 use cortexkit_restore::run::HereReply;
 use serde_json::Value;
+
+use crate::health_summary::Unhealthy;
 
 const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
 const RESTORE_SWAP_FAILED: &str = "restore_swap_failed";
@@ -26,9 +31,57 @@ pub enum RestoreErrorKind {
     StageFailed,
     SwapFailed,
     UndoPending,
+    UndoStore(StoreFault),
     HereUnreadable,
     Undelivered,
     PlanChanged,
+}
+
+/// A failure while consuming the ready record, stripped of paths and SQLite text.
+#[derive(Debug)]
+pub(super) enum ConsumeError {
+    Io(ErrorKind),
+    Store(StoreFault),
+}
+
+impl ConsumeError {
+    pub(super) fn store_io(error: io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::Store(StoreFault::Full),
+            kind => Self::Io(kind),
+        }
+    }
+}
+
+impl From<CoreError> for ConsumeError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::StoreFault { kind, .. } => Self::Store(kind),
+            CoreError::Corrupt(_) => Self::Store(StoreFault::Damaged),
+            _ => Self::Io(ErrorKind::InvalidData),
+        }
+    }
+}
+
+impl From<io::Error> for ConsumeError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
+
+impl From<ErrorKind> for ConsumeError {
+    fn from(kind: ErrorKind) -> Self {
+        Self::Io(kind)
+    }
+}
+
+impl fmt::Display for ConsumeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(kind) => write!(f, "I/O error: {kind}"),
+            Self::Store(kind) => write!(f, "store fault: {kind:?}"),
+        }
+    }
 }
 
 /// A restore-command error safe to display or serialize as a refusal.
@@ -95,8 +148,13 @@ impl RestoreError {
             RestoreErrorKind::UpdateRequired => codes::UPDATE_REQUIRED,
             RestoreErrorKind::NoRoom => codes::NO_ROOM,
             RestoreErrorKind::StageFailed => RESTORE_STAGE_FAILED,
-            RestoreErrorKind::SwapFailed => RESTORE_SWAP_FAILED,
+            RestoreErrorKind::SwapFailed | RestoreErrorKind::UndoStore(StoreFault::LeaseHeld) => {
+                RESTORE_SWAP_FAILED
+            }
             RestoreErrorKind::UndoPending => RESTORE_UNDO_PENDING,
+            RestoreErrorKind::UndoStore(StoreFault::Damaged) => "store_damaged",
+            RestoreErrorKind::UndoStore(StoreFault::Newer(_)) => "store_unavailable",
+            RestoreErrorKind::UndoStore(StoreFault::Full) => codes::NO_ROOM,
             RestoreErrorKind::HereUnreadable => codes::HERE_UNREADABLE,
             RestoreErrorKind::Undelivered => codes::UNDELIVERED,
             RestoreErrorKind::PlanChanged => codes::PLAN_CHANGED,
@@ -132,11 +190,20 @@ impl RestoreError {
             RestoreErrorKind::StageFailed => {
                 "Could not prepare the copy. The original data is unchanged."
             }
-            RestoreErrorKind::SwapFailed => {
+            RestoreErrorKind::SwapFailed | RestoreErrorKind::UndoStore(StoreFault::LeaseHeld) => {
                 "Could not finish moving the restore data. Run undo; you can repeat undo if needed."
             }
             RestoreErrorKind::UndoPending => {
                 "An earlier Undo must finish before another restore can start."
+            }
+            RestoreErrorKind::UndoStore(StoreFault::Damaged) => {
+                "The earlier data is damaged. The data from the restore is still in the undo folder."
+            }
+            RestoreErrorKind::UndoStore(StoreFault::Newer(_)) => {
+                "The earlier data needs a newer version. Update Automations, then run Undo again."
+            }
+            RestoreErrorKind::UndoStore(StoreFault::Full) => {
+                "There is not enough space to finish Undo. Free some space, then run Undo again."
             }
             RestoreErrorKind::HereUnreadable => {
                 "Automations can't read its data on this computer, so nobody can tell what already ran. Nothing was changed. Stop it with `ck module stop basal`, move its data folder away, then restore again."
@@ -166,18 +233,27 @@ impl RestoreError {
                     id: "claustrum".into(),
                 }),
             ),
-            RestoreErrorKind::StageFailed | RestoreErrorKind::SwapFailed => {
-                self.refusal_with_cause("disk")
+            RestoreErrorKind::StageFailed
+            | RestoreErrorKind::SwapFailed
+            | RestoreErrorKind::UndoStore(StoreFault::LeaseHeld) => {
+                self.refusal_with_cause(Cause::new(self.code(), "disk"))
             }
-            RestoreErrorKind::UndoPending => self.refusal_with_cause("wait"),
+            RestoreErrorKind::UndoPending => {
+                self.refusal_with_cause(Cause::new(self.code(), "wait"))
+            }
+            RestoreErrorKind::UndoStore(kind) => self.refusal_with_cause(
+                Unhealthy::StoreStart {
+                    kind,
+                    untouched: false,
+                }
+                .cause(),
+            ),
             _ => Answer::refused(self.code(), self.sentence()),
         }
     }
 
-    fn refusal_with_cause(&self, group: &str) -> Answer {
-        let causes =
-            Causes::new(vec![Cause::new(self.code(), group)]).expect("one fixed restore cause");
-        Answer::refused(self.code(), self.sentence()).with_causes(&causes)
+    fn refusal_with_cause(&self, cause: Cause) -> Answer {
+        Answer::refused(self.code(), self.sentence()).with_causes(&Causes::from(cause))
     }
 }
 

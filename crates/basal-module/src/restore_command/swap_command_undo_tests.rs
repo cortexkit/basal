@@ -5,6 +5,7 @@ use cortexkit_restore::answer::AnswerResult;
 use super::*;
 use crate::restore_command::command::{check_or_place_with, undo_with};
 use crate::restore_command::swap::disk::{Edge, Operation};
+use crate::restore_command::swap::undo_impl::limit_next_undo_write;
 
 async fn used_fixture(original: AtPlace) -> HandoffFixture {
     prepare_used_fixture(backup(true, |_| {}), original, seed_store).await
@@ -230,37 +231,159 @@ async fn undo_command_refuses_unreadable_outgoing_and_full_disk_before_any_move(
 }
 
 #[tokio::test]
-async fn undo_command_keeps_ready_when_the_returned_store_cannot_take_effects() {
+async fn undo_command_reports_damage_in_the_returned_store() {
     let fixture = used_fixture(AtPlace::Database).await;
     let run = &fixture.run;
     let ready = pause_at_ready(run).await;
     let binding = fs::read(&ready).unwrap();
     let store = run.data.join(STORE_FILE);
     let original = fs::read(&store).unwrap();
-    for newer in [false, true] {
-        if newer {
-            let conn = Connection::open(&store).unwrap();
-            conn.execute("UPDATE cortexkit_schema_version SET version=1000000 WHERE version=(SELECT MAX(version) FROM cortexkit_schema_version)", []).unwrap();
-        } else {
-            fs::write(&store, b"unreadable returned store").unwrap();
-        }
-        let before = snapshot(run.root.path());
-        let answer = command_undo(run, UNDONE + 10, &mut disk::unobserved).await;
-        assert_eq!(answer.code, "restore_swap_failed", "newer={newer}");
-        assert_eq!(snapshot(run.root.path()), before);
-        assert_eq!(fs::read(&ready).unwrap(), binding);
-        fs::write(&store, &original).unwrap();
-    }
-    let answer = command_undo(run, UNDONE + 10, &mut |op, edge, _: &Path| {
+    fs::write(&store, b"unreadable returned store").unwrap();
+    let before = snapshot(run.root.path());
+    let answer = command_undo(run, UNDONE + 10, &mut disk::unobserved).await;
+    assert_store_refused(run, &answer, "store_damaged", "database_damaged", "disk");
+    assert!(answer.sentence.contains("earlier data is damaged"));
+    assert!(
+        answer
+            .sentence
+            .contains("data from the restore is still in the undo folder")
+    );
+    assert_eq!(snapshot(run.root.path()), before);
+    assert_undo_stays_pending(run, &ready, &binding);
+
+    fs::write(&store, original).unwrap();
+    resume_returned_store(run).await;
+}
+
+#[tokio::test]
+async fn undo_command_reports_a_newer_returned_store() {
+    let fixture = used_fixture(AtPlace::Database).await;
+    let run = &fixture.run;
+    let ready = pause_at_ready(run).await;
+    let binding = fs::read(&ready).unwrap();
+    let store = run.data.join(STORE_FILE);
+    let original = fs::read(&store).unwrap();
+    let version = basal_core::schema::program_version() + 1;
+    let namespace = basal_core::schema::NAMESPACE;
+    let conn = Connection::open(&store).unwrap();
+    conn.execute(
+        "INSERT INTO cortexkit_schema_version (namespace, version, applied_at_unix) VALUES (?1, ?2, 0)",
+        (namespace, version),
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE cortexkit_schema_needed SET version=?2 WHERE namespace=?1",
+        (namespace, version),
+    )
+    .unwrap();
+    drop(conn);
+
+    let before = snapshot(run.root.path());
+    let answer = command_undo(run, UNDONE + 10, &mut disk::unobserved).await;
+    assert_store_refused(
+        run,
+        &answer,
+        "store_unavailable",
+        "database_newer",
+        "update",
+    );
+    assert!(
+        answer
+            .sentence
+            .contains("Update Automations, then run Undo again.")
+    );
+    assert_eq!(snapshot(run.root.path()), before);
+    assert_undo_stays_pending(run, &ready, &binding);
+
+    fs::write(&store, original).unwrap();
+    resume_returned_store(run).await;
+}
+
+#[tokio::test]
+async fn undo_command_reports_a_full_disk_during_effects_write() {
+    let fixture = used_fixture(AtPlace::Database).await;
+    let run = &fixture.run;
+    let ready = pause_at_ready(run).await;
+    let binding = fs::read(&ready).unwrap();
+    let store = run.data.join(STORE_FILE);
+    // Force the receipt insert to allocate pages even if the existing table has room.
+    Connection::open(&store)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE fill_disk (payload BLOB);
+             CREATE TRIGGER fill_on_undo BEFORE INSERT ON undo_exchanges
+             BEGIN INSERT INTO fill_disk VALUES (zeroblob(1048576)); END;",
+        )
+        .unwrap();
+    let answer = command_undo(run, UNDONE + 10, &mut |op, edge, path: &Path| {
         if (op, edge) == (Operation::ApplyUndoEffects, Edge::Before) {
-            Err(io::ErrorKind::StorageFull.into())
-        } else {
-            Ok(())
+            assert_eq!(path, fs::canonicalize(&store).unwrap());
+            limit_next_undo_write();
         }
+        Ok(())
     })
     .await;
-    assert_eq!(answer.code, "restore_swap_failed");
-    assert_eq!(fs::read(&ready).unwrap(), binding);
+    assert_store_refused(run, &answer, "no_room", "disk_full", "disk");
+    assert!(
+        answer
+            .sentence
+            .contains("Free some space, then run Undo again.")
+    );
+    assert_undo_stays_pending(run, &ready, &binding);
+    assert_eq!(
+        Connection::open(&store)
+            .unwrap()
+            .query_row("SELECT count(*) FROM undo_exchanges", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    resume_returned_store(run).await;
+}
+
+fn assert_store_refused(run: &RunFixture, answer: &Answer, code: &str, cause: &str, group: &str) {
+    let mut wire = Vec::new();
+    assert_eq!(answer.write_to(&mut wire).unwrap(), 1);
+    let line: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(line["result"], "refused");
+    assert_eq!(line["code"], code);
+    let causes = line["causes"].as_array().unwrap();
+    assert_eq!(causes.len(), 1);
+    assert_eq!(causes[0]["code"], cause);
+    assert_eq!(causes[0]["group"], group);
+    assert_eq!(causes[0]["module"], "cortexkit-store");
+    assert_eq!(causes[0]["values"]["module"], json!({"id": "basal"}));
+    assert!(
+        !String::from_utf8(wire)
+            .unwrap()
+            .contains(run.root.path().to_str().unwrap())
+    );
+}
+
+fn assert_undo_stays_pending(run: &RunFixture, ready: &Path, binding: &[u8]) {
+    assert_eq!(fs::read(ready).unwrap(), binding);
+    assert!(run.data.join(STORE_FILE).is_file());
+    assert!(!run.undo.join("original").exists());
+    assert_eq!(
+        fs::read(run.undo.join("taken-back/replacement-only")).unwrap(),
+        b"new data"
+    );
+    let before = snapshot(run.root.path());
+    assert_eq!(
+        Module::prepare(
+            &module_config(run, UNDONE),
+            None,
+            Arc::new(basal_core::NoHooks)
+        )
+        .err()
+        .unwrap()
+        .detail,
+        "an unfinished Undo must complete before Automations can start"
+    );
+    assert_eq!(snapshot(run.root.path()), before);
+}
+
+async fn resume_returned_store(run: &RunFixture) {
     assert_eq!(
         command_undo(run, UNDONE + 20, &mut disk::unobserved)
             .await

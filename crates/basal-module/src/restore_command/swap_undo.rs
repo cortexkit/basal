@@ -1,5 +1,6 @@
 use std::io::Read;
 
+use super::super::error::ConsumeError;
 use super::super::inventory::undo_bindings::{
     OriginalLocation, bind_original, capture_outgoing, check_original, live_outgoing,
 };
@@ -56,7 +57,9 @@ pub(in super::super) async fn undo_observed(
                 Some(&binding),
                 disk::sqlite_durability(),
                 |store, effects, inputs| {
-                    undo::apply(store, inputs, effects).map_err(io::Error::other)
+                    #[cfg(test)]
+                    apply_page_limit(store)?;
+                    undo::apply(store, inputs, effects).map_err(ConsumeError::from)
                 },
                 observer,
             )
@@ -851,6 +854,32 @@ fn before_move_error(error: io::Error) -> RestoreError {
     }
 }
 
-fn consume_error(_: io::Error) -> RestoreError {
-    swap_failed()
+fn consume_error(error: ConsumeError) -> RestoreError {
+    match error {
+        ConsumeError::Store(kind) => RestoreError::new(RestoreErrorKind::UndoStore(kind)),
+        ConsumeError::Io(_) => swap_failed(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIMIT_UNDO_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn limit_next_undo_write() {
+    LIMIT_UNDO_PAGES.set(true);
+}
+
+#[cfg(test)]
+fn apply_page_limit(store: &basal_core::Store) -> basal_core::Result<()> {
+    if LIMIT_UNDO_PAGES.replace(false) {
+        // SQLite's page limit is per connection, so set it on the Undo writer.
+        store.read(|conn| {
+            let pages = conn.pragma_query_value(None, "page_count", |row| row.get::<_, i64>(0))?;
+            conn.pragma_update(None, "max_page_count", pages)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

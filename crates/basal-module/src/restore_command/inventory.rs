@@ -351,6 +351,18 @@ struct StoreSidecars {
     shm: Option<File>,
 }
 
+enum SnapshotError {
+    Preparation(RestoreError),
+    Immutable(Error),
+    Sqlite(Error),
+}
+
+impl From<RestoreError> for SnapshotError {
+    fn from(error: RestoreError) -> Self {
+        Self::Preparation(error)
+    }
+}
+
 impl StoreSidecars {
     fn unpaired_shm(&self) -> Option<&File> {
         self.shm.as_ref().filter(|_| !self.wal_nonempty)
@@ -440,6 +452,24 @@ impl StoreFiles {
         scratch: &Path,
         after_copy: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<(Connection, Option<WalCopyFingerprint>), RestoreError> {
+        let (conn, copied) = self
+            .open_snapshot(handoff, undo, scratch, after_copy)
+            .map_err(|error| match error {
+                SnapshotError::Preparation(error) => error,
+                SnapshotError::Immutable(_) => unreadable(),
+                SnapshotError::Sqlite(error) => snapshot_sqlite_error(error),
+            })?;
+        check_connection(&conn)?;
+        Ok((conn, copied))
+    }
+
+    fn open_snapshot(
+        &mut self,
+        handoff: Option<&Path>,
+        undo: Option<&Path>,
+        scratch: &Path,
+        after_copy: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(Connection, Option<WalCopyFingerprint>), SnapshotError> {
         let (conn, copied) = if let Some(wal) = &mut self.wal {
             let protected = [Some(self.folder.as_path()), undo, handoff]
                 .into_iter()
@@ -447,36 +477,37 @@ impl StoreFiles {
             let (staged, copied) =
                 copy_with_wal(scratch, protected, &mut self.main, wal, after_copy)?;
             let conn = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .map_err(snapshot_sqlite_error)?;
+                .map_err(SnapshotError::Sqlite)?;
             conn.pragma_update(None, "temp_store", "MEMORY")
-                .map_err(snapshot_sqlite_error)?;
+                .map_err(SnapshotError::Sqlite)?;
             // SQLite can ignore even an intact WAL if the main file is in rollback
             // mode. Refuse rather than treating the main file alone as current.
             let journal_mode: String = conn
                 .pragma_query_value(None, "journal_mode", |row| row.get(0))
-                .map_err(snapshot_sqlite_error)?;
+                .map_err(SnapshotError::Sqlite)?;
             if journal_mode != "wal" {
-                return Err(unreadable());
+                return Err(unreadable().into());
             }
             (conn, Some(copied))
         } else {
             (
-                open_immutable(&self.folder.join(STORE_FILE)).map_err(|_| unreadable())?,
+                open_immutable(&self.folder.join(STORE_FILE)).map_err(SnapshotError::Immutable)?,
                 None,
             )
         };
-        check_connection(&conn)?;
         Ok((conn, copied))
     }
 }
 
 fn check_connection(conn: &Connection) -> Result<(), RestoreError> {
-    (|| {
-        conn.pragma_update(None, "query_only", true)?;
-        conn.pragma_update(None, "trusted_schema", false)?;
-        check_schema(conn).map(|_| ())
-    })()
-    .map_err(snapshot_sqlite_error)
+    configure_snapshot(conn)
+        .and_then(|()| check_schema(conn).map(|_| ()))
+        .map_err(snapshot_sqlite_error)
+}
+
+fn configure_snapshot(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "query_only", true)?;
+    conn.pragma_update(None, "trusted_schema", false)
 }
 
 fn snapshot_sqlite_error(error: Error) -> RestoreError {

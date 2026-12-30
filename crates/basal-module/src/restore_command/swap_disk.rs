@@ -50,9 +50,19 @@ pub(super) fn observe<T>(
     path: &Path,
     action: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
-    observer(operation, Edge::Before, path)?;
+    observe_with(observer, operation, path, action, std::convert::identity)
+}
+
+pub(super) fn observe_with<T, E>(
+    observer: &mut impl Observe,
+    operation: Operation,
+    path: &Path,
+    action: impl FnOnce() -> Result<T, E>,
+    io_error: impl Fn(io::Error) -> E,
+) -> Result<T, E> {
+    observer(operation, Edge::Before, path).map_err(&io_error)?;
     let result = action()?;
-    observer(operation, Edge::After, path)?;
+    observer(operation, Edge::After, path).map_err(io_error)?;
     Ok(result)
 }
 

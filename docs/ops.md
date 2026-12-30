@@ -2458,6 +2458,13 @@ Runtime maintenance reclaims eligible sealed run-log segments on its first pass 
 
 ### Backup and restore
 
+**If Undo has put the earlier database back but cannot finish,** Automations
+refuses to start with `restore_undo_pending` until the same Undo run completes.
+The data from the restore stays in the undo folder. For `no_room` (`disk_full`),
+free disk space before retrying. For `store_unavailable` (`database_newer`), update
+Automations, then run Undo again. For `store_damaged` (`database_damaged`), the
+earlier database needs repair before Undo can finish.
+
 **If Automations cannot open its database,** it stays registered with health `failing`. Management calls, watches, and tool calls (including withdrawals) refuse with `store_damaged` for database damage and `store_unavailable` otherwise. Do not retry `store_damaged` until the database has been replaced. `agent-data/v1` keeps its own `unavailable` refusal. The refusal message matches the health summary. Temporary failures retry without a restart; damage or a database from a newer release waits until the database or its WAL changes. Basal does not repair or discard damaged files. Run `ck doctor` for diagnosis, then stop Basal, keep the damaged files, and restore a known-good SQLite backup before starting it again.
 
 **Do not back up or restore `run-log/`.** Restoring that directory by any tool is
