@@ -1,11 +1,15 @@
-//! Typed boundary and scheduling policy for the built-in mail notice driver.
+//! Typed boundary, scheduling policy and durable state for the built-in mail notice driver.
 
 mod policy;
+mod record;
 mod types;
 
 pub use policy::{
     Age, Backoff, BatchTime, Deadline, Debit, MAX_DEBITS, NOTICE_INTERVAL_MS, age, batch_id,
     eligible_at_ms, prune_debits, record_acceptance, submit_fingerprint,
+};
+pub use record::{
+    CachedRow, MAX_RECORD_BYTES, PendingBatch, Phase, Record, RecordError, Records, RowState, Work,
 };
 pub use types::{
     ActiveSnapshot, Assignment, AssignmentIdentity, Batch, BatchChanged, BatchTuple, CloseAnswer,

@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 const MAX_UTC_MS: i64 = 253_402_300_799_999;
 pub(super) const FUTURE_TOLERANCE_MS: i64 = 5 * 60 * 1000;
 
@@ -48,7 +50,8 @@ pub fn valid_time(time_ms: i64, now_ms: i64) -> bool {
     valid_utc_ms(time_ms) && time_ms <= now_ms.saturating_add(FUTURE_TOLERANCE_MS)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Source {
     Gmail,
     AppleMail,
@@ -107,7 +110,22 @@ impl fmt::Display for Revision {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl Serialize for Revision {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Revision {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(|_| serde::de::Error::custom("invalid mail notice revision"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssignmentIdentity {
     pub assignment_id: String,
     pub agent_id: String,
@@ -193,7 +211,8 @@ pub enum SnapshotAnswer {
     Invalid(ValidationError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Disposition {
     Accepted,
     Discard,
