@@ -315,12 +315,16 @@ fn mark_local_pause(
         at_ms: now_ms,
         ..Stop::default()
     });
-    if returned {
-        stop.returned_without_data = true;
+    let known = if returned {
+        std::mem::replace(&mut stop.returned_without_data, true)
     } else {
-        stop.replacement = true;
+        std::mem::replace(&mut stop.replacement, true)
+    };
+    // An unreadable record already counts as a replacement stop. Leave it as
+    // it is unless it has to say more.
+    if !known {
+        replacement_stop::write(tx, flow_id, stop)?;
     }
-    replacement_stop::write(tx, flow_id, stop)?;
     let (actor, reason) = stop.labels();
     tx.execute(
         "UPDATE flows SET state='disabled', disabled_by=?2, disabled_reason=?3, disabled_at=?4

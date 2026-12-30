@@ -4488,7 +4488,7 @@ fn serving_plans_do_not_read_work_tables() {
             params!["ct-template", 1, "template"],
         ),
         (standing::LOCAL_APPROVAL, params!["copy"]),
-        (standing::CURRENT, params!["copy"]),
+        (standing::CURRENT, params!["copy", false]),
     ] {
         let plan = c
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

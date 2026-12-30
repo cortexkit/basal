@@ -359,6 +359,7 @@ fn restored_programs_migration_79_preserves_a_populated_v78_store() {
     assert_eq!(after.remove("restored_programs"), Some(vec![]));
     assert_eq!(after.remove("local_install_ids"), Some(vec![]));
     assert_eq!(after.remove("restored_customs"), Some(vec![]));
+    assert_eq!(after.remove("exchanged_requests"), Some(vec![]));
     remove_empty_undo_tables(&mut after);
     assert_eq!(after, before);
     for (table, key) in [
@@ -566,6 +567,7 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
     assert_eq!(after.remove("restored_programs"), Some(vec![]));
     assert_eq!(after.remove("local_install_ids"), Some(vec![]));
     assert_eq!(after.remove("restored_customs"), Some(vec![]));
+    assert_eq!(after.remove("exchanged_requests"), Some(vec![]));
     remove_empty_undo_tables(&mut after);
     let schema = after.get_mut("sqlite_schema").unwrap();
     schema.retain(
@@ -576,9 +578,10 @@ fn ongoing_marker_v78_upgrades_populated_store_unchanged() {
         !matches!(&row[1], rusqlite::types::Value::Text(name)
             if matches!(name.as_str(), "restored_programs" | "local_install_ids" | "local_install_ids_restored" |
                 "checked_catalog_installs" | "catalog_installs_waiting" | "restored_customs" |
-                "restored_customs_ordinary_pin" | "restored_customs_immutable_pin"))
+                "restored_customs_ordinary_pin" | "restored_customs_immutable_pin" |
+                "exchanged_requests" | "exchanged_requests_expiry"))
     });
-    assert_eq!(schema.len() + 8, rows);
+    assert_eq!(schema.len() + 10, rows);
     expect_checked_catalog_installs(&mut before);
     let catalog_schema = before
         .get_mut("sqlite_schema")
