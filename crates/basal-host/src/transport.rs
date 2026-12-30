@@ -2391,7 +2391,7 @@ fn grant_verdict(reply: &Value, grant: &str) -> Result<bool, WireError> {
     }
 }
 
-fn decode_response(response: &[u8], management: bool) -> Result<Value, WireError> {
+pub(crate) fn decode_response(response: &[u8], management: bool) -> Result<Value, WireError> {
     let mut value: Value =
         serde_json::from_slice(response).map_err(|e| WireError::Unreadable(e.to_string()))?;
     if !management {
