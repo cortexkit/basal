@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek};
 use std::path::{Path, PathBuf};
 
+use basal_core::exchanged_requests::{self, RequestSet};
 use basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY;
 use basal_core::restore_inventory::{
     RestoreInventoryError, check_pending_revocations, read_restore_loss_inventory,
@@ -36,6 +37,12 @@ pub enum LocalInstallSettings {
     Valid(InstallSettings),
     /// The stored value did not decode; store and query failures are errors instead.
     Invalid,
+}
+
+/// Local evidence that must still match when the prepared pair is placed.
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct PlaceSnapshot {
+    pub(super) requests: RequestSet,
 }
 
 /// A private, uniquely named sibling reserved only for inventory, never for a swap.
@@ -236,6 +243,25 @@ impl LockedStep {
             return Err(unreadable());
         }
         self.checked_step().check_loss(&here)
+    }
+
+    pub(super) fn read_place_snapshot(
+        &self,
+        now_ms: i64,
+        reference_ms: i64,
+        scratch: &Path,
+    ) -> Result<(Vec<HereNow>, PlaceSnapshot), RestoreError> {
+        Ok(self
+            .read_place_local_store(scratch, |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let version = check_schema(&tx)?;
+                let here = read_rows(&tx, now_ms)?;
+                let requests = exchanged_requests::capture(&tx, version, reference_ms)
+                    .map_err(|_| Error::InvalidQuery)?;
+                tx.commit()?;
+                Ok((here, PlaceSnapshot { requests }))
+            })?
+            .unwrap_or_default())
     }
 
     fn read_place_local_store<T>(
@@ -440,7 +466,7 @@ fn check_connection(conn: &Connection) -> Result<(), RestoreError> {
     (|| {
         conn.pragma_update(None, "query_only", true)?;
         conn.pragma_update(None, "trusted_schema", false)?;
-        check_schema(conn)
+        check_schema(conn).map(|_| ())
     })()
     .map_err(|_| unreadable())
 }
@@ -508,7 +534,7 @@ fn require_meta_table(conn: &Connection) -> rusqlite::Result<()> {
     is_table.then_some(()).ok_or(Error::InvalidQuery)
 }
 
-fn check_schema(conn: &Connection) -> rusqlite::Result<()> {
+fn check_schema(conn: &Connection) -> rusqlite::Result<i64> {
     let objects_ok: bool = conn.query_row(
         "SELECT COUNT(*) = 10 FROM sqlite_schema
          WHERE (type = 'table' AND name IN (
@@ -563,7 +589,8 @@ fn check_schema(conn: &Connection) -> rusqlite::Result<()> {
             },
         ),
         _ => Err(Error::InvalidQuery),
-    }
+    }?;
+    Ok(version)
 }
 
 fn local_file(path: &Path) -> Result<Option<File>, RestoreError> {

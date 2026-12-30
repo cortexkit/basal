@@ -32,7 +32,12 @@ pub enum RestoreErrorKind {
 }
 
 /// A restore-command error safe to display or serialize as a refusal.
-pub struct RestoreError(RestoreErrorKind, Option<u64>, Option<Box<NotInPlan>>);
+pub struct RestoreError(RestoreErrorKind, Option<u64>, Option<PlanChange>);
+
+enum PlanChange {
+    Loss(Box<NotInPlan>),
+    Requests,
+}
 
 impl RestoreError {
     pub(super) const fn new(kind: RestoreErrorKind) -> Self {
@@ -44,7 +49,19 @@ impl RestoreError {
     }
 
     pub(super) fn plan_changed(denied: NotInPlan) -> Self {
-        Self(RestoreErrorKind::PlanChanged, None, Some(Box::new(denied)))
+        Self(
+            RestoreErrorKind::PlanChanged,
+            None,
+            Some(PlanChange::Loss(Box::new(denied))),
+        )
+    }
+
+    pub(super) const fn requests_changed() -> Self {
+        Self(
+            RestoreErrorKind::PlanChanged,
+            None,
+            Some(PlanChange::Requests),
+        )
     }
 
     pub(crate) const fn pending_revocation() -> Self {
@@ -128,13 +145,17 @@ impl RestoreError {
                 "The vault has not confirmed that it removed access to a saved key. No data was replaced."
             }
             RestoreErrorKind::PlanChanged => {
-                "What would be deleted on this computer changed since the plan was confirmed."
+                if matches!(self.2, Some(PlanChange::Requests)) {
+                    "Automations accepted something new in the meantime. Make a new restore plan. The original data is unchanged."
+                } else {
+                    "What would be deleted on this computer changed since the plan was confirmed."
+                }
             }
         }
     }
 
     pub fn refusal(&self) -> Answer {
-        if let Some(denied) = &self.2 {
+        if let Some(PlanChange::Loss(denied)) = &self.2 {
             return denied.refusal();
         }
         match self.0 {
