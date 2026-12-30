@@ -282,17 +282,20 @@ fn apple_management_examples() {
     );
 }
 
-#[test]
-fn gmail_handler_replies_and_repeated_settlements() {
-    // The Gmail handler recorded synthetic mail and replaced its opaque
-    // references consistently. Keep requests paired with the replies to catch
-    // a change in either the cursor or the earlier revision being settled.
-    let mut cases = 0;
-    for line in include_str!("gmail.jsonl").lines() {
+// These recordings use synthetic messages and stable substitutes for opaque
+// references. Identical requests can have different replies after a restart.
+fn replay(
+    source: Source,
+    recordings: &str,
+    count: usize,
+    expected: impl Fn(&str) -> Result<Outcome, Error>,
+) {
+    let mut cases = std::collections::HashSet::new();
+    for line in recordings.lines() {
         let (name, params, envelope): (String, Value, Value) = serde_json::from_str(line).unwrap();
-        let peer = Peer::new("plexus", envelope);
+        let peer = Peer::new(source.module_id(), envelope);
         let revision = params["revision"].as_str().unwrap().parse().unwrap();
-        let mut route = assignment(Source::Gmail, revision);
+        let mut route = assignment(source, revision);
         route.assignment_id = params["assignment_id"].as_str().unwrap().into();
         let request = match params.get("settle_previous") {
             Some(old) => Request::SettlePrevious {
@@ -310,7 +313,20 @@ fn gmail_handler_replies_and_repeated_settlements() {
                 discard_batch_ref: params["discard_batch_ref"].as_str(),
             },
         };
-        let expected = match name.as_str() {
+        assert!(run(&peer, &route, &request) == expected(&name), "{name}");
+        peer.assert_call(source.module_id(), params);
+        assert!(cases.insert(name));
+    }
+    assert_eq!(cases.len(), count);
+}
+
+#[test]
+fn gmail_handler_replies_and_repeated_settlements() {
+    replay(
+        Source::Gmail,
+        include_str!("gmail.jsonl"),
+        16,
+        |name| match name {
             "batch" | "batch-repeated" => Ok(batch("opaque-4", "opaque-3", 2, 1_798_586_160_000)),
             "batch-discarded" => Ok(batch("opaque-8", "opaque-7", 1, 1_798_586_160_000)),
             "nothing" => Ok(nothing(Some("opaque-8"), false)),
@@ -333,12 +349,36 @@ fn gmail_handler_replies_and_repeated_settlements() {
                 Ok(batch("opaque-15", "opaque-14", 1, 1_798_586_160_000))
             }
             _ => panic!("unexpected case: {name}"),
+        },
+    );
+}
+
+#[test]
+fn apple_saved_state_and_repeated_settlements() {
+    replay(Source::AppleMail, include_str!("apple.jsonl"), 15, |name| {
+        let changed = |revision, position: &str, reference: &str| {
+            Ok(Outcome::Changed {
+                revision,
+                position: position.into(),
+                batch_ref: reference.into(),
+            })
         };
-        assert!(run(&peer, &route, &request) == expected, "{name}");
-        peer.assert_call("plexus", params);
-        cases += 1;
-    }
-    assert_eq!(cases, 16);
+        match name {
+            "edited-twice" | "wrong-old-reference" => changed(7, "opaque-2", "opaque-1"),
+            "delivered" | "delivered-repeat" => Ok(nothing(None, false)),
+            "withdrawn-or-closed" | "withdrawn-or-closed-repeat" | "known" => {
+                Ok(batch("opaque-4", "opaque-3", 1, 1_798_587_140_000))
+            }
+            "unrecognized" => Err(Error::SettlementRefused),
+            "other" => changed(8, "opaque-6", "opaque-5"),
+            "lost" | "expired-proof" => Ok(Outcome::PositionReset),
+            "same-revision-change" => changed(9, "opaque-8", "opaque-7"),
+            "same-revision-discard" => Ok(batch("opaque-10", "opaque-9", 1, 1_798_587_140_000)),
+            "same-revision-delivered" => Ok(nothing(Some("opaque-10"), false)),
+            "source-unavailable" => Ok(Outcome::Wait),
+            _ => panic!("unexpected case: {name}"),
+        }
+    });
 }
 
 fn settlement(batch_ref: &str, disposition: Disposition) -> Request<'_> {
