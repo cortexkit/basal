@@ -44,6 +44,19 @@ impl<'a> Call<'a> {
             answer,
         )
     }
+
+    pub(super) fn settle(
+        route: &'a Assignment,
+        tuple: BatchTuple<'a>,
+        disposition: Disposition,
+        answer: Result<SourceAnswer, Unavailable>,
+    ) -> Self {
+        Self::Source(
+            route,
+            SourceOperation::SettlePrevious { tuple, disposition },
+            answer,
+        )
+    }
 }
 
 struct Script<'a>(Option<Call<'a>>);
