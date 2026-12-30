@@ -158,7 +158,8 @@ fn extra_vectors() -> BTreeMap<String, Value> {
         "unknown-persona".into(),
         refusal(&f, app, "flow.persona.switch", persona("unknown", false)),
     );
-    register_persona(&f, None)(OTHER);
+    // Without a copy, only the card sweep after the saved switch reads approvals.
+    let _ = register_persona(&f, None);
     op(&f, "flow.persona.switch", persona("docs", false));
     f.module
         .rt
