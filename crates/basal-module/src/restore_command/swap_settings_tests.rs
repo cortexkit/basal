@@ -142,13 +142,13 @@ async fn fresh_place_refuses_approval_settings_changed_after_staging_before_any_
 fn start_runtime(run: &RunFixture) -> Runtime {
     let path = run.data.join(STORE_FILE);
     {
-        let held = Store::open_serving(&path, Durability::default()).unwrap();
+        let held = Store::open_serving(&path, disk::sqlite_durability()).unwrap();
         assert_eq!(
             restore_at_rest::finish(&held, RUN_ID, FinishDecision::NoReview).unwrap(),
             FinishOutcome::Recorded { receipt: None },
         );
     }
-    let store = Store::open_serving(&path, Durability::default()).unwrap();
+    let store = Store::open_serving(&path, disk::sqlite_durability()).unwrap();
     let catalog = MockCatalog::standard();
     catalog.add_agent(AUTHOR);
     Runtime::new(

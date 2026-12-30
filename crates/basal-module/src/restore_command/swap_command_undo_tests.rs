@@ -7,7 +7,14 @@ use crate::restore_command::command::{check_or_place_with, undo_with};
 use crate::restore_command::swap::disk::{Edge, Operation};
 
 async fn used_fixture(original: AtPlace) -> HandoffFixture {
-    let fixture = backup(true, |_| {});
+    prepare_used_fixture(backup(true, |_| {}), original, seed_store).await
+}
+
+async fn prepare_used_fixture(
+    fixture: HandoffFixture,
+    original: AtPlace,
+    seed: impl FnOnce(&Path) -> PathBuf,
+) -> HandoffFixture {
     let run = &fixture.run;
     match original {
         AtPlace::Absent => {}
@@ -15,7 +22,7 @@ async fn used_fixture(original: AtPlace) -> HandoffFixture {
             private_dir(run.data.clone());
         }
         AtPlace::Database => {
-            seed_store(&run.data);
+            seed(&run.data);
         }
     }
     place(run, NOW).await;
@@ -58,10 +65,26 @@ fn assert_completed(run: &RunFixture, expected_time: i64) {
     assert_eq!(receipt, (1, expected_time));
 }
 
-#[tokio::test]
-async fn undo_command_resumes_every_observed_cut_with_one_applied_exchange() {
-    for original in [AtPlace::Database, AtPlace::Empty, AtPlace::Absent] {
-        let baseline = used_fixture(original).await;
+mod undo_command_resumes_every_observed_cut_with_one_applied_exchange {
+    use super::*;
+
+    cut_shards!(resume;
+        database: AtPlace::Database => [first, second, third, fourth],
+        empty: AtPlace::Empty => [first, second, third, fourth],
+        absent: AtPlace::Absent => [first, second, third, fourth],
+    );
+
+    async fn fixture(original: AtPlace) -> HandoffFixture {
+        let (main, lease) = matrix_store_pair(false);
+        prepare_used_fixture(backup_with_pair(true, main, lease), original, |path| {
+            let (main, lease) = matrix_store_pair(true);
+            write_store_pair(path, main, lease)
+        })
+        .await
+    }
+
+    async fn resume(original: AtPlace, shard: CutShard) {
+        let baseline = fixture(original).await;
         let mut operations = Vec::new();
         assert_eq!(
             command_undo(&baseline.run, UNDONE, &mut |op, edge, _: &Path| {
@@ -77,8 +100,9 @@ async fn undo_command_resumes_every_observed_cut_with_one_applied_exchange() {
         assert!(operations.contains(&(Operation::RemoveRetired, Edge::After)));
         assert_completed(&baseline.run, UNDONE);
 
-        for (cut, operation) in operations.into_iter().enumerate() {
-            let fixture = used_fixture(original).await;
+        for cut in shard.indices(operations.len()) {
+            let operation = operations[cut];
+            let fixture = fixture(original).await;
             let run = Rc::new(fixture.run);
             let child = run.clone();
             let local = tokio::task::LocalSet::new();

@@ -10,7 +10,7 @@ use super::super::run::check_step;
 use super::super::stage::{stage_restore, stage_test_copy};
 use super::super::test_support::{
     HandoffFixture, PRIVATE_NOTE, RUN_ID, RunFixture, Tree, converted_store_pair, run_call,
-    seed_pending_revocation, sign_plan, snapshot, storage_at,
+    seed_pending_revocation, sign_plan, snapshot, storage_at, write_store_pair,
 };
 use super::*;
 use crate::restore_lock::RestoreLock;
@@ -29,6 +29,10 @@ fn consume_ready(
     undo_consume::consume_ready(&lock, expected, durability, apply, observer)?;
     Ok(lock)
 }
+
+#[path = "swap_cut_shards.rs"]
+mod cut_shards;
+use cut_shards::{CutShard, cut_shards, matrix_store_pair};
 
 #[path = "swap_interruption_tests.rs"]
 mod interruption_tests;
@@ -52,7 +56,11 @@ fn inventory(run: &RunFixture) -> PathBuf {
 
 fn fixture() -> HandoffFixture {
     let (main, lease) = converted_store_pair(|_| {});
-    let mut fixture = HandoffFixture::with_files(Phase::Place, false, None, &main, &lease);
+    fixture_with_pair(&main, &lease)
+}
+
+fn fixture_with_pair(main: &[u8], lease: &[u8]) -> HandoffFixture {
+    let mut fixture = HandoffFixture::with_files(Phase::Place, false, None, main, lease);
     let run = &mut fixture.run;
     run.data = private_dir(run.root.path().join("custom data parent $ # café"))
         .join("private data $ # café");
@@ -63,6 +71,10 @@ fn fixture() -> HandoffFixture {
 
 fn seed_local(run: &RunFixture) {
     let path = crate::restore_command::test_support::seed_store(&run.data);
+    populate_local(run, &path);
+}
+
+fn populate_local(run: &RunFixture, path: &Path) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute(
         "INSERT INTO flows(flow_id, owner, state, created_at) VALUES (?1, 'local:owner', 'enabled', 1)",

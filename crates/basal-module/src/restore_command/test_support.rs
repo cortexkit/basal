@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -18,6 +19,35 @@ use super::handoff::{LEASE_FILE, LEASE_ID, STORE_FILE, STORE_ID};
 
 pub(super) const RUN_ID: &str = "Private Run: not a backup id";
 pub(super) const PRIVATE_NOTE: &str = "private note about the copied automations";
+pub(super) const NO_SYNC_PRAGMAS: &str = "PRAGMA synchronous=OFF; PRAGMA fullfsync=OFF;";
+
+thread_local! {
+    static REAL_FLUSH: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn real_flush() -> bool {
+    REAL_FLUSH.get()
+}
+
+pub(super) fn with_real_flush<T>(check: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REAL_FLUSH.set(self.0);
+        }
+    }
+    // The smoke checks are synchronous; opting in must not affect other tests.
+    let _reset = Reset(REAL_FLUSH.replace(true));
+    check()
+}
+
+pub(super) fn sqlite_durability() -> Durability {
+    if real_flush() {
+        Durability::default()
+    } else {
+        Durability::throwaway()
+    }
+}
 
 pub(super) fn private_tempdir() -> TempDir {
     let mut builder = tempfile::Builder::new();
@@ -356,9 +386,13 @@ pub(super) fn snapshot(root: &Path) -> Tree {
 }
 
 pub(super) fn seed_store(data: &Path) -> PathBuf {
+    let (main, lease) = converted_store_pair(|_| {});
+    write_store_pair(data, &main, &lease)
+}
+
+pub(super) fn write_store_pair(data: &Path, main: &[u8], lease: &[u8]) -> PathBuf {
     fs::create_dir(data).unwrap();
     let path = data.join(STORE_FILE);
-    let (main, lease) = converted_store_pair(|_| {});
     fs::write(&path, main).unwrap();
     fs::write(data.join(LEASE_FILE), lease).unwrap();
     path
@@ -367,7 +401,7 @@ pub(super) fn seed_store(data: &Path) -> PathBuf {
 pub(super) fn converted_store_pair(seed: impl FnOnce(&Store)) -> (Vec<u8>, Vec<u8>) {
     let temporary = tempfile::tempdir().unwrap();
     let path = temporary.path().join(STORE_FILE);
-    let store = Arc::new(Store::open(&path, Durability::default()).unwrap());
+    let store = Arc::new(Store::open(&path, sqlite_durability()).unwrap());
     run_cutover::Migration::new(
         store.clone(),
         temporary.path().join("run-log"),
@@ -383,6 +417,9 @@ pub(super) fn converted_store_pair(seed: impl FnOnce(&Store)) -> (Vec<u8>, Vec<u
     drop(store);
 
     let conn = rusqlite::Connection::open(&path).unwrap();
+    if !real_flush() {
+        conn.execute_batch(NO_SYNC_PRAGMAS).unwrap();
+    }
     let busy: i64 = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
         .unwrap();

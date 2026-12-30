@@ -11,7 +11,6 @@ use super::super::undo_handoff::{
 use super::undo_pending::Sibling;
 use super::*;
 use basal_core::restore_at_rest::undo::{self, CapturedUndoEffects};
-use basal_core::store::Durability;
 use rusqlite::Connection;
 
 const TAKEN_BACK: &str = "taken-back";
@@ -55,7 +54,7 @@ pub(in super::super) async fn undo_observed(
             undo_consume::consume_ready(
                 locked.restore_lock(),
                 Some(&binding),
-                Durability::default(),
+                disk::sqlite_durability(),
                 |store, effects, inputs| {
                     undo::apply(store, inputs, effects).map_err(io::Error::other)
                 },

@@ -51,7 +51,7 @@ fn refuse_before_open(run: &RunFixture, expected: Option<&HandoffBinding>) -> io
     consume_ready(
         lock,
         expected,
-        Durability::default(),
+        disk::sqlite_durability(),
         |_, _, _| panic!("refused handoff reached application"),
         &mut no_disk_operation,
     )
@@ -160,14 +160,14 @@ async fn consume_fresh_original_applies_to_a_new_store() {
         let lock = consume_ready(
             RestoreLock::acquire(&run.data).unwrap(),
             Some(&expected),
-            Durability::default(),
+            disk::sqlite_durability(),
             |store, effects, inputs| Ok(apply_undo(store, inputs, effects).unwrap()),
             &mut disk::unobserved,
         )
         .unwrap();
         assert!(!ready.exists());
         Stage::complete(&lock, lock.canonical_folder()).unwrap();
-        let store = Store::open(run.data.join(STORE_FILE), Durability::default()).unwrap();
+        let store = Store::open(run.data.join(STORE_FILE), disk::sqlite_durability()).unwrap();
         store
             .read(|conn| {
                 assert_eq!(
@@ -220,7 +220,7 @@ async fn consume_refuses_invalid_inspection_hold_and_changed_store_ids() {
                 &path,
                 "INSERT INTO meta VALUES ('restore.at_rest', 'invalid')",
             );
-            let inspection = Store::open(&path, Durability::default()).unwrap();
+            let inspection = Store::open(&path, disk::sqlite_durability()).unwrap();
             assert!(matches!(inspection.restore_hold(), RestoreHold::Invalid(_)));
         }
 
@@ -229,7 +229,7 @@ async fn consume_refuses_invalid_inspection_hold_and_changed_store_ids() {
         let error = consume_ready(
             lock,
             Some(&expected),
-            Durability::default(),
+            disk::sqlite_durability(),
             |_, _, _| panic!("invalid inspection reached application"),
             &mut |op, edge, _: &Path| {
                 assert_locked(&run);
@@ -307,7 +307,7 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
     stage_at(&run, &scratch);
     fs::rename(scratch, &run.data).unwrap();
     let path = run.data.join(STORE_FILE);
-    let store = Store::open(&path, Durability::default()).unwrap();
+    let store = Store::open(&path, disk::sqlite_durability()).unwrap();
     assert!(matches!(store.restore_hold(), RestoreHold::Held(_)));
     let original_id = store.store_id().to_owned();
     drop(store);
@@ -328,7 +328,7 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
     let cut = consume_ready(
         lock,
         Some(&expected),
-        Durability::default(),
+        disk::sqlite_durability(),
         |_, _, _| panic!("the cut before application must skip the callback"),
         &mut |op, edge, _: &Path| {
             assert_locked(&run);
@@ -350,7 +350,7 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
         let result = consume_ready(
             lock,
             Some(&expected),
-            Durability::default(),
+            disk::sqlite_durability(),
             |store, effects, supplied| {
                 assert_locked(&run);
                 assert_eq!(store.store_id(), original_id);
@@ -425,18 +425,26 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
             assert_locked(&run);
             assert!(!ready.exists());
             assert!(!lock.handoff_present().unwrap());
-            let serving =
-                Store::open_locked(&path, Durability::default(), lock.into_file(), || Ok(()))
-                    .unwrap();
+            let serving = Store::open_locked(
+                &path,
+                disk::sqlite_durability(),
+                lock.into_file(),
+                || Ok(()),
+            )
+            .unwrap();
             assert_locked(&run);
             let serving_id = serving.store_id().to_owned();
             assert_ne!(serving_id, original_id);
             assert_single_transfer(&serving, inputs);
             drop(serving);
             let lock = RestoreLock::acquire(&run.data).unwrap();
-            let reopened =
-                Store::open_locked(&path, Durability::default(), lock.into_file(), || Ok(()))
-                    .unwrap();
+            let reopened = Store::open_locked(
+                &path,
+                disk::sqlite_durability(),
+                lock.into_file(),
+                || Ok(()),
+            )
+            .unwrap();
             assert_eq!(reopened.store_id(), serving_id);
             assert_single_transfer(&reopened, inputs);
             assert_locked(&run);
@@ -510,7 +518,7 @@ async fn consume_accepts_only_the_bound_empty_wal_with_nonempty_shm() {
     let lock = consume_ready(
         lock,
         Some(&expected),
-        Durability::default(),
+        disk::sqlite_durability(),
         |store, effects, inputs| {
             assert_locked(&run);
             Ok(apply_undo(store, inputs, effects).unwrap())

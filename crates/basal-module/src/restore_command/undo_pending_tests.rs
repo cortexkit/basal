@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use basal_core::{Durability, Store};
+use basal_core::Store;
 use sha2::{Digest, Sha256};
 
 use super::disk::{Edge, Operation, unobserved};
@@ -14,7 +14,7 @@ use crate::restore_command::undo_handoff::{HANDOFF_RECORD_LIMIT, tests::capture}
 
 fn seed(data: &Path) {
     fs::create_dir(data).unwrap();
-    drop(Store::open(data.join(STORE_FILE), Durability::default()).unwrap());
+    drop(Store::open(data.join(STORE_FILE), disk::sqlite_durability()).unwrap());
 }
 
 fn capture_store<'lock>(

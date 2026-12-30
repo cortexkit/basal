@@ -139,7 +139,7 @@ impl Stage {
         for path in self.files {
             disk::observe(observer, disk::Operation::SyncFile, &path, || {
                 // FlushFileBuffers on Windows requires a writable handle.
-                open_regular(&path, true)?.sync_all()
+                disk::sync_file(&open_regular(&path, true)?)
             })?;
         }
         for path in &self.folders {

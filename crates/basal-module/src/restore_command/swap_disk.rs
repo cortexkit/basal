@@ -2,6 +2,8 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+use basal_core::Durability;
+
 use super::is_link_or_reparse;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,8 +38,8 @@ pub(in super::super) trait Observe:
 }
 impl<F: FnMut(Operation, Edge, &Path) -> io::Result<()>> Observe for F {}
 
-// The command entry points use a no-op; tests can stop at an exact boundary
-// while still running the same filesystem operations and error paths.
+// The command entry points use a no-op. Tests can stop at the same boundaries
+// even when the disposable fixture does not need physical flushes.
 pub(in super::super) fn unobserved(_: Operation, _: Edge, _: &Path) -> io::Result<()> {
     Ok(())
 }
@@ -136,11 +138,38 @@ pub(super) fn sync_directory(path: &Path, observer: &mut impl Observe) -> io::Re
 
 fn sync_directory_inner(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    File::open(path)?.sync_all()?;
+    sync_file(&File::open(path)?)?;
     // MoveFileExW supplies the write-through guarantee on Windows.
     #[cfg(windows)]
     let _ = path;
     Ok(())
+}
+
+pub(in super::super) fn sync_file(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if !super::super::test_support::real_flush() {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+pub(in super::super) fn sqlite_durability() -> Durability {
+    #[cfg(test)]
+    {
+        super::super::test_support::sqlite_durability()
+    }
+    #[cfg(not(test))]
+    {
+        Durability::default()
+    }
+}
+
+pub(in super::super) fn checkpoint_pragmas() -> &'static str {
+    #[cfg(test)]
+    if !super::super::test_support::real_flush() {
+        return super::super::test_support::NO_SYNC_PRAGMAS;
+    }
+    "PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;"
 }
 
 #[cfg(unix)]
@@ -221,4 +250,61 @@ fn rename_to_empty_name(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn rename_to_empty_name(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use basal_core::Store;
+
+    use super::*;
+    use crate::restore_command::stage::checkpoint;
+    use crate::restore_command::test_support::{private_tempdir, with_real_flush};
+
+    #[test]
+    fn writes_and_flushes_a_restore_record() {
+        with_real_flush(|| {
+            let folder = private_tempdir();
+            let path = folder.path().join("record");
+            let mut file = create_record(&path).unwrap();
+            file.write_all(b"restore record").unwrap();
+            sync_file(&file).unwrap();
+            drop(file);
+            assert_eq!(fs::read(path).unwrap(), b"restore record");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flushes_a_restore_directory_entry() {
+        with_real_flush(|| {
+            let folder = private_tempdir();
+            let entry = folder.path().join("new-directory");
+            fs::create_dir(&entry).unwrap();
+            sync_parent(&entry, &mut unobserved).unwrap();
+            assert!(entry.is_dir());
+        });
+    }
+
+    #[test]
+    fn commits_and_checkpoints_a_restore_store_with_full_sync() {
+        with_real_flush(|| {
+            let folder = private_tempdir();
+            let path = folder.path().join("store.db");
+            let store = Store::open(&path, sqlite_durability()).unwrap();
+            let settings: (i64, i64) = store
+                .write(|tx| {
+                    tx.execute_batch("CREATE TABLE flush_test (value INTEGER)")?;
+                    Ok((
+                        tx.pragma_query_value(None, "synchronous", |row| row.get(0))?,
+                        tx.pragma_query_value(None, "fullfsync", |row| row.get(0))?,
+                    ))
+                })
+                .unwrap();
+            assert_eq!(settings, (2, 1));
+            drop(store);
+            checkpoint(&path).unwrap();
+        });
+    }
 }

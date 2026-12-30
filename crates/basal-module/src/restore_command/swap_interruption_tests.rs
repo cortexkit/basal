@@ -155,9 +155,12 @@ impl<'a> Cut<'a> {
 }
 
 fn matrix_run(original_present: bool) -> RunFixture {
-    let mut run = fixture().run;
+    let (main, lease) = matrix_store_pair(false);
+    let mut run = fixture_with_pair(main, lease).run;
     if original_present {
-        seed_local(&run);
+        let (main, lease) = matrix_store_pair(true);
+        let path = write_store_pair(&run.data, main, lease);
+        populate_local(&run, &path);
         allow_local_loss(&mut run);
 
         // Copy a live WAL snapshot so the old tree has real, nonempty sidecars.
@@ -350,11 +353,17 @@ async fn same_run_after_service_rotation(run: &RunFixture, folder: &Path, origin
     }
 }
 
-#[tokio::test]
-async fn interruption_matrix_place() {
-    for original_present in [false, true] {
+mod interruption_matrix_place {
+    use super::*;
+
+    cut_shards!(interrupt;
+        absent: false => [first, second, third],
+        database: true => [first, second, third],
+    );
+
+    async fn interrupt(original_present: bool, shard: CutShard) {
         let timeline = Timeline::place(original_present);
-        for stop in timeline.cuts() {
+        for stop in shard.indices(timeline.cuts().count()) {
             let run = matrix_run(original_present);
             let original = optional_tree(&run.data);
             let handoff = snapshot(&run.handoff);

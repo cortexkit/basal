@@ -5,7 +5,7 @@ use super::*;
 fn write_private(path: &Path, bytes: &[u8]) {
     let mut file = disk::create_record(path).unwrap();
     file.write_all(bytes).unwrap();
-    file.sync_all().unwrap();
+    disk::sync_file(&file).unwrap();
 }
 
 #[tokio::test]
@@ -29,7 +29,7 @@ async fn consume_retirement_refuses_replaced_or_rewritten_ready() {
         let error = consume_ready(
             RestoreLock::acquire(&run.data).unwrap(),
             Some(&expected),
-            Durability::default(),
+            disk::sqlite_durability(),
             |store, effects, inputs| {
                 assert_locked(&run);
                 let outcome = apply_undo(store, inputs, effects).unwrap();
@@ -76,7 +76,7 @@ async fn consume_retirement_never_overwrites_or_tidies_an_unknown_name() {
     let error = consume_ready(
         RestoreLock::acquire(&run.data).unwrap(),
         Some(&expected),
-        Durability::default(),
+        disk::sqlite_durability(),
         |store, effects, inputs| Ok(apply_undo(store, inputs, effects).unwrap()),
         &mut |op, edge, path: &Path| {
             if (op, edge) == (Operation::Rename, Edge::Before) {
@@ -141,7 +141,7 @@ async fn consume_retirement_cuts_retry_the_exact_receipt() {
         let result = consume_ready(
             RestoreLock::acquire(&run.data).unwrap(),
             Some(&expected),
-            Durability::default(),
+            disk::sqlite_durability(),
             |store, effects, inputs| apply(store, effects, inputs, ApplyOutcome::Applied),
             &mut |op, edge, path: &Path| {
                 assert_locked(&run);
@@ -206,7 +206,7 @@ async fn consume_retirement_cuts_retry_the_exact_receipt() {
         let lock = consume_ready(
             RestoreLock::acquire(&run.data).unwrap(),
             Some(&expected),
-            Durability::default(),
+            disk::sqlite_durability(),
             |store, effects, inputs| apply(store, effects, inputs, ApplyOutcome::AlreadyApplied),
             &mut disk::unobserved,
         )
