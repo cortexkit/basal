@@ -214,3 +214,80 @@ fn withdrawal_requires_confirmation_even_when_nothing_was_waiting() {
     assert!(inbox.read("b").is_err());
     assert!(inbox.close("b").is_err());
 }
+
+#[test]
+fn recorded_notice_lifecycle_keeps_withdrawn_distinct_from_never_submitted() {
+    let rows: [Value; 6] = serde_json::from_str(include_str!("lifecycle.json")).unwrap();
+    let replay = |index: usize, method: &'static str| {
+        let row = &rows[index];
+        let params = row["request"]["params"].clone();
+        assert_eq!(row["request"]["method"], method);
+        let reply = &row["reply"];
+        let answer = match (reply.get("error"), reply.get("result")) {
+            (Some(error), None) => Err(WireError::RefusedDetails {
+                code: error["code"].as_str().unwrap().into(),
+                message: error["message"].as_str().unwrap().into(),
+                detail: error["detail"].clone(),
+            }),
+            (None, Some(body)) => Ok(body.clone()),
+            _ => panic!("expected one result or refusal frame"),
+        };
+        MailInbox::new(Arc::new(Peer {
+            enabled: true,
+            expected: Mutex::new(Some((method, params, answer))),
+        }))
+    };
+    let assignment = Assignment {
+        identity: AssignmentIdentity {
+            assignment_id: "assigned".into(),
+            agent_id: "agent-example".into(),
+            computer_id: "local".into(),
+            source: Source::Gmail,
+            module_id: "plexus".into(),
+        },
+        address: "billing@example.com".into(),
+        revision: 12.into(),
+    };
+    let batch = Batch {
+        count: 3,
+        checked_at_ms: 100,
+        position: "local-only".into(),
+        batch_ref: "ref-3".into(),
+    };
+    let request = || SubmitRequest::new("batch-1", &assignment, &batch, 100).unwrap();
+    assert!(matches!(
+        replay(0, "mail_notice.submit").submit(request()),
+        Ok(SubmitAnswer::AssignmentsUnknown)
+    ));
+    assert!(matches!(
+        replay(1, "mail_notice.submit").submit(request()),
+        Ok(SubmitAnswer::Accepted {
+            accepted_at_ms: 101,
+            replayed: false
+        })
+    ));
+    assert!(matches!(
+        replay(2, "mail_notice.read").read("batch-1"),
+        Ok(ReadAnswer::Receipt(Receipt {
+            accepted_at_ms: 101,
+            delivery: Delivery::Waiting
+        }))
+    ));
+    replay(3, "mail_notice.withdraw")
+        .withdraw(WithdrawRequest {
+            assignment_id: "assigned",
+            revision: 12.into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        replay(4, "mail_notice.close").close("batch-1"),
+        Ok(CloseAnswer::Receipt(Receipt {
+            accepted_at_ms: 101,
+            delivery: Delivery::Withdrawn
+        }))
+    ));
+    assert!(matches!(
+        replay(5, "mail_notice.close").close("never-submitted"),
+        Ok(CloseAnswer::Closed)
+    ));
+}
