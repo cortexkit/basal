@@ -89,7 +89,7 @@ cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 cortexkit-role-tool-provider-conformance.workspace = true
 cortexkit-doctor-conformance = "=0.7.8"
 cortexkit-log-manifest = "=0.3.5"
-cortexkit-role-harness = "=0.1.0"
+cortexkit-role-harness = "=0.1.1"
 subc-client-rs = { workspace = true, features = ["test-support"] }
 sha2.workspace = true
 subc-transport.workspace = true
