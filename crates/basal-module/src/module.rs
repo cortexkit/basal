@@ -186,17 +186,23 @@ impl Module {
         hooks: Arc<dyn basal_core::Hooks>,
     ) -> Result<PreparedStore, StartupFailure> {
         let mut check_failed = false;
+        let mut confirming = false;
         let store = Store::open_checked(&config.store_path, config.durability, || {
-            let result = check_schema(&config.store_path);
+            let result = check_schema(&config.store_path, &mut confirming);
             check_failed = result.is_err();
             result
         })
         .map_err(|error| {
-            StartupFailure::from_core(
+            let failure = StartupFailure::from_core(
                 error,
                 &format!("opening the store at {}", config.store_path.display()),
                 check_failed,
-            )
+            );
+            if confirming {
+                failure.without_quick_retry()
+            } else {
+                failure
+            }
         })?;
         let store = Arc::new(store);
         let recovered = Runtime::recover_hosts(store.clone(), hooks.clone(), &config.runtime)

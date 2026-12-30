@@ -789,6 +789,11 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                 }
                 Err(e) => {
                     quick = false;
+                    if e.is_damaged()
+                        && let Err(error) = store_failure::mark_damage(&store_path)
+                    {
+                        tracing::warn!(target: "store", %error, "could not record damage found during startup");
+                    }
                     wait_for_change = if e.wait_for_file_change() {
                         let seen = if e.untouched() {
                             stamp.ok()

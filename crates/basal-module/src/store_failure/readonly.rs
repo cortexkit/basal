@@ -72,6 +72,15 @@ impl StoreStamp {
     pub(super) fn has_wal(&self) -> bool {
         self.wal.as_ref().is_some_and(|wal| wal.len != 0)
     }
+
+    pub(super) fn require_unchanged(&self, path: &Path) -> Result<(), CoreError> {
+        if self != &Self::read(path).map_err(StoreError::Io)? {
+            return Err(CoreError::Store(
+                "the database changed during inspection".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
@@ -193,12 +202,12 @@ pub(crate) fn cleanup_leftovers(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn checked_stamp(path: &Path) -> Result<StoreStamp, CoreError> {
-    StoreStamp::read(path).map_err(|error| StoreError::Io(error).into())
-}
-
-pub(super) fn check_integrity(path: &Path) -> Result<u64, CoreError> {
-    let before = checked_stamp(path)?;
+/// Reads a stable database image, using a private copy if the WAL has frames.
+pub(super) fn inspect<T>(
+    path: &Path,
+    before: &StoreStamp,
+    read: impl FnOnce(&Connection) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
     if !before.has_database() {
         return Err(CoreError::Store(
             "the database disappeared before inspection".into(),
@@ -213,22 +222,23 @@ pub(super) fn check_integrity(path: &Path) -> Result<u64, CoreError> {
             Ok((snapshot, copy))
         };
         let (_snapshot, copy) = copy().map_err(StoreError::Io)?;
-        if before != checked_stamp(path)? {
-            return Err(CoreError::Store(
-                "the database changed during inspection".into(),
-            ));
-        }
-        Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|conn| {
+        before.require_unchanged(path)?;
+        (|| {
+            let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             conn.pragma_update(None, "temp_store", "MEMORY")?;
-            integrity_problems(&conn)
-        })
+            read(&conn)
+        })()
     } else {
-        open_immutable(path).and_then(|conn| integrity_problems(&conn))
+        open_immutable(path)
+            .map_err(CoreError::from)
+            .and_then(|conn| read(&conn))
     };
-    if before != checked_stamp(path)? {
-        return Err(CoreError::Store(
-            "the database changed during inspection".into(),
-        ));
-    }
-    result.map_err(CoreError::from)
+    before.require_unchanged(path)?;
+    result
+}
+
+pub(super) fn check_integrity(path: &Path, before: &StoreStamp) -> Result<u64, CoreError> {
+    inspect(path, before, |conn| {
+        integrity_problems(conn).map_err(CoreError::from)
+    })
 }

@@ -151,6 +151,7 @@ fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(
         findings.push(store_corrupt(None)?);
         return Ok(());
     }
+    let before = readonly::StoreStamp::read(path).map_err(|_| CheckError)?;
     let sidecars_present = in_use(path)?;
     // SQLite reserves user_version for clients, but Basal's startup reads the
     // migration ledger instead. A header value cannot tell which schema Basal uses.
@@ -172,7 +173,12 @@ fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(
         return Ok(());
     }
     if mode == Mode::Quick && outcome.is_none() {
-        findings.push(store_corrupt(None)?);
+        // A checkpoint can make the main file look corrupt until the WAL is read.
+        if before.has_wal() || before.require_unchanged(path).is_err() {
+            findings.push(store_in_use()?);
+        } else {
+            findings.push(store_corrupt(None)?);
+        }
         return Ok(());
     }
     if let Some(outcome) = outcome
@@ -197,7 +203,7 @@ fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(
     }
     if mode == Mode::Full {
         cleanup_leftovers(path).map_err(|_| CheckError)?;
-        let problems = match check_integrity(path) {
+        let problems = match check_integrity(path, &before) {
             Ok(problems) => problems,
             Err(basal_core::CoreError::StoreFault {
                 kind: basal_core::error::StoreFault::Damaged,

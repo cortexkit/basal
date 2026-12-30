@@ -41,13 +41,17 @@ impl Fixture {
         Self { home, store }
     }
 
-    fn check_doctor(&self) {
+    fn doctor(&self, mode: Mode) -> cortexkit_doctor::CheckOutput {
         let program = basal_testkit::dev_binary(env!("CARGO_BIN_EXE_ck-basal"));
         let options = Options::new()
             .with_data_home(self.home.path())
             .with_force_setsid(true);
+        runner::check(&program, mode, &options).unwrap()
+    }
+
+    fn check_doctor(&self) {
         for mode in [Mode::Quick, Mode::Full] {
-            let result = runner::check(&program, mode, &options).unwrap();
+            let result = self.doctor(mode);
             assert!(
                 result
                     .findings()
@@ -62,6 +66,48 @@ impl Fixture {
             );
         }
     }
+}
+
+fn interrupted_checkpoint(wal_covers_schema: bool) -> Fixture {
+    let fixture = Fixture::new();
+    drop(Store::open(&fixture.store, Durability::throwaway()).unwrap());
+    let seed = fixture.store.with_file_name("seed.db");
+    fs::copy(&fixture.store, &seed).unwrap();
+
+    let writer = rusqlite::Connection::open(&seed).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE checkpoint_fixture(value TEXT);
+             INSERT INTO checkpoint_fixture VALUES ('checkpointed');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO checkpoint_fixture VALUES ('committed in WAL');",
+        )
+        .unwrap();
+    if wal_covers_schema {
+        // Changing user_version writes page 1 to the WAL without changing the schema.
+        writer.execute_batch("PRAGMA user_version=127;").unwrap();
+    }
+    let wal = fs::read(seed.with_file_name("seed.db-wal")).unwrap();
+    let page_size = u32::from_be_bytes(wal[8..12].try_into().unwrap()) as usize;
+    let mut frames = wal[32..].chunks_exact(24 + page_size);
+    assert!(frames.remainder().is_empty());
+    assert!(wal.len() > 32);
+    assert_eq!(
+        frames.any(|frame| frame[..4] == [0, 0, 0, 1]),
+        wal_covers_schema,
+        "the fixture must control whether SQLite can recover page 1"
+    );
+
+    let mut db = fs::read(&seed).unwrap();
+    // Keep the 100-byte SQLite header, including the WAL-mode flag. Damage the
+    // schema B-tree header that a later committed frame can replace.
+    assert_ne!(db[100], 0);
+    db[100] = 0;
+    fs::write(&fixture.store, db).unwrap();
+    fs::write(fixture.store.with_file_name("store.db-wal"), wal).unwrap();
+    fixture
 }
 
 fn handler(quick: Duration, attempts: Arc<AtomicUsize>) -> BasalHandler {
@@ -262,6 +308,67 @@ async fn assert_damaged(fixture: &Fixture) -> (BasalHandler, ModuleHarness) {
 async fn stop(handler: BasalHandler, mut wire: ModuleHarness) {
     wire.shutdown().await;
     assert!(handler.drain().await, "the startup thread did not stop");
+}
+
+#[tokio::test]
+async fn store_failure_checkpoint_replays_committed_wal() {
+    let fixture = interrupted_checkpoint(true);
+    let handler = handler(Duration::ZERO, Arc::default());
+    let wire = start(&handler, &fixture.store).await;
+    tokio::select! {
+        _ = health(&handler, "ok") => (),
+        failure = health(&handler, "failing") => panic!("recoverable WAL was refused: {failure}"),
+    }
+    stop(handler, wire).await;
+    let conn = rusqlite::Connection::open(&fixture.store).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT value FROM checkpoint_fixture ORDER BY rowid")
+        .unwrap();
+    let values = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(values, ["checkpointed", "committed in WAL"]);
+}
+
+#[test]
+fn store_failure_checkpoint_is_not_corruption_in_doctor() {
+    let fixture = interrupted_checkpoint(true);
+    let before = bytes(&fixture.store);
+    for mode in [Mode::Quick, Mode::Full] {
+        let output = fixture.doctor(mode);
+        if mode == Mode::Quick {
+            assert!(
+                output
+                    .findings()
+                    .iter()
+                    .any(|f| f.id().as_str() == "store.in_use")
+            );
+        }
+        assert!(
+            output
+                .findings()
+                .iter()
+                .all(|f| f.id().as_str() != "store.corrupt")
+        );
+        assert_eq!(bytes(&fixture.store), before);
+    }
+}
+
+#[tokio::test]
+async fn store_failure_checkpoint_wal_cannot_hide_uncovered_damage() {
+    let fixture = interrupted_checkpoint(false);
+    let before = bytes(&fixture.store);
+    let (handler, wire) = assert_damaged(&fixture).await;
+    assert!(
+        fixture
+            .store
+            .with_file_name(".basal-damage-marker")
+            .is_file()
+    );
+    stop(handler, wire).await;
+    assert_eq!(bytes(&fixture.store), before);
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ pub(super) use readonly::{StoreStamp, cleanup_leftovers};
 pub(crate) struct StartupFailure {
     kind: Option<StoreFault>,
     untouched: bool,
-    marker_check: bool,
+    slow_retry: bool,
     pub(crate) detail: String,
 }
 
@@ -27,7 +27,7 @@ impl StartupFailure {
         Self {
             kind: None,
             untouched: false,
-            marker_check: false,
+            slow_retry: false,
             detail,
         }
     }
@@ -46,7 +46,7 @@ impl StartupFailure {
         Self {
             kind,
             untouched,
-            marker_check: false,
+            slow_retry: false,
             detail,
         }
     }
@@ -60,7 +60,16 @@ impl StartupFailure {
     }
 
     pub(super) fn quick_retry(&self) -> bool {
-        !self.marker_check && !self.wait_for_file_change()
+        !self.slow_retry && !self.wait_for_file_change()
+    }
+
+    pub(crate) fn without_quick_retry(mut self) -> Self {
+        self.slow_retry = true;
+        self
+    }
+
+    pub(super) fn is_damaged(&self) -> bool {
+        self.kind == Some(StoreFault::Damaged)
     }
 
     pub(super) fn reason(&self) -> Unhealthy {
@@ -78,7 +87,7 @@ impl StartupFailure {
     }
 
     pub(super) fn refusal_code(&self) -> &'static str {
-        if self.kind == Some(StoreFault::Damaged) {
+        if self.is_damaged() {
             "store_damaged"
         } else {
             "store_unavailable"
@@ -108,19 +117,15 @@ pub(super) fn check_marker(path: &Path, stamp: &StoreStamp) -> Result<(), Startu
         let marker = readonly::damage_marker(path);
         if marker.try_exists().map_err(StoreError::Io)? {
             if stamp.has_database() {
-                let problems = readonly::check_integrity(path)?;
+                let problems = readonly::check_integrity(path, stamp)?;
                 if problems != 0 {
                     return Err(StoreError::Damaged(format!(
-                        "SQLite quick_check found {problems} problem(s) after a serving failure"
+                        "SQLite quick_check found {problems} problem(s) after damage was reported"
                     ))
                     .into());
                 }
             }
-            if stamp != &StoreStamp::read(path).map_err(StoreError::Io)? {
-                return Err(CoreError::Store(
-                    "the database changed during inspection".into(),
-                ));
-            }
+            stamp.require_unchanged(path)?;
             match fs::remove_file(marker) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 result => result.map_err(StoreError::Io)?,
@@ -128,22 +133,42 @@ pub(super) fn check_marker(path: &Path, stamp: &StoreStamp) -> Result<(), Startu
         }
         Ok(())
     };
-    marker_check().map_err(|error| {
-        let mut failure = StartupFailure::from_core(error, &context(), true);
-        failure.marker_check = true;
-        failure
-    })
+    marker_check()
+        .map_err(|error| StartupFailure::from_core(error, &context(), true).without_quick_retry())
 }
 
-pub(crate) fn check_schema(path: &Path) -> Result<(), CoreError> {
-    if path.try_exists().map_err(StoreError::Io)? {
-        // Detect unreadable schemas before a writable open could checkpoint
-        // the WAL. The live open still checks the schema-version record in both files.
-        let conn = readonly::open_immutable(path)?;
-        let outcome = CHAIN.check(&conn, NAMESPACE)?;
+pub(crate) fn check_schema(path: &Path, confirming: &mut bool) -> Result<(), CoreError> {
+    let before = StoreStamp::read(path).map_err(StoreError::Io)?;
+    if !before.has_database() {
+        return Ok(());
+    }
+    let read = |conn: &rusqlite::Connection| {
+        let outcome = CHAIN.check(conn, NAMESPACE)?;
         if !outcome.can_serve() {
             return Err(CoreError::newer_store(outcome));
         }
+        Ok(())
+    };
+    let result = readonly::open_immutable(path)
+        .map_err(CoreError::from)
+        .and_then(|conn| read(&conn));
+    if let Err(error) = &result
+        && (error.is_database_damage()
+            || matches!(
+                error,
+                CoreError::StoreFault {
+                    kind: StoreFault::Newer(_),
+                    ..
+                }
+            ))
+    {
+        // An interrupted checkpoint can leave old and new pages mixed in the
+        // main file. Only a read that sees the WAL can confirm the refusal.
+        if before.has_wal() {
+            *confirming = true;
+            return readonly::inspect(path, &before, read);
+        }
+        before.require_unchanged(path)?;
     }
-    Ok(())
+    result
 }
