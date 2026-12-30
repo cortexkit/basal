@@ -623,7 +623,7 @@ fn bindings_read_errors_without_cache_fail_the_run_visibly() {
 }
 
 #[test]
-fn live_binding_overrides_an_unbound_repo_fallback() {
+fn a_repository_has_an_owner_only_while_its_binding_exists() {
     let t = Test::new();
     let mut snapshot = github_bindings::snapshot();
     snapshot["bindings"].as_array_mut().unwrap().push(json!({
@@ -636,9 +636,18 @@ fn live_binding_overrides_an_unbound_repo_fallback() {
     t.host.bindings.set(github_bindings::reply(snapshot));
     let mut issue = item("issue", "opened");
     issue["repo"] = json!("cortexkit/motor-private");
-    t.event(issue);
+    t.event(issue.clone());
     assert_eq!(t.writes().len(), 1);
     assert_eq!(t.writes()[0]["agent"], PLEX);
+
+    // Without the binding, the next refresh leaves the repository unowned.
+    t.host
+        .bindings
+        .set(github_bindings::reply(github_bindings::snapshot()));
+    t.f.clock.advance(660_000);
+    issue["number"] = json!(4242);
+    t.event(issue);
+    assert_eq!(t.writes().len(), 1);
 }
 
 #[test]
@@ -1446,7 +1455,7 @@ fn bot_bindings_use_each_owners_login_and_missing_slugs_disable_only_bot_rule() 
         );
     }
     for (repo, owner) in [
-        ("cortexkit/sample-21", "agent_ef98bc82ef005a63"),
+        ("cortexkit/sample-21", "agent_0000000000000a21"),
         ("cortexkit/sample-15", "agent_0000000000000016"),
     ] {
         let mut body = item("pull_request", "updated");

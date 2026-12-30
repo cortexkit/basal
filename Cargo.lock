@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "basal-module"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "basal-worker"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "basal-launch",
  "basal-proto",

@@ -71,7 +71,9 @@ pub(super) fn select(
         let fields = selected.get("properties")?.as_object()?;
         fields.keys().cloned().collect()
     } else {
-        schema.properties.clone()
+        let forbidden = forbidden_fields(&selected["not"]);
+        let allowed = |name: &&String| !forbidden.contains(&name.as_str());
+        schema.properties.iter().filter(allowed).cloned().collect()
     };
     let errors = context[index]
         .iter()
@@ -88,8 +90,32 @@ pub(super) fn select(
     ))
 }
 
+/// The fields that a `not` rule forbids one by one: `{"required":[field]}`, or
+/// an `anyOf` of those. A rule that forbids a combination names none, because
+/// each of its fields is allowed on its own.
+fn forbidden_fields(rule: &Value) -> Vec<&str> {
+    fn single(rule: &Value) -> Option<&str> {
+        let fields = rule["required"].as_array()?;
+        (rule.as_object()?.len() == 1 && fields.len() == 1).then(|| fields[0].as_str())?
+    }
+    match rule["anyOf"].as_array() {
+        Some(rules) if rule.as_object().is_some_and(|keys| keys.len() == 1) => {
+            rules.iter().filter_map(single).collect()
+        }
+        _ => single(rule).into_iter().collect(),
+    }
+}
+
 fn describe(error: &ValidationError<'_>, schema: &InputSchema) -> Value {
     let path = error.instance_path().to_string();
+    if let ValidationErrorKind::Not { schema: rule } = error.kind()
+        && let Some(field) = forbidden_fields(rule)
+            .into_iter()
+            .find(|field| error.instance().get(field).is_some())
+    {
+        let field = field.replace('~', "~0").replace('/', "~1");
+        return json!({"path":diagnostic_text(&format!("{path}/{field}"), 32), "message":"not allowed for this action"});
+    }
     match error.kind() {
         ValidationErrorKind::AdditionalProperties { unexpected } if !unexpected.is_empty() => {
             let field = unexpected[0].replace('~', "~0").replace('/', "~1");

@@ -1,11 +1,5 @@
 // BEGIN BINDINGS: kept identical in both flows because scripts cannot import helpers.
-// Only repositories without a bot binding use these CI-owner fallbacks.
-const UNBOUND_OWNERS = {
-  'cortexkit/subconscious-design': 'agent_2bfd6927602f7977', // SUBC
-  'cortexkit/cingulate': 'agent_2bfd6927602f7977', // SUBC
-  'cortexkit/broca-private': 'agent_65e9fe998e14b47d', // BROCA
-  'cortexkit/motor-private': 'agent_ef98bc82ef005a63', // MOTOR
-};
+// A repository without a GitHub App connection has no owner, so nothing is sent for it.
 const BINDINGS_TTL_MS = 10 * 60 * 1000;
 
 async function routing(now) {
@@ -27,16 +21,11 @@ async function routing(now) {
     cached = { generation: snapshot.generation, checked_at: now, bindings: snapshot.bindings };
     await kv.set('github-bindings', cached);
   }
-  const owners = { ...UNBOUND_OWNERS };
+  const owners = {};
   const bots = {};
-  const ownerBots = {};
   for (const binding of cached.bindings) {
     owners[binding.repository] = binding.agent_id;
     bots[binding.repository] = `${binding.app_handle_id}[bot]`.toLowerCase();
-    ownerBots[binding.agent_id] = bots[binding.repository];
-  }
-  for (const [repo, owner] of Object.entries(UNBOUND_OWNERS)) {
-    bots[repo] ??= ownerBots[owner] ?? null;
   }
   return { owners, bots };
 }

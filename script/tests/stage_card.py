@@ -16,6 +16,8 @@ from zipfile import ZipFile
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "stage.sh"
+PRELUDES = [(SCRIPT.parents[1] / "crates/basal-worker/src" / name).read_text(encoding="utf-8")
+            for name in ("prelude.js", "codemode_prelude.js")]
 SOURCE = SCRIPT.read_text()
 # Exercise the production option parser, validation and card functions without
 # running the build/sign/stage side effects, as the offline flow rig tests do.
@@ -341,7 +343,8 @@ else:
         self.write_worker(self.stage, 7, staged=True)
         self.write_worker(self.live, 7)
 
-    def write_worker(self, directory, protocol, staged=False, response=None, exit_code=0):
+    def write_worker(self, directory, protocol, staged=False, response=None, exit_code=0,
+                     preludes=PRELUDES):
         needles = ([SHA, "new worker", "new worker", "worker control", "refusing to run unconfined"]
                    if staged else ["old revision", "worker control"])
         binary = directory / "ck-basal-worker"
@@ -354,6 +357,8 @@ assert sys.stdin.buffer.read() == struct.pack(">IBI", 5, 1, 0)
         code += (f"sys.stdout.buffer.write(struct.pack('>IBBII', 10, 105, 3, {protocol}, 0))\n"
                  if response is None else f"sys.stdout.buffer.write({response!r})\n")
         code += f"sys.exit({exit_code})\n"
+        # Like the real worker, the stand-in contains its preludes word for word.
+        code += "".join(f"r'''{prelude}'''\n" for prelude in preludes)
         binary.write_text(code)
         binary.chmod(0o755)
 
@@ -502,6 +507,17 @@ write_card --prepared
                 worker, basal = self.commands(card)
                 self.assertIn("--no-restart", worker)
                 self.assertNotIn("--no-restart", basal)
+
+    def test_changed_prelude_selects_stop_the_world_with_the_same_protocol(self):
+        self.store(7)
+        for changed in range(len(PRELUDES)):
+            with self.subTest(changed=changed):
+                live = [text if i != changed else text.replace("function", "func", 1)
+                        for i, text in enumerate(PRELUDES)]
+                self.assertNotEqual(live[changed], PRELUDES[changed])
+                self.write_worker(self.stage, 12, staged=True)
+                self.write_worker(self.live, 12, preludes=live)
+                self.assertIn("a STOP-THE-WORLD UPDATE", self.success())
 
     def test_stop_the_world_card_golden(self):
         self.store(6)

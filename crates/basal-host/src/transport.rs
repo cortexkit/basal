@@ -1,15 +1,18 @@
 //! Blocking consumer boundary. The runtime dispatches off its activation thread.
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+use subc_client_rs::RouteHandle;
 use subc_client_rs::consumer::{
-    CallError, CallOptions, ConnectionState, ConsumerOptions, OutcomeUnknownCause, SubcConsumer,
+    CallError, CallOptions, ConnectionState, ConsumerOptions, OutcomeUnknownCause,
+    RouteCloseDisposition, RouteEndReason, SubcConsumer,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use crate::flow_scope::{ScopeAuthority, ScopeSession};
 use subc_protocol::scope::{
-    ScopeEnd, ScopeEnded, ScopeRecord, ScopeRecordOutcome, ScopeRecordResult,
+    ScopeEnd, ScopeEnded, ScopeRecord, ScopeRecordOutcome, ScopeRecordResult, ScopeSelector,
 };
 
 /// How a call over the daemon failed.
@@ -689,6 +692,7 @@ pub struct SubcTransport {
     identity: BindIdentity,
     timeout: Duration,
     routes: Arc<Mutex<crate::flow_scope::ScopedRoutes<subc_client_rs::RouteHandle>>>,
+    flow_read_routes: Mutex<HashMap<FlowReadRouteKey, Weak<FlowReadUsers>>>,
     run_watchers: Arc<Mutex<std::collections::HashMap<String, Arc<RunScopeEnded>>>>,
     target_scopes: Arc<Mutex<crate::target_scope::TargetScopes>>,
     flow_authority: Arc<Mutex<FlowAuthorityConnection>>,
@@ -699,6 +703,76 @@ pub struct SubcTransport {
             std::sync::Weak<tokio::sync::Mutex<()>>,
         >,
     >,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct FlowReadRouteKey {
+    selector: String,
+    harness: String,
+    session: String,
+}
+
+type FlowReadUsers = tokio::sync::Mutex<HashMap<RouteHandle, usize>>;
+
+struct FlowReadLease<'a> {
+    runtime: &'a tokio::runtime::Handle,
+    consumer: Arc<SubcConsumer>,
+    users: Arc<FlowReadUsers>,
+    handle: Option<RouteHandle>,
+}
+
+impl FlowReadLease<'_> {
+    async fn release(&mut self) {
+        Self::release_handle(&self.consumer, &self.users, &mut self.handle).await;
+    }
+
+    async fn release_handle(
+        consumer: &SubcConsumer,
+        users: &FlowReadUsers,
+        handle: &mut Option<RouteHandle>,
+    ) {
+        // Keep opens behind the last close so a new reader cannot acquire a
+        // cached handle whose GOODBYE is about to be sent.
+        let mut users = users.lock().await;
+        if let Some(handle) = handle.take() {
+            let count = users.get_mut(&handle).expect("registered read lease");
+            *count -= 1;
+            if *count == 0 {
+                users.remove(&handle);
+                let _ = consumer.close_handle(&handle, Default::default()).await;
+            }
+        }
+    }
+}
+
+impl Drop for FlowReadLease<'_> {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            // A dropped request or unwinding reader still owes its lease.
+            let consumer = self.consumer.clone();
+            let users = self.users.clone();
+            let mut handle = self.handle.take();
+            self.runtime.spawn(async move {
+                Self::release_handle(&consumer, &users, &mut handle).await;
+            });
+        }
+    }
+}
+
+fn retry_file_read(error: &CallError) -> bool {
+    match error.close_reason() {
+        Some(RouteEndReason::Daemon(reason))
+            if reason.disposition() == RouteCloseDisposition::MustNotReopen =>
+        {
+            false
+        }
+        Some(RouteEndReason::ConnectionLost) => false,
+        reason => {
+            matches!(error, CallError::StaleRouteHandle(_))
+                || error.outcome_cause() == Some(OutcomeUnknownCause::RouteEnded)
+                || (matches!(error, CallError::NotSent(_)) && reason.is_some())
+        }
+    }
 }
 
 #[derive(Default)]
@@ -764,6 +838,28 @@ impl Drop for SubcTransport {
     }
 }
 impl SubcTransport {
+    fn flow_read_users(
+        &self,
+        scope: &ScopeSelector,
+        identity: &BindIdentity,
+    ) -> Arc<FlowReadUsers> {
+        // AFT is always the target. Match the rest of the client's route key:
+        // all selector fields and the bind's harness and session.
+        let key = FlowReadRouteKey {
+            selector: serde_json::to_string(scope).expect("file read scope selector"),
+            harness: identity.harness.clone(),
+            session: identity.session.clone(),
+        };
+        let mut routes = self
+            .flow_read_routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        routes.retain(|_, users| users.strong_count() > 0);
+        let users = routes.get(&key).and_then(Weak::upgrade).unwrap_or_default();
+        routes.insert(key, Arc::downgrade(&users));
+        users
+    }
+
     fn scoped_handle(
         &self,
         flow: &str,
@@ -996,6 +1092,7 @@ impl SubcTransport {
             identity: BindIdentity::new("basal", "basal:flows"),
             timeout,
             routes: Arc::default(),
+            flow_read_routes: Mutex::default(),
             run_watchers: Arc::default(),
             open_gates: Mutex::new(std::collections::HashMap::new()),
             target_scopes: Arc::default(),
@@ -1148,9 +1245,10 @@ impl SubcTransport {
     /// never sent, because nothing left basal.
     fn consumer(&self) -> Result<&SubcConsumer, WireError> {
         self.consumer_until(Instant::now() + self.timeout)
+            .map(Arc::as_ref)
     }
 
-    fn consumer_until(&self, deadline: Instant) -> Result<&SubcConsumer, WireError> {
+    fn consumer_until(&self, deadline: Instant) -> Result<&Arc<SubcConsumer>, WireError> {
         if let Some(consumer) = self.consumer.get() {
             return Ok(consumer);
         }
@@ -1158,7 +1256,7 @@ impl SubcTransport {
         loop {
             match &*connection {
                 Connection::Ready => {
-                    return self.consumer.get().map(|c| &**c).ok_or_else(|| {
+                    return self.consumer.get().ok_or_else(|| {
                         WireError::NeverSent("basal's daemon connection is missing".into())
                     });
                 }
@@ -1379,50 +1477,77 @@ impl Transport for SubcTransport {
         identity: &BindIdentity,
         path: &str,
     ) -> Result<Value, WireError> {
-        let consumer = self.consumer()?;
+        const MAX_RETRIES: usize = 2;
+        let deadline = Instant::now() + self.timeout;
+        let consumer = self.consumer_until(deadline)?;
+        let users = self.flow_read_users(scope, identity);
+        let options = || CallOptions {
+            timeout: deadline.saturating_duration_since(Instant::now()),
+            ..Default::default()
+        };
+        let timed_out = |_| WireError::TimedOut("file.read_exact deadline passed".into());
+        // AFT intercepts this flat request before tool-call parsing. The reply
+        // is the bare {bytes_base64, size, sha256} or a protocol Error frame.
+        let body = serde_json::to_vec(&json!({"op":"file.read_exact","path":path}))
+            .expect("file read request");
         self.handle.block_on(async {
-            let handle = consumer
-                // AFT serves file.read_exact on its tool-provider route. Keep
-                // the caller's selector and bind identity together so AFT can
-                // resolve the path at the caller's root.
-                .open_route_scoped(
-                    RouteTarget::ToolProvider {
-                        module_id: "aft".into(),
-                    },
-                    identity.clone(),
-                    scope.clone(),
-                    CallOptions {
-                        timeout: self.timeout,
-                        ..Default::default()
-                    },
-                )
+            let mut retries = 0;
+            loop {
+                let (handle, mut lease) = tokio::time::timeout_at(deadline.into(), async {
+                    let mut counts = users.lock().await;
+                    // Keep the caller's scope and bind identity on the route so
+                    // AFT resolves the path at the caller's root.
+                    let handle = consumer
+                        .open_route_scoped(
+                            RouteTarget::ToolProvider {
+                                module_id: "aft".into(),
+                            },
+                            identity.clone(),
+                            scope.clone(),
+                            options(),
+                        )
+                        .await
+                        .map_err(|error| match error.route_open_refusal() {
+                            Some(body) => refusal(body.clone()),
+                            None => map_error(error),
+                        })?;
+                    // A daemon close can replace a handle while readers of the
+                    // old handle are still unwinding. Count each handle separately.
+                    *counts.entry(handle).or_default() += 1;
+                    Ok::<_, WireError>((
+                        handle,
+                        FlowReadLease {
+                            runtime: &self.handle,
+                            consumer: consumer.clone(),
+                            users: users.clone(),
+                            handle: Some(handle),
+                        },
+                    ))
+                })
                 .await
-                .map_err(|error| {
-                    // Route admission is a typed refusal too; do not flatten its code.
-                    if let Some(body) = error.route_open_refusal() {
-                        refusal(body.clone())
-                    } else {
-                        map_error(error)
-                    }
-                })?;
-            let result = consumer
-                .request(
+                .map_err(timed_out)??;
+                // This client API sends at most once, even for a busy refusal.
+                let (_, reply) = consumer.request_cancellable_with_reply(
                     &handle,
-                    // A flat request AFT intercepts before tool-call parsing.
-                    // Success is the bare {bytes_base64, size, sha256}; every
-                    // refusal is a protocol Error frame with AFT's code.
-                    serde_json::to_vec(&json!({"op":"file.read_exact","path":path}))
-                        .expect("file read request"),
-                    CallOptions {
-                        timeout: self.timeout,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(map_error)
-                .and_then(|bytes| decode_response(&bytes, false));
-            let _ = consumer.close_handle(&handle, Default::default()).await;
-            result
+                    body.clone(),
+                    false,
+                    options(),
+                );
+                let result = tokio::time::timeout_at(deadline.into(), reply).await;
+                let _ = tokio::time::timeout_at(deadline.into(), lease.release()).await;
+                match result.map_err(timed_out)? {
+                    // The file read is a pure query. Losing its route is not a
+                    // provider reply; it is safe to ask again on a replacement.
+                    Err(error)
+                        if retries < MAX_RETRIES
+                            && Instant::now() < deadline
+                            && retry_file_read(&error) =>
+                    {
+                        retries += 1;
+                    }
+                    reply => return decode_response(reply.map_err(map_error)?.body(), false),
+                }
+            }
         })
     }
     fn target_flow(
@@ -2435,6 +2560,7 @@ mod catalog_watch_wire_tests;
 pub(crate) mod tests {
     use super::*;
     use crate::UnknownReason;
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
 
     #[test]
     fn only_a_disabled_module_the_daemon_does_not_expect_back_is_turned_off() {
@@ -2718,7 +2844,7 @@ pub(crate) mod tests {
     /// `answer` can give a request's reply. An empty one means that the module
     /// never answers.
     pub(super) fn with_reply_override(
-        mut pause: Option<(
+        pause: Option<(
             std::sync::mpsc::SyncSender<()>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
@@ -2732,8 +2858,54 @@ pub(crate) mod tests {
             std::sync::mpsc::Receiver<()>,
         ),
     ) {
+        with_scripted_daemon(
+            pause,
+            call_timeout,
+            observe,
+            move |frame, body| {
+                if frame.header.ty != FrameType::Request {
+                    return None;
+                }
+                answer(body).map(|(ty, bytes)| {
+                    if bytes.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![reply_frame(frame, ty, bytes)]
+                    }
+                })
+            },
+            test,
+        );
+    }
+
+    fn reply_frame(request: &Frame, ty: FrameType, bytes: Vec<u8>) -> Frame {
+        Frame::build(
+            ty,
+            Flags::new(false, Priority::Passive, false),
+            request.header.channel,
+            request.header.epoch,
+            request.header.corr,
+            bytes,
+        )
+        .unwrap()
+    }
+
+    fn with_scripted_daemon(
+        mut pause: Option<(
+            std::sync::mpsc::SyncSender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+        call_timeout: Duration,
+        observe: impl Fn(u16, &[u8]) + Send + 'static,
+        mut script: impl FnMut(&Frame, &Value) -> Option<Vec<Frame>> + Send + 'static,
+        test: impl FnOnce(
+            Arc<SubcTransport>,
+            Arc<Mutex<Vec<Value>>>,
+            Arc<Mutex<Vec<(u16, Value)>>>,
+            std::sync::mpsc::Receiver<()>,
+        ),
+    ) {
         use std::sync::atomic::{AtomicU64, Ordering};
-        use subc_protocol::{Flags, Frame, FrameType, Priority};
         use subc_transport::connection_file::{
             ConnectionInfo, Endpoint, SCHEMA_VERSION, write_atomic,
         };
@@ -2782,25 +2954,21 @@ pub(crate) mod tests {
             .await
             .unwrap();
             while let Some(frame) = read_frame(&mut stream).await.unwrap() {
-                if frame.header.ty != FrameType::Request {
+                let body = if frame.header.ty == FrameType::Request {
+                    observe(frame.header.channel, &frame.body);
+                    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                    recorded_calls.lock().unwrap().push((frame.header.channel, body.clone()));
+                    body
+                } else {
+                    Value::Null
+                };
+                if let Some(replies) = script(&frame, &body) {
+                    for reply in replies {
+                        write_frame(&mut stream, &reply).await.unwrap();
+                    }
                     continue;
                 }
-                observe(frame.header.channel, &frame.body);
-                let body: Value = serde_json::from_slice(&frame.body).unwrap();
-                recorded_calls.lock().unwrap().push((frame.header.channel,body.clone()));
-                if let Some((ty, bytes)) = answer(&body) {
-                    if bytes.is_empty() {
-                        continue;
-                    }
-                    let reply = Frame::build(
-                        ty,
-                        Flags::new(false, Priority::Passive, false),
-                        frame.header.channel,
-                        frame.header.epoch,
-                        frame.header.corr,
-                        bytes,
-                    ).unwrap();
-                    write_frame(&mut stream, &reply).await.unwrap();
+                if frame.header.ty != FrameType::Request {
                     continue;
                 }
                 if body["method"] == "cut_scope" {
@@ -2978,6 +3146,202 @@ pub(crate) mod tests {
             assert_eq!(reads[0].0, 11);
             assert_eq!(reads[1].0, 12);
         });
+    }
+
+    #[test]
+    fn flow_file_reads_share_a_route_until_the_last_reply() {
+        let timeout = Duration::from_secs(10);
+        let (first_seen, first_sent) = std::sync::mpsc::channel();
+        let (mut first, mut second) = (None, None);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        with_scripted_daemon(
+            None,
+            timeout,
+            |_, _| {},
+            move |frame, body| {
+                if frame.header.ty == FrameType::Goodbye {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(("goodbye", frame.header.channel));
+                }
+                match (body["op"].as_str(), body["path"].as_str()) {
+                    (Some("file.read_exact"), Some("flow.js")) => {
+                        first = Some(reply_frame(
+                            frame,
+                            FrameType::Response,
+                            br#"{"path":"flow.js"}"#.to_vec(),
+                        ));
+                        first_seen.send(()).unwrap();
+                        Some(vec![])
+                    }
+                    (Some("file.read_exact"), Some("flow.json")) => {
+                        second = Some(reply_frame(
+                            frame,
+                            FrameType::Response,
+                            br#"{"path":"flow.json"}"#.to_vec(),
+                        ));
+                        Some(vec![first.take().unwrap()])
+                    }
+                    (Some("catalog.list"), _) => {
+                        // The control request follows all previously queued goodbyes.
+                        recorded.lock().unwrap().push(("barrier", 0));
+                        let reply = reply_frame(
+                            frame,
+                            FrameType::Response,
+                            br#"{"op":"catalog.list","generation":1,"modules":[],"subc_ops":[]}"#
+                                .to_vec(),
+                        );
+                        Some(second.take().into_iter().chain([reply]).collect())
+                    }
+                    _ => None,
+                }
+            },
+            |transport, opens, calls, _| {
+                let selector = ScopeSelector::new(
+                    subc_protocol::Principal::Reserved {
+                        module_id: "prefrontal".into(),
+                    },
+                    "head/parallel",
+                    Some(1),
+                );
+                let identity = BindIdentity::new("runner", "head-session");
+                let barrier = || {
+                    transport
+                        .handle
+                        .block_on(transport.consumer().unwrap().catalog_list())
+                        .unwrap();
+                };
+                std::thread::scope(|threads| {
+                    let first = threads
+                        .spawn(|| transport.flow_read_exact(&selector, &identity, "flow.js"));
+                    first_sent.recv_timeout(timeout).unwrap();
+                    let second = threads
+                        .spawn(|| transport.flow_read_exact(&selector, &identity, "flow.json"));
+                    assert_eq!(first.join().unwrap().unwrap(), json!({"path":"flow.js"}));
+                    barrier();
+                    assert_eq!(second.join().unwrap().unwrap(), json!({"path":"flow.json"}));
+                });
+                barrier();
+                assert_eq!(opens.lock().unwrap().len(), 1);
+                let read_channels: Vec<_> = calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, body)| body["op"] == "file.read_exact")
+                    .map(|(channel, _)| *channel)
+                    .collect();
+                assert_eq!(read_channels, [11, 11]);
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    [("barrier", 0), ("goodbye", 11), ("barrier", 0)]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn flow_file_reads_reopen_after_goodbye_with_at_most_two_retries() {
+        for closes in [1, 3] {
+            let mut remaining = closes;
+            with_scripted_daemon(
+                None,
+                Duration::from_secs(10),
+                |_, _| {},
+                move |frame, body| {
+                    if body["op"] != "file.read_exact" || remaining == 0 {
+                        return None;
+                    }
+                    remaining -= 1;
+                    Some(vec![
+                        Frame::build(
+                            FrameType::Goodbye,
+                            Flags::new(false, Priority::Interactive, false),
+                            frame.header.channel,
+                            frame.header.epoch,
+                            0,
+                            Vec::new(),
+                        )
+                        .unwrap(),
+                    ])
+                },
+                |transport, opens, calls, _| {
+                    let scope = ScopeSelector::new(
+                        subc_protocol::Principal::Reserved {
+                            module_id: "prefrontal".into(),
+                        },
+                        "head/reopen",
+                        Some(1),
+                    );
+                    let identity = BindIdentity::new("runner", "head-session");
+                    let result = transport.flow_read_exact(&scope, &identity, "flow.js");
+                    let channels: &[u16] = if closes == 1 {
+                        assert_eq!(result.unwrap(), json!({"path":"flow.js"}));
+                        &[11, 12]
+                    } else {
+                        assert!(matches!(result, Err(WireError::Unknown(_))), "{result:?}");
+                        &[11, 12, 13]
+                    };
+                    let reads: Vec<_> = calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(_, body)| body["op"] == "file.read_exact")
+                        .cloned()
+                        .collect();
+                    let expected: Vec<_> = channels
+                        .iter()
+                        .map(|&channel| (channel, json!({"op":"file.read_exact","path":"flow.js"})))
+                        .collect();
+                    assert_eq!(reads, expected);
+                    let opens = opens.lock().unwrap();
+                    assert_eq!(opens.len(), channels.len());
+                    assert!(opens.windows(2).all(|pair| pair[0] == pair[1]));
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn flow_file_reads_do_not_repeat_a_provider_refusal() {
+        with_reply_override(
+            None,
+            Duration::from_secs(10),
+            |_, _| {},
+            |body| {
+                (body["op"] == "file.read_exact").then(|| {
+                    (
+                        FrameType::Error,
+                        br#"{"code":"path_outside_root","message":"outside the project"}"#.to_vec(),
+                    )
+                })
+            },
+            |transport, opens, calls, _| {
+                let scope = ScopeSelector::new(
+                    subc_protocol::Principal::Reserved {
+                        module_id: "prefrontal".into(),
+                    },
+                    "head/refusal",
+                    Some(1),
+                );
+                let identity = BindIdentity::new("runner", "head-session");
+                let error = transport
+                    .flow_read_exact(&scope, &identity, "flow.js")
+                    .unwrap_err();
+                assert_eq!(error.refusal_code(), Some("path_outside_root"));
+                assert_eq!(opens.lock().unwrap().len(), 1);
+                assert_eq!(
+                    calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(_, body)| body["op"] == "file.read_exact")
+                        .count(),
+                    1
+                );
+            },
+        );
     }
 
     #[test]
