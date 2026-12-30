@@ -222,10 +222,10 @@ pub fn age(time: BatchTime, now_ms: i64) -> Age {
         Age::ClockBehind
     } else if now_ms >= time.proof_expires_at_ms() {
         Age::AtOrBeyondProofBound
-    } else if now_ms >= origin_ms.saturating_add(SOURCE_VALIDITY_MS) {
-        Age::BeforeProofBound
-    } else {
+    } else if time.source_expires_at_ms().is_some_and(|end| now_ms < end) {
         Age::UnderThirtyDays
+    } else {
+        Age::BeforeProofBound
     }
 }
 

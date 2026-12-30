@@ -264,6 +264,7 @@ fn reconstructed_tuple_has_no_submit_window_and_sixty_day_proof_bound() {
     let observed = 500;
     let batch = BatchTime::FirstObservedAt(observed);
     assert_eq!(batch.source_expires_at_ms(), None);
+    assert_eq!(age(batch, observed), Age::BeforeProofBound);
     assert_eq!(batch.proof_expires_at_ms(), observed + 60 * DAY);
     assert_eq!(age(batch, observed + 60 * DAY - 1), Age::BeforeProofBound);
     assert_eq!(age(batch, observed + 60 * DAY), Age::AtOrBeyondProofBound);
