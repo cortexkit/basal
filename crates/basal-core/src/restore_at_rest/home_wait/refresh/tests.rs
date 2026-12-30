@@ -726,6 +726,7 @@ fn restored_home_wait_does_not_resume_a_paused_schedule_or_change_resume_rules()
         |_| review::Checks {
             facts_digest: [1; 32],
             permission: review::Permission::Cleared,
+            key_confirmed: false,
             replacement: review::Replacement::NotRequired,
         },
     );

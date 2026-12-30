@@ -42,6 +42,7 @@ pub(super) fn checks(snapshot: &Snapshot, _: Instant) -> CheckBatch {
 fn unavailable() -> Checks {
     Checks {
         permission: Permission::Unavailable,
+        key_confirmed: false,
         replacement: Replacement::Unavailable,
         facts_digest: [17; 32],
     }
@@ -373,6 +374,7 @@ async fn bad_checker_answers_do_not_reach_the_service() {
                             batch[0].0,
                             Checks {
                                 permission: Permission::Cleared,
+                                key_confirmed: false,
                                 replacement: Replacement::Cleared,
                                 ..unavailable()
                             },

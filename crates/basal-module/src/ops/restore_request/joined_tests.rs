@@ -35,6 +35,7 @@ const CHANGED_PIN: &str = "invented-new-pin";
 fn cleared() -> Checks {
     Checks {
         permission: Permission::Cleared,
+        key_confirmed: false,
         replacement: Replacement::Cleared,
         facts_digest: [17; 32],
     }

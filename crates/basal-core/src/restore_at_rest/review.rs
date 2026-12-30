@@ -15,6 +15,7 @@ mod composition;
 mod custom;
 mod digest;
 pub(crate) mod findings;
+mod own_keys;
 mod reason;
 mod residence;
 mod watches;
@@ -56,9 +57,15 @@ pub struct Review {
     review_id: String,
     held_flow_ids: BTreeSet<String>,
     would_resume: BTreeSet<String>,
+    confirmed_keys: Option<Box<ConfirmedKeys>>,
     pub(super) catalog_pins: BTreeMap<String, (Kind, super::catalog::PackageIdentity)>,
     reasons: HashMap<String, Reason>,
     missed: Vec<Reminder>,
+}
+
+#[derive(Default)]
+struct ConfirmedKeys {
+    flows: BTreeSet<String>,
 }
 
 impl fmt::Debug for Review {
@@ -90,6 +97,14 @@ impl fmt::Display for PageError {
 impl std::error::Error for PageError {}
 
 impl Review {
+    /// Whether the copied installation's keys were confirmed, independently
+    /// of whether the automation can resume.
+    pub fn key_confirmed(&self, flow_id: &str) -> bool {
+        self.confirmed_keys
+            .as_ref()
+            .is_some_and(|keys| keys.flows.contains(flow_id))
+    }
+
     #[cfg(test)]
     pub(super) fn new(
         summary: &Summary,
@@ -195,6 +210,7 @@ impl Review {
             review_id: hash.finalize().to_hex().to_string(),
             held_flow_ids,
             would_resume,
+            confirmed_keys: None,
             catalog_pins: BTreeMap::new(),
             reasons,
             missed,

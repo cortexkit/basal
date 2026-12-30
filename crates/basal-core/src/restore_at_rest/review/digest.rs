@@ -55,6 +55,12 @@ pub(super) fn candidate(
         hash.flag(catalog.qualified);
     });
     hash.flag(eligible);
+    if row.standing.approval.is_none()
+        && let Some(manifest) = &row.manifest
+    {
+        // A denied ordinary install can still contribute local key evidence.
+        hash.text(Some(manifest));
+    }
     hash.finish()
 }
 

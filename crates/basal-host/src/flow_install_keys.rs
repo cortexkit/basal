@@ -57,6 +57,15 @@ struct Item {
 pub struct Status(Vec<Item>);
 
 impl Status {
+    /// The vault's reported record and state, without treating a different
+    /// record as pending or equating a missing item with an ended one.
+    pub fn reported(&self, name: &str, kind: Kind) -> Option<(Option<&str>, State)> {
+        self.0
+            .iter()
+            .find(|item| item.key.kind == kind && item.key.name == name)
+            .map(|item| (item.record_id.as_deref(), item.state))
+    }
+
     /// The vault reports one record per name and kind. It may show an
     /// earlier grant while the signed record identified by `record_id` is
     /// still being delivered. That tells us nothing about the new decision.

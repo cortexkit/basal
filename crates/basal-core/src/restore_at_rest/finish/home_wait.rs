@@ -125,6 +125,7 @@ fn release_waits_for_exactly_the_prepared_owners_not_proven_by_the_review() {
                     |_| review::Checks {
                         facts_digest: [1; 32],
                         permission: review::Permission::Cleared,
+                        key_confirmed: false,
                         replacement: review::Replacement::NotRequired,
                     },
                 );

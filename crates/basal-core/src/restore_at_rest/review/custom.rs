@@ -65,6 +65,7 @@ impl Destination<'_> {
         Ok(Checks {
             facts_digest: facts.finish(),
             permission,
+            key_confirmed: false,
             replacement: match permission {
                 Permission::Cleared => Replacement::Cleared,
                 Permission::Refused => Replacement::Refused,

@@ -70,6 +70,7 @@ fn findings(snapshot: &Snapshot) -> Vec<Finding> {
             } else {
                 Permission::Cleared
             },
+            key_confirmed: false,
             replacement: if matches!(row.flow_id, "folder" | "permission" | "unverified") {
                 Replacement::FolderNeeded
             } else {
