@@ -12,6 +12,7 @@ use crate::{
     catalog_consumer::held::release::ReleaseEvidence,
     clock,
     replacement::{consume_replacement_veto, veto_for_run},
+    residence_epoch,
     store::sqlite_integer,
 };
 
@@ -166,6 +167,8 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
             .ok_or_else(|| CoreError::Corrupt("missing restore program exclusions".into()))?;
         record.check_held(summary, Some(store_id))?;
         record.save_release(tx, store_id, result)?;
+        // The backup's residence confirmations do not describe this computer.
+        residence_epoch::delete_all(tx)?;
         binding::remove_held_markers(tx)?;
         // Check the persisted decision and read its receipt before the write can commit.
         if let Evidence::Released(record) = binding::load_binding(tx)?
