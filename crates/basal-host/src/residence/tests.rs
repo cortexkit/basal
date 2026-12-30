@@ -353,6 +353,60 @@ fn usable_facts_survive_other_rows_with_missing_or_malformed_facts() {
     );
 }
 
+/// Rows as Fonsos and Projects serves them: an archived one, one that is moving
+/// to this computer, and one whose archive is being restored here.
+#[test]
+fn served_archive_and_move_rows_have_usable_facts() {
+    let facts = |row: Value| {
+        let id = row["agent_id"].as_str().unwrap().to_owned();
+        decode_locations(&[&id], &json!({"agents":[row]}))
+            .unwrap()
+            .facts
+            .remove(&id)
+    };
+    let archive = "11111111111111111111111111111111";
+    let archived = json!({"agent_id":HERE,"archive_id":archive,
+        "archived_on":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","archived_on_name":"Computer A",
+        "cut_id":archive,"epoch":2,"known":true,"read_at_ms":700,"stale":false,"status":"archived"});
+    assert_eq!(
+        facts(archived),
+        Some(LocationFacts {
+            location: Location::Archived(archive.into()),
+            holder: None,
+            cut_id: Some(archive.into()),
+            moving: false,
+        })
+    );
+    let holder = "0123456789abcdef0123456789abcdef";
+    let mut moving = json!({"agent_id":AWAY,"cut_id":null,"epoch":1,"holder":holder,
+        "holder_box":holder,"holder_name":"Workshop","known":true,
+        "moving":{"cut_id":"aabb0123456789abcdef0123456789ab","peer":holder,
+            "peer_name":"Workshop","side":"receiver","step":"staged"},
+        "read_at_ms":700,"stale":false,"status":"held_elsewhere"});
+    let expected = LocationFacts {
+        location: Location::Elsewhere(1),
+        holder: Some(holder.into()),
+        cut_id: None,
+        moving: true,
+    };
+    assert_eq!(facts(moving.clone()), Some(expected));
+    moving.as_object_mut().unwrap().remove("holder");
+    assert_eq!(
+        facts(moving),
+        None,
+        "only an archived row may lack a holder"
+    );
+
+    let cut = "22222222222222222222222222222222";
+    let restoring = json!({"agent_id":HERE,"cut_id":cut,"epoch":3,"holder":holder,
+        "holder_box":holder,"holder_name":null,"known":true,"read_at_ms":700,"stale":false,
+        "status":"held_here"});
+    let restoring = facts(restoring).unwrap();
+    assert_eq!(restoring.location, Location::Here(3));
+    assert_eq!(restoring.cut_id.as_deref(), Some(cut));
+    assert!(!restoring.moving);
+}
+
 #[test]
 fn strict_cut_holder_and_moving_shapes_do_not_change_legacy_claims() {
     for (field, invalid) in [

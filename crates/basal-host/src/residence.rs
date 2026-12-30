@@ -182,7 +182,11 @@ fn decode_facts(row: &Value, location: &Location) -> Option<LocationFacts> {
 
     Some(LocationFacts {
         location: location.clone(),
-        holder: nullable_string(row.get("holder")?)?,
+        holder: match (row.get("holder"), location) {
+            // An archived Fonso is on no computer, so its row has no holder.
+            (None, Location::Archived(_)) => None,
+            (holder, _) => nullable_string(holder?)?,
+        },
         cut_id: nullable_string(row.get("cut_id")?)?,
         moving: match row.get("moving") {
             None | Some(Value::Null) => false,
