@@ -1628,28 +1628,44 @@ fn invalid_input_names_the_missing_field_of_an_action_with_shared_fields() {
     );
     assert_eq!(
         mapped.message,
-        "mail_gmail: invalid input: action=open: missing required field \"message_ref\" (from the list). Form fields: action (required), cursor, message_ref (required), revision (required)."
+        "mail_gmail: invalid input: action=open: missing required field \"message_ref\" (from the list). Form fields: action (required), message_ref (required), revision (required)."
     );
 
-    // Which field is wrong here is only in the rule, but the action is known
-    // and nothing of the input is repeated.
+    // The rule of the action forbids a field that the tool has.
     let mapped = invalid_input(
         "mail_gmail",
         &schema,
         Ok(&json!({"action":"list","revision":"7","message_ref":"private-ref"})),
     );
+    assert_eq!(
+        mapped.message,
+        "mail_gmail: invalid input: action=list: /message_ref: not allowed for this action. Form fields: action (required), cursor, revision (required)."
+    );
+
+    let schema = compile_input_schema(&json!({"type":"object","properties":{
+        "action":{"enum":["list","open"]}, "from":{"type":"string"}, "to":{"type":"string"}
+    },"oneOf":[
+        {"properties":{"action":{"const":"list"}},
+            "not":{"anyOf":[{"required":["from"]},{"required":["to"]}]}},
+        {"properties":{"action":{"const":"open"}},"not":{"required":["from","to"]}}
+    ]}))
+    .unwrap();
+    let message = |input: Value| invalid_input("mail", &schema, Ok(&input)).message;
+    assert_eq!(
+        message(json!({"action":"list","to":"private"})),
+        "mail: invalid input: action=list: /to: not allowed for this action. Form fields: action."
+    );
+    // Either field alone is allowed here, so neither may be called forbidden.
+    let combined = message(json!({"action":"open","from":"private","to":"private"}));
     assert!(
-        mapped
-            .message
-            .starts_with("mail_gmail: invalid input: action=list: "),
-        "{}",
-        mapped.message
+        !combined.contains("not allowed for this action"),
+        "{combined}"
     );
     assert!(
-        !mapped.message.contains("private-ref"),
-        "{}",
-        mapped.message
+        combined.contains("Form fields: action, from, to"),
+        "{combined}"
     );
+    assert!(!combined.contains("private"), "{combined}");
 }
 
 #[test]
