@@ -598,8 +598,10 @@ A manifest carrying `params` or `template` is refused with `params_require_packa
 
 While a restored automation awaits a local Resume, a caller otherwise allowed
 to install its saved version or an older version with a copied approval gets
-`not_permitted`:
-“This automation came from another computer. The operator has to resume it in
+`not_permitted`. If the wait is from a restore to a replacement computer, the
+message is “This automation came from another computer. The operator has to
+resume it in Automations.” A wait from a restore to the original computer says
+“This automation was restored from a backup. The operator has to resume it in
 Automations.” No request is filed, resent, or renewed. An uninstalled version
 instead keeps the existing removed-version refusal, and a revoked version
 keeps its revocation refusal. An older version that was never approved gets

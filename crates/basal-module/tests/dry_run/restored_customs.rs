@@ -28,8 +28,8 @@ fn restored_pin_can_be_captured_but_copied_approvals_cannot_run_live() {
                  WHERE flow_id='dry-restored-custom' AND version=1;
              UPDATE installs SET state='approved',approved_at=2,approval_ref='copied-approval'
                  WHERE flow_id='dry-restored-custom' AND version=3;
-             INSERT INTO restored_customs (flow_id,version,code_hash)
-                 SELECT flow_id,version,code_hash FROM installs WHERE flow_id='dry-restored-custom' AND version=3;",
+             INSERT INTO restored_customs (flow_id,version,code_hash,origin)
+                 SELECT flow_id,version,code_hash,'another_computer' FROM installs WHERE flow_id='dry-restored-custom' AND version=3;",
         )?;
         Ok(())
     }).unwrap();

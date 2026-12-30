@@ -62,6 +62,7 @@ use basal_core::packages::{
     PackageRegistrar,
 };
 use basal_core::persona::{Persona, PersonaSource, PersonaStatus};
+use basal_core::restore_at_rest::RestoredCustomOrigin;
 use basal_core::templates::InstanceLifetimeRequest;
 use basal_core::{Actor, CoreError, InstallError, InstallRequest, PreviewSelection, Resolution};
 use basal_host::consent::{InstallKind, PreparedStatement};
@@ -706,7 +707,7 @@ impl InstallFiler {
             InstallError::NotOwner { .. }
             | InstallError::NotYourDisable { .. }
             | InstallError::WaitsAfterMove { .. }
-            | InstallError::RestoredApprovalRequired => {
+            | InstallError::RestoredApprovalRequired(_) => {
                 OpError::new("not_permitted", e.to_string())
             }
             InstallError::RestoredVersionRemoved => OpError::new("not_permitted", STAYS_REMOVED_NOTE),
@@ -846,7 +847,7 @@ impl Module {
             }
             InstallError::CatalogCheckPending
             | InstallError::CatalogPinNotInstalled
-            | InstallError::RestoredApprovalRequired => {
+            | InstallError::RestoredApprovalRequired(_) => {
                 return self.install_error(error);
             }
             _ => {}
@@ -3276,7 +3277,8 @@ impl Module {
             .store()
             .read(|c| {
                 let sql = "SELECT i.version,i.script,i.manifest,i.author,i.loop_override,
-                        i.version IS w.version OR COALESCE(i.version<w.version AND (i.state='approved' OR i.approved_at IS NOT NULL),0)
+                        CASE WHEN i.version IS w.version OR (i.version<w.version AND (i.state='approved' OR i.approved_at IS NOT NULL))
+                             THEN w.origin END
                     FROM installs i LEFT JOIN restored_customs w USING(flow_id)
                     WHERE i.flow_id=?1 AND (?2 IS NULL OR i.version=?2)
                     ORDER BY (i.version IS w.version) DESC,(i.state='approved') DESC,i.version DESC LIMIT 1";
@@ -3290,21 +3292,23 @@ impl Module {
                             r.get::<_, String>(2)?,
                             r.get::<_, String>(3)?,
                             r.get::<_, i64>(4)?,
-                            r.get::<_, bool>(5)?,
+                            r.get::<_, Option<RestoredCustomOrigin>>(5)?,
                         ))
                     },
                 )
                 .optional()?)
             })
             .map_err(|e| self.core_error(e))?;
-        let Some((v, script, manifest, author, loop_override, copied_approval)) = found else {
+        let Some((v, script, manifest, author, loop_override, wait_origin)) = found else {
             return Err(OpError::new(
                 "not_found",
                 format!("no installed version of {flow_id}"),
             ));
         };
-        if mode == Mode::Live && copied_approval {
-            return Err(self.install_error(InstallError::RestoredApprovalRequired));
+        if mode == Mode::Live
+            && let Some(origin) = wait_origin
+        {
+            return Err(self.install_error(InstallError::RestoredApprovalRequired(origin)));
         }
         Ok(InstalledVersion {
             version: u32::try_from(v).map_err(|_| OpError::new("internal", "bad version"))?,

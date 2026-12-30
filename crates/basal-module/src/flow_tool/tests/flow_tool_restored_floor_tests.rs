@@ -22,8 +22,8 @@ fn installing_a_removed_restored_pin_reports_that_it_stays_removed() {
     // been demoted by a local Resume reservation.
     module.rt.store().write(|tx| {
         tx.execute_batch(
-            "INSERT INTO restored_customs (flow_id,version,code_hash)
-                 SELECT flow_id,version,code_hash FROM installs WHERE flow_id='head-read-fixture';
+            "INSERT INTO restored_customs (flow_id,version,code_hash,origin)
+                 SELECT flow_id,version,code_hash,'another_computer' FROM installs WHERE flow_id='head-read-fixture';
              UPDATE flows SET approved_version=NULL WHERE flow_id='head-read-fixture';
              UPDATE installs SET state='validated',approved_at=NULL,approval_ref=NULL,approval_kind=NULL
                  WHERE flow_id='head-read-fixture';",

@@ -1,6 +1,7 @@
 use basal_host::consent::InstallKind;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use super::RestoredCustomOrigin;
 use crate::cards::{self, CardRecord, Filing};
 use crate::flow_actions::FlowFacts;
 use crate::install::{
@@ -25,6 +26,7 @@ pub struct RestoredResumeTarget {
     install_id: Option<String>,
     linked_id: Option<String>,
     revision: i64,
+    origin: RestoredCustomOrigin,
 }
 
 impl RestoredResumeTarget {
@@ -38,6 +40,10 @@ impl RestoredResumeTarget {
 
     pub fn request(&self) -> &InstallRequest {
         &self.request
+    }
+
+    pub fn origin(&self) -> RestoredCustomOrigin {
+        self.origin
     }
 
     pub(crate) fn same_attempt(&self, other: &Self) -> bool {
@@ -271,7 +277,7 @@ fn load(conn: &Connection, flow: &str) -> Result<Option<RestoredResumeTarget>> {
         .query_row(
             "SELECT w.version,w.code_hash,f.owner,i.script,i.manifest,i.author,i.loop_override,
                 f.disabled_by,f.disabled_reason,f.disabled_at,i.install_id,w.install_id,w.revision,
-                (SELECT agent_id FROM agent_move_flow_agents WHERE flow_id=f.flow_id)
+                (SELECT agent_id FROM agent_move_flow_agents WHERE flow_id=f.flow_id),w.origin
          FROM restored_customs w JOIN installs i USING(flow_id,version) JOIN flows f USING(flow_id)
          WHERE w.flow_id=?1",
             [flow],
@@ -295,6 +301,7 @@ fn load(conn: &Connection, flow: &str) -> Result<Option<RestoredResumeTarget>> {
                         install_id: r.get(10)?,
                         linked_id: r.get(11)?,
                         revision: r.get(12)?,
+                        origin: r.get(14)?,
                     },
                 ))
             },
@@ -342,7 +349,7 @@ fn check(conn: &Connection, target: &RestoredResumeTarget) -> ResumeResult<()> {
         });
     }
     if !usable || target.linked_id.is_some() && target.linked_id != target.install_id {
-        return Err(InstallError::RestoredApprovalRequired);
+        return Err(InstallError::RestoredApprovalRequired(target.origin));
     }
     if hash.as_slice() != target.hash {
         return Err(InstallError::HashMismatch {

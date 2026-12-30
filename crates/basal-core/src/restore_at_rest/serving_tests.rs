@@ -65,7 +65,8 @@ fn restored_customs_wait_cannot_serve_without_restore_evidence() {
              VALUES ('automation','agent','disabled','operator:restore',1);
          INSERT INTO installs(flow_id,version,code_hash,manifest,script,author,state,installed_at,approval_ref)
              VALUES ('automation',1,zeroblob(32),'{}','return 1;','agent','approved',1,'copied');
-         INSERT INTO restored_customs(flow_id,version,code_hash) VALUES ('automation',1,zeroblob(32));",
+         INSERT INTO restored_customs(flow_id,version,code_hash,origin)
+             VALUES ('automation',1,zeroblob(32),'another_computer');",
     );
     drop(f.take_reopened());
     let error = open(f.root()).map(|_| ()).unwrap_err();

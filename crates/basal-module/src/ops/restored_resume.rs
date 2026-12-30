@@ -1,5 +1,6 @@
 use basal_core::card_render::{self, AgentNames};
 use basal_core::cards::{Filing, FilingOrigin};
+use basal_core::restore_at_rest::RestoredCustomOrigin;
 use basal_host::consent::InstallKind;
 use serde_json::json;
 
@@ -166,10 +167,22 @@ impl InstallFiler {
                 now_ms: self.rt.config().clock.now_ms(),
             })
             .unwrap_or_else(|e| json!({"error":e.to_string()}));
-        let fields = self.flow_card_fields(author, manifest, request, &validated.installed(), vec![json!({
-            "label":"Why you're asked",
-            "value":"This automation came from another computer. Approve it before it can run here."
-        })], dry_run);
+        let reason = match target.origin() {
+            RestoredCustomOrigin::OwnComputer => {
+                "This automation was restored from a backup. It needs your approval again to use its saved key."
+            }
+            RestoredCustomOrigin::AnotherComputer => {
+                "This automation came from another computer. Approve it before it can run here."
+            }
+        };
+        let fields = self.flow_card_fields(
+            author,
+            manifest,
+            request,
+            &validated.installed(),
+            vec![json!({"label":"Why you're asked","value":reason})],
+            dry_run,
+        );
         let filing = self.begin_filing(
             InstallKind::Flow,
             target.flow_id(),

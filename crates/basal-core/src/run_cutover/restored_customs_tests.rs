@@ -42,7 +42,8 @@ fn restored_customs_pin_only_an_exact_ordinary_install() {
         assert!(
             matches!(
                 conn.execute(
-                    "INSERT INTO restored_customs(flow_id,version,code_hash) VALUES (?1,?2,?3)",
+                    "INSERT INTO restored_customs(flow_id,version,code_hash,origin)
+                     VALUES (?1,?2,?3,'another_computer')",
                     (flow, version, hash.as_slice()),
                 ),
                 Err(Error::SqliteFailure(code, Some(message))) if code.extended_code == ffi::SQLITE_CONSTRAINT_TRIGGER
@@ -52,14 +53,28 @@ fn restored_customs_pin_only_an_exact_ordinary_install() {
         );
     }
 
-    conn.execute_batch(
-        "INSERT INTO restored_customs(flow_id,version,code_hash) VALUES ('ordinary',1,zeroblob(32));",
-    )
-    .unwrap();
+    let insert = "INSERT INTO restored_customs(flow_id,version,code_hash,origin)
+                  VALUES ('ordinary',1,zeroblob(32),?1)";
+    for (sql, args, constraint) in [
+        (
+            "INSERT INTO restored_customs(flow_id,version,code_hash) VALUES ('ordinary',1,zeroblob(32))",
+            None,
+            ffi::SQLITE_CONSTRAINT_NOTNULL,
+        ),
+        (insert, Some("unknown"), ffi::SQLITE_CONSTRAINT_CHECK),
+    ] {
+        assert!(matches!(
+            conn.execute(sql, rusqlite::params_from_iter(args)),
+            Err(Error::SqliteFailure(code, _)) if code.extended_code == constraint
+        ));
+    }
+    conn.execute(insert, ["another_computer"]).unwrap();
     let read = || {
-        conn.query_row("SELECT * FROM restored_customs", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
+        conn.query_row(
+            "SELECT flow_id,version,code_hash,install_id,revision FROM restored_customs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
         .unwrap()
     };
     assert_eq!(
@@ -115,6 +130,7 @@ fn restored_customs_layout_requires_columns_and_guards_on_the_table() {
     for damage in [
         "DROP TABLE restored_customs; CREATE VIEW restored_customs AS SELECT 1;",
         "ALTER TABLE restored_customs RENAME COLUMN revision TO unrelated;",
+        "ALTER TABLE restored_customs DROP COLUMN origin;",
         "DROP TRIGGER restored_customs_ordinary_pin;",
         "DROP TRIGGER restored_customs_immutable_pin;
          CREATE TRIGGER restored_customs_immutable_pin BEFORE UPDATE ON flows BEGIN SELECT 1; END;",

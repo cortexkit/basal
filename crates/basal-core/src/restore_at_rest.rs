@@ -69,6 +69,7 @@ use crate::{CoreError, Result, Store};
 pub use crate::secret_install_wait::restored_resume_tracks_keys;
 pub(crate) use binding::load_binding;
 pub use binding::{PlacementIdentity, released_receipt, staged_placement_identity};
+pub use customs::RestoredCustomOrigin;
 pub use customs::resume::{RestoredResumeTarget, ValidatedRestoredResume};
 pub use finish::{FinishDecision, FinishOutcome, finish};
 pub use home_wait::refresh::{HomeWaitPosition, HomeWaitRefresh};

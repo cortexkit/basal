@@ -402,8 +402,8 @@ fn a_restored_custom_wait_stops_access_retained_for_work() {
     let (_, sent) = running.sql("UPDATE flows SET approved_version=NULL WHERE flow_id='own'");
     assert_eq!(ended(&sent), 0);
     let (passes, sent) = running.sql(
-        "INSERT INTO restored_customs(flow_id,version,code_hash)
-         SELECT flow_id,version,code_hash FROM installs WHERE flow_id='own' AND version=1",
+        "INSERT INTO restored_customs(flow_id,version,code_hash,origin)
+         SELECT flow_id,version,code_hash,'another_computer' FROM installs WHERE flow_id='own' AND version=1",
     );
     assert_eq!((passes, ended(&sent)), (1, 1));
     let (passes, sent) = running.sql("UPDATE restored_customs SET revision=1 WHERE flow_id='own'");

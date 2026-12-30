@@ -285,7 +285,9 @@ fn restored_resume_ignores_rollback_answers_during_unknown_delivery() {
             "operator"
         )
         .unwrap_err(),
-        InstallError::RestoredApprovalRequired
+        InstallError::RestoredApprovalRequired(
+            crate::restore_at_rest::RestoredCustomOrigin::AnotherComputer
+        )
     );
     assert_eq!(wait(&rt), Some((PIN, 1, Some(current.install_id.clone()))));
     let mut broken = sent["binding"].clone();

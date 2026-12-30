@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::{
     InstallRequest, Runtime, cards,
     install::{self, ApprovalProof, ApprovalProvenance, InstallError},
-    restore_at_rest::customs,
+    restore_at_rest::{RestoredCustomOrigin, customs},
 };
 
 const FLOW: &str = "paused";
@@ -120,12 +120,12 @@ fn restored_pin_is_the_floor_for_new_and_already_validated_versions() {
     for version in [1, PIN] {
         assert_eq!(
             rt.install(&request(version)).unwrap_err(),
-            InstallError::RestoredApprovalRequired
+            InstallError::RestoredApprovalRequired(RestoredCustomOrigin::AnotherComputer)
         );
         assert_eq!(
             rt.install_filing(InstallKind::Flow, FLOW, version)
                 .unwrap_err(),
-            InstallError::RestoredApprovalRequired
+            InstallError::RestoredApprovalRequired(RestoredCustomOrigin::AnotherComputer)
         );
     }
     let stale = InstallError::StaleVersion {

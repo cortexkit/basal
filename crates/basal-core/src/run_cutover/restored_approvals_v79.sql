@@ -15,6 +15,7 @@ CREATE TABLE restored_customs (
     install_id TEXT CHECK (length(install_id) BETWEEN 1 AND 64
         AND install_id NOT GLOB '*[^A-Za-z0-9_-]*'),
     revision INTEGER NOT NULL DEFAULT 0 CHECK (typeof(revision) = 'integer' AND revision >= 0),
+    origin TEXT NOT NULL CHECK (origin IN ('own_computer', 'another_computer')),
     FOREIGN KEY (flow_id, version) REFERENCES installs(flow_id, version) ON DELETE CASCADE
 ) WITHOUT ROWID;
 

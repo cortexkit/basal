@@ -16,6 +16,7 @@ use crate::{
     Clock, Config, NoHooks, Result, Runtime, Store,
     admission::Admission,
     install::{self, Actor, ApprovalProof, ApprovalProvenance, EnableChange, InstallError},
+    restore_at_rest::RestoredCustomOrigin,
     restore_at_rest::interrupted::tests::dump,
 };
 use serde_json::json;
@@ -170,6 +171,57 @@ fn no_review_pins_the_approved_version_even_when_already_paused_or_archived() {
 }
 
 #[test]
+fn a_second_restore_updates_wait_origin_only_for_replacement() {
+    for (prior_origin, this_computer, expected) in [
+        ("own_computer", false, "another_computer"),
+        ("own_computer", true, "own_computer"),
+        ("another_computer", true, "another_computer"),
+    ] {
+        let mut f = Fixture::new("restore-customs-wait-origin");
+        f.store().write(paused).unwrap();
+        prepare(f.store(), DONOR).unwrap();
+        drop(f.take_reopened());
+
+        let origin = |conn: &Connection| {
+            conn.query_row(
+                "SELECT origin FROM restored_customs WHERE flow_id='paused'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+        };
+        let held = open_at(&f, DONOR);
+        finish(&held, DONOR.run_id, FinishDecision::NoReview).unwrap();
+        assert_eq!(
+            held.read(|conn| Ok(origin(conn)?)).unwrap(),
+            "another_computer"
+        );
+        drop(held);
+
+        f.reopen(LATER.read_at_ms);
+        f.store()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE restored_customs SET origin=?1 WHERE flow_id='paused'",
+                    [prior_origin],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let later = Inputs {
+            this_computer,
+            ..LATER
+        };
+        let summary = prepare(f.store(), later).unwrap();
+        assert_eq!(summary.replacement_checks_pending, !this_computer);
+        assert!(summary.held_flow_ids.is_empty());
+        drop(f.take_reopened());
+        let held_again = open_at(&f, later);
+        finish(&held_again, later.run_id, FinishDecision::NoReview).unwrap();
+        assert_eq!(held_again.read(|conn| Ok(origin(conn)?)).unwrap(), expected);
+    }
+}
+
+#[test]
 fn a_second_restore_keeps_the_wait_but_retires_its_open_attempt() {
     let mut f = Fixture::new("restore-customs-second-release");
     f.store().write(paused).unwrap();
@@ -222,7 +274,9 @@ fn a_second_restore_keeps_the_wait_but_retires_its_open_attempt() {
     ] {
         assert_eq!(
             rt.enable_flow_as("paused", &actor),
-            Err(InstallError::RestoredApprovalRequired)
+            Err(InstallError::RestoredApprovalRequired(
+                RestoredCustomOrigin::AnotherComputer
+            ))
         );
     }
     rt.store()
@@ -242,7 +296,9 @@ fn a_second_restore_keeps_the_wait_but_retires_its_open_attempt() {
                     DONOR.read_at_ms,
                     &Config::default().schedule
                 ),
-                Err(InstallError::RestoredApprovalRequired)
+                Err(InstallError::RestoredApprovalRequired(
+                    RestoredCustomOrigin::AnotherComputer
+                ))
             );
             Ok(())
         })
