@@ -5,7 +5,7 @@ use rusqlite::types::Value;
 
 use super::super::{
     ApplyInputs, ApplyOutcome, RemovalDisposition, RemovalRecord, RemovalScope, RemovalSource,
-    ReplacementUse, UndoEffects, apply, capture, denial,
+    ReplacementUse, Requests, UndoEffects, apply, capture, denial,
 };
 use super::{
     Clock, Fixture, INPUTS, Inputs, Store, Vault, approved, json, open, params, prepare, release,
@@ -60,6 +60,7 @@ fn used() -> UndoEffects {
         UNDONE,
         ReplacementUse::Used,
         vec![removal, copied],
+        Requests::empty(UNDONE).unwrap(),
     )
     .unwrap()
 }

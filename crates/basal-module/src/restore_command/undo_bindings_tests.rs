@@ -10,7 +10,7 @@ use super::*;
 use crate::restore_command::test_support::{
     PRIVATE_NOTE, RUN_ID, private_tempdir, seed_store, snapshot,
 };
-use crate::restore_command::undo_handoff::IntentDigest;
+use crate::restore_command::undo_handoff::{IntentDigest, tests::empty_requests};
 
 const ID: &str = "0123456789abcdef";
 const NEW_ID: &str = "fedcba9876543210";
@@ -30,7 +30,8 @@ fn captured() -> CapturedUndoEffects {
         "restored_at_ms": 10,
         "undone_at_ms": 20,
         "replacement_use": "used",
-        "removals": []
+        "removals": [],
+        "requests": empty_requests(20),
     }))
     .unwrap();
     CapturedUndoEffects {

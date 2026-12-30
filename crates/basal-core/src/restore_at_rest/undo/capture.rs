@@ -1,6 +1,9 @@
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-use super::{CapturedUndoEffects, ReplacementUse, UndoEffects, timing, tracking, use_mark};
+use super::{
+    CapturedUndoEffects, ReplacementUse, Requests, UndoEffects, timing, tracking, use_mark,
+};
+use crate::exchanged_requests;
 use crate::restore_at_rest::{binding::Evidence, load_binding};
 use crate::{CoreError, Result};
 
@@ -53,12 +56,18 @@ pub fn capture(
         Some((run, time)) if run == run_id && time == restored_at_ms => ReplacementUse::Unused,
         _ => ReplacementUse::Used,
     };
+    let requests = exchanged_requests::capture(
+        snapshot,
+        i64::from(crate::schema::program_version()),
+        undone_at_ms,
+    )?;
     let effects = UndoEffects::from_parts(
         run_id.into(),
         restored_at_ms,
         undone_at_ms,
         replacement_use,
         removals,
+        Requests::from_set(requests, undone_at_ms)?,
     )
     .map_err(tracking::permission_evidence)?;
     if let Some(tx) = tx {

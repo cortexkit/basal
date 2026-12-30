@@ -23,6 +23,7 @@ fn effects(removals: Vec<Value>) -> Value {
         "undone_at_ms": 20,
         "replacement_use": "used",
         "removals": removals,
+        "requests": {"expires_at": 2_592_000_020_i64, "flow_call": "", "program_call": "", "program_run": "", "event": ""},
     })
 }
 
@@ -35,10 +36,14 @@ fn undo_effects_never_started_validates_binding_and_clock_range() {
     assert_eq!(value.undone_at_ms(), 9);
     assert_eq!(value.replacement_use(), ReplacementUse::Unused);
     assert!(value.removals().is_empty());
+    assert_eq!(
+        serde_json::to_value(&value).unwrap()["requests"],
+        json!({"expires_at": 2_592_000_009_i64, "flow_call": "", "program_call": "", "program_run": "", "event": ""})
+    );
     assert_eq!(captured.digest, value.digest());
     assert_eq!(
         crate::ids::hex(&captured.digest),
-        "a06eab8f6b6e9a27d09e6197721a76cad25458b567b493a7ae9d425e31b12713"
+        "71a01bf772fa1b55380beeb102ee8e9976b0806487357464be1486cc4ce674a2"
     );
     assert!(UndoEffects::never_started("", 10, 9).is_err());
     assert!(UndoEffects::never_started("restore", -1, 9).is_err());
@@ -157,7 +162,8 @@ fn undo_effects_all_versions_round_trip_and_nested_denial_never_becomes_a_job() 
         concat!(
             r#"{"version":1,"run_id":"restore","restored_at_ms":10,"undone_at_ms":20,"replacement_use":"used","removals":["#,
             r#"{"source":{"kind":"local_job","seq":1},"flow_id":"example","install_id":"install-one","scope":{"kind":"one_version","version":2},"version":2,"catalog":false,"retirement":true,"disposition":"confirmed"},"#,
-            r#"{"source":{"kind":"transferred","exchange_id":"prior","position":0},"flow_id":"example","install_id":"install-one","scope":{"kind":"all_versions"},"version":2,"catalog":false,"retirement":true,"disposition":"denial_only"}]}"#,
+            r#"{"source":{"kind":"transferred","exchange_id":"prior","position":0},"flow_id":"example","install_id":"install-one","scope":{"kind":"all_versions"},"version":2,"catalog":false,"retirement":true,"disposition":"denial_only"}],"#,
+            r#""requests":{"expires_at":2592000020,"flow_call":"","program_call":"","program_run":"","event":""}}"#,
         )
     );
     let round_trip: UndoEffects = serde_json::from_slice(&encoded).unwrap();
@@ -214,12 +220,13 @@ fn undo_effects_refuses_duplicate_identities_but_allows_independent_jobs() {
 fn undo_effects_rejects_non_object_and_unknown_or_repeated_fields() {
     let mut unknown_version = effects(vec![]);
     unknown_version["version"] = json!(2);
+    let requests = effects(vec![])["requests"].clone();
     let mut extra = record();
     extra["request"] = json!({});
     for value in [
         unknown_version,
         effects(vec![extra]),
-        json!([1, "restore", 10, 20, "unused", []]),
+        json!([1, "restore", 10, 20, "unused", [], requests]),
         effects(vec![
             json!([{"kind":"local_job","seq":1}, "example", "install-one",
             {"kind":"one_version","version":2}, 2, false, true, "confirmed"]),
@@ -231,6 +238,35 @@ fn undo_effects_rejects_non_object_and_unknown_or_repeated_fields() {
         );
     }
     assert!(serde_json::from_str::<UndoEffects>(
-        r#"{"version": 1, "version": 1, "run_id": "restore", "restored_at_ms": 10, "undone_at_ms": 20, "replacement_use": "used", "removals": []}"#
+        r#"{"version": 1, "version": 1, "run_id": "restore", "restored_at_ms": 10, "undone_at_ms": 20, "replacement_use": "used", "removals": [], "requests": {"expires_at":2592000020,"flow_call":"","program_call":"","program_run":"","event":""}}"#
     ).is_err());
+}
+
+#[test]
+fn undo_effects_refuses_damaged_request_groups() {
+    let mut valid = effects(vec![]);
+    let lower = "09".repeat(32);
+    let upper = "af".repeat(32);
+    valid["requests"]["flow_call"] = json!(format!("{lower}{upper}"));
+    assert!(serde_json::from_value::<UndoEffects>(valid.clone()).is_ok());
+
+    for (field, invalid) in [
+        ("expires_at", json!(2_592_000_021_i64)),
+        ("flow_call", json!("0")),
+        ("program_call", json!("AF".repeat(32))),
+        ("program_run", json!(format!("{upper}{lower}"))),
+        ("event", json!(format!("{lower}{lower}"))),
+    ] {
+        let mut damaged = valid.clone();
+        damaged["requests"][field] = invalid;
+        assert!(
+            serde_json::from_value::<UndoEffects>(damaged).is_err(),
+            "accepted damaged {field}"
+        );
+    }
+    let mut positional = valid.clone();
+    positional["requests"] = json!([2_592_000_020_i64, "", "", "", ""]);
+    assert!(serde_json::from_value::<UndoEffects>(positional).is_err());
+    valid.as_object_mut().unwrap().remove("requests");
+    assert!(serde_json::from_value::<UndoEffects>(valid).is_err());
 }

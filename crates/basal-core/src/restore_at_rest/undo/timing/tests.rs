@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json};
 
-use super::super::{ApplyInputs, ApplyOutcome, ReplacementUse, UndoEffects, capture};
+use super::super::{ApplyInputs, ApplyOutcome, ReplacementUse, Requests, UndoEffects, capture};
 use super::apply_in_tx;
 use crate::restore_at_rest::{Inputs, interrupted::tests::Fixture, prepare};
 use crate::runtime_authorization_regressions::TestRuntime;
@@ -56,7 +56,15 @@ fn approve_version(rt: &Runtime, flow: &str, version: u32, schedule: Value) {
 }
 
 fn used(run: &str, restored: i64, undone: i64) -> UndoEffects {
-    UndoEffects::from_parts(run.into(), restored, undone, ReplacementUse::Used, vec![]).unwrap()
+    UndoEffects::from_parts(
+        run.into(),
+        restored,
+        undone,
+        ReplacementUse::Used,
+        vec![],
+        Requests::empty(undone).unwrap(),
+    )
+    .unwrap()
 }
 
 fn apply(rt: &Runtime, exchange: &str, effects: &UndoEffects) {

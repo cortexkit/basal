@@ -9,7 +9,7 @@ use basal_proto::util::hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub(crate) const HANDOFF_RECORD_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const HANDOFF_RECORD_LIMIT: usize = 256 * 1024 * 1024;
 const VERSION: u8 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

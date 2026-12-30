@@ -180,23 +180,17 @@ fn publication_enforces_inclusive_limit_before_creating_a_name() {
     let data = root.path().join("data");
     seed(&data);
     let lock = RestoreLock::acquire(&data).unwrap();
-    let len = |count| {
-        capture_store(&lock, count, 0)
-            .into_handoff_record(binding(&lock, intent()), window(), Original::Absent {})
-            .unwrap()
-            .encode()
-            .unwrap()
-            .as_bytes()
-            .len()
-    };
-    let base = len(0);
-    // Each synthetic removal has the same width, with commas between records.
-    let row_with_comma = len(1) - base + 1;
-    let budget = HANDOFF_RECORD_LIMIT - base + 1;
-    let (count, extra) = (budget / row_with_comma, budget % row_with_comma);
+    let base = capture_store(&lock, 1, 0)
+        .into_handoff_record(binding(&lock, intent()), window(), Original::Absent {})
+        .unwrap()
+        .encode()
+        .unwrap()
+        .as_bytes()
+        .len();
+    let extra = HANDOFF_RECORD_LIMIT - base;
 
     let before = snapshot(root.path());
-    let over = capture_store(&lock, count, extra + 1);
+    let over = capture_store(&lock, 1, extra + 1);
     assert_eq!(
         refused(publish(over, &mut unobserved)),
         ErrorKind::InvalidData
@@ -204,14 +198,14 @@ fn publication_enforces_inclusive_limit_before_creating_a_name() {
     assert_eq!(before, snapshot(root.path()));
     assert!(!lock.handoff_present().unwrap());
 
-    publish(capture_store(&lock, count, extra), &mut unobserved).unwrap();
+    publish(capture_store(&lock, 1, extra), &mut unobserved).unwrap();
     let path = lock.pending_path().unwrap();
     assert_eq!(
         fs::metadata(&path).unwrap().len(),
         HANDOFF_RECORD_LIMIT as u64
     );
     let reopened = reopen_pending(&lock, RUN_ID, intent()).unwrap();
-    assert_eq!(reopened.record().effects().removals().len(), count);
+    assert_eq!(reopened.record().effects().removals().len(), 1);
     drop(reopened);
     fs::OpenOptions::new()
         .append(true)

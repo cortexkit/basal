@@ -179,6 +179,57 @@ fn empty_header_survives_full_history_retention_and_donor_jobs_are_ignored() {
 }
 
 #[test]
+fn undo_requests_capture_unused_replacement_and_use_the_undo_cutoff() {
+    use crate::exchanged_requests::{Identity, insert};
+
+    let f = staged();
+    let accepted = Identity::FlowCall {
+        carrier: "test:carrier",
+        call_key: "from-backup",
+    };
+    let unexpired = Identity::FlowCall {
+        carrier: "test:carrier",
+        call_key: "first-exchange",
+    };
+    let expired = Identity::FlowCall {
+        carrier: "test:carrier",
+        call_key: "expired-since-place",
+    };
+    let carried_event = Identity::Event {
+        trigger_key: "7:example\0event:already-carried",
+    };
+    f.store().write(|tx| {
+        tx.execute(
+            "INSERT INTO flow_tool_calls(carrier,call_key,agent) VALUES('test:carrier','from-backup','fixture')",
+            [],
+        )?;
+        insert(tx, unexpired.kind(), unexpired.digest(), NOW + 1)?;
+        insert(tx, expired.kind(), expired.digest(), NOW)?;
+        insert(tx, carried_event.kind(), carried_event.digest(), NOW + 1)?;
+        tx.execute(
+            "INSERT INTO trigger_inbox(flow_id,trigger_id,attempt,run_id,admitted_at)
+             VALUES('example','event:history',0,'fixture-run',?1)",
+            [NOW],
+        )?;
+        Ok(())
+    }).unwrap();
+
+    let captured = read(&f).unwrap();
+    assert_eq!(captured.effects.replacement_use(), ReplacementUse::Unused);
+    let mut expected = [accepted.digest(), unexpired.digest()];
+    expected.sort_unstable();
+    let expected = expected
+        .iter()
+        .map(|digest| crate::ids::hex(digest))
+        .collect::<String>();
+    assert_eq!(
+        serde_json::to_value(&captured.effects).unwrap()["requests"],
+        json!({"expires_at": NOW + 2_592_000_000_i64, "flow_call": expected,
+            "program_call": "", "program_run": "", "event": crate::ids::hex(&carried_event.digest())})
+    );
+}
+
+#[test]
 fn outstanding_job_is_waiting_with_exact_scope() {
     let f = staged();
     let seq = queue(f.store());
