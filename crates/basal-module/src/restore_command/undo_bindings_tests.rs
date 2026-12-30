@@ -4,10 +4,12 @@ use basal_core::restore_at_rest::undo::UndoEffects;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::super::tests::{seed_store, seed_wal_with};
+use super::super::tests::seed_wal_with;
 use super::super::{SHM_FILE, WAL_FILE};
 use super::*;
-use crate::restore_command::test_support::{PRIVATE_NOTE, RUN_ID, private_tempdir, snapshot};
+use crate::restore_command::test_support::{
+    PRIVATE_NOTE, RUN_ID, private_tempdir, seed_store, snapshot,
+};
 use crate::restore_command::undo_handoff::IntentDigest;
 
 const ID: &str = "0123456789abcdef";

@@ -354,6 +354,15 @@ pub(super) fn snapshot(root: &Path) -> Tree {
     tree
 }
 
+pub(super) fn seed_store(data: &Path) -> PathBuf {
+    fs::create_dir(data).unwrap();
+    let path = data.join(STORE_FILE);
+    let (main, lease) = converted_store_pair(|_| {});
+    fs::write(&path, main).unwrap();
+    fs::write(data.join(LEASE_FILE), lease).unwrap();
+    path
+}
+
 pub(super) fn converted_store_pair(seed: impl FnOnce(&Store)) -> (Vec<u8>, Vec<u8>) {
     let temporary = tempfile::tempdir().unwrap();
     let path = temporary.path().join(STORE_FILE);

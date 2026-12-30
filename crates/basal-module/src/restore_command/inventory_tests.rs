@@ -9,7 +9,8 @@ use serde_json::json;
 use super::*;
 use crate::restore_command::run::check_step;
 use crate::restore_command::test_support::{
-    RUN_ID, RunFixture, run_call, seed_pending_revocation, set_layout, sign_plan, snapshot,
+    RUN_ID, RunFixture, run_call, seed_pending_revocation, seed_store, set_layout, sign_plan,
+    snapshot,
 };
 
 #[path = "inventory/install_settings_tests.rs"]
@@ -26,13 +27,6 @@ async fn lock(run: &RunFixture) -> LockedStep {
 
 fn scratch(run: &RunFixture) -> tempfile::TempDir {
     tempfile::tempdir_in(run.root.path()).unwrap()
-}
-
-pub(super) fn seed_store(data: &Path) -> PathBuf {
-    fs::create_dir(data).unwrap();
-    let path = data.join(STORE_FILE);
-    drop(Store::open(&path, Durability::default()).unwrap());
-    path
 }
 
 fn flow(conn: &Connection, id: &str, owner: Option<&str>) {
@@ -342,6 +336,36 @@ async fn phases_and_absent_empty_or_incomplete_data() {
     );
     fs::write(run.data.join("private-remnant"), b"not an empty directory").unwrap();
     assert_unreadable(locked.local_inventory(NOW, scratch.path()));
+}
+
+#[tokio::test]
+async fn placement_refuses_a_store_that_cannot_record_undo() {
+    let run = RunFixture::new(Phase::Place);
+    fs::create_dir(&run.data).unwrap();
+    let path = run.data.join(STORE_FILE);
+    // Opening the database creates the tables for settings and inventory,
+    // but a crash before runtime startup leaves the run conversion unfinished.
+    drop(Store::open(&path, Durability::default()).unwrap());
+    let locked = lock(&run).await;
+    let before = snapshot(&run.data);
+    assert_unreadable(locked.check_local_loss(NOW, scratch(&run).path()));
+    assert_eq!(snapshot(&run.data), before);
+}
+
+#[tokio::test]
+async fn placement_checks_the_run_tables_and_phase_in_the_committed_wal() {
+    for sql in [
+        "UPDATE meta SET value='finish' WHERE key='migration_phase'",
+        "DROP TABLE run_history",
+        "DROP TABLE live_runs",
+    ] {
+        let run = RunFixture::new(Phase::Place);
+        seed_wal_with(&run.data, |writer| writer.execute_batch(sql).unwrap());
+        let locked = lock(&run).await;
+        let before = snapshot(&run.data);
+        assert_unreadable(locked.check_local_loss(NOW, scratch(&run).path()));
+        assert_eq!(snapshot(&run.data), before);
+    }
 }
 
 #[tokio::test]

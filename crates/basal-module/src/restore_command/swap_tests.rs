@@ -43,9 +43,7 @@ fn fixture() -> HandoffFixture {
 }
 
 fn seed_local(run: &RunFixture) {
-    fs::create_dir(&run.data).unwrap();
-    let path = run.data.join(STORE_FILE);
-    drop(Store::open(&path, Durability::default()).unwrap());
+    let path = crate::restore_command::test_support::seed_store(&run.data);
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute(
         "INSERT INTO flows(flow_id, owner, state, created_at) VALUES (?1, 'local:owner', 'enabled', 1)",

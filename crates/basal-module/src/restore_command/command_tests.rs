@@ -2,7 +2,6 @@ use std::cell::Cell;
 use std::fs;
 use std::io::ErrorKind;
 
-use basal_core::{Durability, Store};
 use cortexkit_restore::run::Phase;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -11,8 +10,8 @@ use super::*;
 use crate::restore_command::handoff::STORE_FILE;
 use crate::restore_command::run::check_step;
 use crate::restore_command::test_support::{
-    HandoffFixture, RUN_ID, RunFixture, converted_store_pair, seed_pending_revocation, sign_plan,
-    snapshot,
+    HandoffFixture, RUN_ID, RunFixture, converted_store_pair, seed_pending_revocation, seed_store,
+    sign_plan, snapshot,
 };
 use crate::restore_lock::RestoreLock;
 
@@ -176,8 +175,7 @@ async fn consume_sidecar_exception_does_not_admit_here_check_or_place() {
     for phase in [Phase::Here, Phase::Check, Phase::Place] {
         let fixture = HandoffFixture::with_files(phase, false, None, &main, &lease);
         let run = &fixture.run;
-        fs::create_dir(&run.data).unwrap();
-        drop(Store::open(run.data.join(STORE_FILE), Durability::default()).unwrap());
+        seed_store(&run.data);
         fs::write(run.data.join("store.db-wal"), b"").unwrap();
         fs::write(run.data.join("store.db-shm"), b"orphaned index").unwrap();
         if phase == Phase::Place {
@@ -249,9 +247,7 @@ fn an_error_probing_undo_names_refuses_under_the_lock() {
 
 fn seed_wal(data: &Path) {
     let producer = data.with_file_name("producer");
-    fs::create_dir(&producer).unwrap();
-    let path = producer.join(STORE_FILE);
-    drop(Store::open(&path, Durability::default()).unwrap());
+    let path = seed_store(&producer);
     let writer = Connection::open(path).unwrap();
     writer.pragma_update(None, "journal_mode", "WAL").unwrap();
     writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
@@ -294,9 +290,7 @@ async fn here_returns_opaque_inventory_and_cleans_the_wal_scratch() {
 #[tokio::test]
 async fn here_during_plan_refuses_pending_revocation_without_inventory() {
     let run = RunFixture::new(Phase::Here);
-    fs::create_dir(&run.data).unwrap();
-    let path = run.data.join(STORE_FILE);
-    drop(Store::open(&path, Durability::default()).unwrap());
+    let path = seed_store(&run.data);
     seed_pending_revocation(&Connection::open(path).unwrap());
     let locked = lock(&run).await;
     let before = snapshot(run.root.path());
@@ -351,9 +345,7 @@ async fn check_reports_verified_bytes_and_local_inventory_without_staging() {
 async fn check_refuses_pending_revocation_or_unreadable_local_queue() {
     let (fixture, _) = check_fixture();
     let run = &fixture.run;
-    fs::create_dir(&run.data).unwrap();
-    let path = run.data.join(STORE_FILE);
-    drop(Store::open(&path, Durability::default()).unwrap());
+    let path = seed_store(&run.data);
     seed_pending_revocation(&Connection::open(&path).unwrap());
 
     for code in [codes::UNDELIVERED, codes::HERE_UNREADABLE] {

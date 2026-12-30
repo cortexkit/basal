@@ -456,6 +456,16 @@ fn inventory_refusal(error: RestoreInventoryError) -> RestoreError {
 
 fn read_rows(conn: &Connection, now_ms: i64) -> Result<Vec<HereNow>, RestoreInventoryError> {
     check_pending_revocations(conn)?;
+    // Undo must be able to block old runs before the service starts. A first
+    // start can stop after schema migration but before creating the run tables.
+    require_meta_table(conn)?;
+    conn.query_row(
+        "SELECT 1 FROM meta WHERE key='migration_phase' AND value=?1
+         AND (SELECT count(*) FROM sqlite_schema WHERE type='table' AND rootpage>0
+              AND name IN ('live_runs','run_history'))=2",
+        [basal_core::run_cutover::Phase::Done.as_str()],
+        |_| Ok(()),
+    )?;
     let inventory = read_restore_loss_inventory(conn, now_ms)?;
     if inventory.ids.is_empty() {
         return Ok(Vec::new());
