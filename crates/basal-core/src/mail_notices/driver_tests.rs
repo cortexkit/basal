@@ -737,7 +737,7 @@ fn an_obsolete_acceptance_is_read_at_restart_and_unknown_replies_reach_the_cap()
 }
 
 #[test]
-fn incompatible_rows_cannot_resume_a_fence_and_do_not_block_a_healthy_assignment() {
+fn incompatible_rows_cannot_draw_and_do_not_block_a_healthy_assignment() {
     for (state, reason) in [
         (
             RowState::Live {
@@ -784,44 +784,54 @@ fn incompatible_rows_cannot_resume_a_fence_and_do_not_block_a_healthy_assignment
             NOW,
             snapshot(vec![conflict, b.clone(), route("foreign", 1)]),
         );
-        assert_eq!(
-            step.reports,
-            vec![
-                AssignmentReport {
-                    assignment_id: "a".into(),
-                    report: Report::Suspended(reason)
-                },
-                AssignmentReport {
-                    assignment_id: "foreign".into(),
-                    report: Report::Suspended(Suspension::ForeignComputer)
-                },
-            ]
-        );
+        let conflict_report = || AssignmentReport {
+            assignment_id: "a".into(),
+            report: Report::Suspended(reason),
+        };
+        let mut snapshot_reports = vec![];
+        let edit = matches!(original.state, RowState::EditFence { .. });
+        let absence = matches!(original.state, RowState::AbsenceFence { .. });
+        if !edit && !absence {
+            snapshot_reports.push(conflict_report());
+        }
+        snapshot_reports.push(AssignmentReport {
+            assignment_id: "foreign".into(),
+            report: Report::Suspended(Suspension::ForeignComputer),
+        });
+        assert_eq!(step.reports, snapshot_reports);
+        if edit || absence {
+            let withdrawal = run(&mut d, NOW, Call::Withdraw("a", 2, Ok(WithdrawDone)));
+            if edit {
+                assert_eq!(withdrawal.reports, [conflict_report()]);
+            } else {
+                assert!(withdrawal.reports.is_empty());
+                assert_eq!(saved(&store, "a").state, RowState::Absent {});
+            }
+        }
         assert_eq!(
             run(&mut d, NOW, draw("b", 1, nothing())).next_due_ms,
-            Some(NOW + BACKSTOP_MS)
+            Some(if absence { NOW } else { NOW + BACKSTOP_MS })
         );
+        if absence {
+            assert_eq!(run(&mut d, NOW, None).reports, [conflict_report()]);
+        }
         d.hint("a", 2.into());
         run(&mut d, NOW, None);
-        assert_eq!(saved(&store, "a"), original);
+        let mut suspended = original.clone();
+        if absence {
+            suspended.state = RowState::Absent {};
+        }
+        assert_eq!(saved(&store, "a"), suspended);
         assert_eq!(saved(&store, "foreign"), foreign);
         d.snapshot_changed(version(2, 1));
-        let revision = if matches!(original.state, RowState::EditFence { .. }) {
-            3
-        } else {
-            2
-        };
+        let revision = if edit { 3 } else { 2 };
         run(
             &mut d,
             NOW,
             current(vec![route("a", revision), b], version(2, 1)),
         );
-        if !matches!(original.state, RowState::Live { .. }) {
-            run(&mut d, NOW, Call::Withdraw("a", 2, Ok(WithdrawDone)));
-            if matches!(original.state, RowState::AbsenceFence { .. }) {
-                assert_eq!(saved(&store, "a").state, RowState::Absent {});
-                run(&mut d, NOW, None);
-            }
+        if edit {
+            run(&mut d, NOW, None);
         }
         run(&mut d, NOW, draw("a", revision, nothing()));
         assert_eq!(saved(&store, "foreign"), foreign);
