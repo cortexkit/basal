@@ -25,7 +25,9 @@ use serde_json::{Value, json};
 
 use crate::catalog_consumer::{INSTALL_MARKER_KEY, follow_install_markers, recheck_after_startup};
 
+mod mail;
 mod malformed;
+pub use mail::{MailBatch, MailHint, MailSignals, MailWait};
 use malformed::{DecodeError, MalformedNotices};
 
 pub const BATCH: usize = 32;
@@ -263,6 +265,45 @@ impl Reader {
         consent: Option<Arc<dyn Consent>>,
         catalog: Option<Arc<crate::catalog_consumer::Wake>>,
     ) -> Self {
+        Self::start_with_wakes(
+            rt,
+            transport,
+            custody,
+            ReaderWakes {
+                consent,
+                catalog,
+                mail: None,
+            },
+        )
+    }
+
+    /// Also listen for private Mail invalidations on this reader's bus session.
+    /// The caller owns the inbox and decides when to read the authoritative state.
+    pub fn start_with_mail(
+        rt: Runtime,
+        transport: Arc<dyn Transport>,
+        custody: Option<basal_core::codemode::supervisor::Supervisor>,
+        consent: Option<Arc<dyn Consent>>,
+        mail: Arc<MailSignals>,
+    ) -> Self {
+        Self::start_with_wakes(
+            rt,
+            transport,
+            custody,
+            ReaderWakes {
+                consent,
+                catalog: None,
+                mail: Some(mail),
+            },
+        )
+    }
+
+    fn start_with_wakes(
+        rt: Runtime,
+        transport: Arc<dyn Transport>,
+        custody: Option<basal_core::codemode::supervisor::Supervisor>,
+        wakes: ReaderWakes,
+    ) -> Self {
         let health = Arc::new(Mutex::new(Health::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(tokio::sync::Notify::new());
@@ -276,7 +317,7 @@ impl Reader {
                 .enable_all()
                 .build()
                 .expect("event reader runtime");
-            if let Some(wake) = &catalog {
+            if let Some(wake) = &wakes.catalog {
                 runtime.spawn(recheck_after_startup(wake.clone()));
             }
             let mut diagnostics = ReaderDiagnostics::default();
@@ -284,7 +325,7 @@ impl Reader {
                 diagnostics.malformed.clone(),
             ));
             let notices_lost = || {
-                if let Some(consent) = &consent {
+                if let Some(consent) = &wakes.consent {
                     consent.card_notices_lost();
                 }
             };
@@ -298,10 +339,7 @@ impl Reader {
                         reader_loop(
                             rt.clone(),
                             custody.clone(),
-                            ReaderWakes {
-                                consent: consent.clone(),
-                                catalog: catalog.clone(),
-                            },
+                            &wakes,
                             transport.clone(),
                             thread_health.clone(),
                             thread_stop.clone(),
@@ -1284,6 +1322,7 @@ pub async fn commit_fetched_batch_for_test(
 struct ReaderWakes {
     consent: Option<Arc<dyn Consent>>,
     catalog: Option<Arc<crate::catalog_consumer::Wake>>,
+    mail: Option<Arc<MailSignals>>,
 }
 
 impl ReaderWakes {
@@ -1314,7 +1353,7 @@ fn catalog_marker(message: &jetstream::Message) -> bool {
 async fn reader_loop(
     rt: Runtime,
     custody: Option<basal_core::codemode::supervisor::Supervisor>,
-    wakes: ReaderWakes,
+    wakes: &ReaderWakes,
     transport: Arc<dyn Transport>,
     health: Arc<Mutex<Health>>,
     stop: Arc<AtomicBool>,
@@ -1341,6 +1380,13 @@ async fn reader_loop(
                         connection.register(&bucket).await?.watch(INSTALL_MARKER_KEY).await
                     }).await;
                 }
+                std::future::pending().await
+            };
+            let mail_watch = async {
+                if let Some(signals) = &wakes.mail {
+                    mail::follow(signals, &connection, &names).await;
+                }
+                // Stopping the Mail inbox must not end the bus session.
                 std::future::pending().await
             };
             let work = async {
@@ -1400,8 +1446,8 @@ async fn reader_loop(
                 result = outbox_loop(&rt, &connection, &credential.acct, &health) => result,
             }
             };
-            // A disconnect cancels the KV watch as well as event intake and
-            // publishing. The next session attaches using its fresh credential.
+            // A disconnect cancels the watches, event intake, and publishing.
+            // The next session attaches using its fresh credential.
             tokio::select! {
                 biased;
                 _ = until_disconnected(&mut connection_state) => {
@@ -1411,6 +1457,7 @@ async fn reader_loop(
                 },
                 result = work => result.map_err(SessionError::Reader),
                 result = catalog_watch => result,
+                result = mail_watch => result,
             }
         }.await;
         wakes.session_ended(&session, stop.load(Ordering::Acquire));
@@ -1610,6 +1657,7 @@ mod tests {
         let wakes = ReaderWakes {
             consent: Some(consent.clone()),
             catalog: None,
+            mail: None,
         };
         wakes.session_ended(&Ok(()), false);
         wakes.session_ended(&Err("stopping".into()), true);

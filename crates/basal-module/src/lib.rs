@@ -41,6 +41,8 @@ mod flow_causes;
 pub mod harness;
 mod health_summary;
 mod key_lock;
+pub mod mail_inbox;
+pub mod mail_port;
 pub mod manifest;
 pub mod metrics;
 pub mod module;
