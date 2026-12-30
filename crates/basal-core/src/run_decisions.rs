@@ -1033,8 +1033,9 @@ impl RecoveredHosts {
         for id in ids {
             let ended = self.store.write(|tx| {
                 self.close_history_lost(tx, &id, "basal", now)?;
-                // What prefrontal takes isn't known yet at a start, so the
-                // notice has no member that an older one refuses.
+                // At a start it isn't known yet which version of prefrontal
+                // reads this notice. An older one refuses members it doesn't
+                // know, so the notice has none of the newer ones.
                 crate::owner_notice::finish_run_staged(tx, &id, now, false, false, None, None)
             });
             match ended {
