@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use basal_core::restore_at_rest::{self, FinishDecision, HomeWaitRefresh, Inputs};
 use basal_core::test_support::assert_not_in_store_write;
 use basal_core::{Clock, Config, Durability, Store};
-use basal_host::consent::CarriedApproval;
+use basal_host::consent::{CarriedApproval, VaultGrant};
 use basal_host::transport::Transport;
 use basal_host::{Consent, DecisionPath, DecisionSink};
 use base64::Engine as _;
@@ -13,6 +13,7 @@ use base64::Engine as _;
 use super::*;
 
 mod handlers;
+mod own_restore;
 mod vectors;
 
 const FLOW: &str = "saved-report";
@@ -28,6 +29,7 @@ struct Provider {
     offline: AtomicBool,
     untracked: AtomicBool,
     locked: AtomicBool,
+    grant: bool,
     catalog_reads: AtomicUsize,
     sends: Mutex<Vec<Value>>,
     prepared: Mutex<Vec<Value>>,
@@ -60,6 +62,10 @@ impl Consent for Provider {
         true
     }
 
+    fn supports_flow_install_grants(&self, _: &str) -> bool {
+        self.grant
+    }
+
     fn answers_read(&self, _: &DecisionPath) -> bool {
         self.read.load(Ordering::SeqCst)
     }
@@ -88,15 +94,31 @@ impl Consent for Provider {
             statement["v"] = json!("ck-secret-flow-statement/v1");
             statement.as_object_mut().unwrap().remove("credential");
         }
+        let carried = if self.grant {
+            CarriedApproval::Grant {
+                grant: VaultGrant {
+                    record_b64url: URL_SAFE_NO_PAD.encode(
+                        json!({"kind":"fleet-grant/v1","id":record_for(flow["install_id"].as_str().unwrap())})
+                            .to_string(),
+                    ),
+                    payload_b64url: URL_SAFE_NO_PAD.encode("unused fixture payload"),
+                },
+            }
+        } else {
+            CarriedApproval::Statement {
+                statement_b64url: URL_SAFE_NO_PAD.encode(statement.to_string()),
+            }
+        };
         Ok(PreparedStatement {
             request_id: "saved-key-request".into(),
-            carried: CarriedApproval::Statement {
-                statement_b64url: URL_SAFE_NO_PAD.encode(statement.to_string()),
-            },
+            carried,
             expires_at_ms: KEY_DEADLINE,
-            requires_entry_card: !untracked,
+            requires_entry_card: !untracked && !self.grant,
             requires_fleet_statement_card: false,
-            fleet_key: None,
+            fleet_key: self.grant.then(|| basal_host::flow_install_keys::Key {
+                kind: basal_host::flow_install_keys::Kind::Grant,
+                name: "saved-key".into(),
+            }),
         })
     }
 
@@ -118,6 +140,10 @@ impl Consent for Provider {
             .pop_front()
             .expect("unexpected Approvals filing")
     }
+}
+
+fn record_for(install_id: &str) -> String {
+    format!("grant-record-for-{install_id}")
 }
 
 struct ConfirmHome;
