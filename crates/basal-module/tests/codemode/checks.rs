@@ -12,10 +12,21 @@ pub(super) enum Checker {
     Mask,
     /// Reads the texts of an ability's results, and not their data.
     AbilityTexts,
+    /// Omits one tool and leaves an admitted operation subject to approval.
+    Approval,
 }
 
 impl Checker {
     pub(super) fn join(&self, reply: &mut Value) {
+        if matches!(self, Self::Approval) {
+            reply["step_hooks"] = json!({"plan_id":"plan","user_grants":[],"items":[{
+                "provider":"approver","params":{},"subscriptions":[{"hook":"pre_tool",
+                    "phase":"approve","tools":["ability_use"],"ops":[],
+                    "on_unavailable":"refuse","budget_ms":10_000}]}]});
+            reply["omitted_tools"] = json!([{"tool":"bash_watch","module":"aft",
+                "code":"step_hook_approval","message":"bash_watch was left out for approval."}]);
+            return;
+        }
         if matches!(self, Self::AbilityTexts) {
             reply["step_hooks"] = json!({"plan_id":"plan","user_grants":[],"items":[{
                 "provider":"reader","params":{},"subscriptions":[{"hook":"post_tool",
@@ -41,6 +52,7 @@ impl Checker {
     }
 
     pub(super) fn answer(&self, module: &str, call: &Value) -> Result<Value, WireError> {
+        assert!(!matches!(self, Self::Approval), "the approver was asked");
         if matches!(self, Self::AbilityTexts) {
             assert_eq!((module, &call["tool"]), ("reader", &json!("ability_use")));
             assert_eq!(call.get("structured"), None);

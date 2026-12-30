@@ -139,7 +139,7 @@ impl Tool {
 
 /// A tool core put in the run's catalog that basal dropped because its
 /// provider does not serve it in codemode or its catalog entry could not be used.
-/// The program still sees the name; calling it rejects with
+/// The program can still call the exact name; the call rejects with
 /// `tool_unavailable`, naming the provider and the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unavailable {
