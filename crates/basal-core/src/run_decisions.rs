@@ -1004,44 +1004,168 @@ impl TerminalWrite for CancelWrite {
     }
 }
 
+/// `error_kind` of a run that ended because its log was lost.
+pub(crate) const HISTORY_LOST: &str = "history_lost";
+const LOST_DETAIL: &str = "An update was undone or a backup was restored while this run was under way. It isn't known how far it got, so it ended and nothing was sent again.";
+
 impl RecoveredHosts {
     /// The log is unavailable, so this close exports admission and saved host
     /// snapshots only. Zero counters mean unavailable, not measured zero usage.
     pub fn cancel_history_lost(&self, id: &str, actor: &str, now: i64) -> Result<()> {
-        self.store.write(|tx| {
-            if !sql::history_lost(tx, id)? { return Err(CoreError::Invalid("run-level reconcile requires history_lost".into())); }
-            let live = sql::live(tx, id)?.ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
-            let history = sql::RunHistory { run_id: id.into(), flow_id: live.flow_id.clone(), flow_version: live.flow_version,
-                trigger_id: live.trigger_id.clone(), trigger_kind: live.trigger_kind, trigger: live.trigger,
-                admitted_at: live.admitted_at, admit_seq: live.admit_seq, first_claim_at: None, ended_at: now,
-                state: RunState::Cancelled, error_kind: Some("history_lost".into()),
-                error_detail: Some("Run log lost during restore; call detail and unfolded accounting are unavailable. Flow windows may under-count once.".into()),
-                result: None, result_size: 0, call_counts: json!({"history":"lost","detail":"unavailable","accounting":"unavailable"}),
-                writes_sent: 0, tokens_charged: 0, cost_microusd: 0, broken: 0, activation_count: 0,
-                script_started: false, phase: "history_lost".into(), deadline_exempt: false, history_lost: true, commit_seq: sql::next_commit_seq(tx)? };
-            sql::finish_live(tx, &history)?;
-            let snapshots = {
-                let mut stmt = tx.prepare("SELECT position,snapshot FROM broca_calls WHERE run_id=?1 ORDER BY position")?;
-                stmt.query_map([id], |r| Ok((crate::store::read_unsigned::<u64>(r, 0)?, r.get::<_, String>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            for (position, snapshot) in snapshots {
-                let detail: Value = serde_json::from_str(&snapshot).map_err(|e| CoreError::Corrupt(format!("Broca snapshot: {e}")))?;
-                let handle = detail.get("handle").and_then(Value::as_str).map(str::to_owned);
-                let receipt = if detail["acknowledged"] == true {
-                    if let Some(value) = detail.pointer("/outcome/value").and_then(Value::as_str) {
-                        let text = basal_proto::JsonText::new(value).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-                        let settlement = if detail.pointer("/outcome/rejected") == Some(&Value::Bool(true)) { basal_proto::Settlement::Rejected } else { basal_proto::Settlement::Fulfilled };
-                        Some(Receipt::Value(crate::ids::payload_hash(settlement, &text)))
-                    } else if detail["unknown"].is_string() { Some(Receipt::Unknown) } else { None }
-                } else { None };
-                sql::insert_obligation(tx, &sql::Obligation { run_id: id.into(), position, handle,
-                    state: if receipt.is_some() { sql::ObligationState::Settled } else if detail["unknown"].is_string() { sql::ObligationState::Unknown } else { sql::ObligationState::Open },
-                    audit_at: now, detail, receipt, settled_at: receipt.map(|_| now) })?;
+        self.store
+            .write(|tx| self.close_history_lost(tx, id, actor, now))
+    }
+
+    /// Ends every run whose log was lost, before this start admits anything. Such
+    /// a run can't go on, and while it is live, no other run of its flow starts.
+    /// Nothing it may have sent is sent again. The owner is told if the run came
+    /// only once, because no later run makes up for it.
+    pub(crate) fn end_lost_runs(&self) -> Result<()> {
+        let ids = self.store.read(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT run_id FROM live_runs WHERE history_lost=1 ORDER BY admit_seq,run_id",
+                )?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let now = self.clock.now_ms();
+        for id in ids {
+            let ended = self.store.write(|tx| {
+                self.close_history_lost(tx, &id, "basal", now)?;
+                // What prefrontal takes isn't known yet at a start, so the
+                // notice has no member that an older one refuses.
+                crate::owner_notice::finish_run_staged(tx, &id, now, false, false, None, None)
+            });
+            match ended {
+                Ok(()) => tracing::warn!(
+                    run_id = id,
+                    "a run ended because its log was lost when an update was undone or a backup was restored"
+                ),
+                // One damaged row holds up its own flow, not every automation.
+                Err(CoreError::Corrupt(error)) => {
+                    tracing::error!(
+                        run_id = id,
+                        error,
+                        "a run whose log was lost could not be ended"
+                    );
+                }
+                Err(error) => return Err(error),
             }
-            tx.execute("INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('trigger',?1,?2,?3)", params![crate::admission::trigger_key(&live.flow_id, &live.trigger_id), id, now])?;
-            sql::advance_log_hwm(tx, self.watermark.synced_lsn())?;
-            crate::reconcile::audit(tx, actor, "reconcile.history_lost.cancel", Some(id), None, "call detail unavailable; accounting not folded")
-        })
+        }
+        Ok(())
+    }
+
+    fn close_history_lost(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        actor: &str,
+        now: i64,
+    ) -> Result<()> {
+        if !sql::history_lost(tx, id)? {
+            return Err(CoreError::Invalid(
+                "run-level reconcile requires history_lost".into(),
+            ));
+        }
+        let live = sql::live(tx, id)?.ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
+        let history = sql::RunHistory {
+            run_id: id.into(),
+            flow_id: live.flow_id.clone(),
+            flow_version: live.flow_version,
+            trigger_id: live.trigger_id.clone(),
+            trigger_kind: live.trigger_kind,
+            trigger: live.trigger,
+            admitted_at: live.admitted_at,
+            admit_seq: live.admit_seq,
+            first_claim_at: None,
+            ended_at: now,
+            state: RunState::Cancelled,
+            error_kind: Some(HISTORY_LOST.into()),
+            error_detail: Some(LOST_DETAIL.into()),
+            result: None,
+            result_size: 0,
+            call_counts: json!({"history":"lost","detail":"unavailable","accounting":"unavailable"}),
+            writes_sent: 0,
+            tokens_charged: 0,
+            cost_microusd: 0,
+            broken: 0,
+            activation_count: 0,
+            script_started: false,
+            phase: "history_lost".into(),
+            deadline_exempt: false,
+            history_lost: true,
+            commit_seq: sql::next_commit_seq(tx)?,
+        };
+        sql::finish_live(tx, &history)?;
+        let snapshots = {
+            let mut stmt = tx.prepare(
+                "SELECT position,snapshot FROM broca_calls WHERE run_id=?1 ORDER BY position",
+            )?;
+            stmt.query_map([id], |r| {
+                Ok((
+                    crate::store::read_unsigned::<u64>(r, 0)?,
+                    r.get::<_, String>(1)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (position, snapshot) in snapshots {
+            let detail: Value = serde_json::from_str(&snapshot)
+                .map_err(|e| CoreError::Corrupt(format!("Broca snapshot: {e}")))?;
+            let handle = detail
+                .get("handle")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let receipt = if detail["acknowledged"] == true {
+                if let Some(value) = detail.pointer("/outcome/value").and_then(Value::as_str) {
+                    let text = basal_proto::JsonText::new(value)
+                        .map_err(|e| CoreError::Corrupt(e.to_string()))?;
+                    let settlement =
+                        if detail.pointer("/outcome/rejected") == Some(&Value::Bool(true)) {
+                            basal_proto::Settlement::Rejected
+                        } else {
+                            basal_proto::Settlement::Fulfilled
+                        };
+                    Some(Receipt::Value(crate::ids::payload_hash(settlement, &text)))
+                } else if detail["unknown"].is_string() {
+                    Some(Receipt::Unknown)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            sql::insert_obligation(
+                tx,
+                &sql::Obligation {
+                    run_id: id.into(),
+                    position,
+                    handle,
+                    state: if receipt.is_some() {
+                        sql::ObligationState::Settled
+                    } else if detail["unknown"].is_string() {
+                        sql::ObligationState::Unknown
+                    } else {
+                        sql::ObligationState::Open
+                    },
+                    audit_at: now,
+                    detail,
+                    receipt,
+                    settled_at: receipt.map(|_| now),
+                },
+            )?;
+        }
+        tx.execute("INSERT OR IGNORE INTO tombstones(kind,key,run_id,pruned_at) VALUES('trigger',?1,?2,?3)", params![crate::admission::trigger_key(&live.flow_id, &live.trigger_id), id, now])?;
+        sql::advance_log_hwm(tx, self.watermark.synced_lsn())?;
+        crate::reconcile::audit(
+            tx,
+            actor,
+            "reconcile.history_lost.cancel",
+            Some(id),
+            None,
+            "call detail unavailable; accounting not folded",
+        )
     }
 }
 

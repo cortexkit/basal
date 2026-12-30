@@ -42,7 +42,7 @@ fn log_config(root: &std::path::Path, store: &Store, hooks: Arc<dyn Hooks>) -> r
 fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
     let f = Fixture::new(false);
     let mut ids = Vec::new();
-    for flow in ["cancel-lost", "retrigger-lost"] {
+    for flow in ["repeating", "one-time"] {
         f.install(flow, 1, json!({"ops":[{"module":"test","op":"write"}]}));
         let id = f.admit(flow, flow);
         f.host.accept.store(true, Ordering::SeqCst);
@@ -69,6 +69,13 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
         for id in &ids {
             tx.execute("INSERT INTO broca_calls VALUES(?1,?1,0,?2)", rusqlite::params![id, json!({"params":"{}","handle":format!("handle:{id}"),"acknowledged":false}).to_string()])?;
         }
+        // Only a template instance can start at one time. The notice reads that
+        // from the run's saved manifest, so say it there.
+        tx.execute(
+            "UPDATE run_snapshots SET manifest=json_set(manifest,'$.trigger.schedule',json('{\"at\":\"2030-01-01T00:00:00Z\"}'))
+             WHERE snapshot_id=(SELECT snapshot_id FROM live_runs WHERE run_id=?1)",
+            [&ids[1]],
+        )?;
         Ok(())
     }).unwrap();
     let Fixture {
@@ -181,32 +188,34 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
     .unwrap();
     rt.recover().unwrap();
     assert!(rt.startable().unwrap().is_empty());
-    for id in &ids {
-        let run = rt.run(id).unwrap();
-        assert_eq!(
-            run.error_kind.as_deref(),
-            Some("history_lost"),
-            "{case:?}: diagnostic projection"
-        );
-        assert!(store.read(|c| sql::history_lost(c, id)).unwrap());
-    }
     assert_eq!(
         host.sent.lock().unwrap().len(),
         2,
         "restore must never automatically resend an unkeyed write"
     );
     assert!(
-        rt.reconcile_history_lost(&ids[0], false, "operator")
-            .unwrap()
-            .is_none()
+        rt.reconcile_history_lost(&ids[0], true, "operator")
+            .is_err(),
+        "the start has already ended the run"
     );
-    let replacement = rt
-        .reconcile_history_lost(&ids[1], true, "operator")
+    let notices: Vec<_> = rt
+        .outbox()
         .unwrap()
-        .unwrap();
-    let replacement_id = replacement.run_id().unwrap();
-    assert_ne!(replacement_id, ids[1]);
-    assert!(hosts.registry().get(replacement_id).is_some());
+        .into_iter()
+        .filter(|row| row.kind == "flow.owner_notice")
+        .map(|row| serde_json::from_str::<Value>(&row.body).unwrap())
+        .collect();
+    assert_eq!(notices.len(), 1, "only what came once is lost: {notices:?}");
+    assert_eq!(notices[0]["flow_id"], "one-time");
+    assert_eq!(notices[0]["error_kind"], "history_lost");
+    // The lost run no longer holds up its flow.
+    let Admission::Admitted { run_id: next } = rt
+        .admit_trigger("repeating", "next", JsonText::null())
+        .unwrap()
+    else {
+        panic!("the next run of the flow must start")
+    };
+    assert!(!ids.contains(&next));
     let registered = i64::try_from(hosts.registry().snapshot().len()).unwrap();
     store
         .read(|c| {
@@ -215,7 +224,7 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
                 let history = sql::history(c, id)?.unwrap();
                 assert!(history.history_lost);
                 assert_eq!(history.state, RunState::Cancelled);
-                assert!(history.error_detail.unwrap().contains("under-count"));
+                assert_eq!(history.error_kind.as_deref(), Some("history_lost"));
                 let obligation = sql::obligation(c, id, 0)?.unwrap();
                 assert_eq!(
                     obligation.handle.as_deref(),
@@ -236,12 +245,12 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
     assert_eq!(
         host.sent.lock().unwrap().len(),
         2,
-        "retrigger only admits a replacement; it does not resend the old call"
+        "the next run does not resend the old call"
     );
 }
 
 #[test]
-fn each_restore_cause_holds_lost_slots_until_cancel_or_retrigger() {
+fn runs_that_lost_their_log_end_at_the_start_for_each_restore_cause() {
     for case in [
         RestoreCase::Absent,
         RestoreCase::Foreign,

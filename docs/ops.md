@@ -2173,7 +2173,7 @@ Runtime maintenance reclaims eligible sealed run-log segments on its first pass 
 unsupported. Exclude it from OS-level backups and the ENGRAM backup catalog.
 Back up the SQLite store using its supported backup procedure instead. A SQLite
 restore can leave the log missing, foreign, older or newer than the store. Basal
-then reinitializes the log once and marks previously live runs `history_lost`.
+then reinitializes the log once and ends the runs that were live (see below).
 It sees that the log is newer by a file the store doesn't know, or by a run whose
 number the store has yet to give out.
 It also sends every approval and decision card that is open in the restored store
@@ -2207,26 +2207,23 @@ second write, which can also overwrite a change made in between. Before you star
 basal on a restored store, consider what each automation has done since the
 backup.
 
-### Resolving history_lost
+### Runs that lost their log
 
-A `history_lost` run is non-terminal and continues to hold its flow's slot. It
-appears in `diagnostics.findings`; it is not automatically resent. Inspect the
-run, the restore event and downstream effects before choosing a resolution.
-The operator operation is:
+After `ck upgrade --undo` or a restore, the store can name a run whose log is
+gone. Nobody can tell how far such a run got, so it can't go on, and while it
+was live no other run of its flow could start. Every start therefore ends these
+runs before it admits anything: `cancelled` with `error_kind: "history_lost"`.
+Nothing is sent again. The next trigger starts a new run as usual.
 
-```json
-{"op":"flow.reconcile","run_id":"<full run id>","resolution":"cancel"}
-```
+If the run came only once, for example a reminder, no later run makes up for it.
+Its owner then gets a `failing` notice with that `error_kind`. The history row
+has no call detail, and accounting that was only in the log can under-count once.
+Calls to Broca that were saved in the store stay as obligations, so a late answer
+isn't lost.
 
-Use `resolution: "retrigger"` instead only when a new execution is wanted.
-`cancel` records a cancelled history row with unavailable call detail, preserves
-late Broca completions as obligations and releases the slot. `retrigger` first
-cancels, then admits a new run under the normal gate with a fresh run ID and
-idempotency keys. Neither choice reconstructs lost call detail or automatically
-resends an unknown unkeyed write. Reconcile any such external effect manually
-before retriggering. Accounting lost with the log can under-count once; the
-history row records that limitation. This operation applies only to
-`history_lost`, not ordinary unknown-write decision cards.
+If a damaged row keeps a run from being ended, the start goes on, logs an error
+and `diagnostics.findings` reports `history_lost`. `flow.reconcile` with the run
+id and `resolution: "cancel"` or `"retrigger"` tries again.
 
 ### Cutover hold point
 

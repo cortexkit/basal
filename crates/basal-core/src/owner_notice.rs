@@ -229,15 +229,18 @@ fn to_tell(
     // A run that ended because something it needs wasn't ready doesn't count
     // against the flow: the next run finds it ready. If there is no next run,
     // the owner has lost it all the same. The same holds for a run that still
-    // waited for its start when its instance reached its end. An instance that
+    // waited for its start when its instance reached its end, and for one whose
+    // log was lost. An instance that
     // somebody ended is marked as removed.
     let lost = match state {
         "failed" => matches!(kind, Some("readiness_rejection" | "deadline")),
-        "cancelled" => {
-            kind == Some("removed")
-                && crate::templates::expired(tx, flow, now)?
-                && !crate::packages::removed(tx, flow)?
-        }
+        "cancelled" => match kind {
+            Some(crate::run_decisions::HISTORY_LOST) => !crate::packages::removed(tx, flow)?,
+            Some("removed") => {
+                crate::templates::expired(tx, flow, now)? && !crate::packages::removed(tx, flow)?
+            }
+            _ => false,
+        },
         _ => false,
     };
     if !(one_time && lost) {
