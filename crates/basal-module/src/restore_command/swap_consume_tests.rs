@@ -6,10 +6,9 @@ use basal_core::store::RestoreHold;
 use rusqlite::ffi;
 
 use crate::restore_command::inventory::undo_bindings::capture_outgoing;
-use crate::restore_command::swap::undo_consume::consume_ready;
 use crate::restore_command::swap::undo_consume::undo_stage::Stage;
 use crate::restore_command::swap::undo_impl::HandoffBinding;
-use crate::restore_command::undo_handoff::tests::capture as removal_fixture;
+use crate::restore_command::undo_handoff::tests::capture_at;
 
 use super::*;
 
@@ -28,13 +27,16 @@ const RETIREMENT_EDGES: [(Operation, Edge); 6] = [
     (Operation::RemoveRetired, Edge::After),
 ];
 
-async fn completed(run: &RunFixture, present: bool, at_place: AtPlace) -> HandoffBinding {
+fn removal_fixture() -> CapturedUndoEffects {
+    capture_at(1, 0, RESTORED, UNDONE_AT)
+}
+
+async fn completed(run: &RunFixture, present: bool) -> HandoffBinding {
     PlacementOrigin::Installed.cut(run, present).await;
     let PrivateUndoOutcome::Ready(binding) = attempt(
         run,
-        at_place,
         UNDONE_AT,
-        |_| Ok(removal_fixture(1, 0)),
+        |_| Ok(removal_fixture()),
         &mut disk::unobserved,
     )
     .await
@@ -68,7 +70,7 @@ fn assert_consume_refused(run: &RunFixture, expected: Option<&HandoffBinding>) {
 #[tokio::test]
 async fn consume_refuses_any_pending_name_beside_correct_ready() {
     let run = matrix_run(true);
-    let expected = completed(&run, true, AtPlace::Unspecified).await;
+    let expected = completed(&run, true).await;
     let (pending, ready) = siblings(&run);
     let ready_bytes = fs::read(&ready).unwrap();
     disk::create_record(&pending)
@@ -115,13 +117,13 @@ async fn consume_refuses_any_pending_name_beside_correct_ready() {
 #[tokio::test]
 async fn consume_requires_both_expected_values_even_for_the_same_original() {
     let run = matrix_run(true);
-    let first = completed(&run, true, AtPlace::Unspecified).await;
+    let first = completed(&run, true).await;
     let (_, ready) = siblings(&run);
     let first_bytes = fs::read(&ready).unwrap();
     fs::rename(&ready, run.root.path().join("first-ready")).unwrap();
     fs::rename(&run.undo, run.root.path().join("first-undo")).unwrap();
     private_dir(run.undo.clone());
-    let second = completed(&run, true, AtPlace::Unspecified).await;
+    let second = completed(&run, true).await;
     let second_bytes = fs::read(&ready).unwrap();
     let first_record = HandoffRecord::read(first_bytes.as_slice()).unwrap().0;
     let second_record = HandoffRecord::read(second_bytes.as_slice()).unwrap().0;
@@ -148,13 +150,10 @@ async fn consume_requires_both_expected_values_even_for_the_same_original() {
 async fn consume_fresh_original_applies_to_a_new_store() {
     for empty in [false, true] {
         let run = matrix_run(false);
-        let at_place = if empty {
+        if empty {
             fs::create_dir(&run.data).unwrap();
-            AtPlace::ProvenEmpty
-        } else {
-            AtPlace::Unspecified
-        };
-        let expected = completed(&run, empty, at_place).await;
+        }
+        let expected = completed(&run, empty).await;
         assert_eq!(run.data.exists(), empty);
         assert!(!run.data.join(STORE_FILE).exists());
         let (_, ready) = siblings(&run);
@@ -193,7 +192,7 @@ async fn consume_fresh_original_applies_to_a_new_store() {
 #[tokio::test]
 async fn consume_refuses_substituted_main_before_open() {
     let run = matrix_run(true);
-    let expected = completed(&run, true, AtPlace::Unspecified).await;
+    let expected = completed(&run, true).await;
     let main = run.data.join(STORE_FILE);
     let held = run.root.path().join("withheld-main");
     fs::rename(&main, &held).unwrap();
@@ -209,7 +208,7 @@ fn edit_store(path: &Path, sql: &str) {
 #[tokio::test]
 async fn consume_refuses_invalid_inspection_hold_and_changed_store_ids() {
     let run = matrix_run(true);
-    let expected = completed(&run, true, AtPlace::Unspecified).await;
+    let expected = completed(&run, true).await;
     let (_, ready) = siblings(&run);
     let ready_bytes = fs::read(&ready).unwrap();
     let path = run.data.join(STORE_FILE);
@@ -313,10 +312,10 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
     let original_id = store.store_id().to_owned();
     drop(store);
 
-    let expected = completed(&run, true, AtPlace::Unspecified).await;
+    let expected = completed(&run, true).await;
     let (_, ready) = siblings(&run);
     let ready_bytes = fs::read(&ready).unwrap();
-    let original_effects = removal_fixture(1, 0);
+    let original_effects = removal_fixture();
     let inputs = ApplyInputs {
         exchange_id: expected.exchange_id.as_str(),
         run_id: RUN_ID,
@@ -400,18 +399,21 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
                 }
             },
         );
-        let inspection_edges = [
+        let mut inspection_edges = vec![
             (Operation::OpenInspection, Edge::Before),
             (Operation::OpenInspection, Edge::After),
-            (Operation::CloseInspection, Edge::Before),
-            (Operation::CloseInspection, Edge::After),
+            (Operation::ApplyUndoEffects, Edge::Before),
         ];
+        if attempt != 0 {
+            inspection_edges.push((Operation::ApplyUndoEffects, Edge::After));
+        }
+        inspection_edges.push((Operation::CloseInspection, Edge::Before));
+        if attempt != 1 {
+            inspection_edges.push((Operation::CloseInspection, Edge::After));
+        }
         assert!(closed.load(Ordering::SeqCst));
         if attempt < 2 {
-            assert_eq!(
-                observed,
-                inspection_edges[..inspection_edges.len() - attempt]
-            );
+            assert_eq!(observed, inspection_edges);
             assert_eq!(fs::read(&ready).unwrap(), ready_bytes);
             let error = result.err().unwrap();
             assert_eq!(error.kind(), ErrorKind::Interrupted);
@@ -475,7 +477,7 @@ async fn consume_accepts_only_the_bound_empty_wal_with_nonempty_shm() {
     let mut run = matrix_run(false);
     seed_local(&run);
     allow_local_loss(&mut run);
-    let expected = completed(&run, true, AtPlace::Unspecified).await;
+    let expected = completed(&run, true).await;
     let (_, ready) = siblings(&run);
     let main = run.data.join(STORE_FILE);
     let source = run.root.path().join("sidecar-source.db");
@@ -502,15 +504,7 @@ async fn consume_accepts_only_the_bound_empty_wal_with_nonempty_shm() {
     assert!(
         capture_outgoing(&lock, &run.undo, |_| panic!("capture must refuse the pair")).is_err()
     );
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Destination,
-            true,
-            AtPlace::Unspecified
-        )
-        .is_err()
-    );
+    assert!(bind_original(&lock, OriginalLocation::Destination, AtPlace::Database).is_err());
     let lock = consume_ready(
         lock,
         Some(&expected),
@@ -536,7 +530,6 @@ async fn consume_sidecar_exception_does_not_allow_pending_publication() {
     let shm = run.data.join(SHM);
     let error = attempt(
         &run,
-        AtPlace::Unspecified,
         UNDONE_AT,
         |_| {
             fs::write(&wal, b"").unwrap();

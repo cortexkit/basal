@@ -255,10 +255,6 @@ impl HandoffRecord {
         &self.fields.original
     }
 
-    pub(crate) fn check_original(&self, expected: &Original) -> io::Result<()> {
-        require(self.original() == expected)
-    }
-
     pub(crate) fn check_outgoing(&self, expected: &OutgoingFingerprint) -> io::Result<()> {
         require(&self.fields.outgoing == expected)
     }
@@ -405,5 +401,6 @@ mod hex_digest {
     }
 }
 
+#[cfg(test)]
 #[path = "undo_handoff_tests.rs"]
 pub(super) mod tests;

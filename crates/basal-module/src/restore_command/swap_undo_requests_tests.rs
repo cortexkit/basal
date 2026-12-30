@@ -6,19 +6,31 @@ use basal_core::restore_at_rest::undo::{
 };
 use basal_host::{CallClass, CallRequest, CompletionSink, Dispatched, Host, TransportError};
 use basal_proto::CallKind;
+use cortexkit_restore::answer::Answer;
 
-use super::super::undo_tests::{hold_undo, run_undo, undo_reply};
+use super::super::undo_tests::{hold_undo, undo_reply};
 use super::*;
-use crate::restore_command::inventory::undo_bindings::AtPlace;
-use crate::restore_command::swap::undo_consume::consume_ready;
-use crate::restore_command::swap::undo_impl::{
-    HandoffBinding, HandoffCapture, PrivateUndoOutcome, ReplacementStart, undo_private,
-};
+use crate::restore_command::swap::tests::consume_ready;
+use crate::restore_command::swap::undo_impl::{HandoffBinding, PrivateUndoOutcome, undo_private};
 use crate::restore_command::swap::undo_pending::reopen_ready;
-use crate::restore_command::undo_handoff::{CaptureWindow, Original};
+use crate::restore_command::undo_handoff::Original;
+
+#[path = "swap_command_undo_tests.rs"]
+mod command_tests;
 
 const UNDONE: i64 = NOW + 100;
 const FIRST_REPLY: &str = r#"{"Ok":{"original_answer":true}}"#;
+
+async fn command_undo(run: &RunFixture, now: i64, observer: &mut impl disk::Observe) -> Answer {
+    let (call, reply) = undo_reply(run);
+    crate::restore_command::command::undo_with(
+        &call,
+        &async |call| check_step(call, reply.clone()),
+        || Ok(now),
+        observer,
+    )
+    .await
+}
 
 async fn place(run: &RunFixture, time: i64) {
     let held = lock(run).await;
@@ -34,30 +46,13 @@ async fn take_back(
     capture: impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>,
     observer: &mut impl disk::Observe,
 ) -> Result<PrivateUndoOutcome, RestoreError> {
-    take_back_at(run, AtPlace::Unspecified, undone_at_ms, capture, observer).await
-}
-
-async fn take_back_at(
-    run: &RunFixture,
-    at_place: AtPlace,
-    undone_at_ms: i64,
-    capture: impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>,
-    observer: &mut impl disk::Observe,
-) -> Result<PrivateUndoOutcome, RestoreError> {
     let (call, reply) = undo_reply(run);
     let held = hold_undo(&call, &reply).await;
     undo_private(
         &held,
         &call,
-        ReplacementStart::Started,
-        HandoffCapture {
-            at_place,
-            window: CaptureWindow {
-                restored_at_ms: NOW,
-                undone_at_ms,
-            },
-            capture,
-        },
+        || Ok(undone_at_ms),
+        |conn, _| capture(conn),
         &async |call| check_step(call, reply.clone()),
         observer,
     )
@@ -335,16 +330,17 @@ impl Host for ScriptedVault {
 }
 
 #[tokio::test]
-async fn undo_request_replays_and_vault_on_a_fresh_original() {
-    for empty in [false, true] {
+async fn undo_command_carries_requests_events_and_vault_removals_to_every_original() {
+    for original in [AtPlace::Absent, AtPlace::Empty, AtPlace::Database] {
         let fixture = backup(true, |_| {});
         let run = &fixture.run;
-        let original = if empty {
-            fs::create_dir(&run.data).unwrap();
-            AtPlace::ProvenEmpty
-        } else {
-            AtPlace::Unspecified
-        };
+        match original {
+            AtPlace::Absent => {}
+            AtPlace::Empty => fs::create_dir(&run.data).unwrap(),
+            AtPlace::Database => {
+                seed_store(&run.data);
+            }
+        }
         place(run, NOW).await;
         let module = start_placed(run);
         let old_store_id = module.rt.store().store_id().to_owned();
@@ -352,54 +348,18 @@ async fn undo_request_replays_and_vault_on_a_fresh_original() {
             .flow_tool(&context(), &flow_request("accepted"))
             .unwrap();
         seed_programs_in_replacement(&module);
-        let trigger_key = basal_core::admission::trigger_key("example-flow", "event:from-exchange");
-        let event = Identity::Event {
-            trigger_key: &trigger_key,
-        };
-        module
+        approve_event_flow(&module);
+        let event = native_notice("undo-native-event");
+        let admitted = module
             .rt
-            .store()
-            .write(|tx| {
-                insert(tx, event.kind(), event.digest(), UNDONE + 1)?;
-                Ok(())
-            })
+            .admit_events(std::slice::from_ref(&event))
             .unwrap();
+        assert_eq!((admitted.admitted, admitted.duplicate), (1, 0));
         queue_permission_removal(&module);
         drop(module);
 
-        let binding = ready(
-            take_back_at(run, original, UNDONE, capture, &mut disk::unobserved)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(run.data.exists(), empty);
-        assert_eq!(
-            Module::prepare(
-                &module_config(run, UNDONE),
-                None,
-                Arc::new(basal_core::NoHooks)
-            )
-            .err()
-            .unwrap(),
-            "an unfinished Undo must complete before Automations can start",
-        );
-        drop(
-            consume(
-                run,
-                &binding,
-                |store, effects, inputs| {
-                    assert_eq!(effects.replacement_use(), ReplacementUse::Used);
-                    assert_eq!(effects.removals().len(), 1);
-                    assert_eq!(
-                        effects.removals()[0].disposition,
-                        undo::RemovalDisposition::Waiting
-                    );
-                    undo::apply(store, inputs, effects).map_err(io::Error::other)
-                },
-                &mut disk::unobserved,
-            )
-            .unwrap(),
-        );
+        let answer = command_undo(run, UNDONE, &mut disk::unobserved).await;
+        assert_eq!(answer.code, "undone");
 
         let vault = Arc::new(ScriptedVault(Mutex::new(Some(json!({
             "flow_install_id":"test-install-id"
@@ -433,13 +393,23 @@ async fn undo_request_replays_and_vault_on_a_fresh_original() {
                 .flow_tool(&context(), &flow_request("new-call"))
                 .is_ok()
         );
-        store
-            .read(|conn| {
-                // This identifier was carried into the replacement by an earlier exchange.
-                assert_eq!(expiry(conn, event), carried_expiry(UNDONE).unwrap());
-                Ok(())
-            })
+        // A fresh returned store has no subscriptions. Re-create the same
+        // subscription so redelivery reaches admission rather than just no match.
+        // Give the fixture its original approval time so the notice also passes
+        // the first-approval time check.
+        module.rt.config().clock.set(NOW);
+        approve_event_flow(&module);
+        module.rt.config().clock.set(UNDONE);
+        let before = run_count(store);
+        let duplicate = module
+            .rt
+            .admit_events(std::slice::from_ref(&event))
             .unwrap();
+        assert_eq!(
+            (duplicate.matched, duplicate.admitted, duplicate.duplicate),
+            (1, 0, 1)
+        );
+        assert_eq!(run_count(store), before);
         module.rt.drain_secret_revocations().unwrap();
         assert!(vault.0.lock().unwrap().is_none());
         drop(module);
@@ -464,8 +434,49 @@ async fn undo_request_replays_and_vault_on_a_fresh_original() {
     }
 }
 
+fn run_count(store: &Store) -> i64 {
+    store
+        .read(|conn| Ok(conn.query_row("SELECT count(*) FROM run_identities", [], |r| r.get(0))?))
+        .unwrap()
+}
+
+fn native_notice(key: &str) -> basal_core::events::Notice {
+    basal_core::events::Notice {
+        published_at_ms: NOW + 1,
+        subject: "ck.account.event.plexus.pull_request_review.v1".into(),
+        event_key: key.into(),
+        digest: "b".repeat(64),
+        headers: Default::default(),
+    }
+}
+
+fn approve_event_flow(module: &Module) {
+    let installed = module
+        .rt
+        .install(&basal_core::InstallRequest {
+            script: "return 1;".into(),
+            manifest:
+                json!({"id":"undo-event-flow","version":1,"purpose":"Test Undo event admission",
+            "explanation":"Admits an event so a later copy can refuse its redelivery.",
+            "trigger":{"events":[{"module":"plexus","name":"pull_request_review","version":1}]}})
+                .to_string(),
+            author: "operator".into(),
+            loop_override: false,
+        })
+        .unwrap();
+    module
+        .rt
+        .approve(
+            "undo-event-flow",
+            1,
+            &installed.code_hash,
+            "fixture-approval",
+        )
+        .unwrap();
+}
+
 #[tokio::test]
-async fn undo_request_rows_keep_their_expiries_before_the_replacement_first_starts() {
+async fn unused_replacement_carries_live_requests_without_reviving_old_expiries() {
     let first = backup(true, |store| {
         store
             .write(|tx| {
@@ -485,12 +496,17 @@ async fn undo_request_rows_keep_their_expiries_before_the_replacement_first_star
         .unwrap();
     }
     drop(conn);
-    let previous = read_ids(&path);
-    let bytes = snapshot(&run.data);
     place(run, NOW).await;
-    assert_eq!(run_undo(run).await.unwrap(), UndoOutcome::Undone);
-    assert_eq!(snapshot(&run.data), bytes);
-    assert_eq!(read_ids(&path), previous);
+    assert_eq!(
+        command_undo(run, UNDONE, &mut disk::unobserved).await.code,
+        "undone"
+    );
+    let conn = Connection::open(path).unwrap();
+    assert_eq!(expiry(&conn, flow("already-expired")), NOW - 1);
+    assert_eq!(
+        expiry(&conn, flow("still-due")),
+        carried_expiry(UNDONE).unwrap()
+    );
 }
 
 fn queue_permission_removal(module: &Module) {

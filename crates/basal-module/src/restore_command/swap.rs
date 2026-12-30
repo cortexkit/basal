@@ -14,25 +14,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::handoff::{LEASE_FILE, STORE_FILE};
-use super::inventory::file_location;
-use super::run::{CheckedStep, LockedStep, current_step, is_link_or_reparse};
+use super::inventory::{AtPlace, file_location};
+use super::run::{CheckedStep, LockedStep, is_link_or_reparse};
 use super::stage::{
     StagedRestore, check_disjoint, check_empty_scratch, check_staged_pair, hash_file,
 };
 use super::{RestoreError, RestoreErrorKind};
 
 #[path = "swap_disk.rs"]
-mod disk;
-#[cfg(test)]
+pub(super) mod disk;
 #[path = "undo_consume.rs"]
 mod undo_consume;
 #[path = "swap_undo.rs"]
 mod undo_impl;
-#[cfg(test)]
 #[path = "undo_pending.rs"]
 mod undo_pending;
 
-pub use undo_impl::{UndoOutcome, undo};
+pub(super) use undo_impl::{UndoOutcome, undo_observed};
 
 const INTENT: &str = "intent.json";
 const INSTALLED: &str = "installed";
@@ -80,16 +78,7 @@ pub fn reserve_stage(locked: &LockedStep, call: &Call) -> Result<PathBuf, Restor
 /// Places a staged pair from [`reserve_stage`] and returns its recorded counts.
 /// The caller supplies an empty private scratch for the local inventory. It must
 /// not discard the staged folder on error: the intent may already be visible.
-pub async fn place(
-    locked: &LockedStep,
-    call: &Call,
-    staged: &StagedRestore,
-    inventory_scratch: &Path,
-) -> Result<Counts, RestoreError> {
-    place_with(locked, call, staged, inventory_scratch, &current_step).await
-}
-
-async fn place_with(
+pub(super) async fn place_with(
     locked: &LockedStep,
     call: &Call,
     staged: &StagedRestore,
@@ -123,23 +112,12 @@ async fn place_observed(
         return Err(stage_failed());
     }
     disk::check_private_directory(&paths.stage).map_err(before_disk)?;
-    let original_present = disk::directory_present(paths.data).map_err(before_disk)?;
-    let intent = Intent {
-        version: RECORD_VERSION,
-        run: run_identity(step),
-        plan_sha256: step.plan_sha256().into(),
-        confirmed_at_ms: step.confirmed_at_ms().ok_or_else(run_unknown)?,
-        this_computer: step.this_computer(),
-        destination: path_identity(paths.data),
-        undo: path_identity(paths.undo),
-        handoff: path_identity(paths.handoff),
-        document_sha256: step.document_sha256().ok_or_else(run_unknown)?.into(),
-        original_present,
-        store_sha256: staged.store_sha256().into(),
-        writer_lease_sha256: staged.writer_lease_sha256().into(),
-        counts: staged.counts().clone(),
-    };
-    intent.check_pair(&paths.stage).map_err(before_disk)?;
+    check_pair(
+        &paths.stage,
+        staged.store_sha256(),
+        staged.writer_lease_sha256(),
+    )
+    .map_err(before_disk)?;
 
     check_empty_scratch(inventory_scratch).map_err(|_| here_unreadable())?;
     disk::check_private_directory(inventory_scratch).map_err(|_| here_unreadable())?;
@@ -150,7 +128,6 @@ async fn place_observed(
     .map_err(|_| here_unreadable())?;
     // Staging synced the pair and its folder, not the folder's own entry.
     disk::sync_parent(&paths.stage, observer).map_err(before_disk)?;
-    let bytes = record_bytes(&intent).map_err(before_disk)?;
     locked
         .recheck_with(call, read)
         .await
@@ -160,12 +137,30 @@ async fn place_observed(
         .ok()
         .and_then(|duration| i64::try_from(duration.as_millis()).ok())
         .ok_or_else(here_unreadable)?;
-    let (here, local) =
-        locked.read_place_snapshot(now, staged.summary().restored_at_ms, inventory_scratch)?;
+    let restored_at_ms = staged.summary().restored_at_ms;
+    let (original, here, local) =
+        locked.read_place_snapshot(now, restored_at_ms, inventory_scratch)?;
     if &local != staged.local() {
         return Err(RestoreError::requests_changed());
     }
     step.check_loss(&here)?;
+    let intent = Intent {
+        version: RECORD_VERSION,
+        run: run_identity(step),
+        plan_sha256: step.plan_sha256().into(),
+        confirmed_at_ms: step.confirmed_at_ms().ok_or_else(run_unknown)?,
+        this_computer: step.this_computer(),
+        destination: path_identity(paths.data),
+        undo: path_identity(paths.undo),
+        handoff: path_identity(paths.handoff),
+        document_sha256: step.document_sha256().ok_or_else(run_unknown)?.into(),
+        original,
+        restored_at_ms,
+        store_sha256: staged.store_sha256().into(),
+        writer_lease_sha256: staged.writer_lease_sha256().into(),
+        counts: staged.counts().clone(),
+    };
+    let bytes = record_bytes(&intent).map_err(before_disk)?;
     let temporary =
         write_record_temporary(paths.undo, INTENT, &bytes, observer).map_err(before_disk)?;
     // From the first publication attempt on, even a disk failure can mean
@@ -179,10 +174,11 @@ async fn place_observed(
         .recheck_with(call, read)
         .await
         .map_err(|_| swap_unknown())?;
-    if disk::directory_present(paths.data).map_err(|_| swap_failed())? != intent.original_present {
+    if disk::directory_present(paths.data).map_err(|_| swap_failed())? != intent.original.present()
+    {
         return Err(swap_unknown());
     }
-    if intent.original_present {
+    if intent.original.present() {
         disk::move_directory(paths.data, &paths.undo.join(ORIGINAL), observer)
             .map_err(|_| swap_failed())?;
     }
@@ -289,7 +285,8 @@ struct Intent {
     undo: String,
     handoff: String,
     document_sha256: String,
-    original_present: bool,
+    original: AtPlace,
+    restored_at_ms: i64,
     store_sha256: String,
     writer_lease_sha256: String,
     counts: Counts,
@@ -297,14 +294,18 @@ struct Intent {
 
 impl Intent {
     fn check_pair(&self, folder: &Path) -> io::Result<()> {
-        check_staged_pair(folder)?;
-        if hash_file(&folder.join(STORE_FILE))? != self.store_sha256
-            || hash_file(&folder.join(LEASE_FILE))? != self.writer_lease_sha256
-        {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        Ok(())
+        check_pair(folder, &self.store_sha256, &self.writer_lease_sha256)
     }
+}
+
+fn check_pair(folder: &Path, store_sha256: &str, lease_sha256: &str) -> io::Result<()> {
+    check_staged_pair(folder)?;
+    if hash_file(&folder.join(STORE_FILE))? != store_sha256
+        || hash_file(&folder.join(LEASE_FILE))? != lease_sha256
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]

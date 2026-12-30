@@ -218,10 +218,17 @@ fn write_new_pending(
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         };
-        sync_record_temporary(file, &temporary, bytes, observer)?;
-        // On interruption, leave any temporary in place. A later publication
-        // reserves a fresh file; only the exclusive rename can create pending.
-        return disk::publish(&temporary, pending, observer);
+        let result = sync_record_temporary(file, &temporary, bytes, observer)
+            .and_then(|()| disk::publish(&temporary, pending, observer));
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == ErrorKind::StorageFull)
+        {
+            // A full disk is a refusal, not an interruption. Drop the temporary
+            // if it still has that name; never clear a published pending record.
+            let _ = fs::remove_file(&temporary);
+        }
+        return result;
     }
     Err(ErrorKind::AlreadyExists.into())
 }
@@ -238,5 +245,6 @@ fn redact(error: io::Error) -> io::Error {
     error.kind().into()
 }
 
+#[cfg(test)]
 #[path = "undo_pending_tests.rs"]
 mod tests;

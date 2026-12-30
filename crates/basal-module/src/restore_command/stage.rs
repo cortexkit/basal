@@ -102,7 +102,7 @@ pub fn stage_restore(
             .into_iter()
             .flatten(),
     )?;
-    let (_, local) =
+    let (_, _, local) =
         locked.read_place_snapshot(restored_at_ms, restored_at_ms, inventory.path())?;
     drop(inventory);
     prepare_stage(handoff, restored_at_ms, scratch, local, |_| Ok(()))

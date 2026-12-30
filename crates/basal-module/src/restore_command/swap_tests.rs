@@ -15,6 +15,21 @@ use super::super::test_support::{
 use super::*;
 use crate::restore_lock::RestoreLock;
 
+fn consume_ready(
+    lock: RestoreLock,
+    expected: Option<&undo_impl::HandoffBinding>,
+    durability: Durability,
+    apply: impl FnOnce(
+        &Store,
+        &basal_core::restore_at_rest::undo::UndoEffects,
+        basal_core::restore_at_rest::undo::ApplyInputs<'_>,
+    ) -> io::Result<basal_core::restore_at_rest::undo::ApplyOutcome>,
+    observer: &mut impl disk::Observe,
+) -> io::Result<RestoreLock> {
+    undo_consume::consume_ready(&lock, expected, durability, apply, observer)?;
+    Ok(lock)
+}
+
 #[path = "swap_interruption_tests.rs"]
 mod interruption_tests;
 #[path = "swap_requests_tests.rs"]
@@ -58,6 +73,19 @@ fn seed_local(run: &RunFixture) {
     fs::create_dir(run.data.join("private logs")).unwrap();
     fs::write(run.data.join("private logs/run-log"), PRIVATE_NOTE).unwrap();
     fs::write(run.data.join("store.db-shm"), b"").unwrap();
+}
+
+fn assert_returned_local(run: &RunFixture) {
+    let conn = rusqlite::Connection::open(run.data.join(STORE_FILE)).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT flow_id FROM flows", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        PRIVATE_FLOW
+    );
+    assert_eq!(
+        fs::read(run.data.join("private logs/run-log")).unwrap(),
+        PRIVATE_NOTE.as_bytes()
+    );
 }
 
 fn allow_local_loss(run: &mut RunFixture) {
@@ -413,7 +441,8 @@ fn assert_records(run: &RunFixture, staged: &StagedRestore, original_present: bo
             "undo": path_identity(&run.undo),
             "handoff": path_identity(&run.handoff),
             "document_sha256": run.reply["step"]["document_sha256"],
-            "original_present": original_present,
+            "original": if original_present { "database" } else { "absent" },
+            "restored_at_ms": staged.summary().restored_at_ms,
             "store_sha256": staged.store_sha256(),
             "writer_lease_sha256": staged.writer_lease_sha256(),
             "counts": staged.counts(),

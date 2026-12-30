@@ -24,15 +24,15 @@ use undo_stage::{RUN_LOG, Stage};
 /// Apply with the independently supplied exchange binding and keep the lock
 /// through the inspection close and durable retirement of the ready record.
 pub(crate) fn consume_ready(
-    lock: RestoreLock,
+    lock: &RestoreLock,
     expected: Option<&HandoffBinding>,
     durability: Durability,
     apply: impl FnOnce(&Store, &UndoEffects, ApplyInputs<'_>) -> io::Result<ApplyOutcome>,
     observer: &mut impl disk::Observe,
-) -> io::Result<RestoreLock> {
+) -> io::Result<()> {
     (|| {
         let expected = expected.ok_or(ErrorKind::InvalidData)?;
-        let ready = undo_pending::reopen_ready(&lock)?;
+        let ready = undo_pending::reopen_ready(lock)?;
         let record = ready.record();
         if record.exchange_id() != &expected.exchange_id
             || ready.digest() != expected.handoff_digest
@@ -41,16 +41,15 @@ pub(crate) fn consume_ready(
         }
         match record.original() {
             Original::Database { .. } => {
-                consume_database(&lock, record, durability, apply, observer)?
+                consume_database(lock, record, durability, apply, observer)?
             }
             Original::Absent {} | Original::Empty { .. } => {
-                consume_fresh(&lock, record, durability, apply, observer)?;
+                consume_fresh(lock, record, durability, apply, observer)?;
             }
         }
         ready.retire_ready(observer)
     })()
-    .map_err(|error: io::Error| io::Error::from(error.kind()))?;
-    Ok(lock)
+    .map_err(|error: io::Error| io::Error::from(error.kind()))
 }
 
 fn consume_database(
@@ -68,7 +67,9 @@ fn consume_database(
     {
         return Err(ErrorKind::InvalidData.into());
     }
-    let applied = apply(&store, record.effects(), record.apply_inputs());
+    let applied = disk::observe(observer, disk::Operation::ApplyUndoEffects, &path, || {
+        apply(&store, record.effects(), record.apply_inputs())
+    });
     close_store(store, &path, observer)?;
     match applied? {
         ApplyOutcome::Applied | ApplyOutcome::AlreadyApplied => Ok(()),

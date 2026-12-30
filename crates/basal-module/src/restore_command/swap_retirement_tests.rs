@@ -12,14 +12,14 @@ fn write_private(path: &Path, bytes: &[u8]) {
 async fn consume_retirement_refuses_replaced_or_rewritten_ready() {
     for replace in [true, false] {
         let run = matrix_run(true);
-        completed(&run, true, AtPlace::Unspecified).await;
+        completed(&run, true).await;
         let (pending, ready) = siblings(&run);
         let alternate = fs::read(&ready).unwrap();
         fs::remove_file(&ready).unwrap();
         fs::rename(&run.undo, run.root.path().join("prior-undo")).unwrap();
         private_dir(run.undo.clone());
 
-        let expected = completed(&run, true, AtPlace::Unspecified).await;
+        let expected = completed(&run, true).await;
         let ready_bytes = fs::read(&ready).unwrap();
         let current_bytes = if replace { &ready_bytes } else { &alternate };
         assert_ne!(alternate, ready_bytes);
@@ -69,7 +69,7 @@ async fn consume_retirement_refuses_replaced_or_rewritten_ready() {
 #[tokio::test]
 async fn consume_retirement_never_overwrites_or_tidies_an_unknown_name() {
     let run = matrix_run(true);
-    let expected = completed(&run, true, AtPlace::Unspecified).await;
+    let expected = completed(&run, true).await;
     let (pending, ready) = siblings(&run);
     let ready_bytes = fs::read(&ready).unwrap();
     let mut collision = None;
@@ -115,10 +115,10 @@ async fn consume_retirement_cuts_retry_the_exact_receipt() {
             run.data = folder;
             run.reply["step"]["storage"] = storage_at(run.data.join(STORE_FILE));
         }
-        let expected = completed(&run, true, AtPlace::Unspecified).await;
+        let expected = completed(&run, true).await;
         let (pending, ready) = siblings(&run);
         let ready_bytes = fs::read(&ready).unwrap();
-        let effects = removal_fixture(1, 0);
+        let effects = removal_fixture();
         let inputs = ApplyInputs {
             exchange_id: expected.exchange_id.as_str(),
             run_id: RUN_ID,
@@ -217,15 +217,9 @@ async fn consume_retirement_cuts_retry_the_exact_receipt() {
 
         let before = snapshot(run.root.path());
         assert_eq!(
-            attempt(
-                &run,
-                AtPlace::Unspecified,
-                LATER,
-                never_capture,
-                &mut disk::unobserved
-            )
-            .await
-            .unwrap(),
+            attempt(&run, LATER, never_capture, &mut disk::unobserved)
+                .await
+                .unwrap(),
             PrivateUndoOutcome::AlreadyConsumed
         );
         assert_eq!(snapshot(run.root.path()), before);

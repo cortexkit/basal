@@ -80,13 +80,7 @@ fn saved_original_reads_committed_wal_and_keeps_its_identity_after_rename() {
     drop(main);
 
     let before = snapshot(root.path());
-    let bound = bind_original(
-        &lock,
-        OriginalLocation::Saved(&undo),
-        true,
-        AtPlace::Unspecified,
-    )
-    .unwrap();
+    let bound = bind_original(&lock, OriginalLocation::Saved(&undo), AtPlace::Database).unwrap();
     let Original::Database { store_id, .. } = &bound else {
         panic!("original database was not bound");
     };
@@ -144,8 +138,7 @@ fn original_refuses_malformed_missing_nontext_or_duplicate_store_id() {
     let error = refusal(bind_original(
         &lock,
         OriginalLocation::Destination,
-        true,
-        AtPlace::Unspecified,
+        AtPlace::Database,
     ));
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert!(!error.to_string().contains(PRIVATE_NOTE));
@@ -160,69 +153,19 @@ fn absent_and_empty_need_exact_place_evidence_and_empty_identity() {
     let saved = undo.join(ORIGINAL);
     fs::create_dir(&undo).unwrap();
     let lock = RestoreLock::acquire(&data).unwrap();
-    let absent = bind_original(
-        &lock,
-        OriginalLocation::Saved(&undo),
-        false,
-        AtPlace::Unspecified,
-    )
-    .unwrap();
+    let absent = bind_original(&lock, OriginalLocation::Saved(&undo), AtPlace::Absent).unwrap();
     assert!(matches!(absent, Original::Absent {}));
     check_original(&lock, OriginalLocation::Destination, &absent).unwrap();
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Saved(&undo),
-            true,
-            AtPlace::Unspecified
-        )
-        .is_err()
-    );
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Saved(&undo),
-            true,
-            AtPlace::ProvenEmpty
-        )
-        .is_err()
-    );
+    assert!(bind_original(&lock, OriginalLocation::Saved(&undo), AtPlace::Database).is_err());
+    assert!(bind_original(&lock, OriginalLocation::Saved(&undo), AtPlace::Empty).is_err());
 
     fs::create_dir(&saved).unwrap();
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Saved(&undo),
-            false,
-            AtPlace::Unspecified
-        )
-        .is_err()
-    );
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Saved(&undo),
-            false,
-            AtPlace::ProvenEmpty
-        )
-        .is_err()
-    );
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Saved(&undo),
-            true,
-            AtPlace::Unspecified
-        )
-        .is_err()
-    );
-    let empty = bind_original(
-        &lock,
-        OriginalLocation::Saved(&undo),
-        true,
-        AtPlace::ProvenEmpty,
-    )
-    .unwrap();
+    assert!(bind_original(&lock, OriginalLocation::Saved(&undo), AtPlace::Absent).is_err());
+    fs::write(saved.join("foreign"), b"not empty").unwrap();
+    assert!(bind_original(&lock, OriginalLocation::Saved(&undo), AtPlace::Empty).is_err());
+    fs::remove_file(saved.join("foreign")).unwrap();
+    assert!(bind_original(&lock, OriginalLocation::Saved(&undo), AtPlace::Database).is_err());
+    let empty = bind_original(&lock, OriginalLocation::Saved(&undo), AtPlace::Empty).unwrap();
     assert!(matches!(empty, Original::Empty { .. }));
     fs::rename(&saved, &data).unwrap();
     check_original(&lock, OriginalLocation::Destination, &empty).unwrap();
@@ -241,22 +184,8 @@ fn database_binding_refuses_a_missing_main_or_changed_id_on_same_file() {
     let data = root.path().join("data");
     let path = seed_store(&data);
     let lock = RestoreLock::acquire(&data).unwrap();
-    let bound = bind_original(
-        &lock,
-        OriginalLocation::Destination,
-        true,
-        AtPlace::Unspecified,
-    )
-    .unwrap();
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Destination,
-            true,
-            AtPlace::ProvenEmpty
-        )
-        .is_err()
-    );
+    let bound = bind_original(&lock, OriginalLocation::Destination, AtPlace::Database).unwrap();
+    assert!(bind_original(&lock, OriginalLocation::Destination, AtPlace::Empty).is_err());
 
     let conn = Connection::open(&path).unwrap();
     set_store_id(&conn, NEW_ID);
@@ -264,15 +193,7 @@ fn database_binding_refuses_a_missing_main_or_changed_id_on_same_file() {
     assert!(check_original(&lock, OriginalLocation::Destination, &bound).is_err());
 
     fs::remove_file(path).unwrap();
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Destination,
-            true,
-            AtPlace::Unspecified
-        )
-        .is_err()
-    );
+    assert!(bind_original(&lock, OriginalLocation::Destination, AtPlace::Database).is_err());
     assert!(check_original(&lock, OriginalLocation::Destination, &bound).is_err());
 }
 
@@ -284,15 +205,7 @@ fn original_and_outgoing_refuse_hard_linked_main() {
     let path = seed_store(&data);
     let lock = RestoreLock::acquire(&data).unwrap();
     fs::hard_link(path, root.path().join("alias")).unwrap();
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Destination,
-            true,
-            AtPlace::Unspecified
-        )
-        .is_err()
-    );
+    assert!(bind_original(&lock, OriginalLocation::Destination, AtPlace::Database).is_err());
     assert!(
         capture_outgoing(&lock, &undo, |_| panic!(
             "a linked store must not be captured"
@@ -427,15 +340,7 @@ fn outgoing_groups_absent_and_empty_wal_but_never_ignores_nonempty_wal_or_shm() 
         ))
         .is_err()
     );
-    assert!(
-        bind_original(
-            &lock,
-            OriginalLocation::Destination,
-            true,
-            AtPlace::Unspecified
-        )
-        .is_err()
-    );
+    assert!(bind_original(&lock, OriginalLocation::Destination, AtPlace::Database).is_err());
 }
 
 #[test]

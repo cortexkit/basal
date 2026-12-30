@@ -18,6 +18,7 @@ use cortexkit_restore::run::Phase;
 use cortexkit_store_types::module_store_path;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Error, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::handoff::STORE_FILE;
@@ -48,6 +49,20 @@ pub(super) struct PlaceSnapshot {
     pub(super) settings: LocalInstallSettings,
 }
 
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AtPlace {
+    Absent,
+    Empty,
+    Database,
+}
+
+impl AtPlace {
+    pub(super) fn present(self) -> bool {
+        self != Self::Absent
+    }
+}
+
 /// A private, uniquely named sibling reserved only for inventory, never for a swap.
 pub(super) struct InventoryScratch(PathBuf);
 
@@ -56,34 +71,42 @@ impl InventoryScratch {
         data: &'a Path,
         other_protected: impl IntoIterator<Item = &'a Path>,
     ) -> Result<Self, RestoreError> {
+        Self::reserve(data, other_protected).map_err(|_| unreadable())
+    }
+
+    fn reserve<'a>(
+        data: &'a Path,
+        other_protected: impl IntoIterator<Item = &'a Path>,
+    ) -> io::Result<Self> {
+        let invalid = || io::Error::from(ErrorKind::InvalidData);
         if !is_absolute_clean(data) || data.file_name().is_none() {
-            return Err(unreadable());
+            return Err(invalid());
         }
-        let parent = data.parent().ok_or_else(unreadable)?;
+        let parent = data.parent().ok_or_else(invalid)?;
         let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|_| unreadable())?;
+        getrandom::fill(&mut nonce).map_err(|_| invalid())?;
         let scratch = parent.join(format!(
             ".basal-restore-inventory-{:032x}",
             u128::from_be_bytes(nonce)
         ));
         check_disjoint(&scratch, std::iter::once(data).chain(other_protected))
-            .map_err(|_| unreadable())?;
+            .map_err(|_| invalid())?;
 
         // A data folder can be a mount point even though it has a sibling.
         // An absent folder would be created on the parent's volume.
         let data: PathBuf = data.components().collect();
         match directory_volume(&data) {
             Ok(data_volume) => {
-                let resolved_parent = fs::canonicalize(parent).map_err(|_| unreadable())?;
-                if directory_volume(&resolved_parent).map_err(|_| unreadable())? != data_volume {
-                    return Err(unreadable());
+                let resolved_parent = fs::canonicalize(parent)?;
+                if directory_volume(&resolved_parent)? != data_volume {
+                    return Err(invalid());
                 }
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(unreadable()),
+            Err(error) => return Err(error),
         }
 
-        subc_os::create_private_directory_exclusive(&scratch).map_err(|_| unreadable())?;
+        subc_os::create_private_directory_exclusive(&scratch)?;
         Ok(Self(scratch))
     }
 
@@ -162,45 +185,6 @@ pub(super) fn here_before_plan_with(
 }
 
 impl LockedStep {
-    /// An installed replacement may already have sent commands. Check its
-    /// committed state, including the WAL, before giving up its directory.
-    /// Unlike Place, Undo must not wait for the vault to come back online.
-    pub(super) fn check_undo_store(&self) -> Result<(), RestoreError> {
-        let step = self.checked_step();
-        if step.phase() != Phase::Undo {
-            return Err(RestoreError::new(RestoreErrorKind::RunUnknown));
-        }
-        let data = step.data_folder();
-        let scratch = InventoryScratch::create(
-            data,
-            [step.handoff_folder(), step.undo_folder()]
-                .into_iter()
-                .flatten(),
-        )?;
-        read_checked_local_store(
-            data,
-            step.handoff_folder(),
-            step.undo_folder(),
-            scratch.path(),
-            |_| Ok(()),
-            |conn| {
-                // A structurally intact database may still be missing a table
-                // that records a request or a pending removal.
-                let intact: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-                let tables: i64 = conn.query_row(
-                    "SELECT count(*) FROM sqlite_schema WHERE type='table' AND rootpage>0
-                     AND name IN ('flow_tool_calls','codemode_runs','codemode_tool_calls','outbox')",
-                    [], |r| r.get(0),
-                )?;
-                if intact != "ok" || tables != 4 {
-                    return Err(Error::InvalidQuery.into());
-                }
-                Ok(())
-            },
-        )?
-        .ok_or_else(unreadable)
-    }
-
     /// Counts all current local automations for Here, Check or Place without
     /// writing to the destination. Only opaque IDs, not names, are returned.
     ///
@@ -225,6 +209,7 @@ impl LockedStep {
             .read_place_local_store(scratch, |conn| {
                 read_install_settings(conn).map_err(Into::into)
             })?
+            .1
             .unwrap_or_default())
     }
 
@@ -241,6 +226,7 @@ impl LockedStep {
             .read_place_local_store(scratch, |conn| {
                 Ok((read_rows(conn, now_ms)?, read_install_settings(conn)?))
             })?
+            .1
             .unwrap_or_default();
         if &settings != expected {
             return Err(unreadable());
@@ -253,26 +239,26 @@ impl LockedStep {
         now_ms: i64,
         reference_ms: i64,
         scratch: &Path,
-    ) -> Result<(Vec<HereNow>, PlaceSnapshot), RestoreError> {
-        Ok(self
-            .read_place_local_store(scratch, |conn| {
-                let tx = conn.unchecked_transaction()?;
-                let version = check_schema(&tx)?;
-                let here = read_rows(&tx, now_ms)?;
-                let requests = exchanged_requests::capture(&tx, version, reference_ms, None)
-                    .map_err(|_| Error::InvalidQuery)?;
-                let settings = read_install_settings(&tx)?;
-                tx.commit()?;
-                Ok((here, PlaceSnapshot { requests, settings }))
-            })?
-            .unwrap_or_default())
+    ) -> Result<(AtPlace, Vec<HereNow>, PlaceSnapshot), RestoreError> {
+        let (original, snapshot) = self.read_place_local_store(scratch, |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let version = check_schema(&tx)?;
+            let here = read_rows(&tx, now_ms)?;
+            let requests = exchanged_requests::capture(&tx, version, reference_ms, None)
+                .map_err(|_| Error::InvalidQuery)?;
+            let settings = read_install_settings(&tx)?;
+            tx.commit()?;
+            Ok((here, PlaceSnapshot { requests, settings }))
+        })?;
+        let (here, snapshot) = snapshot.unwrap_or_default();
+        Ok((original, here, snapshot))
     }
 
     fn read_place_local_store<T>(
         &self,
         scratch: &Path,
         read: impl FnOnce(&Connection) -> Result<T, RestoreInventoryError>,
-    ) -> Result<Option<T>, RestoreError> {
+    ) -> Result<(AtPlace, Option<T>), RestoreError> {
         let step = self.checked_step();
         if step.phase() != Phase::Place {
             return Err(RestoreError::new(RestoreErrorKind::RunUnknown));
@@ -330,6 +316,7 @@ fn read_local_inventory(
         read_checked_local_store(data, handoff, undo, scratch, after_copy, |conn| {
             read_rows(conn, now_ms)
         })?
+        .1
         .unwrap_or_default(),
     )
 }
@@ -341,12 +328,15 @@ fn read_checked_local_store<T>(
     scratch: &Path,
     after_copy: impl FnOnce(&Path) -> io::Result<()>,
     read: impl FnOnce(&Connection) -> Result<T, RestoreInventoryError>,
-) -> Result<Option<T>, RestoreError> {
-    let Some(mut files) = StoreFiles::open(data)? else {
-        return Ok(None);
+) -> Result<(AtPlace, Option<T>), RestoreError> {
+    let (original, files) = StoreFiles::open_classified(data)?;
+    let Some(mut files) = files else {
+        return Ok((original, None));
     };
-    let (conn, _) = files.snapshot(handoff, undo, scratch, after_copy)?;
-    read(&conn).map(Some).map_err(inventory_refusal)
+    let (conn, _) = files
+        .snapshot(handoff, undo, scratch, after_copy)
+        .map_err(|_| unreadable())?;
+    Ok((original, Some(read(&conn).map_err(inventory_refusal)?)))
 }
 
 struct StoreFiles {
@@ -373,8 +363,13 @@ impl StoreSidecars {
 
 impl StoreFiles {
     fn open(data: &Path) -> Result<Option<Self>, RestoreError> {
-        let Some(mut files) = Self::open_main(data)? else {
-            return Ok(None);
+        Self::open_classified(data).map(|(_, files)| files)
+    }
+
+    fn open_classified(data: &Path) -> Result<(AtPlace, Option<Self>), RestoreError> {
+        let (original, files) = Self::locate_main(data)?;
+        let Some(mut files) = files else {
+            return Ok((original, None));
         };
         let sidecars = files.open_sidecars()?;
         // A nonempty shared-memory index without its WAL leaves the original state in doubt.
@@ -382,14 +377,20 @@ impl StoreFiles {
             return Err(unreadable());
         }
         files.wal = sidecars.into_nonempty_wal();
-        Ok(Some(files))
+        Ok((original, Some(files)))
     }
 
     fn open_main(data: &Path) -> Result<Option<Self>, RestoreError> {
+        Self::locate_main(data).map(|(_, files)| files)
+    }
+
+    fn locate_main(data: &Path) -> Result<(AtPlace, Option<Self>), RestoreError> {
         let folder: PathBuf = data.components().collect();
         match fs::symlink_metadata(&folder) {
             Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok((AtPlace::Absent, None));
+            }
             _ => return Err(unreadable()),
         }
 
@@ -399,16 +400,19 @@ impl StoreFiles {
                 .next()
                 .is_none()
             {
-                Ok(None)
+                Ok((AtPlace::Empty, None))
             } else {
                 Err(unreadable())
             };
         };
-        Ok(Some(Self {
-            folder,
-            main,
-            wal: None,
-        }))
+        Ok((
+            AtPlace::Database,
+            Some(Self {
+                folder,
+                main,
+                wal: None,
+            }),
+        ))
     }
 
     fn open_sidecars(&self) -> Result<StoreSidecars, RestoreError> {
@@ -443,14 +447,14 @@ impl StoreFiles {
             let (staged, copied) =
                 copy_with_wal(scratch, protected, &mut self.main, wal, after_copy)?;
             let conn = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .map_err(|_| unreadable())?;
+                .map_err(snapshot_sqlite_error)?;
             conn.pragma_update(None, "temp_store", "MEMORY")
-                .map_err(|_| unreadable())?;
+                .map_err(snapshot_sqlite_error)?;
             // SQLite can ignore even an intact WAL if the main file is in rollback
             // mode. Refuse rather than treating the main file alone as current.
             let journal_mode: String = conn
                 .pragma_query_value(None, "journal_mode", |row| row.get(0))
-                .map_err(|_| unreadable())?;
+                .map_err(snapshot_sqlite_error)?;
             if journal_mode != "wal" {
                 return Err(unreadable());
             }
@@ -472,7 +476,15 @@ fn check_connection(conn: &Connection) -> Result<(), RestoreError> {
         conn.pragma_update(None, "trusted_schema", false)?;
         check_schema(conn).map(|_| ())
     })()
-    .map_err(|_| unreadable())
+    .map_err(snapshot_sqlite_error)
+}
+
+fn snapshot_sqlite_error(error: Error) -> RestoreError {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        RestoreError::no_room(None)
+    } else {
+        unreadable()
+    }
 }
 
 fn inventory_refusal(error: RestoreInventoryError) -> RestoreError {
@@ -651,8 +663,15 @@ fn copy_with_wal<'a>(
     let main_expected = fingerprint(main).map_err(|_| unreadable())?;
     let wal_expected = fingerprint(wal).map_err(|_| unreadable())?;
     let bytes = main_expected.0.saturating_add(wal_expected.0);
-    copy_entry(main, &main_path, bytes).map_err(|_| unreadable())?;
-    copy_entry(wal, &wal_path, bytes).map_err(|_| unreadable())?;
+    for (source, path) in [(main, &main_path), (wal, &wal_path)] {
+        copy_entry(source, path, bytes).map_err(|error| {
+            if error.kind() == RestoreErrorKind::NoRoom {
+                error
+            } else {
+                unreadable()
+            }
+        })?;
+    }
     after_copy(&folder).map_err(|_| unreadable())?;
 
     // SQLite can open a truncated WAL and skip its missing committed frames.
@@ -709,7 +728,7 @@ fn directory_volume(path: &Path) -> io::Result<u64> {
     Ok(fs::metadata(path)?.dev())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 fn open_directory(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -771,6 +790,5 @@ fn unreadable() -> RestoreError {
 #[path = "inventory_tests.rs"]
 pub(super) mod tests;
 
-#[cfg(test)]
 #[path = "undo_bindings.rs"]
 pub(crate) mod undo_bindings;

@@ -6,47 +6,39 @@ use super::is_link_or_reparse;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
-pub(super) enum Operation {
+pub(in super::super) enum Operation {
     Rename,
     SyncFile,
     SyncParent,
-    #[cfg(test)]
     OpenInspection,
-    #[cfg(test)]
     CloseInspection,
-    #[cfg(test)]
     RemoveRetired,
-    #[cfg(test)]
     CreateUndoStage,
-    #[cfg(test)]
     RemoveUndoStageEntry,
-    #[cfg(test)]
     RemoveUndoStage,
-    #[cfg(test)]
     MigrateUndoStage,
-    #[cfg(test)]
     SyncUndoDirectory,
-    #[cfg(test)]
     ApplyUndoEffects,
-    #[cfg(test)]
     CheckpointUndoStage,
-    #[cfg(test)]
     RemoveEmptyOriginal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
-pub(super) enum Edge {
+pub(in super::super) enum Edge {
     Before,
     After,
 }
 
-pub(super) trait Observe: FnMut(Operation, Edge, &Path) -> io::Result<()> {}
+pub(in super::super) trait Observe:
+    FnMut(Operation, Edge, &Path) -> io::Result<()>
+{
+}
 impl<F: FnMut(Operation, Edge, &Path) -> io::Result<()>> Observe for F {}
 
 // The command entry points use a no-op; tests can stop at an exact boundary
 // while still running the same filesystem operations and error paths.
-pub(super) fn unobserved(_: Operation, _: Edge, _: &Path) -> io::Result<()> {
+pub(in super::super) fn unobserved(_: Operation, _: Edge, _: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -136,7 +128,6 @@ pub(super) fn sync_parent(path: &Path, observer: &mut impl Observe) -> io::Resul
     })
 }
 
-#[cfg(test)]
 pub(super) fn sync_directory(path: &Path, observer: &mut impl Observe) -> io::Result<()> {
     observe(observer, Operation::SyncUndoDirectory, path, || {
         sync_directory_inner(path)

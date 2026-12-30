@@ -20,20 +20,17 @@ const PENDING_EDGES: usize = 6;
 
 async fn attempt(
     run: &RunFixture,
-    at_place: AtPlace,
     now: i64,
     capture: impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>,
     observer: &mut impl disk::Observe,
 ) -> Result<PrivateUndoOutcome, RestoreError> {
     let (call, reply) = undo_reply(run);
     let held = hold_undo(&call, &reply).await;
-    let mut handoff = capture_input(at_place, capture);
-    handoff.window.undone_at_ms = now;
     undo_private(
         &held,
         &call,
-        ReplacementStart::Started,
-        handoff,
+        || Ok(now),
+        |conn, _| capture(conn),
         &async |call| check_step(call, reply.clone()),
         observer,
     )
@@ -77,13 +74,6 @@ async fn started_undo_retries_every_cut_with_the_published_exchange() {
     for origin in [PlacementOrigin::Moved, PlacementOrigin::Installed] {
         for original_kind in ["absent", "database", "empty"] {
             let original_present = original_kind != "absent";
-            let at_place = || {
-                if original_kind == "empty" {
-                    AtPlace::ProvenEmpty
-                } else {
-                    AtPlace::Unspecified
-                }
-            };
             let timeline = Timeline::undo(original_present);
             for stop in 0..PENDING_EDGES + timeline.cuts().count() {
                 let run = matrix_run(original_kind == "database");
@@ -98,7 +88,6 @@ async fn started_undo_retries_every_cut_with_the_published_exchange() {
                 let mut seen = 0;
                 let cut = attempt(
                     &run,
-                    at_place(),
                     UNDONE_AT,
                     |_| Ok(effects()),
                     &mut |op, edge, path: &Path| {
@@ -167,14 +156,8 @@ async fn started_undo_retries_every_cut_with_the_published_exchange() {
                 let previous = pending.exists().then(|| fs::read(&pending).unwrap());
                 let previous_proofs = snapshot(&run.undo);
                 let mut observed = Vec::new();
-                let retry_at_place = if previous.is_some() {
-                    AtPlace::Unspecified
-                } else {
-                    at_place()
-                };
                 let result = attempt(
                     &run,
-                    retry_at_place,
                     LATER,
                     |_| {
                         assert!(
@@ -250,7 +233,6 @@ fn never_capture(_: &Connection) -> io::Result<CapturedUndoEffects> {
 async fn cut_after(run: &RunFixture, now: i64, path: &Path, operation: Operation) {
     let cut = attempt(
         run,
-        AtPlace::Unspecified,
         now,
         |_: &Connection| {
             assert_eq!(now, UNDONE_AT, "a retry must not capture again");
@@ -271,14 +253,7 @@ async fn cut_after(run: &RunFixture, now: i64, path: &Path, operation: Operation
 
 async fn assert_retry_refused(run: &RunFixture) {
     let before = snapshot(run.root.path());
-    let result = attempt(
-        run,
-        AtPlace::Unspecified,
-        LATER,
-        never_capture,
-        &mut no_disk_operation,
-    )
-    .await;
+    let result = attempt(run, LATER, never_capture, &mut no_disk_operation).await;
     assert_refusal(result.unwrap_err(), RestoreErrorKind::SwapRunUnknown);
     assert_eq!(snapshot(run.root.path()), before);
 }
@@ -302,13 +277,11 @@ async fn partial_handoff_retries_after_changed_step_refuses_without_writing() {
     let (call, mut reply) = undo_reply(&run);
     let held = hold_undo(&call, &reply).await;
     reply["confirmed_at_ms"] = json!(43);
-    let mut handoff = capture_input(AtPlace::Unspecified, never_capture);
-    handoff.window.undone_at_ms = LATER;
     let result = undo_private(
         &held,
         &call,
-        ReplacementStart::Started,
-        handoff,
+        || Ok(LATER),
+        |conn, _| never_capture(conn),
         &async |call| check_step(call, reply.clone()),
         &mut no_disk_operation,
     )
@@ -317,14 +290,7 @@ async fn partial_handoff_retries_after_changed_step_refuses_without_writing() {
     drop(held);
     assert_eq!(snapshot(run.root.path()), before);
 
-    let result = attempt(
-        &run,
-        AtPlace::Unspecified,
-        LATER + 1,
-        never_capture,
-        &mut disk::unobserved,
-    )
-    .await;
+    let result = attempt(&run, LATER + 1, never_capture, &mut disk::unobserved).await;
     assert!(matches!(result.unwrap(), PrivateUndoOutcome::Ready(_)));
     let (_, ready) = siblings(&run);
     assert!(!pending.exists());
@@ -394,14 +360,7 @@ async fn pending_retry_checks_the_live_wal_and_saved_original_before_writing() {
     fs::remove_file(&saved).unwrap();
     fs::rename(&original, &saved).unwrap();
 
-    let result = attempt(
-        &run,
-        AtPlace::Unspecified,
-        LATER + 1,
-        never_capture,
-        &mut disk::unobserved,
-    )
-    .await;
+    let result = attempt(&run, LATER + 1, never_capture, &mut disk::unobserved).await;
     assert!(matches!(result.unwrap(), PrivateUndoOutcome::Ready(_)));
 }
 
@@ -436,13 +395,6 @@ async fn bound_undoing_and_undone_retry_require_the_exact_current_proofs() {
     fs::remove_file(&main).unwrap();
     fs::rename(&original, &main).unwrap();
 
-    let result = attempt(
-        &run,
-        AtPlace::Unspecified,
-        LATER + 1,
-        never_capture,
-        &mut disk::unobserved,
-    )
-    .await;
+    let result = attempt(&run, LATER + 1, never_capture, &mut disk::unobserved).await;
     assert!(matches!(result.unwrap(), PrivateUndoOutcome::Ready(_)));
 }
