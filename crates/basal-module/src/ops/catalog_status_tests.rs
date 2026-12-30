@@ -21,6 +21,20 @@ pub(super) fn fixture_at(
     runtime: Config,
     consent: Arc<dyn basal_host::Consent>,
 ) -> Module {
+    fixture_with_hosts(
+        dir,
+        runtime,
+        Hosts {
+            host: Arc::new(MockHost::new()),
+            transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
+            catalog: Arc::new(MockCatalog::standard()),
+            consent,
+            hooks: Arc::new(NoHooks),
+        },
+    )
+}
+
+pub(super) fn fixture_with_hosts(dir: &std::path::Path, runtime: Config, hosts: Hosts) -> Module {
     let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
     pool.warm_spares = 0;
     let spawner = Arc::new(ProcessSpawner::new(&pool));
@@ -33,13 +47,7 @@ pub(super) fn fixture_at(
             engine: Default::default(),
             dry_run: crate::dryrun::DryRunConfig::new(dir.join("dry-run")),
         },
-        Hosts {
-            host: Arc::new(MockHost::new()),
-            transport: Arc::new(crate::unconfigured::UnconfiguredTransport),
-            catalog: Arc::new(MockCatalog::standard()),
-            consent,
-            hooks: Arc::new(NoHooks),
-        },
+        hosts,
         spawner,
     )
     .unwrap()
