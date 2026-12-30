@@ -113,11 +113,7 @@ impl<I: Inbox> Port for MailPort<I> {
             },
             notices::SourceOperation::SettlePrevious { tuple, disposition } => {
                 batch::Request::SettlePrevious {
-                    revision: tuple
-                        .revision
-                        .to_string()
-                        .parse()
-                        .map_err(|_| Unavailable)?,
+                    revision: tuple.revision.into(),
                     position: tuple.position,
                     batch_ref: tuple.batch_ref,
                     disposition: match disposition {

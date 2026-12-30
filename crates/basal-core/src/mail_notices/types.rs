@@ -85,6 +85,12 @@ impl From<u64> for Revision {
     }
 }
 
+impl From<Revision> for u64 {
+    fn from(revision: Revision) -> Self {
+        revision.0
+    }
+}
+
 impl FromStr for Revision {
     type Err = ValidationError;
 
