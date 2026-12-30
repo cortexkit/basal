@@ -231,14 +231,14 @@ fn not_now(result: &mut Map<String, Value>, revision: u64) -> Result<Outcome, Er
     // an outstanding range, and it can be from an earlier edit.
     match code {
         "batch_changed" => {
-            let original = original
-                .map(counter)
-                .transpose()
-                .map_err(|_| Error::InvalidReply)?
-                .unwrap_or(revision);
-            if original > revision {
-                return Err(Error::InvalidReply);
-            }
+            // Only a range left over from an edit carries its own revision.
+            let original = match original {
+                None => revision,
+                Some(value) => counter(value)
+                    .ok()
+                    .filter(|&old| old < revision)
+                    .ok_or(Error::InvalidReply)?,
+            };
             Ok(Outcome::Changed {
                 revision: original,
                 position: take_id(result, "position")?,

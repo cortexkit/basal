@@ -580,6 +580,7 @@ fn malformed_waits_do_not_fall_back_to_the_current_revision() {
         json!("+7"),
         json!("-1"),
         json!("18446744073709551616"),
+        json!("9"),
         json!("10"),
     ] {
         let mut malformed = changed_result(None);
