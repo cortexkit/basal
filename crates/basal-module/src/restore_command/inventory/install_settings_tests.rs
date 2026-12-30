@@ -2,7 +2,7 @@ use basal_host::install_settings::InstallMode::{Allow, Ask};
 use rusqlite::ToSql;
 
 use super::*;
-use LocalInstallSettings::{Absent, Invalid, Valid};
+use LocalInstallSettings::{Absent, Invalid, NoStore, Valid};
 
 fn write_record(conn: &Connection, value: impl ToSql) {
     conn.execute(
@@ -68,13 +68,13 @@ async fn local_install_settings_reads_only_the_destination() {
     let undo = snapshot(&run.undo);
     assert!(matches!(
         locked.local_install_settings(&unused_scratch),
-        Ok(Absent)
+        Ok(NoStore)
     ));
     assert!(!run.data.exists());
     fs::create_dir(&run.data).unwrap();
     assert!(matches!(
         locked.local_install_settings(&unused_scratch),
-        Ok(Absent)
+        Ok(NoStore)
     ));
 
     let remnant = run.data.join("remnant");
