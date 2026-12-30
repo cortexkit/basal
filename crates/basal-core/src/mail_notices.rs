@@ -2,6 +2,11 @@
 
 mod policy;
 mod record;
+#[allow(
+    dead_code,
+    reason = "the mail notice driver will dispatch these transitions"
+)]
+mod transitions;
 mod types;
 
 pub use policy::{

@@ -203,7 +203,7 @@ impl Record {
     }
 }
 
-fn valid_hash(value: &str) -> bool {
+pub(super) fn valid_hash(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
