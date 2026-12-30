@@ -25,6 +25,7 @@ use super::step_hooks::{Checks, HookPlan};
 use super::store::{self, Budget, Lookup, NewRun, RunError, RunRecord, Status, Terminal};
 use crate::clock::Clock;
 use crate::error::{CoreError, Result};
+use crate::exchanged_requests;
 use crate::store::Store;
 
 pub const MAX_DESCRIPTION_BYTES: usize = 1_024;
@@ -191,6 +192,7 @@ pub struct Refusal {
 pub enum RefusalOrigin {
     Ordinary,
     RestoredProgram,
+    ExchangedRequest,
 }
 
 impl Refusal {
@@ -1059,18 +1061,52 @@ fn copied_key(conn: &Connection, run_id: &str, record: Option<&str>) -> Result<b
     }
 }
 
-/// If a cancelled request names a program copied from a backup, refuse it
-/// without changing the program or recording the caller's attachment to it.
+fn exchanged_tool_refusal(
+    conn: &Connection,
+    invocation: &ToolInvocation<'_>,
+) -> Result<Option<Refusal>> {
+    let Some(key) = invocation.call_key else {
+        return Ok(None);
+    };
+    if !exchanged_requests::contains_program(
+        conn,
+        invocation.carrier,
+        key,
+        Some(invocation.run_id),
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(Refusal {
+        origin: RefusalOrigin::ExchangedRequest,
+        ..Refusal::new(
+            "outcome_unknown",
+            "This program was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. Look at what it did before you repeat it.",
+        )
+    }))
+}
+
+/// Refuse a cancelled request for a copied or exchanged program without
+/// changing the program or recording the caller's attachment to it.
 pub fn restored_tool_refusal(
     store: &Store,
     invocation: &ToolInvocation<'_>,
 ) -> Result<Option<Refusal>> {
-    if invocation.call_key.is_none() || store.restored_program_floor()?.is_none() {
+    if invocation.call_key.is_none() {
         return Ok(None);
     }
+    let has_restored_programs = store.restored_program_floor()?.is_some();
     store.read(|conn| {
         let record = carrier_run(conn, invocation)?;
-        Ok(copied_key(conn, invocation.run_id, record.as_deref())?.then(restored_run))
+        if has_restored_programs && copied_key(conn, invocation.run_id, record.as_deref())? {
+            return Ok(Some(restored_run()));
+        }
+        if record.is_none()
+            && retained_run(conn, invocation.run_id)?.is_none()
+            && let Some(refusal) = exchanged_tool_refusal(conn, invocation)?
+        {
+            return Ok(Some(refusal));
+        }
+        Ok(None)
     })
 }
 
@@ -1085,7 +1121,14 @@ fn known_tool(
     if record.as_deref().is_some_and(|id| id != invocation.run_id) {
         return Ok((true, Some(key_collision())));
     }
-    Ok((record.is_some(), retained_run(conn, invocation.run_id)?))
+    let known = retained_run(conn, invocation.run_id)?;
+    if record.is_none() && known.is_none() {
+        return Ok((
+            false,
+            exchanged_tool_refusal(conn, invocation)?.map(Admission::Refused),
+        ));
+    }
+    Ok((record.is_some(), known))
 }
 
 fn attach_carrier(tx: &rusqlite::Transaction<'_>, invocation: &ToolInvocation<'_>) -> Result<()> {
@@ -1240,10 +1283,15 @@ pub fn admit_tool(
     let limits_text = stored_limits.to_string();
     let empty_digest = catalog_digest(&json!([])).unwrap();
     let won = store.write(|tx| {
-        if (invocation.cancelled)() {
+        let known = known_tool(tx, invocation)?.1;
+        // An exchanged request has a final answer even if the caller cancelled
+        // while waiting for the writer. Other cancelled requests still do not attach.
+        if (invocation.cancelled)() && !matches!(&known, Some(Admission::Refused(Refusal {
+            origin: RefusalOrigin::ExchangedRequest, ..
+        }))) {
             return Ok(Err(Admission::Refused(Refusal::new("cancelled", "codemode cancelled before admission"))));
         }
-        if let Some(known) = known_tool(tx, invocation)?.1 {
+        if let Some(known) = known {
             if matches!(known, Admission::Existing(_)) {
                 attach_carrier(tx, invocation)?;
             }

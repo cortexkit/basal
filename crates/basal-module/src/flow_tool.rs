@@ -1,6 +1,7 @@
 //! Agent flow management through the existing flow.* management handlers, which
 //! decide ownership and permissions for each operation.
 
+use basal_core::exchanged_requests::{self, Identity};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cortexkit_role_tool_provider::{
     CallMode,
@@ -16,7 +17,12 @@ use subc_protocol::{
     scope::{ScopeKind, ScopeSelector},
 };
 
-use crate::{caller::Caller, module::Module, ops::FlowListText, tool::Context};
+use crate::{
+    caller::Caller,
+    module::Module,
+    ops::FlowListText,
+    tool::{Context, InvocationRefusal},
+};
 
 mod text;
 
@@ -109,6 +115,50 @@ pub fn catalog_tool() -> CatalogTool {
 
 fn storage(error: impl std::fmt::Display) -> ErrorBody {
     ErrorBody::new("storage", error.to_string())
+}
+
+fn known_call(
+    conn: &rusqlite::Connection,
+    carrier: &str,
+    call_key: &str,
+    agent_id: &str,
+) -> basal_core::Result<Option<Result<Value, InvocationRefusal>>> {
+    let record: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT agent,result,saved_at FROM flow_tool_calls WHERE carrier=?1 AND call_key=?2",
+            rusqlite::params![carrier, call_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((agent, result, saved_at)) = record {
+        let answer = if agent != agent_id {
+            Err(crate::tool::invalid(
+                "call_key",
+                "this carrier already used the key for another agent",
+            ))
+        } else {
+            match result {
+                Some(result) => serde_json::from_str::<Result<Value, ErrorBody>>(&result)
+                    .unwrap_or_else(|error| Err(storage(error))),
+                None if saved_at > 0 => Err(ErrorBody::new(
+                    "outcome_unknown",
+                    "This flow call finished earlier, but Basal keeps a reply for 24 hours only. Look at what it did before repeating it.",
+                )),
+                None => Err(ErrorBody::new(
+                    "outcome_unknown",
+                    "the earlier flow call may have taken effect; inspect before repeating",
+                )),
+            }
+        };
+        return Ok(Some(answer.map_err(InvocationRefusal::from)));
+    }
+    if exchanged_requests::contains(conn, Identity::FlowCall { carrier, call_key })? {
+        return Ok(Some(Err(InvocationRefusal::Restored(ErrorBody::new(
+            "outcome_unknown",
+            "This call was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. Look at what it did before you repeat it.",
+        )))));
+    }
+    Ok(None)
 }
 
 #[derive(serde::Serialize)]
@@ -215,6 +265,7 @@ impl Module {
     ) -> Result<Value, ErrorBody> {
         let mut queued = std::time::Duration::ZERO;
         self.flow_tool_timed(context, request, &mut queued)
+            .map_err(InvocationRefusal::into_error)
     }
 
     pub(crate) fn flow_tool_timed(
@@ -222,7 +273,7 @@ impl Module {
         context: &Context,
         request: &ToolCallRequest,
         queued: &mut std::time::Duration,
-    ) -> Result<Value, ErrorBody> {
+    ) -> Result<Value, InvocationRefusal> {
         self.guard_flow_tool()?;
         let tool = catalog_tool();
         if let Some(pin) = crate::tool::check_pin(request, &tool, &crate::schema_history::VERSIONS)?
@@ -231,20 +282,19 @@ impl Module {
                 && !crate::schema_history::FLOW.contains(&pin.schema_digest)
             {
                 return Err(
-                    ErrorBody::new("tool_schema_changed", "flow input schema changed").with_detail(
-                        json!({
+                    ErrorBody::new("tool_schema_changed", "flow input schema changed")
+                        .with_detail(json!({
                             "tool": "flow",
                             "expected": pin.schema_digest,
                             "current": tool.schema_digest,
-                        }),
-                    ),
+                        }))
+                        .into(),
                 );
             }
             if pin.semantics != tool.semantics {
-                return Err(ErrorBody::new(
-                    "tool_semantics_changed",
-                    "flow semantics changed",
-                ));
+                return Err(
+                    ErrorBody::new("tool_semantics_changed", "flow semantics changed").into(),
+                );
             }
         }
         let action = request.arguments["action"]
@@ -267,21 +317,21 @@ impl Module {
                     "flow_install_from_program_unsupported",
                     "Install a flow with a direct flow call, not from inside a code program: \
                      Basal reads your files under your own session, which a program doesn't carry.",
-                ));
+                )
+                .into());
             }
             read_scope(context)?;
         }
         let Caller::Agent { agent_id, .. } = &caller else {
-            return Err(ErrorBody::new(
-                "scope_mismatch",
-                "flow needs a core-owned agent scope",
-            ));
+            return Err(
+                ErrorBody::new("scope_mismatch", "flow needs a core-owned agent scope").into(),
+            );
         };
         let carrier = crate::tool::principal(&context.principal)?;
         // Discovery always reads the current catalog, so do not save or replay
         // a result even when the caller supplied a call key.
         if action == "events" {
-            return self.flow_events(&request.arguments);
+            return self.flow_events(&request.arguments).map_err(Into::into);
         }
         // One carrier's call_key identifies one invocation and its saved reply,
         // so a duplicate waits here for the first call and gets its reply. No
@@ -301,48 +351,28 @@ impl Module {
         let _serial = call.as_ref().map(crate::key_lock::KeyLock::lock);
         *queued = queue_start.elapsed();
         if let Some(key) = &request.call_key {
-            let record: Option<(String, Option<String>, i64)> = self
-                .rt
-                .store()
-                .read(|c| {
-                    Ok(c.query_row(
-                        "SELECT agent,result,saved_at FROM flow_tool_calls WHERE carrier=?1 AND call_key=?2",
-                        rusqlite::params![carrier, key],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()?)
-                })
-                .map_err(storage)?;
-            if let Some((agent, result, saved_at)) = record {
-                if agent != *agent_id {
-                    return Err(crate::tool::invalid(
-                        "call_key",
-                        "this carrier already used the key for another agent",
-                    ));
-                }
-                return match result {
-                    Some(result) => serde_json::from_str::<Result<Value, ErrorBody>>(&result)
-                        .map_err(storage)?,
-                    None if saved_at > 0 => Err(ErrorBody::new(
-                        "outcome_unknown",
-                        "This flow call finished earlier, but Basal keeps a reply for 24 hours only. Look at what it did before repeating it.",
-                    )),
-                    None => Err(ErrorBody::new(
-                        "outcome_unknown",
-                        "the earlier flow call may have taken effect; inspect before repeating",
-                    )),
-                };
+            let store = self.rt.store();
+            if let Some(answer) = store
+                .read(|conn| known_call(conn, &carrier, key, agent_id))
+                .map_err(storage)?
+            {
+                return answer;
             }
-            self.rt
-                .store()
+            if let Some(answer) = store
                 .write(|tx| {
+                    if let Some(answer) = known_call(tx, &carrier, key, agent_id)? {
+                        return Ok(Some(answer));
+                    }
                     tx.execute(
                         "INSERT INTO flow_tool_calls(carrier,call_key,agent) VALUES (?1,?2,?3)",
                         rusqlite::params![carrier, key, agent_id],
                     )?;
-                    Ok(())
+                    Ok(None)
                 })
-                .map_err(storage)?;
+                .map_err(storage)?
+            {
+                return answer;
+            }
         }
         let result = self.flow_action(context, &caller, action, &request.arguments);
         if let Some(key) = &request.call_key {
@@ -359,7 +389,7 @@ impl Module {
                 })
                 .map_err(storage)?;
         }
-        result
+        result.map_err(Into::into)
     }
 
     fn flow_events(&self, arguments: &Value) -> Result<Value, ErrorBody> {

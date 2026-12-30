@@ -240,6 +240,185 @@ fn withdraw_key(key: &str) -> ToolCallRequest {
 }
 
 #[test]
+fn exchanged_program_replays_and_withdrawals_never_start_or_save() {
+    use exchanged_requests::{Identity, insert};
+
+    let f = Fixture::new();
+    let store = Arc::new(f.staged());
+    let codemode = f.start(store.clone());
+    assert_eq!(store.restored_program_floor().unwrap(), None);
+
+    let first = route(false);
+    let mut other_carrier = first.clone();
+    other_carrier.principal = Principal::Reserved {
+        module_id: "other-carrier".into(),
+    };
+    let mut other_agent = first.clone();
+    other_agent.scope.as_mut().unwrap().attributes.agent_id = Some("other-agent".into());
+    let mut neither = other_agent.clone();
+    neither.principal = other_carrier.principal.clone();
+    let key = "exchanged-key";
+    let id = run_id("agent", key);
+    let local_id = run_id("agent", "local-key");
+    let pruned_id = run_id("agent", "pruned-key");
+    let saved = json!({"answer":"completed","result_retained":true,"result":"local"});
+    store
+        .write(|tx| {
+            for identity in [
+                Identity::ProgramCall {
+                    carrier: "reserved:broca",
+                    call_key: key,
+                },
+                Identity::ProgramRun { run_id: &id },
+                Identity::ProgramRun { run_id: &local_id },
+                Identity::ProgramRun { run_id: &pruned_id },
+            ] {
+                insert(tx, identity.kind(), identity.digest(), NOW - 1)?;
+            }
+            seed_run(tx, &local_id, false, Some("\"local\""))?;
+            seed_carrier(
+                tx,
+                &local_id,
+                "local-key",
+                false,
+                true,
+                Some(&saved.to_string()),
+            )?;
+            tx.execute(
+                "INSERT INTO codemode_tombstones(run_id,pruned_at) VALUES(?1,?2)",
+                params![pruned_id, NOW - 1],
+            )?;
+            for i in 0..admission::MAX_BASAL_RUNS {
+                seed_run(tx, &format!("busy-{i}"), false, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let before = store.write_transactions_for_test();
+    let unknown = json!({"answer":"completed","outcome":"unknown","result_retained":false});
+
+    for (context, identity) in [
+        (&other_carrier, "run only"),
+        (&other_agent, "call only"),
+        (&first, "both"),
+    ] {
+        for _ in 0..2 {
+            assert_eq!(
+                codemode.withdraw(context, &withdraw_key(key)).unwrap(),
+                unknown,
+                "{identity}"
+            );
+        }
+        for cancelled in [false, true] {
+            let refusal = codemode
+                .begin_watched(
+                    context,
+                    &keyed(key),
+                    || cancelled,
+                    |_| panic!("a carried program entered admission"),
+                )
+                .err()
+                .expect("a carried program must be refused");
+            let InvocationRefusal::Restored(refusal) = refusal else {
+                panic!(
+                    "expected a refusal without a display update ({identity}, cancelled: {cancelled}), got {refusal:?}"
+                );
+            };
+            assert_eq!(refusal.code, "outcome_unknown");
+            assert_eq!(
+                refusal.message,
+                "This program was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. Look at what it did before you repeat it."
+            );
+            assert!(refusal.detail.is_none());
+        }
+    }
+    assert_eq!(
+        codemode.withdraw(&neither, &withdraw_key(key)).unwrap(),
+        json!({"answer":"unknown_call"})
+    );
+    assert_eq!(
+        codemode.read_on(&first, &read_on(&id)).unwrap_err().code,
+        "run_not_found"
+    );
+    assert!(codemode.read_on(&first, &read_on(&local_id)).is_ok());
+    assert_eq!(
+        codemode
+            .read_on(&other_agent, &read_on(&local_id))
+            .unwrap_err()
+            .code,
+        "run_not_found"
+    );
+    assert_eq!(
+        codemode
+            .withdraw(&first, &withdraw_key("local-key"))
+            .unwrap(),
+        saved
+    );
+    let existing = codemode
+        .begin_watched(
+            &first,
+            &keyed("local-key"),
+            || false,
+            |_| panic!("an existing program cannot start again"),
+        )
+        .unwrap();
+    assert_eq!(existing.id, local_id);
+    let refusal = codemode
+        .begin_watched(
+            &first,
+            &keyed("pruned-key"),
+            || false,
+            |_| panic!("a pruned program cannot start again"),
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(refusal, InvocationRefusal::Ordinary(error) if error.code == "unknown_run"));
+    assert_eq!(store.write_transactions_for_test(), before);
+    assert!(f.core.calls.lock().unwrap().is_empty());
+
+    store
+        .write(|tx| {
+            let completed = Terminal {
+                status: Status::Completed,
+                value: Some("null".into()),
+                value_head: None,
+                error: None,
+                output: String::new(),
+                warnings: "[]".into(),
+            };
+            for i in 0..admission::MAX_BASAL_RUNS {
+                let id = format!("busy-{i}");
+                assert!(store::commit_terminal(tx, &id, &completed, NOW)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    for (context, request) in [
+        (&neither, keyed(key)),
+        (&first, keyed("new-key")),
+        (
+            &first,
+            ToolCallRequest::new("codemode", json!({"code":"return 42;"})),
+        ),
+    ] {
+        let started = std::cell::Cell::new(None);
+        let invocation = codemode
+            .begin_watched(
+                context,
+                &request,
+                || false,
+                |invocation| started.set(Some(invocation.id)),
+            )
+            .unwrap();
+        assert_eq!(
+            started.into_inner().as_deref(),
+            Some(invocation.id.as_str())
+        );
+    }
+    codemode.stop().unwrap();
+}
+
+#[test]
 fn copied_keyed_programs_never_reattach_read_or_withdraw_saved_data() {
     let f = Fixture::new();
     let store = f.staged();

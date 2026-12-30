@@ -82,6 +82,22 @@ pub fn contains(conn: &Connection, identity: Identity<'_>) -> Result<bool> {
         )?)
 }
 
+/// A keyed program can be known by either its carrier or its scope-derived run ID.
+pub fn contains_program(
+    conn: &Connection,
+    carrier: &str,
+    call_key: &str,
+    run_id: Option<&str>,
+) -> Result<bool> {
+    if contains(conn, Identity::ProgramCall { carrier, call_key })? {
+        return Ok(true);
+    }
+    match run_id {
+        Some(run_id) => contains(conn, Identity::ProgramRun { run_id }),
+        None => Ok(false),
+    }
+}
+
 /// Carries an identifier into the arriving store without shortening an existing expiry.
 pub fn insert(tx: &Transaction<'_>, kind: Kind, digest: [u8; 32], expires_at: i64) -> Result<()> {
     tx.prepare_cached(

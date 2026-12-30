@@ -564,6 +564,7 @@ impl BasalHandler {
                 ));
             }
         };
+        use crate::tool::InvocationRefusal;
         if request.name == "flow" {
             if let Err(error) = module.guard_flow_tool() {
                 return tool_error(error);
@@ -580,12 +581,14 @@ impl BasalHandler {
                 (result, start.elapsed().saturating_sub(queued))
             })
             .await;
-            let (result, elapsed) = outcome.unwrap_or_else(|error| {
-                (
+            let (result, elapsed) = match outcome {
+                Ok((Err(InvocationRefusal::Restored(error)), _)) => return tool_error(error),
+                Ok((result, elapsed)) => (result.map_err(InvocationRefusal::into_error), elapsed),
+                Err(error) => (
                     Err(subc_protocol::ErrorBody::new("internal", error.to_string())),
                     Duration::ZERO,
-                )
-            });
+                ),
+            };
             let publication = fields.map(|fields| {
                 crate::display::Publication::Record(fields.record(result.as_ref(), elapsed))
             });
@@ -604,7 +607,6 @@ impl BasalHandler {
         let call = crate::display::Call::new(&context.principal, &request);
         let start = std::time::Instant::now();
         let transport = call.as_ref().map(|_| module.flow_transport.clone());
-        use crate::codemode::InvocationRefusal;
         if crate::codemode::is_read(&request) {
             let codemode = module.codemode.clone();
             let result = match tokio::task::spawn_blocking(move || {
@@ -3120,6 +3122,135 @@ mod startup_tests {
             .unwrap();
         assert_eq!(completion["call_key"], "new-key");
         assert_eq!(completion["kind"], "completion");
+    }
+
+    #[tokio::test]
+    async fn exchanged_tool_answers_are_read_only_until_retention_forgets_them() {
+        use basal_core::exchanged_requests::{Identity, insert};
+        use cortexkit_role_tool_provider::views::ViewTool;
+
+        let dir = basal_testkit::harness::scratch("exchanged-tool-answers");
+        let config = startup_config(dir.join("store.db"));
+        let clock = config.runtime.clock.clone();
+        let (writes, mut display_writes) = tokio::sync::mpsc::unbounded_channel();
+        let (_end_scope_open, scope_gate) = std::sync::mpsc::channel();
+        let probe = Arc::new(StartupProbe::default());
+        let mut hosts = probe.hosts();
+        hosts.transport = Arc::new(DisplayProbe {
+            writes,
+            scope_gate: Mutex::new(scope_gate),
+        });
+        let module = Arc::new(Module::start(config, hosts, probe.clone()).unwrap());
+        let store = module.rt.store();
+        let program_id = crate::codemode::run_id("agent-a", "carried-program");
+        let expires_at = clock.now_ms() + 1;
+        store
+            .write(|tx| {
+                for (identity, until) in [
+                    (Identity::FlowCall { carrier: "reserved:broca", call_key: "carried-flow" }, expires_at),
+                    (Identity::FlowCall { carrier: "reserved:broca", call_key: "local-flow" }, expires_at),
+                    (Identity::ProgramCall { carrier: "reserved:broca", call_key: "carried-program" }, expires_at),
+                    (Identity::ProgramRun { run_id: &program_id }, expires_at + 1),
+                ] {
+                    insert(tx, identity.kind(), identity.digest(), until)?;
+                }
+                tx.execute(
+                    "INSERT INTO flow_tool_calls(carrier,call_key,agent,result,saved_at)
+                     VALUES('reserved:broca','local-flow','agent-a','{\"Ok\":{\"old_reply\":true}}',?1)",
+                    [clock.now_ms()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let handler = BasalHandler::ready_test(module.clone());
+        let publisher = handler.display.clone();
+        let mut harness = ModuleHarness::start(|_| handler, []).await;
+        let tools = RouteTarget::ToolProvider {
+            module_id: "basal".into(),
+        };
+        let broca = request_route(
+            &mut harness,
+            1,
+            tools.clone(),
+            reserved("broca"),
+            Some(request_head()),
+        )
+        .await;
+        let other = request_route(
+            &mut harness,
+            2,
+            tools,
+            reserved("other-carrier"),
+            Some(request_head()),
+        )
+        .await;
+        let pin = |tool: cortexkit_role_tool_provider::catalog::CatalogTool| {
+            ViewTool::new(tool.name, tool.input_schema, tool.semantics)
+                .schema_pin()
+                .unwrap()
+        };
+        let flow_pin = pin(crate::flow_tool::catalog_tool());
+        let program_pin = pin(crate::tool::catalog_tool());
+        let flow = |key| json!({"name":"flow","schema_pin":flow_pin,"call_key":key,"arguments":{"action":"list"}});
+        let program = || json!({"name":"codemode","schema_pin":program_pin,"call_key":"carried-program","arguments":{"code":"return 42;"}});
+        let before = store.write_transactions_for_test();
+        let host_calls_before = lock(&probe.0).len();
+        for now in [expires_at - 1, expires_at] {
+            clock.set(now);
+            for (request, subject) in [(flow("carried-flow"), "call"), (program(), "program")] {
+                let decoded = serde_json::from_value(request.clone()).unwrap();
+                assert!(crate::display::Call::new(&reserved("broca"), &decoded).is_some());
+                let (kind, error) = request_reply(&mut harness, broca, request).await;
+                assert_eq!(kind, FrameType::Error, "{subject} retry: {error}");
+                assert_eq!(error["code"], "outcome_unknown");
+                assert_eq!(
+                    error["message"],
+                    format!(
+                        "This {subject} was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. Look at what it did before you repeat it."
+                    )
+                );
+                assert!(error["detail"]["retryable"].is_null());
+            }
+            for key in ["carried-flow", "local-flow"] {
+                let withdraw = json!({"name":"tool.withdraw","arguments":{"call_key":key}});
+                assert_eq!(
+                    request_reply(&mut harness, broca, withdraw).await,
+                    (FrameType::Response, json!({"answer":"unknown_call"}))
+                );
+            }
+        }
+        assert_eq!(publisher.submissions(), (0, 0));
+        assert_eq!(store.write_transactions_for_test(), before);
+        assert!(display_writes.try_recv().is_err());
+        assert_eq!(lock(&probe.0).len(), host_calls_before);
+
+        let local = (FrameType::Response, json!({"old_reply":true}));
+        assert_eq!(
+            request_reply(&mut harness, broca, flow("local-flow")).await,
+            local
+        );
+        assert_eq!(
+            request_reply(&mut harness, other, flow("carried-flow"))
+                .await
+                .0,
+            FrameType::Response
+        );
+        module.rt.enforce_deadlines().unwrap();
+
+        let after_pass = store.write_transactions_for_test();
+        assert_request_refused(&mut harness, broca, program(), "outcome_unknown").await;
+        assert_eq!(
+            request_reply(&mut harness, broca, flow("local-flow")).await,
+            local
+        );
+        assert_eq!(store.write_transactions_for_test(), after_pass);
+        assert_eq!(
+            request_reply(&mut harness, broca, flow("carried-flow"))
+                .await
+                .0,
+            FrameType::Response
+        );
+        assert_eq!(store.write_transactions_for_test(), after_pass + 2);
     }
 
     #[tokio::test]
