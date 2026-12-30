@@ -189,25 +189,36 @@
 
   // A worker session gets no tools from plugins at all, so it can't call a
   // missing one outside the program either.
-  const forWorker = parse(selfInput)?.worker === true;
+  const metadata = parse(selfInput);
+  const forWorker = metadata?.worker === true;
+  // The parent puts refusal-only names last. Do not feed them to catalog
+  // enumeration or suggestions, even though exact reads can still call them.
+  const diagnosticCount = metadata?.diagnostic_only_tools ?? 0;
+  const diagnosticNames = diagnosticCount === 0 ? [] : names.splice(-diagnosticCount);
   const catalog = Object.create(null);
   const namespaces = Object.create(null);
+  const diagnosticTools = Object.create(null);
+  const diagnosticNamespaces = Object.create(null);
   function exposeTool(target, key, name, resultOnly) {
     define(target, key, { value: async function (input) {
       const text = stringify(input === undefined ? null : input);
       return register(issueTool(name, text === undefined ? 'null' : text), name, resultOnly);
     }, enumerable: true });
   }
-  for (const name of names) {
-    const dot = name.indexOf('.');
-    if (dot === -1) exposeTool(catalog, name, name, false);
-    else {
-      const namespace = name.slice(0, dot);
-      const action = name.slice(dot + 1);
-      const target = namespaces[namespace] ?? (namespaces[namespace] = Object.create(null));
-      if (action !== '') exposeTool(target, action, name, true);
+  function exposeNames(names, catalog, namespaces) {
+    for (const name of names) {
+      const dot = name.indexOf('.');
+      if (dot === -1) exposeTool(catalog, name, name, false);
+      else {
+        const namespace = name.slice(0, dot);
+        const action = name.slice(dot + 1);
+        const target = namespaces[namespace] ?? (namespaces[namespace] = Object.create(null));
+        if (action !== '') exposeTool(target, action, name, true);
+      }
     }
   }
+  exposeNames(names, catalog, namespaces);
+  exposeNames(diagnosticNames, diagnosticTools, diagnosticNamespaces);
   // Keep the old full listing for small catalogs. Count actions as well as
   // standalone tools, since one namespace can hide a large catalog of actions.
   const namespaceNames = objectKeys(namespaces);
@@ -358,7 +369,7 @@
   // catalog unchanged, so keys, `in`, descriptors and the refusal of writes
   // and redefinitions behave exactly as on the catalog itself. The catalog
   // and this handler are reachable only from this closure.
-  function catalogProxy(object, namespace, keys) {
+  function catalogProxy(object, namespace, keys, diagnosticOnly) {
     const topLevel = namespace === undefined;
     const scope = topLevel ? 'tools' : 'tools.' + namespace;
     const count = topLevel ? topCount : keys.length;
@@ -369,20 +380,23 @@
         (forWorker ? ' Workers have no tools from plugins. If you need one, tell your Fonso what you need.' : '')
       : '';
     const pointer = ' Object.keys(' + scope + ') lists all ' + count + '.';
+    // A refusal-only namespace has no available tools of its own.
+    const listing = topLevel || diagnosticOnly === undefined ? available : '';
     // Build the index only on a missing lookup that needs suggestions. A
     // program can use or enumerate a large catalog without tokenizing names.
     let similarityIndex;
     const handler = Object.create(null);
     handler.get = function (target, key, receiver) {
       if (typeof key !== 'string' || apply(hasOwn, target, [key])) return reflectGet(target, key, receiver);
+      if (diagnosticOnly !== undefined && objectHasOwn(diagnosticOnly, key)) return diagnosticOnly[key];
       // Await, JSON.stringify and inspection probe these names (and symbols).
       if (key === 'then' || key === 'toJSON') return undefined;
       const end = visibleKeyLength(key);
       const complete = end === key.length;
       const displayed = complete ? key : apply(stringSlice, key, [0, end]) + '…';
-      let detail = available;
-      if (available !== '') {
-        if (topLevel && complete) detail = smallCatalogHint(key) + available;
+      let detail = listing;
+      if (listing !== '') {
+        if (topLevel && complete) detail = smallCatalogHint(key) + listing;
       } else {
         detail = pointer;
         if (complete) {
@@ -398,7 +412,11 @@
     const group = namespaces[namespace];
     define(catalog, namespace, { value: catalogProxy(group, namespace, objectKeys(group)), enumerable: true });
   }
-  const tools = catalogProxy(catalog, undefined, names);
+  for (const namespace of objectKeys(diagnosticNamespaces)) {
+    const group = diagnosticNamespaces[namespace];
+    define(diagnosticTools, namespace, { value: catalogProxy(Object.create(null), namespace, [], group) });
+  }
+  const tools = catalogProxy(catalog, undefined, names, diagnosticTools);
   define(G, 'tools', { value: tools, writable: false, configurable: false });
   const console = Object.create(null);
   define(console, 'log', { value: function log(...args) {
@@ -504,6 +522,9 @@
     prototypeOf(''[Symbol.iterator]()), prototypeOf(/x/g[Symbol.matchAll]('')),
     prototypeOf((function () { return arguments; })()),
   ];
+  // The graph walk follows own properties, so it needs the private tables to
+  // freeze their get-only call functions just like the enumerable functions.
+  if (diagnosticCount !== 0) apply(arrayPush, roots, [diagnosticTools, diagnosticNamespaces]);
   if (typeof Iterator === 'function' && typeof Iterator.from === 'function') {
     apply(arrayPush, roots, [prototypeOf(Iterator.from({ next() { return { done: true }; } }))]);
   }

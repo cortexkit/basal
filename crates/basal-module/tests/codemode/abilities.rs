@@ -93,6 +93,153 @@ pub(super) fn role_catalog() -> Value {
 }
 
 #[test]
+fn diagnostic_only_tools_and_abilities_are_get_only() {
+    for (fillers, id) in [(19, "small-diagnostics"), (20, "large-diagnostics")] {
+        let rig = rig_with_reply(serde_json::from_str(CODEMODE_REPLY).unwrap());
+        *rig.core.checker.lock().unwrap() = Some(checks::Checker::Approval);
+        let filler_names: Vec<_> = (0..fillers).map(|i| format!("filler_{i:02}")).collect();
+        rig.core
+            .extra_entries
+            .lock()
+            .unwrap()
+            .extend(
+                filler_names
+                    .iter()
+                    .map(|name| basal_host::run_scope::CatalogEntry {
+                        tool: name.clone(),
+                        module: "cerebellum".into(),
+                        op: "browser_use".into(),
+                    }),
+            );
+        let reply = call(
+            &rig,
+            id,
+            r#"
+            const reflect = (object, key) => [key in object, Object.hasOwn(object, key),
+                Object.getOwnPropertyDescriptor(object, key) === undefined];
+            const refusal = async (call) => {
+                try { await call(); } catch (e) { return [e.name, e.code, e.message, e.outcome, e.detail]; }
+            };
+            const miss = (get) => {
+                try { get(); } catch (e) { return [e.name, e.message]; }
+            };
+            return {
+                keys: Object.keys(tools),
+                ownKeys: Reflect.ownKeys(tools),
+                frozen: Object.isFrozen(tools) && Object.isFrozen(tools.contacts),
+                frozenCalls: [tools.browser_use, tools.bash_watch, tools.contacts.contacts_list].every(Object.isFrozen),
+                top: ['bash_watch', 'ability_use', 'contacts'].map(key => reflect(tools, key)),
+                actions: Object.keys(tools.contacts),
+                action: reflect(tools.contacts, 'contacts_list'),
+                miss: miss(() => tools.browser_watch),
+                actionMiss: miss(() => tools.contacts.contacts_lis),
+                omitted: await refusal(() => tools.bash_watch({})),
+                admitted: await refusal(() => tools.ability_use({})),
+                alias: await refusal(() => tools.contacts.contacts_list({query: 'Ada'})),
+            };
+            "#,
+            Duration::from_secs(30),
+        );
+        let run = &reply["structuredContent"];
+        assert_eq!(run["status"], "completed", "{reply}");
+        let value = &run["value"];
+        let keys: Vec<_> = std::iter::once("browser_use".to_owned())
+            .chain(filler_names)
+            .collect();
+        assert_eq!(value["keys"], json!(keys), "{id}");
+        assert_eq!(value["ownKeys"], json!(keys), "{id}");
+        assert_eq!(value["frozen"], true);
+        assert_eq!(value["frozenCalls"], true);
+        assert_eq!(
+            value["top"],
+            json!([
+                [false, false, true],
+                [false, false, true],
+                [false, false, true]
+            ])
+        );
+        assert_eq!(value["actions"], json!([]));
+        assert_eq!(value["action"], json!([false, false, true]));
+        let listing = if keys.len() == 20 {
+            format!(" Available tools: {} (20).", keys.join(", "))
+        } else {
+            " Similar: browser_use. Object.keys(tools) lists all 21.".to_owned()
+        };
+        assert_eq!(
+            value["miss"],
+            json!([
+                "TypeError",
+                format!(
+                    "tools.browser_watch is not available in this codemode run.{listing} Not every tool is available inside programs; call a missing one directly, outside the program. To wait inside a program, use waitFor or sleep."
+                )
+            ])
+        );
+        assert_eq!(
+            value["actionMiss"],
+            json!([
+                "TypeError",
+                "tools.contacts.contacts_lis is not available in this codemode run. Object.keys(tools.contacts) lists all 0."
+            ])
+        );
+        assert_eq!(
+            value["omitted"],
+            json!([
+                "HostError", "step_hook_approval", "bash_watch was left out for approval.", "refused", {"module":"aft"}
+            ])
+        );
+        assert_eq!(
+            value["admitted"],
+            json!([
+                "HostError",
+                "step_hook_approval",
+                "ability_use isn't available in programs: a module asks a person to approve this tool's calls, and a program can't wait for that.",
+                "refused",
+                null
+            ])
+        );
+        assert_eq!(value["alias"], value["admitted"]);
+        assert_eq!(run["call_count"], 3);
+        assert!(
+            rig.core
+                .abilities
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .calls
+                .is_empty()
+        );
+        assert_eq!(rig.core.state.lock().unwrap().0, 0);
+    }
+}
+
+#[test]
+fn approval_blocked_original_spelling_does_not_get_a_hint() {
+    let rig = rig_with_reply(serde_json::from_str(CODEMODE_REPLY).unwrap());
+    *rig.core.checker.lock().unwrap() = Some(checks::Checker::Approval);
+    let entry = basal_host::run_scope::CatalogEntry {
+        tool: "ability-use-extra".into(),
+        module: "cerebellum".into(),
+        op: "ability_use".into(),
+    };
+    rig.core.extra_entries.lock().unwrap().push(entry);
+    let result = call(
+        &rig,
+        "blocked-original-name",
+        "return tools['ability-use-extra'];",
+        Duration::from_secs(30),
+    );
+    let error = &result["structuredContent"]["error"];
+    assert_eq!(error["code"], "script", "{result}");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("Available tools: browser_use (1)."),
+        "{message}"
+    );
+    assert!(!message.contains("ability_use_extra"), "{message}");
+}
+
+#[test]
 fn codemode_ability_list_supplies_names_and_routes_calls_without_shadowing_tools() {
     let rig = rig_with_reply(serde_json::from_str(CODEMODE_REPLY).unwrap());
     let reply = call(
