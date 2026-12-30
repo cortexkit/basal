@@ -457,10 +457,15 @@ pub(super) fn summary(
                 let run = &flow["last_run"];
                 let last = if run.is_object() {
                     let mut last = format!("{} ({})", field(run, "state"), field(run, "run_id"));
+                    // Without the time, an automation that stopped running
+                    // days ago looks healthy.
+                    if !run["ended_at"].is_null() {
+                        last.push_str(&format!(" at {}", timestamp(&run["ended_at"])));
+                    }
                     // `flow.list` sets `error_kind` only for runs that did
-                    // not succeed; a successful run's line stays as it was.
+                    // not succeed.
                     if let Some(kind) = run["error_kind"].as_str() {
-                        last.push_str(&format!(" at {}; {kind}", timestamp(&run["ended_at"])));
+                        last.push_str(&format!("; {kind}"));
                         if let Some(error) = run["error"].as_str() {
                             last.push_str(&format!(": {error}"));
                         }

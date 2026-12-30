@@ -5,6 +5,9 @@ use crate::{InstallError, InstallRequest, cards};
 use basal_host::consent::CarriedApproval;
 use std::collections::BTreeSet;
 
+#[path = "../../../basal-module/tests/common/automation_words.rs"]
+mod automation_words;
+
 const SCRIPT: &str = "return 1;";
 const INSTALL_ID: &str = "0123456789abcdef0123456789abcdef";
 
@@ -555,8 +558,8 @@ fn approval_wording_titles_only_templates_as_templates() {
     let mut template_input = input(template, &[]);
     let mut ordinary_input = input(manifest, &[]);
     for (update, template_title, flow_title) in [
-        (false, "New template", "New flow"),
-        (true, "Template update", "Flow update"),
+        (false, "New template", "New automation"),
+        (true, "Template update", "Automation update"),
     ] {
         template_input.history.has_earlier_version = update;
         ordinary_input.history.has_earlier_version = update;
@@ -874,6 +877,7 @@ fn flow_requests_match_handler_captures_with_updated_facts() {
             .unwrap()
             .remove("token_usage")
             .expect("capture carries token_usage");
+        automation_words::say_automation(&mut expected);
         assert_eq!(rendered, expected, "{name}");
         assert_eq!(
             serde_json::to_string(&rendered).unwrap(),
@@ -923,7 +927,7 @@ fn declined_v1_remains_update_history_and_multibyte_changes_are_uncut() {
         .read(|conn| Ok(earlier_flow_version(conn, &v1.flow_id, 2)?))
         .unwrap();
     let params = flow(&input, &details()).unwrap();
-    assert_eq!(params["title"], "Flow update");
+    assert_eq!(params["title"], "Automation update");
     assert_eq!(params["prompt"], "Update “Review the clock” to version 2?");
     assert_eq!(params["changes"]["text"], changes);
     assert_eq!(params["explanation"]["text"], explanation);

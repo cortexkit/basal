@@ -750,12 +750,12 @@ impl Advance {
             return "This Fonso's automations were used on the destination computer after the backup was restored.".into();
         }
         let Some((name, flow)) = &self.flow else {
-            return "this Fonso's automations changed on this computer since its last move".into();
+            return "The destination has changes to this Fonso's automations that the move could overwrite.".into();
         };
         let what = match self.code {
-            "local_runs" => "ran on this computer after the Fonso left",
-            "local_data" => "stored data on this computer after the Fonso left",
-            _ => "has a card or call outcome waiting on this computer",
+            "local_runs" => "ran on the destination computer.",
+            "local_data" => "saved data on the destination computer.",
+            _ => "has an open question or an unconfirmed result on the destination computer.",
         };
         if let Some(name) = name {
             let named = format!("{name} ({flow}) {what}");

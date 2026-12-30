@@ -125,7 +125,7 @@ function commentTimestamp(text) {
 }
 
 function render(repo, kind, number, action, state, history, summary) {
-  const labels = new Map([['issue', 'Issue'], ['pull_request', 'PR'], ['release', 'Release']]);
+  const labels = new Map([['issue', 'Issue'], ['pull_request', 'PR']]);
   const label = labels.get(kind) ?? sanitize(kind);
   const subject = `${repo} ${label} #${sanitize(number)}`;
   // Known actions have fixed words; unknown GitHub actions render as updates.
@@ -216,6 +216,7 @@ async function checkCoverage() {
     ['not_your_project', `${never}. It's in none of your projects, and your GitHub bot isn't connected to it. Check the name. If it's wrong, end this automation and start it with the right one.`],
     ['several_projects', `${never}. It belongs to more than one project on this computer, so no Fonso gets its notices.`],
     ['repository_not_readable', `${never}. The GitHub sign-in on this computer can't read it.`],
+    ['github_account_disconnected', `${never}. CortexKit's GitHub app is no longer connected to the account that owns this repository.`],
     ['no_github_sign_in', `${notYet}, because this computer has no GitHub sign-in. They start by themselves once there is one, so leave this automation running.`],
     ['repository_not_chosen', `${notYet}, because CortexKit's GitHub app may not see it. They start by themselves once the person chooses this repository for the app on GitHub, so tell them and leave this automation running.`],
     ['not_watched_yet', `${notYet}, because Service Connections isn't watching it at the moment. They start by themselves when it does, so leave this automation running.`],
@@ -302,14 +303,17 @@ history.latest_ms = now;
 history.due_ms = isNew ? now : Math.min(now + ROLLING_MS, first + CAP_MS);
 history.is_new = isNew;
 
-const summary = String(body.title ?? '');
+const summary = release ? String(body.name ?? '').trim() : String(body.title ?? '');
 const fields = { repo, kind, number, event_key: eventKey, state: state ?? null,
   first_seen_ms: first, latest_ms: now, due_ms: history.due_ms, observation_count: history.count,
   observation_times: history.times, overflow: Math.max(0, history.count - 6) };
 const links = [{ kind: 'url', url: body.url }];
 for (const comment of history.comments ?? []) links.push({ kind: 'url', url: comment.comment_url });
-const item = boundedDigest(sanitize(`${repo} ${kind} #${number}`), render(repo, kind, number, body.action, state, history, summary),
-  fields, { summary }, links);
+const title = release ? `${repo} release ${number}` : `${repo} ${kind} #${number}`;
+const line = release
+  ? short(`- ${repo} published ${sanitize(number)}${summary ? `: ${sanitize(summary)}` : ''}`, 4096)
+  : render(repo, kind, number, body.action, state, history, summary);
+const item = boundedDigest(sanitize(title), line, fields, { summary }, links);
 await sink.digest(self.agent_id, item, isNew || humanComment ? 'wake' : 'piggyback', { replace_key: key });
 memory.items[key] = history;
 await save(memory);

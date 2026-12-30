@@ -45,7 +45,13 @@ fn service_locks_before_open_and_through_the_last_store_handle() {
     let config = config(&data);
     let prepare = || Module::prepare(&config, None, Arc::new(NoHooks));
     let restoring = RestoreLock::acquire(&data).unwrap();
-    assert!(prepare().err().unwrap().contains("locking the store"));
+    assert!(
+        prepare()
+            .err()
+            .unwrap()
+            .detail
+            .contains("locking the store")
+    );
     assert!(!data.exists());
     drop(restoring);
 
@@ -72,6 +78,7 @@ fn service_refuses_pending_before_creating_an_absent_store() {
         Module::prepare(&config, Some(&replacement), Arc::new(NoHooks))
             .err()
             .expect("an unfinished Undo must prevent startup")
+            .detail
     };
 
     let restoring = RestoreLock::acquire(&data).unwrap();
@@ -99,7 +106,8 @@ fn service_refuses_ready_before_opening_the_existing_store() {
 
     let error = Module::prepare(&config, Some(&decision()), Arc::new(NoHooks))
         .err()
-        .unwrap();
+        .unwrap()
+        .detail;
     assert_eq!(error, UNFINISHED_UNDO);
     assert_eq!(fs::read(&ready).unwrap(), b"malformed record");
     assert_eq!(
@@ -124,6 +132,7 @@ fn service_refuses_unreadable_and_dangling_handoff_names() {
         Module::prepare(&config, None, Arc::new(NoHooks))
             .err()
             .expect("an unfinished Undo must prevent startup")
+            .detail
     };
 
     fs::write(&ready, b"unreadable record").unwrap();
@@ -226,7 +235,8 @@ fn service_refuses_invalid_restore_before_changing_rows_with_or_without_replacem
     for replacement in [Some(&decision), None] {
         let error = Module::prepare(&config, replacement, Arc::new(NoHooks))
             .err()
-            .unwrap();
+            .unwrap()
+            .detail;
         assert!(
             error.contains("missing restore.local_initialization"),
             "{error}"

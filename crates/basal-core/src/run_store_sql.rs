@@ -620,11 +620,11 @@ pub(crate) fn close_history_lost(
         first_claim_at: None,
         ended_at: now,
         state: RunState::Cancelled,
-        error_kind: Some("history_lost".into()),
-        error_detail: Some(
-            "Run log lost during restore; call detail and unfolded accounting are unavailable. Flow windows may under-count once."
-                .into(),
-        ),
+        error_kind: Some(crate::run_decisions::HISTORY_LOST.into()),
+        error_detail: Some(match mode {
+            LostSnapshotMode::LiveReconcile => "An update was undone or a backup was restored while this run was under way. It isn't known how far it got, so it ended and nothing was sent again.",
+            LostSnapshotMode::OfflineRestore => "Run log lost during restore; call detail and unfolded accounting are unavailable. Flow windows may under-count once.",
+        }.into()),
         result: None,
         result_size: 0,
         call_counts: serde_json::json!({"history":"lost","detail":"unavailable","accounting":"unavailable"}),

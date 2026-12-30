@@ -548,7 +548,7 @@ impl Engine {
         // cannot read. Serving on cannot fix either; a restart runs
         // recovery.
         if !(matches!(e, CoreError::Unavailable(_)) && self.stopping()) {
-            self.inner.fatal.raise(why.clone());
+            self.inner.fatal.raise_core(&e, why.clone());
         }
         why
     }
@@ -818,7 +818,7 @@ impl Engine {
             Err(e) => {
                 inner
                     .fatal
-                    .raise(format!("reading replay size for {run_id}: {e}"));
+                    .raise_core(&e, format!("reading replay size for {run_id}: {e}"));
                 return;
             }
         };
@@ -835,7 +835,9 @@ impl Engine {
                 // `Runtime::activate` returns an error only when claiming
                 // the run failed in the store; everything after the claim
                 // is reported as an ending.
-                inner.fatal.raise(format!("activating {run_id}: {e}"));
+                inner
+                    .fatal
+                    .raise_core(&e, format!("activating {run_id}: {e}"));
                 false
             }
             Some(Ok(end)) => {
@@ -882,13 +884,17 @@ impl Engine {
     /// An activation ended on a store failure. During shutdown that is the
     /// planned stop, and the run resumes at the next start, so it is logged
     /// as such rather than raised as a fault.
-    fn store_ended(&self, run_id: &str, detail: &str) {
+    fn store_ended(&self, run_id: &str, detail: &str, error: Option<&CoreError>) {
         if self.inner.wake.snapshot().1 {
             tracing::info!(
                 target: "engine",
                 run = %run_id,
                 "activation stopped for shutdown; the run resumes at the next start: {detail}"
             );
+        } else if let Some(error) = error {
+            self.inner
+                .fatal
+                .raise_core(error, format!("activation of {run_id}: {detail}"));
         } else {
             self.inner
                 .fatal
@@ -911,14 +917,18 @@ impl Engine {
             // `running` with no activation driving it, and only recovery at
             // the next start puts it back in line.
             ActivationEnd::Failed { kind, detail } if kind == "store" => {
-                self.store_ended(run_id, &detail);
+                self.store_ended(run_id, &detail, None);
+                false
+            }
+            ActivationEnd::StoreDamaged(error) => {
+                self.store_ended(run_id, &error.to_string(), Some(&error));
                 false
             }
             // The store was cut under the activation: shutdown cuts it on
             // purpose, and `Store::cut` simulates a storage failure. Every
             // later write fails.
             ActivationEnd::Crashed => {
-                self.store_ended(run_id, "the store was cut");
+                self.store_ended(run_id, "the store was cut", None);
                 false
             }
             ActivationEnd::Waiting { .. } | ActivationEnd::NotRunnable { .. } => false,
@@ -1298,7 +1308,7 @@ impl Engine {
                         engine
                             .inner
                             .fatal
-                            .raise(format!("processing agent retirements: {error}"));
+                            .raise_core(&error, format!("processing agent retirements: {error}"));
                     }
                 })
                 .0,

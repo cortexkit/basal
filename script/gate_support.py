@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
 
 
 def git(*args):
@@ -24,6 +23,10 @@ def tracked_paths():
 
 
 def workspace():
+    # The Mac shell and signing tests need no manifest reader and run with
+    # Apple's Python. The full gate still requires Python 3.11 or newer.
+    import tomllib
+
     manifest = tomllib.loads(Path("Cargo.toml").read_text())
     packages = {}
     for pattern in manifest["workspace"]["members"]:

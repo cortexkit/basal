@@ -737,13 +737,9 @@ fn on_create_github_activity_runs_once_with_a_null_or_dated_expiry() {
     use crate::templates::InstanceLifetimeRequest;
 
     let f = Fixture::new("ongoing-github-activity");
-    let mut manifest: Value = serde_json::from_str(include_str!(
-        "../../../templates/github-repo-events/manifest.json"
-    ))
-    .unwrap();
-    manifest["template"]["max_lifetime"] = json!("until_stopped");
+    let manifest = include_str!("../../../templates/github-repo-events/manifest.json");
     let script = include_str!("../../../templates/github-repo-events/flow.js");
-    crate::test_support::seed_stored_version(&f.rt, script, &manifest.to_string(), true).unwrap();
+    crate::test_support::seed_stored_version(&f.rt, script, manifest, true).unwrap();
     let start = |lifetime| {
         f.rt.instantiate_selected_with_lifetime(
             "github-repo-events",
@@ -1778,9 +1774,17 @@ pub(crate) fn crash_case(boundary: Boundary) {
     drop(path);
     f.cleanup = false;
     drop(f);
-    let restarted = Fixture::open(dir);
     let committed = boundary == Boundary::AdmissionCommitted;
-    assert_eq!(restarted.count("live_runs"), if committed { 2 } else { 0 });
+    {
+        // Look before the runtime starts: this fixture has no run log, so a
+        // start takes the runs for ones whose log was lost and ends them.
+        let store = Store::open(dir.join("core.db"), Durability::throwaway()).unwrap();
+        let live: i64 = store
+            .read(|c| Ok(c.query_row("SELECT count(*) FROM live_runs", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(live, if committed { 2 } else { 0 });
+    }
+    let restarted = Fixture::open(dir);
     assert_eq!(
         restarted.count("event_receipts"),
         if committed { 2 } else { 0 }

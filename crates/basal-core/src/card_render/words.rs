@@ -513,12 +513,16 @@ pub(super) fn sink(sink: &Sink, names: &AgentNames) -> String {
         Some("silent") => ", quietly",
         _ => "",
     };
-    let through = if sink.break_through {
-        ", even during do-not-disturb"
+    let through = quiet_hours(sink);
+    format!("{target}{how}{through}")
+}
+
+fn quiet_hours(sink: &Sink) -> &'static str {
+    if sink.break_through {
+        ", even during quiet hours"
     } else {
         ""
-    };
-    format!("{target}{how}{through}")
+    }
 }
 
 /// Compact install reviews name the recipient as a Fonso and lead with
@@ -531,11 +535,7 @@ pub(super) fn notification(sink: &Sink) -> String {
         Some(agent) => agent.to_owned(),
     };
     if sink.delivery.as_deref() == Some("wake") {
-        let through = if sink.break_through {
-            ", even during do-not-disturb"
-        } else {
-            ""
-        };
+        let through = quiet_hours(sink);
         format!("Wakes {recipient}{through}")
     } else {
         let recipient = if recipient.starts_with("this Fonso") || recipient.starts_with("a Fonso") {
@@ -564,12 +564,12 @@ pub(super) fn missing_event(event: &Event, backup: Option<&Schedule>) -> String 
     };
     match backup {
         Some(backup) => format!(
-            "{who} doesn't send its {} event yet, so for now this flow runs only {}.",
+            "{who} doesn't send its {} event yet, so for now this automation runs only {}.",
             event.name,
             schedule(backup, false)
         ),
         None => format!(
-            "{who} doesn't send its {} event yet, so this flow won't run until it does.",
+            "{who} doesn't send its {} event yet, so this automation won't run until it does.",
             event.name
         ),
     }

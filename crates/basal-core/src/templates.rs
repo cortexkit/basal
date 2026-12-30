@@ -1321,10 +1321,13 @@ fn agent_refusal<E>(
     match known {
         Ok(Some(id)) if id == agent => None,
         Ok(_) => Some(refused("agent_unknown", Value::Null)),
-        Err(_) => Some(refused(
-            basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE,
-            json!({"retryable": true}),
-        )),
+        Err(_) => Some(TemplateError::Refused(Refusal {
+            code: basal_host::catalog::AGENT_REGISTRY_UNAVAILABLE,
+            message: Some(
+                "Automations couldn't check the list of Fonsos. This request didn't create or change an automation. Try again in a few seconds.".into(),
+            ),
+            detail: json!({"retryable": true}),
+        })),
     }
 }
 
@@ -1688,7 +1691,12 @@ fn requested_end(
             without_end_capability,
         } => {
             if matches!(limit, TemplateLifetime::Dated(_)) {
-                return Err(invalid_duration());
+                return Err(Refusal {
+                    message: Some(
+                        "Missing expires_in. Specify how long this automation should run.".into(),
+                    ),
+                    ..invalid_duration()
+                });
             }
             if live && let Some(Some(end)) = previous_deadline {
                 return Ok((end, false));

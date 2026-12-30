@@ -378,9 +378,10 @@ fn published_manifest_is_global_with_only_ci_v2_repo_filters_and_minimal_grants(
     Manifest::parse_ordinary(MANIFEST).unwrap();
     let value: Value = serde_json::from_str(MANIFEST).unwrap();
     assert_eq!(value["audience"], json!({"kind":"global"}));
-    assert_eq!(value["version"], 22);
+    assert_eq!(value["version"], 24);
     println!(
-        "ci-failure-router v22 code hash: {}",
+        "ci-failure-router v{} code hash: {}",
+        value["version"],
         basal_core::ids::hex(&basal_core::ids::code_hash(SCRIPT, &value.to_string()))
     );
     assert!(
@@ -540,7 +541,7 @@ fn bindings_read_errors_without_cache_fail_the_run_visibly() {
 }
 
 #[test]
-fn live_binding_overrides_an_unbound_repo_fallback() {
+fn a_repository_has_an_owner_only_while_its_binding_exists() {
     let t = Test::new();
     let mut snapshot = github_bindings::snapshot();
     snapshot["bindings"].as_array_mut().unwrap().push(json!({
@@ -551,13 +552,22 @@ fn live_binding_overrides_an_unbound_repo_fallback() {
         .unwrap()
         .sort_by_key(|b| b["repository"].as_str().unwrap().to_owned());
     t.host.bindings.set(github_bindings::reply(snapshot));
+    t.host.mock.set_clock(common::T0 as f64);
     t.ci(job("cortexkit/motor-private", 101));
     assert_eq!(t.writes().len(), 1);
     assert_eq!(t.writes()[0]["agent"], PLEX);
+
+    // Without the binding, the next refresh leaves the repository unowned.
+    t.host
+        .bindings
+        .set(github_bindings::reply(github_bindings::snapshot()));
+    t.host.mock.set_clock((common::T0 + 600_000) as f64);
+    t.ci(job("cortexkit/motor-private", 102));
+    assert_eq!(t.writes().len(), 1);
 }
 
 #[test]
-fn unmapped_repos_write_nothing_without_a_fallback() {
+fn unmapped_repos_write_nothing() {
     let t = Test::new();
     for repo in [
         "cortexkit/opencode-interceptor",
@@ -638,15 +648,23 @@ fn workflow_titles_and_bodies_name_the_actual_workflow() {
         t.ci(finished);
     }
     let writes = t.writes();
-    for write in &writes {
-        assert!(
-            write["item"]["body"]
-                .as_str()
-                .unwrap()
-                .contains("Workflow Smoke")
-        );
+    assert!(
+        writes[0]["item"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Workflow Smoke")
+    );
+    for (index, write) in writes.iter().enumerate() {
         assert_eq!(write["item"]["data"]["observed"]["workflow"], "Smoke");
         assert_eq!(write["replace_key"], "ci:cortexkit/basal:42:1");
+        if index > 0 {
+            assert!(
+                !write["item"]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Workflow Smoke")
+            );
+        }
     }
     assert_eq!(
         writes[0]["item"]["title"],
@@ -1136,7 +1154,7 @@ fn finished_run_line_shows_the_utc_finish_time() {
         writes[1]["item"]["body"]
             .as_str()
             .unwrap()
-            .contains("\nRun 42, attempt 1, finished red (failure) at 2026-11-02 01:52Z\n"),
+            .starts_with("Run 42, attempt 1, finished red (failure) at 2026-11-02 01:52Z\n"),
         "{}",
         writes[1]["item"]["body"]
     );
@@ -1213,30 +1231,263 @@ fn cancelled_run_after_a_failure_updates_silently() {
 }
 
 #[test]
-fn first_failed_job_wakes_and_later_jobs_are_silent() {
+fn nine_failed_jobs_send_only_the_new_job_after_the_first_wake() {
     let t = Test::new();
-    for id in 101..=107 {
+    for id in 101..=109 {
+        let log = ["writes", "reads", "recovers", "retries", "times_out"]
+            .map(|case| format!("test shard_{id}::bounded_job_log::{case} ... FAILED\n"))
+            .concat();
+        t.job_log(job_log_reply("cortexkit/basal", id, &log));
         t.ci(job("cortexkit/basal", id));
-        let writes = t.writes();
-        assert_eq!(writes.len(), (id - 100) as usize);
+    }
+    t.ci(run("cortexkit/basal", "failure"));
+
+    let writes = t.writes();
+    assert_eq!(writes.len(), 10);
+    let sizes = writes[..9]
+        .iter()
+        .map(|write| serde_json::to_vec(&write["item"]).unwrap().len())
+        .collect::<Vec<_>>();
+    eprintln!(
+        "Nine job digest item bytes: {sizes:?}, total {}",
+        sizes.iter().sum::<usize>()
+    );
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(writes[0]["replace_key"], "ci:cortexkit/basal:42:1");
+    for (id, write) in (102..=109).zip(&writes[1..9]) {
+        let item = &write["item"];
+        let body = item["body"].as_str().unwrap();
+        assert_eq!(write["action"], "silent");
         assert_eq!(
-            writes.last().unwrap()["action"],
-            if id == 101 { "wake" } else { "silent" }
+            write["replace_key"],
+            format!("ci:cortexkit/basal:42:1:{id}")
         );
-        assert_eq!(
-            writes.last().unwrap()["replace_key"],
-            "ci:cortexkit/basal:42:1"
+        assert_eq!(item["title"], writes[0]["item"]["title"]);
+        assert_eq!(body.lines().count(), 2, "{body}");
+        assert!(body.contains(&format!("linux shard {id}")), "{body}");
+        assert!(
+            body.contains(&format!("shard_{id}::bounded_job_log::writes")),
+            "{body}"
         );
         assert!(
-            writes.last().unwrap()["item"]["data"]["observed"]["failed_jobs"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("linux shard {id}"))
+            body.lines()
+                .any(|line| line
+                    == format!("Run 42, attempt 1: {} jobs have failed so far", id - 100)),
+            "{body}"
         );
+        assert_eq!(
+            item["data"]["observed"]["failed_jobs"],
+            format!("linux shard {id}")
+        );
+        assert_eq!(
+            item["links"],
+            json!([{
+                "kind":"url", "url":format!("https://github.com/cortexkit/basal/actions/runs/42/job/{id}")
+            }])
+        );
+        for earlier in 101..id {
+            assert!(
+                !item.to_string().contains(&format!("shard {earlier}")),
+                "{item}"
+            );
+            assert!(
+                !item.to_string().contains(&format!("shard_{earlier}::")),
+                "{item}"
+            );
+        }
     }
+    assert_eq!(writes[9]["action"], "wake");
+    let end = writes[9]["item"]["body"].as_str().unwrap();
+    assert!(!end.contains("linux shard 101"), "{end}");
+    for id in 102..=109 {
+        assert!(end.contains(&format!("linux shard {id}")), "{end}");
+    }
+    assert!(!end.contains("::bounded_job_log::"), "{end}");
+    assert_eq!(
+        end.matches("Their failing tests are in the earlier notices.")
+            .count(),
+        1
+    );
     let run = &t.memory()["runs"]["ci:cortexkit/basal:42:1"];
     assert_eq!(run["firstWakeJobIds"], json!(["101"]));
-    assert_eq!(run["jobs"].as_object().unwrap().len(), 7);
+    assert_eq!(run["jobs"].as_object().unwrap().len(), 9);
+}
+
+#[test]
+fn a_refused_small_job_digest_does_not_hide_its_tests_at_completion() {
+    let t = Test::new();
+    let repo = "cortexkit/basal";
+    t.ci(job(repo, 101));
+    t.job_log(job_log_reply(repo, 102, "test sent::fails ... FAILED\n"));
+    t.ci(job(repo, 102));
+    t.host.refuse.store(true, Ordering::Relaxed);
+    t.job_log(job_log_reply(repo, 103, "test refused::fails ... FAILED\n"));
+    let id = t.ci(job(repo, 103));
+    let done = t.f.module.rt.run(&id).unwrap();
+    let result: Value = serde_json::from_str(done.result.as_ref().unwrap()).unwrap();
+    assert_eq!(result["refusals"][0]["code"], "sink_target_not_in_audience");
+    assert_eq!(
+        t.memory()["runs"]["ci:cortexkit/basal:42:1"]["jobDigestTestIds"],
+        json!(["102"])
+    );
+    t.ci(run(repo, "failure"));
+    let writes = t.writes();
+    assert_eq!(writes.len(), 4);
+    assert_eq!(writes[2]["action"], "silent");
+    assert_eq!(writes[3]["action"], "wake");
+    let end = writes[3]["item"]["body"].as_str().unwrap();
+    assert!(
+        end.contains("linux shard 103\nFailing tests: refused::fails"),
+        "{end}"
+    );
+    assert!(!end.contains("sent::fails"), "{end}");
+    assert!(
+        end.contains("Their failing tests are in the earlier notices."),
+        "{end}"
+    );
+}
+
+#[test]
+fn completion_reads_old_saved_state_without_assuming_test_summaries_were_sent() {
+    let t = Test::new();
+    let key = "ci:cortexkit/basal:42:1";
+    let completed = "2027-01-01T12:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    let old = json!({
+        "newest": completed, "unmapped": 0, "mainFailures": {},
+        "runs": { (key): {
+            "jobs": {"101": "linux shard 101", "102": "linux shard 102"},
+            "links": ["https://github.com/cortexkit/basal/actions/runs/42/job/101"],
+            "completed": completed, "branch": "main", "sha": "0123456789ab", "conclusion": "failure",
+            "supersessionChecked": true, "superseded": false, "firstWakeJobIds": ["101"],
+            "failingTests": {"102": {"names": ["old::fails"], "more": 0, "partial": false}}
+        }}
+    }).to_string();
+    t.f.module.rt.store().write(|tx| {
+        tx.execute(
+            "INSERT INTO kv(flow_id,key,value,bytes,revision) VALUES ('ci-failure-router','ci-router',?1,?2,1)",
+            (&old, old.len() as i64),
+        )?;
+        Ok(())
+    }).unwrap();
+
+    t.ci(run("cortexkit/basal", "failure"));
+    let writes = t.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(writes[0]["replace_key"], key);
+    let body = writes[0]["item"]["body"].as_str().unwrap();
+    assert!(
+        body.contains("Failed since first notice: linux shard 102"),
+        "{body}"
+    );
+    assert!(body.contains("Failing tests: old::fails"), "{body}");
+    assert!(!body.contains("earlier notices"), "{body}");
+    assert_eq!(t.memory()["runs"][key]["firstWakeJobIds"], json!(["101"]));
+}
+
+#[test]
+fn a_small_job_digest_omits_a_key_over_200_utf8_bytes() {
+    let t = Test::new();
+    let attempt = "é".repeat(88);
+    for id in 101..=102 {
+        let mut event = job("cortexkit/basal", id);
+        event["run_attempt"] = json!(attempt);
+        t.ci(event);
+    }
+    let writes = t.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(
+        writes[0]["replace_key"],
+        format!("ci:cortexkit/basal:42:{attempt}")
+    );
+    assert_eq!(writes[1]["action"], "silent");
+    assert!(writes[1].get("replace_key").is_none());
+    assert_eq!(
+        writes[1]["item"]["data"]["observed"]["failed_jobs"],
+        "linux shard 102"
+    );
+}
+
+fn on_early_train(mut event: Value) -> Value {
+    event["head_branch"] = json!("train/early-2027-01-01");
+    event
+}
+
+#[test]
+fn early_train_reads_job_logs_now_and_wakes_once_at_completion() {
+    let t = Test::new();
+    let repo = "cortexkit/aft";
+    for id in 101..=102 {
+        t.job_log(job_log_reply(
+            repo,
+            id,
+            &format!("test shard_{id}::fails ... FAILED\n"),
+        ));
+        t.ci(on_early_train(job(repo, id)));
+        assert!(t.writes().is_empty());
+        assert_eq!(t.job_log_reads().len(), (id - 100) as usize);
+    }
+    assert_eq!(t.reads().len(), 1);
+    t.ci(on_early_train(run(repo, "failure")));
+    let writes = t.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(writes[0]["replace_key"], "ci:cortexkit/aft:42:1");
+    let body = writes[0]["item"]["body"].as_str().unwrap();
+    for id in 101..=102 {
+        assert!(
+            body.contains(&format!(
+                "linux shard {id}\nFailing tests: shard_{id}::fails"
+            )),
+            "{body}"
+        );
+    }
+    assert_eq!(t.job_log_reads().len(), 2);
+    assert_eq!(t.reads().len(), 1);
+    t.ci(on_early_train(job(repo, 103)));
+    assert_eq!(t.writes().len(), 1);
+    assert_eq!(
+        t.memory()["runs"]["ci:cortexkit/aft:42:1"]["jobs"]["103"],
+        "linux shard 103"
+    );
+}
+
+#[test]
+fn early_train_checks_supersession_before_reading_any_logs() {
+    let t = Test::new();
+    let repo = "cortexkit/aft";
+    t.supersession(supersession_reply(repo, 42, true));
+    t.ci(on_early_train(job(repo, 101)));
+    t.ci(on_early_train(run(repo, "failure")));
+    assert_eq!(t.reads().len(), 1);
+    assert!(t.job_log_reads().is_empty());
+    assert!(t.writes().is_empty());
+}
+
+#[test]
+fn early_train_without_known_started_jobs_wakes_for_the_first_late_failure() {
+    let t = Test::new();
+    let repo = "cortexkit/aft";
+    let mut unstarted = job(repo, 101);
+    unstarted["runner_name"] = Value::Null;
+    t.ci(on_early_train(unstarted));
+    assert!(t.writes().is_empty());
+    t.ci(on_early_train(run(repo, "failure")));
+    assert_eq!(t.writes()[0]["action"], "silent");
+    t.ci(on_early_train(job(repo, 102)));
+    t.ci(on_early_train(job(repo, 103)));
+    let writes = t.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[1]["action"], "wake");
+    let body = writes[1]["item"]["body"].as_str().unwrap();
+    assert!(
+        body.contains("Failed jobs: linux shard 101 (not started), linux shard 102"),
+        "{body}"
+    );
+    assert!(body.contains("finished red (failure)"), "{body}");
 }
 
 fn assert_failing_tests(log: &str, expected: &str) {
@@ -1380,7 +1631,7 @@ fn job_log_names_are_deduplicated_bounded_and_control_free() {
 }
 
 #[test]
-fn job_log_request_bytes_are_pinned_and_names_survive_digest_rewrites() {
+fn job_log_request_bytes_are_pinned_and_duplicate_deliveries_do_not_reread() {
     let t = Test::new();
     t.job_log(job_log_reply(
         "cortexkit/basal",
@@ -1403,12 +1654,9 @@ fn job_log_request_bytes_are_pinned_and_names_survive_digest_rewrites() {
     let writes = t.writes();
     assert_eq!(writes[1]["action"], "silent");
     let body = writes[1]["item"]["body"].as_str().unwrap();
+    assert!(!body.contains("first::fails"), "{body}");
     assert!(
-        body.contains("linux shard 101\nFailing tests: first::fails"),
-        "{body}"
-    );
-    assert!(
-        body.contains("linux shard 102\nFailing tests: second::fails"),
+        body.contains("linux shard 102; Failing tests: second::fails"),
         "{body}"
     );
     t.ci(job("cortexkit/basal", 102));
@@ -1420,21 +1668,22 @@ fn job_log_request_bytes_are_pinned_and_names_survive_digest_rewrites() {
     assert_eq!(writes[3]["action"], "silent");
     for write in &writes[2..] {
         let body = write["item"]["body"].as_str().unwrap();
-        assert!(body.contains("Failing tests: second::fails"), "{body}");
+        assert!(
+            body.contains("Their failing tests are in the earlier notices."),
+            "{body}"
+        );
+        assert!(!body.contains("second::fails"), "{body}");
         assert!(!body.contains("first::fails"), "{body}");
     }
     t.ci(run("cortexkit/basal", "success"));
     let writes = t.writes();
     let body = writes.last().unwrap()["item"]["body"].as_str().unwrap();
     assert!(
-        body.contains("Previously failing tests: first::fails"),
+        body.contains("Previously failed since first notice: linux shard 102"),
         "{body}"
     );
-    assert!(
-        body.contains("Previously failing tests: second::fails"),
-        "{body}"
-    );
-    assert!(!body.lines().any(|line| line.starts_with("Failing tests:")));
+    assert!(!body.contains("first::fails"), "{body}");
+    assert!(!body.contains("second::fails"), "{body}");
     assert_eq!(t.job_log_reads().len(), 2);
 }
 
@@ -1502,12 +1751,9 @@ fn truncated_log_tail_reports_only_names_present_in_the_tail() {
     assert!(!body.contains("more"));
     t.ci(run("cortexkit/basal", "failure"));
     let updated = t.writes();
-    assert!(
-        updated.last().unwrap()["item"]["body"]
-            .as_str()
-            .unwrap()
-            .contains("Failing tests (partial log): tail::only")
-    );
+    let end = updated.last().unwrap()["item"]["body"].as_str().unwrap();
+    assert!(end.contains("1 job failed in total"), "{end}");
+    assert!(!end.contains("tail::only"), "{end}");
     assert_eq!(t.job_log_reads().len(), 1);
 }
 
@@ -1616,10 +1862,17 @@ fn many_failing_test_summaries_fit_the_digest_and_memory_limits() {
     for id in 1..=7 {
         log.push_str(&format!("(fail) test_{id}_{}\n", "é🦀".repeat(100)));
     }
-    t.job_log(job_log_reply("cortexkit/basal", 101, &log));
+    let repo = "cortexkit/aft";
+    let branch = "train/early-summary-limits";
+    t.job_log(job_log_reply(repo, 101, &log));
     for id in 101..=108 {
-        t.ci(job("cortexkit/basal", id));
+        let mut event = job(repo, id);
+        event["head_branch"] = json!(branch);
+        t.ci(event);
     }
+    let mut end = run(repo, "failure");
+    end["head_branch"] = json!(branch);
+    t.ci(end);
     let writes = t.writes();
     let body = writes.last().unwrap()["item"]["body"].as_str().unwrap();
     assert!(body.len() <= 4096);
@@ -1664,7 +1917,13 @@ fn digest_body_never_repeats_title_or_reports_unavailable_test_names() {
     );
     assert_eq!(
         green_item["body"],
-        "Workflow CI\nPreviously failed: linux shard 101\nRun 42, attempt 1, finished green (success) at 2027-01-01 12:45Z\nCommit 0123456789ab"
+        "Run 42, attempt 1, finished green (success) at 2027-01-01 12:45Z\n1 job failed in total"
+    );
+    assert_eq!(
+        green_item["links"],
+        json!([{
+            "kind":"url", "url":"https://github.com/cortexkit/basal/actions/runs/42"
+        }])
     );
     assert_eq!(red_item["title"], "cortexkit/basal: CI failed on main");
     assert_eq!(
@@ -1874,7 +2133,7 @@ fn protected_branches_wake_whoever_started_the_run() {
 }
 
 #[test]
-fn failed_jobs_grow_one_silent_item_on_any_branch() {
+fn fleet_branch_job_and_timeout_updates_keep_their_own_links() {
     let t = Test::new();
     for id in 101..=103 {
         let mut body = job("cortexkit/basal", id);
@@ -1888,24 +2147,31 @@ fn failed_jobs_grow_one_silent_item_on_any_branch() {
         let last = writes.last().unwrap();
         assert_eq!(last["agent"], BASAL);
         assert_eq!(last["action"], if id == 101 { "wake" } else { "silent" });
-        assert_eq!(last["replace_key"], "ci:cortexkit/basal:42:1");
-        let names = (101..=id)
-            .map(|n| format!("linux shard {n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        assert_eq!(
+            last["replace_key"],
+            if id == 101 {
+                "ci:cortexkit/basal:42:1".to_owned()
+            } else {
+                format!("ci:cortexkit/basal:42:1:{id}")
+            }
+        );
         assert_eq!(
             last["item"]["title"],
             "cortexkit/basal: CI failed on feature/ci"
         );
+        let body = last["item"]["body"].as_str().unwrap();
+        let label = if id == 101 {
+            "Failed jobs"
+        } else {
+            "Failed job"
+        };
         assert!(
-            last["item"]["body"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("Failed jobs: {names}"))
+            body.contains(&format!("{label}: linux shard {id}")),
+            "{body}"
         );
         assert_eq!(
-            last["item"]["links"].as_array().unwrap().len(),
-            (id - 100) as usize
+            last["item"]["links"],
+            json!([{"kind":"url", "url":format!("https://github.com/cortexkit/basal/actions/runs/42/job/{id}")}])
         );
     }
     assert_eq!(t.memory()["runs"].as_object().unwrap().len(), 1);
@@ -2330,12 +2596,12 @@ fn a_job_that_arrives_after_its_run_finished_keeps_how_the_run_ended() {
         (
             "success",
             "cortexkit/basal: CI green again on main",
-            "Previously failed: linux shard 101, linux shard 102\nRun 42, attempt 1, finished green (success) at 2027-01-01 12:45Z",
+            "Previously failed: linux shard 102\nRun 42, attempt 1: 2 jobs failed; finished green (success) at 2027-01-01 12:45Z",
         ),
         (
             "failure",
             "cortexkit/basal: CI failed on main",
-            "Failed jobs: linux shard 101, linux shard 102\nRun 42, attempt 1, finished red (failure) at 2027-01-01 12:45Z",
+            "Failed job: linux shard 102\nRun 42, attempt 1: 2 jobs failed; finished red (failure) at 2027-01-01 12:45Z",
         ),
     ] {
         let t = Test::new();
@@ -2351,9 +2617,15 @@ fn a_job_that_arrives_after_its_run_finished_keeps_how_the_run_ended() {
         let writes = t.writes();
         assert_eq!(writes.len(), 3, "{conclusion}");
         assert_eq!(writes[2]["action"], "silent", "{conclusion}");
-        assert_eq!(writes[2]["replace_key"], writes[0]["replace_key"]);
+        assert_eq!(writes[2]["replace_key"], "ci:cortexkit/basal:42:1:102");
         let item = &writes[2]["item"];
         assert_eq!(item["title"], title);
+        assert_eq!(
+            item["links"],
+            json!([{
+                "kind":"url", "url":"https://github.com/cortexkit/basal/actions/runs/42/job/102"
+            }])
+        );
         let body = item["body"].as_str().unwrap();
         assert!(body.contains(ended), "{conclusion}: {body}");
         assert_eq!(item["data"]["observed"]["conclusion"], conclusion);

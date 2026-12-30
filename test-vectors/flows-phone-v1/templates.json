@@ -66,6 +66,31 @@
       },
       "title": null,
       "version": 2
+    },
+    {
+      "copies": 0,
+      "made_by": {
+        "agents": true
+      },
+      "name": "synthetic-self",
+      "params": [
+        {
+          "max": "1d",
+          "min": "5m",
+          "name": "every",
+          "required": true,
+          "title": "Check every",
+          "type": "duration"
+        }
+      ],
+      "purpose": "A test flow.",
+      "requires": {
+        "modules": [
+          "mock"
+        ]
+      },
+      "title": "Synthetic flow",
+      "version": 1
     }
   ]
 }

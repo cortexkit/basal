@@ -383,8 +383,10 @@ fn assert_files_sample(text: &str) {
 }
 
 fn assert_filing_matches_sample(filed: &Value, expected: &Value, label: &str) {
+    let mut expected = expected.clone();
+    common::automation_words::say_automation(&mut expected);
     let (pinned, current) =
-        common::pinned_cards::without_token_usage(expected.clone(), filed.clone(), "/flow_install");
+        common::pinned_cards::without_token_usage(expected, filed.clone(), "/flow_install");
     assert_eq!(pinned.to_string(), current.to_string(), "{label}");
 }
 

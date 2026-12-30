@@ -25,9 +25,10 @@ use subc_protocol::{ErrorBody, Principal};
 /// before had revision 0 and no words; the contract lets words change only
 /// with a higher revision, so a display server that kept the old view replaces
 /// it, and the schema pins stay the same. Codemode's second revision tells
-/// reading on in a result apart from running a program.
+/// reading on in a result apart from running a program. The flow tool's
+/// second revision uses the name shown in the app, Automations.
 const CODEMODE_REVISION: u64 = 2;
-const FLOW_REVISION: u64 = 1;
+const FLOW_REVISION: u64 = 2;
 
 /// The `action` of a codemode call that read on in an earlier result. A call
 /// that ran a program has no `action`.
@@ -59,12 +60,12 @@ fn codemode_summary() -> Summary {
 /// changes a flow counts as an edit so the collapsed view never hides it.
 /// Calls on the same `flow_id` count once.
 fn flow_summary() -> Summary {
-    let mut checked = SummaryCase::new("Checked flows", "Checking flows");
+    let mut checked = SummaryCase::new("Checked automations", "Checking automations");
     checked.when = Some(SummaryWhen::new("action", json!(["list", "events"])));
     checked.kind = Some("housekeeping".into());
 
     let on_flow = |action: Value, verb: &str, now: &str, kind: &str| {
-        let mut case = counted(verb, now, "flow", "flows", kind);
+        let mut case = counted(verb, now, "automation", "automations", kind);
         case.when = Some(SummaryWhen::new("action", action));
         case.same = Some("flow_id".into());
         case.what = Some(SummaryWhat::new("flow_id", None));

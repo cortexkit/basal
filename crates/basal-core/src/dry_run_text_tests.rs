@@ -557,7 +557,7 @@ fn a_one_shot_reminder_names_its_time() {
     );
     assert_eq!(
         text.would,
-        ["End this flow instance, so it doesn't run again"]
+        ["End this automation instance, so it doesn't run again"]
     );
 }
 

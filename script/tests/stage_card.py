@@ -16,6 +16,8 @@ from zipfile import ZipFile
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "stage.sh"
+PRELUDES = [(SCRIPT.parents[1] / "crates/basal-worker/src" / name).read_text(encoding="utf-8")
+            for name in ("prelude.js", "codemode_prelude.js")]
 SOURCE = SCRIPT.read_text()
 # Exercise the production option parser, validation and card functions without
 # running the build/sign/stage side effects, as the offline flow rig tests do.
@@ -118,8 +120,8 @@ class StagePackageChecks(unittest.TestCase):
         for name in ("packages", "control", "scratch"):
             (self.root / name).mkdir()
 
-    def package(self, binary, files):
-        archive = self.root / "packages" / f"{binary}-darwin-arm64.zip"
+    def package(self, binary, files, target="darwin-arm64"):
+        archive = self.root / "packages" / f"{binary}-{target}.zip"
         with ZipFile(archive, "w") as zipped:
             for name, path in files.items():
                 zipped.write(path, name)
@@ -132,7 +134,7 @@ class StagePackageChecks(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def stage_packages(self, sign=False):
+    def stage_packages(self, sign=False, arch="arm64"):
         section = SOURCE.split("# ---------------------------------------------------------------- build\n")[1]
         section = section.split('[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=all)" ]')[0]
         if sign:
@@ -146,12 +148,24 @@ SCRATCH=$2/scratch
 SHA=''' + SHA + '''
 PUSHED=fixture
 BINARIES="ck-basal ck-basal-worker"
+arch=$3
+uname() { if [ "${1:-}" = -m ]; then echo "$arch"; else command uname "$@"; fi; }
 . "$ROOT/script/signing.sh"
 say() { printf '%s\\n' "$*"; }
 die() { echo "$*" >&2; exit 1; }
 ''' + section
-        return subprocess.run(["/bin/sh", "-c", code, str(SCRIPT), str(SCRIPT.parents[1]), str(self.root)],
+        return subprocess.run(["/bin/sh", "-c", code, str(SCRIPT), str(SCRIPT.parents[1]), str(self.root), arch],
                               text=True, capture_output=True, check=False)
+
+    def test_intel_stages_only_the_intel_archives(self):
+        for binary in ("ck-basal", "ck-basal-worker"):
+            member = self.APP_PROGRAM if binary == "ck-basal" else binary
+            self.package(binary, {member: self.text_program(binary, f"Arm {SHA}\n")})
+            self.package(binary, {member: self.text_program(binary, f"Intel {SHA}\n")}, "darwin-x64")
+        result = self.stage_packages(arch="x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for binary in ("ck-basal", "ck-basal-worker"):
+            self.assertEqual((self.root / "control/packages" / binary).read_text(), f"Intel {SHA}\n")
 
     def test_the_bare_programs_come_out_of_old_and_new_packages(self):
         basal = self.text_program("ck-basal", f"module {SHA}\n")
@@ -329,7 +343,8 @@ else:
         self.write_worker(self.stage, 7, staged=True)
         self.write_worker(self.live, 7)
 
-    def write_worker(self, directory, protocol, staged=False, response=None, exit_code=0):
+    def write_worker(self, directory, protocol, staged=False, response=None, exit_code=0,
+                     preludes=PRELUDES):
         needles = ([SHA, "new worker", "new worker", "worker control", "refusing to run unconfined"]
                    if staged else ["old revision", "worker control"])
         binary = directory / "ck-basal-worker"
@@ -342,6 +357,8 @@ assert sys.stdin.buffer.read() == struct.pack(">IBI", 5, 1, 0)
         code += (f"sys.stdout.buffer.write(struct.pack('>IBBII', 10, 105, 3, {protocol}, 0))\n"
                  if response is None else f"sys.stdout.buffer.write({response!r})\n")
         code += f"sys.exit({exit_code})\n"
+        # Like the real worker, the stand-in contains its preludes word for word.
+        code += "".join(f"r'''{prelude}'''\n" for prelude in preludes)
         binary.write_text(code)
         binary.chmod(0o755)
 
@@ -490,6 +507,17 @@ write_card --prepared
                 worker, basal = self.commands(card)
                 self.assertIn("--no-restart", worker)
                 self.assertNotIn("--no-restart", basal)
+
+    def test_changed_prelude_selects_stop_the_world_with_the_same_protocol(self):
+        self.store(7)
+        for changed in range(len(PRELUDES)):
+            with self.subTest(changed=changed):
+                live = [text if i != changed else text.replace("function", "func", 1)
+                        for i, text in enumerate(PRELUDES)]
+                self.assertNotEqual(live[changed], PRELUDES[changed])
+                self.write_worker(self.stage, 12, staged=True)
+                self.write_worker(self.live, 12, preludes=live)
+                self.assertIn("a STOP-THE-WORLD UPDATE", self.success())
 
     def test_stop_the_world_card_golden(self):
         self.store(6)

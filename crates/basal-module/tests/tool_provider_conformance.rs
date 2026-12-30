@@ -834,8 +834,9 @@ impl ToolProviderSubject for Subject {
         let tool = basal_module::tool::catalog_tool();
         let mut input_schema = tool.input_schema.clone();
         input_schema["properties"]["locale"] = json!({"type":"string"});
+        let current = tool.version.expect("codemode declares a version");
         let newer = MinorVersionProbe {
-            version: ToolVersion::new(1, 2, 0),
+            version: ToolVersion::new(current.major, current.minor + 1, 0),
             input_schema,
             arguments: json!({"code":"return 1;","locale":"en"}),
         };

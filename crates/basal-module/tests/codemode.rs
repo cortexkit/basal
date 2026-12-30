@@ -355,11 +355,15 @@ impl Transport for Core {
         let mut answer = json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
             "role":"tool_provider","identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false,
             "tools":[{"name":"echo","execution_mode":"mutating","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}]}]}]});
-        if self.removal_catalog.lock().unwrap().is_some() {
+        if let Some(catalog) = self.removal_catalog.lock().unwrap().as_ref() {
+            // A program can use only the listed tools that the module declares.
+            let tools = catalog.reply["tools"].as_array().unwrap().iter();
             answer["modules"][0]["module_id"] = json!("plexus");
-            answer["modules"][0]["roles"][0]["tools"] = json!([
-                {"name":"web_search","execution_mode":"pure","schema":{"type":"object"}}
-            ]);
+            answer["modules"][0]["roles"][0]["tools"] = tools
+                .map(|tool| {
+                    json!({"name":tool["name"],"execution_mode":"pure","schema":{"type":"object"}})
+                })
+                .collect();
         }
         if self.dynamic_tools.load(Ordering::SeqCst) {
             answer["modules"][0]["capabilities"]["provides"] = json!([
@@ -1382,6 +1386,7 @@ fn a_worker_scope_runs_a_worker_run_that_names_no_agent() {
 #[test]
 fn a_worker_run_that_misses_a_tool_is_told_to_ask_its_fonso() {
     let rig = rig("worker-missing-tool", false);
+    *rig.core.checker.lock().unwrap() = Some(checks::Checker::Approval);
     rig.core.release();
     let result = rig
         .fixture
@@ -1399,6 +1404,8 @@ fn a_worker_run_that_misses_a_tool_is_told_to_ask_its_fonso() {
     let run = &result["structuredContent"];
     assert_eq!(run["error"]["code"], "script", "{run}");
     let message = run["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Available tools: echo (1)."), "{message}");
+    assert!(!message.contains("bash_watch"), "{message}");
     assert!(
         message.contains(
             " Workers have no tools from plugins. If you need one, tell your Fonso what you need.\n"
@@ -2700,7 +2707,7 @@ fn an_unreadable_provider_catalog_drops_its_tools_and_the_run_still_starts() {
     *rig.core.unreadable_catalog.lock().unwrap() = Some("mock".into());
     let program = r#"
         try { await tools.echo({n:1}); }
-        catch (error) { return [error.code, error.detail.reason, error.detail.module, error.message]; }
+        catch (error) { return [error.code, error.detail.reason, error.detail.module, error.message, Object.keys(tools)]; }
         return "sent";
     "#;
     let result = call(&rig, "unreadable-format", program, Duration::from_secs(10));
@@ -2714,7 +2721,8 @@ fn an_unreadable_provider_catalog_drops_its_tools_and_the_run_still_starts() {
             "tool_unavailable",
             "catalog_unreadable",
             "mock",
-            "codemode can't use echo from provider mock: its tool.catalog could not be read for this run: refused (principal_denied): provider catalog refused"
+            "codemode can't use echo from provider mock: its tool.catalog could not be read for this run: refused (principal_denied): provider catalog refused",
+            []
         ])
     );
     assert_eq!(

@@ -333,21 +333,20 @@ pub fn manifest() -> ModuleManifest {
             subc_protocol::manifest::OperationDelivery::WATCH,
         )]))
         .flow_operations(Some(vec!["diagnostics.findings".into()]))
-        // A phone is granted every operation basal declares for phones.
-        // These are the phone Flows screens; Callosum owns the entry's
-        // schema, so the block stays opaque to the daemon.
+        // Callosum checks the app's own pairing. Pairing its host computer
+        // does not grant these operations to the app or the host.
         .provider_declarations(Some(std::collections::BTreeMap::from([(
             "callosum".to_owned(),
             serde_json::json!({
                 "version": 1,
                 "phone_operations": [
-                    {"surface": "management", "name": "flow.details", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.disable", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.enable", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.overview", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.overview_watch", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.templates", "audience": ["phone"]},
-                    {"surface": "management", "name": "flow.uninstall", "audience": ["phone"]}
+                    {"surface": "management", "name": "flow.details", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.disable", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.enable", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.overview", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.overview_watch", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.templates", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "flow.uninstall", "audience": ["phone", "app"]}
                 ]
             })
             .as_object()

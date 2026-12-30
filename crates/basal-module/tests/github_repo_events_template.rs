@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TEMPLATE: &str = "github-repo-events";
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const MANIFEST: &str = include_str!("../../../templates/github-repo-events/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/github-repo-events/flow.js");
 const GLOBAL_MANIFEST: &str = include_str!("../../../flows/github-events/manifest.json");
@@ -208,24 +208,17 @@ impl Test {
             .unwrap();
             "github-events".into()
         } else {
-            let manifest = if duration.is_none() {
-                let mut value: Value = serde_json::from_str(MANIFEST).unwrap();
-                value["template"]["max_lifetime"] = json!("until_stopped");
-                value.to_string()
-            } else {
-                MANIFEST.to_string()
-            };
             let registered = f
                 .module
                 .handle(
                     &Caller::Operator,
                     "package.register",
-                    json!({"manifest":manifest,"script":SCRIPT}),
+                    json!({"manifest":MANIFEST,"script":SCRIPT}),
                 )
                 .unwrap();
             assert_eq!(registered["package"], TEMPLATE);
             let stored = f.module.rt.get_package(TEMPLATE, VERSION).unwrap();
-            assert_eq!(stored["manifest"], manifest);
+            assert_eq!(stored["manifest"], MANIFEST);
             assert_eq!(stored["script"], SCRIPT);
             assert_eq!(registered["outcome"], "card_raised");
             assert!(consent.decide(
@@ -360,8 +353,44 @@ fn opened(fixture: &str) -> Value {
 }
 
 fn release() -> Value {
-    json!({"repo": REPO, "kind": "release", "action": "published", "tag_name": "v1",
-        "title": "Lanterns v1", "url": "https://github.com/fixture-org/lanterns/releases/tag/v1"})
+    json!({"repo": REPO, "kind": "release", "action": "published", "tag": "v1",
+        "name": "Lanterns v1", "url": "https://github.com/fixture-org/lanterns/releases/tag/v1"})
+}
+
+#[test]
+fn release_notices_show_the_tag_and_optional_name_in_both_digests() {
+    for global in [false, true] {
+        let t = Test::new(FLEET_REPO, global);
+        for (index, (name, suffix)) in [
+            (json!("Lanterns v1"), ": Lanterns v1"),
+            (Value::Null, ""),
+            (json!(""), ""),
+            (json!("  \n "), ""),
+            (json!(" A\n\"B\" <C> "), ": A 'B' ‹C>"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut body = release();
+            body["repo"] = json!(FLEET_REPO);
+            body["name"] = name;
+            t.run(RELEASE, FLEET_REPO, body.clone());
+            let writes = t.writes();
+            assert_eq!(writes.len(), index + 1);
+            let write = &writes[index];
+            assert_eq!(write["item"]["title"], format!("{FLEET_REPO} release v1"));
+            assert_eq!(
+                write["item"]["body"],
+                format!("- {FLEET_REPO} published v1{suffix}")
+            );
+            assert_eq!(write["item"]["links"][0]["url"], body["url"]);
+            assert_eq!(write["action"], "piggyback");
+            assert_eq!(
+                write["replace_key"],
+                format!("github:{FLEET_REPO}:release:v1")
+            );
+        }
+    }
 }
 
 #[test]
@@ -369,6 +398,10 @@ fn registers_and_instantiates_with_only_read_grants() {
     let t = Test::new(REPO, false);
     assert!(t.flow_id.starts_with("github-repo-events_"));
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    assert_eq!(
+        manifest["template"],
+        json!({"max_per_agent":100,"max_lifetime":"until_stopped"})
+    );
     assert_eq!(
         manifest["ops"],
         json!([{"module":"plexus","op":"events_get"}, {"module":"plexus","op":"github_read"}])
@@ -463,6 +496,48 @@ fn creation_wakes_the_agent_once_with_the_reason_no_notices_come() {
 }
 
 #[test]
+fn creation_reports_only_that_the_github_connection_ended() {
+    let repo = "example-org/alpha";
+    let reason = "github_account_disconnected";
+    let mut result = json!({"covered":false,"reason":reason,"account":"example-org"});
+    for detail in [
+        "admin_left",
+        "app_removed",
+        "moved",
+        "disconnected",
+        "future",
+    ] {
+        result["disconnected"] = json!(detail);
+        check_disconnected(repo, &result);
+    }
+    result.as_object_mut().unwrap().remove("disconnected");
+    result.as_object_mut().unwrap().remove("account");
+    check_disconnected(repo, &result);
+    result["account"] = json!({"name":"private"});
+    check_disconnected(repo, &result);
+
+    result["covered"] = json!(true);
+    let t = Test::with_coverage(repo, false, recorded(json!({"result":result})));
+    assert!(t.writes().is_empty());
+}
+
+fn check_disconnected(repo: &str, result: &Value) {
+    let t = Test::with_coverage(repo, false, recorded(json!({"result":result})));
+    let writes = t.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["action"], "wake");
+    assert_eq!(
+        writes[0]["item"],
+        json!({
+            "title": format!("No notices for {repo}"),
+            "body": format!("No notices will come for \"{repo}\". CortexKit's GitHub app is no longer connected to the account that owns this repository."),
+            "data": {"repo":repo,"reason":"github_account_disconnected","observed":{}},
+            "links": []
+        })
+    );
+}
+
+#[test]
 fn creation_without_an_end_warns_once_and_keeps_listening() {
     let vector = sample(&coverage_file("not-your-project.json"));
     let repo = vector["request"]["arguments"]["repository"]
@@ -543,6 +618,10 @@ fn creation_tells_of_a_renamed_repository_whether_or_not_it_is_covered() {
     );
     for (result, text) in [
         (vector["reply"]["result"].clone(), &named),
+        (
+            json!({"covered":false,"reason":"github_account_disconnected","current_name":"example-org/omega"}),
+            &named,
+        ),
         (
             json!({"covered":false,"reason":"not_watched_yet","current_name":"example-org/omega"}),
             &named,
@@ -682,12 +761,7 @@ fn opened_issues_and_prs_wake_and_releases_are_announced_quietly() {
             "wake",
             "PR #7 opened observed at 12:03Z. \"Fix the lantern timer\"",
         ),
-        (
-            "release",
-            "v1",
-            "piggyback",
-            "Release #v1 update observed at 12:04Z. \"Lanterns v1\"",
-        ),
+        ("release", "v1", "piggyback", "published v1: Lanterns v1"),
     ]) {
         assert_eq!(write["agent"], OWNER);
         assert_eq!(write["action"], action);

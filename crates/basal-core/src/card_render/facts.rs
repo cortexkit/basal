@@ -93,7 +93,11 @@ pub(super) fn manifest_facts(
     }
     push(
         &mut facts,
-        if flow.is_some() { "Flow" } else { "Package" },
+        if flow.is_some() {
+            "Automation"
+        } else {
+            "Package"
+        },
         fact_text::scalar(raw.get("id")),
     );
     push(&mut facts, "Version", fact_text::scalar(raw.get("version")));
@@ -157,7 +161,7 @@ pub(super) fn manifest_facts(
         push(
             &mut facts,
             "Waits",
-            "Can mark your board waits on this flow as met or failed".to_owned(),
+            "Can mark your board waits on this automation as met or failed".to_owned(),
         );
     }
     for (label, value) in [

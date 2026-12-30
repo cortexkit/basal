@@ -40,10 +40,10 @@ fn log_config(root: &std::path::Path, store: &Store, hooks: Arc<dyn Hooks>) -> r
     }
 }
 
-fn restore_case(case: RestoreCase, cut: Option<Boundary>, refuse_retrigger: bool) {
+fn restore_case(case: RestoreCase, cut: Option<Boundary>) {
     let f = Fixture::new(false);
     let mut ids = Vec::new();
-    for flow in ["cancel-lost", "retrigger-lost"] {
+    for flow in ["repeating", "one-time"] {
         f.install(flow, 1, json!({"ops":[{"module":"test","op":"write"}]}));
         let id = f.admit(flow, flow);
         f.host.accept.store(true, Ordering::SeqCst);
@@ -70,6 +70,13 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>, refuse_retrigger: bool
         for id in &ids {
             tx.execute("INSERT INTO broca_calls VALUES(?1,?1,0,?2)", rusqlite::params![id, json!({"params":"{}","handle":format!("handle:{id}"),"acknowledged":false}).to_string()])?;
         }
+        // Only a template instance can start at one time. The notice reads that
+        // from the run's saved manifest, so say it there.
+        tx.execute(
+            "UPDATE run_snapshots SET manifest=json_set(manifest,'$.trigger.schedule',json('{\"at\":\"2030-01-01T00:00:00Z\"}'))
+             WHERE snapshot_id=(SELECT snapshot_id FROM live_runs WHERE run_id=?1)",
+            [&ids[1]],
+        )?;
         Ok(())
     }).unwrap();
     let Fixture {
@@ -171,6 +178,16 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>, refuse_retrigger: bool
         .unwrap(),
     );
     assert!(hosts.registry().snapshot().is_empty());
+    // Automatic ending must not count as operator use of a restored automation.
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET owner='agent_reader' WHERE flow_id='one-time'",
+                [],
+            )?;
+            restored_use::seed_unused_for_test(tx, "agent_reader")
+        })
+        .unwrap();
     let rt = Runtime::new_staged(
         hosts.clone(),
         host.clone(),
@@ -180,55 +197,37 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>, refuse_retrigger: bool
         config(&clock),
     )
     .unwrap();
-    if refuse_retrigger {
-        // Model the restore stop and unused mark without issuing a new user edit.
-        store
-            .write(|tx| {
-                tx.execute(
-                    "UPDATE flows SET owner='agent_reader',state='disabled',disabled_by='operator:restore' WHERE flow_id='retrigger-lost'",
-                    [],
-                )?;
-                restored_use::seed_unused_for_test(tx, "agent_reader")
-            })
-            .unwrap();
-    }
     rt.recover().unwrap();
-    if refuse_retrigger {
-        assert_mark(&rt, "agent_reader", UseState::Unused);
-    }
+    assert_mark(&rt, "agent_reader", UseState::Unused);
     assert!(rt.startable().unwrap().is_empty());
-    for id in &ids {
-        let run = rt.run(id).unwrap();
-        assert_eq!(
-            run.error_kind.as_deref(),
-            Some("history_lost"),
-            "{case:?}: diagnostic projection"
-        );
-        assert!(store.read(|c| sql::history_lost(c, id)).unwrap());
-    }
     assert_eq!(
         host.sent.lock().unwrap().len(),
         2,
         "restore must never automatically resend an unkeyed write"
     );
     assert!(
-        rt.reconcile_history_lost(&ids[0], false, "operator")
-            .unwrap()
-            .is_none()
+        rt.reconcile_history_lost(&ids[0], true, "operator")
+            .is_err(),
+        "the start has already ended the run"
     );
-    let replacement = rt
-        .reconcile_history_lost(&ids[1], true, "operator")
+    let notices: Vec<_> = rt
+        .outbox()
         .unwrap()
-        .unwrap();
-    if refuse_retrigger {
-        assert_eq!(replacement, Admission::Disabled);
-        assert_mark(&rt, "agent_reader", UseState::Used);
-        assert!(hosts.registry().snapshot().is_empty());
-    } else {
-        let replacement_id = replacement.run_id().unwrap();
-        assert_ne!(replacement_id, ids[1]);
-        assert!(hosts.registry().get(replacement_id).is_some());
-    }
+        .into_iter()
+        .filter(|row| row.kind == "flow.owner_notice")
+        .map(|row| serde_json::from_str::<Value>(&row.body).unwrap())
+        .collect();
+    assert_eq!(notices.len(), 1, "only what came once is lost: {notices:?}");
+    assert_eq!(notices[0]["flow_id"], "one-time");
+    assert_eq!(notices[0]["error_kind"], "history_lost");
+    // The lost run no longer holds up its flow.
+    let Admission::Admitted { run_id: next } = rt
+        .admit_trigger("repeating", "next", JsonText::null())
+        .unwrap()
+    else {
+        panic!("the next run of the flow must start")
+    };
+    assert!(!ids.contains(&next));
     let registered = i64::try_from(hosts.registry().snapshot().len()).unwrap();
     store
         .read(|c| {
@@ -237,7 +236,7 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>, refuse_retrigger: bool
                 let history = sql::history(c, id)?.unwrap();
                 assert!(history.history_lost);
                 assert_eq!(history.state, RunState::Cancelled);
-                assert!(history.error_detail.unwrap().contains("under-count"));
+                assert_eq!(history.error_kind.as_deref(), Some("history_lost"));
                 let obligation = sql::obligation(c, id, 0)?.unwrap();
                 assert_eq!(
                     obligation.handle.as_deref(),
@@ -258,29 +257,47 @@ fn restore_case(case: RestoreCase, cut: Option<Boundary>, refuse_retrigger: bool
     assert_eq!(
         host.sent.lock().unwrap().len(),
         2,
-        "retrigger only admits a replacement; it does not resend the old call"
+        "the next run does not resend the old call"
     );
 }
 
 #[test]
-fn each_restore_cause_holds_lost_slots_until_cancel_or_retrigger() {
+fn runs_that_lost_their_log_end_at_the_start_for_each_restore_cause() {
     for case in [
         RestoreCase::Absent,
         RestoreCase::Foreign,
         RestoreCase::Older,
         RestoreCase::Newer,
     ] {
-        restore_case(case, None, false);
+        restore_case(case, None);
     }
 }
 
 pub(crate) fn crash_case(boundary: Boundary) {
-    restore_case(RestoreCase::Absent, Some(boundary), false);
+    restore_case(RestoreCase::Absent, Some(boundary));
 }
 
 #[test]
 fn whole_run_cancel_marks_restored_use_even_if_the_retry_is_disabled() {
-    restore_case(RestoreCase::Absent, None, true);
+    let f = Fixture::new(false);
+    let flow = "retrigger-lost";
+    f.install(flow, 1, json!({"ops":[{"module":"test","op":"write"}]}));
+    let id = f.admit(flow, "manual");
+    // Put the lost row in an already running store so the operator, not
+    // startup, is the one who cancels it.
+    f.rt.store().write(|tx| {
+        tx.execute("UPDATE live_runs SET history_lost=1 WHERE run_id=?1", [&id])?;
+        tx.execute(
+            "UPDATE flows SET owner='agent_reader',state='disabled',disabled_by='operator:restore' WHERE flow_id=?1",
+            [flow],
+        )?;
+        restored_use::seed_unused_for_test(tx, "agent_reader")
+    }).unwrap();
+    assert_mark(&f.rt, "agent_reader", UseState::Unused);
+    let retry = f.rt.reconcile_history_lost(&id, true, "operator").unwrap();
+    assert_eq!(retry, Some(Admission::Disabled));
+    assert_mark(&f.rt, "agent_reader", UseState::Used);
+    assert_eq!(f.rt.run(&id).unwrap().state, RunState::Cancelled);
 }
 
 #[test]

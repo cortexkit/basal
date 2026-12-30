@@ -4,15 +4,8 @@ use basal_host::HostOutcome;
 use basal_proto::JsonText;
 use serde_json::{Value, json};
 
-pub const UNBOUND: &[(&str, &str)] = &[
-    ("cortexkit/subconscious-design", "agent_2bfd6927602f7977"),
-    ("cortexkit/cingulate", "agent_2bfd6927602f7977"),
-    ("cortexkit/broca-private", "agent_65e9fe998e14b47d"),
-    ("cortexkit/motor-private", "agent_ef98bc82ef005a63"),
-];
-
-// Synthetic bindings, except flow-named repositories and fallback owner ids;
-// basal and plexus remain for generic tests.
+// Synthetic bindings, except the repositories that the flows name; basal and
+// plexus remain for generic tests.
 pub fn snapshot() -> Value {
     serde_json::from_str(include_str!("../data/github-read-bindings.json")).unwrap()
 }
@@ -20,7 +13,7 @@ pub fn snapshot() -> Value {
 pub fn routing() -> Vec<(String, String, String)> {
     let snapshot = snapshot();
     let bindings = snapshot["bindings"].as_array().unwrap();
-    let mut routing: Vec<_> = bindings
+    bindings
         .iter()
         .map(|binding| {
             (
@@ -29,17 +22,7 @@ pub fn routing() -> Vec<(String, String, String)> {
                 binding["app_handle_id"].as_str().unwrap().to_owned(),
             )
         })
-        .collect();
-    for &(repo, owner) in UNBOUND {
-        let bot = bindings
-            .iter()
-            .find(|binding| binding["agent_id"] == owner)
-            .unwrap()["app_handle_id"]
-            .as_str()
-            .unwrap();
-        routing.push((repo.to_owned(), owner.to_owned(), bot.to_owned()));
-    }
-    routing
+        .collect()
 }
 
 pub fn reply(snapshot: Value) -> HostOutcome {
@@ -109,7 +92,6 @@ fn fixture_has_the_documented_bindings_shape() {
         assert_eq!(repo, repo.to_ascii_lowercase());
         assert!(repo.starts_with("cortexkit/"));
         assert!(previous < repo);
-        assert!(!UNBOUND.iter().any(|&(unbound, _)| unbound == repo));
         previous = repo;
     }
 }

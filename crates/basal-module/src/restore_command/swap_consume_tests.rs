@@ -424,7 +424,8 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
             assert!(!ready.exists());
             assert!(!lock.handoff_present().unwrap());
             let serving =
-                Store::open_locked(&path, Durability::default(), lock.into_file()).unwrap();
+                Store::open_locked(&path, Durability::default(), lock.into_file(), || Ok(()))
+                    .unwrap();
             assert_locked(&run);
             let serving_id = serving.store_id().to_owned();
             assert_ne!(serving_id, original_id);
@@ -432,7 +433,8 @@ async fn consume_keeps_the_lock_and_restored_identity_through_inspection_and_ret
             drop(serving);
             let lock = RestoreLock::acquire(&run.data).unwrap();
             let reopened =
-                Store::open_locked(&path, Durability::default(), lock.into_file()).unwrap();
+                Store::open_locked(&path, Durability::default(), lock.into_file(), || Ok(()))
+                    .unwrap();
             assert_eq!(reopened.store_id(), serving_id);
             assert_single_transfer(&reopened, inputs);
             assert_locked(&run);

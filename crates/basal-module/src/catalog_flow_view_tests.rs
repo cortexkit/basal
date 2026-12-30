@@ -33,7 +33,8 @@ const REMIND_AT_FLOW: &str =
     include_str!("../../../test-vectors/catalog-flow-view-v1/packages/flow-remind-at/flow.json");
 const FLOW_VIEW_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1";
 const PRESENT_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.1";
-const LATEST_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.3";
+const SETTINGS_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.3";
+const LATEST_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.4";
 
 #[derive(Clone)]
 struct InstallCatalogConsent {
@@ -102,6 +103,77 @@ fn flow_vector_for(vector_directory: &str, name: &str, reply: &Value) {
             "{vector_directory}/{name}"
         );
         vector_checksum(vector_directory, name);
+    }
+}
+
+/// Apps pin these replies, which still say "flow" in the review text, so the files
+/// must keep the bytes that their `SHA256SUMS` name.
+#[test]
+fn superseded_catalog_samples_keep_their_bytes() {
+    for (directory, names) in [
+        (
+            FLOW_VIEW_VECTOR_DIRECTORY,
+            ["two-flows.json", "oversize-omitted.json"].as_slice(),
+        ),
+        (PRESENT_VECTOR_DIRECTORY, &["persona-mixed.json"]),
+        (
+            SETTINGS_VECTOR_DIRECTORY,
+            &[
+                "keeper-v1-initial.json",
+                "keeper-v2-changed.json",
+                "extra-access.json",
+                "persona-cto-check.reply.json",
+            ],
+        ),
+        (
+            "catalog-flow-view-v2",
+            &[
+                "added-provider-need.json",
+                "added-two-keyed-flows.json",
+                "present-and-added.json",
+                "update-changed.json",
+                "update-empty.json",
+            ],
+        ),
+        (
+            "catalog-flow-view-v2.6",
+            &["cto-added-legacy.json", "cto-added.json"],
+        ),
+        (
+            "catalog-flow-update-access-v1.1",
+            &[
+                "facts-claims.json",
+                "ops.json",
+                "roots.json",
+                "sinks.json",
+                "web-keys.json",
+            ],
+        ),
+        (
+            "catalog-flow-update-access-v1.2",
+            &["clearing.json", "spend-events-templates.json"],
+        ),
+        (
+            "catalog-flow-growth-text-v1",
+            &["with-text.json", "without-text.json"],
+        ),
+        (
+            "catalog-flows-v1",
+            &["check-reply.json", "first-use-card-request.json"],
+        ),
+        ("catalog-flows-v1.6", &["check-reply.json"]),
+        (
+            "catalog-connect-v1",
+            &[
+                "check-needs.json",
+                "ensure-missing-reference.json",
+                "ensure-provider.json",
+            ],
+        ),
+    ] {
+        for name in names {
+            vector_checksum(directory, name);
+        }
     }
 }
 
@@ -436,7 +508,7 @@ fn catalog_flow_view_extra_access_and_template_real_handler_samples() {
         flow["warnings"],
         json!(["The web host is limited by the Service URL setting."])
     );
-    flow_vector_for(LATEST_VECTOR_DIRECTORY, "template-parameter.json", &reply);
+    flow_vector_for(SETTINGS_VECTOR_DIRECTORY, "template-parameter.json", &reply);
 }
 
 #[test]
@@ -458,7 +530,7 @@ fn catalog_flow_view_two_flow_and_oversize_real_handler_samples() {
     assert_eq!(flows[1]["name"], "@example/persona-say");
     assert_eq!(flows[1]["version"], "2.0.0");
     assert_eq!(flows[1]["flow"]["title"], "Persona say");
-    flow_vector("two-flows.json", &reply);
+    flow_vector_for(LATEST_VECTOR_DIRECTORY, "two-flows.json", &reply);
 
     let script = format!("/*{}*/\nreturn 1;", "synthetic-".repeat(2_000));
     assert!(script.len() > 16 * 1024);
@@ -468,7 +540,7 @@ fn catalog_flow_view_two_flow_and_oversize_real_handler_samples() {
     assert_eq!(reply["flows"], json!([]));
     assert!(reply["card_facts"][NAME]["code_hash"].is_string());
     assert!(reply["card_section"].as_str().unwrap().contains(&script));
-    flow_vector("oversize-omitted.json", &reply);
+    flow_vector_for(LATEST_VECTOR_DIRECTORY, "oversize-omitted.json", &reply);
 }
 
 #[test]
@@ -583,7 +655,7 @@ fn catalog_flow_view_present_persona_flows_are_display_only() {
         ])
     );
     assert_eq!(mixed.as_object().unwrap().len(), 4, "{mixed}");
-    flow_vector_for(PRESENT_VECTOR_DIRECTORY, "persona-mixed.json", &mixed);
+    flow_vector_for(LATEST_VECTOR_DIRECTORY, "persona-mixed.json", &mixed);
 
     let all_present = check(&fixture, &[parent, main, say]);
     assert_eq!(
@@ -798,10 +870,10 @@ fn catalog_flow_view_present_uses_the_same_16_kib_limit() {
     );
 }
 
-/// The pre-flow-view capture's text section. The typed view is additive and
-/// must not perturb the bytes that existing install reviews already consume.
+/// The text section of a check reply. The typed view is additive and must not
+/// perturb the bytes that existing install reviews already consume.
 pub(super) const EXISTING_CARD_SECTION: &str = concat!(
-    "Flow update\n",
+    "Automation update\n",
     "Update “Catalog fixture” to version 2?\n",
     "Package: example--flow-watch\n",
     "Version: 2\n",
@@ -815,7 +887,7 @@ pub(super) const EXISTING_CARD_SECTION: &str = concat!(
     "```javascript\n",
     "return 2;\n",
     "```\n\n",
-    "New flow\n",
+    "New automation\n",
     "Install “Catalog fixture”?\n",
     "Package: example--flow-note\n",
     "Version: 3\n",

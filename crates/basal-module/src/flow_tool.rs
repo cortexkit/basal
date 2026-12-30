@@ -752,10 +752,18 @@ mod tests {
     }
 
     fn start(dir: &std::path::Path, transport: Arc<dyn Transport>, clock: Clock) -> Module {
+        start_with_catalog(dir, transport, clock, Arc::new(MockCatalog::standard()))
+    }
+
+    fn start_with_catalog(
+        dir: &std::path::Path,
+        transport: Arc<dyn Transport>,
+        clock: Clock,
+        catalog: Arc<MockCatalog>,
+    ) -> Module {
         let mut pool = PoolConfig::new(dir.join("unused-worker"), WorkerLaunch::Plain);
         pool.warm_spares = 0;
         let spawner = Arc::new(ProcessSpawner::new(&pool));
-        let catalog = MockCatalog::standard();
         catalog.add_named_agent("fixture-agent", "Fixture Agent");
         Module::start(
             ModuleConfig {
@@ -772,7 +780,7 @@ mod tests {
             Hosts {
                 host: Arc::new(MockHost::new()),
                 transport,
-                catalog: Arc::new(catalog),
+                catalog,
                 consent: Arc::new(MockConsent::new()),
                 hooks: Arc::new(basal_core::NoHooks),
             },

@@ -200,7 +200,12 @@ fn read_owner(tx: &Transaction<'_>, flow_id: &str) -> Result<Owner> {
 fn redact(error: CoreError, message: &'static str) -> CoreError {
     match error {
         CoreError::Corrupt(_) => CoreError::Corrupt(message.into()),
-        CoreError::Store(_) => CoreError::Store(message.into()),
+        CoreError::StoreFault { kind, .. } => CoreError::StoreFault {
+            kind,
+            detail: message.into(),
+        },
+        CoreError::Cut => CoreError::Cut,
+        error if error.is_storage() => CoreError::Store(message.into()),
         other => other,
     }
 }

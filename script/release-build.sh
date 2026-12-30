@@ -32,7 +32,12 @@ case "${1:-}" in
     build=(zigbuild --locked --release --target "$1.2.28")
     release_dir="target/$1/release"
     ;;
-  *) die "unsupported Linux release target: $1" ;;
+  x86_64-apple-darwin)
+    [[ $(uname -s) == Darwin ]] || die "the Intel Mac build requires macOS"
+    build+=(--target "$1")
+    release_dir="target/$1/release"
+    ;;
+  *) die "unsupported release target: $1" ;;
 esac
 
 # Keep build-machine folder names out of panic locations and C metadata. Remapped
@@ -160,6 +165,18 @@ if [[ "$after_rev" != "$REV" || -n "$dirty" ]]; then
 fi
 
 check_release_binaries "$release_dir"
+
+if [[ "${1:-}" == x86_64-apple-darwin ]]; then
+  for bin in ck-basal ck-basal-worker; do
+    [[ $(lipo -archs "$release_dir/$bin") == x86_64 ]] || die "$bin is not an Intel Mac executable"
+  done
+  if [[ $(uname -m) == arm64 ]]; then
+    # Do not let a successful Rosetta run count as native startup. The Intel
+    # release job starts both signed programs and checks their reported commit.
+    say "The Intel Mac must verify both signed programs before assembly."
+    exit 0
+  fi
+fi
 
 echo
 # Reserve ck- process names for installed programs. Probing under a ckdev-

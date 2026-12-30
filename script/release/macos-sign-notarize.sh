@@ -15,8 +15,8 @@ asset_dir="${2:?asset directory is required}"
 target="${3:?darwin target is required}"
 notices_dir="${4:?notices directory is required}"
 case "$target" in
-    darwin-arm64) ;;
-    *) echo "only darwin-arm64 can be signed for release, got: $target" >&2; exit 1 ;;
+    darwin-arm64|darwin-x64) ;;
+    *) echo "only darwin-arm64 and darwin-x64 can be signed for release, got: $target" >&2; exit 1 ;;
 esac
 shift 4
 (( $# > 0 )) || { echo "name the programs to sign: ck-basal, ck-basal-worker" >&2; exit 1; }

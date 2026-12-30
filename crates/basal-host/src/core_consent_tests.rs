@@ -891,7 +891,7 @@ fn flow_decision_card(context: crate::DecisionContext) -> crate::DecisionCard {
         crate::DecisionContext::Reenable { .. } => vec![
             crate::DecisionOption {
                 id: "reenable".into(),
-                label: "Re-enable the flow".into(),
+                label: "Re-enable the automation".into(),
                 decline: false,
             },
             crate::DecisionOption {

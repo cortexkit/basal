@@ -79,7 +79,13 @@ fn store_keeps_the_lock_through_handover_and_releases_it_on_close() {
     let file = held.into_file();
     assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
 
-    let store = Store::open_locked(&data.join("store.db"), Durability::throwaway(), file).unwrap();
+    let store = Store::open_locked(
+        &data.join("store.db"),
+        Durability::throwaway(),
+        file,
+        || Ok(()),
+    )
+    .unwrap();
     assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
     drop(store);
     let reacquired = RestoreLock::acquire(&data)
@@ -101,7 +107,9 @@ fn failed_store_open_releases_the_lock_with_a_duplicate_descriptor() {
     let held = RestoreLock::acquire(&data).unwrap();
     let duplicate = held.file.try_clone_file_for_test().unwrap();
 
-    assert!(Store::open_locked(&path, Durability::throwaway(), held.into_file()).is_err());
+    assert!(
+        Store::open_locked(&path, Durability::throwaway(), held.into_file(), || Ok(())).is_err()
+    );
     let reacquired = RestoreLock::acquire(&data)
         .expect("a failed store open must unlock despite a duplicate descriptor");
     drop(duplicate);

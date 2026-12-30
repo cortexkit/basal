@@ -22,6 +22,8 @@ const BUILT_INS: [&str; 10] = [
 ];
 /// The page that names the Catalog version of each flow version.
 const PAGE: &str = "script/README.catalog-packages.md";
+const CHANGELOG: &str = "CHANGELOG.md";
+const MAX_CHANGELOG_BYTES: usize = 32_768;
 pub const REPO_URL: &str = "https://github.com/cortexkit/basal";
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -79,14 +81,20 @@ pub fn root() -> PathBuf {
 #[cfg_attr(test, allow(dead_code))]
 pub fn revision(root: &Path) -> Result<String> {
     Ok(
-        String::from_utf8(git(root, &["rev-parse", "--verify", "HEAD"])?)?
+        String::from_utf8(git(git_command(root), &["rev-parse", "--verify", "HEAD"])?)?
             .trim_end()
             .to_owned(),
     )
 }
 
-fn git(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let output = Command::new("git").current_dir(root).args(args).output()?;
+fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(root);
+    command
+}
+
+fn git(mut command: Command, args: &[&str]) -> io::Result<Vec<u8>> {
+    let output = command.args(args).output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "git {}: {}",
@@ -108,10 +116,27 @@ fn file(path: &str, bytes: &[u8]) -> Value {
     json!({"path": path, "sha256": sha256(bytes), "bytes": bytes.len()})
 }
 
+fn validate_changelog(flow_name: &str, version: &str, bytes: &[u8]) -> Result<()> {
+    let path = format!("templates/{flow_name}/{CHANGELOG}");
+    if bytes.len() > MAX_CHANGELOG_BYTES {
+        return Err(format!("{path}: exceeds {MAX_CHANGELOG_BYTES} bytes").into());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|err| format!("{path}: not UTF-8: {err}"))?;
+    if bytes.contains(&b'\r') {
+        return Err(format!("{path}: contains a carriage return; use LF line endings").into());
+    }
+    let heading = format!("## {version}");
+    if text.split('\n').next() != Some(heading.as_str()) {
+        return Err(format!("{path}: first line must be `{heading}`").into());
+    }
+    Ok(())
+}
+
 struct Package {
     directory: String,
     script: Vec<u8>,
     manifest: String,
+    changelog: Option<Vec<u8>>,
     envelope: String,
 }
 
@@ -122,6 +147,7 @@ impl Package {
         page: &str,
         version_override: Option<VersionOverride<'_>>,
         read: &impl Fn(&str, &str) -> io::Result<Vec<u8>>,
+        read_changelog: &impl Fn(&str) -> io::Result<Option<Vec<u8>>>,
     ) -> Result<Self> {
         let directory = format!("flow-{flow_name}");
         let name = format!("@cortexkit/{directory}");
@@ -154,18 +180,30 @@ impl Package {
                  Write it into the table of {PAGE} and commit that page."
             )
         })?;
-        flow["id"] = json!(id);
-        let manifest = pretty_json(flow)?;
         let catalog_version = version_override
             .filter(|value| value.flow_name == flow_name)
             .map_or(named, |value| value.semver);
-        // A computer without the capability skips the flow: no mail tool is
-        // served there, or its Automations can't read a `$projects` bound.
-        let capabilities: &[&str] = match flow_name {
-            "mail-address" => &["cap/mail.address@1"],
-            "watch-file" | "watch-git" => &["cap/basal.projects@1"],
-            _ => &[],
+        // A computer without a required capability skips the flow.
+        let mut capabilities = match flow_name {
+            "mail-address" => vec!["cap/mail.address@1"],
+            "watch-file" | "watch-git" => vec!["cap/basal.projects@1"],
+            _ => Vec::new(),
         };
+        if flow["template"]["max_lifetime"] == "until_stopped" {
+            capabilities.push("cap/basal.ongoing@1");
+        }
+        flow["id"] = json!(id);
+        let manifest = pretty_json(flow)?;
+        let changelog = read_changelog(flow_name)?;
+        let mut files = Vec::new();
+        if let Some(bytes) = &changelog {
+            validate_changelog(flow_name, catalog_version, bytes)?;
+            files.push(file(CHANGELOG, bytes));
+        }
+        files.extend([
+            file("flow.js", &script),
+            file("flow.json", manifest.as_bytes()),
+        ]);
         let envelope = pretty_json(json!({
             "schema": "ck-package/v1",
             "name": name,
@@ -176,13 +214,14 @@ impl Package {
             "license": env!("CARGO_PKG_LICENSE"),
             "source": format!("{REPO_URL}/tree/{revision}/templates/{flow_name}"),
             "requires": {"capabilities": capabilities, "packages": {}},
-            "files": [file("flow.js", &script), file("flow.json", manifest.as_bytes())],
+            "files": files,
             "body": {"manifest": "flow.json", "script": "flow.js"},
         }))?;
         Ok(Self {
             directory,
             script,
             manifest,
+            changelog,
             envelope,
         })
     }
@@ -192,6 +231,9 @@ impl Package {
         fs::create_dir(&dir)?;
         fs::write(dir.join("flow.js"), self.script)?;
         fs::write(dir.join("flow.json"), self.manifest)?;
+        if let Some(bytes) = self.changelog {
+            fs::write(dir.join(CHANGELOG), bytes)?;
+        }
         fs::write(dir.join("ck.json"), self.envelope)
     }
 }
@@ -203,14 +245,32 @@ pub fn generate(
     out: &Path,
     version: Option<VersionOverride<'_>>,
 ) -> Result<()> {
+    generate_with_git(revision, out, version, || git_command(root))
+}
+
+pub(crate) fn generate_with_git(
+    revision: &str,
+    out: &Path,
+    version: Option<VersionOverride<'_>>,
+    command: impl Fn() -> Command,
+) -> Result<()> {
     // Read everything from the same commit the source URL names, even in a dirty checkout.
-    let page = String::from_utf8(git(root, &["show", &format!("{revision}:{PAGE}")])?)?;
-    generate_with_reader(revision, out, &page, version, |flow_name, file| {
-        git(
-            root,
-            &["show", &format!("{revision}:templates/{flow_name}/{file}")],
-        )
-    })
+    let git = |args: &[&str]| git(command(), args);
+    let page = String::from_utf8(git(&["show", &format!("{revision}:{PAGE}")])?)?;
+    generate_with_reader(
+        revision,
+        out,
+        &page,
+        version,
+        |flow_name, file| git(&["show", &format!("{revision}:templates/{flow_name}/{file}")]),
+        |flow_name| {
+            let path = format!("templates/{flow_name}/{CHANGELOG}");
+            if git(&["ls-tree", "--name-only", revision, "--", &path])?.is_empty() {
+                return Ok(None);
+            }
+            git(&["cat-file", "blob", &format!("{revision}:{path}")]).map(Some)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -222,9 +282,22 @@ pub fn generate_from_worktree(
     version: Option<VersionOverride<'_>>,
 ) -> Result<()> {
     let page = fs::read_to_string(root.join(PAGE))?;
-    generate_with_reader(revision, out, &page, version, |flow_name, file| {
-        fs::read(root.join("templates").join(flow_name).join(file))
-    })
+    let templates = root.join("templates");
+    generate_with_reader(
+        revision,
+        out,
+        &page,
+        version,
+        |flow_name, file| fs::read(templates.join(flow_name).join(file)),
+        |flow_name| {
+            let path = templates.join(flow_name).join(CHANGELOG);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => fs::read(path).map(Some),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            }
+        },
+    )
 }
 
 fn generate_with_reader(
@@ -233,13 +306,14 @@ fn generate_with_reader(
     page: &str,
     version: Option<VersionOverride<'_>>,
     read: impl Fn(&str, &str) -> io::Result<Vec<u8>>,
+    read_changelog: impl Fn(&str) -> io::Result<Option<Vec<u8>>>,
 ) -> Result<()> {
     if out.try_exists()? && fs::read_dir(out)?.next().is_some() {
         return Err(format!("output directory is not empty: {}", out.display()).into());
     }
     let packages = BUILT_INS
         .into_iter()
-        .map(|flow_name| Package::read(revision, flow_name, page, version, &read))
+        .map(|flow_name| Package::read(revision, flow_name, page, version, &read, &read_changelog))
         .collect::<Result<Vec<_>>>()?;
     fs::create_dir_all(out)?;
     for package in packages {

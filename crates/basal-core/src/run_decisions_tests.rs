@@ -537,7 +537,12 @@ fn history_lost_is_not_recovered_and_close_keeps_saved_broca_obligations_without
         .unwrap()
         .unwrap();
     assert!(history.history_lost);
-    assert!(history.error_detail.unwrap().contains("under-count"));
+    assert!(
+        history
+            .error_detail
+            .unwrap()
+            .contains("nothing was sent again")
+    );
     assert_eq!(
         f.store
             .read(

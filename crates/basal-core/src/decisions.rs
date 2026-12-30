@@ -76,6 +76,13 @@ pub const CANCEL: &str = "cancel";
 pub const KEEP: &str = "keep";
 /// Re-enable card option: enable the flow again.
 pub const REENABLE: &str = "reenable";
+/// The member of a stored re-enable card, beside its context, that says which
+/// words the card has. Approvals replaces an open card that is filed again with
+/// other words under the same key, so each card keeps the words it was made with.
+const REENABLE_WORDS: &str = "reenable_words";
+/// The words of the cards that are made now. A card without the member is from
+/// before it existed.
+const CURRENT_REENABLE_WORDS: u64 = 2;
 pub const CHECK_NOW: &str = "check_now";
 pub const KEEP_DISABLED: &str = "keep_disabled";
 
@@ -127,7 +134,7 @@ pub fn options(kind: DecisionKind) -> Vec<DecisionOption> {
             option(LEAVE, "Leave it unresolved", true),
         ],
         DecisionKind::Reenable => vec![
-            option(REENABLE, "Re-enable the flow", false),
+            option(REENABLE, "Re-enable the automation", false),
             option(KEEP, "Keep disabled", true),
         ],
     }
@@ -145,6 +152,24 @@ fn context_options(context: &DecisionContext) -> Vec<DecisionOption> {
         | DecisionContext::Reconcile { .. }
         | DecisionContext::Reenable { .. } => options(context.kind()),
     }
+}
+
+/// The options of a stored re-enable card about a saturated limit, in the words
+/// it was made with.
+fn stored_reenable_options(card: &Value) -> std::result::Result<Vec<DecisionOption>, &'static str> {
+    let mut options = options(DecisionKind::Reenable);
+    match card.get(REENABLE_WORDS) {
+        Some(words) if words.as_u64() == Some(CURRENT_REENABLE_WORDS) => {}
+        Some(_) => return Err(REENABLE_WORDS),
+        None => {
+            for option in &mut options {
+                if option.id == REENABLE {
+                    option.label = "Re-enable the flow".into();
+                }
+            }
+        }
+    }
+    Ok(options)
 }
 
 /// Core's deduplication key for the reconcile decision on one call.
@@ -216,7 +241,8 @@ pub struct DecisionRecord {
     /// durable loss revision.
     pub instance: u64,
     /// What the card is about, as stored: the typed context (see
-    /// [`context_json`]), plus `args_digest` on a reconcile card.
+    /// [`context_json`]), plus `args_digest` on a reconcile card and
+    /// `reenable_words` on a re-enable card about a saturated limit.
     pub card: String,
     pub revision: u64,
     pub raised_revision: Option<u64>,
@@ -340,6 +366,13 @@ impl DecisionRecord {
             .map_err(|e| CoreError::Corrupt(format!("decision card {}: {e}", self.seq)))?;
         let context = self.context_from_value(&value)?;
         let args_digest = value["args_digest"].as_str().map(str::to_owned);
+        let options = match &context {
+            DecisionContext::Reenable { .. } => stored_reenable_options(&value)
+                .map_err(|why| CoreError::Corrupt(format!("decision card {}: {why}", self.seq)))?,
+            DecisionContext::ResumeRemoved { .. }
+            | DecisionContext::GrantLost { .. }
+            | DecisionContext::Reconcile { .. } => context_options(&context),
+        };
         Ok(DecisionCard {
             dedup_key: Some(self.dedup_key.clone()),
             flow_id: self.flow_id.clone(),
@@ -352,7 +385,7 @@ impl DecisionRecord {
             },
             prompt: prompt_for(flow_name, agent_name, &context, zone, module_name),
             no_answer: no_answer(self.kind, once).map(str::to_owned),
-            options: context_options(&context),
+            options,
             context,
             args_digest,
             expires_in_ms: DECISION_EXPIRES_IN_MS,
@@ -730,6 +763,8 @@ pub fn record_auto_disable(
         |r| r.get(0),
     )?;
     let episode_u = crate::model::to_u64(episode, "episode")?;
+    let mut card = context_json(rule);
+    card[REENABLE_WORDS] = json!(CURRENT_REENABLE_WORDS);
     tx.execute(
         "INSERT INTO decision_cards (dedup_key, kind, flow_id, version, instance, card, state, \
          created_at) VALUES (?1, 'reenable', ?2, ?3, ?4, ?5, 'open', ?6)",
@@ -738,7 +773,7 @@ pub fn record_auto_disable(
             flow_id,
             version,
             episode,
-            context_json(rule).to_string(),
+            card.to_string(),
             now_ms
         ],
     )?;

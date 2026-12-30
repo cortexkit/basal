@@ -107,7 +107,7 @@
     {
       "code": "managed_copy",
       "group": "permission",
-      "about": "You cannot remove this automation from the Flows page.",
+      "about": "You cannot remove this automation from the Automations page.",
       "values": []
     },
     {
@@ -338,7 +338,7 @@
     {
       "code": "start_failed",
       "group": "defect",
-      "about": "Automations could not start.",
+      "about": "Automations could not open its database. It tries again every 30 seconds.",
       "values": []
     },
     {

@@ -1528,6 +1528,147 @@ fn per_call_checks_are_ordered_and_never_write_intent_before_readiness() {
 }
 
 #[test]
+fn invalid_input_reports_the_unique_action_form_without_echoing_arguments() {
+    let f = Fixture::new();
+    let forms = json!({"anyOf":[
+        {"type":"object","properties":{"action":{"enum":["create","append"]},"request_id":{}},"additionalProperties":false},
+        {"type":"object","properties":{"action":{"enum":["create","list","read","append"]},"after":{"type":"string"},"state":{}},"additionalProperties":false}
+    ]});
+    f.start(&[("ask", "notes", "ask", forms)], Limits::default(), 10_000);
+    f.parent.recv_timeout(TIMEOUT).unwrap();
+    for (i, (args, path, problem)) in [
+        (
+            json!({"action":"list","limit":60}),
+            "/limit",
+            "unexpected field",
+        ),
+        (
+            json!({"action":"list","after":{"after":"private-cursor"}}),
+            "/after",
+            "expected string, got object",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.issue(i as u64, "ask", args);
+        let delivery = f.delivery();
+        let value: Value = serde_json::from_str(delivery.value.as_str()).unwrap();
+        rejection(delivery, "ask", "refused", "invalid_input");
+        let message = value["message"].as_str().unwrap();
+        assert_eq!(
+            message,
+            format!(
+                "ask: invalid input: action=list: {path}: {problem}. Form fields: action, after, state."
+            )
+        );
+        assert_eq!(
+            value["detail"]["properties"],
+            json!(["action", "after", "state"])
+        );
+        assert_eq!(value["detail"]["errors"][0]["path"], path);
+        assert!(!value.to_string().contains("private-cursor"));
+    }
+    assert!(f.attempts.try_recv().is_err());
+    assert!(f.calls().iter().all(|call| call.intent_at.is_none()));
+    f.finish("true");
+    assert_eq!(f.terminal()["status"], "completed");
+}
+
+#[test]
+fn invalid_input_selects_only_an_unambiguous_root_form() {
+    let schema = compile_input_schema(&json!({"oneOf":[
+        {"properties":{"op":{"const":"open"},"path":{"description":"File to open"}},"required":["path"]},
+        {"properties":{"op":{"const":"list"},"dir":{}},"required":["dir"]}
+    ]})).unwrap();
+    let mapped = invalid_input("files", &schema, Ok(&json!({"op":"open"})));
+    assert!(
+        mapped.message.contains("File to open"),
+        "{}",
+        mapped.message
+    );
+    assert_eq!(mapped.detail.unwrap()["required"], json!(["path"]));
+
+    let schema = compile_input_schema(&json!({"anyOf":[
+        {"properties":{"op":{"enum":["add","edit"]}},"required":["id"]},
+        {"properties":{"op":{"enum":["edit","read"]}},"required":["path"]}
+    ]}))
+    .unwrap();
+    for input in [
+        json!({"op":"edit","text":"private"}),
+        json!({"op":"other"}),
+        json!({}),
+    ] {
+        let mapped = invalid_input("files", &schema, Ok(&input));
+        assert_eq!(mapped.detail.unwrap()["properties"], json!([]));
+        assert_eq!(
+            mapped.message,
+            "files: invalid input: no input form matches; check the fields for this operation."
+        );
+    }
+}
+
+/// Mail and browser tools declare every field at the top and put only the rules
+/// of each action into `oneOf`.
+#[test]
+fn invalid_input_names_the_missing_field_of_an_action_with_shared_fields() {
+    let schema = compile_input_schema(&json!({"type":"object","properties":{
+        "action":{"enum":["list","open"]}, "revision":{"type":"string"},
+        "cursor":{"type":"string"}, "message_ref":{"type":"string","description":"from the list"}
+    },"required":["action","revision"],"additionalProperties":false,"oneOf":[
+        {"properties":{"action":{"const":"list"}},"not":{"required":["message_ref"]}},
+        {"properties":{"action":{"const":"open"}},"required":["message_ref"],
+            "not":{"required":["cursor"]}}
+    ]}))
+    .unwrap();
+    let mapped = invalid_input(
+        "mail_gmail",
+        &schema,
+        Ok(&json!({"action":"open","revision":"7"})),
+    );
+    assert_eq!(
+        mapped.message,
+        "mail_gmail: invalid input: action=open: missing required field \"message_ref\" (from the list). Form fields: action (required), message_ref (required), revision (required)."
+    );
+
+    // The rule of the action forbids a field that the tool has.
+    let mapped = invalid_input(
+        "mail_gmail",
+        &schema,
+        Ok(&json!({"action":"list","revision":"7","message_ref":"private-ref"})),
+    );
+    assert_eq!(
+        mapped.message,
+        "mail_gmail: invalid input: action=list: /message_ref: not allowed for this action. Form fields: action (required), cursor, revision (required)."
+    );
+
+    let schema = compile_input_schema(&json!({"type":"object","properties":{
+        "action":{"enum":["list","open"]}, "from":{"type":"string"}, "to":{"type":"string"}
+    },"oneOf":[
+        {"properties":{"action":{"const":"list"}},
+            "not":{"anyOf":[{"required":["from"]},{"required":["to"]}]}},
+        {"properties":{"action":{"const":"open"}},"not":{"required":["from","to"]}}
+    ]}))
+    .unwrap();
+    let message = |input: Value| invalid_input("mail", &schema, Ok(&input)).message;
+    assert_eq!(
+        message(json!({"action":"list","to":"private"})),
+        "mail: invalid input: action=list: /to: not allowed for this action. Form fields: action."
+    );
+    // Either field alone is allowed here, so neither may be called forbidden.
+    let combined = message(json!({"action":"open","from":"private","to":"private"}));
+    assert!(
+        !combined.contains("not allowed for this action"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("Form fields: action, from, to"),
+        "{combined}"
+    );
+    assert!(!combined.contains("private"), "{combined}");
+}
+
+#[test]
 fn invalid_input_names_schema_errors_and_fields_without_sending_or_storing_detail() {
     let f = Fixture::new();
     f.start(

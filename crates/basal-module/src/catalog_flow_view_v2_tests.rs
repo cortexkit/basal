@@ -3,11 +3,7 @@ use super::*;
 use crate::ops::OpError;
 
 const VECTOR_DIRECTORY: &str = "catalog-flow-view-v2";
-const UPDATED_VECTOR_DIRECTORY: &str = "catalog-flow-view-v2.6";
-
-fn vector(name: &str, reply: &Value) {
-    flow_vector_for(VECTOR_DIRECTORY, name, reply);
-}
+const UPDATED_VECTOR_DIRECTORY: &str = "catalog-flow-view-v2.7";
 
 fn updated_vector(name: &str, reply: &Value) {
     flow_vector_for(UPDATED_VECTOR_DIRECTORY, name, reply);
@@ -18,7 +14,7 @@ fn error_vector(name: &str, error: &OpError) {
     if let Some(detail) = &error.detail {
         value["detail"] = detail.clone();
     }
-    vector(name, &value);
+    flow_vector_for(VECTOR_DIRECTORY, name, &value);
 }
 
 fn prefrontal_fixture() -> Fixture {
@@ -142,7 +138,7 @@ fn catalog_flow_view_compact_v2_present_and_added_keep_request_order() {
     assert!(reply["card_facts"].get(NAME).is_none());
     assert!(reply["card_facts"].get(SECOND).is_some());
     assert_no_script(&reply, &[existing_script, added_script]);
-    vector("present-and-added.json", &reply);
+    updated_vector("present-and-added.json", &reply);
 }
 
 #[test]
@@ -160,7 +156,7 @@ fn catalog_flow_view_compact_v2_update_rows_cover_empty_and_real_differences() {
     );
     assert_eq!(empty["flows"][0]["asks"], false);
     assert_no_script(&empty, &[script]);
-    vector("update-empty.json", &empty);
+    updated_vector("update-empty.json", &empty);
 
     let fixture = Fixture::new();
     let mut before = manifest(1);
@@ -210,7 +206,7 @@ fn catalog_flow_view_compact_v2_update_rows_cover_empty_and_real_differences() {
     }
     assert!(changed["flows"][0].get("asks").is_none());
     assert_no_script(&changed, &[before_script, after_script]);
-    vector("update-changed.json", &changed);
+    updated_vector("update-changed.json", &changed);
 }
 
 #[test]
@@ -313,7 +309,7 @@ fn catalog_flow_view_compact_v2_added_provider_need() {
     assert_eq!(reply["flows"].as_array().unwrap().len(), 1, "{reply}");
     assert_source(&reply["flows"][0], "src/main.js", script);
     assert_no_script(&reply, &[script]);
-    vector("added-provider-need.json", &reply);
+    updated_vector("added-provider-need.json", &reply);
 }
 
 #[test]
@@ -363,5 +359,5 @@ fn catalog_flow_view_compact_v2_added_two_keyed_flows_bind_needs_to_packages() {
             && row["value"] == "github provider for api.github.com"),
         "{reply}"
     );
-    vector("added-two-keyed-flows.json", &reply);
+    updated_vector("added-two-keyed-flows.json", &reply);
 }

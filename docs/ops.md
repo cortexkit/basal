@@ -560,7 +560,7 @@ When the consent provider advertises card text, the `flowInstall` body includes
 ```json
 {"summary":"string","would":["string"],"problems":["string"]}
 ```
-- `summary`, at most 300 bytes, says when the flow runs. For a schedule that is how many runs the replayed window would have had and how often. For an event trigger it names the events and says that none were replayed. When runs stopped at a read the dry run captured, it adds "Each run stopped at its first read, because a flow that isn't approved yet doesn't read live data." (or "Some runs stopped at their first read, …" when only some did).
+- `summary`, at most 300 bytes, says when the flow runs. For a schedule that is how many runs the replayed window would have had and how often. For an event trigger it names the events and says that none were replayed. When runs stopped at a read the dry run captured, it adds "Each run stopped at its first read, because an automation that isn't approved yet doesn't read live data." (or "Some runs stopped at their first read, …" when only some did).
 - `would` lists at most 8 lines of at most 200 bytes, one for each distinct thing the flow did, in the order it first did each: for example "Wake 'ag_x': 'Wait ended: deploy'", "Read every board in its audience" or "Store 3 values". When there are more, the eighth line is "and N more".
 - `problems` lists at most 8 lines of at most 200 bytes, each naming a run by its due time and what went wrong. Only real failures count: a refused call (outside the manifest, or a size or validation refusal), a script error before the script saw any captured call, passing the deadline, or running out of a CPU, memory or stack budget. A captured call's rejection is the dry run's own doing and is never a problem, and neither is a script error that follows one. When there are more, the eighth line is "and N more". If the dry run itself could not run, the only problem says so.
 
@@ -1037,8 +1037,10 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
 - `trigger`: one plain line. Intervals render as `every 5 minutes`, cron as
   `cron */5 * * * *, Europe/Madrid` (UTC when no zone is given), one-shot
   template times as `at 2026-10-24 09:00:00 UTC`, and events as
-  `on plexus github_ci_job_failed (repo cortexkit/*)`. Multiple events are
-  joined with `; ` and header filters with `, `. Basal supports one schedule
+  `on plexus github_ci_job_failed (repo cortexkit/*)`. The line shows each
+  distinct event description once, in declaration order, even when the
+  automation accepts multiple versions. `when.events` keeps every entry.
+  Descriptions are joined with `; ` and header filters with `, `. Basal supports one schedule
   per manifest, not a schedule array. Template timestamps are parameter-resolved.
 - `last_run`: `{at_ms, outcome}` for the latest finished run by finish time,
   or null. No run output appears here.
@@ -1129,7 +1131,11 @@ store snapshot and outside any write transaction.
 ## flow.overview_watch
 
 A management query with `watch` delivery, replacing polls of `flow.overview`.
-Like `flow.overview`, it is declared for paired phones.
+Like `flow.overview`, it is available to paired phones and separately paired
+Alfonso desktop apps. Connected Devices checks each app's own pairing and
+permissions. Pairing its computer alone does not give the app access.
+The same rule applies to `flow.details`, `flow.templates`, `flow.disable`,
+`flow.enable` and `flow.uninstall`.
 It accepts the params of `flow.overview` and `changes`, and validates them under
 the same caller admission, including the admitted desktop app. Its snapshots
 carry `removed_count` and, by default, omit removed rows. A request can still
@@ -1212,14 +1218,16 @@ other requests.
 
 ## flow.templates
 
-Uses the same admission and refusals as `flow.overview`, and also admits Core (`reserved:prefrontal`) with the same reply as the operator. Pass `{}` or `null`.
+Uses the same admission and refusals as `flow.overview`, and also admits Agent Coordination (`reserved:prefrontal`) with the same reply as the operator. Pass `{}` or `null`.
 The reply is `{templates: [...]}`, ordered by `name`, one row per template
 or package that has an approved version. There is no paging. Each row gives
 the newest approved `version`, `name`, `title` (null if not declared), `purpose`,
 and `params` in the order declared in that version's manifest. The row also
 has `icon` when declared. Each parameter
 has `name`, `type`, `required` (true for all current declarations), and its
-declared bounds or enum values. A parameter includes `title` and an enum
+declared bounds or enum values. The type determines how to read `min` and
+`max`: numbers for `integer`, strings such as `"5m"` and `"1d"` for `duration`.
+A parameter includes `title` and an enum
 includes a `labels` map from values to display text when declared. Packages
 without parameters have `params: []`.
 
@@ -2364,11 +2372,13 @@ Runtime maintenance reclaims eligible sealed run-log segments on its first pass 
 
 ### Backup and restore
 
+**If Automations cannot open its database,** it stays registered with health `failing`. Management calls, watches, and tool calls (including withdrawals) refuse with `store_damaged` for database damage and `store_unavailable` otherwise. Do not retry `store_damaged` until the database has been replaced. `agent-data/v1` keeps its own `unavailable` refusal. The refusal message matches the health summary. Temporary failures retry without a restart; damage or a database from a newer release waits until the database or its WAL changes. Basal does not repair or discard damaged files. Run `ck doctor` for diagnosis, then stop Basal, keep the damaged files, and restore a known-good SQLite backup before starting it again.
+
 **Do not back up or restore `run-log/`.** Restoring that directory by any tool is
 unsupported. Exclude it from OS-level backups and the ENGRAM backup catalog.
 Back up the SQLite store using its supported backup procedure instead. A SQLite
 restore can leave the log missing, foreign, older or newer than the store. Basal
-then reinitializes the log once and marks previously live runs `history_lost`.
+then reinitializes the log once and ends the runs that were live (see below).
 It sees that the log is newer by a file the store doesn't know, or by a run whose
 number the store has yet to give out.
 It also sends every approval and decision card that is open in the restored store
@@ -2402,26 +2412,23 @@ second write, which can also overwrite a change made in between. Before you star
 basal on a restored store, consider what each automation has done since the
 backup.
 
-### Resolving history_lost
+### Runs that lost their log
 
-A `history_lost` run is non-terminal and continues to hold its flow's slot. It
-appears in `diagnostics.findings`; it is not automatically resent. Inspect the
-run, the restore event and downstream effects before choosing a resolution.
-The operator operation is:
+After `ck upgrade --undo` or a restore, the store can name a run whose log is
+gone. Nobody can tell how far such a run got, so it can't go on, and while it
+was live no other run of its flow could start. Every start therefore ends these
+runs before it admits anything: `cancelled` with `error_kind: "history_lost"`.
+Nothing is sent again. The next trigger starts a new run as usual.
 
-```json
-{"op":"flow.reconcile","run_id":"<full run id>","resolution":"cancel"}
-```
+If the run came only once, for example a reminder, no later run makes up for it.
+Its owner then gets a `failing` notice with that `error_kind`. The history row
+has no call detail, and accounting that was only in the log can under-count once.
+Calls to Broca that were saved in the store stay as obligations, so a late answer
+isn't lost.
 
-Use `resolution: "retrigger"` instead only when a new execution is wanted.
-`cancel` records a cancelled history row with unavailable call detail, preserves
-late Broca completions as obligations and releases the slot. `retrigger` first
-cancels, then admits a new run under the normal gate with a fresh run ID and
-idempotency keys. Neither choice reconstructs lost call detail or automatically
-resends an unknown unkeyed write. Reconcile any such external effect manually
-before retriggering. Accounting lost with the log can under-count once; the
-history row records that limitation. This operation applies only to
-`history_lost`, not ordinary unknown-write decision cards.
+If a damaged row keeps a run from being ended, the start goes on, logs an error
+and `diagnostics.findings` reports `history_lost`. `flow.reconcile` with the run
+id and `resolution: "cancel"` or `"retrigger"` tries again.
 
 ### Cutover hold point
 

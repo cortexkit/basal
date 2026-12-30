@@ -15,7 +15,7 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 
 BINARIES = ("ck-basal", "ck-basal-worker")
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+TARGETS = ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 WORKER_GATE = Path(__file__).resolve().parents[1] / "sign-worker.sh"
 GLIBC_FLOOR = (2, 28)
@@ -291,6 +291,22 @@ def check_build_paths(executable, checkout):
         raise ValueError(f"{executable}: build machine paths found: " + "; ".join(found))
 
 
+def macos_linkage(executable):
+    return subprocess.check_output(["otool", "-L", str(executable)], text=True, timeout=30)
+
+
+def verify_macos_libraries(executable, archive):
+    # A GitHub Mac can start a program linked to Homebrew even when a clean Mac cannot.
+    lines = macos_linkage(executable).splitlines()
+    if len(lines) < 2 or not lines[0].endswith(":"):
+        raise ValueError(f"{archive}: missing macOS library list")
+    for line in lines[1:]:
+        library = line.strip().split(" (", 1)[0]
+        if not library.startswith(("/usr/lib/", "/System/Library/")) or ".." in PurePosixPath(library).parts:
+            raise ValueError(f"{archive}: unexpected macOS library: {library}")
+    print(f"{archive.name}: only macOS system libraries")
+
+
 def unpack_app(archive, scratch):
     """Unpack the whole app, because its program's signature covers the other files too."""
     app = scratch / f"ckdev-{MACOS_APP}"
@@ -327,6 +343,8 @@ def verify_target(args):
                     verify_glibc(executable, path)
                 elif args.target.startswith("windows-"):
                     verify_windows_crt(executable, f"{path}: {member.filename}")
+                elif args.target.startswith("darwin-"):
+                    verify_macos_libraries(executable, path)
                 executable.chmod(0o755)
                 executables[binary] = (path, executable)
 

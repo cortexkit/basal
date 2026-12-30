@@ -38,6 +38,14 @@ can repeat one but never lose mail. The script stores no address. The catalog
 package requires the capability `cap/mail.address@1`, so computers without the
 tool skip it.
 
+## Optional end dates
+
+New copies of `daily-check-in` (version 5), `github-repo-events` (9),
+`github-ci-watch` (6) and `review-findings` (6) can run until stopped.
+Omit `expires_in` for that behavior or specify a duration to set an end date.
+This needs Automations 0.1.3 and an Agent Coordination version that supports
+copies without end dates. Existing copies keep their dates.
+
 ## One-shot watches and reminders
 
 The four one-shot templates require `note`: a string of at most **4096 UTF-8 bytes**, without
@@ -178,8 +186,8 @@ When the instance is created, it asks Plexus through `github_read` whether
 notices for the repository reach the agent, and wakes the agent with the reason
 if they won't, or with the repository's present name if it was renamed on GitHub.
 A refused question is ignored. After that the watch reads only
-event bodies. It does not write to GitHub. It stays live until expiry or until
-the agent ends it.
+event bodies. It does not write to GitHub. It runs until stopped or until its
+end date, if set.
 
 Example values: `{"repo":"owner/project"}`.
 
@@ -246,7 +254,7 @@ unknown, events are deduplicated by event key and use a plain digest rather than
 merging unrelated attempts. Keys too large for core's 200-byte replacement
 limit also use a plain digest. Unsupported replacement falls back to an
 explicit plain write; it may therefore append instead of updating. The watch
-never ends itself: it stands until expiry or an explicit end by its owner.
+never ends itself. It runs until stopped or until its end date, if set.
 
 Example values:
 `{"note":"Watch CI for the release","repo":"cortexkit/*","branch":"*","main_branch":"main"}`.

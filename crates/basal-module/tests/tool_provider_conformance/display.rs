@@ -271,6 +271,10 @@ async fn tool_display_views_and_inline_records() {
     ))
     .unwrap();
     let recorded: ViewsReply = serde_json::from_value(recorded).unwrap();
+    let with_result_reads: ViewsReply = serde_json::from_str(include_str!(
+        "../../../../test-vectors/basal-tool-views-v1.2/tool-views.json"
+    ))
+    .unwrap();
     assert_eq!(reply["views"]["not-a-served-pin"], "unknown");
     for pin in wanted.iter().take(9) {
         let ViewEntry::Manifest(view) = &views.views[pin] else {
@@ -285,7 +289,7 @@ async fn tool_display_views_and_inline_records() {
         let summary = view.summary.as_ref().expect("view carries summary words");
         summary.validate_for(&view.record_schema).unwrap();
         let is_codemode = view.tool.as_ref().unwrap().name == "codemode";
-        assert_eq!(view.template_revision, if is_codemode { 2 } else { 1 });
+        assert_eq!(view.template_revision, 2);
         let mut wordless = view.clone();
         wordless.template_revision = 0;
         wordless.summary = None;
@@ -293,14 +297,21 @@ async fn tool_display_views_and_inline_records() {
             view.compare_with_kept(&wordless),
             cortexkit_role_tool_provider::views::ViewChange::NewerTemplate
         );
-        // A display server that kept the views recorded before codemode could
-        // read on takes the new ones; flow's are unchanged.
+        // The two tools changed words in separate releases. A reader that
+        // already knows about result reads only needs the automation wording.
+        use cortexkit_role_tool_provider::views::ViewChange;
         if let Some(ViewEntry::Manifest(kept)) = recorded.views.get(pin) {
-            use cortexkit_role_tool_provider::views::ViewChange;
+            assert_eq!(
+                view.compare_with_kept(kept),
+                ViewChange::NewerTemplate,
+                "{pin}"
+            );
+        }
+        if let Some(ViewEntry::Manifest(kept)) = with_result_reads.views.get(pin) {
             let expected = if is_codemode {
-                ViewChange::NewerTemplate
-            } else {
                 ViewChange::Same
+            } else {
+                ViewChange::NewerTemplate
             };
             assert_eq!(view.compare_with_kept(kept), expected, "{pin}");
         }
@@ -312,12 +323,12 @@ async fn tool_display_views_and_inline_records() {
         } else {
             json!([
                 {"when":{"field":"action","is":["list","events"]},
-                 "verb":"Checked flows","now":"Checking flows","kind":"housekeeping"},
+                 "verb":"Checked automations","now":"Checking automations","kind":"housekeeping"},
                 {"when":{"field":"action","is":"dry_run"},
-                 "verb":"Previewed","now":"Previewing","one":"flow","many":"flows",
+                 "verb":"Previewed","now":"Previewing","one":"automation","many":"automations",
                  "same":"flow_id","kind":"read","what":{"field":"flow_id"}},
                 {"when":{"field":"action","is":["install","instantiate","enable","disable","end"]},
-                 "verb":"Changed","now":"Changing","one":"flow","many":"flows",
+                 "verb":"Changed","now":"Changing","one":"automation","many":"automations",
                  "same":"flow_id","kind":"edit","what":{"field":"flow_id"}}
             ])
         };

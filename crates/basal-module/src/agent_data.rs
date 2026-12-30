@@ -211,7 +211,7 @@ fn waiting_read_failed(agent: &str, cause: &str, message: &str) -> Refusal {
 /// The kind of a store error, for the refusal's log line.
 fn store_cause(error: &CoreError) -> &'static str {
     match error {
-        CoreError::Store(_) => "store",
+        CoreError::Store(_) | CoreError::StoreFault { .. } => "store",
         CoreError::TerminalConstraint(_) => "terminal_constraint",
         CoreError::Cut => "store_cut",
         CoreError::RunRecordTooLarge { .. } => "run_record_too_large",
@@ -1438,7 +1438,7 @@ impl AgentData {
                             return Ok(Err(busy_refusal(&agent, busy)));
                         }
                         Err(ActivateRefusal::Advanced) => {
-                            return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
+                            return Ok(Err(advanced(&why_advanced(tx, &agent)?)));
                         }
                         Err(ActivateRefusal::Collision(collision)) => {
                             return Ok(Err(collided(&collision)));
@@ -1495,7 +1495,7 @@ impl AgentData {
                 // A live flow used since `import` would be lost beside the
                 // agent's copy elsewhere.
                 if let Some(why) = fork_without_item(tx, &agent, kind)? {
-                    return Ok(Err(advanced(&agent, &why)));
+                    return Ok(Err(advanced(&why)));
                 }
                 let fingerprint = match agent_move::activate_for_arrival(
                     tx, &agent, cut_id, &empty, now, kind,
@@ -1503,7 +1503,7 @@ impl AgentData {
                     Ok(fingerprint) => fingerprint,
                     Err(ActivateRefusal::Busy(busy)) => return Ok(Err(busy_refusal(&agent, busy))),
                     Err(ActivateRefusal::Advanced) => {
-                        return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
+                        return Ok(Err(advanced(&why_advanced(tx, &agent)?)));
                     }
                     Err(ActivateRefusal::Collision(collision)) => {
                         return Ok(Err(collided(&collision)));
@@ -1559,7 +1559,7 @@ impl AgentData {
                 // they should still match the archive's cut; if anything
                 // changed them, reopening would lose that data silently.
                 if agent_move::local(tx, &agent)? == Local::Advanced {
-                    return Ok(Err(advanced(&agent, &why_advanced(tx, &agent)?)));
+                    return Ok(Err(advanced(&why_advanced(tx, &agent)?)));
                 }
                 let lost = agent_move::copies_to_detach(tx, &agent)?;
                 agent_move::reopen_with_schedule(tx, &agent, source, now, &rt.config().schedule)?;
@@ -1866,7 +1866,8 @@ fn busy_refusal(agent: &str, busy: agent_move::Busy) -> Refusal {
 /// Why live flows that match the last cut can't stay when the incoming cut
 /// carries no basal item: they would keep running here beside the agent's
 /// copy elsewhere.
-const NO_ITEM_REASON: &str = "this computer still has the Fonso's automations, and the incoming move carries none to replace them";
+const NO_ITEM_REASON: &str =
+    "The destination has automations for this Fonso, but the move includes none.";
 const REPLACEMENT_CONFLICT_REASON: &str = "The destination has automation data from before it was replaced. Moving this Fonso there could overwrite that data.";
 
 /// An `advanced` answer with `reason` as its operator text, or without one
@@ -1877,12 +1878,9 @@ fn advanced_entry(reason: Option<&str>) -> DivergedEntry {
         .unwrap_or_else(|| DivergedEntry::new(DivergedState::Advanced))
 }
 
-/// `local_advanced`, naming what this computer holds that the cut lacks.
-fn advanced(agent: &str, why: &str) -> Refusal {
-    refuse(
-        RefusalCode::LocalAdvanced,
-        format!("this computer's flows for agent {agent} have data the cut doesn't hold: {why}"),
-    )
+/// The move's source and destination display the same reason, even for a change detected only at import.
+fn advanced(why: &str) -> Refusal {
+    refuse(RefusalCode::LocalAdvanced, why)
 }
 
 /// Checks the receiver's state before staging an import and again before
@@ -1896,7 +1894,7 @@ fn check_import(
 ) -> basal_core::Result<Result<(), Refusal>> {
     let restored = restored_use::read(conn, agent)?;
     if kind == ArrivalKind::DirectMove && restored == Some(restored_use::State::Used) {
-        return Ok(Err(advanced(agent, &why_advanced(conn, agent)?)));
+        return Ok(Err(advanced(&why_advanced(conn, agent)?)));
     }
     if (has_item || agent_move::can_replace_restored(conn, agent, kind)?)
         && let Some(busy) = agent_move::busy(conn, agent)?
@@ -1913,7 +1911,7 @@ fn check_import(
         fork_without_item(conn, agent, kind)?
     };
     Ok(match fork {
-        Some(why) => Err(advanced(agent, &why)),
+        Some(why) => Err(advanced(&why)),
         None => Ok(()),
     })
 }
@@ -1947,14 +1945,16 @@ fn why_advanced(conn: &rusqlite::Connection, agent: &str) -> basal_core::Result<
 }
 
 fn collided(collision: &agent_move::Collision) -> Refusal {
-    refuse(
-        RefusalCode::LocalAdvanced,
-        format!(
-            "flow {} already exists on this computer and belongs to {}; rename or remove one of them, then move again",
-            collision.flow_id,
-            collision.owner.as_deref().unwrap_or("no recorded owner"),
+    let id = &collision.flow_id;
+    let reason = match &collision.owner {
+        Some(owner) => format!(
+            "The destination already has an automation with the same ID ({id}). It belongs to {owner}."
         ),
-    )
+        None => format!(
+            "The destination already has an automation with the same ID ({id}). Its owner is unknown."
+        ),
+    };
+    refuse(RefusalCode::LocalAdvanced, reason)
 }
 
 /// Writes `bytes` to `path` in a directory only this user can read, and

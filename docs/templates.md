@@ -31,9 +31,8 @@ registered and approved, the agent creates an instance:
 ```json
 {
   "template": "github-repo-events",
-  "version": 8,
-  "params": { "repo": "owner/name" },
-  "expires_in": "365d"
+  "version": 9,
+  "params": { "repo": "owner/name" }
 }
 ```
 
@@ -50,28 +49,30 @@ refusal of that question is ignored, and the watch stays live either way.
 The watch uses Plexus v2 issue, pull request and release notices. It wakes the
 agent for newly opened issues and pull requests and comments by people. Pushes,
 bot comments and releases go into the digest without waking the agent. News
-from a time when the computer was off still arrives, up to seven days late. The watch reads event bodies but does not write to GitHub. It stays live
-until it expires or the agent ends it.
+from a time when the computer was off still arrives, up to seven days late.
+The watch reads event bodies but does not write to GitHub. From version 9,
+omit `expires_in` to start a watch that runs until stopped, or supply a duration
+to set an end date. Updating a watch does not remove its existing end date.
 
 ## Review feedback: `review-findings`
 
-The published [`review-findings`](../templates/review-findings/manifest.json)
+The [`review-findings`](../templates/review-findings/manifest.json)
 template is a standing, event-only watch for one repository. After its version
 is registered and approved, an agent creates an instance for its repository:
 
 ```json
 {
   "template": "review-findings",
-  "version": 5,
-  "params": { "repo": "owner/name" },
-  "expires_in": "365d"
+  "version": 6,
+  "params": { "repo": "owner/name" }
 }
 ```
 
 `repo` is the only parameter: a required string of at most 200 bytes, without
 control characters. Creation also validates it as an event-header pattern; the
 script ignores values that are not an `owner/name` pair. Each creating agent
-may have up to 100 instances, each lasting at most 365 days.
+may have up to 100 instances. From version 6, `expires_in` is optional for
+new watches. Earlier versions require a duration of at most 365 days.
 
 Inline review comments wake the creating agent with the PR number, file, line
 (or an outdated-line marker), finding and comment link. Submitted reviews wake
@@ -81,7 +82,7 @@ Plexus's `github_read` action `github.bindings.list`, cached for ten minutes.
 If bindings cannot be read or no bot is bound, delivery continues, skipping only
 logins ending in `-alfonso[bot]`. Both review event subscriptions discard notices
 that were announced more than seven days ago. The instance stays live after
-delivery until it expires or is ended.
+delivery until stopped or until its end date, if set.
 
 ## Parameters in the manifest
 
@@ -368,7 +369,7 @@ one copy doesn't resume another. The uninstall puts matching requests on hold
 until the original instance itself is resumed. A copy already paused stays
 paused even if it ends and is requested again. If its card has closed and
 the original removal no longer applies, the person can still press **Resume**
-on that copy in **Flows**. Extending an existing live copy neither pauses
+on that copy in **Automations**. Extending an existing live copy neither pauses
 it nor lifts a pause. An ordinary pause, expiry, or end does not put other
 copies on hold.
 

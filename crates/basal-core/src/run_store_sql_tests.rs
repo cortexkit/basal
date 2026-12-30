@@ -737,7 +737,11 @@ fn marked_store_refuses_ahead_without_a_known_needed_version() {
         assert!(
             matches!(
                 Store::open(&path, Durability::throwaway()),
-                Err(crate::CoreError::Store(_)),
+                Err(crate::CoreError::Store(_)
+                    | crate::CoreError::StoreFault {
+                        kind: crate::error::StoreFault::Newer(_),
+                        ..
+                    }),
             ),
             "opened a newer store with {case}"
         );

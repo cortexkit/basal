@@ -19,9 +19,6 @@ use crate::module::{Hosts, ModuleConfig};
 use crate::pool::{PoolConfig, Spawn};
 use crate::process::{SpawnError, WorkerLaunch, WorkerProcess};
 
-#[path = "../tests/common/pinned_cards.rs"]
-mod pinned_cards;
-
 #[path = "catalog_asks_tests.rs"]
 mod asks;
 #[path = "catalog_copy_card_tests.rs"]
@@ -1895,7 +1892,7 @@ fn catalog_consumer_check_refuses_unsupported_secret_declarations() {
             json!({"ok":false,"refusals":[{
                 "package":NAME,
                 "field":"secrets",
-                "reason":"catalog_secrets_unsupported: Flows that declare secrets cannot be installed through the catalog yet. Install this flow as your own flow instead."
+                "reason":"catalog_secrets_unsupported: The Catalog cannot install this automation with these key settings."
             }]})
         );
         assert_eq!(
@@ -3015,7 +3012,7 @@ fn vector_checksum(directory: &str, name: &str) {
 
 fn flow_vector_directory(name: &str) -> &'static str {
     match name {
-        "check-reply.json" => "catalog-flows-v1.6",
+        "check-reply.json" | "first-use-card-request.json" => "catalog-flows-v1.8",
         "ensure-catalog-install-replaced-pending.json"
         | "ensure-catalog-install.json"
         | "ensure-declined.json"
@@ -3033,8 +3030,9 @@ fn flow_vector_directory(name: &str) -> &'static str {
 fn vector(name: &str, value: &Value) {
     let directory = flow_vector_directory(name);
     vector_in(directory, name, value);
-    if name == "check-reply.json" && std::env::var_os("BASAL_RECORD_CATALOG_VECTORS").is_none() {
-        vector_checksum("catalog-flows-v1", name);
+    if matches!(name, "check-reply.json" | "first-use-card-request.json")
+        && std::env::var_os("BASAL_RECORD_CATALOG_VECTORS").is_none()
+    {
         vector_checksum(directory, name);
     }
 }

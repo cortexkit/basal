@@ -143,9 +143,13 @@ fn gather(
 pub(super) fn core_error(module: &Module, error: CoreError) -> OpError {
     const STORE_FAILURE: &str = "Restore review storage failed.";
     let error = match error {
-        // The store-failure path logs its input, so redact before classifying it.
-        CoreError::Store(_) => CoreError::Store(STORE_FAILURE.into()),
         CoreError::Cut => CoreError::Cut,
+        // The store-failure path logs its input, so redact before handing it off.
+        CoreError::StoreFault { kind, .. } => CoreError::StoreFault {
+            kind,
+            detail: STORE_FAILURE.into(),
+        },
+        error if error.is_storage() => CoreError::Store(STORE_FAILURE.into()),
         CoreError::Unavailable(_) => return OpError::restore_pending(),
         _ => return internal(),
     };

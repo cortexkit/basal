@@ -181,6 +181,27 @@ class GateTests(unittest.TestCase):
         self.assertIn("run: cargo test --locked ${{ runner.os == 'macOS' && '-p basal-core' || '' }} "
                       "-p basal-worker -p basal-module -p basal-testkit -p basal-rig", worker)
 
+    def test_publication_requires_intel_and_its_worker_suite_in_the_same_job(self):
+        release = (Path(gate.__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text()
+        predicate = release.split('green=$(gh run view', 1)[1].split("--jq '", 1)[1].split("'", 1)[0]
+        worker = {"name": "Test confined worker packages", "conclusion": "success"}
+        native = {"name": "Require native Intel Mac tests", "conclusion": "success"}
+        windows = [{"name": f"windows-baseline {i}", "conclusion": "success"} for i in range(6)]
+
+        def accepted(*steps, windows=windows):
+            jobs = [{"name": f"checks {i}", "steps": group, "conclusion": "success"}
+                    for i, group in enumerate(steps)]
+            run = {"status": "completed", "conclusion": "success", "jobs": jobs + windows}
+            return subprocess.check_output(["jq", "-r", predicate], input=json.dumps(run), text=True).strip()
+
+        other = [[worker]] * 3
+        self.assertEqual(accepted(*other, [native, worker]), "true")
+        self.assertEqual(accepted(*other), "false")
+        self.assertEqual(accepted(*other, [worker]), "false")
+        self.assertEqual(accepted(*other, [worker], [native]), "false")
+        self.assertEqual(accepted(*other, [native, dict(worker, conclusion="skipped")]), "false")
+        self.assertEqual(accepted(*other, [native, worker], windows=windows[:-1]), "false")
+
     def test_offline_lane_refuses_toolchain_older_than_workspace_minimum(self):
         script = Path(gate.__file__).with_name("gate.sh")
         with tempfile.TemporaryDirectory() as tmp:

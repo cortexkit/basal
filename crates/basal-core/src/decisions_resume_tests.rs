@@ -117,8 +117,53 @@ fn the_question_names_the_fonso_and_holds_no_text_of_the_settings() {
         .to_card_for("flow-x", Some("Athena"), false, &TimeZone::UTC, |_| None)
         .unwrap();
     assert_eq!(ordinary.title, "flow-x was disabled");
-    assert_eq!(ordinary.options, options(DecisionKind::Reenable));
+    assert_eq!(
+        ordinary.options,
+        [
+            option(REENABLE, "Re-enable the flow", false),
+            option(KEEP, "Keep disabled", true)
+        ]
+    );
     assert!(!ordinary.prompt.contains("Athena"));
+}
+
+#[test]
+fn a_reenable_card_keeps_the_words_it_was_made_with() {
+    let stored_as = |change: &dyn Fn(&mut Value)| {
+        let mut record = stored(FLOW, &saturated());
+        let mut card: Value = serde_json::from_str(&record.card).unwrap();
+        change(&mut card);
+        record.card = card.to_string();
+        // Its answer can be read whatever its words are.
+        assert_eq!(record.context().unwrap(), saturated());
+        record.to_card("flow-x", false, &TimeZone::UTC, |_| None)
+    };
+    let label = |card: DecisionCard| {
+        assert_eq!(card.context, saturated());
+        assert_eq!(card.options[0].id, REENABLE);
+        assert_eq!(card.options[1], option(KEEP, "Keep disabled", true));
+        card.options[0].label.clone()
+    };
+    assert_eq!(label(stored_as(&|_| {}).unwrap()), "Re-enable the flow");
+    assert_eq!(
+        label(stored_as(&|card| card["reenable_words"] = json!(2)).unwrap()),
+        "Re-enable the automation"
+    );
+    for words in [
+        json!(0),
+        json!(1),
+        json!(3),
+        json!(-2),
+        json!(2.5),
+        json!("2"),
+        json!("Re-enable the flow"),
+        json!(true),
+        json!([2]),
+        Value::Null,
+    ] {
+        let refused = stored_as(&|card| card["reenable_words"] = words.clone());
+        assert!(matches!(refused, Err(CoreError::Corrupt(_))), "{words}");
+    }
 }
 
 #[test]

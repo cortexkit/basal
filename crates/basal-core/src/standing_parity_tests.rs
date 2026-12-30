@@ -195,7 +195,7 @@ pub(super) enum ErrorKind {
 
 fn error_kind(error: &CoreError) -> ErrorKind {
     match error {
-        CoreError::Store(_) => ErrorKind::Store,
+        CoreError::Store(_) | CoreError::StoreFault { .. } => ErrorKind::Store,
         CoreError::TerminalConstraint(_) => ErrorKind::TerminalConstraint,
         CoreError::Cut => ErrorKind::Cut,
         CoreError::RunRecordTooLarge { .. } => ErrorKind::RunRecordTooLarge,

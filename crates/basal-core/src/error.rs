@@ -2,7 +2,18 @@
 
 use std::fmt;
 
+use cortexkit_store::{LeaseError, MarkedOutcome, StoreError};
+
 use crate::model::RunState;
+
+/// Store failures that require different handling than an ordinary I/O error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreFault {
+    Damaged,
+    Full,
+    LeaseHeld,
+    Newer(MarkedOutcome),
+}
 
 /// Everything that can stop a core operation.
 ///
@@ -13,6 +24,10 @@ use crate::model::RunState;
 pub enum CoreError {
     /// The database refused or failed an operation.
     Store(String),
+    StoreFault {
+        kind: StoreFault,
+        detail: String,
+    },
     /// A SQLite constraint rejected the history or other rows written to close one run.
     TerminalConstraint(String),
     /// The store was cut on purpose (a simulated crash); every later
@@ -67,7 +82,9 @@ pub enum CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Store(e) | Self::TerminalConstraint(e) => write!(f, "store: {e}"),
+            Self::Store(e) | Self::StoreFault { detail: e, .. } | Self::TerminalConstraint(e) => {
+                write!(f, "store: {e}")
+            }
             Self::Cut => write!(f, "the store was cut"),
             Self::RunRecordTooLarge { run_id, bytes } => write!(
                 f,
@@ -109,6 +126,56 @@ impl fmt::Display for CoreError {
 
 impl std::error::Error for CoreError {}
 
+impl CoreError {
+    pub fn is_storage(&self) -> bool {
+        matches!(self, Self::Store(_) | Self::StoreFault { .. } | Self::Cut)
+    }
+
+    pub fn is_database_damage(&self) -> bool {
+        matches!(
+            self,
+            Self::StoreFault {
+                kind: StoreFault::Damaged,
+                ..
+            }
+        )
+    }
+
+    pub fn newer_store(outcome: MarkedOutcome) -> Self {
+        Self::StoreFault {
+            kind: StoreFault::Newer(outcome),
+            detail: format!(
+                "the store's schema is at version {} but this build knows only up to {}",
+                outcome.migrated.recorded, outcome.migrated.chain_max
+            ),
+        }
+    }
+}
+
+impl From<StoreError> for CoreError {
+    fn from(error: StoreError) -> Self {
+        fn full(error: &std::io::Error) -> bool {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            )
+        }
+        let kind = match &error {
+            StoreError::Damaged(_) => StoreFault::Damaged,
+            StoreError::StorageFull(_) => StoreFault::Full,
+            StoreError::Io(error) | StoreError::Lease(LeaseError::Io(error)) if full(error) => {
+                StoreFault::Full
+            }
+            StoreError::Lease(LeaseError::Held { .. }) => StoreFault::LeaseHeld,
+            _ => return Self::Store(error.to_string()),
+        };
+        Self::StoreFault {
+            kind,
+            detail: error.to_string(),
+        }
+    }
+}
+
 thread_local! {
     static TERMINAL_PROJECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -138,6 +205,14 @@ impl From<rusqlite::Error> for CoreError {
             {
                 Self::TerminalConstraint(e.to_string())
             }
+            error if cortexkit_store::sqlite_error_is_damaged(&error) => Self::StoreFault {
+                kind: StoreFault::Damaged,
+                detail: error.to_string(),
+            },
+            error if cortexkit_store::sqlite_error_is_storage_full(&error) => Self::StoreFault {
+                kind: StoreFault::Full,
+                detail: error.to_string(),
+            },
             other => Self::Store(other.to_string()),
         }
     }

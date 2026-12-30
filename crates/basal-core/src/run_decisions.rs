@@ -1049,30 +1049,86 @@ impl TerminalWrite for CancelWrite {
     }
 }
 
+/// `error_kind` of a run that ended because its log was lost.
+pub(crate) const HISTORY_LOST: &str = "history_lost";
+
 impl RecoveredHosts {
     /// The log is unavailable, so this close exports admission and saved host
     /// snapshots only. Zero counters mean unavailable, not measured zero usage.
     pub fn cancel_history_lost(&self, id: &str, actor: &str, now: i64) -> Result<()> {
-        self.store.write(|tx| {
-            if !sql::history_lost(tx, id)? {
-                return Err(CoreError::Invalid(
-                    "run-level reconcile requires history_lost".into(),
-                ));
+        self.store
+            .write(|tx| self.close_history_lost(tx, id, actor, now, true))
+    }
+
+    /// Ends every run whose log was lost, before this start admits anything. Such
+    /// a run can't go on, and while it is live, no other run of its flow starts.
+    /// Nothing it may have sent is sent again. The owner is told if the run came
+    /// only once, because no later run makes up for it.
+    pub(crate) fn end_lost_runs(&self) -> Result<()> {
+        let ids = self.store.read(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT run_id FROM live_runs WHERE history_lost=1 ORDER BY admit_seq,run_id",
+                )?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let now = self.clock.now_ms();
+        for id in ids {
+            let ended = self.store.write(|tx| {
+                self.close_history_lost(tx, &id, "basal", now, false)?;
+                // At a start it isn't known yet which version of prefrontal
+                // reads this notice. An older one refuses members it doesn't
+                // know, so the notice has none of the newer ones.
+                crate::owner_notice::finish_run_staged(tx, &id, now, false, false, None, None)
+            });
+            match ended {
+                Ok(()) => tracing::warn!(
+                    run_id = id,
+                    "a run ended because its log was lost when an update was undone or a backup was restored"
+                ),
+                // One damaged row holds up its own flow, not every automation.
+                Err(CoreError::Corrupt(error)) => {
+                    tracing::error!(
+                        run_id = id,
+                        error,
+                        "a run whose log was lost could not be ended"
+                    );
+                }
+                Err(error) => return Err(error),
             }
-            let live = sql::live(tx, id)?.ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
+        }
+        Ok(())
+    }
+
+    fn close_history_lost(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        actor: &str,
+        now: i64,
+        operator: bool,
+    ) -> Result<()> {
+        if !sql::history_lost(tx, id)? {
+            return Err(CoreError::Invalid(
+                "run-level reconcile requires history_lost".into(),
+            ));
+        }
+        let live = sql::live(tx, id)?.ok_or_else(|| CoreError::NoSuchRun(id.into()))?;
+        if operator {
             crate::restore_at_rest::undo::mark_used_in_tx(tx)?;
             restored_use::mark_flow_used_in_tx(tx, &live.flow_id)?;
-            sql::close_history_lost(tx, &live, now, sql::LostSnapshotMode::LiveReconcile)?;
-            sql::advance_log_hwm(tx, self.watermark.synced_lsn())?;
-            crate::reconcile::audit(
-                tx,
-                actor,
-                "reconcile.history_lost.cancel",
-                Some(id),
-                None,
-                "call detail unavailable; accounting not folded",
-            )
-        })
+        }
+        sql::close_history_lost(tx, &live, now, sql::LostSnapshotMode::LiveReconcile)?;
+        sql::advance_log_hwm(tx, self.watermark.synced_lsn())?;
+        crate::reconcile::audit(
+            tx,
+            actor,
+            "reconcile.history_lost.cancel",
+            Some(id),
+            None,
+            "call detail unavailable; accounting not folded",
+        )
     }
 }
 

@@ -1488,7 +1488,7 @@ fn a_live_local_copy_with_newer_data_is_a_fork() {
     assert_eq!(
         b.sample("receiver", "agent_data.diverged", BACK).unwrap(),
         json!({"refs":[{"state":"advanced",
-            "reason":"this Fonso's automations changed on this computer since its last move"}]})
+            "reason":"The destination has changes to this Fonso's automations that the move could overwrite."}]})
     );
     assert_eq!(
         code(b.sample("receiver", "agent_data.import", BACK)),
@@ -2154,15 +2154,14 @@ fn a_leftover_instance_that_ran_is_a_fork_naming_it() {
     ));
     c.seed();
     seal_move_from(&door, &c, BACK);
-    let why =
-        format!("Docs proposals for pj-1 ({leftover}) ran on this computer after the Fonso left");
+    let why = format!("Docs proposals for pj-1 ({leftover}) ran on the destination computer.");
     assert_eq!(
         a.sample("receiver", "agent_data.diverged", BACK).unwrap(),
         json!({"refs":[{"state":"advanced", "reason": why}]})
     );
     let refused = a.sample("receiver", "agent_data.import", BACK).unwrap_err();
     assert_eq!(refused.code, RefusalCode::LocalAdvanced);
-    assert!(refused.message.ends_with(&why), "{}", refused.message);
+    assert_eq!(refused.message, why);
     assert_eq!(
         a.sql("SELECT COALESCE(removed_by,'-') FROM flows"),
         ["-"],
@@ -2181,16 +2180,15 @@ fn a_leftover_instance_with_kv_is_a_fork_naming_it() {
     ));
     c.seed();
     seal_move_from(&door, &c, BACK);
-    let why = format!(
-        "Docs proposals for pj-1 ({leftover}) stored data on this computer after the Fonso left"
-    );
+    let why =
+        format!("Docs proposals for pj-1 ({leftover}) saved data on the destination computer.");
     assert_eq!(
         a.sample("receiver", "agent_data.diverged", BACK).unwrap(),
         json!({"refs":[{"state":"advanced", "reason": why}]})
     );
     let refused = a.sample("receiver", "agent_data.import", BACK).unwrap_err();
     assert_eq!(refused.code, RefusalCode::LocalAdvanced);
-    assert!(refused.message.ends_with(&why), "{}", refused.message);
+    assert_eq!(refused.message, why);
     assert_eq!(a.sql("SELECT key FROM kv"), ["seen"]);
 }
 

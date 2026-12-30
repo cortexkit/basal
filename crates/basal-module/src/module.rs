@@ -18,9 +18,10 @@ use basal_host::{
 
 use crate::dryrun::{DryRunConfig, DryRunner};
 use crate::engine::{Engine, EngineConfig};
-use crate::fatal::{Fatal, install_is_storage, is_storage};
+use crate::fatal::{Fatal, is_storage};
 use crate::metrics::Metrics;
 use crate::pool::{Pool, PoolConfig, Spawn};
+use crate::serve::store_failure::{StartupFailure, check_marker, check_schema};
 
 /// Everything the module is configured with, apart from its hosts.
 #[derive(Debug, Clone)]
@@ -205,18 +206,54 @@ impl Module {
         config: &ModuleConfig,
         replacement: Option<&ReplacementDecision>,
         hooks: Arc<dyn basal_core::Hooks>,
-    ) -> Result<PreparedStore, String> {
-        let folder = config.store_path.parent().ok_or("missing store folder")?;
+    ) -> Result<PreparedStore, StartupFailure> {
+        let folder = config
+            .store_path
+            .parent()
+            .ok_or_else(|| StartupFailure::other("missing store folder".into()))?;
         let guard = crate::restore_lock::RestoreLock::acquire(folder)
-            .map_err(|e| format!("locking the store for startup: {e}"))?;
-        if !matches!(guard.handoff_present(), Ok(false)) {
-            return Err("an unfinished Undo must complete before Automations can start".into());
+            .map_err(|e| StartupFailure::other(format!("locking the store for startup: {e}")))?;
+        match guard.handoff_present() {
+            Ok(false) => (),
+            Ok(true) => return Err(StartupFailure::undo_pending()),
+            Err(error) => {
+                return Err(
+                    StartupFailure::other(format!("checking for unfinished Undo: {error}"))
+                        .without_quick_retry(),
+                );
+            }
         }
-        let store = Store::open_locked(&config.store_path, config.durability, guard.into_file())
-            .map_err(|e| format!("opening the store at {}: {e}", config.store_path.display()))?;
+        check_marker(&config.store_path)?;
+        let mut check_failed = false;
+        let mut confirming = false;
+        let store = Store::open_locked(
+            &config.store_path,
+            config.durability,
+            guard.into_file(),
+            || {
+                let result = check_schema(&config.store_path, &mut confirming);
+                check_failed = result.is_err();
+                result
+            },
+        )
+        .map_err(|error| {
+            let failure = StartupFailure::from_core(
+                error,
+                &format!("opening the store at {}", config.store_path.display()),
+                check_failed,
+            );
+            if confirming {
+                failure.without_quick_retry()
+            } else {
+                failure
+            }
+        })?;
         store
             .apply_replacement(replacement, config.runtime.clock.now_ms())
-            .map_err(|e| format!("checking the store for a replacement pause: {e}"))?;
+            .map_err(|error| match store.restore_hold() {
+                RestoreHold::Invalid(reason) => StartupFailure::invalid_restore(&reason),
+                _ => StartupFailure::core(error, "checking the store for a replacement pause"),
+            })?;
         Self::prepare_store(config, hooks, Arc::new(store))
     }
 
@@ -224,16 +261,14 @@ impl Module {
         config: &ModuleConfig,
         hooks: Arc<dyn basal_core::Hooks>,
         store: Arc<Store>,
-    ) -> Result<PreparedStore, String> {
+    ) -> Result<PreparedStore, StartupFailure> {
         let recovered = match store.restore_hold() {
             RestoreHold::Absent => Some(
                 Runtime::recover_hosts(store.clone(), hooks.clone(), &config.runtime)
-                    .map_err(|e| format!("migrating/recovering flow runs: {e}"))?,
+                    .map_err(|e| StartupFailure::core(e, "migrating/recovering flow runs"))?,
             ),
             RestoreHold::Held(_) => None,
-            RestoreHold::Invalid(reason) => {
-                return Err(format!("invalid restore evidence: {reason}"));
-            }
+            RestoreHold::Invalid(reason) => return Err(StartupFailure::invalid_restore(&reason)),
         };
         Ok(PreparedStore {
             store,
@@ -252,8 +287,10 @@ impl Module {
         // service opens a destination shared with the stopped restore command.
         let store = Store::open_serving(&config.store_path, config.durability)
             .map_err(|e| format!("opening the store at {}: {e}", config.store_path.display()))?;
-        let prepared = Self::prepare_store(&config, hosts.hooks.clone(), Arc::new(store))?;
+        let prepared = Self::prepare_store(&config, hosts.hooks.clone(), Arc::new(store))
+            .map_err(|error| error.detail)?;
         Self::start_prepared(config, hosts, spawner, prepared, initialize)
+            .map_err(|error| error.detail)
     }
 
     pub(crate) fn start_prepared(
@@ -262,7 +299,7 @@ impl Module {
         spawner: Arc<dyn Spawn>,
         prepared: PreparedStore,
         initialize: impl FnOnce(Arc<Store>, Option<Arc<RecoveredHosts>>) -> Result<(), String>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, StartupFailure> {
         let PreparedStore {
             store,
             recovered,
@@ -270,11 +307,13 @@ impl Module {
         } = prepared;
         hosts.hooks = hooks;
         if recovered.is_some() {
-            let store_id = store.consent_restore_store().map_err(|e| e.to_string())?;
+            let store_id = store
+                .consent_restore_store()
+                .map_err(|e| StartupFailure::core(e, "checking the consent store binding"))?;
             hosts
                 .consent
                 .bind_restore_store(store_id)
-                .map_err(|e| format!("binding consent to the store: {e}"))?;
+                .map_err(|e| StartupFailure::other(format!("binding consent to the store: {e}")))?;
         }
         let runtime_config = Config {
             auto_resume: false,
@@ -282,7 +321,7 @@ impl Module {
         };
         let clock = runtime_config.clock.clone();
         let metrics = Arc::new(Metrics::default());
-        let fatal = Fatal::new();
+        let fatal = Fatal::for_store(config.store_path.clone());
         let pool = Pool::new(config.pool.clone(), spawner, clock.clone(), metrics.clone());
         let codemode_config = PoolConfig {
             warm_spares: 0,
@@ -298,9 +337,12 @@ impl Module {
         );
 
         std::fs::create_dir_all(&config.dry_run.scratch_root).map_err(|e| {
-            format!(
-                "creating the dry-run directory {}: {e}",
-                config.dry_run.scratch_root.display()
+            StartupFailure::core(
+                cortexkit_store::StoreError::Io(e).into(),
+                &format!(
+                    "creating the dry-run directory {}",
+                    config.dry_run.scratch_root.display()
+                ),
             )
         })?;
         // No dry run of this process has begun yet, and the lease on the store
@@ -309,7 +351,7 @@ impl Module {
             &config.dry_run.scratch_root,
             crate::dryrun::is_scratch_name,
         );
-        initialize(store.clone(), recovered.clone())?;
+        initialize(store.clone(), recovered.clone()).map_err(StartupFailure::other)?;
         let make_codemode = || {
             let codemode = crate::codemode::Codemode::new(
                 store.clone(),
@@ -317,11 +359,11 @@ impl Module {
                 codemode_pool.clone(),
                 &runtime_config,
             )
-            .map_err(|error| format!("recovering codemode runs: {error}"))?;
+            .map_err(|error| StartupFailure::core(error, "recovering codemode runs"))?;
             codemode
                 .supervisor()
                 .on_intake_panic(Arc::new(fatal.on_panic()));
-            Ok::<_, String>(codemode)
+            Ok::<_, StartupFailure>(codemode)
         };
         let (rt, scheduler, codemode) = if let Some(recovered) = recovered {
             let codemode = make_codemode()?;
@@ -333,16 +375,20 @@ impl Module {
                 None,
                 runtime_config.clone(),
             )
-            .map_err(|e| format!("configuring recovered flow runtime: {e}"))?;
+            .map_err(|e| StartupFailure::core(e, "configuring recovered flow runtime"))?;
             rt.recover()
-                .map_err(|e| format!("requeueing recovered flow runs: {e}"))?;
+                .map_err(|e| StartupFailure::core(e, "requeueing recovered flow runs"))?;
             rt.warn_untracked_fleet_cards()
-                .map_err(|e| format!("checking pending fleet approval entries: {e}"))?;
+                .map_err(|e| StartupFailure::core(e, "checking pending fleet approval entries"))?;
             rt.recover_unprepared_install_attempts()
-                .map_err(|e| format!("recovering unsent install attempts: {e}"))?;
+                .map_err(|e| StartupFailure::core(e, "recovering unsent install attempts"))?;
             let scheduler = rt
                 .scheduler()
-                .map_err(|e| format!("building scheduler: {e}"))?;
+                .map_err(|e| StartupFailure::core(e, "building scheduler"))?;
+            // Make waiting moves due before attaching a consent sink that can keep
+            // the runtime and its store open on a polling thread.
+            rt.recheck_moved_flows(None, None)
+                .map_err(|e| StartupFailure::core(e, "scheduling moved-flow approval checks"))?;
             (rt, Some(scheduler), codemode)
         } else {
             let rt = Runtime::new_held(
@@ -352,7 +398,7 @@ impl Module {
                 hosts.hooks.clone(),
                 runtime_config.clone(),
             )
-            .map_err(|e| format!("configuring held flow runtime: {e}"))?;
+            .map_err(|e| StartupFailure::core(e, "configuring held flow runtime"))?;
             (rt, None, make_codemode()?)
         };
         let ordinary = scheduler.is_some();
@@ -397,11 +443,7 @@ impl Module {
                 catalog_filer: catalog_card_worker.sender(),
             });
             hosts.consent.attach(decisions.clone());
-            // Moved flows still waiting for approval are checked again once the
-            // engine runs, in case an approval arrived while basal was down.
-            rt.recheck_moved_flows(None, None)
-                .map_err(|e| format!("scheduling moved-flow approval checks: {e}"))?;
-            // That check wakes this worker for each flow that still waits.
+            // The engine wakes this worker for moved flows that still wait.
             let moved_flow_worker = crate::ops::moved_flows::Worker::start(install_filer.clone());
             engine.stage_moved_flows(moved_flow_worker.sender());
             if let Some(wake) = moved_flow_worker.sender() {
@@ -647,10 +689,11 @@ impl DecisionSink for DecisionApplier {
                 );
                 Ok(())
             }
-            Err(e) if install_is_storage(&e) => {
+            Err(ref e @ InstallError::Store(ref inner)) if is_storage(inner) => {
                 // Not recorded: the consent plane keeps the decision and
                 // delivers it again after the restart.
-                self.fatal.raise(format!("recording a card decision: {e}"));
+                self.fatal
+                    .raise_core(inner, format!("recording a card decision: {e}"));
                 Err(SinkError(e.to_string()))
             }
             Err(InstallError::Store(e)) if !is_storage(&e) => {
@@ -705,7 +748,7 @@ impl DecisionSink for DecisionApplier {
                 // it, since its page is not acknowledged, and delivers it
                 // again after the restart.
                 self.fatal
-                    .raise(format!("recording a decision answer: {e}"));
+                    .raise_core(&e, format!("recording a decision answer: {e}"));
                 Err(SinkError(e.to_string()))
             }
             Err(e) => {

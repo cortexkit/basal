@@ -49,7 +49,7 @@ fn operation(item: &str, catalog: &[Value]) -> String {
 
 fn recipient(item: &str) -> &str {
     match item {
-        "$self" => "the Fonso running this flow",
+        "$self" => "the Fonso running this automation",
         "$audience" => "the Fonsos in its audience",
         _ => item,
     }
@@ -85,7 +85,7 @@ fn plain(kind: &str, item: &str, catalog: &[Value]) -> Option<String> {
         ("digest_louder", "silent") => "Can store a summary silently.".into(),
         ("notice_sink_added", "notice") => "Can send notices to the owner.".into(),
         ("notice_louder", "attention") => "Can mark notices as needing attention.".into(),
-        ("break_through", _) => format!("Can wake {} during Do not disturb.", recipient(item)),
+        ("break_through", _) => format!("Can wake {} during quiet hours.", recipient(item)),
         ("room_mentions_added", _) => format!("Can mention additional Fonsos in {item}."),
         ("facts_added", "facts") => "Can read facts about Fonsos.".into(),
         ("facts_target_added", _) => format!("Can read facts about {}.", recipient(item)),
@@ -125,7 +125,7 @@ fn plain(kind: &str, item: &str, catalog: &[Value]) -> Option<String> {
             }
         ),
         ("template_changed", "params") => "The template settings changed.".into(),
-        ("template_changed", "template") => "The flow template changed.".into(),
+        ("template_changed", "template") => "The automation template changed.".into(),
         _ => return None,
     })
 }
@@ -145,6 +145,11 @@ mod tests {
             ]}]
         })];
         for (kind, item, expected) in [
+            (
+                "break_through",
+                "$self",
+                "Can wake the Fonso running this automation during quiet hours.",
+            ),
             (
                 "op_added",
                 "plexus.github_read",
@@ -168,7 +173,7 @@ mod tests {
             (
                 "claims_added",
                 r#"{"agent":"$self","source_kind":"mail"}"#,
-                "Requests a claim for mail for the Fonso running this flow. Agent Coordination does not act on this claim.",
+                "Requests a claim for mail for the Fonso running this automation. Agent Coordination does not act on this claim.",
             ),
             (
                 "event_trigger_added",
