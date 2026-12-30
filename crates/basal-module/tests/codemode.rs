@@ -355,11 +355,15 @@ impl Transport for Core {
         let mut answer = json!({"modules":[{"module_id":"mock","capabilities":{"provides":["agent-run-scopes/v1"]},"roles":[{
             "role":"tool_provider","identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false,
             "tools":[{"name":"echo","execution_mode":"mutating","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}]}]}]});
-        if self.removal_catalog.lock().unwrap().is_some() {
+        if let Some(catalog) = self.removal_catalog.lock().unwrap().as_ref() {
+            // A program can use only the listed tools that the module declares.
+            let tools = catalog.reply["tools"].as_array().unwrap().iter();
             answer["modules"][0]["module_id"] = json!("plexus");
-            answer["modules"][0]["roles"][0]["tools"] = json!([
-                {"name":"web_search","execution_mode":"pure","schema":{"type":"object"}}
-            ]);
+            answer["modules"][0]["roles"][0]["tools"] = tools
+                .map(|tool| {
+                    json!({"name":tool["name"],"execution_mode":"pure","schema":{"type":"object"}})
+                })
+                .collect();
         }
         if self.dynamic_tools.load(Ordering::SeqCst) {
             answer["modules"][0]["capabilities"]["provides"] = json!([
