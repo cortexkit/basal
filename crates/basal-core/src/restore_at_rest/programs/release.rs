@@ -64,7 +64,7 @@ impl ProgramExclusions {
                     receipt: self.release_receipt(),
                 }
             }
-            (ReleaseResult::NoReviewNeeded {}, FinishDecision::NoReview) => {
+            (ReleaseResult::NoReviewNeeded { .. }, FinishDecision::NoReview) => {
                 FinishOutcome::Repeat { receipt: None }
             }
             _ => FinishOutcome::Changed,
@@ -90,6 +90,12 @@ impl ProgramExclusions {
 }
 
 impl ReleaseResult {
+    pub(in crate::restore_at_rest) fn no_review(summary: &Summary) -> Result<Self> {
+        Ok(Self::NoReviewNeeded {
+            pending: placement_tasks(summary)?,
+        })
+    }
+
     pub(in crate::restore_at_rest) fn reviewed(
         summary: &Summary,
         review_id: &str,
@@ -98,26 +104,30 @@ impl ReleaseResult {
         if summary.held_flow_ids.is_empty() {
             return Err(record_error("reviewed release requires held flows"));
         }
-        // Only placement reported these tasks; reminders that become overdue
-        // during review do not add tasks to the service's original list.
-        let mut pending = summary
-            .todo()
-            .into_iter()
-            .map(|cause| {
-                PendingCause::deserialize(cause.code.into_deserializer())
-                    .map_err(|_: serde::de::value::Error| record_error("unknown placement task"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        pending.sort_unstable();
-        pending.dedup();
         let result = Self::Reviewed {
             review_id: review_id.into(),
             choice,
-            pending,
+            pending: placement_tasks(summary)?,
         };
         result.validate()?;
         Ok(result)
     }
+}
+
+fn placement_tasks(summary: &Summary) -> Result<Vec<PendingCause>> {
+    // Only placement reported these tasks; reminders that become overdue
+    // during review do not add tasks to the service's original list.
+    let mut pending = summary
+        .todo()
+        .into_iter()
+        .map(|cause| {
+            PendingCause::deserialize(cause.code.into_deserializer())
+                .map_err(|_: serde::de::value::Error| record_error("unknown placement task"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    pending.sort_unstable();
+    pending.dedup();
+    Ok(pending)
 }
 
 /// A pending placement task read from a validated release receipt.
@@ -159,16 +169,13 @@ pub fn pending_tasks(conn: &Connection) -> Result<Vec<PendingTask>> {
     let Evidence::Released(record) = binding::load_binding(tx.as_deref().unwrap_or(conn))? else {
         return Ok(Vec::new());
     };
-    let Disposition::Released {
-        result: ReleaseResult::Reviewed { pending, .. },
-        ..
-    } = record.disposition
-    else {
+    let Disposition::Released { result, .. } = record.disposition else {
         return Ok(Vec::new());
     };
-    Ok(pending
-        .into_iter()
-        .map(|cause| PendingTask {
+    Ok(result
+        .pending()
+        .iter()
+        .map(|&cause| PendingTask {
             run: record.run_id.clone(),
             cause,
         })
@@ -184,13 +191,10 @@ pub fn confirm_pending_task(tx: &Transaction<'_>, task: &PendingTask) -> Result<
     if record.run_id != task.run {
         return Ok(false);
     }
-    let Disposition::Released {
-        result: ReleaseResult::Reviewed { pending, .. },
-        ..
-    } = &mut record.disposition
-    else {
+    let Disposition::Released { result, .. } = &mut record.disposition else {
         return Ok(false);
     };
+    let pending = result.pending_mut();
     let Ok(index) = pending.binary_search(&task.cause) else {
         return Ok(false);
     };

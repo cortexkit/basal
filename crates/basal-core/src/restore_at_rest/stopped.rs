@@ -19,6 +19,25 @@ use crate::{
 
 pub(super) const RESTORE_HOLD: &str = "operator:restore";
 
+/// A permission returning, a persona switch, or startup housekeeping cannot
+/// decide to resume an automation that was paused in the backup.
+pub(super) fn hold_automatic_pauses(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE flows SET disabled_by=?1,disabled_reason='restored',disabled_at=?2
+         WHERE state='disabled' AND (
+           (removed=0 AND disabled_by IN ('basal','core') AND disabled_reason='grant_lost')
+           OR disabled_by=?3 OR (disabled_by=?4 AND disabled_reason=?5))",
+        params![
+            RESTORE_HOLD,
+            now,
+            crate::persona_off::DISABLED_BY,
+            crate::agent_move::MOVE_ACTOR,
+            crate::agent_move::REPLACED_REASON,
+        ],
+    )?;
+    Ok(())
+}
+
 /// The result of classifying a one-shot using only the staged copy's evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

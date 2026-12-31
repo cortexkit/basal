@@ -942,10 +942,11 @@ For a flow that came with its agent from another computer and doesn't run here y
 A backup restore hold has `disabled.by: "restore"`, `disabled.code: "restored"`, and a reason explaining that it stays off until resumed. A person-paused automation keeps its own actor and reason.
 
 A one-time template instance that Undo skipped still has `over: "ended"`.
-Only those instances also have `over_reason`, a sentence explaining that the
+Those instances also have `over_reason`, a sentence explaining that the
 reminder or automation came due while a restored copy was in use and wasn't
-sent or run again because it might already have been. The `flow` tool's list
-text shows the sentence when the instance is requested.
+sent or run again because it might already have been. A reminder ended as
+missed by a restore also has `over: "ended"` and its own `over_reason`.
+The `flow` tool's list text shows the sentence when the instance is requested.
 
 Template instance entries additionally contain `template`, `version`, canonical `params` and `expires_at` in Unix milliseconds. Persona and ordinary entries omit those keys. Expired and ended instances remain visible to their owner and the operator. The enable state is independent of ending and expiry; enabling cannot reopen an ended or expired instance.
 
@@ -1116,6 +1117,8 @@ If Undo skipped a one-time template instance, its removed row and
 `flow.details` both keep `state: "removed"` and include the same `over_reason`
 as `flow.list`, plus a `causes` entry with code `reminder_skipped_by_undo` or
 `automation_skipped_by_undo`.
+A reminder ended as missed by a restore also has `state: "removed"` and
+the same `over_reason` as `flow.list`; it has no separate cause code.
 
 `workspace_id` selects only that workspace audience, not global reach.
 `agent_id` must be a stable `agent_…` id, not a display name; it selects global
@@ -1366,6 +1369,34 @@ the current review and show it to the operator again. If the restore service
 cannot verify the run is finished and no restore is active, the op returns
 `restore_pending`. Both operations require object params and refuse duplicate
 keys in them.
+
+A pause for a lost permission, a persona that was off, or a move that had
+replaced the automation becomes a restore pause. These automations stay off
+by either choice, even if the permission becomes available or somebody switches
+the persona on. A person can Resume them, but not while their persona is off.
+The same applies when the backup contains no enabled automations and needs no
+review.
+
+On a different computer, previously approved registered package versions need
+local approval. The review does not open cards for them. Registering or asking
+for a copy of a version starts its normal approval process here, using this
+computer's settings. Until approved, `flow.instance.ensure` returns
+`version_pending` and a restored copy cannot be resumed. Approval does not
+end its restore pause. A new approval can finish an interrupted move, but its
+repeating schedule starts from the release boundary or now, whichever is later,
+without catching up. A reminder due at or before the restore boundary is
+missed. A reminder due after that boundary follows the ordinary move and Resume
+rules, including delivery on Resume when its date passed during the pause.
+
+The review does not catch up scheduled runs or events. A watch switched back
+on does not look at what happened while it was off. If its original setup
+never ran, it runs once; to check the present state again, end the watch and
+set it up again. A one-time reminder ended as missed has `over_reason` on its
+ended row, not a message saying its owner ended it.
+
+If the placement clock was ahead, a reminder that is still in the future can
+be switched back on. A deadline the review already recorded as crossed stays
+crossed. Correcting the clock after release does not reopen ended reminders.
 
 The durable receipt records the accepted choice. The module requests a restart
 after recording it. Sending the exact same request after restart returns the
@@ -2503,13 +2534,20 @@ no longer has. If Approvals doesn't answer that question, basal asks again when
 Approvals is next started. A card that the person has approved and that waits
 only for saved keys is left alone in every case.
 
-**After a restore, automations may do again what they did since the backup.** The
+**After restoring SQLite outside `ck restore`, automations may do again what they did since the backup.** The
 restored store doesn't know which scheduled times and events were already handled
 after the backup was made, and basal can't work it out from the log. Such a run
 is a new one with new idempotency keys, so a service or file it writes to sees a
 second write, which can also overwrite a change made in between. Before you start
 basal on a restored store, consider what each automation has done since the
 backup.
+
+With `ck restore`, notices dated at or before the restore event boundary do
+not start restored automations. If the clock goes back, release, the next
+start, or Resume lowers a boundary in the future to the current time. Copied
+receipts still rule out known repeats. Automations does not reject a notice
+just because its publisher's clock is ahead: an unseen notice published on
+the wrong clock before the restore can get through once.
 
 ### Runs that lost their log
 

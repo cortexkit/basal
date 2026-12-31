@@ -42,7 +42,7 @@ pub(super) fn retire(tx: &Transaction<'_>, binding: &binding::Binding) -> crate:
     }
     closed_runs::retire(tx, now)?;
     decisions::retire(tx, now)?;
-    installs::retire(tx, now)?;
+    installs::retire(tx, now, binding.summary.replacement_checks_pending)?;
     catalog::mark_retired_attempts(tx)
 }
 

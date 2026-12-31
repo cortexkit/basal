@@ -220,7 +220,14 @@ pub(super) fn compose(
     next_due_ms: Option<i64>,
     evidence: Option<ReleaseEvidence<'_>>,
 ) -> Result<Snapshot> {
-    let candidates = candidates::read_bound(epoch.store, tx, epoch.epoch, binding, evidence)?;
+    let candidates = candidates::read_bound(
+        epoch.store,
+        tx,
+        epoch.epoch,
+        binding,
+        effective_cutoff,
+        evidence,
+    )?;
     Ok(Snapshot {
         candidates,
         effective_cutoff,

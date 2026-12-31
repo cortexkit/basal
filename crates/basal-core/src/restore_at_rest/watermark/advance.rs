@@ -58,7 +58,7 @@ pub(in crate::restore_at_rest) fn advance(
     };
     let summary = &binding.summary;
     let watermark = &mut binding.watermark;
-    let cutoff = watermark.effective_cutoff(summary);
+    let cutoff = watermark.review_cutoff(summary, write_at);
     // Keep an observed crossing even if the clock rolled back while waiting
     // for the writer, but never carry it across a different binding.
     let observed_boundary = observed
@@ -79,9 +79,10 @@ pub(in crate::restore_at_rest) fn advance(
         watermark.checksum = watermark.checksum()?;
         watermark.save(tx)?;
     }
+    let effective_cutoff = watermark.review_cutoff(summary, write_at);
     Ok(Outcome::Ready {
-        effective_cutoff: watermark.effective_cutoff(summary),
-        next_due_ms: watermark.next_boundary(summary),
+        effective_cutoff,
+        next_due_ms: watermark.next_review_boundary(summary, effective_cutoff),
         binding,
         recorded: crossing.is_some(),
     })

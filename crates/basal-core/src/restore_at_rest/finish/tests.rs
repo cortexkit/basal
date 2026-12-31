@@ -24,6 +24,8 @@ mod cutoff;
 mod home_wait;
 #[path = "refusal.rs"]
 mod refusal;
+#[path = "release_repairs.rs"]
+mod release_repairs;
 #[path = "restart.rs"]
 mod restart;
 #[path = "rollback.rs"]

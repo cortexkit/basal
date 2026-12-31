@@ -54,6 +54,7 @@ impl fmt::Debug for Candidate {
 
 pub(crate) struct Candidates {
     pub(crate) binding: Box<Binding>,
+    pub(super) cutoff: i64,
     pub(crate) rows: Vec<Candidate>,
     pub(super) replacement_veto: bool,
 }
@@ -137,7 +138,8 @@ pub(crate) fn read(
     let Evidence::Held(binding) = binding::load_binding(tx)? else {
         return Ok(None);
     };
-    read_bound(store, tx, epoch, binding, None).map(Some)
+    let cutoff = binding.watermark.effective_cutoff(&binding.summary);
+    read_bound(store, tx, epoch, binding, cutoff, None).map(Some)
 }
 
 /// Read candidates using the binding already validated in this transaction.
@@ -146,6 +148,7 @@ pub(super) fn read_bound(
     tx: &Transaction<'_>,
     epoch: CatalogEvidenceEpoch,
     binding: Box<Binding>,
+    cutoff: i64,
     evidence: Option<ReleaseEvidence<'_>>,
 ) -> Result<Candidates> {
     validate_serving(tx, &binding)?;
@@ -164,7 +167,7 @@ pub(super) fn read_bound(
          LEFT JOIN installs i ON f.package IS NULL AND i.flow_id=f.flow_id AND i.version=f.approved_version
          WHERE f.flow_id=?1",
     )?;
-    let times = time::ReviewTimes::new(&binding);
+    let times = time::ReviewTimes::new(&binding, cutoff);
     let mut rows = Vec::with_capacity(binding.summary.held_flow_ids.len());
     for flow_id in &binding.summary.held_flow_ids {
         let mut query = statement.query([flow_id])?;
@@ -194,6 +197,7 @@ pub(super) fn read_bound(
         .collect();
     Ok(Candidates {
         binding,
+        cutoff,
         rows,
         replacement_veto,
     })

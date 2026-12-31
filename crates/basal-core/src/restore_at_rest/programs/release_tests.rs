@@ -78,7 +78,7 @@ fn release_save_validates_held_identity_and_result_and_rolls_back_on_failure() {
             ProgramExclusions::load(tx)?.unwrap().save_release(
                 tx,
                 f.store().store_id(),
-                ReleaseResult::NoReviewNeeded {},
+                ReleaseResult::NoReviewNeeded { pending: vec![] },
             )
         })
         .unwrap_err();
@@ -99,7 +99,7 @@ fn release_save_validates_held_identity_and_result_and_rolls_back_on_failure() {
     for (store_id, result, message) in [
         (
             wrong_id,
-            ReleaseResult::NoReviewNeeded {},
+            ReleaseResult::NoReviewNeeded { pending: vec![] },
             "does not match the initialized restore hold",
         ),
         (
@@ -135,7 +135,11 @@ fn release_save_validates_held_identity_and_result_and_rolls_back_on_failure() {
     let failure = CoreError::Store("later work retirement failed".into());
     assert_eq!(
         serving.write(|tx| -> crate::Result<()> {
-            release_in_tx(tx, serving.store_id(), ReleaseResult::NoReviewNeeded {})?;
+            release_in_tx(
+                tx,
+                serving.store_id(),
+                ReleaseResult::NoReviewNeeded { pending: vec![] },
+            )?;
             Err(failure.clone())
         }),
         Err(failure)
@@ -150,13 +154,13 @@ fn release_save_validates_held_identity_and_result_and_rolls_back_on_failure() {
             Ok(())
         })
         .unwrap();
-    simulate_release_with(&serving, ReleaseResult::NoReviewNeeded {});
+    simulate_release_with(&serving, ReleaseResult::NoReviewNeeded { pending: vec![] });
     assert_eq!(
         serving
             .write(|tx| ProgramExclusions::load(tx)?.unwrap().save_release(
                 tx,
                 serving.store_id(),
-                ReleaseResult::NoReviewNeeded {},
+                ReleaseResult::NoReviewNeeded { pending: vec![] },
             ))
             .unwrap_err(),
         CoreError::Corrupt(

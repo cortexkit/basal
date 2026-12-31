@@ -764,6 +764,9 @@ impl InstallFiler {
                 OpError::new("version_not_approved", e.to_string())
                     .with_detail(Some(json!({"reason":"not_installed"})))
             }
+            InstallError::PackageApprovalRequired => {
+                OpError::new("version_not_approved", e.to_string())
+            }
             InstallError::PersonaOff(f) => {
                 OpError::new("persona_off", format!("the persona for flow {f} is off"))
             }
@@ -856,6 +859,7 @@ impl Module {
             }
             InstallError::CatalogCheckPending
             | InstallError::CatalogPinNotInstalled
+            | InstallError::PackageApprovalRequired
             | InstallError::RestoredApprovalRequired(_) => {
                 return self.install_error(error);
             }
@@ -1477,7 +1481,19 @@ impl Module {
                     // A moved instance of this package may be approvable now.
                     self.rt.recheck_moved_flows_after(None, Some(&p.package));
                 }
-                return ensured.map_err(|e| self.package_request_error(e, sent_persona));
+                let ensured = ensured.map_err(|e| self.package_request_error(e, sent_persona));
+                if ensured.as_ref().is_err_and(|e| e.code == "version_pending")
+                    && let Some(hash) = self
+                        .rt
+                        .restored_package_hash(&p.package, p.version)
+                        .map_err(|e| self.core_error(e))?
+                {
+                    // Report the ordinary pending refusal until approval is
+                    // durable. If filing failed, the next request can retry.
+                    let _ =
+                        self.file_package_card_inner(&p.package, p.version, &hash, false, false);
+                }
+                return ensured;
             }
             "flow.instance.remove" => {
                 let reconciler = reconciler()?;
@@ -3530,7 +3546,8 @@ impl Module {
                     (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
                     r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,{FLOW_OVER},
                      f.package,t.params,t.expires_at,f.owner,a.approval_kind,a.approval_rule,{BOUND_PARAMS},
-                      {undo_skip} AS undo_skip, residence_hold.agent_id AS residence_owner, residence_hold.at AS residence_at
+                       {undo_skip} AS undo_skip, residence_hold.agent_id AS residence_owner, residence_hold.at AS residence_at,
+                       f.removed=1 AND f.disabled_reason IS 'restore_missed' AS restore_missed
                     FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
                     LEFT JOIN template_instances t ON t.flow_id=f.flow_id
                     LEFT JOIN installs a ON a.flow_id=f.flow_id AND a.version=f.approved_version
@@ -3588,7 +3605,9 @@ impl Module {
                     "state_epoch": r.get::<_, u32>(11)?,
                     "over": r.get::<_, Option<String>>(14)?,
                 });
-                if let Some(reminder) = r.get::<_, Option<bool>>("undo_skip")? {
+                if r.get::<_, bool>("restore_missed")? {
+                    row["over_reason"] = json!(flow_causes::RESTORE_MISSED);
+                } else if let Some(reminder) = r.get::<_, Option<bool>>("undo_skip")? {
                     row["over_reason"] = json!(flow_causes::undo_skip(reminder).0);
                 }
                 if row["over"].is_null()

@@ -42,7 +42,16 @@ enum Disposition {
 #[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ReleaseResult {
-    NoReviewNeeded {},
+    NoReviewNeeded {
+        // Older releases stored this variant without a pending list. Keep the
+        // same encoding when empty so their stored checksums still match.
+        #[serde(
+            default,
+            deserialize_with = "decode_pending",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        pending: Vec<PendingCause>,
+    },
     Reviewed {
         review_id: String,
         #[serde(deserialize_with = "decode_choice")]
@@ -118,23 +127,30 @@ fn decode_pending<'de, D: Deserializer<'de>>(
 
 impl ReleaseResult {
     fn validate(&self) -> Result<()> {
-        let Self::Reviewed {
-            review_id, pending, ..
-        } = self
-        else {
-            return Ok(());
-        };
-        if review_id.len() != 64
-            || !review_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        if let Self::Reviewed { review_id, .. } = self
+            && (review_id.len() != 64
+                || !review_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
         {
             return Err(record_error("invalid released review id"));
         }
-        if pending.windows(2).any(|pair| pair[0] >= pair[1]) {
+        if self.pending().windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(record_error("invalid released pending causes"));
         }
         Ok(())
+    }
+
+    fn pending(&self) -> &[PendingCause] {
+        match self {
+            Self::NoReviewNeeded { pending } | Self::Reviewed { pending, .. } => pending,
+        }
+    }
+
+    fn pending_mut(&mut self) -> &mut Vec<PendingCause> {
+        match self {
+            Self::NoReviewNeeded { pending } | Self::Reviewed { pending, .. } => pending,
+        }
     }
 }
 

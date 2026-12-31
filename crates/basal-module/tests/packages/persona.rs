@@ -1323,6 +1323,56 @@ fn persona_approval_setting_files_a_card_only_for_a_new_decision() {
 }
 
 #[test]
+fn restored_bound_persona_uses_this_computers_setting_on_first_request() {
+    for (ask, ensure) in [(true, false), (false, true)] {
+        let id = "restored-persona-setting";
+        let f = setup(id);
+        let settings = f.module.install_settings_for_test();
+        let set = |mode| {
+            settings.apply(InstallSettings {
+                persona: Some(mode),
+                ..Default::default()
+            });
+        };
+        set(InstallMode::Allow);
+        let manifest = package(id);
+        assert_eq!(register_persona(&f, &manifest)["outcome"], "approved");
+        f.module
+            .rt
+            .store()
+            .write(|tx| {
+                tx.execute_batch(
+                    "UPDATE package_approvals SET state='pending',install_id='replacement-install',
+                 approval_ref=NULL,approval_kind=NULL,approval_rule='restore_pending';",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        set(if ask {
+            InstallMode::Ask
+        } else {
+            InstallMode::Allow
+        });
+        if ensure {
+            let mut args = ensure_args(id);
+            args["persona"] = person();
+            let reply = f
+                .module
+                .handle(&Caller::Core, "flow.instance.ensure", args)
+                .unwrap();
+            assert_eq!(reply["approval"]["kind"], "persona");
+            assert!(f.consent.cards().is_empty());
+        } else {
+            let reply = register_persona(&f, &manifest);
+            assert_eq!(reply["new"], false);
+            assert_eq!(reply["outcome"], "card_raised");
+            assert_eq!(reply["persona"]["reason"], "persona_approval_off");
+            assert_eq!(f.consent.cards().len(), 1);
+        }
+    }
+}
+
+#[test]
 fn persona_approval_setting_keeps_ensure_pending_without_filing() {
     let id = "persona-approval-ensure";
     let f = setup(id);

@@ -134,7 +134,7 @@ fn notice(key: &str, broker_ms: i64) -> Notice {
 }
 
 #[test]
-fn live_batch_keeps_restore_floor_after_resume_and_clock_setback() {
+fn resume_after_clock_setback_takes_fresh_events_but_not_old_or_copied_events() {
     let f = Fixture::new("resume", RELEASE);
     f.approve("restored");
     assert!(
@@ -142,44 +142,105 @@ fn live_batch_keeps_restore_floor_after_resume_and_clock_setback() {
             .unwrap()
     );
     f.release(RELEASE);
-    f.release(SETBACK);
+    let copied = notice("copied", RELEASE + 1);
+    f.rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO event_receipts(flow_id,subject,event_key,notice,state,received_at)
+             VALUES('restored',?1,?2,?3,'refused',?4)",
+                params![
+                    copied.subject,
+                    copied.event_key,
+                    serde_json::to_string(&copied).unwrap(),
+                    RELEASE
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(f.first_approval("restored"), RELEASE);
 
     f.rt.config().clock.set(SETBACK);
-    assert!(f.rt.enable_flow("restored").unwrap());
+    assert!(
+        f.rt.enable_flow_as("restored", &Actor::Operator("test".into()))
+            .unwrap()
+    );
     f.approve("ordinary");
     // Publish times are broker evidence, not the order of delivery in this batch.
     let report =
         f.rt.admit_events(&[
             notice("undated", 0),
             notice("negative", -1),
-            notice("fresh", RELEASE + 1),
+            notice("fresh", SETBACK + 1),
             notice("ordinary-equal", SETBACK),
-            notice("before", RELEASE - 1),
-            notice("same-ms", RELEASE),
+            notice("before", SETBACK - 1),
+            notice("same-ms", SETBACK),
+            copied,
         ])
         .unwrap();
     assert_eq!(
         report,
         Report {
-            skipped_before_install: 7,
-            matched: 5,
+            skipped_before_install: 8,
+            matched: 6,
             admitted: 5,
+            duplicate: 1,
             ..Report::default()
         }
     );
-    assert_eq!(f.first_approval("restored"), SETBACK);
+    assert_eq!(f.first_approval("restored"), SETBACK - 1);
     assert_eq!(
         f.receipts("restored"),
-        [("fresh".into(), "admitted".into())]
+        [
+            ("copied".into(), "refused".into()),
+            ("fresh".into(), "admitted".into())
+        ]
     );
     assert_eq!(
         f.receipts("ordinary")
             .into_iter()
             .map(|(key, _)| key)
             .collect::<Vec<_>>(),
-        ["fresh", "ordinary-equal", "before", "same-ms"]
+        ["fresh", "ordinary-equal", "same-ms", "copied"]
     );
+}
+
+#[test]
+fn startup_lowers_future_floors_without_changing_past_floors() {
+    let f = crate::runtime_authorization_regressions::TestRuntime::with_config(
+        Config {
+            clock: Clock::manual(RELEASE),
+            ..Config::default()
+        },
+        |_| Arc::new(MockHost::new()),
+    );
+    f.rt.store()
+        .write(|tx| {
+            crate::restore_at_rest::binding::save_meta(
+                tx,
+                &restore::key("future"),
+                &RELEASE.to_string(),
+            )?;
+            crate::restore_at_rest::binding::save_meta(
+                tx,
+                &restore::key("past"),
+                &(SETBACK - 1).to_string(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.rt.config().clock.set(SETBACK);
+    let f = f.restart();
+    f.rt.store()
+        .write(|tx| {
+            assert_eq!(restore::floor(tx, &restore::key("future"))?, Some(SETBACK));
+            assert_eq!(
+                restore::floor(tx, &restore::key("past"))?,
+                Some(SETBACK - 1)
+            );
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -279,7 +340,7 @@ fn recording_includes_removed_flows_and_pending_first_use_and_rolls_back() {
     f.release(-9);
     assert_eq!(values(), expected(-9));
     f.release(-20);
-    assert_eq!(values(), expected(-9));
+    assert_eq!(values(), expected(-20));
     f.release(RELEASE);
     assert_eq!(values(), expected(RELEASE));
 

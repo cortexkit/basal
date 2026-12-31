@@ -321,6 +321,30 @@ pub(crate) fn newest_approved(conn: &Connection, package: &str) -> crate::Result
     )?)
 }
 
+// The rule on a pending row records why it needs local approval, not approval
+// provenance. A card or persona approval replaces it with its own rule.
+pub(crate) const RESTORE_APPROVAL_PENDING: &str = "restore_pending";
+
+/// A flow `f` whose serving registered version has no matching approval.
+pub(crate) const FLOW_VERSION_UNAPPROVED: &str = "EXISTS (
+    SELECT 1 FROM package_versions p LEFT JOIN package_approvals a USING(package,version)
+    WHERE p.package=f.package AND p.version=f.approved_version
+      AND (a.state IS NOT 'approved' OR a.code_hash IS NOT p.code_hash))";
+
+/// A pending registered version that used to be approved on the backup's computer.
+pub(crate) fn restoring_approval(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+) -> crate::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM package_approvals WHERE package=?1 AND version=?2
+                       AND state='pending' AND approval_rule=?3)",
+        params![package, version, RESTORE_APPROVAL_PENDING],
+        |r| r.get(0),
+    )?)
+}
+
 /// Check before the agent registry read and again under the store's write lock.
 pub(crate) fn version_refusal(
     conn: &Connection,
@@ -653,6 +677,20 @@ fn registration_needs_validation(
 }
 
 impl Runtime {
+    /// Returns the version to file on first use after replacing a computer.
+    pub fn restored_package_hash(
+        &self,
+        package: &str,
+        version: u32,
+    ) -> crate::Result<Option<[u8; 32]>> {
+        self.store().read(|conn| {
+            if !restoring_approval(conn, package, version)? {
+                return Ok(None);
+            }
+            Ok(get(conn, package, version)?.map(|p| p.code_hash))
+        })
+    }
+
     pub fn package_registered(&self, id: &str) -> crate::Result<bool> {
         self.store().read(|conn| Ok(is_registered(conn, id)?))
     }
@@ -1067,10 +1105,11 @@ impl Runtime {
                         });
                     }
                 }
-                // A resend or rejected generation cannot write a persona record.
-                // The writer still checks generation and current version state.
+                // A resend can renew approval invalidated by restore without
+                // changing its recorded generation. Other resends are read-only.
+                let retry = restoring_approval(conn, package, version)?;
                 match generation(conn, package, agent, incoming, "ensure", Some(version)) {
-                    Ok(None) => {
+                    Ok(prior) if prior.is_none() || retry => {
                         let manifest = stored_manifest(conn, package, version)?;
                         manifest
                             .check_package_secret_eligibility()
@@ -1078,7 +1117,7 @@ impl Runtime {
                         return Ok(Some(manifest));
                     }
                     Err(PackageError::Store(e)) => return Err(e.into()),
-                    Ok(Some(_)) | Err(_) => {}
+                    Ok(_) | Err(_) => {}
                 }
             } else if let Some(code) = version_refusal(conn)? {
                 return Err(refused(code));
@@ -1116,7 +1155,9 @@ impl Runtime {
             crate::restore_at_rest::home_wait::refuse_owner(tx, agent)?;
             let cached = cached?;
             let mut manifest = None;
-            let status = if let Some(intake) = persona_intake.filter(|_| cached.is_none()) {
+            let retry = restoring_approval(tx, package, version)?;
+            let status = if let Some(intake) = persona_intake.filter(|_| cached.is_none() || retry)
+            {
                 // A version that stays pending still records why. This does not
                 // consume the generation: an ensure can retry after approval.
                 let stored = stored_manifest(tx, package, version)?;

@@ -64,7 +64,7 @@ const MOVED_PREFIX: &str = "moved:";
 /// away.
 pub const REPLACED: &str = "moved:replaced";
 /// `disabled_reason` of the stop that such a flow gets.
-const REPLACED_REASON: &str = "replaced_by_move";
+pub(crate) const REPLACED_REASON: &str = "replaced_by_move";
 
 /// A SQL condition on a row of `flows`: a person switched the flow off. A move
 /// keeps that when it stops the flow itself, because the agent can start the
@@ -2494,7 +2494,19 @@ fn end_if_too_late(tx: &Transaction, flow_id: &str, since_ms: i64, now_ms: i64) 
 /// After a long wait nobody expects those runs any more, so the schedule goes on
 /// from now. Only a run that comes once is still owed, as long as it would be
 /// after a computer was off.
-fn start_schedule(tx: &Transaction, flow_id: &str, since_ms: i64, now_ms: i64) -> Result<()> {
+fn start_schedule(
+    tx: &Transaction,
+    flow_id: &str,
+    since_ms: i64,
+    now_ms: i64,
+    copied: bool,
+) -> Result<()> {
+    if copied && only_run_at(tx, flow_id)?.is_none() {
+        use crate::schedule::table;
+        table::disable_at_ms(tx, flow_id, now_ms)?;
+        table::enable(tx, flow_id, table::from_ms(now_ms, "restored move start")?)?;
+        return crate::template_events::enqueue_rescheduled(tx, flow_id, now_ms);
+    }
     if waited_long(since_ms, now_ms)
         && !only_run_at(tx, flow_id)?
             .is_some_and(|at| now_ms.saturating_sub(at) <= crate::templates::LATE_RUN_MS)
@@ -2548,11 +2560,20 @@ fn lift_move_inner(
     }
     let restore: Map<String, Value> = serde_json::from_str(&restore)
         .map_err(|e| CoreError::Corrupt(format!("move restore of {flow_id}: {e}")))?;
+    let copied = restore.get(COPIED_PENDING).and_then(Value::as_bool) == Some(true);
+    if copied
+        && let Some(floor) = crate::restore_at_rest::event_floor::correct_flow(tx, flow_id, now_ms)?
+    {
+        match crate::restore_at_rest::end_reminder_before_floor(tx, flow_id, floor, now_ms) {
+            Ok(true) => return Ok(true),
+            // An unreadable schedule remains stopped; other approvals can still proceed.
+            Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => return Err(error),
+        }
+    }
     if restore.get("state").and_then(Value::as_str) == Some("enabled") {
-        if keep_copied_paused
-            && restore.get(COPIED_PENDING).and_then(Value::as_bool) == Some(true)
-            && crate::replacement_stop::read(tx, flow_id)?.is_none()
-        {
+        if keep_copied_paused && copied && crate::replacement_stop::read(tx, flow_id)?.is_none() {
             // Package reconciliation can settle the version but cannot resume a restored copy.
             tx.execute(
                 "UPDATE flows SET disabled_by=?2,disabled_reason='restored',disabled_at=?3 WHERE flow_id=?1",
@@ -2566,7 +2587,7 @@ fn lift_move_inner(
         if !crate::packages::removed(tx, flow_id)? {
             end_if_too_late(tx, flow_id, since_ms, now_ms)?;
             if change == crate::install::EnableChange::Enabled {
-                match start_schedule(tx, flow_id, since_ms, now_ms) {
+                match start_schedule(tx, flow_id, since_ms, now_ms, copied) {
                     // One unreadable schedule stays stopped. It must not fail the
                     // check of all the others.
                     Ok(()) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => {}
@@ -2575,12 +2596,24 @@ fn lift_move_inner(
             }
         }
     } else {
+        let by = restore.get("disabled_by").and_then(Value::as_str);
+        let reason = restore.get("disabled_reason").and_then(Value::as_str);
+        if copied
+            && (by == Some(crate::persona_off::DISABLED_BY)
+                || matches!(by, Some("basal" | "core")) && reason == Some("grant_lost"))
+        {
+            tx.execute(
+                "UPDATE flows SET disabled_by=?2,disabled_reason='restored',disabled_at=?3 WHERE flow_id=?1",
+                params![flow_id, crate::restore_at_rest::RESTORE_HOLD, now_ms],
+            )?;
+            return Ok(true);
+        }
         tx.execute(
             "UPDATE flows SET disabled_by=?2,disabled_reason=?3,disabled_at=?4 WHERE flow_id=?1",
             params![
                 flow_id,
-                restore.get("disabled_by").and_then(Value::as_str),
-                restore.get("disabled_reason").and_then(Value::as_str),
+                by,
+                reason,
                 restore
                     .get("disabled_at")
                     .and_then(Value::as_i64)
@@ -2617,7 +2650,7 @@ pub(crate) fn lift_reissued(
     reopened: bool,
     now_ms: i64,
 ) -> Result<()> {
-    lift_reissued_inner(tx, flow_id, reopened, now_ms, false)
+    lift_reissued_inner(tx, flow_id, reopened, now_ms, true)
 }
 
 /// The package reconciler can settle the move with an approved version, but

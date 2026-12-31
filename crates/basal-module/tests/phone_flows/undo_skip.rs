@@ -10,6 +10,50 @@ const DUE: i64 = T0 + common::HOUR / 2;
 const REMINDER: &str = "This reminder came due while a restored copy of the data was in use. It may already have been sent, so it was not sent again.";
 const AUTOMATION: &str = "This automation came due while a restored copy of the data was in use. It may already have run, so it was not run again.";
 
+#[test]
+fn resume_does_not_send_a_reminder_due_at_the_restore_floor() {
+    let f = setup("restore-missed-over-reason");
+    register_once(&f, true);
+    let flow = instantiate_once(&f, DUE);
+    op(&f, "flow.disable", json!({"flow_id":flow}));
+    f.clock.set(DUE + 1);
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES ('restore.event_floor:' || ?1,?2)",
+                rusqlite::params![flow, DUE.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let response = f.module.handle(
+        &basal_module::caller::Caller::OperatorApp,
+        "flow.enable",
+        json!({"flow_id":flow}),
+    );
+    assert_eq!(response.unwrap_err().code, "flow_removed");
+    assert!(
+        f.module
+            .rt
+            .scheduler()
+            .unwrap()
+            .tick()
+            .unwrap()
+            .admitted
+            .is_empty()
+    );
+    let sentence = "This reminder came due before the restored automations could start. It may already have been sent, so it was not sent again.";
+    let list = owner_list(&f, &[&flow]);
+    assert_eq!(flow_row(&list, &flow)["over"], "ended");
+    assert_eq!(flow_row(&list, &flow)["over_reason"], sentence);
+    let overview = op(&f, "flow.overview", json!({"only_removed":true}));
+    assert_eq!(flow_row(&overview, &flow)["over_reason"], sentence);
+    let details = op(&f, "flow.details", json!({"flow_id":flow}));
+    assert_eq!(details["over_reason"], sentence);
+}
+
 fn register_once(f: &Fixture, fire_is_due: bool) {
     let mut manifest = json!({
         "id":"undo-once","version":1,"purpose":"Run once at a selected time.",

@@ -63,7 +63,7 @@ fn both_choices_end_only_the_due_lifetime_and_never_schedule_catch_up() {
                 apply(tx, &b, &selected)?;
                 let states = tx
                     .prepare(
-                        "SELECT flow_id,state,removed,disabled_by FROM flows ORDER BY flow_id",
+                        "SELECT flow_id,state,removed,disabled_by,disabled_reason FROM flows ORDER BY flow_id",
                     )?
                     .query_map([], |r| {
                         Ok((
@@ -71,13 +71,15 @@ fn both_choices_end_only_the_due_lifetime_and_never_schedule_catch_up() {
                             r.get::<_, String>(1)?,
                             r.get::<_, bool>(2)?,
                             r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 assert_eq!(states.len(), 4);
-                for (id, state, removed, by) in states {
+                for (id, state, removed, by, reason) in states {
                     let enabled = selected.contains(&id);
                     assert_eq!(removed, id == "due");
+                    assert_eq!(reason.as_deref() == Some("restore_missed"), id == "due");
                     assert_eq!(state, if enabled { "enabled" } else { "disabled" });
                     assert_eq!(
                         by.as_deref(),
