@@ -224,6 +224,10 @@ impl Module {
                 .without_quick_retry());
             }
         }
+        // A restore command that was killed can leave a private copy of the
+        // database beside the data folder. This lock proves that no command
+        // still uses it.
+        crate::restore_command::clean_abandoned_scratch(&guard);
         let store_name = config
             .store_path
             .file_name()

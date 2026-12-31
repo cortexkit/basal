@@ -24,7 +24,7 @@ use super::{RestoreError, RestoreErrorKind};
 
 #[path = "swap_disk.rs"]
 pub(super) mod disk;
-pub(super) mod scratch;
+pub(crate) mod scratch;
 #[path = "undo_consume.rs"]
 mod undo_consume;
 #[path = "swap_undo.rs"]

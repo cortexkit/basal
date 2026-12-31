@@ -147,6 +147,37 @@ fn service_refuses_pending_before_creating_an_absent_store() {
 }
 
 #[test]
+fn service_removes_copies_left_by_a_killed_restore_command() {
+    use crate::restore_command::swap::scratch::prefix;
+
+    let root = private_tempdir();
+    let data = root.path().join("automation-data");
+    let config = config(&data);
+    let lock = RestoreLock::acquire(&data).unwrap();
+    let mine = prefix("restore-inventory", lock.canonical_folder());
+    let other = prefix("restore-inventory", &root.path().join("other-data"));
+    drop(lock);
+    let [mine, other] = [mine, other].map(|prefix| {
+        let folder = root.path().join(format!("{prefix}{}", "a".repeat(32)));
+        subc_os::create_private_directory_exclusive(&folder).unwrap();
+        fs::write(folder.join("store.db"), b"copied database").unwrap();
+        folder
+    });
+
+    // An unfinished Undo may still need its files.
+    let pending = root.path().join(".automation-data.undo.pending");
+    fs::write(&pending, b"unfinished record").unwrap();
+    let prepare = || Module::prepare(&config, None, Arc::new(NoHooks));
+    assert_eq!(prepare().err().unwrap().detail, UNFINISHED_UNDO);
+    assert!(mine.exists());
+    fs::remove_file(pending).unwrap();
+
+    drop(prepare().unwrap());
+    assert!(!mine.exists());
+    assert!(other.join("store.db").exists());
+}
+
+#[test]
 fn service_refuses_ready_before_opening_the_existing_store() {
     let root = private_tempdir();
     let data = root.path().join("automation-data");

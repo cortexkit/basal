@@ -103,6 +103,7 @@ fn release_owes_only_the_original_setup_that_never_ran() {
                 tx,
                 &held,
                 &std::collections::BTreeSet::from(["new-watch".into(), "old-watch".into()]),
+                None,
             )?;
             assert!(crate::templates::creation_missing(tx, "new-watch")?);
             assert!(!crate::templates::creation_missing(tx, "old-watch")?);

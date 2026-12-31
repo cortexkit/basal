@@ -7,7 +7,7 @@ use crate::restore_command::inventory::directory_volume;
 use crate::restore_command::stage::{check_disjoint, open_regular};
 use crate::restore_lock::RestoreLock;
 
-pub(in crate::restore_command) fn prefix(kind: &str, data: &Path) -> String {
+pub(crate) fn prefix(kind: &str, data: &Path) -> String {
     let key = super::path_identity(data);
     format!(".basal-{kind}-{key}-")
 }
