@@ -138,7 +138,7 @@ fn known_call(
     if exchanged_requests::contains(conn, Identity::FlowCall { carrier, call_key })? {
         return Ok(Some(Err(InvocationRefusal::Restored(ErrorBody::new(
             "outcome_unknown",
-            "This call was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. Look at what it did before you repeat it.",
+            "This call was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. It won't be run again. Check where it was sent whether it took effect.",
         )))));
     }
     Ok(None)

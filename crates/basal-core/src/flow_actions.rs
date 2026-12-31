@@ -7,6 +7,7 @@
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::install::{InstallError, is_operator};
+use crate::restore_at_rest::{RESTORE_HOLD, RestoredCustomOrigin};
 use crate::{Result, agent_move, persona_off, replacement_stop};
 
 pub const PAUSE: &str = "pause";
@@ -14,12 +15,57 @@ pub const RESUME: &str = "resume";
 pub const UNINSTALL: &str = "uninstall";
 
 /// How to display the replacement labels on a flow's visible stop.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplacementPause {
     Unrelated,
     Ordinary,
     ComputerReplaced,
     ReturnedWithoutData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerPause {
+    Backup(RestoredCustomOrigin),
+    ComputerReplaced,
+}
+
+impl OwnerPause {
+    pub(crate) const ADVICE: &str = "Ask the person to press Resume under Automations";
+
+    pub(crate) fn predicate(self) -> &'static str {
+        match self {
+            Self::Backup(RestoredCustomOrigin::OwnComputer) => "was brought back from a backup",
+            Self::Backup(RestoredCustomOrigin::AnotherComputer) => {
+                "was brought back from a backup made on another computer"
+            }
+            Self::ComputerReplaced => "paused because this computer was replaced",
+        }
+    }
+
+    pub fn message(self) -> String {
+        format!("This automation {}. {}.", self.predicate(), Self::ADVICE)
+    }
+}
+
+/// Explain a restore or a confirmed replacement to the automation's owner.
+pub fn owner_pause(
+    conn: &Connection,
+    flow_id: &str,
+    actor: &str,
+    replacement: ReplacementPause,
+) -> Result<Option<OwnerPause>> {
+    if replacement == ReplacementPause::ComputerReplaced {
+        return Ok(Some(OwnerPause::ComputerReplaced));
+    }
+    if actor != RESTORE_HOLD {
+        return Ok(None);
+    }
+    let origin = conn
+        .prepare_cached("SELECT origin FROM restored_customs WHERE flow_id=?1")?
+        .query_row([flow_id], |row| row.get(0))
+        .optional()?
+        .unwrap_or(RestoredCustomOrigin::OwnComputer);
+    Ok(Some(OwnerPause::Backup(origin)))
 }
 
 /// The labels can arrive in copied data. Only a local stop record confirms a
@@ -66,6 +112,7 @@ pub struct FlowFacts {
     away: bool,
     residence_held: bool,
     catalog_waiting: bool,
+    restore_home_unconfirmed: bool,
 }
 
 /// Why nobody, not even the operator, can enable a flow now.
@@ -98,12 +145,13 @@ pub fn columns() -> String {
         crate::agent_move::held("f.flow_id", &crate::agent_move::residence::hold_sql("hold"));
     let catalog_ready = crate::standing::not_waiting_catalog("f.flow_id");
     let version_unapproved = crate::packages::FLOW_VERSION_UNAPPROVED;
+    let home_unconfirmed = crate::restore_at_rest::home_wait::blocks_execution_sql("f.flow_id");
     format!(
         "f.state='enabled',f.approved_version IS NOT NULL AND NOT {version_unapproved},f.removed,f.removed_by,
          COALESCE(f.agent_retirement,CASE WHEN f.disabled_reason='agent_retired' THEN '{{}}' END),
          f.disabled_by,f.package IS NOT NULL,
          (SELECT i.expires_at FROM template_instances i WHERE i.flow_id=f.flow_id),
-         {},{away},NOT ({catalog_ready}),{residence_held}",
+          {},{away},NOT ({catalog_ready}),{residence_held},{home_unconfirmed}",
         persona_off::instance_is_off_sql()
     )
 }
@@ -128,6 +176,7 @@ impl FlowFacts {
             away: row.get(first + 9)?,
             catalog_waiting: row.get(first + 10)?,
             residence_held: row.get(first + 11)?,
+            restore_home_unconfirmed: row.get(first + 12)?,
         })
     }
 
@@ -143,6 +192,10 @@ impl FlowFacts {
 
     pub(crate) fn is_instance(&self) -> bool {
         self.is_instance
+    }
+
+    pub fn restore_home_unconfirmed(&self) -> bool {
+        self.restore_home_unconfirmed
     }
 
     /// Prefrontal keeps this copy in place, so only it can remove the copy.
@@ -196,6 +249,7 @@ impl FlowFacts {
         }
         if can_run
             && !self.enabled
+            && !self.restore_home_unconfirmed
             && !self.catalog_waiting
             && self.disabled_by.as_deref() != Some(agent_move::MOVE_ACTOR)
             && self.enable_refusal().is_none()

@@ -176,15 +176,16 @@ When all checks pass and no automations are present, the reply is exactly
   that request for inspection without sending it from the restored store.
   It refuses a backup that still uses the installation named by that request.
 - `{"here_now":[],"refused":{"code":"here_unreadable"}}` (a bare success body,
-  not an error frame) when the local database is damaged, the revocation queue
-  cannot be read, or a current automation's owner is unknown or conflicts
-  with pending installs. A confirmed `unreadable` row cannot override this
-  refusal. Repeating a forgotten request could run a command or spend money.
+  not an error frame) when the local database is damaged or from a newer
+  version, the revocation queue cannot be read, or a current automation's
+  owner is unknown or conflicts with pending installs. A confirmed `unreadable`
+  row cannot override this refusal. Repeating a forgotten request could run a
+  command or spend money.
 - `{"here_now":[],"refused":{"code":"here_too_large"}}` (also a bare success
-  body) when there are more than 1000 local automations or the complete encoded
-  management line would exceed 64 KiB (65,536 bytes), counting the bare reply
-  object's encoded bytes plus the trailing newline byte. The limit is
-  inclusive; a reply of exactly 65,536 bytes including that newline is allowed.
+  body) when the complete encoded management line would exceed 64 KiB
+  (65,536 bytes), counting the bare reply object's encoded bytes plus the
+  trailing newline byte. A reply of exactly 65,536 bytes including that
+  newline is allowed.
 - Ordinary management **Error frame** with code `store_failure` and fixed
   message `restore.here could not read local automation records` (no SQLite
   error text, paths, ids or other private data) for other failures reading
@@ -858,15 +859,22 @@ Future reminders keep their date. Repeating schedules and event triggers do
 not catch up on work missed while paused. Other re-enables, such as a restore
 or routine approval, do not catch up an overdue reminder.
 
-A held automation can't be enabled while a restore review is pending:
-`flow.enable` returns `restore_pending` (`detail.retryable: true`), and the row's
-`allowed_actions` does not offer `resume`. See [Restore review](#flowrestore_status).
+While a restore review or the restart after release is pending, operations
+such as Enable, Pause, Remove and Templates return `restore_pending`
+(`detail.retryable: true`). The operator operations still available are
+`flow.overview` (including its watch), `flow.details`, `flow.health`,
+`restore.here`, and the two restore review operations. Held rows offer no
+actions during the review.
+See [Restore review](#flowrestore_status).
 
 A restored automation with no approval on this computer stays paused. After
 home confirmation, an operator's `flow.enable` asks for a fresh approval of
 the saved version. There is no version parameter and no automatic request.
-The owning agent is refused with `not_permitted` and “This automation came
-from another computer. The operator has to resume it in Automations.”
+The owning agent is refused with `not_permitted`. The message says the
+automation was brought back from a backup, naming another computer when
+applicable, and asks the agent to tell the person to press Resume under
+Automations. When the Fonso's home can't be confirmed, the automation stays
+off. The row omits `resume` and carries the `restore_home_unconfirmed` cause.
 Retirement, removal, an archive or move freeze, and revocation also prevent
 Resume. Once the approval and any required keys are confirmed, the automation
 resumes from that time or its saved restore cutoff, whichever is later.
@@ -908,8 +916,10 @@ the version has no bindings or has several.
 
 The reply is `{package, persona_id, on, changed, instances, cards}`.
 `changed` says whether the pair's setting changed; `instances` counts flows
-whose enabled state changed. A named instance follows only its own pair. A
-version's unsent card and instances without a named persona are held only
+whose enabled state changed. Switching on saves the setting even when some
+copies stay off: a copy whose Fonso's home is unconfirmed or whose restore
+pause still stands keeps its pause. A named instance follows only its own
+pair. A version's unsent card and instances without a named persona are held only
 while all of that version's bindings are off. `cards` is empty for off. Every on call checks
 pending versions, even if `changed` is false. The sweep reports each visited
 version in ascending order as `{version, outcome}`: `filed` (sent by this
@@ -940,6 +950,11 @@ Reply (machine-checked by `list_contract`):
 For a flow that came with its agent from another computer and doesn't run here yet, `disabled.reason` is a sentence that says why and what helps. The `flow` tool's text repeats it.
 
 A backup restore hold has `disabled.by: "restore"`, `disabled.code: "restored"`, and a reason explaining that it stays off until resumed. A person-paused automation keeps its own actor and reason.
+
+A pause because this computer was replaced has `disabled.by: "operator"`.
+Its reason in `flow.list` and `flow.health` is “This automation paused because
+this computer was replaced.” Operator overview and details identify this pause
+with the `computer_replaced` cause.
 
 A one-time template instance that Undo skipped still has `over: "ended"`.
 Those instances also have `over_reason`, a sentence explaining that the
@@ -1118,7 +1133,8 @@ If Undo skipped a one-time template instance, its removed row and
 as `flow.list`, plus a `causes` entry with code `reminder_skipped_by_undo` or
 `automation_skipped_by_undo`.
 A reminder ended as missed by a restore also has `state: "removed"` and
-the same `over_reason` as `flow.list`; it has no separate cause code.
+the same `over_reason` as `flow.list`, with the `reminder_missed_by_restore`
+cause on the removed row and in details.
 
 `workspace_id` selects only that workspace audience, not global reach.
 `agent_id` must be a stable `agent_…` id, not a display name; it selects global
@@ -1337,9 +1353,12 @@ The page repeats `restore` and adds `reminders` and `next_offset`:
 
 Reminder rows may also have `agent_id`, `title` and `note`. A page has up to
 100 reminders and its compact result is at most 64 KiB. Start at offset zero;
-follow `next_offset` until it is `null`. A mismatched run or review id returns
-`restore_changed`; offsets outside the current list are `invalid_params`
-(offset zero is valid for an empty list).
+follow `next_offset` until it is `null`. Each page uses the saved review after
+checking its local inputs, without contacting other modules. If the run or
+review id no longer matches, the local inputs changed, or no review is saved
+after a restart, the page returns `restore_changed`. Open the review again
+before requesting its pages. Offsets outside the current list are
+`invalid_params` (offset zero is valid for an empty list).
 
 The operator's unfiltered `flow.overview` and `flow.details` can show the
 held row's `restore` alongside its state and `allowed_actions`:
@@ -1357,7 +1376,7 @@ restore evidence from other modules:
 call `flow.restore_status` to refresh it. An open `flow.overview_watch` is
 woken when a stored review appears, changes revision, or ends, not when the
 same review is read again. See `test-vectors/restore-rows-v1-pretag` for full
-replies and `test-vectors/restore-review-v1-pretag2` for the other row causes.
+replies and `test-vectors/restore-review-v1-pretag3` for the other row causes.
 
 ## flow.restore_resume
 

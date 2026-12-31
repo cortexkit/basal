@@ -860,7 +860,14 @@ impl Module {
     fn flow_change_error(&self, caller: &Caller, error: InstallError) -> OpError {
         match error {
             InstallError::Store(CoreError::RestoreHomePending) => {
-                return self.core_error(CoreError::RestoreHomePending);
+                let mut refusal = self.core_error(CoreError::RestoreHomePending);
+                refusal.message = flow_causes::RESTORE_HOME_UNCONFIRMED.into();
+                return flow_causes::error(
+                    caller,
+                    refusal,
+                    Fact::RestoreHomeUnconfirmed,
+                    Stage::BeforeChange,
+                );
             }
             InstallError::Revoked { .. } => {
                 return OpError::new("version_revoked", error.to_string());
@@ -3518,6 +3525,7 @@ impl Module {
         let candidates = self.rt.reconcile_candidates();
         let show_templates =
             tool_text && p.flow_ids.is_none() && matches!(caller, Caller::Agent { .. });
+        let owner_words = matches!(caller, Caller::Agent { .. });
         // Flows that are over stay in the store for their history. The tool leaves
         // them out unless it is asked for them by id, so an agent sees what runs.
         let leave_out_over = tool_text && p.flow_ids.is_none();
@@ -3592,9 +3600,14 @@ impl Module {
                         Some(by) => {
                             let stored: Option<String> = r.get(4)?;
                             let replacement = basal_core::flow_actions::replacement_pause(c, &flow_id, &by, stored.as_deref())?;
+                            let words = if owner_words {
+                                basal_core::flow_actions::owner_pause(c, &flow_id, &by, replacement)?.map(|pause| pause.message())
+                            } else {
+                                None
+                            };
                             let mut disabled = json!({
                                 "by": disabled_kind(&by),
-                                "reason": disabled_reason(&by, stored.as_deref(), moved.get(&flow_id).cloned(), replacement),
+                                "reason": words.or_else(|| disabled_reason(&by, stored.as_deref(), moved.get(&flow_id).cloned(), replacement)),
                                 "at": r.get::<_, Option<i64>>(5)?,
                             });
                             if by == basal_core::restore_at_rest::RESTORE_HOLD {
@@ -3825,10 +3838,9 @@ impl Module {
                     let mut disabled = json!({
                         "by": disabled_kind(by),
                         "actor": by,
-                        "reason": f.disabled_reason,
+                        "reason": disabled_reason(by, f.disabled_reason.as_deref(), None, f.replacement_pause),
                     });
                     if by == basal_core::restore_at_rest::RESTORE_HOLD {
-                        disabled["reason"] = json!(disabled_reason(by, f.disabled_reason.as_deref(), None, basal_core::flow_actions::ReplacementPause::Unrelated));
                         disabled["code"] = json!("restored");
                     }
                     disabled
@@ -4094,7 +4106,6 @@ impl Module {
 /// agent's name, to keep it from being mistaken for one.
 pub const LOCAL_AUTHOR: &str = "local:unverified";
 
-const RESTORE_HERE_MAX_IDS: usize = 1000;
 const RESTORE_HERE_MAX_LINE_BYTES: usize = 65_536;
 
 /// Used for both a wrong caller and a route-level admission failure so
@@ -4107,9 +4118,6 @@ pub(crate) fn restore_here_not_permitted() -> OpError {
 }
 
 fn restore_here_rows(ids: Vec<String>) -> OpResult {
-    if ids.len() > RESTORE_HERE_MAX_IDS {
-        return Ok(restore_here_refusal("here_too_large"));
-    }
     let reply = if ids.is_empty() {
         json!({"here_now":[]})
     } else {

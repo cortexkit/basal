@@ -120,7 +120,7 @@ fn restore_review_vectors_match_projections_and_sha256sums() {
     let mut with_causes = actual;
     with_causes["cause_rows"] = Value::Object(super::super::review::cause_tests::samples());
     check_set(
-        "restore-review-v1-pretag2",
+        "restore-review-v1-pretag3",
         &with_causes,
         std::env::var_os("BASAL_WRITE_VECTORS").is_some(),
     );

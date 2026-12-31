@@ -42,6 +42,70 @@ fn instance_count(module: &Module) -> i64 {
 }
 
 #[test]
+fn paused_restore_and_replacement_words_agree_across_flow_actions() {
+    let dir = basal_testkit::harness::scratch("flow-pause-words");
+    let module = start(
+        &dir,
+        Arc::new(Coordination(Mutex::new(Some(true)))),
+        Clock::manual(NOW),
+    );
+    register(&module, "watch", "1d", 2);
+    let context = head_context();
+    let call = |arguments| module.flow_tool(&context, &ToolCallRequest::new("flow", arguments));
+    let instantiate = |note| json!({"action":"instantiate","template":"watch","params":{"note":note},"expires_in":"1h"});
+    let restored = call(instantiate("Restored")).unwrap()["structuredContent"]["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let replaced = call(instantiate("Replaced")).unwrap()["structuredContent"]["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    module.rt.store().write(|tx| {
+        tx.execute("UPDATE flows SET state='disabled',disabled_by='operator:restore',disabled_reason='restored' WHERE flow_id=?1", [&restored])?;
+        Ok(())
+    }).unwrap();
+    let decision = basal_core::replacement_decision::ReplacementDecision::from_registration(
+        Some("synthetic-computer"),
+        Some(u64::try_from(NOW).unwrap()),
+    )
+    .unwrap();
+    module
+        .rt
+        .store()
+        .apply_replacement(decision.as_ref(), NOW)
+        .unwrap();
+
+    for (flow, note, why) in [
+        (restored, "Restored", "brought back from a backup"),
+        (replaced, "Replaced", "this computer was replaced"),
+    ] {
+        let enable = call(json!({"action":"enable","flow_id":flow})).unwrap_err();
+        assert_eq!(enable.code, "not_permitted");
+        let listed = call(json!({"action":"list","flow_ids":[flow]})).unwrap();
+        let instance = call(instantiate(note)).unwrap();
+        assert_eq!(instance["structuredContent"]["paused"], true);
+        for text in [
+            &enable.message,
+            listed["content"][0]["text"].as_str().unwrap(),
+            instance["content"][0]["text"].as_str().unwrap(),
+        ] {
+            assert!(text.contains(why), "{text}");
+            assert!(
+                text.contains("Ask the person to press Resume under Automations"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("the person switched it off") && !text.contains("operator:"),
+                "{text}"
+            );
+        }
+    }
+    drop(module);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn ongoing_handler_decodes_only_omission_as_no_end() {
     let dir = basal_testkit::harness::scratch("ongoing-handler");
     let module = start(

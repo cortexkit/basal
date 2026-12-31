@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use basal_core::schema::{CHAIN, NAMESPACE};
 use basal_module::manifest::MODULE_ID;
 use basal_module::pool::PoolConfig;
+use basal_module::restore_lock::UNDO_PENDING_SENTENCE;
 use cortexkit_causes::{Cause, Group};
 use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, PreflightError};
 use cortexkit_doctor::store::NotRead;
@@ -28,9 +29,6 @@ const WORKER_MISSING: &str =
     "Automations' worker program is missing. Run `ck setup basal` to put back its current release.";
 const STORE_CORRUPT: &str = "Automations' database is damaged. It was not repaired or deleted. Stop Automations, keep a copy of its data folder, then restore a good database from backup before starting it again.";
 const RUN_LOG_DAMAGED: &str = "Automations can't start: its record of unfinished runs is damaged. Run `ck module stop basal`, move the folder `run-log` out of its data folder, then run `ck module start basal`.";
-const UNDO_PENDING: &str =
-    "An unfinished Undo must complete before Automations can start. Run Undo again.";
-
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     module::run(
         args,
@@ -48,7 +46,7 @@ fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
         findings.push(finding(
             "store.undo_pending",
             Severity::Error,
-            UNDO_PENDING,
+            UNDO_PENDING_SENTENCE,
             [],
             vec![Cause::new("restore_undo_pending", "wait")],
         )?);

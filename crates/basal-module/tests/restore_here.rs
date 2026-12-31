@@ -204,7 +204,7 @@ fn module_dispatch_handles_empty_pending_fonso_and_refuses_other_callers() {
 }
 
 #[test]
-fn large_rows_commit_to_all_ids_and_oversized_replies_are_refused() {
+fn five_thousand_ids_fit_and_large_rows_commit_to_all_ids() {
     let f = common::fixture("restore-here-too-many", common::Options::default());
     f.module
         .rt
@@ -245,22 +245,27 @@ fn large_rows_commit_to_all_ids_and_oversized_replies_are_refused() {
         .rt
         .store()
         .write(|tx| {
-            tx.execute(
-                "INSERT INTO flows(flow_id,owner,approved_version,created_at)
-                 VALUES ('flow_1000','local:unverified',1,1)",
-                [],
-            )?;
+            for i in 1000..5000 {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,owner,approved_version,created_at)
+                     VALUES (?1,'local:unverified',1,1)",
+                    [format!("flow_{i:04}")],
+                )?;
+            }
             Ok(())
         })
         .unwrap();
-    let refused = f
+    let large = f
         .module
         .handle(&Caller::Local, "restore.here", json!({}))
         .unwrap();
-    assert_eq!(
-        refused,
-        json!({"here_now":[],"refused":{"code":"here_too_large"}})
-    );
+    let large_row = &large["here_now"][0];
+    assert_eq!(large_row["count"], 5000);
+    assert_eq!(large_row["ids"].as_array().unwrap().len(), 200);
+    assert_ne!(large_row["ids_sha256"], row["ids_sha256"]);
+    let line_bytes = serde_json::to_vec(&large).unwrap().len() + 1;
+    assert!(line_bytes <= 65_536, "5000 ids fit: {line_bytes}");
+    cortexkit_restore::run::HereReply::from_value(large).unwrap();
 }
 
 #[test]
@@ -950,7 +955,7 @@ async fn wire_replies_are_bare_objects_and_route_stamps_gate_access() {
                 })
                 .unwrap();
 
-            // Oversized and unreadable replies are bare objects too, never wrapped.
+            // Large inventories and unreadable replies are bare objects too.
             store
                 .write(|tx| {
                     for i in 0..1000 {
@@ -963,13 +968,11 @@ async fn wire_replies_are_bare_objects_and_route_stamps_gate_access() {
                     Ok(())
                 })
                 .unwrap();
-            let (ty, too_large, _) = call_wire(&mut stream, 10, &plain, next_corr(&mut corr)).await;
+            let (ty, large, _) = call_wire(&mut stream, 10, &plain, next_corr(&mut corr)).await;
             assert_eq!(ty, FrameType::Response);
-            assert_eq!(
-                too_large,
-                json!({"here_now":[],"refused":{"code":"here_too_large"}})
-            );
-            assert!(too_large.get("result").is_none());
+            assert_eq!(large["here_now"][0]["count"], 1002);
+            assert_eq!(large["here_now"][0]["ids"].as_array().unwrap().len(), 200);
+            assert!(large.get("result").is_none());
 
             store
                 .write(|tx| {

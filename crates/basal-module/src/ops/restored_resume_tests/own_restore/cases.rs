@@ -53,9 +53,10 @@ async fn switch_back_on_runs_keyless_and_confirmed_flows_without_cards() {
         assert!(f.enabled());
         assert_eq!(f.wait_origin(), None);
         assert_eq!(f.current_install_id(), f.copied_id);
+        // The submit reuses the vault answer from the review it confirms.
         assert_eq!(
             f.vault.status_reads.lock().unwrap().len(),
-            if keyed { 2 } else { 0 }
+            usize::from(keyed)
         );
         run_once_at_due(&f);
         assert!(f.provider.sends.lock().unwrap().is_empty());
@@ -98,10 +99,10 @@ async fn unproven_keys_stay_paused_until_a_new_card_and_matching_grant() {
                 .new_runs()
                 .is_empty()
         );
-        assert_eq!(
-            *f.vault.status_reads.lock().unwrap(),
-            [f.copied_id.as_str(); 2]
-        );
+        // A timeout supplies no answer for the submit to reuse.
+        let reads = if status == Reply::Unanswered { 2 } else { 1 };
+        let mut expected = vec![f.copied_id.as_str(); reads];
+        assert_eq!(*f.vault.status_reads.lock().unwrap(), expected);
         let refused = f
             .module
             .handle(&agent(), "flow.install", f.saved.clone())
@@ -109,7 +110,7 @@ async fn unproven_keys_stay_paused_until_a_new_card_and_matching_grant() {
         assert_eq!(refused.code, "not_permitted");
         assert_eq!(
             refused.message,
-            "This automation was restored from a backup. The operator has to resume it in Automations."
+            "This automation was brought back from a backup. Ask the person to press Resume under Automations."
         );
 
         f.refresh_home();
@@ -136,14 +137,8 @@ async fn unproven_keys_stay_paused_until_a_new_card_and_matching_grant() {
         assert!(f.enabled());
         assert_eq!(f.wait_origin(), None);
         assert_eq!(f.current_install_id(), install_id(&card));
-        assert_eq!(
-            *f.vault.status_reads.lock().unwrap(),
-            [
-                f.copied_id.as_str(),
-                f.copied_id.as_str(),
-                install_id(&card)
-            ]
-        );
+        expected.push(install_id(&card));
+        assert_eq!(*f.vault.status_reads.lock().unwrap(), expected);
         f.module.rt.drain_secret_revocations().unwrap();
         assert_eq!(
             f.vault.installs.lock().unwrap()[&f.copied_id].1,
@@ -221,7 +216,7 @@ async fn confirmed_key_does_not_create_a_wait_when_home_is_unconfirmed() {
     assert!(!f.enabled());
     assert_eq!(
         *f.vault.status_reads.lock().unwrap(),
-        [f.copied_id.as_str(); 2]
+        [f.copied_id.as_str()]
     );
     assert_eq!(
         enable(&f.module, &Caller::OperatorApp).unwrap_err().code,

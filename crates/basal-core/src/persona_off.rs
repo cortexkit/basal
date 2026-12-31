@@ -128,12 +128,22 @@ fn reconcile_bound_instances(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut changed = 0;
     for (id, disabled, inactive) in instances {
+        let off = instance_is_off(tx, &id)?;
+        if operator_switch
+            && disabled
+            && !off
+            && crate::restore_at_rest::home_wait::blocks_execution(tx, &id)?
+        {
+            // The person's switch applies to the pair, but does not confirm
+            // this copy's owner or lift its recorded pause.
+            continue;
+        }
         let owner = if operator_switch {
             crate::agent_move::restored_use::flow_owner(tx, &id)?
         } else {
             None
         };
-        let toggled = if instance_is_off(tx, &id)? {
+        let toggled = if off {
             let paused = pause_instance(tx, &id, now)?;
             changed += usize::from(paused);
             paused
@@ -142,9 +152,8 @@ fn reconcile_bound_instances(
             // next ensure or template renewal can resume its schedule then.
             install::restore_enable_flag(tx, &id, now)? != install::EnableChange::Unchanged
         } else if disabled {
-            // An independent stop can still keep the copy off. Otherwise an
-            // explicit switch or binding must fail as a whole, not record a
-            // change that only took effect for some copies.
+            // Attaching a binding still needs confirmation before it can
+            // release an existing copy's pause.
             if crate::restore_at_rest::home_wait::blocks_execution(tx, &id)?
                 && crate::replacement_stop::read(tx, &id)?.is_none()
             {

@@ -115,6 +115,73 @@ fn counts(store: &Store) -> (i64, i64, i64) {
 }
 
 #[tokio::test]
+async fn unchecked_kinds_shown_in_the_review_say_why_they_stay_off() {
+    let fixture = RestoreEvidenceFixture::with_setup(
+        Some(RUN),
+        &[],
+        Box::new(|_, method, params, _| {
+            assert_eq!(method, "agent.where_many");
+            Ok(home(params))
+        }),
+        |module| {
+            module.rt.store().write(|tx| {
+                for flow in ["catalog-copy", "registered"] {
+                    seed(tx, flow, false, false)?;
+                    tx.execute("UPDATE flows SET package=?1 WHERE flow_id=?1", [flow])?;
+                }
+                tx.execute(
+                    "INSERT INTO catalog_copies(flow_id,package,agent_id,intent,intent_seq,version,event_seq)
+                     VALUES('catalog-copy','catalog-copy',?1,'on',1,1,1)", [OWNER],
+                )?;
+                let text = manifest("registered", false);
+                let hash = ids::code_hash(SCRIPT, &text);
+                tx.execute(
+                    "INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+                     VALUES ('registered',1,?1,?2,?3,1)", params![SCRIPT, text, hash.as_slice()],
+                )?;
+                Ok(())
+            }).unwrap();
+        },
+    );
+    exercise_at(
+        None,
+        true,
+        true,
+        finished(run_report(RUN, "finished")),
+        |_| {},
+        async |service| {
+            let status = request(&fixture, service, "flow.restore_status", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(status["restore"]["count"], 0);
+            for (flow, code, group) in [
+                ("catalog-copy", "restore_kind_stays_off", "settings"),
+                (
+                    "registered",
+                    "restore_package_approval_required",
+                    "permission",
+                ),
+            ] {
+                let row = fixture
+                    .module()
+                    .handle(
+                        &Caller::OperatorApp,
+                        "flow.details",
+                        json!({"flow_id":flow}),
+                    )
+                    .unwrap();
+                assert_eq!(row["restore"]["would_resume"], false);
+                assert_eq!(
+                    row["restore"]["causes"],
+                    json!([{"code":code,"group":group}])
+                );
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
     let status_calls = Arc::new(AtomicUsize::new(0));
     let calls = status_calls.clone();
@@ -302,7 +369,7 @@ async fn unreadable_rows_stay_off_without_blocking_status_pages_or_the_answer() 
                 Ok(())
             })
             .unwrap();
-        let mut steps: Vec<_> = (0..3)
+        let mut steps: Vec<_> = (0..2)
             .flat_map(|_| finished(run_report(RUN, "finished")))
             .collect();
         steps.push(restart(scheduled()));

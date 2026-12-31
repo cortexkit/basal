@@ -157,8 +157,19 @@ async fn refused(harness: &mut ModuleHarness, route: RouteHandle, corr: u64, cod
     let (kind, body) = reply(harness, route, corr).await;
     assert_eq!(kind, FrameType::Error, "{body}");
     assert_eq!(body["code"], code, "{body}");
-    if code == "restore_pending" {
-        assert_eq!(body["detail"], json!({"retryable":true}));
+    match code {
+        "restore_pending" => assert_eq!(body["detail"], json!({"retryable":true})),
+        "restore_changed" => {
+            assert_eq!(
+                body["message"],
+                "Something changed since you opened this review. Look at it again."
+            );
+            assert_eq!(
+                body["detail"]["causes"],
+                json!([{"code":"restore_changed","group":"settings"}])
+            );
+        }
+        _ => {}
     }
 }
 
@@ -255,10 +266,14 @@ async fn restore_review_wiring_status_page_watch_and_release() {
         None,
         true,
         true,
-        script(5, true),
+        script(4, true),
         |_| {},
         async |service| {
-            let mut harness = ModuleHarness::start(|_| registered(&fixture, service), []).await;
+            let handler = registered(&fixture, service);
+            let mut harness = ModuleHarness::start(|_| handler.clone(), []).await;
+            let health = handler.health().await;
+            assert_eq!(health.status, HealthStatus::Ok);
+            assert_eq!(health.summary.as_deref(), Some("Automations wait for your review after the restore."));
             let app = route(&mut harness, 1, Principal::Direct, true, None).await;
             let changes = fixture.module().rt.store().overview_changes();
             let watch = request(&mut harness, app, "flow.overview_watch", json!({})).await;
@@ -371,7 +386,10 @@ async fn restore_review_wiring_status_page_watch_and_release() {
             assert_eq!(row(&overview)["state"], "disabled");
             assert_eq!(details["state"], "disabled");
             assert_eq!(row(&overview)["disabled"]["code"], "restored");
-            assert_eq!(reads.load(Ordering::Relaxed), 5);
+            assert_eq!(reads.load(Ordering::Relaxed), 4);
+            let health = handler.health().await;
+            assert_eq!(health.status, HealthStatus::Ok);
+            assert_eq!(health.summary.as_deref(), Some("Automations wait for a restart after the restore."));
             harness.shutdown().await;
         },
     )
@@ -417,11 +435,20 @@ async fn restore_review_wiring_omits_stale_rows_and_keeps_all_off() {
             let (overview, details) = read_rows(&mut harness, operator).await;
             assert!(row(&overview).get("restore").is_none());
             assert!(details.get("restore").is_none());
-            let page = ok(
+            let request_page = request(
                 &mut harness,
                 operator,
                 STATUS,
                 json!({"run":RUN,"review_id":before_restart,"offset":0}),
+            )
+            .await;
+            refused(&mut harness, operator, request_page, "restore_changed").await;
+            let opened = ok(&mut harness, operator, STATUS, json!({})).await;
+            let page = ok(
+                &mut harness,
+                operator,
+                STATUS,
+                json!({"run":RUN,"review_id":review_id(&opened),"offset":0}),
             )
             .await;
             let id = review_id(&page);

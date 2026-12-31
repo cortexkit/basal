@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const UNFINISHED_UNDO: &str = "an unfinished Undo must complete before Automations can start";
+const UNFINISHED_UNDO: &str = "Undo isn't finished. Run the same Undo again.";
 
 fn private_tempdir() -> tempfile::TempDir {
     let mut builder = tempfile::Builder::new();

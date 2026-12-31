@@ -145,7 +145,7 @@ mod undo_command_resumes_every_observed_cut_with_one_applied_exchange {
                     .err()
                     .unwrap()
                     .detail,
-                    "an unfinished Undo must complete before Automations can start"
+                    "Undo isn't finished. Run the same Undo again."
                 );
                 assert_eq!(snapshot(run.root.path()), before);
             }
@@ -594,7 +594,7 @@ fn assert_undo_stays_pending(run: &RunFixture, ready: &Path, binding: &[u8]) {
         .err()
         .unwrap()
         .detail,
-        "an unfinished Undo must complete before Automations can start"
+        "Undo isn't finished. Run the same Undo again."
     );
     assert_eq!(snapshot(run.root.path()), before);
 }

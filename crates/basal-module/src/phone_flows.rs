@@ -1064,6 +1064,7 @@ fn entries(
     let reconcile_sql = { "0" };
     let action_facts = basal_core::flow_actions::columns();
     let resume_blocked = basal_core::install::restored_resume_blocked_sql();
+    let saved_author_waits = basal_core::install::restored_resume_author_waits_sql();
     let undo_skip = basal_core::templates::undo_skip_is_reminder_sql();
     // An agent can also instantiate its own copies of the package. Only the
     // flow id in the current ensure reply identifies the reconciled copy.
@@ -1106,7 +1107,8 @@ fn entries(
                    {gone} AS gone,
                    COALESCE(local_card.state='pending' AND local_card.disposition IS NULL
                       AND local_card.sending=0 AND local_card.send_result='filed',0) AS card_waiting,
-                    pin.version IS NOT NULL AS restored, {resume_blocked} AS resume_blocked,
+                     pin.version IS NOT NULL AS restored, {resume_blocked} AS resume_blocked,
+                       {saved_author_waits} AS saved_author_waits,
                       {CARD_COLUMNS}, {undo_skip} AS undo_skip,
                       residence_hold.agent_id AS residence_owner
           FROM flow_rows f
@@ -1202,10 +1204,12 @@ fn entries(
         if projected {
             value["projected"] = json!(true);
         }
+        let facts = FlowFacts::read(r, 44)?;
+        let home_unconfirmed = facts.restore_home_unconfirmed() || r.get::<_, bool>("saved_author_waits")?;
         let mut actions = if held || projected || removed {
             Vec::new()
         } else {
-            FlowFacts::read(r, 44)?.allowed(now)
+            facts.allowed(now)
         };
         let mut waiting_attempt = None;
         if let Some(version) = r.get::<_, Option<u32>>(27)? {
@@ -1246,6 +1250,7 @@ fn entries(
                 flow_causes::row(&mut value, fact);
             }
             if actions.contains(&basal_core::flow_actions::UNINSTALL)
+                && !home_unconfirmed
                 && !matches!(fact, Some(Fact::WaitingForCard | Fact::WaitingForKey))
                 && !r.get::<_, bool>("resume_blocked")?
             {
@@ -1281,6 +1286,7 @@ fn entries(
         }
         if removed && disabled_reason.as_deref() == Some("restore_missed") {
             value["over_reason"] = json!(flow_causes::RESTORE_MISSED);
+            flow_causes::row(&mut value, Fact::ReminderMissedByRestore);
         } else if let Some(reminder) = r.get::<_, Option<bool>>("undo_skip")? {
             let (sentence, fact) = flow_causes::undo_skip(reminder);
             value["over_reason"] = json!(sentence);
@@ -1290,6 +1296,9 @@ fn entries(
             && let Some(disabled) = flow_causes::residence_hold(c, r.get("residence_owner")?)?
         {
             value["disabled"] = disabled;
+        } else if !held && !removed && home_unconfirmed && value["disabled"].is_object() {
+            value["disabled"]["reason"] = json!(flow_causes::RESTORE_HOME_UNCONFIRMED);
+            flow_causes::row(&mut value["disabled"], Fact::RestoreHomeUnconfirmed);
         }
         value["allowed_actions"] = json!(actions);
         let persona_title: Option<String> = r.get(22)?;

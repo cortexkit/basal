@@ -44,6 +44,14 @@ pub(super) async fn prepare(
 ) -> Result<Prepared, OpError> {
     let request = Request::parse(caller, wire, frame)?;
     blocking(move || {
+        if let Request::Page {
+            run,
+            review_id,
+            offset,
+        } = &request
+        {
+            return super::read::page(&module, run, review_id, *offset).map(Prepared::Answer);
+        }
         let Some(snapshot) = read_snapshot(&module)? else {
             return released(&module, &request).map(Prepared::Answer);
         };
@@ -52,7 +60,7 @@ pub(super) async fn prepare(
             return Err(changed());
         }
         if snapshot.held_count() == 0 {
-            return Err(OpError::restore_pending());
+            return Err(super::not_ready(&Caller::Operator));
         }
         let (findings, review) = gather(&module, &snapshot, Instant::now() + BATCH_BUDGET, check)?;
         Ok(Prepared::Held {
@@ -150,7 +158,7 @@ pub(super) fn core_error(module: &Module, error: CoreError) -> OpError {
             detail: STORE_FAILURE.into(),
         },
         error if error.is_storage() => CoreError::Store(STORE_FAILURE.into()),
-        CoreError::Unavailable(_) => return OpError::restore_pending(),
+        CoreError::Unavailable(_) => return super::not_ready(&Caller::Operator),
         _ => return internal(),
     };
     let mut refusal = module.core_error(error);
@@ -159,7 +167,15 @@ pub(super) fn core_error(module: &Module, error: CoreError) -> OpError {
 }
 
 pub(super) fn changed() -> OpError {
-    OpError::new("restore_changed", "The restore review has changed.")
+    use crate::flow_causes::{self, Fact, Stage};
+    flow_causes::with_error_cause(
+        OpError::new(
+            "restore_changed",
+            "Something changed since you opened this review. Look at it again.",
+        ),
+        Fact::RestoreChanged,
+        Stage::Read,
+    )
 }
 
 pub(super) fn internal() -> OpError {

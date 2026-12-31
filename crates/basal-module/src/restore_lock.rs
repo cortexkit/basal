@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use basal_core::store::RestoreLockFile;
 
+pub const UNDO_PENDING_SENTENCE: &str = "Undo isn't finished. Run the same Undo again.";
+
 /// Exclusive ownership of the restore lock until this guard is dropped.
 #[must_use = "dropping the guard releases the restore lock"]
 pub struct RestoreLock {

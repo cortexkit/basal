@@ -14,8 +14,7 @@ use crate::health_summary::Unhealthy;
 const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
 const RESTORE_SWAP_FAILED: &str = "restore_swap_failed";
 const RESTORE_UNDO_PENDING: &str = "restore_undo_pending";
-pub(super) const UNDO_PENDING_SENTENCE: &str =
-    "An earlier Undo must finish before another restore can start. Run Undo again.";
+pub(super) use crate::restore_lock::UNDO_PENDING_SENTENCE;
 
 pub(super) fn is_full(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::StorageFull | ErrorKind::QuotaExceeded)

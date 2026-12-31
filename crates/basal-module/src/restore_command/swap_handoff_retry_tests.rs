@@ -64,7 +64,7 @@ fn assert_startup_refused(run: &RunFixture) {
             .err()
             .unwrap()
             .detail,
-        "an unfinished Undo must complete before Automations can start"
+        "Undo isn't finished. Run the same Undo again."
     );
     assert!(!run.data.exists());
     assert_eq!(snapshot(run.root.path()), before);

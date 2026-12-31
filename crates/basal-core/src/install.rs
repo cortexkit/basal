@@ -204,6 +204,7 @@ pub enum InstallError {
     NotYourDisable {
         flow_id: String,
         disabled_by: String,
+        pause: Option<crate::flow_actions::OwnerPause>,
     },
     /// An agent tried to enable a flow that came with a move and can't run here
     /// yet. `reason` says why and what to do, in whole sentences.
@@ -375,19 +376,18 @@ impl std::fmt::Display for InstallError {
                 "This version of the package has not been approved on this computer. Approve the package version here before resuming the automation."
             )?,
             Self::RestoredApprovalRequired(origin) => {
-                return f.write_str(match origin {
-                    RestoredCustomOrigin::OwnComputer =>
-                        "This automation was restored from a backup. The operator has to resume it in Automations.",
-                    RestoredCustomOrigin::AnotherComputer =>
-                        "This automation came from another computer. The operator has to resume it in Automations.",
-                });
+                return f.write_str(&crate::flow_actions::OwnerPause::Backup(*origin).message());
             }
             Self::RestoredVersionRemoved => {
                 f.write_str("the operator removed this saved version")?
             }
             Self::NotYourDisable {
+                pause: Some(pause), ..
+            } => return f.write_str(&pause.message()),
+            Self::NotYourDisable {
                 flow_id,
                 disabled_by,
+                pause: None,
             } => write!(
                 f,
                 "{flow_id} was disabled by {disabled_by}, so its agent can't enable it"
@@ -3077,6 +3077,7 @@ fn enable_for(
             return Err(InstallError::NotYourDisable {
                 flow_id: flow_id.to_owned(),
                 disabled_by: record.disabled_by.unwrap_or_default(),
+                pause: None,
             });
         }
         Actor::Agent(agent) => {
@@ -3092,9 +3093,18 @@ fn enable_for(
                 return Ok(false);
             }
             let own = Actor::Agent(agent.clone()).label();
+            let by = record.disabled_by.as_deref().unwrap_or_default();
+            let replacement = crate::flow_actions::replacement_pause(
+                tx,
+                flow_id,
+                by,
+                record.disabled_reason.as_deref(),
+            )?;
+            let pause = crate::flow_actions::owner_pause(tx, flow_id, by, replacement)?;
             let refused = || InstallError::NotYourDisable {
                 flow_id: flow_id.to_owned(),
                 disabled_by: record.disabled_by.clone().unwrap_or_default(),
+                pause,
             };
             match record.disabled_by.as_deref() {
                 Some(by) if by == own => {}
@@ -3117,6 +3127,9 @@ fn enable_for(
                 return Err(InstallError::NotYourDisable {
                     flow_id: flow_id.to_owned(),
                     disabled_by: stop.labels().0.into(),
+                    pause: stop
+                        .replacement
+                        .then_some(crate::flow_actions::OwnerPause::ComputerReplaced),
                 });
             }
         }
@@ -3245,10 +3258,8 @@ fn refuse_restored_enable(
 /// explicit owner, any sole author of the flow has to be the pin's author.
 /// The request still checks the exact target in the writer before reserving.
 pub fn restored_resume_blocked_sql() -> String {
-    use crate::restore_at_rest::home_wait::contains_sql;
-
-    let owner_waits = contains_sql("f.owner");
-    let author_waits = contains_sql("pin.author");
+    let owner_waits = crate::restore_at_rest::home_wait::contains_sql("f.owner");
+    let author_waits = restored_resume_author_waits_sql();
     let move_actor = crate::agent_move::MOVE_ACTOR;
     format!(
         "CASE WHEN pin.version IS NULL THEN 0 ELSE (
@@ -3264,6 +3275,11 @@ pub fn restored_resume_blocked_sql() -> String {
             OR {owner_waits} OR {author_waits}
         ) END"
     )
+}
+
+/// A saved install's author can differ from the current flow owner.
+pub fn restored_resume_author_waits_sql() -> String {
+    crate::restore_at_rest::home_wait::contains_sql("pin.author")
 }
 
 #[derive(PartialEq, Eq)]

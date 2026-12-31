@@ -38,7 +38,11 @@ pub(crate) enum Fact {
     PersonaOff,
     PersonaUnknown,
     RatePaused,
+    ReminderMissedByRestore,
     ReminderSkippedByUndo,
+    RestoreChanged,
+    RestoreHomeUnconfirmed,
+    RestoreReviewNotReady,
     ReturnedWithoutData,
     RunCancelled,
     RunEngineMismatch,
@@ -77,7 +81,11 @@ impl Fact {
             PersonaOff => ("persona_off", Group::SETTINGS),
             PersonaUnknown => ("persona_unknown", Group::NOT_FOUND),
             RatePaused => ("rate_paused", Group::LIMIT),
+            ReminderMissedByRestore => ("reminder_missed_by_restore", Group::OTHER),
             ReminderSkippedByUndo => ("reminder_skipped_by_undo", Group::OTHER),
+            RestoreChanged => ("restore_changed", Group::SETTINGS),
+            RestoreHomeUnconfirmed => ("restore_home_unconfirmed", Group::WAIT),
+            RestoreReviewNotReady => ("restore_review_not_ready", Group::WAIT),
             ReturnedWithoutData => ("returned_without_data", Group::SETTINGS),
             RunCancelled => ("run_cancelled", Group::OTHER),
             RunEngineMismatch => ("run_engine_mismatch", Group::UPDATE),
@@ -122,6 +130,7 @@ pub(crate) fn residence_hold(
 }
 
 pub(crate) const RESTORE_MISSED: &str = "This reminder came due before the restored automations could start. It may already have been sent, so it was not sent again.";
+pub(crate) const RESTORE_HOME_UNCONFIRMED: &str = "Automations can't confirm that this Fonso lives on this computer, so this automation stays off.";
 
 pub(crate) fn undo_skip(reminder: bool) -> (&'static str, Fact) {
     if reminder {
@@ -145,10 +154,16 @@ pub(crate) enum Stage {
     ChangeMayHaveHappened,
 }
 
-pub(crate) fn error(caller: &Caller, mut error: OpError, fact: Fact, stage: Stage) -> OpError {
-    if matches!(caller, Caller::Operator | Caller::OperatorApp)
-        && error.detail.as_ref().is_none_or(Value::is_object)
-    {
+pub(crate) fn error(caller: &Caller, error: OpError, fact: Fact, stage: Stage) -> OpError {
+    if matches!(caller, Caller::Operator | Caller::OperatorApp) {
+        with_error_cause(error, fact, stage)
+    } else {
+        error
+    }
+}
+
+pub(crate) fn with_error_cause(mut error: OpError, fact: Fact, stage: Stage) -> OpError {
+    if error.detail.as_ref().is_none_or(Value::is_object) {
         let cause = fact.cause();
         let cause = match stage {
             Stage::Read => cause,

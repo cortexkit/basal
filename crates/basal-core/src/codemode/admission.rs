@@ -1080,7 +1080,7 @@ fn exchanged_tool_refusal(
         origin: RefusalOrigin::ExchangedRequest,
         ..Refusal::new(
             "outcome_unknown",
-            "This program was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. Look at what it did before you repeat it.",
+            "This program was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. It won't be run again. Check where it was sent whether it took effect.",
         )
     }))
 }
