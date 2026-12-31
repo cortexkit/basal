@@ -189,14 +189,7 @@ fn catalog_packages_match_basal_intake() {
         let dir = format!("flow-{flow_name}");
         let package = out.join(&dir);
         let source = root.join("templates").join(flow_name);
-        let has_changelog = matches!(
-            flow_name,
-            "review-findings"
-                | "github-repo-events"
-                | "github-ci-watch"
-                | "daily-check-in"
-                | "remind-every"
-        );
+        let has_changelog = source.join("CHANGELOG.md").exists();
         assert_eq!(
             fs::read_dir(&package).unwrap().count(),
             3 + usize::from(has_changelog),
@@ -603,6 +596,8 @@ fn a_flow_version_without_a_catalog_version_makes_no_package() {
     let text = fs::read_to_string(checkout.join(page)).unwrap();
     let row = format!("| `cortexkit--flow-remind-at` | {next} | 6.0.77 | `hash` |\n");
     fs::write(checkout.join(page), text + &row).unwrap();
+    let note = checkout.join("templates/remind-at/CHANGELOG.md");
+    fs::write(note, "## 6.0.77\n- A test note.\n").unwrap();
     generate(None).unwrap();
     let ck = fs::read(out.join("flow-remind-at/ck.json")).unwrap();
     let ck: Value = serde_json::from_slice(&ck).unwrap();
