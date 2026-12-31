@@ -271,7 +271,7 @@ mod unix {
     }
 
     #[test]
-    fn new_lock_is_private_and_existing_broad_mode_is_not_changed() {
+    fn new_lock_is_private_and_existing_broad_mode_is_repaired() {
         let root = tempfile::tempdir().unwrap();
         #[cfg(target_os = "linux")]
         let (data_name, lock_name) = (
@@ -287,12 +287,14 @@ mod unix {
             fs::metadata(&sibling).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o640)).unwrap();
-        assert_eq!(acquire_error(&data).kind(), ErrorKind::PermissionDenied);
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o644)).unwrap();
+        let lock = RestoreLock::acquire(&data).unwrap();
         assert_eq!(
             fs::metadata(&sibling).unwrap().permissions().mode() & 0o777,
-            0o640
+            0o600
         );
+        assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+        drop(lock);
     }
 
     #[test]
@@ -302,7 +304,7 @@ mod unix {
         let sibling = root.path().join(".basal.restore.lock");
         let target = root.path().join("ordinary");
         fs::write(&target, b"untouched").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
 
         symlink(&target, &sibling).unwrap();
         assert_eq!(acquire_error(&data).kind(), ErrorKind::PermissionDenied);
@@ -311,6 +313,10 @@ mod unix {
         fs::hard_link(&target, &sibling).unwrap();
         assert_eq!(acquire_error(&data).kind(), ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[test]
@@ -338,26 +344,42 @@ mod windows {
     use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 
     #[test]
-    fn new_lock_is_private_and_existing_broad_dacl_is_not_changed() {
+    fn new_lock_is_private_and_existing_broad_dacl_is_repaired() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("basal");
         let sibling = root.path().join(".basal.restore.lock");
         drop(RestoreLock::acquire(&data).unwrap());
         verify_owner_only(&fs::File::open(&sibling).unwrap()).unwrap();
 
+        grant_read_to_everyone(&sibling);
+        assert!(verify_owner_only(&fs::File::open(&sibling).unwrap()).is_err());
+        let lock = RestoreLock::acquire(&data).unwrap();
+        verify_owner_only(&fs::File::open(&sibling).unwrap()).unwrap();
+        assert_eq!(acquire_error(&data).kind(), ErrorKind::WouldBlock);
+        drop(lock);
+    }
+
+    fn grant_read_to_everyone(path: &Path) {
         let output = Command::new("icacls.exe")
-            .arg(&sibling)
+            .arg(path)
             .args(["/grant", "*S-1-1-0:(R)"])
             .output()
             .unwrap();
         assert!(output.status.success(), "icacls grant failed: {output:?}");
+    }
+
+    #[test]
+    fn refuses_hard_link_at_lock_path_without_repairing_dacl() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("basal");
+        let sibling = root.path().join(".basal.restore.lock");
+        let target = root.path().join("other-name");
+        drop(RestoreLock::acquire(&data).unwrap());
+        grant_read_to_everyone(&sibling);
+        fs::hard_link(&sibling, &target).unwrap();
         assert_eq!(acquire_error(&data).kind(), ErrorKind::PermissionDenied);
-        assert_eq!(
-            verify_owner_only(&fs::File::open(&sibling).unwrap())
-                .unwrap_err()
-                .kind(),
-            ErrorKind::PermissionDenied
-        );
+        fs::remove_file(&sibling).unwrap();
+        assert!(verify_owner_only(&fs::File::open(target).unwrap()).is_err());
     }
 
     #[test]

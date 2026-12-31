@@ -154,7 +154,7 @@ fn ordinary_directory(metadata: &fs::Metadata) -> bool {
 
 #[cfg(unix)]
 fn open_private(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let invalid_lock = || {
         io::Error::new(
@@ -181,12 +181,11 @@ fn open_private(path: &Path) -> io::Result<File> {
     let metadata = file.metadata()?;
     // SAFETY: geteuid has no arguments and returns the effective user ID.
     let owner = unsafe { libc::geteuid() };
-    if !metadata.is_file()
-        || metadata.uid() != owner
-        || metadata.mode() & 0o077 != 0
-        || metadata.nlink() != 1
-    {
+    if !metadata.is_file() || metadata.uid() != owner || metadata.nlink() != 1 {
         return Err(invalid_lock());
+    }
+    if metadata.mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o700))?;
     }
     Ok(file)
 }
@@ -194,8 +193,12 @@ fn open_private(path: &Path) -> io::Result<File> {
 #[cfg(windows)]
 fn open_private(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     use subc_os::windows_acl::{create_private_file, verify_owner_only};
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+    };
 
     let file = match create_private_file(path) {
         Ok(file) => file,
@@ -206,9 +209,26 @@ fn open_private(path: &Path) -> io::Result<File> {
             .open(path)?,
         Err(error) => return Err(error),
     };
-    // Validate the opened handle, including ordinary disk file type and no
-    // reparse point, without rewriting the existing access-control list.
-    verify_owner_only(&file)?;
+    let handle = file.as_raw_handle();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the File owns the open handle, and info is writable for the call.
+    let is_private_file_shape = unsafe {
+        GetFileType(handle) == FILE_TYPE_DISK && GetFileInformationByHandle(handle, &mut info) != 0
+    } && info.dwFileAttributes
+        & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+        == 0
+        && info.nNumberOfLinks == 1;
+    if !is_private_file_shape {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "restore lock is not a private regular file",
+        ));
+    }
+    if verify_owner_only(&file).is_err() {
+        let _ = cortexkit_lease::protect_file(path);
+        // The name might have changed; verify the handle we will actually lock.
+        verify_owner_only(&file)?;
+    }
     Ok(file)
 }
 
