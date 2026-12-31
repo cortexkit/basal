@@ -302,7 +302,7 @@
     {
       "code": "restore_undo_pending",
       "group": "wait",
-      "about": "An earlier Undo must finish before another restore can start.",
+      "about": "An earlier Undo must finish before another restore can start. Run Undo again.",
       "values": []
     },
     {

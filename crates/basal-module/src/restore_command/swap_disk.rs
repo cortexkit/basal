@@ -32,14 +32,29 @@ pub(in super::super) enum Edge {
     After,
 }
 
-pub(in super::super) trait Observe:
-    FnMut(Operation, Edge, &Path) -> io::Result<()>
-{
-}
-impl<F: FnMut(Operation, Edge, &Path) -> io::Result<()>> Observe for F {}
+pub(in super::super) trait Observe {
+    fn observe(&mut self, operation: Operation, edge: Edge, path: &Path) -> io::Result<()>;
 
-// The command entry points use a no-op. Tests can stop at the same boundaries
-// even when the disposable fixture does not need physical flushes.
+    fn worked(&mut self) {}
+}
+impl<F: FnMut(Operation, Edge, &Path) -> io::Result<()>> Observe for F {
+    fn observe(&mut self, operation: Operation, edge: Edge, path: &Path) -> io::Result<()> {
+        self(operation, edge, path)
+    }
+}
+
+pub(in super::super) struct ReportProgress<F>(pub F);
+
+impl<F: FnMut()> Observe for ReportProgress<F> {
+    fn observe(&mut self, _: Operation, _: Edge, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn worked(&mut self) {
+        (self.0)();
+    }
+}
+
 pub(in super::super) fn unobserved(_: Operation, _: Edge, _: &Path) -> io::Result<()> {
     Ok(())
 }
@@ -60,9 +75,13 @@ pub(super) fn observe_with<T, E>(
     action: impl FnOnce() -> Result<T, E>,
     io_error: impl Fn(io::Error) -> E,
 ) -> Result<T, E> {
-    observer(operation, Edge::Before, path).map_err(&io_error)?;
+    observer
+        .observe(operation, Edge::Before, path)
+        .map_err(&io_error)?;
     let result = action()?;
-    observer(operation, Edge::After, path).map_err(io_error)?;
+    observer
+        .observe(operation, Edge::After, path)
+        .map_err(io_error)?;
     Ok(result)
 }
 

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use basal_core::restore_at_rest::undo::CapturedUndoEffects;
 use basal_core::restore_at_rest::undo::{self, ApplyInputs, UndoEffects};
-use basal_core::{CoreError, schema};
+use basal_core::{CoreError, error::StoreFault, schema};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Error};
 
@@ -19,8 +19,9 @@ use crate::restore_lock::RestoreLock;
 
 use super::{
     AtPlace, FileFingerprint, InventoryScratch, STORE_FILE, SnapshotError, StoreFiles,
-    check_connection, check_copy, check_empty_scratch, check_schema, configure_snapshot,
-    copy_entry, directory_volume, file_location, fingerprint, open_immutable, require_meta_table,
+    check_connection, check_schema, configure_snapshot, directory_volume, file_location,
+    fingerprint, inventory_io, open_immutable, require_meta_table, snapshot_sqlite_error,
+    unreadable, with_copy_bytes,
 };
 use crate::restore_command::error::ConsumeError;
 use crate::restore_command::{RestoreError, RestoreErrorKind};
@@ -35,7 +36,7 @@ pub(in crate::restore_command) fn bind_original(
     lock: &RestoreLock,
     location: OriginalLocation<'_>,
     at_place: AtPlace,
-) -> io::Result<Original> {
+) -> Result<Original, ConsumeError> {
     match at_place {
         AtPlace::Absent => {
             check_absent(&location.folder(lock))?;
@@ -46,7 +47,9 @@ pub(in crate::restore_command) fn bind_original(
             Ok(Original::Empty { directory })
         }
         AtPlace::Database => {
-            let (store_id, main) = database_identity(lock, &location, None)?;
+            let mut files = open_store(&location.folder(lock))?;
+            let main = main_identity(lock, &files)?;
+            let store_id = snapshot_store_id(lock, &mut files, location.undo(), true)?;
             Ok(Original::Database { store_id, main })
         }
     }
@@ -60,10 +63,15 @@ pub(crate) fn check_original(
     match expected {
         Original::Absent {} => check_absent(&location.folder(lock)),
         Original::Empty { directory } => {
-            require(&empty_identity(lock, &location.folder(lock))? == directory)
+            require(empty_identity(lock, &location.folder(lock))?.index == directory.index)
         }
         Original::Database { store_id, main } => {
-            let (actual, _) = database_identity(lock, &location, Some(main))?;
+            let mut files = open_store(&location.folder(lock))?;
+            // The volume that mounted this filesystem can have a different number
+            // after a restart. Compare its disk location now, and the saved file number.
+            require(main_identity(lock, &files)?.index == main.index)?;
+            let actual =
+                snapshot_store_id(lock, &mut files, location.undo(), false).map_err(binding_io)?;
             require(&actual == store_id)
         }
     }
@@ -77,31 +85,16 @@ pub(in crate::restore_command) fn check_consume_original<'record>(
         return Err(invalid().into());
     };
     let mut files = StoreFiles::open_main(lock.canonical_folder())
-        .map_err(|_| invalid())?
+        .map_err(snapshot_error)?
         .ok_or_else(invalid)?;
-    require(&main_identity(lock, &files)? == main)?;
-    let sidecars = files.open_sidecars().map_err(|_| invalid())?;
-    if let Some(shm) = sidecars.unpaired_shm() {
-        // An interrupted inspection can leave an empty WAL beside its index.
-        // Only consume can ignore that index, after matching the bound main file.
-        let wal = sidecars.wal.as_ref().ok_or_else(invalid)?;
-        check_sidecar_volume(wal, main.volume)?;
-        check_sidecar_volume(shm, main.volume)?;
-    }
+    let actual = main_identity(lock, &files)?;
+    require(actual.index == main.index)?;
+    let sidecars = files.open_sidecars().map_err(snapshot_error)?;
+    sidecars
+        .check_volume(actual.volume)
+        .map_err(snapshot_error)?;
     files.wal = sidecars.into_nonempty_wal();
-    if let Some(wal) = &files.wal {
-        check_sidecar_volume(wal, main.volume)?;
-    }
-    let scratch =
-        InventoryScratch::reserve(lock.canonical_folder(), None).map_err(ConsumeError::store_io)?;
-    let (conn, _) = files
-        .open_snapshot(None, None, scratch.path(), |_| Ok(()))
-        .map_err(|error| match error {
-            SnapshotError::Preparation(error) => ConsumeError::store_io(snapshot_error(error)),
-            SnapshotError::Immutable(error) | SnapshotError::Sqlite(error) => {
-                CoreError::from(error).into()
-            }
-        })?;
+    let (_scratch, conn) = open_original_snapshot(lock, &mut files, None)?;
     configure_snapshot(&conn).map_err(CoreError::from)?;
     require(&read_store_id(&conn).map_err(CoreError::from)? == store_id)?;
     // The inventory has a fixed schema allowlist. Check compatibility on the
@@ -131,18 +124,20 @@ pub(crate) fn check_consume_applied(
     let scratch;
     let conn = if files.wal.is_some() {
         scratch =
-            InventoryScratch::create(lock.canonical_folder(), [folder]).map_err(|_| invalid())?;
+            InventoryScratch::create(lock.canonical_folder(), [folder]).map_err(snapshot_error)?;
         files
             .snapshot(None, None, scratch.path(), |_| Ok(()))
-            .map_err(|_| invalid())?
+            .map_err(snapshot_error)?
             .0
     } else {
-        let conn = open_immutable(&folder.join(STORE_FILE)).map_err(|_| invalid())?;
-        check_connection(&conn).map_err(|_| invalid())?;
+        let conn = open_immutable(&folder.join(STORE_FILE)).map_err(sqlite_io)?;
+        check_connection(&conn).map_err(snapshot_error)?;
         conn
     };
-    read_store_id(&conn).map_err(|_| invalid())?;
-    require(undo::exchange_applied(&conn, inputs, effects).map_err(|_| invalid())?)
+    read_store_id(&conn).map_err(sqlite_io)?;
+    require(
+        undo::exchange_applied(&conn, inputs, effects).map_err(|error| binding_io(error.into()))?,
+    )
 }
 
 impl<'a> OriginalLocation<'a> {
@@ -161,28 +156,46 @@ impl<'a> OriginalLocation<'a> {
     }
 }
 
-fn database_identity(
-    lock: &RestoreLock,
-    location: &OriginalLocation<'_>,
-    expected: Option<&FileIdentity>,
-) -> io::Result<(StoreId, FileIdentity)> {
-    let mut files = open_store(&location.folder(lock))?;
-    let main = main_identity(lock, &files)?;
-    require(expected.is_none_or(|expected| expected == &main))?;
-    let store_id = snapshot_store_id(lock, &mut files, location.undo())?;
-    Ok((store_id, main))
-}
-
 fn snapshot_store_id(
     lock: &RestoreLock,
     files: &mut StoreFiles,
     undo: Option<&Path>,
-) -> io::Result<StoreId> {
-    let scratch = InventoryScratch::reserve(lock.canonical_folder(), undo)?;
-    let (conn, _) = files
-        .snapshot(None, undo, scratch.path(), |_| Ok(()))
-        .map_err(snapshot_error)?;
-    read_store_id(&conn).map_err(|_| invalid())
+    check_integrity: bool,
+) -> Result<StoreId, ConsumeError> {
+    let (_scratch, conn) = open_original_snapshot(lock, files, undo)?;
+    if check_integrity {
+        configure_snapshot(&conn).map_err(CoreError::from)?;
+        if !quick_check(&conn).map_err(CoreError::from)? {
+            return Err(ConsumeError::Store(StoreFault::Damaged));
+        }
+    }
+    check_connection(&conn).map_err(snapshot_error)?;
+    read_store_id(&conn).map_err(|error| sqlite_io(error).into())
+}
+
+fn open_original_snapshot(
+    lock: &RestoreLock,
+    files: &mut StoreFiles,
+    undo: Option<&Path>,
+) -> Result<(Option<InventoryScratch>, Connection), ConsumeError> {
+    let scratch = files
+        .wal
+        .is_some()
+        .then(|| InventoryScratch::reserve(lock.canonical_folder(), undo))
+        .transpose()?;
+    let path = scratch
+        .as_ref()
+        .map_or(Path::new(""), InventoryScratch::path);
+    let (conn, _) =
+        files
+            .open_snapshot(None, undo, path, |_| Ok(()))
+            .map_err(|error| match error {
+                SnapshotError::Preparation(error) => ConsumeError::from(snapshot_error(error)),
+                SnapshotError::Immutable(error) | SnapshotError::WalSqlite(error, _) => {
+                    CoreError::from(error).into()
+                }
+            })?;
+    Ok((scratch, conn))
 }
 
 fn read_store_id(conn: &Connection) -> rusqlite::Result<StoreId> {
@@ -245,7 +258,7 @@ fn destination_volume(lock: &RestoreLock) -> io::Result<u64> {
 
 fn open_store(folder: &Path) -> io::Result<StoreFiles> {
     StoreFiles::open(folder)
-        .map_err(|_| invalid())?
+        .map_err(snapshot_error)?
         .ok_or_else(invalid)
 }
 
@@ -281,41 +294,55 @@ pub(crate) fn capture_outgoing<'lock>(
     lock: &'lock RestoreLock,
     undo: &Path,
     capture: impl FnOnce(&Connection) -> io::Result<CapturedUndoEffects>,
-) -> io::Result<CapturedOutgoing<'lock>> {
+) -> Result<CapturedOutgoing<'lock>, RestoreError> {
     let destination = lock.canonical_folder();
-    let mut files = open_store(destination)?;
-    main_identity(lock, &files)?;
-    let scratch = InventoryScratch::reserve(destination, [undo])?;
-    let (conn, fingerprint) = if files.wal.is_some() {
-        let (conn, copied) = files
-            .snapshot(None, Some(undo), scratch.path(), |_| Ok(()))
-            .map_err(snapshot_error)?;
+    let mut files = StoreFiles::open(destination)?.ok_or_else(unreadable)?;
+    let identity = main_identity(lock, &files).map_err(inventory_io)?;
+    let scratch;
+    let (conn, proof) = if let Some(wal) = &files.wal {
+        let bytes = files
+            .main
+            .metadata()
+            .map_err(inventory_io)?
+            .len()
+            .saturating_add(wal.metadata().map_err(inventory_io)?.len());
+        scratch = InventoryScratch::create(destination, [undo])
+            .map_err(|error| with_copy_bytes(error, bytes))?;
+        let (conn, copied) = files.snapshot(None, Some(undo), scratch.path(), |_| Ok(()))?;
         // These are the hashes compared with the private pair before SQLite opened it.
-        let (main, wal) = copied.ok_or_else(invalid)?;
-        (conn, outgoing(main, Some(wal))?)
+        let (main, wal) = copied.ok_or_else(unreadable)?;
+        (conn, outgoing(main, Some(wal)).map_err(inventory_io)?)
     } else {
-        // Immutable SQLite opens a path, not the handle we hash. Even without a
-        // WAL, capture reads a checked private copy, not the live path.
-        let path = scratch.path().join(STORE_FILE);
-        let main = fingerprint(&mut files.main).map_err(|error| error.kind())?;
-        check_empty_scratch(scratch.path()).map_err(|_| invalid())?;
-        copy_entry(files.main, &path, main.0).map_err(snapshot_error)?;
-        check_copy(&path, main).map_err(|_| invalid())?;
-        let conn = open_immutable(&path).map_err(|_| invalid())?;
-        check_connection(&conn).map_err(|_| invalid())?;
-        (conn, outgoing(main, None)?)
+        let main = fingerprint(&mut files.main).map_err(inventory_io)?;
+        let conn = open_immutable(&destination.join(STORE_FILE)).map_err(snapshot_sqlite_error)?;
+        check_connection(&conn)?;
+        (conn, outgoing(main, None).map_err(inventory_io)?)
     };
-    check_outgoing_connection(&conn).map_err(|_| invalid())?;
-    let effects = capture(&conn).map_err(|error| error.kind())?;
+    check_outgoing_connection(&conn).map_err(snapshot_sqlite_error)?;
+    let effects = capture(&conn).map_err(inventory_io)?;
+    drop(conn);
+    if files.wal.is_none() {
+        // SQLite opens the live path separately from the handle we hashed. Check
+        // that the path still names that file and that neither it nor its WAL changed.
+        let mut current = StoreFiles::open(destination)?.ok_or_else(unreadable)?;
+        if current.wal.is_some()
+            || main_identity(lock, &current).map_err(inventory_io)? != identity
+            || outgoing(fingerprint(&mut current.main).map_err(inventory_io)?, None)
+                .map_err(inventory_io)?
+                != proof
+        {
+            return Err(unreadable());
+        }
+    }
     Ok(CapturedOutgoing {
         lock,
-        fingerprint,
+        fingerprint: proof,
         effects,
     })
 }
 
 fn check_outgoing_connection(conn: &Connection) -> rusqlite::Result<()> {
-    let intact: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    let intact = quick_check(conn)?;
     // A structurally intact database may still be missing a table that
     // records an accepted request or a pending removal.
     let tables: i64 = conn.query_row(
@@ -324,10 +351,27 @@ fn check_outgoing_connection(conn: &Connection) -> rusqlite::Result<()> {
         [],
         |row| row.get(0),
     )?;
-    if intact == "ok" && tables == 4 {
+    if intact && tables == 4 {
         Ok(())
     } else {
         Err(Error::InvalidQuery)
+    }
+}
+
+fn quick_check(conn: &Connection) -> rusqlite::Result<bool> {
+    let intact: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    Ok(intact == "ok")
+}
+
+fn sqlite_io(error: Error) -> io::Error {
+    snapshot_error(snapshot_sqlite_error(error))
+}
+
+fn binding_io(error: ConsumeError) -> io::Error {
+    match error {
+        ConsumeError::Io(kind) => kind.into(),
+        ConsumeError::Store(StoreFault::Full) => ErrorKind::StorageFull.into(),
+        ConsumeError::Store(_) => invalid(),
     }
 }
 

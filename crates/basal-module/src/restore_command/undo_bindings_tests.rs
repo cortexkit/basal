@@ -55,13 +55,6 @@ fn into_record(outgoing: CapturedOutgoing<'_>, lock: &RestoreLock) -> io::Result
     )
 }
 
-fn refusal<T>(result: io::Result<T>) -> io::Error {
-    match result {
-        Ok(_) => panic!("expected a binding refusal"),
-        Err(error) => error,
-    }
-}
-
 #[test]
 fn saved_original_reads_committed_wal_and_keeps_its_identity_after_rename() {
     let root = private_tempdir();
@@ -135,12 +128,10 @@ fn original_refuses_malformed_missing_nontext_or_duplicate_store_id() {
         .execute("INSERT INTO meta VALUES ('store_id', ?1)", [PRIVATE_NOTE])
         .unwrap();
     drop(writer);
-    let error = refusal(bind_original(
-        &lock,
-        OriginalLocation::Destination,
-        AtPlace::Database,
-    ));
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    let error = bind_original(&lock, OriginalLocation::Destination, AtPlace::Database)
+        .err()
+        .unwrap();
+    assert!(matches!(error, ConsumeError::Io(ErrorKind::InvalidData)));
     assert!(!error.to_string().contains(PRIVATE_NOTE));
     assert!(!error.to_string().contains("private-data"));
 }
@@ -275,7 +266,7 @@ fn capture_reads_checked_wal_and_rejects_wal_only_changes_at_both_checks() {
 }
 
 #[test]
-fn capture_without_wal_reads_exact_private_bytes_despite_transient_live_edit() {
+fn capture_regression_without_wal_uses_the_live_file_and_checks_it_again() {
     let root = private_tempdir();
     let data = root.path().join("data");
     let undo = root.path().join("undo");
@@ -284,7 +275,6 @@ fn capture_without_wal_reads_exact_private_bytes_despite_transient_live_edit() {
     let conn = Connection::open(&path).unwrap();
     set_store_id(&conn, ID);
     drop(conn);
-    let original = fs::read(&path).unwrap();
     let alternate = root.path().join("alternate.db");
     fs::copy(&path, &alternate).unwrap();
     let conn = Connection::open(&alternate).unwrap();
@@ -293,26 +283,28 @@ fn capture_without_wal_reads_exact_private_bytes_despite_transient_live_edit() {
     let edited = fs::read(&alternate).unwrap();
 
     let lock = RestoreLock::acquire(&data).unwrap();
-    let before = snapshot(root.path());
-    let capture = capture_outgoing(&lock, &undo, |conn| {
-        fs::write(&path, &edited).unwrap();
-        let changed = open_immutable(&path).unwrap();
-        assert!(read_store_id(&changed).unwrap() == StoreId::try_from(NEW_ID.to_owned()).unwrap());
-        drop(changed);
+    let captured = capture_outgoing(&lock, &undo, |conn| {
+        let opened: String = conn
+            .query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::canonicalize(opened).unwrap(),
+            fs::canonicalize(&path).unwrap()
+        );
         assert!(read_store_id(conn).unwrap() == StoreId::try_from(ID.to_owned()).unwrap());
-        fs::write(&path, &original).unwrap();
+        fs::write(&path, &edited).unwrap();
         Ok(captured())
-    })
-    .unwrap();
-    let record = into_record(capture, &lock).unwrap();
-    record
-        .check_outgoing(&live_outgoing(&lock).unwrap())
-        .unwrap();
-    assert_eq!(snapshot(root.path()), before);
+    });
+    assert!(captured.is_err(), "changed live bytes must not be used");
+    assert_eq!(fs::read(path).unwrap(), edited);
 }
 
 #[test]
-fn outgoing_groups_absent_and_empty_wal_but_never_ignores_nonempty_wal_or_shm() {
+fn outgoing_groups_absent_and_empty_wal_but_refuses_a_missing_log_with_index() {
     let root = private_tempdir();
     let data = root.path().join("data");
     let undo = root.path().join("undo");
@@ -333,6 +325,10 @@ fn outgoing_groups_absent_and_empty_wal_but_never_ignores_nonempty_wal_or_shm() 
 
     fs::write(&wal, []).unwrap();
     fs::write(&shm, b"nonempty").unwrap();
+    assert!(live_outgoing(&lock).unwrap() == absent);
+    assert!(capture_outgoing(&lock, &undo, |_| Ok(captured())).is_ok());
+    assert!(bind_original(&lock, OriginalLocation::Destination, AtPlace::Database).is_ok());
+    fs::remove_file(wal).unwrap();
     assert!(live_outgoing(&lock).is_err());
     assert!(
         capture_outgoing(&lock, &undo, |_| panic!(
@@ -344,7 +340,7 @@ fn outgoing_groups_absent_and_empty_wal_but_never_ignores_nonempty_wal_or_shm() 
 }
 
 #[test]
-fn capture_failure_is_redacted_and_discards_the_private_copy() {
+fn capture_failure_is_redacted_and_leaves_no_scratch() {
     let root = private_tempdir();
     let data = root.path().join("data");
     let undo = root.path().join("undo");
@@ -352,10 +348,10 @@ fn capture_failure_is_redacted_and_discards_the_private_copy() {
     seed_store(&data);
     let lock = RestoreLock::acquire(&data).unwrap();
     let before = snapshot(root.path());
-    let error = refusal(capture_outgoing(&lock, &undo, |_| {
-        Err(io::Error::other(PRIVATE_NOTE))
-    }));
-    assert_eq!(error.kind(), ErrorKind::Other);
+    let error = capture_outgoing(&lock, &undo, |_| Err(io::Error::other(PRIVATE_NOTE)))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), RestoreErrorKind::HereUnreadable);
     assert!(!error.to_string().contains(PRIVATE_NOTE));
     assert_eq!(snapshot(root.path()), before);
 }

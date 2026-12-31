@@ -28,6 +28,8 @@ const WORKER_MISSING: &str =
     "Automations' worker program is missing. Run `ck setup basal` to put back its current release.";
 const STORE_CORRUPT: &str = "Automations' database is damaged. It was not repaired or deleted. Stop Automations, keep a copy of its data folder, then restore a good database from backup before starting it again.";
 const RUN_LOG_DAMAGED: &str = "Automations can't start: its record of unfinished runs is damaged. Run `ck module stop basal`, move the folder `run-log` out of its data folder, then run `ck module start basal`.";
+const UNDO_PENDING: &str =
+    "An unfinished Undo must complete before Automations can start. Run Undo again.";
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     module::run(
@@ -42,7 +44,15 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
 
 fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
     let mut findings = Vec::new();
-    if let Some(path) = store_path()? {
+    if undo_pending()? {
+        findings.push(finding(
+            "store.undo_pending",
+            Severity::Error,
+            UNDO_PENDING,
+            [],
+            vec![Cause::new("restore_undo_pending", "wait")],
+        )?);
+    } else if let Some(path) = store_path()? {
         check_store(&path, mode, &mut findings)?;
     }
     let worker = PoolConfig::beside_current_exe()
@@ -64,6 +74,44 @@ fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
         )?);
     }
     Ok(findings)
+}
+
+fn undo_pending() -> Result<bool, CheckError> {
+    let Some(home) = std::env::var_os("XDG_DATA_HOME") else {
+        return Ok(false);
+    };
+    let home = Path::new(&home);
+    if !home.is_absolute() {
+        return Err(CheckError);
+    }
+    let data = home.join("cortexkit").join(MODULE_ID);
+    let data = match fs::canonicalize(&data) {
+        Ok(folder) => folder,
+        // An interrupted Undo can leave the destination temporarily absent.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = data.parent().ok_or(CheckError)?;
+            match fs::canonicalize(parent) {
+                Ok(parent) => parent.join(MODULE_ID),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(_) => return Err(CheckError),
+            }
+        }
+        Err(_) => return Err(CheckError),
+    };
+    if !data.starts_with(fs::canonicalize(home).map_err(|_| CheckError)?) {
+        return Ok(false);
+    }
+    let parent = data.parent().ok_or(CheckError)?;
+    let leaf = data.file_name().ok_or(CheckError)?;
+    for suffix in [".undo.pending", ".undo.ready"] {
+        let mut name = OsString::from(".");
+        name.push(leaf);
+        name.push(suffix);
+        if present(fs::symlink_metadata(parent.join(name)))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn finding(

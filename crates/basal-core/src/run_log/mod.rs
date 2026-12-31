@@ -54,6 +54,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Io(String),
+    StorageFull(String),
     Corrupt(&'static str),
     RecordTooLarge { bytes: usize },
     RestoreRequired(&'static str),
@@ -64,7 +65,26 @@ pub enum Error {
 }
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
-        Self::Io(e.to_string())
+        if matches!(
+            e.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ) {
+            Self::StorageFull(e.to_string())
+        } else {
+            Self::Io(e.to_string())
+        }
+    }
+}
+impl From<crate::CoreError> for Error {
+    fn from(error: crate::CoreError) -> Self {
+        match error {
+            crate::CoreError::Cut => Self::Cut,
+            crate::CoreError::StoreFault {
+                kind: crate::error::StoreFault::Full,
+                detail,
+            } => Self::StorageFull(detail),
+            other => Self::Registry(other.to_string()),
+        }
     }
 }
 impl std::fmt::Display for Error {

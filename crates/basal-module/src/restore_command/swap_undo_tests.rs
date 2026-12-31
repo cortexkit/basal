@@ -573,11 +573,6 @@ async fn undo_refuses_strictly_invalid_or_foreign_proofs() {
 #[tokio::test]
 async fn undo_refuses_unlisted_layouts_and_preserves_a_recreated_unreceipted_destination() {
     let run = record_fixture(true);
-    let unknown = run.undo.join("not a marker");
-    private_record(&unknown, b"unrecognized");
-    refuse_unchanged(&run).await;
-    fs::remove_file(unknown).unwrap();
-
     write_json(&run.undo.join(INTENT), &intent_value(&run, true, None));
     let original = run.undo.join(ORIGINAL);
     fs::rename(&run.data, &original).unwrap();
@@ -623,7 +618,7 @@ async fn undo_rejects_an_aliased_staged_file_even_with_the_recorded_file_hash() 
 }
 
 #[tokio::test]
-async fn undo_ignores_only_ordinary_private_marker_temporaries() {
+async fn undo_ignores_unknown_files_but_validates_recognized_marker_temporaries() {
     let run = record_fixture(false);
     for invalid in [
         ".undoing.0.tmp",
@@ -633,8 +628,9 @@ async fn undo_ignores_only_ordinary_private_marker_temporaries() {
         ".undone.18446744073709551616.tmp",
     ] {
         let path = run.undo.join(invalid);
-        private_record(&path, b"ignored only if name is valid");
-        refuse_unchanged(&run).await;
+        private_record(&path, b"not a marker temporary");
+        assert_eq!(run_undo(&run).await.unwrap(), UndoOutcome::Nothing);
+        assert_eq!(fs::read(&path).unwrap(), b"not a marker temporary");
         fs::remove_file(path).unwrap();
     }
     let temp = run.undo.join(".undone.1.tmp");

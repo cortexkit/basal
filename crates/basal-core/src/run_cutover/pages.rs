@@ -30,7 +30,7 @@ fn set_pages_checked(
                  let page = u64::try_from(page).map_err(|_| corrupt("negative page size"))?;
                 let database=before.max(count.checked_mul(page).ok_or_else(||corrupt("database size overflow"))?);
                 let required=database.checked_mul(5).and_then(|n|n.checked_add(1)).map(|n|n/2).ok_or_else(||corrupt("store size overflow"))?;
-                if free<required {return Err(corrupt(format!("insufficient free space for page-size VACUUM: {free} available bytes, {required} required (2.5x {database})")));}
+                if free<required {return Err(full(format!("insufficient free space for page-size VACUUM: {free} available bytes, {required} required (2.5x {database})")));}
                 c.pragma_update(None,"journal_mode","DELETE")?;
                 c.pragma_update(None,"page_size",1024)?;
                 at(store,hooks,Boundary::MigrationBeforeVacuum)?;
@@ -43,7 +43,14 @@ fn set_pages_checked(
         // surviving process with DELETE mode. A real process death is completed
         // by the same resumable phase on its next startup.
         let wal=c.pragma_update(None,"journal_mode","WAL");
-        if let Err(error)=wal {return Err(CoreError::Store(format!("restoring WAL after migration maintenance: {error}; maintenance result: {result:?}")));}
+        if let Err(error)=wal {
+            let detail = format!("restoring WAL after migration maintenance: {error}; maintenance result: {result:?}");
+            return Err(if cortexkit_store::sqlite_error_is_storage_full(&error) || matches!(result, Err(CoreError::StoreFault {kind: crate::error::StoreFault::Full, ..})) {
+                full(detail)
+            } else {
+                CoreError::Store(detail)
+            });
+        }
         result?;
         verify(c)?;
         let after=std::fs::metadata(&path).map_err(|e|CoreError::Store(e.to_string()))?.len();
@@ -53,6 +60,13 @@ fn set_pages_checked(
     let (before, after) = sizes?;
     tracing::info!(target:"migration",duration_ms=started.elapsed().as_millis() as u64,before_bytes=before,after_bytes=after,page_size=1024,"page-size migration complete");
     Ok(())
+}
+
+fn full(detail: String) -> CoreError {
+    CoreError::StoreFault {
+        kind: crate::error::StoreFault::Full,
+        detail,
+    }
 }
 
 #[cfg(test)]

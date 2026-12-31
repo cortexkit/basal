@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use basal_proto::util::hex;
 
+use super::super::error::is_full;
 use super::super::inventory::undo_bindings::CapturedOutgoing;
 use super::super::stage::open_regular;
 use super::super::undo_handoff::{
@@ -220,10 +221,7 @@ fn write_new_pending(
         };
         let result = sync_record_temporary(file, &temporary, bytes, observer)
             .and_then(|()| disk::publish(&temporary, pending, observer));
-        if result
-            .as_ref()
-            .is_err_and(|error| error.kind() == ErrorKind::StorageFull)
-        {
+        if result.as_ref().is_err_and(|error| is_full(error.kind())) {
             // A full disk is a refusal, not an interruption. Drop the temporary
             // if it still has that name; never clear a published pending record.
             let _ = fs::remove_file(&temporary);

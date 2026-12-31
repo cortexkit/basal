@@ -6,6 +6,7 @@ use super::*;
 use crate::restore_command::command::{check_or_place_with, undo_with};
 use crate::restore_command::swap::disk::{Edge, Operation};
 use crate::restore_command::swap::undo_impl::limit_next_undo_write;
+use crate::restore_command::undo_handoff::HandoffRecord;
 
 async fn used_fixture(original: AtPlace) -> HandoffFixture {
     prepare_used_fixture(backup(true, |_| {}), original, seed_store).await
@@ -202,7 +203,22 @@ async fn undo_command_refuses_unreadable_outgoing_and_full_disk_before_any_move(
     let before = snapshot(run.root.path());
     let answer = command_undo(run, UNDONE, &mut disk::unobserved).await;
     assert_eq!(answer.code, "here_unreadable");
-    assert!(answer.sentence.contains("Nothing was changed."));
+    assert!(
+        answer
+            .sentence
+            .contains("The data from the restore can't be read")
+    );
+    assert!(
+        answer
+            .sentence
+            .contains("Any earlier data is still in the undo folder.")
+    );
+    assert!(
+        answer
+            .sentence
+            .contains("Leave the data folder where it is.")
+    );
+    assert!(!answer.sentence.contains("restore again"));
     assert_eq!(snapshot(run.root.path()), before);
     fs::write(&store, good).unwrap();
 
@@ -253,6 +269,127 @@ async fn undo_command_reports_damage_in_the_returned_store() {
 
     fs::write(&store, original).unwrap();
     resume_returned_store(run).await;
+}
+
+#[tokio::test]
+async fn undo_command_regression_refuses_saved_damage_before_publishing() {
+    let fixture = prepare_used_fixture(backup(true, |_| {}), AtPlace::Database, |data| {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let path = seed_store(data);
+        let conn = Connection::open(&path).unwrap();
+        let page: u32 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='schedules'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let page_size: u32 = conn
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .unwrap();
+        drop(conn);
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(u64::from(page - 1) * u64::from(page_size)))
+            .unwrap();
+        file.write_all(&[0]).unwrap();
+        path
+    })
+    .await;
+    let run = &fixture.run;
+    let before = snapshot(run.root.path());
+    let answer = command_undo(run, UNDONE, &mut disk::unobserved).await;
+    assert_store_refused(run, &answer, "store_damaged", "database_damaged", "disk");
+    assert_eq!(
+        answer.sentence,
+        "The earlier data is damaged. Nothing was changed."
+    );
+    assert_eq!(snapshot(run.root.path()), before);
+}
+
+#[tokio::test]
+async fn undo_command_regression_resumes_with_a_stale_recorded_volume() {
+    for original in [AtPlace::Database, AtPlace::Empty] {
+        let fixture = used_fixture(original).await;
+        let run = &fixture.run;
+        let lock = RestoreLock::acquire(&run.data).unwrap();
+        let pending = lock.pending_path().unwrap();
+        drop(lock);
+        let answer = command_undo(run, UNDONE, &mut |op, edge, path: &Path| {
+            if (op, edge, path) == (Operation::Rename, Edge::After, pending.as_path()) {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!(answer.result, AnswerResult::Refused);
+        let (record, _) = HandoffRecord::read(fs::File::open(&pending).unwrap()).unwrap();
+        let encoded = record.with_stale_original_volume().encode().unwrap();
+        fs::write(&pending, encoded.as_bytes()).unwrap();
+        assert_eq!(
+            command_undo(run, UNDONE + 10, &mut disk::unobserved)
+                .await
+                .result,
+            AnswerResult::Undone
+        );
+        assert_completed(run, UNDONE);
+    }
+}
+
+#[tokio::test]
+async fn undo_command_regression_accepts_an_empty_log_with_its_index() {
+    let fixture = used_fixture(AtPlace::Database).await;
+    let run = &fixture.run;
+    let wal = run.data.join("store.db-wal");
+    fs::write(run.data.join("store.db-shm"), b"nonempty index").unwrap();
+    assert!(!wal.exists());
+    assert_eq!(
+        command_undo(run, UNDONE, &mut disk::unobserved).await.code,
+        "here_unreadable"
+    );
+    fs::write(wal, []).unwrap();
+    assert_eq!(
+        command_undo(run, UNDONE, &mut disk::unobserved)
+            .await
+            .result,
+        AnswerResult::Undone
+    );
+    assert_completed(run, UNDONE);
+}
+
+#[tokio::test]
+async fn undo_command_regression_ignores_plain_files_but_names_unsafe_entries() {
+    let fixture = used_fixture(AtPlace::Database).await;
+    let run = &fixture.run;
+    let stray = run.undo.join(".DS_Store");
+    fs::write(&stray, b"view preferences").unwrap();
+    let unknown = run.undo.join("private foreign folder");
+    fs::create_dir(&unknown).unwrap();
+    let before = snapshot(run.root.path());
+    let answer = command_undo(run, UNDONE, &mut disk::unobserved).await;
+    assert_eq!(answer.code, "run_unknown");
+    assert!(answer.sentence.contains("unexpected folder"));
+    assert!(!answer.sentence.contains("private foreign folder"));
+    assert_eq!(snapshot(run.root.path()), before);
+    fs::remove_dir(&unknown).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&stray, &unknown).unwrap();
+        let answer = command_undo(run, UNDONE, &mut disk::unobserved).await;
+        assert_eq!(answer.code, "run_unknown");
+        assert!(answer.sentence.contains("unexpected link"));
+        assert!(fs::symlink_metadata(&unknown).unwrap().is_symlink());
+        fs::remove_file(unknown).unwrap();
+    }
+    assert_eq!(
+        command_undo(run, UNDONE, &mut disk::unobserved)
+            .await
+            .result,
+        AnswerResult::Undone
+    );
+    assert_eq!(fs::read(stray).unwrap(), b"view preferences");
+    assert_completed(run, UNDONE);
 }
 
 #[tokio::test]
@@ -339,6 +476,85 @@ async fn undo_command_reports_a_full_disk_during_effects_write() {
         0
     );
     resume_returned_store(run).await;
+}
+
+#[tokio::test]
+async fn undo_command_regression_reports_full_disk_after_pending_is_published() {
+    let fixture = used_fixture(AtPlace::Database).await;
+    let run = &fixture.run;
+    let answer = command_undo(run, UNDONE, &mut |op, edge, path: &Path| {
+        if (op, edge) == (Operation::SyncFile, Edge::Before)
+            && path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".undoing.")
+        {
+            Err(io::ErrorKind::StorageFull.into())
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    assert_store_refused(run, &answer, "no_room", "disk_full", "disk");
+    assert!(answer.sentence.contains("run Undo again"));
+    assert!(!answer.sentence.contains("unchanged"));
+    assert!(
+        RestoreLock::acquire(&run.data)
+            .unwrap()
+            .handoff_present()
+            .unwrap()
+    );
+    assert!(!run.undo.join("taken-back").exists());
+    resume_returned_store(run).await;
+}
+
+#[tokio::test]
+async fn undo_command_regression_reports_full_disk_in_fresh_store_setup_and_checkpoint() {
+    for operation in [Operation::MigrateUndoStage, Operation::CheckpointUndoStage] {
+        let fixture = used_fixture(AtPlace::Empty).await;
+        let run = &fixture.run;
+        let answer = command_undo(run, UNDONE, &mut |op, edge, _: &Path| {
+            if (op, edge) == (operation, Edge::Before) {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert_store_refused(run, &answer, "no_room", "disk_full", "disk");
+        assert!(answer.sentence.contains("run Undo again"));
+        resume_returned_store(run).await;
+    }
+}
+
+#[tokio::test]
+async fn undo_command_regression_names_lock_and_confirmation_refusals() {
+    let fixture = used_fixture(AtPlace::Database).await;
+    let run = &fixture.run;
+    let lock = RestoreLock::acquire(&run.data).unwrap();
+    let answer = command_undo(run, UNDONE, &mut disk::unobserved).await;
+    assert_eq!(answer.code, "in_use");
+    assert!(answer.sentence.contains("still in use"));
+    assert!(answer.sentence.contains("Run Undo again"));
+    drop(lock);
+
+    let (call, _reply) = undo_reply(run);
+    let answer = undo_with(
+        &call,
+        &async |_| Err(RestoreError::new(RestoreErrorKind::RunUnknown)),
+        || Ok(UNDONE),
+        &mut disk::unobserved,
+    )
+    .await;
+    assert_eq!(answer.code, "run_unknown");
+    assert!(
+        answer
+            .sentence
+            .contains("service did not confirm the Undo step")
+    );
+    assert!(answer.sentence.contains("Run Undo again"));
+    assert!(!answer.sentence.contains("unchanged"));
 }
 
 fn assert_store_refused(run: &RunFixture, answer: &Answer, code: &str, cause: &str, group: &str) {

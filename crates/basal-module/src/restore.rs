@@ -5,8 +5,8 @@ use std::ffi::OsString;
 use std::io;
 use std::process::ExitCode;
 
-use basal_module::restore_command::{check_or_place, undo};
-use cortexkit_restore::answer::{Answer, codes};
+use basal_module::restore_command::with_progress;
+use cortexkit_restore::answer::{Answer, Progress, codes};
 use cortexkit_restore::call::Call;
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -17,28 +17,26 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(error.exit_code() as u8);
         }
     };
+    let mut progress = Progress::new(io::stdout().lock(), "files");
+    let mut done = 0;
+    let mut output_failed = false;
     let answer = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(execute(&call)),
+        Ok(runtime) => runtime.block_on(with_progress(&call, || {
+            done += 1;
+            if !output_failed {
+                output_failed = progress.worked(done, None).is_err();
+            }
+        })),
         Err(_) => Answer::refused(codes::RUN_UNKNOWN, "Automations could not start this step."),
     };
-    match answer.write_to(&mut io::stdout().lock()) {
-        Ok(code) => ExitCode::from(code as u8),
-        Err(_) => {
-            // The folder may already have changed. Never follow a partial
-            // answer with another one or claim that the step did not run.
-            eprintln!("Automations could not send the restore result.");
-            ExitCode::FAILURE
-        }
+    if !output_failed && let Ok(code) = progress.write_answer(&answer) {
+        return ExitCode::from(code as u8);
     }
-}
-
-async fn execute(call: &Call) -> Answer {
-    if call.is_undo() {
-        undo(call).await
-    } else {
-        check_or_place(call).await
-    }
+    // The folder may already have changed. Never follow a partial JSON line
+    // with another one or claim that the step did not run.
+    eprintln!("Automations could not send the restore result.");
+    ExitCode::FAILURE
 }

@@ -20,10 +20,7 @@ enum FenceRead {
 }
 
 fn error(e: CoreError) -> Error {
-    match e {
-        CoreError::Cut => Error::Cut,
-        other => Error::Registry(other.to_string()),
-    }
+    e.into()
 }
 
 fn live_admissions(conn: &Connection) -> crate::Result<BTreeMap<String, EpochLsn>> {

@@ -217,6 +217,17 @@ impl HandoffRecord {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn with_stale_original_volume(mut self) -> Self {
+        match &mut self.fields.original {
+            Original::Empty { directory } => directory.volume ^= 1,
+            Original::Database { main, .. } => main.volume ^= 1,
+            Original::Absent {} => panic!("expected a bound volume"),
+        }
+        self.field_sha256 = FieldDigest(hash_json(&self.fields).unwrap());
+        self
+    }
+
     /// Read from the already admitted handle, enforcing the limit through EOF.
     pub(crate) fn read(source: impl Read) -> io::Result<(Self, HandoffDigest)> {
         let mut source = source.take((HANDOFF_RECORD_LIMIT + 1) as u64);

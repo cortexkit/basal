@@ -63,7 +63,7 @@ fn assert_undo_pending(answer: &Answer, root: &Path) {
     assert_eq!(wire["code"], "restore_undo_pending");
     assert_eq!(
         wire["sentence"],
-        "An earlier Undo must finish before another restore can start."
+        "An earlier Undo must finish before another restore can start. Run Undo again."
     );
     assert_eq!(
         wire["causes"],
@@ -170,13 +170,12 @@ async fn place_refuses_pending_ready_and_unreadable_undo_without_creating_a_stag
 }
 
 #[tokio::test]
-async fn consume_sidecar_exception_does_not_admit_here_check_or_place() {
+async fn here_check_and_place_refuse_a_shared_memory_index_without_its_log() {
     let (main, lease) = converted_store_pair(|_| {});
     for phase in [Phase::Here, Phase::Check, Phase::Place] {
         let fixture = HandoffFixture::with_files(phase, false, None, &main, &lease);
         let run = &fixture.run;
         seed_store(&run.data);
-        fs::write(run.data.join("store.db-wal"), b"").unwrap();
         fs::write(run.data.join("store.db-shm"), b"orphaned index").unwrap();
         if phase == Phase::Place {
             subc_os::create_private_directory_exclusive(&run.undo).unwrap();
@@ -196,6 +195,96 @@ async fn consume_sidecar_exception_does_not_admit_here_check_or_place() {
             assert!(fs::read_dir(&run.undo).unwrap().next().is_none());
         }
     }
+}
+
+#[test]
+fn here_regression_keeps_full_disk_and_required_wal_copy_bytes() {
+    let run = RunFixture::new(Phase::Here);
+    seed_wal(&run.data);
+    let call = Call::parse(["--here", "--json"]).unwrap();
+    let scratch = InventoryScratch::create(&run.data, []).unwrap();
+    let bytes = fs::metadata(run.data.join(STORE_FILE)).unwrap().len()
+        + fs::metadata(run.data.join("store.db-wal")).unwrap().len();
+    let error = super::super::inventory::here_before_plan_with(
+        &call,
+        NOW,
+        scratch.path(),
+        || run.data.join(STORE_FILE),
+        |_| Err(ErrorKind::StorageFull.into()),
+    )
+    .unwrap_err();
+    let answer = refusal(error);
+    assert_eq!(answer.code, "no_room");
+    assert_eq!(answer.extra["values"]["needs_bytes"], bytes);
+}
+
+#[tokio::test]
+async fn place_regression_cleans_only_its_scratch_and_discards_a_refused_stage() {
+    use super::super::swap::scratch::prefix;
+
+    let (main, lease) = converted_store_pair(|_| {});
+    let fixture = HandoffFixture::with_files(Phase::Place, false, None, &main, &lease);
+    let run = &fixture.run;
+    subc_os::create_private_directory_exclusive(&run.undo).unwrap();
+    let lock = RestoreLock::acquire(&run.data).unwrap();
+    let data = lock.canonical_folder();
+    let stage_prefix = prefix("restore-stage", data);
+    let inventory_prefix = prefix("restore-inventory", data);
+    let parent = data.parent().unwrap().to_owned();
+    let stage = parent.join(format!("{stage_prefix}{}", "a".repeat(64)));
+    let inventory = parent.join(format!("{inventory_prefix}{}", "b".repeat(32)));
+    let unsafe_stage = parent.join(format!("{stage_prefix}{}", "c".repeat(64)));
+    let other_prefix = prefix("restore-inventory", &parent.join("other"));
+    let other = parent.join(format!("{other_prefix}{}", "d".repeat(32)));
+    for folder in [&stage, &inventory, &unsafe_stage, &other] {
+        subc_os::create_private_directory_exclusive(folder).unwrap();
+        fs::write(folder.join(STORE_FILE), b"leftover database").unwrap();
+    }
+    fs::create_dir(unsafe_stage.join("foreign directory")).unwrap();
+    let pending = lock.pending_path().unwrap();
+    drop(lock);
+    fs::write(&pending, PRIVATE_UNDO_RECORD).unwrap();
+    assert_eq!(
+        run_command(&run.call, run).await.code,
+        "restore_undo_pending"
+    );
+    assert!(stage.exists() && inventory.exists());
+    fs::remove_file(pending).unwrap();
+
+    let reads = Cell::new(0);
+    let answer = check_or_place_with(
+        &run.call,
+        || run.data.join(STORE_FILE),
+        async |call| {
+            reads.set(reads.get() + 1);
+            if reads.get() > 2 {
+                return Err(run_unknown());
+            }
+            check_step(call, run.reply.clone())
+        },
+    )
+    .await;
+    assert_eq!(answer.code, "run_unknown");
+    assert!(
+        reads.get() >= 3,
+        "the refusal must follow stage preparation"
+    );
+    assert!(!stage.exists() && !inventory.exists());
+    assert!(unsafe_stage.join(STORE_FILE).exists() && other.join(STORE_FILE).exists());
+    let left: Vec<_> = fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&stage_prefix)
+                .then(|| entry.path())
+        })
+        .collect();
+    assert_eq!(left, [unsafe_stage]);
+    assert!(fs::read_dir(&run.undo).unwrap().next().is_none());
+    assert!(!run.data.exists());
 }
 
 #[tokio::test]
@@ -328,9 +417,14 @@ async fn check_reports_verified_bytes_and_local_inventory_without_staging() {
         check_step(call, run.reply.clone())
     };
 
-    let answer = check(&locked, NOW, locked.recheck_with(&run.call, &read))
-        .await
-        .unwrap();
+    let answer = check(
+        &locked,
+        NOW,
+        locked.recheck_with(&run.call, &read),
+        &mut swap::disk::unobserved,
+    )
+    .await
+    .unwrap();
     assert!(checked_again.get());
     assert_eq!(answer.result, AnswerResult::WouldPlace);
     assert_eq!(answer.code, "would_place");
@@ -357,9 +451,12 @@ async fn check_refuses_pending_revocation_or_unreadable_local_queue() {
         }
         let locked = lock(run).await;
         let before = snapshot(run.root.path());
-        let error = check(&locked, NOW, async {
-            panic!("a local refusal must stop before service recheck")
-        })
+        let error = check(
+            &locked,
+            NOW,
+            async { panic!("a local refusal must stop before service recheck") },
+            &mut swap::disk::unobserved,
+        )
         .await
         .unwrap_err();
         let answer = refusal(error);
@@ -388,9 +485,14 @@ async fn check_refuses_when_the_final_recheck_finds_a_different_plan() {
         check_step(call, reply.clone())
     };
 
-    let error = check(&locked, NOW, locked.recheck_with(&run.call, &read))
-        .await
-        .unwrap_err();
+    let error = check(
+        &locked,
+        NOW,
+        locked.recheck_with(&run.call, &read),
+        &mut swap::disk::unobserved,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.kind(), RestoreErrorKind::RunUnknown);
     let answer = refusal(error);
     assert_eq!(answer.code, codes::RUN_UNKNOWN);
@@ -408,9 +510,12 @@ async fn check_refuses_a_verified_handoff_with_an_unreadable_store() {
     verify_handoff(locked.checked_step().clone()).unwrap();
     let before = snapshot(run.root.path());
 
-    let error = check(&locked, NOW, async {
-        panic!("a failed preflight must not reach recheck")
-    })
+    let error = check(
+        &locked,
+        NOW,
+        async { panic!("a failed preflight must not reach recheck") },
+        &mut swap::disk::unobserved,
+    )
     .await
     .unwrap_err();
     assert_eq!(error.kind(), RestoreErrorKind::FolderUnreadable);
