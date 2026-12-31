@@ -268,6 +268,39 @@ async fn assert_retry_refused(run: &RunFixture) {
 }
 
 #[tokio::test]
+async fn retry_checks_saved_database_before_finishing_undo_moves() {
+    for origin in [PlacementOrigin::Installed, PlacementOrigin::Saved] {
+        let run = matrix_run(true);
+        origin.cut(&run, true).await;
+        cut_after(&run, UNDONE_AT, &run.undo.join(UNDOING), Operation::Rename).await;
+
+        // Keep the store ID and file number unchanged but make a data
+        // constraint fail quick_check after the first Undo already passed it.
+        let original = Connection::open(run.undo.join(ORIGINAL).join(STORE_FILE)).unwrap();
+        original
+            .execute_batch(
+                "CREATE TABLE damage (n INTEGER); INSERT INTO damage VALUES (NULL);
+                 PRAGMA writable_schema=ON;
+                 UPDATE sqlite_schema SET sql='CREATE TABLE damage (n INTEGER NOT NULL)'
+                 WHERE name='damage'; PRAGMA writable_schema=OFF;",
+            )
+            .unwrap();
+        drop(original);
+        let before = snapshot(run.root.path());
+
+        let error = attempt(&run, LATER, never_capture, &mut disk::unobserved)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The earlier data is damaged. Nothing was changed."
+        );
+        assert_eq!(error.kind(), RestoreErrorKind::EarlierDataDamaged);
+        assert_eq!(snapshot(run.root.path()), before);
+    }
+}
+
+#[tokio::test]
 async fn partial_handoff_retries_after_changed_step_refuses_without_writing() {
     let run = matrix_run(true);
     let original = snapshot(&run.data);
