@@ -35,6 +35,7 @@ const FLOW_VIEW_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1";
 const PRESENT_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.1";
 const SETTINGS_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.3";
 const LATEST_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.4";
+const KEEPER_VECTOR_DIRECTORY: &str = "catalog-flow-view-v1.5-pretag";
 
 #[derive(Clone)]
 struct InstallCatalogConsent {
@@ -343,7 +344,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         initial["flows"][0]["flow"]["can_change"],
         json!(["Nothing"])
     );
-    flow_vector_for(LATEST_VECTOR_DIRECTORY, "keeper-v1-initial.json", &initial);
+    flow_vector_for(KEEPER_VECTOR_DIRECTORY, "keeper-v1-initial.json", &initial);
 
     fixture.generation(1, vec![v1]);
     fixture.apply().unwrap();
@@ -376,7 +377,7 @@ fn catalog_flow_view_keeper_v2_full_object_and_real_handler_samples() {
         "keeper v2 code hash: {}",
         changed["card_facts"][KEEPER]["code_hash"].as_str().unwrap()
     );
-    flow_vector_for(LATEST_VECTOR_DIRECTORY, "keeper-v2-changed.json", &changed);
+    flow_vector_for(KEEPER_VECTOR_DIRECTORY, "keeper-v2-changed.json", &changed);
 }
 
 #[test]

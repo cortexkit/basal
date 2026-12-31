@@ -146,7 +146,7 @@ fn catalog_template_name_creates_the_same_instance_as_the_basal_id() {
         created["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains(&format!("from {TEMPLATE} v1"))
+            .starts_with(&format!("{} is on.", instance["flow_id"].as_str().unwrap()))
     );
 
     let repeated = start(&f, TEMPLATE, 1).unwrap();
@@ -215,7 +215,7 @@ fn the_tool_says_why_an_instance_is_paused_and_who_can_resume_it() {
 /// example a watch with an end of its own. Extending the instance leaves that be.
 #[test]
 fn extending_an_instance_says_that_its_setup_is_not_repeated() {
-    const KEPT: &str = "Its setup ran at the start and isn't repeated.";
+    const KEPT: &str = "Setup won't run again.";
     for sets_up in [true, false] {
         let f = Fixture::new();
         let mut m = template_manifest(TEMPLATE, 1);
@@ -237,7 +237,10 @@ fn extending_an_instance_says_that_its_setup_is_not_repeated() {
         assert!(!text.contains(KEPT), "{text}");
         let (extended, text) = start("1h");
         assert_eq!(extended["flow_id"], created["flow_id"]);
-        assert!(text.contains(" extended from "), "{text}");
+        assert!(
+            text.starts_with(&format!("{} is on.", extended["flow_id"].as_str().unwrap())),
+            "{text}"
+        );
         assert_eq!(text.ends_with(KEPT), sets_up, "{text}");
         // Only the sentence is new: programs read the same members as before.
         let members = |reply: &Value| {
@@ -308,7 +311,8 @@ fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
         let shown = format!("{name} with params {{\"zone\":\"Europe/Madrid\"}}");
         assert!(text.contains(&shown), "registered={registered}: {text}");
         let package = if registered { PACKAGE } else { ID };
-        let hint = format!("instantiate template {package} with the new ones");
+        let hint =
+            format!("instantiate {package} without expires_in; omitted params use their defaults");
         assert!(text.contains(&hint), "registered={registered}: {text}");
     }
 }
