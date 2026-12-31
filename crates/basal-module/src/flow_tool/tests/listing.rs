@@ -331,7 +331,7 @@ fn the_short_id_of_a_template_works_wherever_its_full_id_does() {
     );
     assert_eq!(full["structuredContent"]["new"], false);
 
-    let described = "Reminder (cortexkit--flow-remind-at): Wake a Fonso once at a requested time, including one catch-up after downtime. \
+    let described = "Reminder (cortexkit--flow-remind-at): Wakes a Fonso once at a set time with its own note. \
                      Params: at (UTC time like 2026-11-26T16:33:30Z, up to 365 days ahead), note (text, up to 4096 bytes). expires_in: up to 365d.";
     for id in ["remind-at", "cortexkit--flow-remind-at"] {
         assert_eq!(

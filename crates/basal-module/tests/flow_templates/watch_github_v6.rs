@@ -38,8 +38,8 @@ fn test_v6() -> Test {
     let t = Test::with_catalog(watch_catalog(true));
     let rt = &t.f.module.rt;
     let registered = rt.register_package(SCRIPT, MANIFEST).unwrap();
-    assert_eq!(registered["version"], 9);
-    rt.approve_package_fixture("watch-github", 9).unwrap();
+    assert_eq!(registered["version"], 10);
+    rt.approve_package_fixture("watch-github", 10).unwrap();
     set_clocks(&t, NOW);
     t
 }
@@ -83,7 +83,7 @@ fn instantiate(t: &Test, args: &Value, expires_in: &str) -> (Value, String) {
         args["kind"].clone()
     };
     let instance = t.f.module.handle(&agent(OWNER), "flow.instantiate", json!({
-        "template":"watch-github","version":9,"expires_in":expires_in,
+        "template":"watch-github","version":10,"expires_in":expires_in,
         "params":{"repo":args["repository"],"kind":kind,"number":args["number"].as_u64().unwrap_or(7),
                   "state":"any_change","note":"Keep me posted."}
     })).unwrap();
@@ -199,7 +199,7 @@ fn a_renewal_after_the_expiry_asks_plexus_again_and_one_before_it_does_not() {
                 &agent(OWNER),
                 "flow.instantiate",
                 json!({
-                    "template":"watch-github","version":9,"expires_in":"60s",
+                    "template":"watch-github","version":10,"expires_in":"60s",
                     "params":{"repo":"outside/repo","kind":"issue","number":7,
                               "state":"any_change","note":"Keep me posted."}
                 }),

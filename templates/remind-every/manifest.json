@@ -1,10 +1,11 @@
 {
   "format": 1,
   "id": "remind-every",
-  "version": 1,
+  "version": 2,
   "title": "Repeated reminder",
-  "purpose": "Wake a Fonso again and again at the times it asked for, with its own note.",
+  "purpose": "Wakes a Fonso again and again at set times with its own note. That can be every four hours or each morning, for example. It goes on until it is stopped or reaches an end date.",
   "explanation": "Wakes this Fonso with its own note at the times it asked for. If Automations was stopped, it catches up once when Automations is back. It reads nothing and changes nothing on any board or repository. It keeps going until stopped or until its end date, if set.",
+  "changes": "A clearer description. How it runs doesn't change.",
   "display": {
     "icon": "bell",
     "name": ["Remind {agent} again and again: {note}", "Remind {agent} again and again"]

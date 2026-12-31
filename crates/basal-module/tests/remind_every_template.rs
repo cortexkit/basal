@@ -68,10 +68,10 @@ fn setup(options: Options) -> (Fixture, MockHost) {
         )
         .unwrap();
     assert_eq!(package["package"], "remind-every");
-    assert_eq!(package["version"], 1);
+    assert_eq!(package["version"], 2);
     f.module
         .rt
-        .approve_package_fixture("remind-every", 1)
+        .approve_package_fixture("remind-every", 2)
         .unwrap();
     (f, mock)
 }
@@ -224,7 +224,7 @@ fn repeated_reminders_with_different_notes_run_and_list_side_by_side() {
     assert_eq!(
         list(json!({"action":"list","flow_ids":["remind-every"]})),
         format!(
-            "Repeated reminder (remind-every): Wake a Fonso again and again at the times it asked for, with its own note. \
+            "Repeated reminder (remind-every): Wakes a Fonso again and again at set times with its own note. \
              Params: {SETTINGS}. expires_in: omit it for no end, or give a duration."
         )
     );

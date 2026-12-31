@@ -94,12 +94,12 @@ const BOARD_TIDY_V10: (&str, u32, &str, &str) = (
 );
 
 #[test]
-fn board_tidy_v13_update_needs_no_new_access() {
+fn board_tidy_v14_update_needs_no_new_access() {
     check_board_tidy_update(
         BOARD_TIDY_V10,
         (
-            "9.0.3",
-            13,
+            "9.0.5",
+            14,
             include_str!("../../../templates/board-tidy/manifest.json"),
             include_str!("../../../templates/board-tidy/flow.js"),
         ),
@@ -485,7 +485,7 @@ fn ongoing_catalog_updates() -> (Fixture, Vec<Value>) {
         (
             "github-ci-watch",
             5,
-            6,
+            7,
             previous!("github-ci-watch.json"),
             current!("github-ci-watch", "manifest.json"),
             current!("github-ci-watch", "flow.js"),
@@ -494,7 +494,7 @@ fn ongoing_catalog_updates() -> (Fixture, Vec<Value>) {
         (
             "github-repo-events",
             8,
-            9,
+            10,
             previous!("github-repo-events.json"),
             current!("github-repo-events", "manifest.json"),
             previous!("github-repo-events.js"),
@@ -503,7 +503,7 @@ fn ongoing_catalog_updates() -> (Fixture, Vec<Value>) {
         (
             "review-findings",
             5,
-            6,
+            7,
             previous!("review-findings.json"),
             current!("review-findings", "manifest.json"),
             current!("review-findings", "flow.js"),
@@ -656,7 +656,7 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
     for (package, version, setting, manifest, script, words, title) in [
         (
             "@cortexkit/flow-watch-file",
-            7,
+            8,
             "path",
             include_str!("../../../templates/watch-file/manifest.json"),
             include_str!("../../../templates/watch-file/flow.js"),
@@ -665,7 +665,7 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
         ),
         (
             "@cortexkit/flow-watch-git",
-            8,
+            9,
             "repo",
             include_str!("../../../templates/watch-git/manifest.json"),
             include_str!("../../../templates/watch-git/flow.js"),

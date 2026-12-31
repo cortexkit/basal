@@ -400,7 +400,7 @@ fn catalog_flow_view_keeper_current_package() {
         reply["flows"][0]["flow"],
         json!({
             "title":"Magic Context memory keeper list",
-            "purpose":"Wakes a Fonso when its project's daily memory review is ready.",
+            "purpose":"Wakes a Fonso when the daily check of its project's memory is ready to be read. It runs by itself.",
             "explanation":"Suggested changes, changes the Fonso can undo, and memories that still need a decision. A new copy replaces any undelivered list for the same project and day.",
             "runs":"When the daily list of memory suggestions is ready",
             "can_read":["Magic Context: Read an event body."],

@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/review-findings/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/review-findings/flow.js");
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const OWNER: &str = "agent_47120287c700722b";
 const REPO: &str = "example/project";
 const COMMENT: &str = "github_pr_review_comment_created";

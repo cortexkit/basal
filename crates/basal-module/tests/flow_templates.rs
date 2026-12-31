@@ -144,7 +144,7 @@ impl TemplateHost {
             let (expected, reply) = self.github_watches.lock().unwrap().pop_front().unwrap();
             let args: Value = serde_json::from_str(request.args.as_str()).unwrap();
             assert_eq!(args, expected);
-            assert_eq!(request.flow_version, Some(9));
+            assert_eq!(request.flow_version, Some(10));
             return Some(reply);
         }
         if request.kind
@@ -349,11 +349,11 @@ impl Test {
     fn create(&self, template: &str, params: Value) -> Value {
         let version = match template {
             "watch-github" => 5,
-            "remind-at" => 8,
-            "remind-every" => 1,
-            "watch-file" => 7,
-            "watch-git" => 8,
-            "github-ci-watch" => 6,
+            "remind-at" => 9,
+            "remind-every" => 2,
+            "watch-file" => 8,
+            "watch-git" => 9,
+            "github-ci-watch" => 7,
             _ => 2,
         };
         self.f
@@ -752,11 +752,11 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         assert_eq!(m["id"], name);
         let expected_version = match name {
             "watch-github" => 5,
-            "remind-at" => 8,
-            "remind-every" => 1,
-            "github-ci-watch" => 6,
-            "watch-git" => 8,
-            _ => 7,
+            "remind-at" => 9,
+            "remind-every" => 2,
+            "github-ci-watch" => 7,
+            "watch-git" => 9,
+            _ => 8,
         };
         assert_eq!(m["version"], expected_version);
         if name == "watch-github" {
@@ -1602,7 +1602,7 @@ fn assert_reminder_param_refusal(
     use subc_protocol::{BindIdentity, Principal};
 
     let t = Test::new();
-    let mut params = json!({"template":"remind-at","version":8,"params":values,"expires_in":"1d"});
+    let mut params = json!({"template":"remind-at","version":9,"params":values,"expires_in":"1d"});
     let error =
         t.f.module
             .handle(&agent(OWNER), "flow.instantiate", params.clone())
@@ -1665,7 +1665,7 @@ fn reminder_past_invalid_or_over_ceiling_timestamp_is_refused_at_creation() {
             .to_string(),
     ] {
         let error = t.f.module.handle(&agent(OWNER), "flow.instantiate", json!({
-            "template":"remind-at","version":8,"params":{"at":at,"note":"Never delivered"},"expires_in":"365d",
+            "template":"remind-at","version":9,"params":{"at":at,"note":"Never delivered"},"expires_in":"365d",
         })).unwrap_err();
         assert_eq!(error.code, "param_out_of_bounds");
         assert_eq!(error.detail.unwrap()["param"], "at");
@@ -1762,13 +1762,13 @@ fn published_file_and_git_templates_refuse_values_outside_every_project() {
     for (template, version, values, param) in [
         (
             "watch-file",
-            7,
+            8,
             file_params(&outside.join("future"), "exists", ""),
             "path",
         ),
         (
             "watch-git",
-            8,
+            9,
             git_params(&outside, "ref_exists", "", ""),
             "repo",
         ),
