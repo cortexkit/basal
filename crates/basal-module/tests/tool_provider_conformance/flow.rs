@@ -155,7 +155,7 @@ fn flow_catalog_has_exact_capability_tag() {
         flow["description"]
             .as_str()
             .unwrap()
-            .ends_with("\nevents: discover declared events, optionally filtered by module.")
+            .ends_with("\nevents: discover declared events (optional module).")
     );
     let manifest = serde_json::to_value(basal_module::manifest::manifest()).unwrap();
     assert!(
@@ -496,17 +496,13 @@ async fn install_reads_exact_head_bytes_on_stamped_scope_and_deduplicates() {
     assert_eq!(result["code_hash"], expected);
     let text = reply["content"][0]["text"].as_str().unwrap();
     for field in ["card_id", "code_hash"] {
-        assert!(text.contains(result[field].as_str().unwrap()));
+        assert!(!text.contains(result[field].as_str().unwrap()));
     }
-    assert_eq!(
-        text,
-        format!(
-            "Install requested for head-flow v1. The approval card is waiting in Alfonso ({}).\n\
-         Code hash (full): {expected}.\n\
-         Dry run, nothing was called or sent: it starts on events, so there was no run to try. The action dry_run with a sample trigger tries one.",
-            result["card_id"].as_str().unwrap()
-        )
+    assert!(
+        text.starts_with("head-flow v1 waits for the person's approval."),
+        "{text}"
     );
+    assert_eq!(text.lines().count(), 1, "{text}");
     assert_eq!(result["warnings"], json!([]));
     assert_eq!(result["dry_run"]["runs"], json!([]));
     assert_eq!(result["dry_run"]["window"]["kind"], "events");
@@ -535,7 +531,7 @@ async fn install_reads_exact_head_bytes_on_stamped_scope_and_deduplicates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn install_summarizes_captured_replays_but_keeps_the_full_structured_report() {
+async fn install_omits_expected_capture_stops_but_keeps_the_full_structured_report() {
     let root = common::scratch("flow-capture-text");
     let subject = Subject::default();
     let live = subject.spawn(&root).await.unwrap();
@@ -553,17 +549,12 @@ async fn install_summarizes_captured_replays_but_keeps_the_full_structured_repor
     let route = content_route(&subject, &live, &stamp()).await;
     let reply = call(&route, install()).await;
     let result = &reply["structuredContent"];
-    assert_eq!(
-        reply["content"][0]["text"],
-        format!(
-            "Install requested for head-flow v1. The approval card is waiting in Alfonso ({}).\n\
-         Code hash (full): {}.\n\
-         Dry run, nothing was called or sent: 10 of the 288 runs due in the last 24 h were tried, because one dry run tries only a few.\n\
-         10 runs: stopped at mock echo, because a dry run doesn't make that call. What comes after it is untested.",
-            result["card_id"].as_str().unwrap(),
-            result["code_hash"].as_str().unwrap()
-        )
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("head-flow v1 waits for the person's approval."),
+        "{text}"
     );
+    assert_eq!(text.lines().count(), 1, "{text}");
     let runs = result["dry_run"]["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 10);
     for run in runs {
@@ -906,14 +897,10 @@ async fn flow_events_lists_cached_declarations_and_filters_by_exact_module() {
     assert_eq!(
         reply["content"][0]["text"],
         concat!(
-            "alpha:\n",
-            "  changed v2 — A review changed. (filter headers: repo, action)\n",
-            "    Body schema (required): \"id\": integer; \"action\": string [\"opened\",\"closed\"]; \"meta\": object | null\n",
-            "  changed v1 (filter headers: repo)\n",
-            "zeta:\n",
-            "  completed v1 (filter headers: none)\n\n",
-            "In your manifest, add an entry to trigger.events[] with module, name, and version; ",
-            "use optional match to filter on the listed headers."
+            "alpha:changed v2 — A review changed. (filter: repo, action) ",
+            "(required body: \"id\": integer; \"action\": string [\"opened\",\"closed\"]; \"meta\": object | null)\n",
+            "alpha:changed v1 (filter: repo)\n",
+            "zeta:completed v1"
         )
     );
     // A discovery request with a call key must not replay a saved reply.
@@ -980,12 +967,7 @@ async fn all_flow_actions_reuse_ops_and_return_tool_result_v1() {
     )
     .await;
     assert_eq!(dry["structuredContent"]["flow_id"], "head-flow");
-    assert_eq!(
-        dry["content"][0]["text"],
-        "Preview for head-flow v1.\n\
-         Dry run, nothing was called or sent: 1 run with the sample trigger was tried.\n\
-         1 run: succeeded; 0 calls."
-    );
+    assert_eq!(dry["content"][0]["text"], "Tried 1 run. No errors.");
     assert_eq!(
         dry["structuredContent"]["summary"]["runs"][0]["result"],
         json!({"exact":"from head"})
@@ -999,13 +981,13 @@ async fn all_flow_actions_reuse_ops_and_return_tool_result_v1() {
         disabled["structuredContent"],
         json!({"flow_id":"head-flow","state":"disabled","changed":true})
     );
-    assert_eq!(disabled["content"][0]["text"], "head-flow: disabled.");
+    assert_eq!(disabled["content"][0]["text"], "head-flow is off.");
     let enabled = call(&route, json!({"action":"enable","flow_id":"head-flow"})).await;
     assert_eq!(
         enabled["structuredContent"],
         json!({"flow_id":"head-flow","state":"enabled","changed":true})
     );
-    assert_eq!(enabled["content"][0]["text"], "head-flow: enabled.");
+    assert_eq!(enabled["content"][0]["text"], "head-flow is on.");
     let list = call(&route, json!({"action":"list","flow_ids":["head-flow"]})).await;
     let agent_ops = management(&subject, &live, &stamp()).await;
     assert_eq!(
@@ -1017,10 +999,7 @@ async fn all_flow_actions_reuse_ops_and_return_tool_result_v1() {
         .await["result"]
     );
     let text = list["content"][0]["text"].as_str().unwrap();
-    assert_eq!(
-        text,
-        "head-flow: enabled; approved version 1; last run none"
-    );
+    assert_eq!(text, "head-flow v1: on");
     let mut template = common::events_manifest("watch");
     template["sinks"][0]["agent"] = json!("$self");
     template["params"] = json!({"note":{"type":"string","max_bytes":100}});
@@ -1059,10 +1038,7 @@ async fn all_flow_actions_reuse_ops_and_return_tool_result_v1() {
         .unwrap();
     let ended = call(&route, json!({"action":"end","flow_id":id})).await;
     assert_eq!(ended["structuredContent"]["flow_id"], id);
-    assert_eq!(
-        ended["content"][0]["text"],
-        format!("Instance {id}: ended.")
-    );
+    assert_eq!(ended["content"][0]["text"], format!("{id} ended."));
     assert!(
         live.core
             .consent
@@ -1119,13 +1095,22 @@ async fn flow_list_hides_ended_remind_at_instances() {
             common::T0 + 86_400_000
         );
         let text = reply["content"][0]["text"].as_str().unwrap();
-        assert_eq!(text.contains("longer than requested"), adjusted, "{text}");
+        let zone = basal_core::schedule::spec::system_zone();
+        let next = jiff::Timestamp::from_millisecond(common::T0 + 3_600_000)
+            .unwrap()
+            .to_zoned(zone);
+        assert!(
+            text.contains(&format!(" at {}.", next.strftime("%H:%M"))),
+            "{text}"
+        );
+        assert!(text.contains(" Next run: "), "{text}");
+        assert_eq!(text.contains("time to catch up"), adjusted, "{text}");
     }
     let ended_id = ended["structuredContent"]["flow_id"].as_str().unwrap();
     let pending_id = pending["structuredContent"]["flow_id"].as_str().unwrap();
     let before = call(&route, json!({"action":"list"})).await;
     // Every unfiltered list ends with the templates and what they take.
-    let templates = "\nTemplates you can instantiate, with their params:\n\
+    let templates = "\nTemplates:\n\
                      - remind-at: at (";
     let flows = |list: &Value| {
         let text = list["content"][0]["text"].as_str().unwrap();
@@ -1150,8 +1135,8 @@ async fn flow_list_hides_ended_remind_at_instances() {
     assert_eq!(
         flows(&list),
         format!(
-            "head-flow: enabled; approved version 1; last run none\n\
-             {pending_id}: enabled; approved version 1; Remind at 2026-05-01 01:00Z with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
+            "head-flow v1: on\n\
+             {pending_id} v1: on; Remind at 2026-05-01 01:00Z with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}\n\
              1 ended template instances not shown."
         )
     );
@@ -1185,7 +1170,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
     );
     let by_id = by_id["content"][0]["text"].as_str().unwrap();
     assert!(
-        by_id.starts_with(&format!("{ended_id}: over (ended);")),
+        by_id.starts_with(&format!("{ended_id} v1: ended (ended);")),
         "{by_id}"
     );
 
@@ -1200,7 +1185,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
     assert_eq!(
         flows(&list),
         format!(
-            "{pending_id}: disabled; approved version 1; Remind at 2026-05-01 01:00Z with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}; last run none\n\
+            "{pending_id} v1: off (you stopped it); Remind at 2026-05-01 01:00Z with params {{\"at\":\"{at}\",\"note\":\"pending reminder\"}}\n\
              1 ended template instances not shown."
         )
     );

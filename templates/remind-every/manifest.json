@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "id": "remind-every",
+  "version": 1,
+  "title": "Repeated reminder",
+  "purpose": "Wake a Fonso again and again at the times it asked for, with its own note.",
+  "explanation": "Wakes this Fonso with its own note at the times it asked for. If Automations was stopped, it catches up once when Automations is back. It reads nothing and changes nothing on any board or repository. It keeps going until stopped or until its end date, if set.",
+  "display": {
+    "icon": "bell",
+    "name": ["Remind {agent} again and again: {note}", "Remind {agent} again and again"]
+  },
+  "trigger": { "schedule": { "cron": "$params.at", "tz": "$params.zone", "missed": "once" } },
+  "audience": { "kind": "agent", "id": "$self" },
+  "sinks": [{ "agent": "$audience", "digest_max": "wake" }],
+  "params": {
+    "note": { "type": "string", "max_bytes": 4096, "title": "Note" },
+    "at": { "type": "cron", "max_per_day": 24, "title": "Times and days" },
+    "zone": { "type": "tz", "title": "Time zone", "default": "local" }
+  },
+  "template": { "max_per_agent": 20, "max_lifetime": "until_stopped" }
+}

@@ -497,8 +497,8 @@ impl Codemode {
         context: &crate::tool::Context,
         request: &ToolCallRequest,
     ) -> Result<Value, ErrorBody> {
-        let arguments = withdraw::parse_withdraw_request(request)?;
-        let reason = withdrawal_reason(&request.arguments);
+        let arguments = parse_withdraw_request(request)?;
+        let reason = arguments.reason.as_deref();
         let caller = crate::tool::principal(&context.principal)?;
         let scope = context.identity();
         let resolution = withdraw::resolve_carrier(&caller, scope.as_ref(), &arguments)
@@ -780,22 +780,19 @@ fn runner(
     }
 }
 
-/// Reads the optional reason directly because this version of the tool-provider
-/// library does not expose it on the decoded arguments.
-fn withdrawal_reason(arguments: &Value) -> Option<&str> {
-    let reason = arguments.get("reason")?.as_str()?;
-    (reason.len() <= 64
-        && reason
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_lowercase)
-        && reason.split('_').all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        }))
-    .then_some(reason)
+// Non-string reasons were historically ignored rather than refusing withdrawal.
+fn parse_withdraw_request(
+    request: &ToolCallRequest,
+) -> Result<withdraw::WithdrawArguments, ErrorBody> {
+    let mut request = request.clone();
+    if request
+        .arguments
+        .get("reason")
+        .is_some_and(|reason| !reason.is_null() && !reason.is_string())
+    {
+        request.arguments.as_object_mut().unwrap().remove("reason");
+    }
+    withdraw::parse_withdraw_request(&request)
 }
 
 fn pruned_withdrawal() -> Value {
@@ -1574,31 +1571,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn withdrawal_reason_accepts_only_short_snake_case_words() {
-        for reason in ["open_reason_v2".into(), "a".repeat(64)] {
-            let arguments = json!({"reason":reason});
-            assert_eq!(withdrawal_reason(&arguments), Some(reason.as_str()));
-        }
-        for reason in [
-            json!(""),
-            json!("_first"),
-            json!("last_"),
-            json!("two__words"),
-            json!("two-words"),
-            json!("Person_Stopped"),
-            json!("é"),
-            json!("1reason"),
-            json!("a".repeat(65)),
-            json!(17),
-            json!({"person_stopped":true}),
-        ] {
+    fn withdrawal_reason_follows_contract_without_refusing_non_strings() {
+        for reason in ["", "Person-Stopped", "é", "future_reason"] {
+            let request =
+                ToolCallRequest::new("tool.withdraw", json!({"call_key":"call","reason":reason}));
             assert_eq!(
-                withdrawal_reason(&json!({"reason":reason})),
-                None,
-                "{reason}"
+                parse_withdraw_request(&request).unwrap().reason.as_deref(),
+                Some(reason)
             );
         }
-        assert_eq!(withdrawal_reason(&json!({"call_key":"call"})), None);
+        for reason in [json!(17), json!({"person_stopped":true}), json!(null)] {
+            let request =
+                ToolCallRequest::new("tool.withdraw", json!({"call_key":"call","reason":reason}));
+            assert_eq!(parse_withdraw_request(&request).unwrap().reason, None);
+        }
     }
 
     #[test]

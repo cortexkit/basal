@@ -222,7 +222,7 @@ reports boolean `state_reset` without changing stored values.
 
 ### Agent fields
 
-Agent fields also accept the literal `$self` in [package manifests](packages.md). Registration permits only `$self`; activation resolves it to the instance's stable owner id. Ordinary `flow.install` refuses `$self` with `self_requires_package`.
+Agent fields accept the literal `$self` in [package manifests](packages.md) and, since 0.1.5, in ordinary flows that have an owning Fonso. It resolves to the recorded owner's stable agent id; it does not change the stored or approved manifest bytes. Package registration still permits only `$self`. An ordinary install without an owning Fonso cannot use `$self`.
 
 Every agent named by `sinks[].agent`, `status[]`, `board_read[]`, `board[].agent`, `claims[].agent` and `facts.targets[]` must be known to the catalog. Fields may use a display name or a stable `agent_id`; the catalog resolves both to that id. For an agent-owned flow, every resolved id must equal its author's stable id: the flow acts only for its owner. Install and dry run refuse a foreign target with `foreign_agent_target`, naming the field and agent, before recording an install or raising a consent card. The author's id comes from the daemon-stamped caller scope for an agent install, not the manifest. An operator installing in an agent's name uses that agent's stable id as the author and follows the same rule. Global flows authored as `operator` and local-caller installs authored as `local:unverified` may still name any known agent.
 
@@ -270,7 +270,7 @@ id returned by core's `agent.list` registry. A name is refused with
 contains `{"written":"CLOUD","stable":"agent_0123456789abcdef"}`. Basal never
 rewrites the manifest bytes, since approval binds to exactly what the author wrote.
 Stored versions with a name still decode and list, but dry runs refuse the name.
-Package and template manifests continue to use `$self` instead of a named agent.
+Agent-owned flows may use `$self` instead of a named agent; package and template manifests always do.
 An unreadable registry fails closed with the retryable
 `agent_registry_unavailable`, never `UnknownAgent`. Workspace ids must exactly
 match a workspace returned by Entorhinal's management query `enumerate` with
@@ -300,7 +300,7 @@ until core supports checking facts membership. Mixing named facts targets return
 Without any audience the placeholder returns `audience_placeholder_without_audience`.
 `board_read` is a plain array of strings, for example `["$audience"]`, not
 objects with an `agent` field. Without an audience it may name static agents,
-or `$self` in packages, under the same owner restrictions as sinks and status.
+or `$self` in a flow with an owning agent, under the same owner restrictions as sinks and status.
 Duplicates and empty references are refused. Core also requires a separate live,
 revocable `board_read` grant for each entry; audience membership alone is not
 authority to read a board. A declaration grants only
@@ -394,9 +394,9 @@ values compare case-insensitively for ASCII letters; all other values compare
 exactly. Every key must be present with a **non-empty** matching value. An
 absent or empty `match` imposes no filters. Templates may bind whole-string
 `$params.<name>` values of type `string` or `enum` (see [templates](templates.md)).
-Packages and templates may also use `$self` as a whole value, for example
-`"match": {"agent": "$self"}`. It resolves to the instance owner's agent ID
-before matching. Ordinary flows cannot use this placeholder.
+Flows with an owning Fonso may also use `$self` as a whole value, for example
+`"match": {"agent": "$self"}`. It resolves to the owner's stable agent id
+before matching.
 
 Filters run before admission, receipts, rate accounting and backlog insertion.
 A filtered notice is acknowledged without any of that work and increments the
@@ -570,11 +570,11 @@ refuse it because they have no per-instance notice approval.
 
 `"board": [{"agent": "SYNAPSE", "title": "Build work"}]` authorizes the flow to
 maintain its own lane on each named board through `sink.board`; it does not
-grant `board.read`. `agent` is a concrete name (or `$self` in packages and
-templates only, as for digest sinks) without an audience,
+grant `board.read`. `agent` is a concrete name (or `$self` when the flow has an
+owning Fonso, as for digest sinks) without an audience,
 and must be exactly `$audience` with an audience. `$audience` without an
-audience is invalid. Agent-authored flows are self-only, as for digest sinks;
-templates and packages may use `$self`. Duplicate agents are refused. Every
+audience is invalid. Agent-authored flows are self-only, as for digest sinks.
+Duplicate agents are refused. Every
 entry needs a nonblank title of at most 56 characters, with no control
 characters; a missing or blank title is `missing board lane title`. The title
 is part of the hashed, approved manifest. Core creates one lane per flow per

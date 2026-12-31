@@ -458,10 +458,10 @@ await sink.board.retire('SYNAPSE');
 
 Grant boards in the hashed manifest with
 `"board": [{"agent": "SYNAPSE", "title": "Build work"}]`. Without an audience,
-`agent` is a concrete agent name. Core also accepts `$self`, but basal admits
-it only in templates and packages, as for every sink; it resolves to the
-instance owner's stable id. An ordinary agent-authored flow may name only its
-own agent, and that name keeps [meaning the owner](manifest.md#agent-fields) after a rename. With an audience, the grant must use
+`agent` is a concrete agent name or `$self` when the flow has an owning Fonso.
+An ordinary agent-authored flow may name only its own agent, and that name
+keeps [meaning the owner](manifest.md#agent-fields) after a rename. In the
+script, pass `self.agent_id` to write to the owner. With an audience, the grant must use
 `$audience`, and each call supplies a concrete recipient; core checks current
 audience membership. Duplicate agents, missing or blank titles, titles over 56
 characters, and control characters in titles are refused at install and dry run.
@@ -525,14 +525,14 @@ the approved audience at delivery time. A refusal such as
 `sink_target_not_in_audience` reaches the script unchanged, so it can catch the
 rejection. Membership is not cached at install or decided by the script.
 
-`self` holds `{agent_id}` only in a template or package instance. In every other
-flow it is null, so a script that reads `self.agent_id` ends with a `TypeError`,
-and only in a run that has something to send. Name the recipient's agent id
-there. The `flow` tool's install reply points out such a script.
+`self` holds `{agent_id}` in a template or package instance and, since 0.1.5,
+in new runs and previews of an ordinary flow that has an owning Fonso. In a
+flow without an owning Fonso, `self` is null. Use the recipient's concrete id
+there: reading `self.agent_id` when `self` is null raises a `TypeError`.
 
 A placeholder is never a recipient. When a digest, digest withdrawal, status,
 board or facts call names `$audience`, or any other `$`-prefixed name that basal
-did not resolve (`$self` outside a template or package instance), basal refuses
+did not resolve (for example `$self` without an owning Fonso), basal refuses
 it before sending with `sink_target_placeholder` and the message `"<name>" is a
 manifest placeholder; pass the recipient's agent id`, where `<name>` is the name
 the script passed (for example `$audience`); for an agent audience the message

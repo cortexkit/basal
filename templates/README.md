@@ -8,9 +8,9 @@ resolve waits naming their flow as `met` when the condition is satisfied, or
 `failed` when a terminal condition makes success impossible. Resolution is
 awaited after the digest and before end, so a stuck resolution cannot lose the
 notification. `github-ci-watch` and `github-repo-events` are standing watches,
-described below. There are no model calls or script-side
-network fetches. Template versions have their own approval card; instances do
-not go through ordinary flow-install approval.
+described below. `remind-every` is a standing reminder. There are no model
+calls or script-side network fetches. Template versions have their own approval
+card; instances do not go through ordinary flow-install approval.
 
 Once `remind-at` has moved to the catalog, `flow.instantiate` accepts both
 `remind-at` and `cortexkit--flow-remind-at`. An instance started with the old
@@ -28,7 +28,8 @@ global board-owner lookup: peers hear about overdue waits only through
 ## Optional end dates
 
 New copies of `daily-check-in` (version 5), `github-repo-events` (9),
-`github-ci-watch` (6) and `review-findings` (6) can run until stopped.
+`github-ci-watch` (6), `review-findings` (6) and `remind-every` (1) can run
+until stopped.
 Omit `expires_in` for that behavior or specify a duration to set an end date.
 This needs Automations 0.1.3 and an Agent Coordination version that supports
 copies without end dates. Existing copies keep their dates.
@@ -197,6 +198,22 @@ computer was off for all of that time, there was no run, and only the event
 
 Example values:
 `{"note":"Check the release rollout","at":"2027-01-01T09:00:00Z"}`.
+
+## `remind-every`
+
+Wakes only the Fonso that created it with the note at each scheduled time.
+It catches up once after downtime and replaces its previous undelivered
+notification. It does not read anything, change a board or repository, or resolve a
+board wait. Each Fonso can have up to 20 live reminders, with an optional end
+date for each.
+
+| Parameter | Meaning |
+| --- | --- |
+| `note` | The message, at most **4096 UTF-8 bytes**, without control characters. |
+| `at` | A five-field cron expression that selects a single minute and at most 24 runs a day. |
+| `zone` | `local` (the default) or an IANA time zone such as `America/New_York`. |
+
+Example values for every four hours: `{"note":"Check the release rollout","at":"0 */4 * * *"}`.
 
 ## `github-ci-watch`
 

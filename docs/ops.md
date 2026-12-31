@@ -487,7 +487,7 @@ that the operator removed before. Policy approval commits
 with the version at intake and includes
 `approval: {kind: "policy", rule}`. Neither path reads an approval from prefrontal.
 
-A manifest carrying `params` or `template` is refused with `params_require_package`, naming the field. Those fields belong to [templates](templates.md), registered as packages, rather than ordinary installs. A manifest containing `$self` in any agent field is refused with `self_requires_package`: `$self` is available only in [package manifests](packages.md).
+A manifest carrying `params` or `template` is refused with `params_require_package`, naming the field. Those fields belong to [templates](templates.md), registered as packages, rather than ordinary installs. Since 0.1.5, ordinary flows installed for a Fonso may use `$self` in the same manifest fields as [packages](packages.md). New runs and dry runs get `self.agent_id` from the recorded owner. Flows without an owning Fonso get `self: null` and cannot use `$self`.
 
 An agent-owned flow may name only its author in static `sinks[].agent`, `status[]`, `board_read[]`, `claims[].agent` and `facts.targets[]`, even if the operator installs it in that agent's name. Manifest agents resolve through the catalog from display names or stable ids; each must resolve to the author's stable `agent_id`. A foreign target is refused with code `foreign_agent_target` and a message naming the field, target agent and author; no version or card is recorded or raised. Operator-authored flows and local installs may name any known agent. Audience-based sinks use `$audience` instead of static recipients and may request broader reach regardless of author. Ids ending in `_` and exactly 16 lowercase hex characters are refused with `flow_id_reserved` before basal records a version or asks core to raise its install card, because that namespace is reserved for package instances.
 
@@ -1404,7 +1404,7 @@ nonempty `board_read` string array in the manifest, for example
 `"board_read": ["$audience"]` with `"audience": {"kind":"global"}`. Basal
 refuses either declaration without the other, naming `board_read`. With an
 audience every board-read reference must be exactly `$audience`; without one,
-use known static agents (or `$self` in packages), following the same self-only
+use known static agents (or `$self` with an owning Fonso), following the same self-only
 rules as sinks and status. Core checks each entry's separate live, revocable
 grant as well as audience membership. See [the manifest](manifest.md).
 Call it with `ops.call('prefrontal', 'board.read', args)`. Core carrier ops are
@@ -1423,7 +1423,7 @@ audience; the carrier route is not a grant bypass.
 An approved global audience becomes `{"all":true}`. Other audiences become
 `{"agents":[...]}`, a nonempty, sorted list of unique stable IDs: the approved
 agent, the workspace's live agents from Entorhinal, or (with no explicit
-audience) the approved `board_read` targets. `$self` resolves to the instance's
+audience) the approved `board_read` targets. `$self` resolves to the flow's
 owner. An empty or unreadable workspace audience is refused without sending,
 with retryable `sink_audience_unavailable`.
 

@@ -688,9 +688,13 @@ impl CallPreparation<'_> {
     }
 
     fn digest_instance_title(&self, manifest: &Manifest, args: &Value) -> Option<String> {
-        // Admission freezes the instance owner and bindings. A broadcast (or
+        // A non-template run has no bound settings to display. Admission
+        // freezes the instance owner and bindings. A broadcast (or
         // a digest for another agent) must not disclose those bindings.
         let owner = self.live.self_input["agent_id"].as_str()?;
+        if !self.live.params_input.is_object() {
+            return None;
+        }
         let private_audience = match &manifest.audience {
             None => true,
             Some(Audience::Agent { id }) => id == owner,

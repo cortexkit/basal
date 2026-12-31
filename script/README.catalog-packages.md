@@ -35,9 +35,9 @@ Take only the packages that you want to release from the output. `watch-file` an
 `watch-git` need an Automations that declares `cap-basal-projects/v1`; older
 computers skip them. A manifest with `template.max_lifetime` set to
 `"until_stopped"` adds `cap/basal.ongoing@1` to its package requirements. This
-applies to `github-repo-events`, `github-ci-watch`, `review-findings`, and
-`daily-check-in` in the table below. Computers that don't advertise
-`cap-basal-ongoing/v1` skip those package versions.
+applies to `github-repo-events`, `github-ci-watch`, `review-findings`,
+`daily-check-in`, and `remind-every` in the table below. Computers that don't
+advertise `cap-basal-ongoing/v1` skip those package versions.
 
 `packages/flow-docs-proposals` 3 is released as 1.0.2. That folder isn't built by
 this script; its `ck.json` follows the published one.
@@ -54,6 +54,7 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 | Basal id | Flow version | Catalog version | Basal code hash |
 | --- | ---: | ---: | --- |
 | `cortexkit--flow-remind-at` | 8 | 6.0.2 | `61f74b7ae283e4db92563b276480698c808ac4fbbeccc33e29fe518ecdc5f69e` |
+| `cortexkit--flow-remind-every` | 1 | 1.0.0 | `2c1a0e6b342fb756e8db8a81ed0da0b990f03f7549377ee3504e05ce9535efea` |
 | `cortexkit--flow-watch-file` | 7 | 5.1.0 | `37d17da2e7ac3b48724ef22e8abd6e68895a8ad19e8b93b712ce88a213f12eb8` |
 | `cortexkit--flow-watch-git` | 8 | 5.2.0 | `e48b5c5af26dae5f67ca1d96352b7692ee1d3541b70f03fe6a0d45d34eb9aaa9` |
 | `cortexkit--flow-watch-github` | 9 | 7.0.2 | `f3862cdee3242e082fe2200a30670e11861ebf440ff29ec83bcfe354ea26fe9b` |
