@@ -1279,7 +1279,9 @@ fn entries(
                 flow_causes::row(&mut value, Fact::NeedsReconcile);
             }
         }
-        if let Some(reminder) = r.get::<_, Option<bool>>("undo_skip")? {
+        if removed && disabled_reason.as_deref() == Some("restore_missed") {
+            value["over_reason"] = json!(flow_causes::RESTORE_MISSED);
+        } else if let Some(reminder) = r.get::<_, Option<bool>>("undo_skip")? {
             let (sentence, fact) = flow_causes::undo_skip(reminder);
             value["over_reason"] = json!(sentence);
             flow_causes::row(&mut value, fact);

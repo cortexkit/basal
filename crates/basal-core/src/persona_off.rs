@@ -67,8 +67,15 @@ pub(crate) fn keeps_stopped(tx: &Transaction, flow_id: &str, now: i64) -> Result
     }
     tx.execute(
         "UPDATE flows SET disabled_by=?2,disabled_reason=?3,disabled_at=?4
-         WHERE flow_id=?1 AND state='disabled' AND disabled_by IS NOT ?2",
-        params![flow_id, DISABLED_BY, DISABLED_REASON, now],
+         WHERE flow_id=?1 AND state='disabled' AND disabled_by IS NOT ?2
+           AND disabled_by IS NOT ?5",
+        params![
+            flow_id,
+            DISABLED_BY,
+            DISABLED_REASON,
+            now,
+            crate::restore_at_rest::RESTORE_HOLD
+        ],
     )?;
     Ok(true)
 }

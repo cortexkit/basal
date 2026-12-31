@@ -8,6 +8,34 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 mod tests;
 
+/// A reminder due before this store was released may already have been sent.
+/// After that boundary, the ordinary rules for pauses and moves apply.
+pub(crate) fn end_reminder_before_floor(
+    tx: &Transaction<'_>,
+    flow: &str,
+    floor: i64,
+    now: i64,
+) -> Result<bool> {
+    let Some(schedule) = table::load(tx, flow)? else {
+        return Ok(false);
+    };
+    if !matches!(schedule.compiled()?.when, crate::schedule::When::At { at } if at.as_millisecond() <= floor)
+    {
+        return Ok(false);
+    }
+    let ended = tx.execute(
+        "UPDATE flows SET removed=1,removed_at=?2,state='disabled',
+                disabled_by=?3,disabled_reason='restore_missed',disabled_at=?2
+         WHERE flow_id=?1 AND removed=0
+           AND EXISTS (SELECT 1 FROM template_instances WHERE flow_id=?1)",
+        params![flow, now, RESTORE_HOLD],
+    )? != 0;
+    if ended {
+        table::disable_at_ms(tx, flow, now)?;
+    }
+    Ok(ended)
+}
+
 /// `selected` is empty for Keep all off, otherwise it comes from the review
 /// recomputed in this transaction. Never use ordinary Resume here: it can clear
 /// a lost permission and make an overdue reminder ring immediately.
@@ -20,8 +48,8 @@ pub(super) fn apply(
     let now = crate::clock::write_time()
         .ok_or_else(|| CoreError::Store("restoring schedules requires a store write".into()))?;
     let summary = &binding.summary;
-    let cutoff = binding.watermark.effective_cutoff(summary).max(now);
-    let when = table::from_ms(cutoff, "restore schedule cutoff")?;
+    let cutoff = binding.watermark.review_cutoff(summary, now).max(now);
+    let when = table::from_ms(cutoff, "restore schedule start")?;
     // enable() leaves a running schedule untouched, including any old due time.
     // Preparation stops every schedule and discards all planned fires.
     if tx.query_row(
@@ -37,7 +65,9 @@ pub(super) fn apply(
     let missed: BTreeSet<_> = summary
         .reminders
         .iter()
-        .filter(|r| r.outcome != ReminderOutcome::Upcoming || r.due_ms <= cutoff)
+        .filter(|r| {
+            super::watermark::reminder_outcome(r, summary, cutoff) != ReminderOutcome::Upcoming
+        })
         .map(|r| (r.flow_id.as_str(), r.due_ms))
         .collect();
     let has_missed = |id: &str| {
@@ -74,22 +104,26 @@ pub(super) fn apply(
         if !expired && !has_missed(id) {
             continue;
         }
-        if !expired {
-            let Some(schedule) = table::load(tx, id)? else {
-                continue;
-            };
-            let crate::schedule::When::At { at } = schedule.compiled()?.when else {
-                continue;
-            };
-            if !missed.contains(&(id.as_str(), at.as_millisecond())) {
-                continue;
+        let missed_current = if has_missed(id) {
+            match table::load(tx, id).and_then(|row| row.map(|s| s.compiled()).transpose()) {
+                Ok(Some(spec)) => matches!(spec.when, crate::schedule::When::At { at }
+                    if missed.contains(&(id.as_str(), at.as_millisecond()))),
+                Ok(None) | Err(CoreError::Corrupt(_) | CoreError::Invalid(_)) => false,
+                Err(error) => return Err(error),
             }
+        } else {
+            false
+        };
+        if !expired && !missed_current {
+            continue;
         }
         tx.execute(
-            "UPDATE flows SET removed=1,removed_at=?3 WHERE flow_id=?1 AND removed=0
+            "UPDATE flows SET removed=1,removed_at=?3,
+                    disabled_reason=CASE WHEN ?5 THEN 'restore_missed' ELSE disabled_reason END
+             WHERE flow_id=?1 AND removed=0
              AND state='disabled' AND disabled_by=?4
              AND EXISTS (SELECT 1 FROM template_instances WHERE flow_id=?1 AND incarnation=?2)",
-            params![id, end.incarnation, now, RESTORE_HOLD],
+            params![id, end.incarnation, now, RESTORE_HOLD, missed_current],
         )?;
     }
     for id in selected {
@@ -106,6 +140,7 @@ pub(super) fn apply(
             return Err(CoreError::Corrupt("restore pause no longer matches".into()));
         }
         table::enable(tx, id, when)?;
+        crate::templates::note_missing_creation_after_restore(tx, id)?;
     }
     Ok(())
 }

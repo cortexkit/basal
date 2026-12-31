@@ -97,8 +97,9 @@ pub fn columns() -> String {
     let residence_held =
         crate::agent_move::held("f.flow_id", &crate::agent_move::residence::hold_sql("hold"));
     let catalog_ready = crate::standing::not_waiting_catalog("f.flow_id");
+    let version_unapproved = crate::packages::FLOW_VERSION_UNAPPROVED;
     format!(
-        "f.state='enabled',f.approved_version IS NOT NULL,f.removed,f.removed_by,
+        "f.state='enabled',f.approved_version IS NOT NULL AND NOT {version_unapproved},f.removed,f.removed_by,
          COALESCE(f.agent_retirement,CASE WHEN f.disabled_reason='agent_retired' THEN '{{}}' END),
          f.disabled_by,f.package IS NOT NULL,
          (SELECT i.expires_at FROM template_instances i WHERE i.flow_id=f.flow_id),

@@ -205,7 +205,7 @@ fn pause(rt: &Runtime) -> (Option<String>, Option<String>, Option<i64>) {
 }
 
 #[test]
-fn pinned_approval_lifts_each_pause_and_counts_from_the_later_boundary() {
+fn pinned_approval_lifts_each_pause_and_starts_at_the_current_clock() {
     for (paused_by, now) in [
         ("operator:person", 90_000),
         ("agent:agent-a", 2_000),
@@ -218,7 +218,6 @@ fn pinned_approval_lifts_each_pause_and_counts_from_the_later_boundary() {
                 .write(|tx| crate::restore_at_rest::home_wait::clear_in_tx(tx, "agent-a"))
                 .unwrap();
         }
-        let prior_floor = floor(&rt, FLOW);
         let unrelated = floor(&rt, "unrelated");
         rt.config().clock.set(now);
         let attempt = reserve(&rt);
@@ -229,7 +228,7 @@ fn pinned_approval_lifts_each_pause_and_counts_from_the_later_boundary() {
         assert!(rt.flow(FLOW).unwrap().unwrap().enabled);
         assert_eq!(rt.flow(FLOW).unwrap().unwrap().approved_version, Some(PIN));
         assert_eq!(pause(&rt), (None, None, None));
-        let boundary = prior_floor.max(now);
+        let boundary = now;
         assert_eq!(floor(&rt, FLOW), boundary);
         assert_eq!(floor(&rt, "unrelated"), unrelated);
         let scheduler = rt.scheduler().unwrap();

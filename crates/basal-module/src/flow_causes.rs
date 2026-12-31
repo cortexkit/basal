@@ -121,6 +121,8 @@ pub(crate) fn residence_hold(
     Ok(None)
 }
 
+pub(crate) const RESTORE_MISSED: &str = "This reminder came due before the restored automations could start. It may already have been sent, so it was not sent again.";
+
 pub(crate) fn undo_skip(reminder: bool) -> (&'static str, Fact) {
     if reminder {
         (

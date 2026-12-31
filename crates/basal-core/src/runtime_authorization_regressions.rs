@@ -44,6 +44,13 @@ impl TestRuntime {
         Self::with_host_factory(|_| host)
     }
     pub fn with_host_factory(build: impl FnOnce(Arc<Store>) -> Arc<dyn basal_host::Host>) -> Self {
+        Self::with_config(Config::default(), build)
+    }
+
+    pub fn with_config(
+        config: Config,
+        build: impl FnOnce(Arc<Store>) -> Arc<dyn basal_host::Host>,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "basal-regression-{}-{}",
@@ -61,7 +68,7 @@ impl TestRuntime {
             catalog.clone(),
             Arc::new(NoHooks),
             None,
-            Config::default(),
+            config,
         )
         .expect("runtime startup");
         Self {

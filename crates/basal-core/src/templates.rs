@@ -1523,6 +1523,35 @@ fn creation_admitted(conn: &rusqlite::Connection, flow: &str) -> crate::Result<b
     )?)
 }
 
+/// A review can start the original setup if it never ran. Do not start a
+/// second setup for a lifetime already initialized by the backed-up store.
+pub(crate) fn note_missing_creation_after_restore(
+    tx: &rusqlite::Transaction<'_>,
+    flow: &str,
+) -> crate::Result<()> {
+    use rusqlite::OptionalExtension;
+    let Some(incarnation) = tx
+        .query_row(
+            "SELECT incarnation FROM template_instances WHERE flow_id=?1",
+            [flow],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let has_creation = crate::standing::approval_for_restore_review(tx, flow)?
+        .and_then(|(_, approved)| Manifest::parse_stored(&approved.manifest).ok())
+        .is_some_and(|manifest| manifest.trigger.on_create == Some(true));
+    if has_creation && !creation_admitted(tx, flow)? {
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![missing_creation_key(flow), incarnation.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 fn creation_failed(flow: &str, error: &crate::CoreError) {
     tracing::warn!(flow_id = %flow, %error, "an automation is switched on, but its first run can't be started");
 }

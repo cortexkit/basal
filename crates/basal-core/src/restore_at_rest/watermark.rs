@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, fmt};
 use rusqlite::{Connection, OptionalExtension, Transaction, types::ValueRef};
 use serde::{Deserialize, Serialize};
 
-use super::{ReminderOutcome, Summary, binding};
+use super::{Reminder, ReminderOutcome, Summary, binding};
 use crate::{CoreError, Result, templates};
 
 pub(super) mod advance;
@@ -15,6 +15,23 @@ mod tests;
 
 const KEY: &str = "restore.review_watermark";
 const VERSION: u32 = 1;
+
+/// A pending occurrence may have been called missed solely because the
+/// placement clock was ahead. A run that had started is never retried here.
+pub(super) fn reminder_outcome(
+    reminder: &Reminder,
+    summary: &Summary,
+    cutoff: i64,
+) -> ReminderOutcome {
+    match reminder.outcome {
+        ReminderOutcome::StartedUnknown => ReminderOutcome::StartedUnknown,
+        _ if reminder.due_ms <= cutoff => ReminderOutcome::NotStarted,
+        ReminderOutcome::NotStarted if cutoff >= summary.restored_at_ms => {
+            ReminderOutcome::NotStarted
+        }
+        _ => ReminderOutcome::Upcoming,
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -121,25 +138,53 @@ impl Watermark {
     }
 
     pub(super) fn latest_crossing(&self, summary: &Summary, observed_at_ms: i64) -> Option<i64> {
-        self.uncrossed_boundaries(summary)
+        self.uncrossed_boundaries(summary, self.review_cutoff(summary, observed_at_ms))
             .filter(|&boundary| boundary <= observed_at_ms)
             .max()
     }
 
-    pub(super) fn next_boundary(&self, summary: &Summary) -> Option<i64> {
-        self.uncrossed_boundaries(summary).min()
+    pub(super) fn review_cutoff(&self, summary: &Summary, now: i64) -> i64 {
+        if summary.restored_at_ms > now {
+            // The placement clock was ahead. A boundary witnessed by the
+            // review still counts, but the wrong placement time does not.
+            self.cutoff.unwrap_or(i64::MIN)
+        } else {
+            self.effective_cutoff(summary)
+        }
     }
 
-    fn uncrossed_boundaries(&self, summary: &Summary) -> impl Iterator<Item = i64> {
-        let cutoff = self.effective_cutoff(summary);
-        self.boundaries(summary).filter(move |&ms| ms > cutoff)
+    pub(super) fn next_review_boundary(&self, summary: &Summary, cutoff: i64) -> Option<i64> {
+        self.uncrossed_boundaries(summary, cutoff).min()
+    }
+
+    #[cfg(test)]
+    pub(super) fn next_boundary(&self, summary: &Summary) -> Option<i64> {
+        self.next_review_boundary(summary, self.effective_cutoff(summary))
+    }
+
+    fn uncrossed_boundaries(&self, summary: &Summary, cutoff: i64) -> impl Iterator<Item = i64> {
+        summary
+            .reminders
+            .iter()
+            .filter(move |r| reminder_outcome(r, summary, cutoff) == ReminderOutcome::Upcoming)
+            .map(|r| r.due_ms)
+            .chain(
+                self.end_facts
+                    .iter()
+                    .filter_map(|fact| fact.end_ms)
+                    .filter(move |&end| end > cutoff),
+            )
     }
 
     fn boundaries(&self, summary: &Summary) -> impl Iterator<Item = i64> {
         summary
             .reminders
             .iter()
-            .filter(|reminder| reminder.outcome == ReminderOutcome::Upcoming)
+            .filter(|reminder| match reminder.outcome {
+                ReminderOutcome::Upcoming => true,
+                ReminderOutcome::NotStarted => reminder.due_ms <= summary.restored_at_ms,
+                ReminderOutcome::StartedUnknown => false,
+            })
             .map(|reminder| reminder.due_ms)
             .chain(self.end_facts.iter().filter_map(|fact| fact.end_ms))
     }

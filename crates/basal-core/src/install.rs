@@ -197,6 +197,7 @@ pub enum InstallError {
     CatalogCheckPending,
     CatalogPinNotInstalled,
     RestoredApprovalRequired(RestoredCustomOrigin),
+    PackageApprovalRequired,
     RestoredVersionRemoved,
     /// An agent tried to enable a flow whose current disable it did not
     /// make itself (the operator's, or the runtime's auto-disable).
@@ -368,6 +369,10 @@ impl std::fmt::Display for InstallError {
             Self::Revoked { flow_id, version } => write!(
                 f,
                 "{flow_id} v{version} was revoked and can't be approved again; install a new version"
+            )?,
+            Self::PackageApprovalRequired => write!(
+                f,
+                "This version of the package has not been approved on this computer. Approve the package version here before resuming the automation."
             )?,
             Self::RestoredApprovalRequired(origin) => {
                 return f.write_str(match origin {
@@ -3067,7 +3072,7 @@ fn enable_for(
         return Err(refusal.install(flow_id));
     }
     match actor {
-        Actor::Operator(_) => {}
+        Actor::Operator(_) => refuse_unapproved_package(tx, flow_id)?,
         Actor::Runtime | Actor::Core => {
             return Err(InstallError::NotYourDisable {
                 flow_id: flow_id.to_owned(),
@@ -3081,6 +3086,7 @@ fn enable_for(
                     agent: agent.clone(),
                 });
             }
+            refuse_unapproved_package(tx, flow_id)?;
             refuse_restored_enable(tx, flow_id)?;
             if record.enabled {
                 return Ok(false);
@@ -3122,6 +3128,13 @@ fn enable_for(
         return Err(CoreError::RestoreHomePending.into());
     }
     let operator_resume = explicit_request && matches!(actor, Actor::Operator(_));
+    if let Some(floor) = crate::restore_at_rest::event_floor::correct_flow(tx, flow_id, now_ms)?
+        && !facts.removed
+        && !record.enabled
+        && crate::restore_at_rest::end_reminder_before_floor(tx, flow_id, floor, now_ms)?
+    {
+        return Err(InstallError::FlowRemoved(flow_id.into()));
+    }
     let result = enable_disabled(tx, flow_id, now_ms, operator_resume)?;
     let changed = result == EnableChange::Enabled;
     if changed {
@@ -3182,6 +3195,25 @@ fn enable_disabled(
         crate::replacement_stop::clear(tx, flow_id)?;
     }
     Ok(resume_disabled(tx, flow_id, now_ms)?)
+}
+
+fn package_version_unapproved(conn: &Connection, flow_id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM flows f WHERE f.flow_id=?1 AND {})",
+            crate::packages::FLOW_VERSION_UNAPPROVED,
+        ))?
+        .query_row([flow_id], |r| r.get(0))?)
+}
+
+fn refuse_unapproved_package(
+    conn: &Connection,
+    flow_id: &str,
+) -> std::result::Result<(), InstallError> {
+    if package_version_unapproved(conn, flow_id)? {
+        return Err(InstallError::PackageApprovalRequired);
+    }
+    Ok(())
 }
 
 fn refuse_restored_enable(
@@ -3249,6 +3281,7 @@ pub(crate) fn restore_enable_flag(
 ) -> Result<EnableChange> {
     // Permission recovery can call this without passing through explicit enable.
     if crate::restore_at_rest::customs::pin(tx, flow_id)?.is_some()
+        || package_version_unapproved(tx, flow_id)?
         || crate::standing::serving_current(tx, flow_id)?.is_some_and(|row| row.denied)
     {
         return Ok(EnableChange::Unchanged);

@@ -637,6 +637,76 @@ fn package_gate_approves_package_versions_independently() {
 }
 
 #[test]
+fn restored_package_ensure_files_one_local_card_for_an_existing_version() {
+    let f = setup("restored-package-card");
+    let params = register_params(&manifest(1));
+    let register = || {
+        f.module
+            .handle(&Caller::Core, "package.register", params.clone())
+            .unwrap()
+    };
+    let original = register();
+    let card = original["card_id"].as_str().unwrap();
+    assert!(
+        f.consent
+            .decide(card, basal_host::CardDecision::Approve, "operator")
+    );
+    assert_eq!(register()["outcome"], "approved");
+    let copy = ensure(&f, 1, 1);
+    let flow = copy["flow_id"].as_str().unwrap();
+    f.module
+        .rt
+        .disable_flow(flow, &Actor::Agent(OWNER.into()), "paused")
+        .unwrap();
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            // Model the rows the restore release leaves behind; release itself is
+            // covered by the core replacement fixture.
+            tx.execute_batch(
+                "UPDATE package_approvals SET state='pending',install_id='replacement-install',
+             approval_ref=NULL,approval_kind=NULL,approval_rule='restore_pending';
+             UPDATE package_cards SET provider=NULL;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    for _ in 0..2 {
+        let err = f
+            .module
+            .handle(
+                &Caller::Core,
+                "flow.instance.ensure",
+                json!({
+                    "package":"dark-wake", "version":1, "agent_id":OWNER, "generation":1,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "version_pending");
+        assert_eq!(f.consent.raise_count(card), 2);
+    }
+    let local = register();
+    assert_eq!(local["outcome"], "card_raised");
+    assert_eq!(local["new"], false);
+    assert_eq!(local["install_id"], "replacement-install");
+    assert_eq!(f.consent.raise_count(card), 2);
+    assert!(!f.module.rt.flow(flow).unwrap().unwrap().enabled);
+    assert!(
+        f.consent
+            .decide(card, basal_host::CardDecision::Approve, "operator")
+    );
+    assert_eq!(register()["outcome"], "approved");
+    assert!(
+        f.module
+            .rt
+            .enable_flow_as(flow, &Actor::Agent(OWNER.into()))
+            .unwrap()
+    );
+}
+
+#[test]
 fn package_gate_refiles_with_stable_identity_but_only_after_live_validation() {
     let f = setup("package-gate-refile");
     let mut m = manifest(1);

@@ -9,9 +9,9 @@ use crate::{
 };
 
 #[test]
-fn expiry_only_saves_the_cutoff_and_release_uses_the_later_of_cutoff_and_clock() {
+fn expiry_stays_recorded_but_the_event_floor_cannot_be_ahead_of_the_clock() {
     const HIGHER_FLOOR: i64 = 80_000;
-    for (now, expected_floor) in [(40_000, TIMER_DUE), (60_000, 60_000)] {
+    for now in [40_000, 60_000] {
         let mut f = seeded("finish-clock-cutoff", true);
         f.store()
             .write(|tx| {
@@ -116,14 +116,10 @@ fn expiry_only_saves_the_cutoff_and_release_uses_the_later_of_cutoff_and_clock()
                     },)?,
                     "disabled"
                 );
-                for (flow, floor) in [
-                    ("timer", expected_floor),
-                    ("lower-floor", expected_floor),
-                    ("higher-floor", HIGHER_FLOOR),
-                ] {
+                for flow in ["timer", "lower-floor", "higher-floor"] {
                     assert_eq!(
                         binding::meta(conn, &restore::key(flow))?,
-                        Some(floor.to_string()),
+                        Some(now.to_string()),
                         "{flow} at {now}"
                     );
                 }
@@ -131,4 +127,44 @@ fn expiry_only_saves_the_cutoff_and_release_uses_the_later_of_cutoff_and_clock()
             })
             .unwrap();
     }
+}
+
+#[test]
+fn correcting_the_placement_clock_restores_an_upcoming_one_shot() {
+    let mut f = seeded("finish-corrected-placement", true);
+    let inputs = crate::restore_at_rest::Inputs {
+        restored_at_ms: TIMER_DUE + 90_000,
+        ..INPUTS
+    };
+    let summary = prepare(f.store(), inputs).unwrap();
+    assert_eq!(summary.counts.reminders_not_started, 1);
+    let store = serving(&mut f);
+    let (review, findings) = current_review(&store);
+    assert_eq!(review.status()["restore"]["missed"], 0);
+    assert!(review.would_resume().contains("timer"));
+    assert!(matches!(
+        finish(
+            &store,
+            inputs.run_id,
+            FinishDecision::Reviewed {
+                choice: ReleaseChoice::SwitchBackOn,
+                review_id: review.review_id(),
+                findings: &findings,
+            }
+        )
+        .unwrap(),
+        FinishOutcome::Recorded { .. }
+    ));
+    store
+        .read(|conn| {
+            let timer = table::load(conn, "timer")?.unwrap();
+            assert_eq!(timer.state, ScheduleState::Active);
+            assert_eq!(timer.next_due.unwrap().as_millisecond(), TIMER_DUE);
+            assert_eq!(
+                binding::meta(conn, &restore::key("timer"))?,
+                Some(INPUTS.read_at_ms.to_string())
+            );
+            Ok(())
+        })
+        .unwrap();
 }

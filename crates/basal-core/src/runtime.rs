@@ -454,6 +454,7 @@ impl Runtime {
         crate::run_cutover::Migration::new(store.clone(), &directory, hooks.clone()).run()?;
         store.write(|tx| {
             Self::ensure_startup_indexes(tx)?;
+            crate::restore_at_rest::event_floor::correct_all(tx, config.clock.now_ms())?;
             // Earlier builds kept the input of settled flow model calls. The
             // limit keeps a start short; later starts clear what is left.
             tx.execute(

@@ -169,10 +169,9 @@ impl Validated<'_> {
                 )
             })
             .collect();
-        let cutoff = binding.watermark.effective_cutoff(&binding.summary);
         let mut review = Review::new_with_veto(
             &binding.summary,
-            cutoff,
+            self.candidates.cutoff,
             &evidence,
             self.candidates.replacement_veto,
         )?;

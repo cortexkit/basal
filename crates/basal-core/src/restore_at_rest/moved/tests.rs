@@ -332,6 +332,75 @@ fn copied_template_waits_do_not_recheck_or_extend() {
 }
 
 #[test]
+fn a_new_approval_of_a_copied_move_starts_after_now_without_catch_up() {
+    use crate::restore_at_rest::{FinishDecision, FinishOutcome, Inputs, finish, prepare};
+
+    let old = 1_000;
+    let fixture = TestRuntime::with_config(
+        crate::Config {
+            clock: crate::Clock::manual(old),
+            ..crate::Config::default()
+        },
+        |_| std::sync::Arc::new(basal_host::mock::MockHost::new()),
+    );
+    let rt = &fixture.rt;
+    let due = old + 3_600_000;
+    let now = due + 60_000;
+    let flow = "copied-timer";
+    staged_script(rt, flow, CUT, old);
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
+             VALUES(?1,1,'{\"interval\":\"1h\"}','disabled',?2,?3,?2)",
+                params![flow, old, due],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let inputs = Inputs {
+        run_id: "moved-timer",
+        this_computer: true,
+        restored_at_ms: now,
+        read_at_ms: now,
+    };
+    rt.config().clock.set(now);
+    assert!(
+        prepare(rt.store(), inputs)
+            .unwrap()
+            .held_flow_ids
+            .is_empty()
+    );
+    let fixture = fixture.reopen_serving();
+    assert_eq!(
+        finish(fixture.rt.store(), inputs.run_id, FinishDecision::NoReview).unwrap(),
+        FinishOutcome::Recorded { receipt: None }
+    );
+    let fixture = fixture.reopen_serving();
+    let rt = &fixture.rt;
+    let hash = crate::ids::code_hash(SCRIPT, &manifest(flow, 1).to_string());
+    rt.store()
+        .write(|tx| {
+            crate::restore_at_rest::home_wait::clear_in_tx(tx, AGENT)?;
+            Ok(())
+        })
+        .unwrap();
+    rt.approve(flow, 1, &hash, "local-card").unwrap();
+    let scheduler = rt.scheduler().unwrap();
+    assert_eq!(
+        scheduler
+            .schedule(flow)
+            .unwrap()
+            .unwrap()
+            .next_due
+            .unwrap()
+            .as_millisecond(),
+        due + 3_600_000
+    );
+    assert!(scheduler.tick().unwrap().admitted.is_empty());
+}
+
+#[test]
 fn automatic_ensure_keeps_copied_flows_paused_until_resume() {
     let fixture = TestRuntime::new();
     let rt = &fixture.rt;

@@ -1224,7 +1224,11 @@ fn the_writer_rechecks_both_the_wait_value_and_the_durable_release() {
                 programs::ProgramExclusions::save_held(tx, &second, Some(id))?;
                 programs::ProgramExclusions::load(tx)?
                     .unwrap()
-                    .save_release(tx, id, programs::ReleaseResult::NoReviewNeeded {})
+                    .save_release(
+                        tx,
+                        id,
+                        programs::ReleaseResult::NoReviewNeeded { pending: vec![] },
+                    )
             })
             .unwrap();
         Ok(json!({"agents":[claim("owner", 1)]}))

@@ -24,7 +24,7 @@ use super::{
     programs::{ProgramExclusions, ReleaseResult},
     queues, rearm, retire_requests,
     review::{self, CatalogEpoch, Finding, Recompute},
-    validate_serving,
+    stopped, validate_serving,
 };
 
 mod local_catalog;
@@ -91,7 +91,7 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         let (result, review) = match decision {
             FinishDecision::NoReview if empty => {
                 veto_for_run(tx, &summary.run_id)?;
-                (ReleaseResult::NoReviewNeeded {}, None)
+                (ReleaseResult::no_review(summary)?, None)
             }
             FinishDecision::Reviewed {
                 review_id,
@@ -132,7 +132,7 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
 
         let now = clock::write_time()
             .ok_or_else(|| CoreError::Store("finishing a restore requires a store write".into()))?;
-        let cutoff = binding.watermark.effective_cutoff(summary).max(now);
+        stopped::hold_automatic_pauses(tx, now)?;
         retire_requests::retire(tx, &binding)?;
         moved::retire(tx)?;
         customs::finish(tx, summary.replacement_checks_pending, review.as_ref())?;
@@ -154,7 +154,7 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         local_catalog::assign(tx, &marker, &confirmed)?;
         marker.save_released(tx)?;
         queues::retire(tx, &binding)?;
-        event_floor::record(tx, cutoff)?;
+        event_floor::record(tx, now)?;
         local_catalog::check_selected(tx, &selected, catalog_pins)?;
         rearm::apply(tx, &binding, &selected, review.as_ref())?;
         if consume_replacement_veto(tx, &summary.run_id, now)? && !selected.is_empty() {

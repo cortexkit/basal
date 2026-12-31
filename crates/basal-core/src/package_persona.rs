@@ -254,10 +254,13 @@ pub(super) fn prepare(
     persona: &Persona,
     new_policies: Option<&ToolPolicies>,
 ) -> Result<Option<Prepared>, PackageError> {
-    let current = rt
-        .store()
-        .read(|conn| existing(conn, &manifest.id, manifest.version, &persona.id))?;
-    if current.is_some_and(|row| row.state != "pending" || row.bound) {
+    let (current, restored) = rt.store().read(|conn| {
+        Ok((
+            existing(conn, &manifest.id, manifest.version, &persona.id)?,
+            super::restoring_approval(conn, &manifest.id, manifest.version)?,
+        ))
+    })?;
+    if current.is_some_and(|row| row.state != "pending" || (row.bound && !restored)) {
         return Ok(None);
     }
     if manifest.params.is_some() || manifest.template.is_some() {
@@ -343,6 +346,7 @@ pub(super) fn transition(
     PersonaIntake { persona, mode }: PersonaIntake<'_>,
     prepared: Option<Prepared>,
 ) -> Result<Transition, PackageError> {
+    let restored = super::restoring_approval(tx, &manifest.id, manifest.version)?;
     if let Some(row) = existing(tx, &manifest.id, manifest.version, &persona.id)? {
         if matches!(row.state.as_str(), "declined" | "revoked") {
             return Ok(Transition::Omit);
@@ -351,7 +355,7 @@ pub(super) fn transition(
         // the same persona (a new digest, as when its text is edited) ensures
         // the already-bound version without changing its approval. The flow's
         // bytes are what was approved, and they have not changed.
-        if row.bound {
+        if row.bound && !restored {
             return Ok(Transition::Existing(row.status));
         }
         if row.state == "approved" {
@@ -398,10 +402,11 @@ pub(super) fn transition(
     if reason.is_none() {
         let reached: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM package_cards WHERE package=?1 AND version=?2
-             AND NOT (state IN ('pending','withdrawn','refused') AND {UNSENT_CARD}))"
+                "SELECT EXISTS(SELECT 1 FROM package_cards c JOIN package_approvals a USING(package,version)
+             WHERE c.package=?1 AND c.version=?2 AND (NOT ?3 OR c.install_id IS a.install_id)
+             AND NOT (c.state IN ('pending','withdrawn','refused') AND {UNSENT_CARD}))"
             ),
-            params![manifest.id, manifest.version],
+            params![manifest.id, manifest.version, restored],
             |r| r.get(0),
         )?;
         if reached {
@@ -472,7 +477,10 @@ impl Transition {
         let grew = (!status.grew.is_empty()).then(|| serde_json::json!(status.grew).to_string());
         tx.execute(
             "INSERT INTO package_personas(package,version,persona_id,digest,source,op_kinds,reason,grew,title)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(package,version,persona_id) DO UPDATE SET
+                digest=excluded.digest,source=excluded.source,op_kinds=excluded.op_kinds,
+                reason=excluded.reason,grew=excluded.grew,title=excluded.title",
             params![manifest.id, manifest.version, persona.id, persona.digest,
                 serde_json::json!(persona.source).to_string(), kinds, stored_reason, grew, persona.title],
         )?;

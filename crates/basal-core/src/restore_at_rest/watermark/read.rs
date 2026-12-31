@@ -56,7 +56,8 @@ pub(in crate::restore_at_rest) fn read(store: &Store, tx: &Transaction<'_>) -> R
     };
     let watermark = &binding.watermark;
     let summary = &binding.summary;
-    if let Some(boundary_ms) = watermark.latest_crossing(summary, store.configured_now_ms()) {
+    let now = store.configured_now_ms();
+    if let Some(boundary_ms) = watermark.latest_crossing(summary, now) {
         let Watermark {
             run_id,
             summary_digest,
@@ -70,9 +71,10 @@ pub(in crate::restore_at_rest) fn read(store: &Store, tx: &Transaction<'_>) -> R
             end_facts,
         }));
     }
+    let effective_cutoff = watermark.review_cutoff(summary, now);
     Ok(Snapshot::Ready {
-        effective_cutoff: watermark.effective_cutoff(summary),
-        next_due_ms: watermark.next_boundary(summary),
+        effective_cutoff,
+        next_due_ms: watermark.next_review_boundary(summary, effective_cutoff),
         binding,
     })
 }

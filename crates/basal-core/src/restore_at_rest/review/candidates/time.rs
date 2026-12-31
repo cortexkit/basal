@@ -10,7 +10,12 @@ use crate::{
     templates,
 };
 
-use crate::restore_at_rest::{ReminderOutcome, binding::Binding, stopped, watermark::EndFact};
+use crate::restore_at_rest::{
+    ReminderOutcome,
+    binding::Binding,
+    stopped,
+    watermark::{EndFact, reminder_outcome},
+};
 
 use super::decode_field;
 
@@ -73,8 +78,7 @@ pub(super) struct ReviewTimes<'a> {
 }
 
 impl<'a> ReviewTimes<'a> {
-    pub(super) fn new(binding: &'a Binding) -> Self {
-        let cutoff = binding.watermark.effective_cutoff(&binding.summary);
+    pub(super) fn new(binding: &'a Binding, cutoff: i64) -> Self {
         Self {
             cutoff,
             ends: binding.watermark.end_facts(),
@@ -82,7 +86,9 @@ impl<'a> ReviewTimes<'a> {
                 .summary
                 .reminders
                 .iter()
-                .filter(|r| r.outcome == ReminderOutcome::Upcoming && r.due_ms > cutoff)
+                .filter(|r| {
+                    reminder_outcome(r, &binding.summary, cutoff) == ReminderOutcome::Upcoming
+                })
                 .map(|r| (r.flow_id.as_str(), r.due_ms))
                 .collect(),
         }

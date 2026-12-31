@@ -118,7 +118,7 @@ impl Review {
         now_ms: i64,
         evidence: &BTreeMap<String, Evidence>,
     ) -> Result<Self> {
-        Self::new_with_veto(summary, now_ms, evidence, false)
+        Self::new_with_veto(summary, now_ms.max(summary.restored_at_ms), evidence, false)
     }
 
     /// Project the held set with the replacement decision from the same snapshot.
@@ -126,7 +126,7 @@ impl Review {
     /// the revision.
     fn new_with_veto(
         summary: &Summary,
-        now_ms: i64,
+        cutoff: i64,
         evidence: &BTreeMap<String, Evidence>,
         replacement_veto: bool,
     ) -> Result<Self> {
@@ -167,7 +167,6 @@ impl Review {
             }
         }
 
-        let cutoff = now_ms.max(summary.restored_at_ms);
         let mut occurrences = BTreeSet::new();
         let mut missed = Vec::new();
         hash.update(&(summary.reminders.len() as u64).to_le_bytes());
@@ -180,12 +179,7 @@ impl Review {
                     "invalid restore review occurrences".into(),
                 ));
             }
-            let outcome = match reminder.outcome {
-                ReminderOutcome::Upcoming if reminder.due_ms <= cutoff => {
-                    ReminderOutcome::NotStarted
-                }
-                saved => saved,
-            };
+            let outcome = super::watermark::reminder_outcome(reminder, summary, cutoff);
             // Each byte refers to the same occurrence position in the hashed summary.
             hash.update(&[match outcome {
                 ReminderOutcome::Upcoming => 0,

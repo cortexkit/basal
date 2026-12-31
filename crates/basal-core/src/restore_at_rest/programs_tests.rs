@@ -80,7 +80,11 @@ pub(crate) fn simulate_release(store: &Store) {
 }
 
 pub(crate) fn simulate_release_in_tx(store: &Store, tx: &Transaction<'_>) -> crate::Result<()> {
-    release_in_tx(tx, store.store_id(), ReleaseResult::NoReviewNeeded {})
+    release_in_tx(
+        tx,
+        store.store_id(),
+        ReleaseResult::NoReviewNeeded { pending: vec![] },
+    )
 }
 
 pub(super) fn simulate_release_with(store: &Store, result: ReleaseResult) {
