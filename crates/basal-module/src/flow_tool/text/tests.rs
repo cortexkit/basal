@@ -232,12 +232,12 @@ fn remaining_actions_have_plain_text_instead_of_json() {
         (
             "instantiate",
             json!({"flow_id":"watch/a","template":"watch","version":2,"new":true,"expires_at":0,"params":{"secret":"not printed"}}),
-            "watch/a is on. Ends today at 00:00.",
+            "watch/a is on. Ends today at 00:00 (UTC).",
         ),
         (
             "instantiate",
             json!({"flow_id":"watch/a","template":"watch","version":2,"new":false,"expires_at":0}),
-            "watch/a is on. Ends today at 00:00.",
+            "watch/a is on. Ends today at 00:00 (UTC).",
         ),
         (
             "end",
@@ -261,7 +261,7 @@ fn setting_the_values_of_a_copy_that_its_persona_brings_is_an_update() {
     let updated = |set: &Value| render("instantiate", set, true, &InstallText::default());
     assert_eq!(
         updated(&set),
-        "Updated check-in-1 (from your persona or an ability). Next run: today at 00:00."
+        "Updated check-in-1 (from your persona or an ability). Next run: today at 00:00 (UTC)."
     );
     set["next_fire_at_ms"] = Value::Null;
     assert_eq!(

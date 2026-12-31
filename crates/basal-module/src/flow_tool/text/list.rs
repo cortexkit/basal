@@ -1,11 +1,12 @@
 //! The text of the `list` action. Every agent pays for its length, so what runs
 //! well is only named, and what an agent can act on has a line of its own.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::{field, items, local_time, plain_reason, short, version};
+use super::{field, items, local_time, plain_reason, short, version, zone_name};
 use crate::ops::FlowListText;
 
 /// After this time, a flow that is off gets no line of its own any more.
@@ -33,6 +34,8 @@ struct Words<'a> {
     text: &'a FlowListText,
     now: i64,
     zone: &'a jiff::tz::TimeZone,
+    /// A time was written, so the text has to name the zone.
+    timed: Cell<bool>,
 }
 
 pub(in crate::flow_tool) fn list(
@@ -41,10 +44,18 @@ pub(in crate::flow_tool) fn list(
     now: i64,
     zone: &jiff::tz::TimeZone,
 ) -> String {
-    let words = Words { text, now, zone };
+    let words = Words {
+        text,
+        now,
+        zone,
+        timed: Cell::new(false),
+    };
     let flows = items(&result["flows"]);
     if text.detailed {
         let mut lines: Vec<_> = flows.iter().map(|flow| words.details(flow)).collect();
+        if words.timed.get() {
+            lines.push(format!("Times are in {}.", zone_name(zone)));
+        }
         lines.extend(text.templates.iter().cloned());
         if lines.is_empty() {
             lines.push("No flows.".into());
@@ -79,7 +90,9 @@ fn names(names: &[String]) -> String {
 
 impl Words<'_> {
     fn time(&self, ms: Option<i64>) -> Option<String> {
-        local_time(ms?, self.now, self.zone)
+        let time = local_time(ms?, self.now, self.zone)?;
+        self.timed.set(true);
+        Some(time)
     }
 
     /// The flow came along with a moved agent and waits since then.
@@ -172,7 +185,11 @@ impl Words<'_> {
             lines.push("No automations.".into());
         }
         if !own.is_empty() {
-            lines.push("Yours:".into());
+            lines.push(if self.timed.get() {
+                format!("Yours (times in {}):", zone_name(self.zone))
+            } else {
+                "Yours:".into()
+            });
             lines.extend(own);
         }
         if !well.is_empty() {

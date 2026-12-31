@@ -157,11 +157,13 @@ fn the_list_of_a_busy_agent_is_short() {
         let fields = title.map_or(json!({}), |title| json!({"title":title}));
         install(&module, ME, id, fields);
     }
-    let shown = text(&module, json!({"action":"list"}));
+    let shown = basal_core::schedule::spec::with_system_zone_for_test(Some("UTC"), || {
+        text(&module, json!({"action":"list"}))
+    });
     assert_eq!(
         shown,
         format!(
-            "Yours:\n\
+            "Yours (times in UTC):\n\
              - {}: today at 21:30, \"Order filters for the coffee machine…\"\n\
              - {}: tomorrow at 09:00, \"Ask Mango whether the shipment has left…\"\n\
              - {}: 2026-05-04 at 07:15, \"Water the plants.\"\n\
@@ -179,7 +181,7 @@ fn the_list_of_a_busy_agent_is_short() {
              - github-repo-events: all news of a repository (repo*)\n\
              - github-ci-watch: failed tests of a repository (branch*, main_branch*, note*, repo*)\n\
              - github-commit-ci: tests of one commit end (commit*, repo*)\n\
-             - review-findings: PR reviews that ask for something (repo*)\n\
+             - review-findings: review feedback on PRs of a repository (repo*)\n\
              Details of one: flow_ids.",
             reminders[0], reminders[1], reminders[2]
         )
@@ -295,7 +297,7 @@ fn templates_that_start_by_themselves_are_not_offered() {
             &module,
             json!({"action":"list","flow_ids":["module-shelf"]})
         ),
-        "From a module (module-shelf): Watch a shelf. \
+        "From a module (module-shelf): Watch a shelf. It says so once. \
          Params: note (text, up to 40 bytes, default low), shelf (text, up to 40 bytes). expires_in: up to 30d."
     );
     call(
@@ -331,7 +333,7 @@ fn the_short_id_of_a_template_works_wherever_its_full_id_does() {
     );
     assert_eq!(full["structuredContent"]["new"], false);
 
-    let described = "Reminder (cortexkit--flow-remind-at): Wakes a Fonso once at a set time with its own note. \
+    let described = "Reminder (cortexkit--flow-remind-at): Wakes a Fonso once at a set time with its own note. Use it to come back to something later. \
                      Params: at (UTC time like 2026-11-26T16:33:30Z, up to 365 days ahead), note (text, up to 4096 bytes). expires_in: up to 365d.";
     for id in ["remind-at", "cortexkit--flow-remind-at"] {
         assert_eq!(

@@ -25,7 +25,7 @@ const OWN: [(&str, &str); 10] = [
     ("github-repo-events", "all news of a repository"),
     ("github-ci-watch", "failed tests of a repository"),
     ("github-commit-ci", "tests of one commit end"),
-    ("review-findings", "PR reviews that ask for something"),
+    ("review-findings", "review feedback on PRs of a repository"),
 ];
 
 fn own_place(package: &str) -> Option<usize> {

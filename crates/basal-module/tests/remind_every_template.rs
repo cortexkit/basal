@@ -224,7 +224,7 @@ fn repeated_reminders_with_different_notes_run_and_list_side_by_side() {
     assert_eq!(
         list(json!({"action":"list","flow_ids":["remind-every"]})),
         format!(
-            "Repeated reminder (remind-every): Wakes a Fonso again and again at set times with its own note. \
+            "Repeated reminder (remind-every): Wakes a Fonso again and again at set times with its own note. That can be every four hours or each morning, for example. It goes on until it is stopped or reaches an end date. \
              Params: {SETTINGS}. expires_in: omit it for no end, or give a duration."
         )
     );
