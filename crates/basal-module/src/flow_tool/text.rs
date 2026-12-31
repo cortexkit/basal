@@ -390,6 +390,7 @@ pub(super) fn summary(
                 let run = &flow["last_run"];
                 let id = field(flow, "flow_id");
                 let state = match flow["install_hold"]["reason"].as_str() {
+                    _ if flow["over"] == "ended" => "ended".into(),
                     _ if flow["over"].is_string() => format!("ended ({})", plain_reason(field(flow, "over"))),
                     Some(reason) => format!("on hold: {}", plain_reason(reason)),
                     _ if list_text.waiting.get(id).is_some_and(|why| flow["disabled"]["reason"] == why.as_str()) => {
