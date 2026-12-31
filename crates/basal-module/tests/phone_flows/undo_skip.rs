@@ -139,7 +139,7 @@ fn assert_skip_history(f: &Fixture, flow: &str, sentence: &str, code: &str, samp
     let text = tool["content"][0]["text"].as_str().unwrap();
     assert!(
         text.lines().any(|line| {
-            line.starts_with(&format!("{flow}: over (ended)")) && line.ends_with(sentence)
+            line.starts_with(&format!("{flow} v1: ended; ")) && line.ends_with(sentence)
         }),
         "{text}"
     );

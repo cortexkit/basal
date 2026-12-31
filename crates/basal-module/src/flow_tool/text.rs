@@ -390,6 +390,7 @@ pub(super) fn summary(
                 let run = &flow["last_run"];
                 let id = field(flow, "flow_id");
                 let state = match flow["install_hold"]["reason"].as_str() {
+                    _ if flow["over_reason"].is_string() || flow["over"] == "ended" => "ended".into(),
                     _ if flow["over"].is_string() => format!("ended ({})", plain_reason(field(flow, "over"))),
                     Some(reason) => format!("on hold: {}", plain_reason(reason)),
                     _ if list_text.waiting.get(id).is_some_and(|why| flow["disabled"]["reason"] == why.as_str()) => {
@@ -432,7 +433,7 @@ pub(super) fn summary(
                 let approved = flow["approved_version"].as_u64().map_or_else(String::new, |v| format!(" v{v}"));
                 let mut line = format!("{id}{approved}: {state}{instance}");
                 if let Some(reason) = flow["over_reason"].as_str() {
-                    line.push_str(&format!(". {}", reason.trim_end_matches('.')));
+                    line.push_str(&format!(". {reason}"));
                 }
                 if let Some(v) = flow["pending_version"].as_u64() && !approved.is_empty() {
                     line.push_str(&format!("; v{v} waits for approval"));
