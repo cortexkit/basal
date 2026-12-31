@@ -8,8 +8,9 @@ use std::{
 use basal_host::catalog_consumer::{map_name, sha256};
 use serde_json::{Value, json};
 
-const BUILT_INS: [&str; 10] = [
+const BUILT_INS: [&str; 11] = [
     "remind-at",
+    "remind-every",
     "watch-file",
     "watch-git",
     "watch-github",

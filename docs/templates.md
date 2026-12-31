@@ -9,7 +9,7 @@ Typical templates:
 - a pull request or issue changes state;
 - a repository gets new issues, pull requests, comments or releases;
 - review findings arrive on a repository's pull requests;
-- a time is reached.
+- a time is reached, once or on a repeating schedule.
 
 A template is a flow package ([packages.md](packages.md)) whose manifest declares parameters. Package rules still apply: the registry preserves each version's exact script and manifest bytes, the operator approves each version once, `$self` names the creating agent, and each instance keeps its own flow state. This document adds parameters, the bounds that check them, the operations agents and core call, and the lifecycle synchronization contract.
 
@@ -266,6 +266,23 @@ or fix the zone while letting each instance choose when to run. A `tz`
 placeholder without either a literal `cron` or a `cron` placeholder is refused
 with `template_placeholder_invalid`. Cron whitespace is collapsed to single
 spaces before values are stored and used to identify the instance.
+
+### Repeated reminders
+
+Use `flow.instantiate` with `cortexkit--flow-remind-every` from the Catalog
+(or `remind-every` if registered locally). For example, pass
+`{"note":"Check the rollout","at":"0 */4 * * *"}` to be woken every four
+hours. `at` is a five-field cron expression that selects a single minute and at
+most 24 runs a day. `zone` defaults to this computer's local time zone; set it
+to an IANA time zone such as `America/New_York` to use that zone instead.
+
+Each run wakes only the Fonso that created the reminder, with its own note
+(at most 4096 UTF-8 bytes). After downtime, the reminder catches up once, not
+once for every missed time. A new reminder replaces the same copy's previous
+undelivered reminder; once it was delivered, the next run sends a new one.
+It reads nothing, changes nothing on any board or repository, and never ends
+a board wait. A Fonso may have up to 20 live copies. Each runs until stopped
+unless `expires_in` sets an end date.
 
 ### Creation runs
 
