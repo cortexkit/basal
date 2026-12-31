@@ -78,7 +78,8 @@ awake. This message doesn't wake you.
   "purpose": "Remind me to post the standup summary at 09:30 on weekdays.",
   "explanation": "I forget the standup summary on busy mornings. This wakes me at 09:30 on weekdays so the team gets it on time.",
   "trigger": { "schedule": { "cron": "30 9 * * 1-5", "tz": "Europe/Madrid", "missed": "once" } },
-  "sinks": [ { "agent": "$self", "digest_max": "wake" } ]
+  "audience": { "kind": "agent", "id": "$self" },
+  "sinks": [ { "agent": "$audience", "digest_max": "wake" } ]
 }
 ```
 
@@ -94,8 +95,8 @@ await sink.digest(self.agent_id, {
 Since 0.1.5, `$self` in your manifest and `self.agent_id` in your script mean
 you, the Fonso that installed it. Template and package copies also have `self`.
 An automation with no owning Fonso has `self: null` and cannot use `$self`.
-This example has no audience, so it needs approval. With an audience, write
-`"agent": "$audience"` in the sink instead.
+The `audience` lets this example start without a card: it says that only you hear
+from it. Next to an audience, a sink names `$audience`, not `$self`.
 
 Then: `flow(action="install", script_path="flow.js", manifest_path="manifest.json")`,
 `flow(action="dry_run", flow_id="weekday-standup", version=1, window="7d")`,
