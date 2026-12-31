@@ -38,6 +38,7 @@ jiff = { version = "0.2.37", default-features = false, features = ["std", "tzdb-
 # The database that jiff bundles, only to read which release it is.
 jiff-tzdb = "0.1.8"
 cortexkit-cli-output = "=0.1.1"
+cortexkit-causes = "=0.1.3"
 # Shared test-binary staging keeps test executables off removable build volumes.
 cortexkit-test-support = "=0.1.21"
 # The fleet's storage mechanics: open with the single-writer lease, WAL and a

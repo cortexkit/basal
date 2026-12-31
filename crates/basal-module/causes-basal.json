@@ -266,5 +266,84 @@
       "about": "Automations could not start the program that runs your automations.",
       "values": []
     }
+  ],
+  "phrases": [
+    {
+      "code": "template_copies_allowed",
+      "as": "sentence",
+      "about": "When deciding whether to allow an automation update, tells the person that Fonsos can now start their own copies of the automation."
+    },
+    {
+      "code": "template_copies_in_all",
+      "as": "sentence",
+      "about": "When deciding whether to allow an automation update, tells the person that more copies can run in total across all Fonsos. After is the new total limit; before is the old total limit.",
+      "values": [
+        {
+          "name": "after",
+          "type": "count"
+        },
+        {
+          "name": "before",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "template_copies_no_total_limit",
+      "as": "sentence",
+      "about": "When deciding whether to allow an automation update, tells the person that there is no longer a total limit on copies across all Fonsos. Before is the old total limit; a limit for each Fonso can still apply.",
+      "values": [
+        {
+          "name": "before",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "template_copies_per_fonso",
+      "as": "sentence",
+      "about": "When deciding whether to allow an automation update, tells the person that each Fonso can have more copies. After is the new limit for one Fonso; before is the old limit for one Fonso.",
+      "values": [
+        {
+          "name": "after",
+          "type": "count"
+        },
+        {
+          "name": "before",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "template_due_date_not_shown",
+      "as": "sentence",
+      "about": "When deciding whether to allow an automation update, tells the person that board items waiting for the automation no longer show its scheduled time as their due date."
+    },
+    {
+      "code": "template_due_date_shown",
+      "as": "sentence",
+      "about": "When deciding whether to allow an automation update, tells the person that board items waiting for the automation now show its scheduled time as their due date."
+    },
+    {
+      "code": "template_no_longer_copied",
+      "as": "sentence",
+      "about": "When deciding whether to allow an automation update, tells the person that it no longer runs as copies that Fonsos start themselves."
+    },
+    {
+      "code": "template_rule_changed",
+      "as": "sentence",
+      "about": "When deciding whether to allow an automation update, tells the person that a rule for the template changed and may allow more than before. The particular change is not shown."
+    },
+    {
+      "code": "template_setting_wider",
+      "as": "sentence",
+      "about": "When deciding whether to allow an automation update, tells the person that a setting allows more than before. Setting is the exact title written by the automation's author; show it as written, without translating it.",
+      "values": [
+        {
+          "name": "setting",
+          "type": "quote"
+        }
+      ]
+    }
   ]
 }
