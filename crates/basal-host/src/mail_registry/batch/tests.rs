@@ -6,6 +6,8 @@ use crate::transport::decode_response;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod apple_recordings;
+
 const BUDGET: Duration = Duration::from_secs(5);
 const FIRST: Request<'_> = from_position(None);
 const DISCARD: Request<'_> = Request::FromPosition {
@@ -282,6 +284,25 @@ fn apple_management_examples() {
     );
 }
 
+fn replay_request(params: &Value) -> Request<'_> {
+    match params.get("settle_previous") {
+        Some(old) => Request::SettlePrevious {
+            revision: old["revision"].as_str().unwrap().parse().unwrap(),
+            position: old["position"].as_str().unwrap(),
+            batch_ref: old["batch_ref"].as_str().unwrap(),
+            disposition: match old["disposition"].as_str().unwrap() {
+                "accepted" => Disposition::Accepted,
+                "discard" => Disposition::Discard,
+                _ => panic!("unknown settlement"),
+            },
+        },
+        None => Request::FromPosition {
+            accepted_position: params["accepted_position"].as_str(),
+            discard_batch_ref: params["discard_batch_ref"].as_str(),
+        },
+    }
+}
+
 // These recordings use synthetic messages and stable substitutes for opaque
 // references. Identical requests can have different replies after a restart.
 fn replay(
@@ -297,22 +318,7 @@ fn replay(
         let revision = params["revision"].as_str().unwrap().parse().unwrap();
         let mut route = assignment(source, revision);
         route.assignment_id = params["assignment_id"].as_str().unwrap().into();
-        let request = match params.get("settle_previous") {
-            Some(old) => Request::SettlePrevious {
-                revision: old["revision"].as_str().unwrap().parse().unwrap(),
-                position: old["position"].as_str().unwrap(),
-                batch_ref: old["batch_ref"].as_str().unwrap(),
-                disposition: match old["disposition"].as_str().unwrap() {
-                    "accepted" => Disposition::Accepted,
-                    "discard" => Disposition::Discard,
-                    _ => panic!("unknown settlement"),
-                },
-            },
-            None => Request::FromPosition {
-                accepted_position: params["accepted_position"].as_str(),
-                discard_batch_ref: params["discard_batch_ref"].as_str(),
-            },
-        };
+        let request = replay_request(&params);
         assert!(run(&peer, &route, &request) == expected(&name), "{name}");
         peer.assert_call(source.module_id(), params);
         assert!(cases.insert(name));
@@ -354,8 +360,8 @@ fn gmail_handler_replies_and_repeated_settlements() {
 }
 
 #[test]
-fn apple_saved_state_and_repeated_settlements() {
-    replay(Source::AppleMail, include_str!("apple.jsonl"), 15, |name| {
+fn legacy_apple_cases_not_in_the_source_recording() {
+    replay(Source::AppleMail, include_str!("apple.jsonl"), 9, |name| {
         let changed = |revision, position: &str, reference: &str| {
             Ok(Outcome::Changed {
                 revision,
@@ -366,15 +372,9 @@ fn apple_saved_state_and_repeated_settlements() {
         match name {
             "edited-twice" | "wrong-old-reference" => changed(7, "opaque-2", "opaque-1"),
             "delivered" | "delivered-repeat" => Ok(nothing(None, false)),
-            "withdrawn-or-closed" | "withdrawn-or-closed-repeat" | "known" => {
-                Ok(batch("opaque-4", "opaque-3", 1, 1_798_587_140_000))
-            }
             "unrecognized" => Err(Error::SettlementRefused),
             "other" => changed(8, "opaque-6", "opaque-5"),
             "lost" | "expired-proof" => Ok(Outcome::PositionReset),
-            "same-revision-change" => changed(9, "opaque-8", "opaque-7"),
-            "same-revision-discard" => Ok(batch("opaque-10", "opaque-9", 1, 1_798_587_140_000)),
-            "same-revision-delivered" => Ok(nothing(Some("opaque-10"), false)),
             "source-unavailable" => Ok(Outcome::Wait),
             _ => panic!("unexpected case: {name}"),
         }
