@@ -298,6 +298,7 @@ dependencies = [
  "basal-proto",
  "blake3",
  "cortexkit-bus-naming",
+ "cortexkit-causes",
  "cortexkit-llm-tools",
  "cortexkit-role-llm-runner",
  "cortexkit-role-step-transform-provider",

@@ -2,6 +2,7 @@
 //! Catalog's review in the Alfonso app shows for the same comparison. Keep the
 //! two alike: a person can meet both for one update.
 
+use cortexkit_causes::{Phrase, Text, Value as PhraseValue};
 use serde_json::Value;
 
 use super::structure::clean;
@@ -19,18 +20,45 @@ pub(super) fn sentence(kind: &str, item: &str, catalog: &[Value]) -> String {
     clean(&words, false)
 }
 
-pub(super) fn template_sentence(changes: &[TemplateChange]) -> Option<String> {
-    let lines: Vec<_> = changes.iter().map(template_change).collect();
-    lines.first()?;
+const MAX_TEMPLATE_WORDS: usize = 32;
+const TEMPLATE_RULE_CHANGED: &str = "template_rule_changed";
+
+pub(super) fn template_sentences(
+    changes: &[TemplateChange],
+    include_words: bool,
+) -> Option<(String, Vec<Phrase>)> {
+    changes.first()?;
+    let overflow = changes.len() > MAX_TEMPLATE_WORDS;
+    let phrase_limit = MAX_TEMPLATE_WORDS - usize::from(overflow);
+    let mut phrases = Vec::new();
+    let lines: Vec<_> = changes
+        .iter()
+        .enumerate()
+        .map(|(index, change)| {
+            let (line, phrase) = template_change(change, include_words && index < phrase_limit);
+            if let Some(phrase) = phrase {
+                phrases.push(checked_phrase(phrase).unwrap_or_else(rule_changed_phrase));
+            }
+            line
+        })
+        .collect();
+    // The phrase list has its own limit, independent of the English text budget.
+    if include_words && overflow {
+        phrases.push(rule_changed_phrase());
+    }
+    Some((fit_template_sentences(&lines), phrases))
+}
+
+fn fit_template_sentences(lines: &[String]) -> String {
     let text = lines.join(" ");
     if text.chars().count() <= super::GROWTH_TEXT_MAX_CHARS {
-        return Some(text);
+        return text;
     }
     // Keep complete sentences when the entries sharing one kind and item do
     // not all fit in the review's text field.
     let tail = " Other template rules also changed.";
     let mut kept = String::new();
-    for line in &lines {
+    for line in lines {
         let separator = if kept.is_empty() { "" } else { " " };
         if kept.chars().count() + separator.len() + line.chars().count() + tail.len()
             > super::GROWTH_TEXT_MAX_CHARS
@@ -40,47 +68,81 @@ pub(super) fn template_sentence(changes: &[TemplateChange]) -> Option<String> {
         kept.push_str(separator);
         kept.push_str(line);
     }
-    Some(format!("{kept}{tail}").trim_start().to_owned())
+    format!("{kept}{tail}").trim_start().to_owned()
 }
 
-fn template_change(change: &TemplateChange) -> String {
+fn checked_phrase(phrase: Phrase) -> Option<Phrase> {
+    // Entorhinal passes these words on; without an explicit module the app
+    // would look for the phrase in Entorhinal's list instead of Basal's.
+    let phrase = phrase.with_module("basal");
+    Text::Phrase(phrase.clone()).check().ok().map(|()| phrase)
+}
+
+fn rule_changed_phrase() -> Phrase {
+    checked_phrase(Phrase::new(TEMPLATE_RULE_CHANGED)).expect("valid built-in template phrase")
+}
+
+fn template_change(change: &TemplateChange, include_words: bool) -> (String, Option<Phrase>) {
+    let phrase = |code| include_words.then(|| Phrase::new(code));
+    let count = |n: u32| PhraseValue::count(u64::from(n));
     match change {
-        TemplateChange::CopiesPerAgent { before, after } => {
-            format!("A Fonso can have up to {after} copies, before {before}.")
-        }
+        TemplateChange::CopiesPerAgent { before, after } => (
+            format!("A Fonso can have up to {after} copies, before {before}."),
+            phrase("template_copies_per_fonso").map(|phrase| {
+                phrase
+                    .with_value("after", count(*after))
+                    .with_value("before", count(*before))
+            }),
+        ),
         TemplateChange::CopiesInAll {
             before,
             after: Some(after),
-        } => {
-            format!("Up to {after} copies can run in all, before {before}.")
-        }
+        } => (
+            format!("Up to {after} copies can run in all, before {before}."),
+            phrase("template_copies_in_all").map(|phrase| {
+                phrase
+                    .with_value("after", count(*after))
+                    .with_value("before", count(*before))
+            }),
+        ),
         TemplateChange::CopiesInAll {
             before,
             after: None,
-        } => {
+        } => (
             format!(
                 "There is no longer a total limit on copies. Before, up to {before} could run in all."
-            )
-        }
-        TemplateChange::DueDate(true) => {
-            "Board items that wait for it now show its time as their due date.".into()
-        }
-        TemplateChange::DueDate(false) => {
-            "Board items that wait for it no longer show its time as their due date.".into()
-        }
-        TemplateChange::NoLongerCopied => {
-            "It no longer runs as copies that Fonsos start themselves.".into()
-        }
-        TemplateChange::CopiesAllowed => "Fonsos can now start copies of it themselves.".into(),
+            ),
+            phrase("template_copies_no_total_limit")
+                .map(|phrase| phrase.with_value("before", count(*before))),
+        ),
+        TemplateChange::DueDate(true) => (
+            "Board items that wait for it now show its time as their due date.".into(),
+            phrase("template_due_date_shown"),
+        ),
+        TemplateChange::DueDate(false) => (
+            "Board items that wait for it no longer show its time as their due date.".into(),
+            phrase("template_due_date_not_shown"),
+        ),
+        TemplateChange::NoLongerCopied => (
+            "It no longer runs as copies that Fonsos start themselves.".into(),
+            phrase("template_no_longer_copied"),
+        ),
+        TemplateChange::CopiesAllowed => (
+            "Fonsos can now start copies of it themselves.".into(),
+            phrase("template_copies_allowed"),
+        ),
         TemplateChange::Setting(title) => {
-            format!(
-                "The setting \"{}\" allows more than before.",
-                clean(title, false)
+            let title = clean(title, false);
+            (
+                format!("The setting \"{title}\" allows more than before."),
+                phrase("template_setting_wider")
+                    .map(|phrase| phrase.with_value("setting", PhraseValue::quote(title))),
             )
         }
-        TemplateChange::Unclassified => {
-            "A template rule changed and may allow more than before.".into()
-        }
+        TemplateChange::Unclassified => (
+            "A template rule changed and may allow more than before.".into(),
+            phrase(TEMPLATE_RULE_CHANGED),
+        ),
     }
 }
 
@@ -200,6 +262,82 @@ fn plain(kind: &str, item: &str, catalog: &[Value]) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn template_sentences_have_a_phrase_for_each_change_in_order() {
+        use TemplateChange::*;
+
+        let changes = [
+            CopiesPerAgent {
+                before: 2,
+                after: 5,
+            },
+            CopiesInAll {
+                before: 7,
+                after: Some(11),
+            },
+            CopiesInAll {
+                before: 13,
+                after: None,
+            },
+            DueDate(true),
+            DueDate(false),
+            NoLongerCopied,
+            CopiesAllowed,
+            Setting("Retry\n\u{202e}limit".into()),
+            Unclassified,
+        ];
+        let (english, words) = template_sentences(&changes, true).unwrap();
+        assert_eq!(template_sentences(&changes, false), Some((english, vec![])));
+        assert_eq!(
+            json!(words),
+            json!([
+                {"module":"basal","code":"template_copies_per_fonso","values":{"after":5,"before":2}},
+                {"module":"basal","code":"template_copies_in_all","values":{"after":11,"before":7}},
+                {"module":"basal","code":"template_copies_no_total_limit","values":{"before":13}},
+                {"module":"basal","code":"template_due_date_shown"},
+                {"module":"basal","code":"template_due_date_not_shown"},
+                {"module":"basal","code":"template_no_longer_copied"},
+                {"module":"basal","code":"template_copies_allowed"},
+                {"module":"basal","code":"template_setting_wider","values":{"setting":{"text":"Retry limit"}}},
+                {"module":"basal","code":"template_rule_changed"},
+            ])
+        );
+        for phrase in words {
+            Text::Phrase(phrase).check().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unrepresentable_setting_title_does_not_change_the_english_text() {
+        let changes = [TemplateChange::Setting("a".repeat(401))];
+        let (english, words) = template_sentences(&changes, true).unwrap();
+        assert_eq!(english, "Other template rules also changed.");
+        assert_eq!(
+            json!(words),
+            json!([{"module":"basal","code":"template_rule_changed"}])
+        );
+    }
+
+    #[test]
+    fn exactly_32_template_phrases_fit_and_only_31_are_kept_if_there_are_more() {
+        let changes: Vec<_> = (1..=33)
+            .map(|n| TemplateChange::Setting(format!("Limit {n}")))
+            .collect();
+        let (_, full) = template_sentences(&changes[..32], true).unwrap();
+        let (_, overflow) = template_sentences(&changes, true).unwrap();
+        assert_eq!(full.len(), 32);
+        assert_eq!(overflow.len(), 32);
+        assert_eq!(full[..31], overflow[..31]);
+        assert_eq!(
+            json!(full[31]),
+            json!({"module":"basal","code":"template_setting_wider","values":{"setting":{"text":"Limit 32"}}})
+        );
+        assert_eq!(
+            json!(overflow[31]),
+            json!({"module":"basal","code":"template_rule_changed"})
+        );
+    }
 
     #[test]
     fn a_change_is_a_sentence_and_an_unknown_one_is_still_shown() {

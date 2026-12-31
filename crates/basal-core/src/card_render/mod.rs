@@ -300,7 +300,15 @@ pub fn growth_text(kind: &str, item: &str, catalog: &[Value]) -> Option<String> 
 /// Basal's words for a template change. Unlike operation text, this is a full
 /// sentence about the comparison, not a quotation from the provider.
 pub fn template_growth_text(change: &crate::persona::Growth) -> Option<String> {
-    growth::template_sentence(&change.template_details)
+    growth::template_sentences(&change.template_details, false).map(|(text, _)| text)
+}
+
+/// English wording and translatable phrases for the same template changes.
+/// The phrase list can describe changes that did not fit in the English text.
+pub fn template_growth_text_and_words(
+    change: &crate::persona::Growth,
+) -> Option<(String, Vec<cortexkit_causes::Phrase>)> {
+    growth::template_sentences(&change.template_details, true)
 }
 
 /// The fact on the card for a copy's update that names one new permission.

@@ -1,0 +1,32 @@
+[
+  {"name":"@example/copy-limit","title":"Copy limit","before":{"template":{"max_per_agent":2,"max_lifetime":"7d"},"params":{"count":{"type":"integer","min":1,"max":5,"title":"Count"}}},"after":{"template":{"max_per_agent":5,"max_lifetime":"7d"},"params":{"count":{"type":"integer","min":1,"max":5,"title":"Count"}}}},
+  {"name":"@example/setting-limit","title":"Setting limit","before":{"template":{"max_per_agent":2,"max_lifetime":"7d"},"params":{"count":{"type":"integer","min":1,"max":5,"title":"Count"}}},"after":{"template":{"max_per_agent":2,"max_lifetime":"7d"},"params":{"count":{"type":"integer","min":1,"max":10,"title":"Count"}}}},
+  {"name":"@example/both-limits","title":"Both limits","before":{"template":{"max_per_agent":2,"max_lifetime":"7d"},"params":{"count":{"type":"integer","min":1,"max":5,"title":"Count"}}},"after":{"template":{"max_per_agent":5,"max_lifetime":"7d"},"params":{"count":{"type":"integer","min":1,"max":10,"title":"Count"}}}},
+  {"name":"@example/due-date","title":"Due date","before":{"trigger":{"schedule":{"at":"$params.at","missed":"once"}},"params":{"at":{"type":"timestamp","max_ahead":"7d"}},"template":{"max_per_agent":2,"max_lifetime":"7d"}},"after":{"trigger":{"schedule":{"at":"$params.at","missed":"once"}},"params":{"at":{"type":"timestamp","max_ahead":"7d"}},"template":{"max_per_agent":2,"max_lifetime":"7d","fire_is_due":true}}},
+  {
+    "name": "@example/many-settings",
+    "title": "Many settings",
+    "before": {
+      "template": {"max_per_agent":2,"max_lifetime":"7d"},
+      "params": {
+        "a":{"type":"integer","min":1,"max":5,"title":"First limit"},
+        "b":{"type":"integer","min":1,"max":5,"title":"Second limit"},
+        "c":{"type":"integer","min":1,"max":5,"title":"Third limit"},
+        "d":{"type":"integer","min":1,"max":5,"title":"Fourth limit"},
+        "e":{"type":"integer","min":1,"max":5,"title":"Fifth limit"},
+        "f":{"type":"integer","min":1,"max":5,"title":"Sixth limit"}
+      }
+    },
+    "after": {
+      "template": {"max_per_agent":2,"max_lifetime":"7d"},
+      "params": {
+        "a":{"type":"integer","min":1,"max":10,"title":"First limit"},
+        "b":{"type":"integer","min":1,"max":10,"title":"Second limit"},
+        "c":{"type":"integer","min":1,"max":10,"title":"Third limit"},
+        "d":{"type":"integer","min":1,"max":10,"title":"Fourth limit"},
+        "e":{"type":"integer","min":1,"max":10,"title":"Fifth limit"},
+        "f":{"type":"integer","min":1,"max":10,"title":"Sixth limit"}
+      }
+    }
+  }
+]

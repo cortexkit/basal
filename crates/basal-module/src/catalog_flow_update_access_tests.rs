@@ -7,6 +7,7 @@ const LIFETIME_DIRECTORY: &str = "catalog-flow-update-access-v1.4-pretag";
 const REFUSAL_DIRECTORY: &str = "catalog-flow-update-access-v1.1";
 const GROWTH_TEXT_DIRECTORY: &str = "catalog-flow-growth-text-v1.1";
 const TEMPLATE_TEXT_DIRECTORY: &str = "catalog-flow-template-text-v1-pretag2";
+const TEMPLATE_WORDS_DIRECTORY: &str = "catalog-flow-template-words-v1-pretag";
 const SCRIPT: &str = "return null;";
 const ROOTS_SAMPLE: &str = "roots.json";
 #[cfg(not(windows))]
@@ -455,6 +456,14 @@ fn new_operations_carry_their_providers_words_for_a_caller_that_reads_them() {
     assert_eq!(long.chars().count(), 200, "{long}");
     assert!(long.starts_with("Example Forge: Read issues, ") && long.ends_with('…'));
     assert!(entries[2].get("text").is_none(), "{entries}");
+    assert_eq!(
+        check(Some(json!([
+            "flow.growth_text",
+            "flow.template_text",
+            "flow.template_words"
+        ]))),
+        with
+    );
     // The comparison names an operation as the review's own list does.
     let rows = with["flows"][0]["flow"]["update"]["rows"].to_string();
     assert!(
@@ -595,13 +604,9 @@ fn catalog_flow_update_real_lifetime_updates_need_no_new_access() {
     );
 }
 
-#[test]
-fn catalog_flow_update_template_text_examples() {
+fn template_update_examples(examples: &str) -> (Fixture, Vec<Value>) {
     let fixture = Fixture::new();
-    let examples: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../test-vectors/catalog-flow-template-text-v1-pretag2/fixtures/examples.json"
-    ))
-    .unwrap();
+    let examples: Vec<Value> = serde_json::from_str(examples).unwrap();
     let mut before = Vec::new();
     let mut packages = Vec::new();
     for example in &examples {
@@ -619,6 +624,14 @@ fn catalog_flow_update_template_text_examples() {
         packages.push(fixture.version(name, "2.0.0", make(2, "after"), SCRIPT));
     }
     install_versions(&fixture, before);
+    (fixture, packages)
+}
+
+#[test]
+fn catalog_flow_update_template_text_examples() {
+    let (fixture, packages) = template_update_examples(include_str!(
+        "../../../test-vectors/catalog-flow-template-text-v1-pretag2/fixtures/examples.json"
+    ));
     let without = check_template_words(&fixture, &packages, &["flow.growth_text"]);
     flow_vector_for(TEMPLATE_TEXT_DIRECTORY, "growth-text-only.json", &without);
     let mut reply = check_template_words(
@@ -644,6 +657,87 @@ fn catalog_flow_update_template_text_examples() {
         }
     }
     assert_eq!(reply, without);
+}
+
+#[test]
+fn catalog_flow_update_template_words_examples() {
+    use cortexkit_causes::{CauseList, Text};
+
+    let (fixture, packages) = template_update_examples(include_str!(
+        "../../../test-vectors/catalog-flow-template-words-v1-pretag/fixtures/examples.json"
+    ));
+    let check = |accepts: &[&str]| check_template_words(&fixture, &packages, accepts);
+    let without = check(&["flow.growth_text", "flow.template_text"]);
+    let mut reply = check(&[
+        "flow.growth_text",
+        "flow.template_text",
+        "flow.template_words",
+    ]);
+    let growth = |name| reply["card_facts"][name]["update"]["growth"].clone();
+    let copies = json!({"kind":"template_changed","item":"template",
+        "text":"A Fonso can have up to 5 copies, before 2.",
+        "words":[{"module":"basal","code":"template_copies_per_fonso","values":{"after":5,"before":2}}]});
+    let setting_word = |title| json!({"module":"basal","code":"template_setting_wider","values":{"setting":{"text":title}}});
+    let setting = json!({"kind":"template_changed","item":"params",
+        "text":"The setting \"Count\" allows more than before.","words":[setting_word("Count")]});
+    assert_eq!(growth("@example/copy-limit"), json!([copies]));
+    assert_eq!(growth("@example/setting-limit"), json!([setting]));
+    assert_eq!(growth("@example/both-limits"), json!([setting, copies]));
+    assert_eq!(
+        growth("@example/due-date"),
+        json!([{"kind":"template_changed","item":"template",
+            "text":"Board items that wait for it now show its time as their due date.",
+            "words":[{"module":"basal","code":"template_due_date_shown"}]}])
+    );
+    let ordered_words = [
+        "First limit",
+        "Second limit",
+        "Third limit",
+        "Fourth limit",
+        "Fifth limit",
+        "Sixth limit",
+    ]
+    .map(setting_word);
+    assert_eq!(
+        growth("@example/many-settings"),
+        json!([{"kind":"template_changed","item":"params","text":concat!(
+            "The setting \"First limit\" allows more than before. ",
+            "The setting \"Second limit\" allows more than before. ",
+            "The setting \"Third limit\" allows more than before. ",
+            "Other template rules also changed."
+        ),"words":ordered_words}])
+    );
+    let list = CauseList::parse(include_bytes!("../causes-basal.json")).unwrap();
+    flow_vector_for(TEMPLATE_WORDS_DIRECTORY, "with-template-words.json", &reply);
+    flow_vector_for(
+        TEMPLATE_WORDS_DIRECTORY,
+        "without-template-words.json",
+        &without,
+    );
+    if flow_vector_record_dir().is_none() {
+        vector_checksum(TEMPLATE_WORDS_DIRECTORY, "fixtures/examples.json");
+        vector_checksum(TEMPLATE_WORDS_DIRECTORY, "README.md");
+    }
+    for facts in reply["card_facts"].as_object_mut().unwrap().values_mut() {
+        for growth in facts["update"]["growth"].as_array_mut().unwrap() {
+            let words = growth.as_object_mut().unwrap().remove("words").unwrap();
+            for word in words.as_array().unwrap() {
+                let Text::Phrase(phrase) = Text::from_json(word).unwrap() else {
+                    panic!("expected a phrase: {word}");
+                };
+                list.allows_phrase(&phrase).unwrap();
+            }
+        }
+    }
+    assert_eq!(reply, without);
+    assert_eq!(
+        check(&["flow.growth_text", "flow.template_words"]),
+        check(&["flow.growth_text"])
+    );
+    assert_eq!(
+        check(&["flow.template_text", "flow.template_words"]),
+        check(&[])
+    );
 }
 
 #[test]
