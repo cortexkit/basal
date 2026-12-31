@@ -1823,6 +1823,10 @@ fn a_quote_filled_note_and_very_long_path_still_deliver_with_bounded_metadata() 
 #[test]
 fn digest_helper_bounds_escaped_note_long_metadata_and_links_on_every_platform() {
     for (name, _, template) in TEMPLATES {
+        // The recurring reminder does not use boundedDigest.
+        if name == "remind-every" {
+            continue;
+        }
         let t = Test::new();
         let note = "\"".repeat(4096);
         let path = format!("/long/{}", "\"é🦀".repeat(2000));
@@ -1832,7 +1836,7 @@ fn digest_helper_bounds_escaped_note_long_metadata_and_links_on_every_platform()
         );
         // Exercise each shipped helper without pathname validation: macOS
         // refuses future paths above its smaller OS pathname limit at creation.
-        let helper = template.split("// END boundedDigest").next().unwrap();
+        let (helper, _) = template.split_once("// END boundedDigest").unwrap();
         let script = format!(
             "const params = {};\n{helper}\nawait sink.digest(self.agent_id, boundedDigest('File appeared', {{exists: true}}, [{{kind: 'url', url: {}}}]), 'wake');",
             json!({"note":note,"path":path}),

@@ -2441,7 +2441,7 @@ fn package_dry_run_without_source_uses_the_ordinary_flow_path() {
         assert_eq!(reply["version"], version);
         assert_eq!(
             reply["summary"]["runs"][0]["result"],
-            json!({"version":version,"self":null,"params":null}),
+            json!({"version":version,"self":{"agent_id":OWNER},"params":null}),
             "{reply:#}"
         );
     };

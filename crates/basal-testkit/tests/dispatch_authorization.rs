@@ -541,9 +541,9 @@ impl WorkerChannel for Scripted {
 }
 
 /// `$audience` is valid only in a manifest grant. A script that passes it
-/// (or an unresolved `$self`) as a recipient is refused before anything is
-/// sent, with a code and message that say what to pass instead, while a
-/// concrete recipient under the same grant is still sent.
+/// as a recipient is refused before anything is sent, with a code and message
+/// that say what to pass instead. An owned flow can use `$self` or a concrete
+/// recipient under the same grant.
 #[test]
 fn placeholder_recipients_are_refused_before_dispatch() {
     let world = World::new("auth-placeholder-target");
@@ -575,7 +575,10 @@ fn placeholder_recipients_are_refused_before_dispatch() {
             Primitive::SinkStatus,
             json!({"agent":"$audience","value":"ok"}),
         ),
-        (Primitive::Facts, json!({"agent":"$self"})),
+        (
+            Primitive::SinkDigest,
+            json!({"agent":"$self","item":{"title":"self alert"}}),
+        ),
         (
             Primitive::SinkDigest,
             json!({"agent":"ALF","item":{"title":"alert"}}),
@@ -596,12 +599,12 @@ fn placeholder_recipients_are_refused_before_dispatch() {
             refused("$audience"),
             refused("$audience"),
             refused("$audience"),
-            refused("$self"),
+            "fulfilled",
             "fulfilled"
         ])
     );
-    // Only the concrete recipient reached the host.
-    assert_eq!(world.mock.total_sends(), 1);
+    // Both the resolved owner and concrete recipient reached the host.
+    assert_eq!(world.mock.total_sends(), 2);
     let audit = rt.fixture_call_identities(&run_id).expect("audit");
     let outcomes: Vec<&str> = audit.iter().map(|r| r.outcome.as_str()).collect();
     assert_eq!(
@@ -610,8 +613,47 @@ fn placeholder_recipients_are_refused_before_dispatch() {
             "sink_target_placeholder",
             "sink_target_placeholder",
             "sink_target_placeholder",
-            "sink_target_placeholder",
+            "allowed",
             "allowed"
         ]
     );
+}
+
+#[test]
+fn unowned_flow_refuses_self_recipient_before_dispatch() {
+    let world = World::new("auth-unowned-placeholder");
+    let rt = runtime(&world);
+    let mut manifest = test_manifest();
+    manifest["audience"] = json!({"kind":"agent","id":"ALF"});
+    manifest["sinks"] = json!([{ "agent": "$audience", "digest_max": "wake" }]);
+    manifest["status"] = json!(["$audience"]);
+    manifest.as_object_mut().unwrap().remove("facts");
+    let spec = world.spec_with(&rt, "return 1;", &manifest).unwrap();
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET owner=NULL WHERE flow_id=?1",
+                [&spec.flow_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let run_id = rt.admit(&spec).unwrap().run_id().unwrap().to_owned();
+    let mut worker = Scripted::new(vec![(
+        Primitive::SinkDigest,
+        json!({"agent":"$self","item":{"title":"alert"}}),
+    )]);
+    let end = rt.activate(&run_id, &mut worker).unwrap();
+    assert!(matches!(end, ActivationEnd::Succeeded { .. }), "{end:?}");
+    let run = rt.run(&run_id).unwrap();
+    assert_eq!(
+        result(&run),
+        json!([
+            "sink_target_placeholder: \"$self\" is a manifest placeholder; pass the recipient's agent id (ALF is this flow's approved audience)"
+        ])
+    );
+    assert_eq!(world.mock.total_sends(), 0);
+    let audit = rt.fixture_call_identities(&run_id).unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].outcome, "sink_target_placeholder");
 }

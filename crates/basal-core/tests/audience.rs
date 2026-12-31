@@ -73,7 +73,10 @@ fn audience_sink_targets_cannot_mix_with_named_targets() {
     let shown =
         basal_core::install::InstallError::Manifest(ManifestError::AudienceSinkNamed).to_string();
     assert!(
-        shown.contains("sinks[].agent") && shown.contains("\"$audience\""),
+        shown.contains("digest sinks")
+            && shown.contains("\"agent\": \"$audience\"")
+            && shown.contains("status and board_read")
+            && shown.contains("self.agent_id"),
         "{shown}"
     );
     assert!(!shown.contains("Manifest("), "{shown}");
