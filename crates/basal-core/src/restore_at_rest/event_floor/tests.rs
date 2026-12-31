@@ -206,6 +206,42 @@ fn resume_after_clock_setback_takes_fresh_events_but_not_old_or_copied_events() 
 }
 
 #[test]
+fn live_clock_setback_accepts_one_older_notice_and_keeps_copied_receipts() {
+    let f = Fixture::new("in-process-clock-setback", RELEASE);
+    f.approve("restored");
+    let copied = notice("copied", RELEASE + 1);
+    assert_eq!(
+        f.rt.admit_events(std::slice::from_ref(&copied))
+            .unwrap()
+            .admitted,
+        1
+    );
+    f.release(RELEASE);
+
+    let now = SETBACK + 2;
+    f.rt.config().clock.set(now);
+    let fresh = notice("fresh-after-release", SETBACK + 1);
+    let report = f.rt.admit_events(std::slice::from_ref(&fresh)).unwrap();
+    assert_eq!(
+        report.admitted, 1,
+        "fresh broker event rejected after clock correction: {report:?}"
+    );
+    let report =
+        f.rt.admit_events(&[fresh, notice("same-ms", now), notice("undated", 0), copied])
+            .unwrap();
+    assert_eq!((report.admitted, report.duplicate), (0, 1));
+    assert_eq!(report.skipped_before_install, 3);
+
+    f.rt.store()
+        .write(|tx| {
+            assert_eq!(restore::floor(tx, &restore::key("restored"))?, Some(now));
+            assert_eq!(correct_flow(tx, "restored", RELEASE + 1)?, Some(RELEASE));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn startup_lowers_future_floors_without_changing_past_floors() {
     let f = crate::runtime_authorization_regressions::TestRuntime::with_config(
         Config {
@@ -341,6 +377,7 @@ fn recording_includes_removed_flows_and_pending_first_use_and_rolls_back() {
     assert_eq!(values(), expected(-9));
     f.release(-20);
     assert_eq!(values(), expected(-20));
+    f.rt.config().clock.set(RELEASE);
     f.release(RELEASE);
     assert_eq!(values(), expected(RELEASE));
 

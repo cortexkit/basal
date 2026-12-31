@@ -31,7 +31,21 @@ pub(super) fn advance(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<i64>
     let key = restore::key(flow);
     restore::floor(tx, &key)?;
     set(tx, &key, now)?;
+    tx.prepare_cached("DELETE FROM meta WHERE key=?1")?
+        .execute([reminder_key(flow)])?;
     Ok(now)
+}
+
+fn reminder_key(flow: &str) -> String {
+    format!("restore.reminder_floor:{flow}")
+}
+
+pub(crate) fn correct_live(tx: &Transaction<'_>, flow: &str, old: i64, now: i64) -> Result<()> {
+    // Let event delivery recover without changing which reminders Resume
+    // considers missed. Keep the boundary from before the first live setback.
+    tx.prepare_cached("INSERT OR IGNORE INTO meta(key,value) VALUES (?1,?2)")?
+        .execute(params![reminder_key(flow), old.to_string()])?;
+    set(tx, &restore::key(flow), now)
 }
 
 fn correct(tx: &Transaction<'_>, key: &str, now: i64) -> Result<Option<i64>> {
@@ -43,7 +57,12 @@ fn correct(tx: &Transaction<'_>, key: &str, now: i64) -> Result<Option<i64>> {
 }
 
 pub(crate) fn correct_flow(tx: &Transaction<'_>, flow: &str, now: i64) -> Result<Option<i64>> {
-    correct(tx, &restore::key(flow), now)
+    let Some(event_floor) = correct(tx, &restore::key(flow), now)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        restore::floor(tx, &reminder_key(flow))?.map_or(event_floor, |floor| floor.min(now)),
+    ))
 }
 
 pub(crate) fn correct_all(tx: &Transaction<'_>, now: i64) -> Result<()> {

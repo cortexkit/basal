@@ -568,7 +568,7 @@ impl RunAdmission {
             }
             HeaderMatch::Accepted => {}
         }
-        if !events::after_first_approval(tx, flow, notice, first, ctx.now_ms)? {
+        if !events::after_first_approval(tx, flow, notice, first, ctx.now_ms, true)? {
             report.skipped_before_install += 1;
             return Ok(());
         }
@@ -774,7 +774,7 @@ impl RunAdmission {
                     if blocked.contains(&flow) { continue; }
                     let outcome = fire(tx, || {
                         let notice: Notice = serde_json::from_str(&encoded).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-                        if !events::after_first_approval(tx, &flow, &notice, first, ctx.now_ms)? { return Ok(None); }
+                        if !events::after_first_approval(tx, &flow, &notice, first, ctx.now_ms, false)? { return Ok(None); }
                         let approved = install::approved(tx, &flow)?;
                         let manifest = approved.as_ref().map(|a| events::effective_manifest(tx, &self.store.event_manifests, a, &flow)).transpose()?;
                         if manifest.as_ref().map(|m| events::matches(m, &notice, &flow)).transpose()? != Some(HeaderMatch::Accepted) {
