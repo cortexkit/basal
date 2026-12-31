@@ -18,6 +18,11 @@ pub struct RestoreLock {
     canonical_leaf_supplied: bool,
 }
 
+pub(crate) enum LockAttempt {
+    Locked(RestoreLock),
+    UnwritableParent { folder: PathBuf, error: io::Error },
+}
+
 impl RestoreLock {
     pub(crate) fn into_file(self) -> RestoreLockFile {
         self.file
@@ -35,6 +40,10 @@ impl RestoreLock {
         sibling_path(self.canonical_folder(), ".undo.ready")
     }
 
+    pub(crate) fn handoff_present(&self) -> io::Result<bool> {
+        handoff_present(self.canonical_folder())
+    }
+
     pub(crate) fn check_publication_leaf(&self) -> io::Result<()> {
         // Once the destination is absent, a new lock has only the supplied leaf
         // to reconstruct its sibling names. An alias cannot do that reliably.
@@ -45,11 +54,6 @@ impl RestoreLock {
         }
     }
 
-    /// Check the names without opening or following either record.
-    pub(crate) fn handoff_present(&self) -> io::Result<bool> {
-        Ok(name_exists(&self.pending_path()?)? || name_exists(&self.ready_path()?)?)
-    }
-
     /// Locks `.<folder name>.restore.lock` next to `data_folder` without waiting.
     ///
     /// The caller supplies an absolute, clean directory path whose parent is
@@ -57,22 +61,55 @@ impl RestoreLock {
     /// Contention returns [`ErrorKind::WouldBlock`]. Dropping the guard releases
     /// the lock without removing the file.
     pub fn acquire(data_folder: &Path) -> io::Result<Self> {
+        match Self::acquire_for_command(data_folder)? {
+            LockAttempt::Locked(lock) => Ok(lock),
+            LockAttempt::UnwritableParent { error, .. } => Err(error),
+        }
+    }
+
+    pub(crate) fn acquire_for_command(data_folder: &Path) -> io::Result<LockAttempt> {
         Self::acquire_resolved(data_folder, false)
     }
 
-    pub(crate) fn acquire_for_startup(data_folder: &Path) -> io::Result<Self> {
+    pub(crate) fn acquire_for_startup(data_folder: &Path) -> io::Result<LockAttempt> {
         Self::acquire_resolved(data_folder, true)
     }
 
-    fn acquire_resolved(data_folder: &Path, follow_link: bool) -> io::Result<Self> {
+    fn acquire_resolved(data_folder: &Path, follow_link: bool) -> io::Result<LockAttempt> {
         let folder = canonical_folder(data_folder, follow_link)?;
-        let file = open_private(&sibling_path(&folder, ".restore.lock")?)?;
-        Ok(Self {
+        let path = sibling_path(&folder, ".restore.lock")?;
+        let file = match open_private(&path) {
+            Ok(file) => file,
+            Err(error) if creation_denied(&error) && matches!(name_exists(&path), Ok(false)) => {
+                // A failed open of an existing lock, or an inaccessible name
+                // whose absence can't be confirmed, must still block startup.
+                return Ok(LockAttempt::UnwritableParent { folder, error });
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(LockAttempt::Locked(Self {
             file: RestoreLockFile::try_lock(file)?,
             canonical_leaf_supplied: data_folder.file_name() == folder.file_name(),
             folder,
-        })
+        }))
     }
+}
+
+fn creation_denied(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_WRITE_PROTECT as i32) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Check the names without opening or following either record.
+pub(crate) fn handoff_present(folder: &Path) -> io::Result<bool> {
+    Ok(name_exists(&sibling_path(folder, ".undo.pending")?)?
+        || name_exists(&sibling_path(folder, ".undo.ready")?)?)
 }
 
 fn invalid_folder() -> io::Error {

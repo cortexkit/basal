@@ -45,6 +45,84 @@ async fn command_locks_the_confirmed_folder_and_checks_again_before_use() {
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
+async fn unwritable_restore_parent_allows_startup_but_refuses_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use basal_core::{Config, Durability, NoHooks};
+
+    use crate::dryrun::DryRunConfig;
+    use crate::module::{Module, ModuleConfig};
+    use crate::pool::PoolConfig;
+    use crate::process::WorkerLaunch;
+
+    // SAFETY: geteuid has no arguments. Root can create files despite the mode.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = RunFixture::new(Phase::Place);
+    let parent = fixture.root.path();
+    let config = ModuleConfig {
+        store_path: fixture.data.join(STORE_FILE),
+        durability: Durability::throwaway(),
+        runtime: Config::default(),
+        pool: PoolConfig::new("unused", WorkerLaunch::Plain),
+        engine: Default::default(),
+        dry_run: DryRunConfig::new(fixture.data.join("dry-run")),
+    };
+    drop(config.open_store().unwrap());
+    let prepare = || Module::prepare(&config, None, Arc::new(NoHooks));
+    let lock = parent.join(".private-data.restore.lock");
+    let set_mode = |mode| fs::set_permissions(parent, fs::Permissions::from_mode(mode)).unwrap();
+
+    set_mode(0o500);
+    let prepared = prepare();
+    let before = fs::read(&config.store_path).unwrap();
+    let refusal = LockedStep::acquire_with(&fixture.call, async |call| {
+        check_step(call, fixture.reply.clone())
+    })
+    .await
+    .err()
+    .expect("restore must not start");
+    set_mode(0o700);
+
+    assert!(
+        prepared.is_ok(),
+        "a missing sibling lock blocked a writable store"
+    );
+    assert!(
+        config.open_store().is_err(),
+        "startup must retain the writer lease"
+    );
+    assert_eq!(
+        refusal.to_string(),
+        "Automations can't write beside its data folder. Nothing further was moved."
+    );
+    assert_eq!(fs::read(&config.store_path).unwrap(), before);
+    assert!(!lock.exists());
+    assert!(!fixture.undo.exists());
+    drop(prepared);
+
+    for suffix in ["pending", "ready"] {
+        let record = parent.join(format!(".private-data.undo.{suffix}"));
+        fs::write(&record, b"unfinished Undo").unwrap();
+        set_mode(0o500);
+        let error = prepare().err().expect("Undo must prevent startup");
+        set_mode(0o700);
+        assert_eq!(error.detail, crate::restore_lock::UNDO_PENDING_SENTENCE);
+        fs::remove_file(record).unwrap();
+    }
+
+    fs::write(&lock, b"inaccessible lock").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+    set_mode(0o500);
+    let result = prepare();
+    set_mode(0o700);
+    assert!(result.err().unwrap().detail.contains("locking the store"));
+}
+
+#[tokio::test]
 async fn a_changed_plan_releases_the_lock_without_touching_data() {
     let fixture = RunFixture::new(Phase::Place);
     let first = std::cell::Cell::new(true);
