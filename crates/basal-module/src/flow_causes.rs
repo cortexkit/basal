@@ -111,6 +111,19 @@ pub(crate) fn row(row: &mut Value, fact: Fact) {
     on_row(row, fact.cause());
 }
 
+// SQLite can test for moved holds once, before looking up owners for any row.
+// A legacy flow with no explicit owner belongs to its sole author, not to an
+// author who shares it with someone else. Only check for other authors if a
+// hold applies to one of this flow's authors in the first place.
+pub(crate) const RESIDENCE_HOLD_JOIN: &str = "LEFT JOIN agent_move_holds residence_hold
+    ON residence_hold.kind='moved' AND residence_hold.agent_id=CASE
+      WHEN EXISTS (SELECT 1 FROM agent_move_holds WHERE kind='moved') THEN COALESCE(f.owner, (
+        SELECT own.author FROM installs own JOIN agent_move_holds held ON held.agent_id=own.author
+        WHERE own.flow_id=f.flow_id AND held.kind='moved'
+          AND NOT EXISTS (SELECT 1 FROM installs other WHERE other.flow_id=own.flow_id AND other.author<>own.author)
+        LIMIT 1
+      )) END";
+
 pub(crate) fn residence_hold(
     conn: &rusqlite::Connection,
     owner: Option<String>,

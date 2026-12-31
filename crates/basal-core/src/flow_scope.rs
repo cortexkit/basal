@@ -264,7 +264,11 @@ impl crate::runtime::Runtime {
             }
             let versions = [LIVE_RUN_VERSIONS_SQL, OPEN_OBLIGATION_VERSIONS_SQL];
             for sql in versions {
-                for version in c.prepare(sql)?.query_map([flow], |r| r.get::<_, u32>(0))? {
+                // Recovery checks routes for every flow on this connection.
+                for version in c
+                    .prepare_cached(sql)?
+                    .query_map([flow], |r| r.get::<_, u32>(0))?
+                {
                     let version = version?;
                     if crate::install::revocation(c, flow, version)?.is_none() {
                         live.insert(basal_host::flow_scope::flow_route_key(flow, version));

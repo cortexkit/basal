@@ -1157,6 +1157,7 @@ fn entries(
     let resume_blocked = basal_core::install::restored_resume_blocked_sql();
     let saved_author_waits = basal_core::install::restored_resume_author_waits_sql();
     let undo_skip = basal_core::templates::undo_skip_is_reminder_sql();
+    let residence_hold_join = flow_causes::RESIDENCE_HOLD_JOIN;
     // An agent can also instantiate its own copies of the package. Only the
     // flow id in the current ensure reply identifies the reconciled copy.
     // `first_use` holds the copies whose approved card still waits for keys, or
@@ -1206,9 +1207,7 @@ fn entries(
            LEFT JOIN schedules schedule ON schedule.flow_id=f.flow_id AND schedule.state='active' AND {not_held}
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
-           LEFT JOIN agent_move_flow_agents move_owner ON move_owner.flow_id=f.flow_id
-           LEFT JOIN agent_move_holds residence_hold
-             ON residence_hold.agent_id=COALESCE(move_owner.agent_id, cc.agent_id) AND residence_hold.kind='moved'
+            {residence_hold_join}
           LEFT JOIN catalog_installs ci ON ci.package=cc.package AND ci.version=cc.version
           LEFT JOIN catalog_installs target ON target.package=cc.package AND target.version=cc.update_version
              AND target.installed=1 AND target.revoked_at IS NULL

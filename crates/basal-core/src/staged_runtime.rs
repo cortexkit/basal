@@ -2277,7 +2277,8 @@ impl Runtime {
         let hosts = self.shared.staged_hosts.as_ref().expect("staged runtime");
         let ids: Vec<(String,String,bool)> = self.store().read(|c| {
             let waiting = crate::restore_at_rest::home_wait::blocks_execution_sql("f.flow_id");
-            Ok(c.prepare_cached(&format!("SELECT r.run_id,r.flow_id,f.state='enabled' FROM live_runs r JOIN flows f USING(flow_id) WHERE r.history_lost=0 AND f.removed=0 AND NOT {waiting} AND NOT EXISTS(SELECT 1 FROM outbox q WHERE q.kind='run.removed' AND q.delivered_at IS NULL AND CAST(json_extract(q.body,'$.run_id') AS TEXT)=r.run_id) AND (r.template_incarnation IS NULL OR EXISTS(SELECT 1 FROM template_instances t WHERE t.flow_id=r.flow_id AND t.incarnation=r.template_incarnation)) AND NOT EXISTS(SELECT 1 FROM live_runs o WHERE o.flow_id=r.flow_id AND o.admit_seq<r.admit_seq) ORDER BY r.admit_seq,r.run_id"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+            // Start from live runs so an idle engine does not test every flow for a restore home-wait block.
+            Ok(c.prepare_cached(&format!("SELECT r.run_id,r.flow_id,f.state='enabled' FROM live_runs r CROSS JOIN flows f USING(flow_id) WHERE r.history_lost=0 AND f.removed=0 AND NOT {waiting} AND NOT EXISTS(SELECT 1 FROM outbox q WHERE q.kind='run.removed' AND q.delivered_at IS NULL AND CAST(json_extract(q.body,'$.run_id') AS TEXT)=r.run_id) AND (r.template_incarnation IS NULL OR EXISTS(SELECT 1 FROM template_instances t WHERE t.flow_id=r.flow_id AND t.incarnation=r.template_incarnation)) AND NOT EXISTS(SELECT 1 FROM live_runs o WHERE o.flow_id=r.flow_id AND o.admit_seq<r.admit_seq) ORDER BY r.admit_seq,r.run_id"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
         })?;
         let now = self.config.clock.now_ms();
         let mut ready = Vec::new();

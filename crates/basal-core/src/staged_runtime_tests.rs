@@ -1875,6 +1875,40 @@ fn target_limit_counts_registry_intents_instead_of_the_empty_journal() {
 }
 
 #[test]
+fn idle_startable_does_not_visit_unrelated_flows() {
+    let f = Fixture::new(false);
+    f.install("idle", 1, json!({}));
+    let store = f.rt.store();
+    store.write(|tx| Ok(tx.execute_batch("ANALYZE")?)).unwrap();
+    let steps = || {
+        // Warm the same statements after ANALYZE at each size so the count
+        // measures execution, not loading SQLite's planner statistics.
+        assert!(f.rt.startable().unwrap().is_empty());
+        let (ready, steps) = store.steps_for_test(|| f.rt.startable().unwrap());
+        assert!(ready.is_empty());
+        steps
+    };
+    let small = steps();
+    store
+        .write(|tx| {
+            tx.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+                 INSERT INTO flows(flow_id,owner,created_at)
+                 SELECT printf('unrelated-%d',i),'another-agent',1 FROM n;
+                 ANALYZE;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let large = steps();
+    // The planner can spend one more step on the larger analyzed table.
+    assert!(
+        large <= small + 1,
+        "idle run selection took {large} steps instead of {small}"
+    );
+}
+
+#[test]
 fn scheduler_admissions_publish_registry_entries_before_they_are_startable() {
     let f = Fixture::new(false);
     f.install("scheduled", 1, json!({}));

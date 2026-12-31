@@ -3541,22 +3541,7 @@ impl Module {
                 ids
             };
             let moved = basal_core::agent_move::waiting::sentences(c, ids.as_deref(), as_of)?;
-            let undo_skip = basal_core::templates::undo_skip_is_reminder_sql();
-            let mut stmt = c.prepare(&format!(
-                "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
-                    (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
-                    r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,{FLOW_OVER},
-                     f.package,t.params,t.expires_at,f.owner,a.approval_kind,a.approval_rule,{BOUND_PARAMS},
-                       {undo_skip} AS undo_skip, residence_hold.agent_id AS residence_owner, residence_hold.at AS residence_at,
-                       f.removed=1 AND f.disabled_reason IS 'restore_missed' AS restore_missed
-                    FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
-                    LEFT JOIN template_instances t ON t.flow_id=f.flow_id
-                    LEFT JOIN installs a ON a.flow_id=f.flow_id AND a.version=f.approved_version
-                     LEFT JOIN agent_move_flow_agents move_owner ON move_owner.flow_id=f.flow_id
-                     LEFT JOIN agent_move_holds residence_hold ON residence_hold.agent_id=move_owner.agent_id AND residence_hold.kind='moved'
-                    WHERE {} ORDER BY f.flow_id",
-                listed_flows(ids.is_some())
-            ))?;
+            let mut stmt = c.prepare(&list_rows_sql(ids.is_some()))?;
             let rows = stmt.query_and_then(rusqlite::params![ids, owner, as_of], |r| {
                 let flow_id: String = r.get(0)?;
                 let approved: Option<u32> = r.get(1)?;
@@ -4215,6 +4200,25 @@ fn listed_flows(chosen: bool) -> String {
     )
 }
 
+fn list_rows_sql(chosen: bool) -> String {
+    let undo_skip = basal_core::templates::undo_skip_is_reminder_sql();
+    let residence_hold_join = flow_causes::RESIDENCE_HOLD_JOIN;
+    format!(
+        "SELECT f.flow_id,f.approved_version,f.state='enabled',f.disabled_by,f.disabled_reason,f.disabled_at,
+            (SELECT MAX(i.version) FROM installs i WHERE i.flow_id=f.flow_id AND i.state='validated' AND NOT EXISTS(SELECT 1 FROM install_cards c WHERE c.flow_id=i.flow_id AND c.version=i.version AND c.state<>'pending')),
+            r.run_id,r.state,r.ended_at,f.agent_retirement,f.state_epoch,r.error_kind,r.error_detail,{FLOW_OVER},
+            f.package,t.params,t.expires_at,f.owner,a.approval_kind,a.approval_rule,{BOUND_PARAMS},
+            {undo_skip} AS undo_skip, residence_hold.agent_id AS residence_owner, residence_hold.at AS residence_at,
+            f.removed=1 AND f.disabled_reason IS 'restore_missed' AS restore_missed
+         FROM flows f LEFT JOIN run_history r ON r.run_id=(SELECT run_id FROM run_history WHERE flow_id=f.flow_id ORDER BY admit_seq DESC,run_id DESC LIMIT 1)
+         LEFT JOIN template_instances t ON t.flow_id=f.flow_id
+         LEFT JOIN installs a ON a.flow_id=f.flow_id AND a.version=f.approved_version
+         {residence_hold_join}
+         WHERE {} ORDER BY f.flow_id",
+        listed_flows(chosen)
+    )
+}
+
 /// Why a flow `f` with the template instance `t`, if it has one, is over at
 /// `?3`, or `NULL`. Revoking an older version does not stop a replacement.
 const FLOW_OVER: &str = "CASE
@@ -4497,6 +4501,52 @@ mod flow_list_tests {
             .handle_flow_list(&Caller::Operator, json!({}), tool_text)
             .unwrap();
         reply["flows"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn list_without_a_residence_hold_does_not_visit_unlisted_owners() {
+        let (module, dir) = super::catalog_status_tests::fixture("flow-list-owner-work");
+        let store = module.rt.store();
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO flows(flow_id,owner,created_at) VALUES('my-flow','owner',1)",
+                    [],
+                )?;
+                tx.execute_batch(
+                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+                     INSERT INTO flows(flow_id,owner,created_at)
+                     SELECT printf('unlisted-%d',i),'another-agent',1 FROM n;
+                     ANALYZE;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Count the list query that resolves residence, not the separate
+        // reads used to fill in the response.
+        let query = || {
+            store
+                .read(|conn| {
+                    let rows = conn
+                        .prepare(&list_rows_sql(true))?
+                        .query_map(params![r#"["my-flow"]"#, "owner", 1], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>("residence_owner")?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows)
+                })
+                .unwrap()
+        };
+        query();
+        let (rows, steps) = store.steps_for_test(query);
+        assert_eq!(rows, vec![("my-flow".to_owned(), None)]);
+        // Even one step per unrelated row would exceed this budget.
+        assert!(steps < 1024, "listing one flow used {steps} steps");
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Every combination of what decides whether a flow is over.
