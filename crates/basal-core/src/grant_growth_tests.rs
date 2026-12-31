@@ -463,6 +463,24 @@ fn assert_template_text(before: Value, after: Value, item: &str, expected: &str)
 }
 
 #[test]
+fn adding_or_removing_the_template_block_always_grows() {
+    let plain = json!({});
+    let template = json!({"template":{"max_per_agent":20,"max_lifetime":"365d"}});
+    assert_template_text(
+        template.clone(),
+        plain.clone(),
+        "template",
+        "It no longer runs as copies that Fonsos start themselves.",
+    );
+    assert_template_text(
+        plain,
+        template,
+        "template",
+        "Fonsos can now start copies of it themselves.",
+    );
+}
+
+#[test]
 fn wider_template_limits_name_exactly_what_changed() {
     let before = json!({"template":{"max_per_agent":20,"max_lifetime":"365d","max_live":20}});
     for (field, value, sentence) in [

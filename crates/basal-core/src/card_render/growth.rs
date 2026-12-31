@@ -68,6 +68,10 @@ fn template_change(change: &TemplateChange) -> String {
         TemplateChange::DueDate(false) => {
             "Board items that wait for it no longer show its time as their due date.".into()
         }
+        TemplateChange::NoLongerCopied => {
+            "It no longer runs as copies that Fonsos start themselves.".into()
+        }
+        TemplateChange::CopiesAllowed => "Fonsos can now start copies of it themselves.".into(),
         TemplateChange::Setting(title) => {
             format!(
                 "The setting \"{}\" allows more than before.",

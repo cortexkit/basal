@@ -15,7 +15,7 @@ use crate::manifest::{
     RoomTag, SinkGrant, TargetAuthority, TemplateLifetime, Trigger, WaitGrant, duration_ms,
 };
 use crate::persona::{OpKinds, OpObservation};
-use crate::templates::{Parameter, Template};
+use crate::templates::Parameter;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Growth {
@@ -30,6 +30,8 @@ pub(crate) enum TemplateChange {
     CopiesPerAgent { before: u32, after: u32 },
     CopiesInAll { before: u32, after: Option<u32> },
     DueDate(bool),
+    NoLongerCopied,
+    CopiesAllowed,
     Setting(String),
     Unclassified,
 }
@@ -476,18 +478,12 @@ fn template_changes(prev: Option<&Value>, next: Option<&Value>) -> Vec<TemplateC
     if prev == next {
         return Vec::new();
     }
-    if next.is_none()
-        && prev
-            .and_then(|value| serde_json::from_value::<Template>(value.clone()).ok())
-            .is_some_and(|limits| {
-                (1..=100).contains(&limits.max_per_agent)
-                    && limits
-                        .max_live
-                        .is_none_or(|cap| (1..=10_000).contains(&cap))
-                    && limits.lifetime().is_ok()
-            })
-    {
-        return Vec::new();
+    // With the block, only the copies that Fonsos start run. Adding or removing
+    // it changes who decides about a run, whatever its limits say.
+    match (prev.is_some(), next.is_some()) {
+        (true, false) => return vec![TemplateChange::NoLongerCopied],
+        (false, true) => return vec![TemplateChange::CopiesAllowed],
+        _ => {}
     }
     let (Some(prev), Some(next)) = (
         prev.and_then(Value::as_object),
