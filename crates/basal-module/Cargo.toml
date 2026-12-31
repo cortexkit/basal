@@ -1,6 +1,6 @@
 [package]
 name = "basal-module"
-version = "0.1.6"
+version = "0.1.7"
 description = "The supervised ck-basal module: subc manifest and serve, the worker pool, the loops, the flow ops and the dry run."
 edition.workspace = true
 license.workspace = true
