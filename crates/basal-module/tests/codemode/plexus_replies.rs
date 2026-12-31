@@ -387,8 +387,17 @@ fn a_person_stop_withdrawal_reaches_the_provider_and_keeps_its_saved_answer() {
 }
 
 #[test]
-fn a_malformed_stop_withdrawal_reason_is_ignored_without_a_refusal() {
-    stop_withdrawal(json!("Person Stopped"), None, json!({"answer":"withdrawn"}));
+fn an_open_stop_withdrawal_reason_reaches_the_provider() {
+    stop_withdrawal(
+        json!("Person Stopped"),
+        Some("Person Stopped"),
+        json!({"answer":"withdrawn"}),
+    );
+}
+
+#[test]
+fn a_non_string_stop_withdrawal_reason_is_ignored_without_a_refusal() {
+    stop_withdrawal(json!(17), None, json!({"answer":"withdrawn"}));
 }
 
 #[test]
