@@ -457,10 +457,9 @@ impl Codemode {
         }
     }
 
-    /// Ends a program whose request was cut. The SDK reports a caller's cancel
-    /// and the end of the connection the same way, so the daemon's notice that
-    /// it stops this process tells the two apart: without the notice a person
-    /// or the caller stopped the program.
+    /// Ends a program whose request was cut. The SDK doesn't distinguish a
+    /// caller's cancel from a lost connection, so a cut doesn't say why it
+    /// ended. If the daemon announced a restart, report it as such.
     fn abandon(&self, id: &str) -> Result<(), ErrorBody> {
         if self.restart_expected.load(Ordering::Acquire) {
             self.supervisor.interrupt(id)
@@ -499,6 +498,7 @@ impl Codemode {
         request: &ToolCallRequest,
     ) -> Result<Value, ErrorBody> {
         let arguments = withdraw::parse_withdraw_request(request)?;
+        let reason = withdrawal_reason(&request.arguments);
         let caller = crate::tool::principal(&context.principal)?;
         let scope = context.identity();
         let resolution = withdraw::resolve_carrier(&caller, scope.as_ref(), &arguments)
@@ -556,8 +556,10 @@ impl Codemode {
         let result = self.supervisor.result(&id).map_err(storage)?;
         let answer = if let Some(result) = result {
             if result["status"] == "running" {
-                let (settled, started) =
-                    self.supervisor.cancel_with_started(&id).map_err(storage)?;
+                let (settled, started) = self
+                    .supervisor
+                    .cancel_with_started(&id, reason)
+                    .map_err(storage)?;
                 if settled.is_none() {
                     json!({"answer":"completed","outcome":"unknown","result_retained":false})
                 } else if let Some(settled) = settled
@@ -776,6 +778,24 @@ fn runner(
             "the stamp does not identify a core-owned agent or worker",
         )),
     }
+}
+
+/// Reads the optional reason directly because this version of the tool-provider
+/// library does not expose it on the decoded arguments.
+fn withdrawal_reason(arguments: &Value) -> Option<&str> {
+    let reason = arguments.get("reason")?.as_str()?;
+    (reason.len() <= 64
+        && reason
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+        && reason.split('_').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        }))
+    .then_some(reason)
 }
 
 fn pruned_withdrawal() -> Value {
@@ -1552,6 +1572,34 @@ mod late_cursor_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdrawal_reason_accepts_only_short_snake_case_words() {
+        for reason in ["open_reason_v2".into(), "a".repeat(64)] {
+            let arguments = json!({"reason":reason});
+            assert_eq!(withdrawal_reason(&arguments), Some(reason.as_str()));
+        }
+        for reason in [
+            json!(""),
+            json!("_first"),
+            json!("last_"),
+            json!("two__words"),
+            json!("two-words"),
+            json!("Person_Stopped"),
+            json!("é"),
+            json!("1reason"),
+            json!("a".repeat(65)),
+            json!(17),
+            json!({"person_stopped":true}),
+        ] {
+            assert_eq!(
+                withdrawal_reason(&json!({"reason":reason})),
+                None,
+                "{reason}"
+            );
+        }
+        assert_eq!(withdrawal_reason(&json!({"call_key":"call"})), None);
+    }
 
     #[test]
     fn translation_data_is_not_a_reserved_name_in_program_values() {

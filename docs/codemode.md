@@ -501,6 +501,11 @@ rejects the promise.
 
 ## When nobody answers
 
+When the runner reports that a person stopped the program, basal passes the
+reason to the providers it is still waiting for so they can close their approval
+cards if they support it.
+A timeout or a lost connection alone does not tell providers that a person stopped.
+
 A run waits for people for 10 minutes altogether. After that basal takes back the
 calls that still wait for one (`tool.withdraw`), and the provider's word decides
 what the program reads:
