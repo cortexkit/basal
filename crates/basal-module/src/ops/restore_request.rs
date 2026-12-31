@@ -18,6 +18,13 @@ mod submit;
 
 pub(crate) use rows::RowReviewCache;
 
+pub(crate) fn not_ready(caller: &Caller) -> OpError {
+    use crate::flow_causes::{self, Fact, Stage};
+    let mut error = OpError::restore_pending();
+    error.message = "The review isn't ready yet. Try again in a moment.".into();
+    flow_causes::error(caller, error, Fact::RestoreReviewNotReady, Stage::Read)
+}
+
 #[cfg(test)]
 #[path = "restore_request/read_tests.rs"]
 mod read_tests;
@@ -84,7 +91,7 @@ async fn handle_with_checks(
         } => {
             restore_service::check_finished(service.handle(), &run)
                 .await
-                .map_err(|_| OpError::restore_pending())?;
+                .map_err(|_| not_ready(caller))?;
             match request {
                 Request::Submit {
                     review_id, choice, ..

@@ -199,7 +199,7 @@ impl Validated<'_> {
             if !timing_unknown
                 && let Some(reason @ Reason::NotVerified) = review.reasons.get_mut(&row.flow_id)
             {
-                *reason = refusal_reason(row, finding);
+                *reason = refusal_reason(row, finding, binding.summary.replacement_checks_pending);
             }
             if review.would_resume.contains(&row.flow_id)
                 && let Some(pin) = row.catalog.as_ref().and_then(|facts| facts.pinned.as_ref())
@@ -213,13 +213,19 @@ impl Validated<'_> {
     }
 }
 
-fn refusal_reason(row: &Candidate, finding: &Finding) -> Reason {
+fn refusal_reason(row: &Candidate, finding: &Finding, replacement_checks_pending: bool) -> Reason {
     if row.time.expired {
         Reason::TimeEnded
     } else if row.standing.owner_retired || row.standing.flow_retired {
         Reason::AgentRetired
     } else if row.standing.persona_off {
         Reason::PersonaOff
+    } else if replacement_checks_pending && matches!(row.kind, Kind::CatalogCopy | Kind::Packaged) {
+        if row.kind == Kind::Packaged && row.registered_package {
+            Reason::PackageApprovalRequired
+        } else {
+            Reason::KindStaysOff
+        }
     } else if matches!(row.kind, Kind::CatalogCopy | Kind::CatalogTemplate)
         && row
             .catalog

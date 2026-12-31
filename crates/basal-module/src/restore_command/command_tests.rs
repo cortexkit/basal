@@ -63,7 +63,7 @@ fn assert_undo_pending(answer: &Answer, root: &Path) {
     assert_eq!(wire["code"], "restore_undo_pending");
     assert_eq!(
         wire["sentence"],
-        "An earlier Undo must finish before another restore can start. Run Undo again."
+        "Undo isn't finished. Run the same Undo again."
     );
     assert_eq!(
         wire["causes"],

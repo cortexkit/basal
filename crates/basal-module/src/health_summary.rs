@@ -5,7 +5,7 @@
 //! read as plain words, not as the operator `detail` code beside it. The
 //! protocol limits it to one line of at most 200 characters with no control
 //! characters, no `{` or `[`, and no backticks except one trailing `ck …`
-//! command. A healthy module sends none.
+//! command.
 
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use cortexkit_causes::{Cause, Group, MAX_SAFE_INTEGER, Value};
 use cortexkit_store::StoreError;
 
 use crate::manifest::MODULE_ID;
+use crate::restore_lock::UNDO_PENDING_SENTENCE;
 
 /// Why basal is not healthy, as far as a person needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,15 +23,21 @@ pub(crate) enum Unhealthy {
     Starting,
     /// The store could not be opened and will be tried again.
     StartFailed,
+    RestoreUndoPending,
     /// A specific store failure with advice the operator can act on.
-    StoreStart { kind: StoreFault, untouched: bool },
+    StoreStart {
+        kind: StoreFault,
+        untouched: bool,
+    },
     /// The module is shutting down.
     Stopping,
     /// A storage error was recorded as fatal; the process exits so recovery
     /// runs on restart.
     StoreFailed,
     /// The worker pool could not start a worker process.
-    WorkerSpawnFailed { x64_on_arm: bool },
+    WorkerSpawnFailed {
+        x64_on_arm: bool,
+    },
     /// The daemon refused to register the permissions of this many automations.
     PermissionsRefused(usize),
     /// The bus event reader stopped on its own error and is retrying.
@@ -44,6 +51,7 @@ impl Unhealthy {
         match self {
             Self::Starting => Cause::new("starting", Group::WAIT),
             Self::StartFailed => Cause::new("start_failed", Group::DEFECT),
+            Self::RestoreUndoPending => Cause::new("restore_undo_pending", Group::WAIT),
             Self::StoreStart { kind, .. } => match kind {
                 StoreFault::Damaged => StoreError::Damaged(String::new()).cause(MODULE_ID),
                 StoreFault::Full => StoreError::StorageFull(String::new()).cause(MODULE_ID),
@@ -94,6 +102,7 @@ pub(crate) fn health_summary(reason: Option<Unhealthy>) -> Option<String> {
     let text = match reason? {
         Unhealthy::Starting => "Starting up: opening its store".to_owned(),
         Unhealthy::StartFailed => "Automations can't open its database, so automations don't run. It tries again every 30 seconds. Run `ck doctor`".to_owned(),
+        Unhealthy::RestoreUndoPending => UNDO_PENDING_SENTENCE.to_owned(),
         Unhealthy::StoreStart { kind: StoreFault::Damaged, untouched: true } => "The database of Automations is damaged, so automations don't run. Nothing in it was changed. Run `ck doctor`".to_owned(),
         Unhealthy::StoreStart { kind: StoreFault::Damaged, untouched: false } => "The database of Automations is damaged, so automations don't run. Run `ck doctor`".to_owned(),
         Unhealthy::StoreStart { kind: StoreFault::Newer(_), .. } => "The database of Automations comes from a newer version, so automations don't run. Update CortexKit.".to_owned(),

@@ -2,7 +2,9 @@
 
 use basal_core::restore_at_rest::review::{Finding, PageError, Review};
 
-use super::{OpError, OpResult, Request, evidence, invalid_params, rows::Rechecked};
+use super::{
+    Caller, OpError, OpResult, Request, evidence, invalid_params, not_ready, rows::Rechecked,
+};
 use crate::module::Module;
 
 pub(super) fn answer(
@@ -17,19 +19,24 @@ pub(super) fn answer(
     };
     match request {
         Request::Status {} | Request::Run { .. } => Ok(review.status()),
-        Request::Page {
-            run,
-            review_id,
-            offset,
-        } => review
-            .page(run, review_id, *offset)
-            .map_err(|error| match error {
-                PageError::Stale => evidence::changed(),
-                PageError::InvalidOffset => invalid_params("Invalid restore review page offset."),
-                PageError::EnvelopeTooLarge | PageError::RowTooLarge => evidence::internal(),
-            }),
-        Request::Submit { .. } => unreachable!("only read requests reach this projection"),
+        Request::Page { .. } | Request::Submit { .. } => {
+            unreachable!("only review status reaches this projection")
+        }
     }
+}
+
+pub(super) fn page(module: &Module, run: &str, review_id: &str, offset: usize) -> OpResult {
+    let page = module
+        .read_restore_rows(true, |_, review| {
+            Ok(review.map(|review| review.page(run, review_id, offset)))
+        })
+        .map_err(|error| evidence::core_error(module, error))?
+        .ok_or_else(evidence::changed)?;
+    page.map_err(|error| match error {
+        PageError::Stale => evidence::changed(),
+        PageError::InvalidOffset => invalid_params("Invalid restore review page offset."),
+        PageError::EnvelopeTooLarge | PageError::RowTooLarge => evidence::internal(),
+    })
 }
 
 fn current_review(
@@ -42,12 +49,12 @@ fn current_review(
     match module.remember_restore_review(run, review_id, findings)? {
         Rechecked::Released => Ok(None),
         Rechecked::DifferentRun => Err(match request {
-            Request::Status {} => OpError::restore_pending(),
+            Request::Status {} => not_ready(&Caller::Operator),
             _ => evidence::changed(),
         }),
         Rechecked::Current(review) => Ok(Some(review)),
         Rechecked::Changed => Err(match request {
-            Request::Status {} | Request::Run { .. } => OpError::restore_pending(),
+            Request::Status {} | Request::Run { .. } => not_ready(&Caller::Operator),
             _ => evidence::changed(),
         }),
     }

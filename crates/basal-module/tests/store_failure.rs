@@ -224,7 +224,7 @@ async fn assert_restore_here_unreadable(wire: &mut ModuleHarness) {
     assert_eq!(accepted.header.ty, FrameType::Response);
     assert_eq!(
         serde_json::from_slice::<Value>(&accepted.body).unwrap(),
-        json!({"here_now":[{"what":"unreadable"}]})
+        json!({"here_now":[],"refused":{"code":"here_unreadable"}})
     );
     let refused = request(wire, unadmitted, body).await;
     assert_eq!(refused.header.ty, FrameType::Error);
@@ -497,7 +497,7 @@ async fn store_failure_damage_on_hold_refuses_before_recovery_and_retries_as_hel
 
 #[tokio::test]
 async fn store_failure_unfinished_undo_wins_over_damage_and_leaves_the_lock_free() {
-    const UNDO: &str = "an unfinished Undo must complete before Automations can start";
+    const UNDO: &str = "Undo isn't finished. Run the same Undo again.";
     let fixture = Fixture::new();
     let data = fixture.store.parent().unwrap();
     let pending = data.parent().unwrap().join(".basal.undo.pending");
@@ -512,6 +512,11 @@ async fn store_failure_unfinished_undo_wins_over_damage_and_leaves_the_lock_free
         .await
         .expect("unfinished Undo must not go through quick retries");
     assert_eq!(reply["detail"], UNDO);
+    assert_eq!(reply["summary"], UNDO);
+    assert_eq!(
+        reply["causes"],
+        json!([{"code":"restore_undo_pending","group":"wait"}])
+    );
     refusals(&mut wire, UNDO, "restore_undo_pending").await;
     assert_eq!(bytes(&fixture.store), before);
     assert!(!data.join(".basal-damage-marker").exists());

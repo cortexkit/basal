@@ -71,9 +71,7 @@ fn finding<'a>(output: &'a CheckOutput, id: &str, severity: Severity) -> &'a Fin
     // Older versions of `ck doctor` display the summary as written.
     let expected = match id {
         "store.in_use" => "Automations' store is in use, so this check skipped it.",
-        "store.undo_pending" => {
-            "An unfinished Undo must complete before Automations can start. Run Undo again."
-        }
+        "store.undo_pending" => "Undo isn't finished. Run the same Undo again.",
         "store.newer_than_program" => {
             "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release."
         }

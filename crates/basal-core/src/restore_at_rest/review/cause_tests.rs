@@ -22,6 +22,7 @@ fn prepared() -> Fixture {
                 ("retired-flow", "own"),
                 ("persona", "catalog"),
                 ("catalog", "catalog"),
+                ("registered", "persona"),
                 ("grant", "own"),
                 ("unverified", "own"),
                 ("permission", "own"),
@@ -43,6 +44,8 @@ fn prepared() -> Fixture {
                  INSERT INTO retired_agent_confirmations(agent_id,status,confirmed_at_ms)
                  VALUES ('retired-agent','retired',1);
                  UPDATE flows SET persona_id='persona-a' WHERE flow_id='persona';
+                 INSERT INTO package_versions(package,version,script,manifest,code_hash,registered_at)
+                 VALUES ('registered',2,'return 1;','{}',zeroblob(32),1);
                  INSERT INTO persona_off VALUES ('persona','persona-a','operator',1),
                                                 ('retired-owner','persona-a','operator',1);
                  INSERT INTO flow_grant_losses(flow_id,provider,grant_key,grant_label,echoable,
@@ -67,12 +70,16 @@ fn findings(snapshot: &Snapshot) -> Vec<Finding> {
             facts_digest: [1; 32],
             permission: if matches!(row.flow_id, "permission" | "unverified") {
                 Permission::Refused
+            } else if matches!(row.flow_id, "catalog" | "registered") {
+                Permission::Unavailable
             } else {
                 Permission::Cleared
             },
             key_confirmed: false,
             replacement: if matches!(row.flow_id, "folder" | "permission" | "unverified") {
                 Replacement::FolderNeeded
+            } else if matches!(row.flow_id, "catalog" | "registered") {
+                Replacement::Unavailable
             } else {
                 Replacement::Cleared
             },
@@ -126,7 +133,12 @@ pub(in crate::restore_at_rest) fn samples() -> Map<String, Value> {
         ("retired-owner", "agent_retired", "not_found"),
         ("retired-flow", "agent_retired", "not_found"),
         ("persona", "persona_off", "settings"),
-        ("catalog", "restore_package_unconfirmed", "wait"),
+        ("catalog", "restore_kind_stays_off", "settings"),
+        (
+            "registered",
+            "restore_package_approval_required",
+            "permission",
+        ),
         ("grant", "permission_lost", "permission"),
         ("unverified", "restore_not_verified", "other"),
         ("permission", "restore_permission_needed", "permission"),

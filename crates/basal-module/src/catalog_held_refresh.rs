@@ -9,10 +9,12 @@ use basal_core::catalog_consumer::held::{
 use basal_core::restore_at_rest::{self, FinishDecision, FinishOutcome};
 use std::collections::BTreeMap;
 use std::sync::MutexGuard;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
 pub(crate) struct Handoff {
     turn: Mutex<Turn>,
+    closed: AtomicBool,
     #[cfg(test)]
     pub(super) on_contended_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -21,13 +23,17 @@ pub(crate) struct Handoff {
 
 #[derive(Default)]
 struct Turn {
-    closed: bool,
     // The serial reader retains the reply in Refresh::unsaved, even while the
     // turn is free during backoff.
     evidence_unsaved: bool,
 }
 
 impl Handoff {
+    /// Once the release commits, health can report it without waiting for SQLite.
+    pub(crate) fn release_recorded(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     fn reply_turn(&self) -> MutexGuard<'_, Turn> {
         #[cfg(test)]
         if let Some(hook) = lock(&self.on_contended_reply).take() {
@@ -49,7 +55,7 @@ impl Handoff {
         let busy = || {
             basal_core::CoreError::Unavailable("Catalog restore refresh has not finished".into())
         };
-        let Ok(mut turn) = self.turn.try_lock() else {
+        let Ok(turn) = self.turn.try_lock() else {
             return Err(busy());
         };
         if turn.evidence_unsaved {
@@ -60,7 +66,7 @@ impl Handoff {
             outcome,
             FinishOutcome::Recorded { .. } | FinishOutcome::Repeat { .. }
         ) {
-            turn.closed = true;
+            self.closed.store(true, Ordering::Release);
         }
         Ok(outcome)
     }
@@ -110,7 +116,7 @@ impl Refresh {
                 // A slow lookup cannot hold up release. Once a reply arrives,
                 // keep the turn through evidence, installation and ack.
                 let turn = handoff.reply_turn();
-                if turn.closed {
+                if handoff.release_recorded() {
                     return Ok(());
                 }
                 store.mark_held_catalog_evidence_unsaved();

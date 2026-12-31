@@ -11,6 +11,7 @@ use cortexkit_store::StoreError;
 use rusqlite::Connection;
 
 use crate::health_summary::{Unhealthy, health_summary};
+use crate::restore_lock::UNDO_PENDING_SENTENCE;
 
 #[path = "store_failure/readonly.rs"]
 mod readonly;
@@ -47,8 +48,7 @@ impl StartupFailure {
     pub(crate) fn undo_pending() -> Self {
         Self {
             undo_pending: true,
-            ..Self::other("an unfinished Undo must complete before Automations can start".into())
-                .without_quick_retry()
+            ..Self::other(UNDO_PENDING_SENTENCE.into()).without_quick_retry()
         }
     }
 
@@ -98,6 +98,9 @@ impl StartupFailure {
     }
 
     pub(super) fn reason(&self) -> Unhealthy {
+        if self.undo_pending {
+            return Unhealthy::RestoreUndoPending;
+        }
         match self.kind {
             Some(kind) => Unhealthy::StoreStart {
                 kind,
@@ -108,11 +111,7 @@ impl StartupFailure {
     }
 
     pub(super) fn sentence(&self) -> String {
-        if self.undo_pending {
-            self.detail.clone()
-        } else {
-            health_summary(Some(self.reason())).expect("a startup failure has a health summary")
-        }
+        health_summary(Some(self.reason())).expect("a startup failure has a health summary")
     }
 
     pub(super) fn refusal_code(&self) -> &'static str {

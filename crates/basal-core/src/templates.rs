@@ -1384,6 +1384,17 @@ fn stopped_words(conn: &rusqlite::Connection, flow: &str) -> crate::Result<(Stri
     let record = record.as_ref();
     let by = record.and_then(|flow| flow.disabled_by.as_deref());
     let reason = record.and_then(|flow| flow.disabled_reason.as_deref());
+    if let Some(by) = by {
+        use crate::flow_actions::{OwnerPause, owner_pause, replacement_pause};
+        let replacement = replacement_pause(conn, flow, by, reason)?;
+        if let Some(pause) = owner_pause(conn, flow, by, replacement)? {
+            let because = match pause {
+                OwnerPause::Backup(_) => format!("it {}", pause.predicate()),
+                OwnerPause::ComputerReplaced => "this computer was replaced".into(),
+            };
+            return Ok((because, OwnerPause::ADVICE));
+        }
+    }
     let (because, advice) = match by {
         Some(by)
             if install::is_operator(by)

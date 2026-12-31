@@ -327,7 +327,7 @@ fn exchanged_program_replays_and_withdrawals_never_start_or_save() {
             assert_eq!(refusal.code, "outcome_unknown");
             assert_eq!(
                 refusal.message,
-                "This program was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. Look at what it did before you repeat it."
+                "This program was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. It won't be run again. Check where it was sent whether it took effect."
             );
             assert!(refusal.detail.is_none());
         }

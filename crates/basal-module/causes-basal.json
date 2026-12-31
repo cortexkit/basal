@@ -201,6 +201,12 @@
       "values": []
     },
     {
+      "code": "reminder_missed_by_restore",
+      "group": "other",
+      "about": "This reminder came due before the restored automations could start. It may already have been sent, so it was not sent again.",
+      "values": []
+    },
+    {
       "code": "reminder_skipped_by_undo",
       "group": "other",
       "about": "This reminder came due while a restored copy of the data was in use. It may already have been sent, so it was not sent again.",
@@ -226,7 +232,7 @@
     {
       "code": "restore_changed",
       "group": "settings",
-      "about": "The restore or the set of automations to switch back on has changed. Review it again before choosing.",
+      "about": "Something changed since you opened this review. Look at it again.",
       "values": []
     },
     {
@@ -236,9 +242,27 @@
       "values": []
     },
     {
+      "code": "restore_home_unconfirmed",
+      "group": "wait",
+      "about": "Automations can't confirm that this Fonso lives on this computer, so this automation stays off.",
+      "values": []
+    },
+    {
+      "code": "restore_kind_stays_off",
+      "group": "settings",
+      "about": "Automations of this kind stay off after a restore onto another computer. Resume it if it should run here.",
+      "values": []
+    },
+    {
       "code": "restore_not_verified",
       "group": "other",
       "about": "Automations could not verify this automation on this computer.",
+      "values": []
+    },
+    {
+      "code": "restore_package_approval_required",
+      "group": "permission",
+      "about": "This version of the package needs a new approval on this computer before you can resume the automation.",
       "values": []
     },
     {
@@ -282,6 +306,12 @@
       ]
     },
     {
+      "code": "restore_review_not_ready",
+      "group": "wait",
+      "about": "The review isn't ready yet. Try again in a moment.",
+      "values": []
+    },
+    {
       "code": "restore_stage_failed",
       "group": "disk",
       "about": "Automations could not prepare the backup copy for use. The original data is unchanged.",
@@ -302,7 +332,7 @@
     {
       "code": "restore_undo_pending",
       "group": "wait",
-      "about": "An earlier Undo must finish before another restore can start. Run Undo again.",
+      "about": "Undo isn't finished. Run the same Undo again.",
       "values": []
     },
     {

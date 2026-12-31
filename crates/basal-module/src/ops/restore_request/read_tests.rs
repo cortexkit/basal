@@ -93,7 +93,28 @@ pub(super) async fn send(
 pub(super) fn assert_error(result: OpResult, code: &str, private: &[&str]) {
     let error = result.unwrap_err();
     assert_eq!(error.code, code);
-    let detail = (code == "restore_pending").then(|| json!({"retryable": true}));
+    let detail = match code {
+        "restore_changed" => {
+            assert_eq!(
+                error.message,
+                "Something changed since you opened this review. Look at it again."
+            );
+            Some(json!({"causes":[{"code":"restore_changed","group":"settings"}]}))
+        }
+        "restore_pending" if error.message == OpError::RESTORE_RESTART_PENDING => {
+            Some(json!({"retryable":true}))
+        }
+        "restore_pending" => {
+            assert_eq!(
+                error.message,
+                "The review isn't ready yet. Try again in a moment."
+            );
+            Some(
+                json!({"retryable":true,"causes":[{"code":"restore_review_not_ready","group":"wait"}]}),
+            )
+        }
+        _ => None,
+    };
     assert_eq!(error.detail, detail);
     for text in [RUN, OTHER, FLOW, STALE, NOTE]
         .into_iter()
@@ -398,6 +419,10 @@ async fn bad_checker_answers_do_not_reach_the_service() {
 }
 
 pub(super) fn reminder(run: &str, flow: &str, note: &str) -> RestoreEvidenceFixture {
+    reminders(run, &[flow.to_owned()], note)
+}
+
+fn reminders(run: &str, flows: &[String], note: &str) -> RestoreEvidenceFixture {
     RestoreEvidenceFixture::with_setup(
         Some(run),
         &[],
@@ -409,6 +434,7 @@ pub(super) fn reminder(run: &str, flow: &str, note: &str) -> RestoreEvidenceFixt
             let params = json!({"at": at, "note": note}).to_string();
             let spec = json!({"at": at}).to_string();
             module.rt.store().write(|tx| {
+            for flow in flows {
             tx.execute("INSERT INTO flows(flow_id,package,created_at) VALUES(?1,'remind-at',1)", [flow])?;
             tx.execute(
                 "INSERT INTO template_instances(flow_id,params,grant_guards,expires_at) VALUES(?1,?2,'[]',?3)",
@@ -419,10 +445,89 @@ pub(super) fn reminder(run: &str, flow: &str, note: &str) -> RestoreEvidenceFixt
                  VALUES(?1,1,?2,'active',1,?3,1)",
                 rusqlite::params![flow, spec, REMINDER_DUE],
             )?;
+            }
             Ok(())
         }).unwrap();
         },
     )
+}
+
+#[tokio::test]
+async fn later_missed_reminder_pages_use_the_saved_review_without_other_modules() {
+    let flows = (0..101)
+        .map(|i| format!("reminder-{i:03}"))
+        .collect::<Vec<_>>();
+    let fixture = reminders(RUN, &flows, NOTE);
+    fixture.module().rt.config().clock.set(REMINDER_DUE);
+    exercise_at(
+        None,
+        true,
+        true,
+        finished(run_report(RUN, "finished")),
+        |_| {},
+        async |service| {
+            let status = request(&fixture, service, json!({}), checks).await.unwrap();
+            let id = status["restore"]["review_id"].as_str().unwrap();
+            let first = request(
+                &fixture,
+                service,
+                json!({"run":RUN,"review_id":id,"offset":0}),
+                no_checks,
+            )
+            .await
+            .unwrap();
+            assert_eq!(first["reminders"].as_array().unwrap().len(), 100);
+            assert_eq!(first["next_offset"], 100);
+            let second = request(
+                &fixture,
+                service,
+                json!({"run":RUN,"review_id":id,"offset":100}),
+                no_checks,
+            )
+            .await
+            .unwrap();
+            assert_eq!(second["restore"], status["restore"]);
+            assert_eq!(second["reminders"].as_array().unwrap().len(), 1);
+            assert_eq!(second["reminders"][0]["flow_id"], "reminder-100");
+            assert!(second["next_offset"].is_null());
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn released_missed_reminder_rows_have_a_translatable_cause() {
+    let fixture = reminder(RUN, FLOW, NOTE);
+    fixture.module().rt.config().clock.set(REMINDER_DUE);
+    let (review, findings) = projection(&fixture);
+    release(fixture.module(), &review, &findings);
+    let fixture = fixture.reopen();
+    let module = fixture.module();
+    let details = module
+        .handle(&Caller::Operator, "flow.details", json!({"flow_id":FLOW}))
+        .unwrap();
+    let overview = module
+        .handle(
+            &Caller::Operator,
+            "flow.overview",
+            json!({"only_removed":true}),
+        )
+        .unwrap();
+    let list = module
+        .handle(&Caller::Operator, "flow.list", json!({"flow_ids":[FLOW]}))
+        .unwrap();
+    for row in [&details, &overview["flows"][0]] {
+        assert_eq!(row["state"], "removed");
+        assert_eq!(row["over_reason"], list["flows"][0]["over_reason"]);
+        assert_eq!(
+            row["over_reason"],
+            "This reminder came due before the restored automations could start. It may already have been sent, so it was not sent again."
+        );
+        assert_eq!(
+            row["causes"],
+            json!([{"code":"reminder_missed_by_restore","group":"other"}])
+        );
+    }
 }
 
 #[tokio::test]
@@ -435,9 +540,7 @@ async fn named_pages_use_the_core_projection_and_refuse_stale_or_invalid_offsets
     assert_eq!(page["reminders"][0]["note"], NOTE);
     assert_eq!(page["reminders"][0]["outcome"], "not_started");
     assert_eq!(page["next_offset"], Value::Null);
-    let script = (0..3)
-        .flat_map(|_| finished(run_report(RUN, "finished")))
-        .collect();
+    let script = finished(run_report(RUN, "finished"));
     exercise_at(
         None,
         true,
@@ -446,11 +549,15 @@ async fn named_pages_use_the_core_projection_and_refuse_stale_or_invalid_offsets
         |_| {},
         async |service| {
             assert_eq!(
+                request(&fixture, service, json!({}), checks).await.unwrap(),
+                review.status()
+            );
+            assert_eq!(
                 request(
                     &fixture,
                     service,
                     json!({"run":RUN,"review_id":id,"offset":0}),
-                    checks
+                    no_checks
                 )
                 .await
                 .unwrap(),
@@ -461,7 +568,7 @@ async fn named_pages_use_the_core_projection_and_refuse_stale_or_invalid_offsets
                     &fixture,
                     service,
                     json!({"run":RUN,"review_id":id,"offset":1}),
-                    checks,
+                    no_checks,
                 )
                 .await,
                 "invalid_params",
@@ -472,7 +579,7 @@ async fn named_pages_use_the_core_projection_and_refuse_stale_or_invalid_offsets
                     &fixture,
                     service,
                     json!({"run":RUN,"review_id":STALE,"offset":0}),
-                    checks,
+                    no_checks,
                 )
                 .await,
                 "restore_changed",
@@ -496,16 +603,18 @@ async fn pages_that_do_not_fit_return_internal_without_private_data() {
     ] {
         let fixture = reminder(run, flow, note);
         fixture.module().rt.config().clock.set(REMINDER_DUE);
-        let (review, _) = projection(&fixture);
+        let (review, findings) = projection(&fixture);
         let id = review.review_id();
         assert_eq!(review.page(run, id, 0), Err(failure));
-        let mut script = finished(error("run_unknown"));
-        script[0].0["run"] = json!(run);
+        fixture
+            .module()
+            .remember_restore_review(run, id, &findings)
+            .unwrap();
         exercise_at(
             None,
             true,
             true,
-            script,
+            vec![],
             |_| {},
             async |service| {
                 assert_error(
@@ -513,7 +622,7 @@ async fn pages_that_do_not_fit_return_internal_without_private_data() {
                         &fixture,
                         service,
                         json!({"run":run,"review_id":id,"offset":0}),
-                        checks,
+                        no_checks,
                     )
                     .await,
                     "internal",
@@ -568,17 +677,13 @@ async fn raced_read<T: Send + 'static>(
     (result.unwrap(), job.await.unwrap())
 }
 
-fn read_params(review_id: &str) -> [Value; 3] {
-    [
-        json!({}),
-        json!({"run":RUN}),
-        json!({"run":RUN,"review_id":review_id,"offset":0}),
-    ]
+fn status_params() -> [Value; 2] {
+    [json!({}), json!({"run":RUN})]
 }
 
 #[tokio::test]
 async fn deadline_crossing_while_the_service_read_is_blocked_invalidates_the_review() {
-    for index in 0..3 {
+    for params in status_params() {
         let fixture = reminder(RUN, FLOW, NOTE);
         let (before, _) = projection(&fixture);
         assert_eq!(before.status()["restore"]["missed"], 0);
@@ -586,17 +691,8 @@ async fn deadline_crossing_while_the_service_read_is_blocked_invalidates_the_rev
         let writes = store.write_transactions_for_test();
         let clock = fixture.module().rt.config().clock.clone();
         let initial_ms = clock.now_ms();
-        let (result, ()) = raced_read(
-            &fixture,
-            read_params(before.review_id())[index].clone(),
-            move || clock.set(REMINDER_DUE),
-        )
-        .await;
-        assert_error(
-            result,
-            ["restore_pending", "restore_pending", "restore_changed"][index],
-            &[before.review_id()],
-        );
+        let (result, ()) = raced_read(&fixture, params, move || clock.set(REMINDER_DUE)).await;
+        assert_error(result, "restore_pending", &[before.review_id()]);
         assert_eq!(store.write_transactions_for_test(), writes + 1);
         fixture.module().rt.config().clock.set(initial_ms);
         let (after, _) = projection(&fixture);
@@ -608,22 +704,20 @@ async fn deadline_crossing_while_the_service_read_is_blocked_invalidates_the_rev
 
 #[tokio::test]
 async fn release_while_the_service_read_is_blocked_returns_the_current_local_answer() {
-    for index in 0..3 {
+    for params in status_params() {
         let fixture = fixture(Some(RUN), &[FLOW]);
         let (review, findings) = projection(&fixture);
-        let review_id = review.review_id().to_owned();
-        let params = read_params(&review_id)[index].clone();
+        let latest = params.as_object().unwrap().is_empty();
         let module = fixture.module().clone();
         let (result, (receipt, writes)) = raced_read(&fixture, params, move || {
             let receipt = release(&module, &review, &findings);
             (receipt, module.rt.store().write_transactions_for_test())
         })
         .await;
-        match index {
-            0 => assert_error(result, "restore_pending", &[]),
-            1 => assert_eq!(result.unwrap(), receipt),
-            2 => assert_error(result, "restore_changed", &[&review_id]),
-            _ => unreachable!(),
+        if latest {
+            assert_error(result, "restore_pending", &[]);
+        } else {
+            assert_eq!(result.unwrap(), receipt);
         }
         assert_eq!(
             fixture.module().rt.store().write_transactions_for_test(),
@@ -646,29 +740,43 @@ async fn a_catalog_pin_change_rejects_the_original_findings_on_reread() {
     );
     let (review, findings) = projection(&fixture);
     let id = review.review_id();
-    let module = fixture.module().clone();
-    let (result, ()) = raced_read(
-        &fixture,
-        json!({"run":RUN,"review_id":id,"offset":0}),
-        move || {
-            module
-                .rt
-                .store()
-                .write(|tx| {
-                    assert_eq!(
-                        tx.execute(
-                            "UPDATE catalog_installs SET incarnation='changed-catalog-pin'",
-                            []
-                        )?,
-                        1
-                    );
-                    Ok(())
-                })
-                .unwrap();
+    fixture
+        .module()
+        .remember_restore_review(RUN, id, &findings)
+        .unwrap();
+    store
+        .write(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE catalog_installs SET incarnation='changed-catalog-pin'",
+                    []
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    exercise_at(
+        None,
+        true,
+        true,
+        vec![],
+        |_| {},
+        async |service| {
+            assert_error(
+                request(
+                    &fixture,
+                    service,
+                    json!({"run":RUN,"review_id":id,"offset":0}),
+                    no_checks,
+                )
+                .await,
+                "restore_changed",
+                &[id],
+            );
         },
     )
     .await;
-    assert_error(result, "restore_changed", &[id]);
     let after = review::read_store(store).unwrap().unwrap();
     assert!(matches!(after.join(&findings).unwrap(), Join::Rejected(_)));
 }

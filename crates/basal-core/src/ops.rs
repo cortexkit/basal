@@ -71,6 +71,8 @@ pub struct FlowHealth {
     pub disabled_by: Option<String>,
     /// Why, as recorded with the disable.
     pub disabled_reason: Option<String>,
+    /// Whether this computer's stop record confirms a replacement pause.
+    pub replacement_pause: crate::flow_actions::ReplacementPause,
     /// Disabled by the runtime itself for sustained saturation.
     pub auto_disabled: bool,
     pub last_run: Option<LastRun>,
@@ -278,6 +280,16 @@ pub(crate) fn flow_health(
         let ends = recent_ends(conn, &flow_id)?;
         let approved_version: Option<u32> = row.get(3)?;
         let disabled_by: Option<String> = row.get(4)?;
+        let disabled_reason: Option<String> = row.get(5)?;
+        let replacement_pause = match disabled_by.as_deref() {
+            Some(by) => crate::flow_actions::replacement_pause(
+                conn,
+                &flow_id,
+                by,
+                disabled_reason.as_deref(),
+            )?,
+            None => crate::flow_actions::ReplacementPause::Unrelated,
+        };
         let scope_health: Option<String> = row.get(6)?;
         let retirement: Option<String> = row.get(9)?;
         let approval = match approved_version {
@@ -306,7 +318,8 @@ pub(crate) fn flow_health(
             approval,
             install_checks: Vec::new(),
             auto_disabled: disabled_by.as_deref() == Some(crate::install::RUNTIME_ACTOR),
-            disabled_reason: row.get(5)?,
+            disabled_reason,
+            replacement_pause,
             enabled: row.get(2)?,
             owner: row.get(1)?,
             approved_version,

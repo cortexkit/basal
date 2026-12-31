@@ -48,10 +48,21 @@ fn assert_error<T>(outcome: Result<T, OpError>, code: &str) -> OpError {
     for private in [RUN, OTHER_RUN, FLOW, REVIEW, "invented-private-note"] {
         assert!(!format!("{error:?}").contains(private));
     }
-    if code == "restore_pending" {
-        assert_eq!(error.detail, Some(json!({"retryable": true})));
-    } else {
-        assert_eq!(error.detail, None);
+    match code {
+        "restore_changed" => assert_eq!(
+            error.detail,
+            Some(json!({"causes":[{"code":"restore_changed","group":"settings"}]}))
+        ),
+        "restore_pending" if error.message == OpError::RESTORE_RESTART_PENDING => {
+            assert_eq!(error.detail, Some(json!({"retryable":true})));
+        }
+        "restore_pending" => assert_eq!(
+            error.detail,
+            Some(
+                json!({"retryable":true,"causes":[{"code":"restore_review_not_ready","group":"wait"}]})
+            )
+        ),
+        _ => assert_eq!(error.detail, None),
     }
     error
 }
@@ -122,9 +133,14 @@ async fn pristine_and_empty_holds_answer_without_gathering() {
                 json!({"run": RUN, "review_id": REVIEW, "choice": "keep_all_off"}),
             ),
         ] {
+            let code = if params.get("offset").is_some() {
+                "restore_changed"
+            } else {
+                named
+            };
             assert_error(
                 request(&fixture, method, params.clone(), no_checks).await,
-                named,
+                code,
             );
             let mut other = params;
             other["run"] = json!(OTHER_RUN);

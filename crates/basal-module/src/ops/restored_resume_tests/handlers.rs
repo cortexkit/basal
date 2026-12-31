@@ -333,7 +333,7 @@ fn restored_resume_handler_pins_reads_and_refuses_non_operator_or_removed() {
         assert_eq!(error.code, "not_permitted");
         assert_eq!(
             error.message,
-            "This automation came from another computer. The operator has to resume it in Automations."
+            "This automation was brought back from a backup made on another computer. Ask the person to press Resume under Automations."
         );
     }
     assert_eq!(
@@ -357,10 +357,23 @@ fn restored_resume_handler_pins_reads_and_refuses_non_operator_or_removed() {
             Ok(())
         })
         .unwrap();
-    saved_row(&module, None, &["uninstall"]);
+    let disabled = json!({
+        "by":"owner",
+        "reason":"Automations can't confirm that this Fonso lives on this computer, so this automation stays off.",
+        "causes":[{"code":"restore_home_unconfirmed","group":"wait"}]
+    });
+    for row in [
+        overview(&module, json!({}))["flows"][0].clone(),
+        details(&module),
+    ] {
+        assert_saved_row(&row, None, &["uninstall"], &disabled);
+    }
+    let refusal = enable(&module, &Caller::OperatorApp).unwrap_err();
+    assert_eq!(refusal.code, "restore_pending");
+    assert_eq!(refusal.message, disabled["reason"].as_str().unwrap());
     assert_eq!(
-        enable(&module, &Caller::OperatorApp).unwrap_err().code,
-        "restore_pending"
+        refusal.detail.unwrap()["causes"][0]["code"],
+        "restore_home_unconfirmed"
     );
     op("flow.uninstall", id()).unwrap();
     assert_eq!(
@@ -417,7 +430,7 @@ fn restored_resume_handler_names_a_wait_from_this_computer() {
     assert_eq!(error.code, "not_permitted");
     assert_eq!(
         error.message,
-        "This automation was restored from a backup. The operator has to resume it in Automations."
+        "This automation was brought back from a backup. Ask the person to press Resume under Automations."
     );
     assert!(provider.sends.lock().unwrap().is_empty());
 
@@ -510,7 +523,7 @@ fn restored_resume_handler_retains_revocation_and_masks_older_copied_approval() 
     assert!(status(Some(1)).get("approval").is_none());
     assert_eq!(
         install(&old_text).unwrap_err().message,
-        "This automation came from another computer. The operator has to resume it in Automations."
+        "This automation was brought back from a backup made on another computer. Ask the person to press Resume under Automations."
     );
     assert_eq!(
         op(

@@ -56,6 +56,26 @@ fn flow_causes_backup_restore_and_person_stops_are_distinct() {
 }
 
 #[test]
+fn flow_health_names_a_confirmed_computer_replacement_pause() {
+    let f = setup("flow-health-replacement");
+    seed(&f, "replacement", None, OWNER);
+    let decision =
+        ReplacementDecision::from_registration(Some("synthetic-computer"), Some(10)).unwrap();
+    f.module
+        .rt
+        .store()
+        .apply_replacement(decision.as_ref(), T0)
+        .unwrap();
+
+    for method in ["flow.health", "flow.list"] {
+        let reply = op(&f, method, json!({"flow_ids":["replacement"]}));
+        let disabled = &flow_row(&reply, "replacement")["disabled"];
+        assert_eq!(disabled["by"], "operator");
+        assert_eq!(disabled["reason"], REPLACEMENT_REASON);
+    }
+}
+
+#[test]
 fn flow_causes_phone_replacement_vectors() {
     let f = setup("phone-causes-replacement");
     let store = f.module.rt.store();

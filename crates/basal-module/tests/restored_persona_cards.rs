@@ -17,12 +17,14 @@ use serde_json::{Value, json};
 const PACKAGE: &str = "restored-persona";
 const PERSONA: &str = "test.persona-1";
 const AGENT: &str = "agent_47120287c700722b";
+const RESTORE_PAUSED_AGENT: &str = "agent_0000000000000032";
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEW_INSTALL_ID: &str = "0123456789abcdef0123456789abcdef";
 
 fn start(dir: &Path, consent: MockConsent) -> Module {
     let catalog = MockCatalog::standard();
     catalog.add_named_agent(AGENT, "Test persona agent");
+    catalog.add_named_agent(RESTORE_PAUSED_AGENT, "Other persona agent");
     let mut pool = PoolConfig::new("missing", WorkerLaunch::Plain);
     pool.warm_spares = 0;
     let spawner = Arc::new(ProcessSpawner::new(&pool));
@@ -136,44 +138,38 @@ fn home_pending(error: basal_module::ops::OpError) {
 }
 
 #[test]
-fn restored_home_wait_rolls_back_a_mixed_persona_switch_but_not_shared_registration() {
+fn mixed_persona_switch_saves_the_choice_and_only_changes_runnable_copies() {
     let dir = common::scratch("persona-home-wait");
     let consent = MockConsent::new();
     let module = start(&dir, consent.clone());
     let mut manifest = json!({"id":PACKAGE,"version":1,"purpose":"Test restored persona requests.",
         "explanation":"Runs for the test agents on a timer.","trigger":{"schedule":{"interval":"15m"}}});
     assert_eq!(register(&module, &manifest)["approval"]["kind"], "persona");
-    let flows = ["BASAL", AGENT].map(|agent| {
+    let [ready, waiting, restored] = ["BASAL", AGENT, RESTORE_PAUSED_AGENT].map(|agent| {
         module.rt.ensure_instance(PACKAGE, 1, agent, 1).unwrap();
         basal_core::packages::instance_id(PACKAGE, agent)
     });
     set_home_wait(&module, true);
     assert_eq!(switch(&module, true)["changed"], false);
-    assert_eq!(switch(&module, false)["instances"], 2);
-
-    home_pending(
-        module
-            .handle(
-                &Caller::Operator,
-                "flow.persona.switch",
-                json!({"package":PACKAGE,"persona_id":PERSONA,"on":true}),
-            )
-            .unwrap_err(),
-    );
+    assert_eq!(switch(&module, false)["instances"], 3);
+    module.rt.store().write(|tx| {
+        tx.execute("UPDATE flows SET disabled_by='operator:restore',disabled_reason='restored' WHERE flow_id=?1", [&restored])?;
+        Ok(())
+    }).unwrap();
+    let switched = switch(&module, true);
+    assert_eq!(switched["changed"], true);
+    assert_eq!(switched["instances"], 1);
+    assert_eq!(switch(&module, true)["changed"], false);
+    assert!(module.rt.flow(&ready).unwrap().unwrap().enabled);
     assert!(consent.cards().is_empty());
     let assert_off = || {
-        for flow in &flows {
+        for (flow, by) in [(&waiting, "persona-off"), (&restored, "operator:restore")] {
             let record = module.rt.flow(flow).unwrap().unwrap();
             assert!(!record.enabled);
-            assert_eq!(record.disabled_by.as_deref(), Some("persona-off"));
+            assert_eq!(record.disabled_by.as_deref(), Some(by));
         }
     };
     assert_off();
-    assert_eq!(
-        switch(&module, false)["changed"],
-        false,
-        "the off switch was not lost"
-    );
 
     manifest["version"] = json!(2);
     manifest["changes"] = json!("Adds a query.");
@@ -189,12 +185,7 @@ fn restored_home_wait_rolls_back_a_mixed_persona_switch_but_not_shared_registrat
     assert_eq!(consent.cards().len(), 1);
     assert_off();
 
-    set_home_wait(&module, false);
-    assert_off();
-    assert_eq!(switch(&module, true)["instances"], 2);
-    for flow in &flows {
-        assert!(module.rt.flow(flow).unwrap().unwrap().enabled);
-    }
+    assert!(module.rt.flow(&ready).unwrap().unwrap().enabled);
     drop(module);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -222,7 +213,16 @@ fn restored_home_wait_refuses_explicit_activation_without_saving_the_request() {
         true
     );
     let enable = || handle(&Caller::Operator, "flow.enable", json!({"flow_id":flow}));
-    home_pending(enable().unwrap_err());
+    let refusal = enable().unwrap_err();
+    assert_eq!(refusal.code, "restore_pending");
+    assert_eq!(
+        refusal.message,
+        "Automations can't confirm that this Fonso lives on this computer, so this automation stays off."
+    );
+    assert_eq!(
+        refusal.detail.unwrap()["causes"][0]["code"],
+        "restore_home_unconfirmed"
+    );
 
     let ensure = |agent| {
         handle(

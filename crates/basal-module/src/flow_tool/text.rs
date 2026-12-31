@@ -397,6 +397,9 @@ pub(super) fn summary(
                         format!("off: {}", field(&flow["disabled"], "reason"))
                     }
                     None if flow["state"] == "enabled" => "on".into(),
+                    None if flow["disabled"]["by"] == "restore" && flow["disabled"]["reason"].is_string() => {
+                        format!("off: {}", plain_reason(field(&flow["disabled"], "reason")))
+                    }
                     None if flow["state"] == "disabled" => match flow["disabled"]["reason"].as_str() {
                         Some("disabled by request") if flow["disabled"]["by"] == "owner" => "off (you stopped it)".into(),
                         Some(reason) => format!("off: {}", plain_reason(reason)),

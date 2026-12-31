@@ -1168,7 +1168,7 @@ impl ModuleHandler for BasalHandler {
                     };
                 }
                 return HandlerOutcome::Response(
-                    br#"{"here_now":[{"what":"unreadable"}]}"#.to_vec(),
+                    br#"{"here_now":[],"refused":{"code":"here_unreadable"}}"#.to_vec(),
                 );
             }
             Phase::Failed(e) => {
@@ -1189,7 +1189,7 @@ impl ModuleHandler for BasalHandler {
             "flow.restore_status" | "flow.restore_resume"
         ) {
             let Some(service) = self.restore_service.get() else {
-                return op_error_outcome(crate::ops::OpError::restore_pending());
+                return op_error_outcome(crate::ops::restore_request::not_ready(&caller));
             };
             // The restore decoder needs the original params to reject duplicate keys.
             return match crate::ops::restore_request::handle(
@@ -1390,10 +1390,8 @@ impl BasalHandler {
                     let metrics = module.metrics.to_json();
                     // The daemon refuses every record with this code when
                     // `flow_scope_authority_owners` doesn't name basal.
-                    let refused = if matches!(
-                        module.rt.store().restore_hold(),
-                        basal_core::RestoreHold::Absent
-                    ) {
+                    let held = module.automations_held();
+                    let refused = if !held {
                         module
                             .rt
                             .flow_scope_issues()
@@ -1403,7 +1401,17 @@ impl BasalHandler {
                     } else {
                         0
                     };
-                    ready_health(metrics, pool.spawn_error, refused, events, Instant::now())
+                    let mut snapshot =
+                        ready_health(metrics, pool.spawn_error, refused, events, Instant::now());
+                    if held && snapshot.reason.is_none() {
+                        snapshot.summary =
+                            Some(if module.held_catalog_handoff.release_recorded() {
+                                "Automations wait for a restart after the restore."
+                            } else {
+                                "Automations wait for your review after the restore."
+                            });
+                    }
+                    snapshot
                 }
             },
         }
@@ -1415,6 +1423,7 @@ pub(crate) struct HealthSnapshot {
     detail: Option<String>,
     metrics: Option<Value>,
     reason: Option<Unhealthy>,
+    summary: Option<&'static str>,
 }
 
 impl HealthSnapshot {
@@ -1424,6 +1433,7 @@ impl HealthSnapshot {
             detail: Some(detail),
             metrics: None,
             reason: Some(reason),
+            summary: None,
         }
     }
 
@@ -1432,7 +1442,10 @@ impl HealthSnapshot {
             status: self.status,
             detail: self.detail,
             metrics: self.metrics,
-            summary: health_summary(self.reason),
+            summary: self
+                .summary
+                .map(str::to_owned)
+                .or_else(|| health_summary(self.reason)),
         }
     }
 
@@ -1494,6 +1507,7 @@ pub(crate) fn ready_health(
         detail,
         metrics: Some(metrics),
         reason,
+        summary: None,
     }
 }
 
@@ -3334,7 +3348,7 @@ mod startup_tests {
                 assert_eq!(
                     error["message"],
                     format!(
-                        "This {subject} was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. Look at what it did before you repeat it."
+                        "This {subject} was accepted before Automations' data was exchanged in a restore. It isn't known how it ended. It won't be run again. Check where it was sent whether it took effect."
                     )
                 );
                 assert!(error["detail"]["retryable"].is_null());
