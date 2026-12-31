@@ -97,7 +97,7 @@ fn packages_require_self_in_every_agent_field() {
 }
 
 #[test]
-fn ordinary_installs_refuse_self_in_every_agent_field() {
+fn unowned_installs_refuse_self_in_every_agent_field() {
     let f = setup("pkg-install-self");
     for field in ["sinks", "status", "claims", "facts", "board_read", "board"] {
         let mut m = events_manifest("ordinary");
@@ -128,7 +128,7 @@ fn ordinary_installs_refuse_self_in_every_agent_field() {
 }
 
 #[test]
-fn ordinary_installs_refuse_self_in_event_matches() {
+fn unowned_installs_refuse_self_in_event_matches() {
     let f = setup("pkg-install-self-match");
     let mut m = events_manifest("ordinary");
     m["trigger"]["events"][0]["match"] = json!({"agent":"$self"});

@@ -1405,6 +1405,44 @@ fn sinks_manifest(version: u32, sinks: Value) -> String {
 }
 
 #[test]
+fn own_flow_self_spelling_does_not_change_the_card_grants() {
+    let grants = |version, agent| {
+        json!({"id":"review-flow","version":version,
+        "purpose":"Send a digest.","explanation":"Remind this agent.","changes":"Use another spelling for the owner.",
+        "trigger":{"schedule":{"interval":"1h"}},"sinks":[{"agent":agent,"digest_max":"wake"}]}).to_string()
+    };
+    let owner = FlowDetails {
+        author: Author::Scope {
+            reference: "scope",
+            agent_id: "agent_owner",
+            verified_name: "Owner",
+        },
+        ..details()
+    };
+    for (from, to) in [("$self", "agent_owner"), ("agent_owner", "$self")] {
+        let prior = grants(1, from);
+        let next = grants(2, to);
+        let mut review = input(&next, &[]);
+        review.history.approved = Some(Version {
+            manifest_json: &prior,
+            script: SCRIPT,
+        });
+        let card = flow(&review, &owner).unwrap();
+        assert!(card["comparison"].is_null(), "{card:#}");
+    }
+}
+
+#[test]
+fn own_flow_self_event_filter_names_its_fonso_on_the_card() {
+    let raw = json!({"id":"review-flow","version":1,"trigger":{"events":[{
+        "module":"source","name":"changed","version":1,"match":{"agent":"$self"}
+    }]}})
+    .to_string();
+    let card = flow(&input(&raw, &[]), &details()).unwrap();
+    assert!(card["facts"].to_string().contains("agent is this Fonso"));
+}
+
+#[test]
 fn notices_waits_and_mentions_are_said_for_what_they_are() {
     let manifest = sinks_manifest(
         1,

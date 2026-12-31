@@ -105,7 +105,11 @@ impl ScratchRuntime {
                 serde_json::to_value(binding.guards)
                     .map_err(|e| PreviewPrepareError::Setup(CoreError::Corrupt(e.to_string())))?,
             ),
-            None => RunInputs::default(),
+            None => RunInputs::preview(
+                RunInputs::owner_input(Some(&request.author)),
+                Value::Null,
+                Value::Null,
+            ),
         };
         let now_ms = self.config().clock.now_ms();
         let mut approving = false;

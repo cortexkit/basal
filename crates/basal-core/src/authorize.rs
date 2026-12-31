@@ -270,7 +270,7 @@ fn agent_arg(args: &Value, primitive: Primitive) -> Result<&str, Refusal> {
 /// concrete agent it writes to. Without this check the call would be sent
 /// and prefrontal would refuse it at delivery, which a capture dry run
 /// never reaches, so the mistake would only show up as live run failures.
-/// Run it after the driver has replaced `$self` with a package or template
+/// Run it after the driver has replaced `$self` with the admitted run's
 /// owner's id, so only placeholders nothing resolved are refused.
 pub fn placeholder_target(
     manifest: &Manifest,
@@ -307,7 +307,7 @@ pub fn placeholder_target(
     Err(Refusal::new(codes::SINK_TARGET_PLACEHOLDER, message))
 }
 
-/// Resolve grants and event filters against the instance owner, never a mutable agent name.
+/// Resolve grants and event filters against the recorded owner, never a mutable agent name.
 pub fn resolve_self(manifest: &mut Manifest, agent_id: &str) {
     let resolve = |agent: &mut String| {
         if agent == "$self" {

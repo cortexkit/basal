@@ -667,7 +667,7 @@ impl std::fmt::Display for ManifestError {
             Self::AudienceSinkNamed => {
                 write!(
                     f,
-                    "with an audience declared, every grant naming a recipient (sinks[].agent, status, board_read) must name \"$audience\", not an agent id; the script's sink calls still pass the explicit agent id"
+                    "With an audience, write \"agent\": \"$audience\" in digest sinks and board grants, and \"$audience\" in status and board_read. In the script, pass the recipient's agent id (for yourself, self.agent_id)."
                 )
             }
             Self::AudienceFactsRequiresGlobal => {
@@ -1838,6 +1838,13 @@ impl Manifest {
             .as_deref()
             .and_then(duration_ms)
             .unwrap_or(default_ms)
+    }
+
+    pub(crate) fn uses_self(&self) -> bool {
+        self.agents().iter().any(|(_, agent)| *agent == "$self")
+            || self
+                .event_match_patterns()
+                .any(|pattern| pattern == "$self")
     }
 
     /// Every agent the manifest names, with the field naming it.

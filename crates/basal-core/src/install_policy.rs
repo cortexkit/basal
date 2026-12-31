@@ -135,7 +135,8 @@ impl PolicyIntake {
             !always_asks
                 && match &manifest.audience {
                     Some(Audience::Agent { id }) => {
-                        id == &self.installer && self_install == InstallMode::Allow
+                        (id == &self.installer || id == "$self")
+                            && self_install == InstallMode::Allow
                     }
                     Some(Audience::Workspace { .. }) => workspace == InstallMode::Allow,
                     _ => false,
@@ -233,7 +234,8 @@ impl PolicyIntake {
         }
         let rule = match &manifest.audience {
             Some(Audience::Agent { id })
-                if id == &self.installer && self_install == InstallMode::Allow =>
+                if (id == &self.installer || id == "$self")
+                    && self_install == InstallMode::Allow =>
             {
                 Some(Rule::SelfInstall)
             }
@@ -299,6 +301,34 @@ mod tests {
     impl WorkspaceAuthority for Away {
         fn verify(&self, _: &str, _: &str) -> WorkspaceCheck {
             WorkspaceCheck::Unavailable("Agents and Projects gave no answer".into())
+        }
+    }
+
+    #[test]
+    fn own_flow_self_audience_uses_the_same_approval_policy_as_the_full_id() {
+        let fixture = crate::runtime_authorization_regressions::TestRuntime::new();
+        let raw = |agent| {
+            json!({"id":"own-watch","version":1,"purpose":"Watch the queue.",
+                "explanation":"Reports only to the Fonso who installed it.",
+                "trigger":{"schedule":{"interval":"1h"}},
+                "audience":{"kind":"agent","id":agent},
+                "sinks":[{"agent":"$audience","digest_max":"wake"}]})
+            .to_string()
+        };
+        for id in ["agent_a", "$self", "agent_b"] {
+            let manifest = Manifest::parse_ordinary(&raw(id)).unwrap();
+            let policy = PolicyIntake::read(
+                &manifest,
+                "agent_a",
+                Some(InstallSettings::default()),
+                &Away,
+            );
+            let choice = fixture
+                .rt
+                .store()
+                .read(|conn| policy.decide(conn, &manifest, "agent_a", false))
+                .unwrap();
+            assert_eq!(choice.rule, (id != "agent_b").then_some(Rule::SelfInstall));
         }
     }
 

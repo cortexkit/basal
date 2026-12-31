@@ -225,7 +225,7 @@ fn ongoing_tool_records_success_and_refusal_without_reexecuting_either() {
     assert_eq!(result.get("expires_at"), Some(&Value::Null));
     assert_eq!(result.get("persona_managed"), None);
     let text = created["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("runs until stopped"), "{text}");
+    assert!(text.contains("Runs until stopped."), "{text}");
     assert!(!text.contains("persona"), "{text}");
     assert!(!created.to_string().contains(&i64::MAX.to_string()));
     assert_eq!(call(&accepted).unwrap(), created);

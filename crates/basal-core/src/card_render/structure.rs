@@ -815,8 +815,10 @@ pub(super) fn attach(
     update: bool,
     prior: Option<(&Value, &str)>,
     catalog: &[Value],
-    names: Option<&AgentNames>,
+    agent: Option<(&AgentNames, Option<&str>)>,
 ) {
+    let names = agent.map(|(names, _)| names);
+    let owner = agent.and_then(|(_, owner)| owner);
     let extract = |raw: &Value, source: &str| {
         FlowCardFacts::from_manifest(raw, Some(source), catalog, names.is_some())
     };
@@ -845,7 +847,30 @@ pub(super) fn attach(
         })
         .map(str::to_owned);
     if let Some((prior, prior_script)) = prior {
-        let rows = compare(&extract(prior, prior_script), &facts, catalog, names);
+        // Compare effective grants for an ordinary flow without changing the
+        // approved bytes or the labels on a first install.
+        let bound = || {
+            let owner = owner?;
+            let mut before: crate::Manifest = serde_json::from_value(prior.clone()).ok()?;
+            let mut after: crate::Manifest = serde_json::from_value(manifest.clone()).ok()?;
+            if !before.uses_self() && !after.uses_self() {
+                return None;
+            }
+            crate::authorize::resolve_self(&mut before, owner);
+            crate::authorize::resolve_self(&mut after, owner);
+            serde_json::to_value(before)
+                .ok()
+                .zip(serde_json::to_value(after).ok())
+        };
+        let rows = match bound() {
+            Some((before, after)) => compare(
+                &extract(&before, prior_script),
+                &extract(&after, script),
+                catalog,
+                names,
+            ),
+            _ => compare(&extract(prior, prior_script), &facts, catalog, names),
+        };
         if !rows.is_empty() {
             card.comparison = Some(Comparison {
                 against: bounded(
