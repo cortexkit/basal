@@ -134,11 +134,12 @@ pub(crate) fn select(
     };
     if active.is_some_and(|row| row.revoked) || named_pin.is_some_and(|row| row.revoked) {
         return Ok(Err(unavailable(
+            conn,
             package,
             version,
             "version_revoked",
             "revoked",
-        )));
+        )?));
     }
     if active.is_some_and(|row| row.waiting) {
         return Ok(Err(local_check_pending()));
@@ -150,7 +151,7 @@ pub(crate) fn select(
         return Ok(Err(Refusal {
             code: "not_found",
             detail: serde_json::Value::Null,
-            message: Some(not_installed(name)),
+            message: Some(not_installed(conn, name)?),
         }));
     }
     if let Some(active) = active
@@ -171,7 +172,7 @@ pub(crate) fn select(
         (_, Some(_), Some(_)) => ("version_not_approved", "not_installed"),
         _ => ("not_found", "not_installed"),
     };
-    Ok(Err(unavailable(package, version, code, reason)))
+    Ok(Err(unavailable(conn, package, version, code, reason)?))
 }
 
 fn local_check_pending() -> Refusal {
@@ -182,12 +183,18 @@ fn local_check_pending() -> Refusal {
     }
 }
 
-fn unavailable(package: &str, version: Option<u32>, code: &'static str, reason: &str) -> Refusal {
+fn unavailable(
+    conn: &Connection,
+    package: &str,
+    version: Option<u32>,
+    code: &'static str,
+    reason: &str,
+) -> Result<Refusal> {
     let mut detail = json!({"template": package, "reason": reason, "source": "catalog"});
     if let Some(version) = version {
         detail["version"] = json!(version);
     }
-    Refusal {
+    Ok(Refusal {
         code,
         detail,
         message: Some(match (reason, version) {
@@ -197,9 +204,9 @@ fn unavailable(package: &str, version: Option<u32>, code: &'static str, reason: 
             ("revoked", _) => {
                 format!("{package:?} was withdrawn, so it can't be started any more.")
             }
-            _ => not_installed(package),
+            _ => not_installed(conn, package)?,
         }),
-    }
+    })
 }
 
 /// The name in the Catalog of the package with the id `package`, or `None` for
@@ -211,8 +218,9 @@ pub(crate) fn catalog_name(package: &str) -> Option<String> {
 }
 
 /// What a Fonso can do about a template that this computer doesn't have. It
-/// can't install a package itself, so the sentence names the one to ask for.
-pub(crate) fn not_installed(template: &str) -> String {
+/// can't install a package itself, so the sentence names the one to ask for,
+/// and then the templates that are here.
+pub(crate) fn not_installed(conn: &Connection, template: &str) -> Result<String> {
     let source = match catalog_name(template) {
         _ if template.starts_with('@') => {
             " A person can install it from the CortexKit Catalog.".to_owned()
@@ -222,9 +230,10 @@ pub(crate) fn not_installed(template: &str) -> String {
         ),
         None => String::new(),
     };
-    format!(
-        "{template:?} isn't installed on this computer.{source} The flow tool's list action shows the templates that are here."
-    )
+    let here = crate::template_menu::offered_ids(conn)?;
+    Ok(format!(
+        "{template:?} isn't installed on this computer.{source} {here}"
+    ))
 }
 
 pub(crate) fn get(conn: &Connection, package: &str, version: u32) -> Result<Option<Approved>> {

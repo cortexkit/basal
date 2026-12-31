@@ -28,7 +28,7 @@ Check first whether a **template** already does the job (end of this page).
 |---|---|---|
 | `install` | `script_path`, `manifest_path` | Submit a new version. Both files must be in your project; temporary folders are refused even if you can read them. Re-installing identical files reuses the recorded version. |
 | `dry_run` | `flow_id`, `version?`, `window?` (e.g. `"6h"`) or `trigger` | Preview an installed version in capture mode. External calls are recorded, not sent; the script can stop if it needs a captured reply. Schedule replay defaults to 24 hours, up to 7 days and 10 fires. |
-| `list` | `flow_ids?` | Lists your flows, their versions, why they're off or what last failed, and templates with their settings. |
+| `list` | `flow_ids?` | Lists what runs, waits, failed or is off, and the templates. `flow_ids` (of flows or templates) gives all details. |
 | `disable` | `flow_id`, `reason?` | Stops a flow. |
 | `enable` | `flow_id` | Resumes a flow you disabled, subject to any other disables. |
 | `instantiate` | `template`, `version?`, `params`, `expires_in?` (e.g. `"7d"`) | Start a copy. Default: newest approved version. Omit `expires_in` only for **Until stopped** or to edit a persona copy. |
@@ -224,7 +224,7 @@ its time is up.
 | `cortexkit--flow-review-findings` | `repo` | Standing watch for review feedback on pull requests in one repository. |
 | `docs-proposals` | `project_id` | Wake when edits are proposed to the project's architecture or structure docs. |
 
-`flow(action="list")` shows current ids and settings. An older name without `cortexkit--flow-` still works; use the new id named in the reply next time.
+`flow(action="list")` shows what is here. The short id, such as `remind-at`, works too.
 
 `board-tidy` comes with the persona. Don't start it with `instantiate`.
 

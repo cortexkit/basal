@@ -777,6 +777,15 @@ pub fn parameter_list(manifest: &Manifest) -> Result<String, ManifestError> {
     declarations(manifest).map(|decls| describe_parameters(manifest, &decls))
 }
 
+/// Every declared parameter, and whether a call without it is refused, as
+/// [`resolve_values`] does for one without a default.
+pub(crate) fn parameter_needs(manifest: &Manifest) -> Vec<(String, bool)> {
+    let names = manifest.params.iter().flatten().map(|(name, _)| name);
+    names
+        .map(|name| (name.clone(), declared_default(manifest, name).is_none()))
+        .collect()
+}
+
 fn describe_parameters(manifest: &Manifest, decls: &BTreeMap<String, Parameter>) -> String {
     decls
         .iter()
@@ -1343,6 +1352,22 @@ fn copy_waits(template: &str) -> TemplateError {
     .into()
 }
 
+/// The package id or Catalog name to start for `requested`, which may be a short
+/// id. An id whose recorded successor is the package with that short id stays as
+/// it is: the reply then tells the caller that the template moved.
+fn requested_package(conn: &rusqlite::Connection, requested: &str) -> crate::Result<String> {
+    if requested.starts_with('@') {
+        return Ok(requested.to_owned());
+    }
+    let package = crate::template_menu::start_id(conn, requested)?;
+    let successor = crate::packages::superseded_by(conn, requested)?;
+    Ok(if successor.as_ref() == Some(&package) {
+        requested.to_owned()
+    } else {
+        package
+    })
+}
+
 /// No version of `template` may run. A template that this computer has never
 /// had needs another answer than one whose approval is missing.
 fn none_approved(conn: &rusqlite::Connection, template: &str) -> crate::Result<TemplateError> {
@@ -1361,7 +1386,7 @@ fn none_approved(conn: &rusqlite::Connection, template: &str) -> crate::Result<T
     } else {
         (
             "not_installed",
-            crate::catalog_templates::not_installed(template),
+            crate::catalog_templates::not_installed(conn, template)?,
         )
     };
     Ok(Refusal {
@@ -1898,6 +1923,13 @@ impl crate::Runtime {
         };
         let made_by = maker.stored();
         let explicit = version.is_some();
+        let resolved = match &start {
+            InstanceStart::Requested(_) => self
+                .store()
+                .read(|conn| requested_package(conn, requested_template))?,
+            InstanceStart::Moved(_) => requested_template.to_owned(),
+        };
+        let requested_template = resolved.as_str();
         let mapped = basal_host::catalog_consumer::map_name(requested_template);
         let catalog_name = mapped.as_ref().map(|_| requested_template);
         let mapped_template = mapped.as_deref().unwrap_or(requested_template);
@@ -1975,6 +2007,14 @@ impl crate::Runtime {
                 },
             };
             if let Some(code) = packages::version_refusal(conn, template, version, explicit)? {
+                if code == "not_found" && !packages::is_registered(conn, template)? {
+                    return Ok(Err(Refusal {
+                        code,
+                        message: Some(catalog_templates::not_installed(conn, template)?),
+                        detail: Value::Null,
+                    }
+                    .into()));
+                }
                 return Ok(Err(version_refused(code)));
             }
             Ok(packages::get(conn, template, version)?

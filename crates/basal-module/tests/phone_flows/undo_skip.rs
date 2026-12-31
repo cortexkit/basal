@@ -182,9 +182,8 @@ fn assert_skip_history(f: &Fixture, flow: &str, sentence: &str, code: &str, samp
     assert_eq!(flow_row(&tool["structuredContent"], flow), listed);
     let text = tool["content"][0]["text"].as_str().unwrap();
     assert!(
-        text.lines().any(|line| {
-            line.starts_with(&format!("{flow} v1: ended; ")) && line.ends_with(sentence)
-        }),
+        text.lines()
+            .any(|line| { line.contains(&format!("{flow}: ended. {sentence} Version 1.")) }),
         "{text}"
     );
 }

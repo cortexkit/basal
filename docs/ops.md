@@ -225,13 +225,43 @@ Use `flow` with an `action` and the fields for that action only:
 - `dry_run`: `flow_id`, optional `version`, and `window` (for example `"6h"`) or a sample event in `trigger`. Runs in capture mode, without live effects.
 - `disable`: `flow_id`, optional `reason`.
 - `enable`: `flow_id`. Resumes your flow only if you disabled it yourself, not if the operator or runtime disabled it.
-- `list`: optional `flow_ids`. Lists only your flows, with state, approved version and last run.
-- `instantiate`: `template`, `params`, optional `version` (defaults to the newest approved, not newest registered). Give `expires_in` for a dated template; omit it to start an `until_stopped` copy without an end or to edit a copy that came with your persona.
+- `list`: optional `flow_ids`, with ids of your flows or of templates. See [The list text](#the-list-text).
+- `instantiate`: `template` (its short id is enough), `params`, optional `version` (defaults to the newest approved, not newest registered). Give `expires_in` for a dated template; omit it to start an `until_stopped` copy without an end or to edit a copy that came with your persona.
 - `end`: `flow_id` of your template instance.
 
 Each action invokes the corresponding management operation below as the agent identified by the daemon's stamp. The operation retains its existing authority checks, including flow ownership. Do not pass `agent_id`, `author`, inline code, or a live dry-run mode. Success is `tool-result/v1`: a model-facing text summary and the complete operation JSON in `structuredContent`. Refusals retain the management operation's or upstream provider's typed code, message and detail.
 
 The text uses plain language, not embedded JSON. Install replies identify the flow version and full code hash, and report the approval-card status (including the card ID when available). Install and dry-run replies describe the replay window, schedule caps and partial traces, then group equivalent run outcomes into at most five lines with counts; any omitted outcomes are counted. Distinct warnings appear as individual lines when present. Per-run IDs, arguments, results and the complete report remain in `structuredContent` for programs.
+
+### The list text
+
+An agent pays for every word of the reply, so the text says only what it can act on:
+
+```
+Yours:
+- cortexkit--flow-remind-at_8df6a1b2c3d4e5f6: today at 21:30, "Order filters for the coffee machine…"
+- shipment-digest: failed today at 12:10: TypeError: no items
+- watch-orders: off: too many runs
+Running well: Board reminders, Price watch, stock-check.
+Off: old-report, price-test.
+Also write to you: Shipment news (Mango).
+Start with instantiate (* = needed):
+- remind-at: wake once (at*, note*)
+- watch-file: a file appears, or has or loses a text (condition*, every*, note*, path*, text*)
+Details of one: flow_ids.
+```
+
+- **Yours** has a line for a flow with its only run ahead, one that needs somebody (it waits for approval or a decision, or is on hold), one whose last run failed or was cancelled, and one that somebody else switched off in the last 30 days.
+- **Running well** names every other flow that is on. If two have the same name, the values that differ follow in brackets, or else the ids.
+- **Off** has the ids of the flows that the agent switched off itself and of those that have been off for longer: the ten newest, then a count.
+- **Also write to you** names enabled flows of others whose approved manifest lets them write to the agent's digest, status line or board or mention it in a room, or do so for every agent. Flows for a workspace are left out, and so are those for every agent that a module or persona keeps. An owner's name is missing if the agent registry doesn't answer within two seconds.
+- **Start with instantiate** has the templates an agent can start. `*` marks a parameter without a default: a call without it is refused. Left out are templates with a successor, and templates outside CortexKit's own that a module registered or whose copies come by themselves. They can still be started.
+
+A part without entries is left out. Without flows, the text starts with "No automations." Ended flows aren't mentioned.
+
+With `flow_ids`, the text has one line with everything about each flow: state, next run, versions, params, last run with its id, and how to change the settings of a copy that Agent Coordination keeps. For the id of a template, it has the title, purpose, `expires_in` and every parameter with its type and limits.
+
+**Short ids.** `flow.instantiate` and `flow_ids` take a template's id without `cortexkit--flow-`. A package with exactly the given id wins, unless it has a successor. The refusal for an unknown template names the ids in the list.
 
 Install reads only the script and manifest through the AFT tool provider's `file.read_exact` operation. A direct call uses the caller's own `head` scope, which must name an agent and be owned by `reserved:prefrontal` with the daemon's `owner_authorized` stamp. A relayed call can still use prefrontal's short-lived `flow-read/…` scope. Basal opens the file-provider route with the invoking route's stamped scope owner, reference and epoch, and the same bind identity.
 
@@ -253,7 +283,7 @@ Creates or updates a [template instance](templates.md) of an approved version. I
 ```
 Agents must not supply `agent_id`. Replies contain `flow_id`, `template`, `version`, `agent_id`, canonical `params`, `expires_at` (Unix milliseconds or `null` when there is no end) and `new`. Same-value calls reuse the id. A live finite copy keeps its end unless a successful repeat extends it. An instance whose schedule fires once ends no earlier than [7 days after that time](templates.md#flowinstantiate) if the template’s approved maximum lifetime allows it. `paused: true` is added while the instance is switched off. See the [lifetime outcomes](templates.md#flowinstantiate) for bounds, refusals and the Agent Coordination capability required to start a copy without end.
 
-If the template allows one copy per agent and Agent Coordination already keeps one for the calling agent, the call [sets that copy's values](templates.md#values-of-an-ensured-copy) instead of creating an instance. The reply then has `expires_at: null`. The `flow` tool's `list` text shows such a copy's values and says how to change them.
+If the template allows one copy per agent and Agent Coordination already keeps one for the calling agent, the call [sets that copy's values](templates.md#values-of-an-ensured-copy) instead of creating an instance. The reply then has `expires_at: null`. The `flow` tool's `list` text shows such a copy's values, and how to change them, when `flow_ids` names it.
 
 After `package.supersede`, `flow.instantiate` accepts both the old name (for
 example, `remind-at`) and the catalog id (`cortexkit--flow-remind-at`). It
@@ -953,7 +983,7 @@ Reply (machine-checked by `list_contract`):
 ```json
 {"as_of":"integer","flows":[{"flow_id":"string","state_epoch":"integer","state":"enabled|disabled|unapproved","approved_version":"integer|null","approval":"approval|null","install_checks":[{"version":"integer","error":"string"}],"install_cards":[{"version":"integer","attempt":"integer|null","state":"pending|approved|declined|expired|rejected|stale","rejected_reason":"string|null","disposition":"string|null"}],"pending_version":"integer|null","disabled":{"by":"operator|owner|auto|core|persona|move|restore","reason":"string","at":"integer"},"last_run":{"run_id":"string","state":"string","ended_at":"integer","error_kind":"string|null","error":"string|null"},"needs_reconcile":"boolean","grant_losses":[{"flow_id":"string","provider":"string","grant":"string","grant_label":"string","echoable":"boolean","run_id":"string","version":"integer","revision":"integer","state":"polling|stopped","failures":"integer","next_poll_at_ms":"integer","lost_at_ms":"integer"}],"agent_retirement":{"agent_id":"string|null","agent_reference":"string|null","provider":"string","action":"string","at_ms":"integer"},"over":"string|null"}]}
 ```
-`over` says why a flow no longer runs, whatever its `state`: `ended` (its owner ended the template instance), `expired`, `revoked` (the instance's approval was revoked) or `removed`; it is null while the flow can run. The `flow` tool's `list` leaves such flows out, in its text and in its structured reply, unless they are asked for in `flow_ids`; its text gives the number of template instances left out. `disabled` and `last_run` may each be null, but their keys must be present. All times are Unix epoch milliseconds. `pending_version` is the newest undecided installed version (with a card or awaiting policy confirmation), or null; `approved_version` is null until approval. `state` uses the same approval-first computation as `flow.health`. `last_run` is the most recent finished run, not an in-flight run. For a run that did not succeed, `last_run.error_kind` is the run's stored error kind (such as `script`) and `last_run.error` is its error detail flattened to one plain line and cut to 200 characters, ending in `…` when cut; both are null for a successful run. The `flow` tool's `list` text adds the finish time, kind and error line after a failed run's id and leaves successful runs' lines unchanged. `needs_reconcile` is true if any run awaits reconciliation. The disable's actor kind, reason and time are the recorded disable, or null after enabling. `by` is `operator`, `owner` (the owning agent), `auto` (the runtime's loop protection), `core`, `persona` (the persona switch), `move` (a move of its agent to or from another computer; earlier builds said `owner` there), or `restore` (a backup restore hold). A `core` disable may mean core revoked the version, holds no install of that version, or approved a different code hash for it; it may also mean `grant_lost` or `agent_retired`. Losing core's approval also clears the approved version, so the flow lists as `unapproved`; approval of a newer version clears that stop, but does not override an operator or owner stop.
+`over` says why a flow no longer runs, whatever its `state`: `ended` (its owner ended the template instance), `expired`, `revoked` (the instance's approval was revoked) or `removed`; it is null while the flow can run. The `flow` tool's `list` leaves such flows out, in its text and in its structured reply, unless they are asked for in `flow_ids`. `disabled` and `last_run` may each be null, but their keys must be present. All times are Unix epoch milliseconds. `pending_version` is the newest undecided installed version (with a card or awaiting policy confirmation), or null; `approved_version` is null until approval. `state` uses the same approval-first computation as `flow.health`. `last_run` is the most recent finished run, not an in-flight run. For a run that did not succeed, `last_run.error_kind` is the run's stored error kind (such as `script`) and `last_run.error` is its error detail flattened to one plain line and cut to 200 characters, ending in `…` when cut; both are null for a successful run. The `flow` tool's `list` text gives the finish time and error line of a failed run. `needs_reconcile` is true if any run awaits reconciliation. The disable's actor kind, reason and time are the recorded disable, or null after enabling. `by` is `operator`, `owner` (the owning agent), `auto` (the runtime's loop protection), `core`, `persona` (the persona switch), `move` (a move of its agent to or from another computer; earlier builds said `owner` there), or `restore` (a backup restore hold). A `core` disable may mean core revoked the version, holds no install of that version, or approved a different code hash for it; it may also mean `grant_lost` or `agent_retired`. Losing core's approval also clears the approved version, so the flow lists as `unapproved`; approval of a newer version clears that stop, but does not override an operator or owner stop.
 
 For a flow that came with its agent from another computer and doesn't run here yet, `disabled.reason` is a sentence that says why and what helps. The `flow` tool's text repeats it.
 

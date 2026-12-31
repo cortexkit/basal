@@ -99,23 +99,9 @@ mod restored_resume;
 #[cfg(test)]
 mod restored_resume_tests;
 
-#[derive(Default)]
-pub(crate) struct FlowListText {
-    /// Template instances that the reply leaves out because they are over.
-    pub(crate) over_instances: usize,
-    pub(crate) names: BTreeMap<String, String>,
-    /// Why a flow that came with a move doesn't run yet.
-    pub(crate) waiting: BTreeMap<String, String>,
-    /// Copies that Agent Coordination keeps and whose values the agent sets by
-    /// instantiating their template.
-    pub(crate) settable: BTreeMap<String, SettableCopy>,
-    pub(crate) templates: Vec<String>,
-}
-
-pub(crate) struct SettableCopy {
-    pub(crate) template: String,
-    pub(crate) values: Value,
-}
+#[path = "flow_list_text.rs"]
+mod flow_list_text;
+pub(crate) use flow_list_text::FlowListText;
 
 #[path = "attribution.rs"]
 mod attribution;
@@ -3532,34 +3518,24 @@ impl Module {
         // Copy the live runs' state before opening SQLite: it is read under each
         // run's mutex, which must be acquired before the database connection.
         let candidates = self.rt.reconcile_candidates();
-        let show_templates =
-            tool_text && p.flow_ids.is_none() && matches!(caller, Caller::Agent { .. });
         let owner_words = matches!(caller, Caller::Agent { .. });
         // Flows that are over stay in the store for their history. The tool leaves
         // them out unless it is asked for them by id, so an agent sees what runs.
         let leave_out_over = tool_text && p.flow_ids.is_none();
-        let ids = p.flow_ids.map(|ids| serde_json::json!(ids).to_string());
-        let (entries, over_instances, displays, moved, settable) = self.rt.store().read(|c| {
+        let ids = p.flow_ids.as_ref().map(|ids| json!(ids).to_string());
+        let (entries, read) = self.rt.store().read(|c| {
             let reconcile = basal_core::ops::reconcile_flows(c, &candidates)?;
-            // The flows that are over pile up, so they are only counted here,
+            // The flows that are over pile up, so they are sorted out here,
             // before anything more is read or built for the listed ones.
-            let mut over_instances = 0;
             let ids = if leave_out_over {
                 let mut stmt = c.prepare(&format!(
-                    "SELECT f.flow_id,{FLOW_OVER},f.package IS NOT NULL AND t.params IS NOT NULL
-                     FROM flows f LEFT JOIN template_instances t ON t.flow_id=f.flow_id
-                     WHERE {}",
+                    "SELECT f.flow_id FROM flows f LEFT JOIN template_instances t ON t.flow_id=f.flow_id
+                     WHERE {} AND {FLOW_OVER} IS NULL",
                     listed_flows(ids.is_some())
                 ))?;
-                let mut rows = stmt.query(rusqlite::params![ids, owner, as_of])?;
-                let mut listed = Vec::new();
-                while let Some(r) = rows.next()? {
-                    if r.get::<_, Option<String>>(1)?.is_none() {
-                        listed.push(r.get::<_, String>(0)?);
-                    } else if r.get(2)? {
-                        over_instances += 1;
-                    }
-                }
+                let listed = stmt
+                    .query_map(rusqlite::params![ids, owner, as_of], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
                 Some(json!(listed).to_string())
             } else {
                 ids
@@ -3674,7 +3650,7 @@ impl Module {
                             .map(|bound| serde_json::from_str(&bound))
                             .transpose()
                             .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-                        if let Some(values) = &bound
+                        if bound.is_some()
                             && params.is_none()
                             && version.is_some()
                             && row["over"].is_null()
@@ -3686,13 +3662,7 @@ impl Module {
                                     .map_err(|e| CoreError::Corrupt(e.to_string()))?,
                             )
                         {
-                            settable.insert(
-                                flow_id.clone(),
-                                SettableCopy {
-                                    template: package.clone(),
-                                    values: values.clone(),
-                                },
-                            );
+                            settable.insert(flow_id.clone(), package.clone());
                         }
                         if let Some(manifest) = display_cache.get(c, &package, version)? {
                             let bound = bound.unwrap_or_default();
@@ -3719,36 +3689,13 @@ impl Module {
                 }
                 entries.push(row);
             }
-            Ok((entries, over_instances, displays, moved, settable))
+            Ok((entries, flow_list_text::ListRead { displays, waiting: moved, settable }))
         }).map_err(|e| self.core_error(e))?;
-        let mut text = FlowListText {
-            over_instances,
-            waiting: moved,
-            settable,
-            ..FlowListText::default()
+        let text = if tool_text {
+            self.flow_list_text(caller, &entries, read, p.flow_ids.as_deref(), as_of)?
+        } else {
+            FlowListText::default()
         };
-        if show_templates {
-            text.templates = self
-                .rt
-                .store()
-                .read(|c| phone_flows::startable_templates(c, as_of))
-                .map_err(|e| self.core_error(e))?;
-        }
-        let mut agent_names = BTreeMap::new();
-        for entry in &entries {
-            let flow_id = entry["flow_id"].as_str().expect("flow id from store");
-            if let Some((manifest, owner, bound)) = displays.get(flow_id)
-                && let Some(name) = copy_display::copy_name(
-                    manifest,
-                    bound,
-                    owner.as_deref(),
-                    &mut agent_names,
-                    |id| self.agent_display_profile(id),
-                )
-            {
-                text.names.insert(flow_id.to_owned(), name.text);
-            }
-        }
         Ok((json!({"as_of": as_of, "flows": entries}), text))
     }
 
@@ -4545,17 +4492,16 @@ mod flow_list_tests {
     use super::*;
     use rusqlite::params;
 
-    fn list(module: &Module, tool_text: bool) -> (Vec<Value>, usize) {
-        let (reply, text) = module
+    fn list(module: &Module, tool_text: bool) -> Vec<Value> {
+        let (reply, _) = module
             .handle_flow_list(&Caller::Operator, json!({}), tool_text)
             .unwrap();
-        let flows = reply["flows"].as_array().unwrap().clone();
-        (flows, text.over_instances)
+        reply["flows"].as_array().unwrap().clone()
     }
 
     /// Every combination of what decides whether a flow is over.
     #[test]
-    fn the_tool_lists_the_flows_that_are_not_over_and_counts_the_others() {
+    fn the_tool_lists_only_the_flows_that_are_not_over() {
         let (module, dir) = super::catalog_status_tests::fixture("flow-list-over");
         let mut expected = BTreeMap::new();
         module
@@ -4602,28 +4548,24 @@ mod flow_list_tests {
                     } else {
                         None
                     };
-                    expected.insert(flow, (over, instance));
+                    expected.insert(flow, over);
                 }
                 Ok(())
             })
             .unwrap();
-        let (all, _) = list(&module, false);
+        let all = list(&module, false);
         assert_eq!(all.len(), expected.len());
         for row in &all {
-            let (over, _) = expected[row["flow_id"].as_str().unwrap()];
+            let over = expected[row["flow_id"].as_str().unwrap()];
             assert_eq!(row["over"].as_str(), over, "{row}");
         }
-        let (listed, over_instances) = list(&module, true);
+        let listed = list(&module, true);
         let current: Vec<_> = all
             .into_iter()
             .filter(|row| row["over"].is_null())
             .collect();
         assert!(!current.is_empty());
         assert_eq!(listed, current);
-        let over = expected
-            .values()
-            .filter(|(over, instance)| over.is_some() && *instance);
-        assert_eq!(over_instances, over.count());
         drop(module);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4650,7 +4592,7 @@ mod flow_list_tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(list(&module, true), (vec![], 1000));
+        assert!(list(&module, true).is_empty());
         let (tool, raw) = (steps(true) - tool, steps(false) - raw);
         assert!(tool * 2 < raw, "{tool} steps for the tool, {raw} for all");
         drop(module);

@@ -1,14 +1,14 @@
 //! Short agent-facing replies; the tool-result/v1 envelope retains the complete report.
 
-use crate::ops::FlowListText;
-
 use basal_core::dry_run_text::{CAPTURED_CODE, CAPTURED_MESSAGE};
 use serde_json::Value;
 
 use super::EventGroup;
 
+mod list;
+pub(super) use list::list;
+
 const MAX_OUTCOMES: usize = 5;
-const MAX_PARAM_CHARS: usize = 80;
 
 fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
@@ -212,31 +212,6 @@ fn version(value: &Value) -> String {
         .map_or_else(|| "none".into(), |version| version.to_string())
 }
 
-fn list_params(value: &Value) -> Value {
-    match value {
-        Value::String(value) => {
-            let mut chars = value.chars();
-            let mut text: String = chars
-                .by_ref()
-                .take(MAX_PARAM_CHARS)
-                .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
-                .collect();
-            if chars.next().is_some() {
-                text.push('…');
-            }
-            Value::String(text)
-        }
-        Value::Array(values) => Value::Array(values.iter().map(list_params).collect()),
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), list_params(value)))
-                .collect(),
-        ),
-        _ => value.clone(),
-    }
-}
-
 pub(super) fn events(groups: &[EventGroup<'_>], requested: Option<&str>) -> String {
     use std::fmt::Write as _;
 
@@ -336,32 +311,48 @@ pub(super) fn local_time(ms: i64, now: i64, zone: &jiff::tz::TimeZone) -> Option
 pub(super) fn summary(
     action: &str,
     result: &Value,
-    list_text: &FlowListText,
     persona_managed: bool,
     install: &InstallText,
     now: i64,
     zone: &jiff::tz::TimeZone,
 ) -> String {
     let id = field(result, "flow_id");
-    let mut lines = match action {
+    let lines = match action {
         "install" => {
             let subject = format!("{id} v{}", version(&result["version"]));
             let line = match field(result, "state") {
-                "approved" if result["note"].is_string() => format!("{subject} stays removed. Install a new version to ask for approval again."),
+                "approved" if result["note"].is_string() => format!(
+                    "{subject} stays removed. Install a new version to ask for approval again."
+                ),
                 "approved" if result["new"] == false => {
                     let off = if install.off { " It is off." } else { "" };
                     return format!("{subject} unchanged.{off}{}", install.next);
                 }
                 "approved" if install.off => format!("{subject} is off."),
                 "approved" => format!("{subject} is on.{}", install.next),
-                "declined" if result["reason"] == "keys_ended" => format!("{subject} is off: the vault did not grant every key."),
-                "declined" if result["reason"] == "keys_deadline_elapsed" => format!("{subject} is off: the vault did not confirm the keys in time."),
-                "declined" => format!("The person declined {subject}. Install a new version to ask again."),
-                _ if result["waiting_on"] == "keys" => format!("{subject} waits for the vault to confirm its keys."),
-                _ if result["outcome"] == "deferred_persona_off" => format!("{subject} waits for the person to turn on persona flows."),
-                _ if result["note"].is_string() => format!("{subject} waits for the person's approval. They removed it before."),
+                "declined" if result["reason"] == "keys_ended" => {
+                    format!("{subject} is off: the vault did not grant every key.")
+                }
+                "declined" if result["reason"] == "keys_deadline_elapsed" => {
+                    format!("{subject} is off: the vault did not confirm the keys in time.")
+                }
+                "declined" => {
+                    format!("The person declined {subject}. Install a new version to ask again.")
+                }
+                _ if result["waiting_on"] == "keys" => {
+                    format!("{subject} waits for the vault to confirm its keys.")
+                }
+                _ if result["outcome"] == "deferred_persona_off" => {
+                    format!("{subject} waits for the person to turn on persona flows.")
+                }
+                _ if result["note"].is_string() => {
+                    format!("{subject} waits for the person's approval. They removed it before.")
+                }
                 _ => {
-                    let why = install.reason.as_deref().map_or_else(String::new, |why| format!(" {}", short(why)));
+                    let why = install
+                        .reason
+                        .as_deref()
+                        .map_or_else(String::new, |why| format!(" {}", short(why)));
                     format!("{subject} waits for the person's approval.{why}")
                 }
             };
@@ -384,98 +375,22 @@ pub(super) fn summary(
             );
             lines
         }
-        "list" => items(&result["flows"])
-            .iter()
-            .map(|flow| {
-                let run = &flow["last_run"];
-                let id = field(flow, "flow_id");
-                let state = match flow["install_hold"]["reason"].as_str() {
-                    _ if flow["over_reason"].is_string() || flow["over"] == "ended" => "ended".into(),
-                    _ if flow["over"].is_string() => format!("ended ({})", plain_reason(field(flow, "over"))),
-                    Some(reason) => format!("on hold: {}", plain_reason(reason)),
-                    _ if list_text.waiting.get(id).is_some_and(|why| flow["disabled"]["reason"] == why.as_str()) => {
-                        format!("off: {}", field(&flow["disabled"], "reason"))
-                    }
-                    None if flow["state"] == "enabled" => "on".into(),
-                    None if flow["disabled"]["by"] == "restore" && flow["disabled"]["reason"].is_string() => {
-                        format!("off: {}", plain_reason(field(&flow["disabled"], "reason")))
-                    }
-                    None if flow["state"] == "disabled" => match flow["disabled"]["reason"].as_str() {
-                        Some("disabled by request") if flow["disabled"]["by"] == "owner" => "off (you stopped it)".into(),
-                        Some(reason) => format!("off: {}", plain_reason(reason)),
-                        None => match flow["disabled"]["by"].as_str() {
-                            Some("owner") => "off (you stopped it)".into(),
-                            Some("operator") => "off (the person stopped it)".into(),
-                            _ => "off".into(),
-                        },
-                    },
-                    None if flow["pending_version"].is_number() || flow["state"] == "pending" => "waiting for approval".into(),
-                    None => "not approved".into(),
-                };
-                // Show parameter names and short values so instances of the same
-                // template can be told apart without printing full reminder notes.
-                let settable = list_text.settable.get(id);
-                let values = settable.map_or(&flow["params"], |copy| &copy.values);
-                let template = flow["template"]
-                    .as_str()
-                    .or(settable.map(|copy| copy.template.as_str()));
-                let instance = match (list_text.names.get(id), template) {
-                    (Some(name), _) => {
-                        let params = if values.is_null() {
-                            "{}".to_owned()
-                        } else {
-                            list_params(values).to_string()
-                        };
-                        format!("; {name} with params {params}")
-                    }
-                    (None, Some(template)) => {
-                        format!("; template {template} with params {}", list_params(values))
-                    }
-                    (None, None) => String::new(),
-                };
-                let approved = flow["approved_version"].as_u64().map_or_else(String::new, |v| format!(" v{v}"));
-                let mut line = format!("{id}{approved}: {state}{instance}");
-                if let Some(reason) = flow["over_reason"].as_str() {
-                    line.push_str(&format!(". {reason}"));
-                }
-                if let Some(v) = flow["pending_version"].as_u64() && !approved.is_empty() {
-                    line.push_str(&format!("; v{v} waits for approval"));
-                }
-                if flow["needs_reconcile"] == true {
-                    line.push_str("; a run needs the person's decision");
-                }
-                let last = match run["state"].as_str() {
-                    Some("failed") => Some("failed"),
-                    Some("cancelled") => Some("was cancelled"),
-                    Some("engine_mismatch") => Some("stopped after a change to the runtime or code"),
-                    _ => None,
-                };
-                if let Some(last) = last {
-                    line.push_str(&format!("; last run {last}"));
-                    if let Some(at) = run["ended_at"].as_i64().and_then(|ms| local_time(ms, now, zone)) {
-                        line.push_str(&format!(" {at}"));
-                    }
-                    if let Some(error) = run["error"].as_str().or_else(|| run["error_kind"].as_str()) {
-                        line.push_str(&format!(": {}", short(error)));
-                    }
-                }
-                if let Some(copy) = settable {
-                    line.push_str(&format!(
-                        ". To change settings, instantiate {} without expires_in; omitted params use their defaults.",
-                        copy.template
-                    ));
-                }
-                line
-            })
-            .collect(),
         "enable" | "disable" => {
             let state = if action == "enable" { "on" } else { "off" };
-            let already = if result["changed"] == false { "already " } else { "" };
+            let already = if result["changed"] == false {
+                "already "
+            } else {
+                ""
+            };
             vec![format!("{id} is {already}{state}.")]
         }
         "instantiate" => {
-            let expires = result["expires_at"].as_i64().and_then(|ms| local_time(ms, now, zone));
-            let next = result["next_fire_at_ms"].as_i64().and_then(|ms| local_time(ms, now, zone));
+            let expires = result["expires_at"]
+                .as_i64()
+                .and_then(|ms| local_time(ms, now, zone));
+            let next = result["next_fire_at_ms"]
+                .as_i64()
+                .and_then(|ms| local_time(ms, now, zone));
             let paused = result["paused"] == true;
             let mut line = if persona_managed {
                 format!("Updated {id} (from your persona or an ability).")
@@ -504,19 +419,6 @@ pub(super) fn summary(
         )],
         _ => vec!["Flow action completed.".into()],
     };
-    if list_text.over_instances > 0 {
-        lines.push(format!(
-            "{} ended template instances not shown.",
-            list_text.over_instances
-        ));
-    }
-    if lines.is_empty() {
-        lines.push("No flows.".into());
-    }
-    if !list_text.templates.is_empty() {
-        lines.push("Templates:".into());
-        lines.extend(list_text.templates.iter().map(|line| format!("- {line}")));
-    }
     lines.join("\n")
 }
 
