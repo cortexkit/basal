@@ -3,13 +3,17 @@ use std::{collections::BTreeMap, path::PathBuf};
 use cortexkit_causes::{CauseList, Causes};
 use serde_json::Value;
 
+use crate::phone_vector_rows::{strip_new_phone_fields, strip_new_phone_fields_in_all};
+
 pub(crate) fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/flows-causes-v1-pretag")
 }
 
 pub(crate) fn pin(name: &str, value: &impl serde::Serialize) {
     let path = dir().join(name);
-    let encoded = serde_json::to_string_pretty(value).unwrap() + "\n";
+    let mut value = serde_json::to_value(value).unwrap();
+    strip_new_phone_fields_in_all(&mut value);
+    let encoded = serde_json::to_string_pretty(&value).unwrap() + "\n";
     if std::env::var_os("BASAL_CAPTURE_FLOW_CAUSES").is_some() {
         std::fs::write(&path, &encoded).unwrap();
     }
@@ -85,6 +89,7 @@ pub(crate) fn pin_phone_changes<K: Clone + Ord + serde::Serialize>(
     let changed = answers
         .iter_mut()
         .filter_map(|(name, answer)| {
+            strip_new_phone_fields(answer);
             let raw = answer.clone();
             legacy_phone(answer);
             (raw != *answer).then(|| (name.clone(), raw))
@@ -96,7 +101,12 @@ pub(crate) fn pin_phone_changes<K: Clone + Ord + serde::Serialize>(
 pub(crate) fn legacy_catalog_exchanges(exchanges: &mut BTreeMap<String, String>, sample: &str) {
     let mut changed = BTreeMap::new();
     for (name, exchange) in exchanges {
-        let raw: Value = serde_json::from_str(exchange).unwrap();
+        let mut raw: Value = serde_json::from_str(exchange).unwrap();
+        let method = raw["request"]["method"].as_str().unwrap_or_default();
+        if !matches!(method, "flow.overview" | "flow.details") {
+            continue;
+        }
+        strip_new_phone_fields(&mut raw["response"]["result"]);
         let mut legacy = raw.clone();
         match raw["request"]["method"].as_str() {
             Some("flow.overview") => legacy_overview(&mut legacy["response"]["result"]),
@@ -105,8 +115,8 @@ pub(crate) fn legacy_catalog_exchanges(exchanges: &mut BTreeMap<String, String>,
         }
         if raw != legacy {
             changed.insert(name.clone(), raw);
-            *exchange = serde_json::to_string_pretty(&legacy).unwrap() + "\n";
         }
+        *exchange = serde_json::to_string_pretty(&legacy).unwrap() + "\n";
     }
     pin(sample, &changed);
 }

@@ -99,9 +99,8 @@ async fn unproven_keys_stay_paused_until_a_new_card_and_matching_grant() {
                 .new_runs()
                 .is_empty()
         );
-        // A timeout supplies no answer for the submit to reuse.
-        let reads = if status == Reply::Unanswered { 2 } else { 1 };
-        let mut expected = vec![f.copied_id.as_str(); reads];
+        // The submit reuses what the review found, also that nothing answered.
+        let mut expected = vec![f.copied_id.as_str()];
         assert_eq!(*f.vault.status_reads.lock().unwrap(), expected);
         let refused = f
             .module

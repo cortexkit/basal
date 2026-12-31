@@ -566,7 +566,9 @@ fn samples(overview: &Value, details: &Value) {
     let write = std::env::var_os("BASAL_WRITE_VECTORS").is_some();
     let mut sums = String::new();
     for (name, value) in [("details.json", details), ("overview.json", overview)] {
-        let text = serde_json::to_string_pretty(value).unwrap() + "\n";
+        let mut value = value.clone();
+        crate::phone_vector_rows::strip_new_phone_fields_in_all(&mut value);
+        let text = serde_json::to_string_pretty(&value).unwrap() + "\n";
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(text.as_bytes())));
         if write {
             std::fs::write(dir.join(name), &text).unwrap();

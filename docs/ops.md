@@ -1078,6 +1078,21 @@ reads are integer Unix epoch milliseconds, with `*_at_ms` names
   per manifest, not a schedule array. Template timestamps are parameter-resolved.
 - `last_run`: `{at_ms, outcome}` for the latest finished run by finish time,
   or null. No run output appears here.
+- `next_run_at_ms`: the stored next due time of an active schedule, even if it
+  is already due. Omitted when there's no next due time, or when the automation
+  is paused, waiting for approval, held, or removed.
+- `summary`: the first sentence of `purpose`, cleaned to one plain line and at
+  most 80 characters, ending in `…` if shortened. A dot, `!` or `?` ends the
+  sentence when followed by a space and a capital letter or the end of the line;
+  dots in versions, file names and common abbreviations such as `e.g.` do not
+  split the sentence.
+- `kind`: `{id, title?, summary?}` for a packaged automation. Use `id` to group
+  copies, including those still running under a superseded package name. The
+  kind's words come from the newest approved package version. For Catalog
+  packages they come from the installed version, or the newest version still
+  used by a live copy if no version is installed. If no such version is
+  available, the row's manifest supplies the words. An unpackaged automation
+  has no `kind`; the existing `template`, `persona` and `title` keep their meanings.
 - Template instances additionally have `template` and `expires_at_ms`.
 - Template and package instances have `params`, the values they run with, also
   the defaults of an ensured copy (`{}` for a package without parameters).
@@ -1190,8 +1205,11 @@ and finished-run changes. The end of a template instance's time is such a change
 because basal then notes that it announced the end. For an archived or moving
 agent it notes that only once the agent is back, so an open watch drops the
 row with the next change of anything else. Approving a new package or template version can
-change a copy's name or icon without changing its running version. The watch
-also wakes when core starts, updates or clears a temporary install hold
+change a copy's name, icon or kind without changing its running version.
+Superseding a package can also change its copies' kind. Schedule advances do
+not wake the watch by themselves; the watch picks up the new due time when a
+run finishes. The watch also wakes when core starts, updates or clears a
+temporary install hold
 (for example, because [catalog status is stale](#packagecatalog_status)),
 when a live run starts or stops needing operator reconciliation of an
 unknown call outcome, or when an agent is archived or brought back. No timer
@@ -1259,6 +1277,7 @@ Uses the same admission and refusals as `flow.overview`, and also admits Agent C
 The reply is `{templates: [...]}`, ordered by `name`, one row per template
 or package that has an approved version. There is no paging. Each row gives
 the newest approved `version`, `name`, `title` (null if not declared), `purpose`,
+its one-line `summary` (as in `flow.overview`),
 and `params` in the order declared in that version's manifest. The row also
 has `icon` when declared. Each parameter
 has `name`, `type`, `required` (true for all current declarations), and its
@@ -1521,6 +1540,14 @@ for moved flows and instances whose time is up in
 `phone_vectors_match_real_dispatch_and_sha256sums` checks every byte against
 real dispatch. Set `BASAL_PRINT_PHONE_VECTORS=1` for that test with `--nocapture`
 to print the generated file map when intentionally updating the contract.
+
+[`flows-phone-v1-kind-summary-pretag`](../test-vectors/flows-phone-v1-kind-summary-pretag/)
+shows three Catalog reminder copies for two Fonsos and an old copy that shares
+their new kind. Its overview also has a persona copy, an automation managed by
+a module, and a Fonso's own unpackaged automation with a long purpose. The
+overview and old reminder details show one-time due times; the Fonso's own
+automation has a recurring schedule. The templates reply shows how the
+Catalog reminder's purpose is shortened in the listing.
 
 ## Health and owner notices
 

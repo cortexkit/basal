@@ -729,10 +729,11 @@ fn catalog_templates_phone_vectors_use_installed_and_pinned_versions() {
         .unwrap();
     assert_eq!(details["manifest"], template_manifest(TEMPLATE, 1));
     assert_eq!(details["version"], 1);
-    for (name, value) in [
+    for (name, mut value) in [
         ("templates-catalog-template.json", list),
         ("details-catalog-template.json", details),
     ] {
+        crate::phone_vector_rows::strip_new_phone_fields(&mut value);
         record_vector(
             "flows-phone-v1",
             "BASAL_RECORD_CATALOG_TEMPLATE_PHONE_VECTORS",

@@ -292,6 +292,10 @@ fn restored_resume_vectors_match_real_handlers_and_sha256sums() {
     key_vectors(&mut values);
     values.insert("ordinary-resume.json", ordinary_control());
 
+    values
+        .values_mut()
+        .for_each(crate::phone_vector_rows::strip_new_phone_fields_in_all);
+
     let dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/restore-resume-v1-pretag");
     let write = std::env::var_os("BASAL_WRITE_VECTORS").is_some();
