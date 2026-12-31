@@ -1,0 +1,199 @@
+{
+  "card_facts": {
+    "@cortexkit/flow-github-ci-watch": {
+      "basal_id": "cortexkit--flow-github-ci-watch",
+      "code_hash": "0986cb23f912c8d22cad4c4430fe6d4a5524d8eba451709d1551a294b25b2d9a",
+      "update": {
+        "clears_values": false,
+        "growth": [
+          {
+            "item": "template",
+            "kind": "template_changed"
+          }
+        ],
+        "wider": true
+      },
+      "version": 6
+    },
+    "@cortexkit/flow-github-repo-events": {
+      "basal_id": "cortexkit--flow-github-repo-events",
+      "code_hash": "2ef58e8e4e4a00bc9b14e7b2ea4ba658f57b9dbb7f7fb344445a66c125ad12dc",
+      "update": {
+        "clears_values": false,
+        "growth": [
+          {
+            "item": "template",
+            "kind": "template_changed"
+          }
+        ],
+        "wider": true
+      },
+      "version": 9
+    },
+    "@cortexkit/flow-review-findings": {
+      "basal_id": "cortexkit--flow-review-findings",
+      "code_hash": "11e9e2b35b011ef9741a7f7d5456e8ce8d58a1fc1528d5d46a7df5b125b487ef",
+      "update": {
+        "clears_values": false,
+        "growth": [
+          {
+            "item": "template",
+            "kind": "template_changed"
+          }
+        ],
+        "wider": true
+      },
+      "version": 6
+    }
+  },
+  "card_section": "Template update\nUpdate “GitHub CI failures” to version 6?\nPackage: cortexkit--flow-github-ci-watch\nVersion: 6\nSends digests to: This Fonso, may wake it\nEvent trigger: github_ci_job_failed from plexus: runs only when branch (set for each copy) and repo (set for each copy)\nEvent trigger: github_ci_run_completed from plexus: runs only when branch (set for each copy) and repo (set for each copy)\nSetting: branch: Text up to 256 bytes\nSetting: main_branch: Text up to 256 bytes\nSetting: note: Text up to 1024 bytes\nSetting: repo: Text up to 200 bytes\nCopies per Fonso: At most 100\nHow long a copy lives: Until stopped\nRuns as: Fonsos can start copies of this template for themselves.\nWhat it does: Tells a Fonso about failed GitHub CI jobs in the repositories and branches it chose. Each failed job is reported at once, gathered into one digest item per run attempt with the Fonso's note and links to the jobs and the run. A failure on the main branch wakes the Fonso; failures on other branches wait for its next wake. When a reported run later turns green, the item says so without waking it. It reads GitHub CI events from Service Connections and keeps a short record of reported jobs so none is reported twice. It writes nothing to GitHub or to any board, and runs until the Fonso stops it or an optional end date is reached.\nWhat changed: New copies can run until stopped. An end date is optional. Copies already running keep their end dates.\nplexus doesn't send its github_ci_job_failed event yet, so this automation won't run until it does.\nplexus doesn't send its github_ci_run_completed event yet, so this automation won't run until it does.\n\nTemplate update\nUpdate “GitHub activity” to version 9?\nPackage: cortexkit--flow-github-repo-events\nVersion: 9\nSends digests to: This Fonso, may wake it\nEvent trigger: github_issue_changed from plexus: runs only when repo (set for each copy)\nEvent trigger: github_pr_changed from plexus: runs only when repo (set for each copy)\nEvent trigger: github_release_published from plexus: runs only when repo (set for each copy)\nSetting: repo: Text up to 200 bytes\nCopies per Fonso: At most 100\nHow long a copy lives: Until stopped\nRuns as: Fonsos can start copies of this template for themselves.\nWhat it does: Wakes a Fonso when an issue or pull request opens in one GitHub repository, or when a person comments. Pushes, bot comments and releases go into its digest without waking it. The repository must belong to one of the Fonso's projects, or to its GitHub bot. When it starts, it checks whether notices for the repository will reach the Fonso, and says so if they won't. The watch reads event details from Service Connections and makes no changes on GitHub.\nWhat changed: New copies can run until stopped. An end date is optional. Copies already running keep their end dates. If the GitHub account is disconnected when the watch starts, the Fonso learns that the connection ended, not why. Release notices show the tag and the name, if any.\nplexus doesn't send its github_issue_changed event yet, so this automation won't run until it does.\nplexus doesn't send its github_pr_changed event yet, so this automation won't run until it does.\nplexus doesn't send its github_release_published event yet, so this automation won't run until it does.\nUpdates version 8, installed on your computers\nScript: + New version. The source view shows it.\n\nTemplate update\nUpdate “Pull request review feedback” to version 6?\nPackage: cortexkit--flow-review-findings\nVersion: 6\nSends digests to: This Fonso, may wake it\nEvent trigger: github_pr_review_comment_created from plexus: runs only when repo (set for each copy)\nEvent trigger: github_pr_review_submitted from plexus: runs only when repo (set for each copy)\nSetting: repo: Text up to 200 bytes\nCopies per Fonso: At most 100\nHow long a copy lives: Until stopped\nRuns as: Fonsos can start copies of this template for themselves.\nWhat it does: Wakes a Fonso when review feedback arrives on pull requests in one GitHub repository. It sends each inline review comment, with the pull request, file, line and comment text, and each review a person submits. A bot's review wakes the Fonso only when it requests changes. Feedback from the repository's own bot is skipped; to tell which bot that is, the watch reads the repository's GitHub app bindings from Service Connections. It reads only Service Connections events and those bindings, and writes nothing to GitHub or to any board.\nWhat changed: New copies can run until stopped. An end date is optional. Copies already running keep their end dates.\nplexus doesn't send its github_pr_review_comment_created event yet, so this automation won't run until it does.\nplexus doesn't send its github_pr_review_submitted event yet, so this automation won't run until it does.",
+  "flows": [
+    {
+      "flow": {
+        "can_change": [],
+        "can_read": [],
+        "explanation": "Tells a Fonso about failed GitHub CI jobs in the repositories and branches it chose. Each failed job is reported at once, gathered into one digest item per run attempt with the Fonso's note and links to the jobs and the run. A failure on the main branch wakes the Fonso; failures on other branches wait for its next wake. When a reported run later turns green, the item says so without waking it. It reads GitHub CI events from Service Connections and keeps a short record of reported jobs so none is reported twice. It writes nothing to GitHub or to any board, and runs until the Fonso stops it or an optional end date is reached.",
+        "extra": [
+          {
+            "label": "Notifies",
+            "value": "Wakes this Fonso"
+          },
+          {
+            "label": "Settings",
+            "value": "Branches: Text up to 256 bytes"
+          },
+          {
+            "label": "Settings",
+            "value": "Main branch: Text up to 256 bytes"
+          },
+          {
+            "label": "Settings",
+            "value": "Note: Text up to 1024 bytes"
+          },
+          {
+            "label": "Settings",
+            "value": "Repositories: Text up to 200 bytes"
+          },
+          {
+            "label": "Can call",
+            "value": "plexus: events get"
+          }
+        ],
+        "purpose": "Watch GitHub CI failures for one Fonso, updating one digest item per run attempt.",
+        "runs": "When plexus sends github ci job failed or plexus sends github ci run completed",
+        "source": {
+          "bytes": 9464,
+          "language": "javascript",
+          "member": "src/main.js",
+          "sha256": "2e1e45f17082b9ad24aa7dacd98ca393d2c77b69ac5234d570f938d315005690"
+        },
+        "title": "GitHub CI failures",
+        "update": {
+          "changes": "New copies can run until stopped. An end date is optional. Copies already running keep their end dates.",
+          "from_version": 5,
+          "rows": []
+        },
+        "warnings": [
+          "plexus doesn't send its github_ci_job_failed event yet, so this automation won't run until it does.",
+          "plexus doesn't send its github_ci_run_completed event yet, so this automation won't run until it does."
+        ]
+      },
+      "name": "@cortexkit/flow-github-ci-watch",
+      "status": "added",
+      "version": "6.0.0"
+    },
+    {
+      "flow": {
+        "can_change": [],
+        "can_read": [],
+        "explanation": "Wakes a Fonso when an issue or pull request opens in one GitHub repository, or when a person comments. Pushes, bot comments and releases go into its digest without waking it. The repository must belong to one of the Fonso's projects, or to its GitHub bot. When it starts, it checks whether notices for the repository will reach the Fonso, and says so if they won't. The watch reads event details from Service Connections and makes no changes on GitHub.",
+        "extra": [
+          {
+            "label": "Notifies",
+            "value": "Wakes this Fonso"
+          },
+          {
+            "label": "Settings",
+            "value": "Repository: Text up to 200 bytes"
+          },
+          {
+            "label": "Can call",
+            "value": "plexus: events get; plexus: github read"
+          }
+        ],
+        "purpose": "Send one Fonso a standing digest of issues, pull requests and releases in one GitHub repository.",
+        "runs": "When plexus sends github issue changed, plexus sends github pr changed or plexus sends github release published; When a Fonso starts a copy with settings: Repository",
+        "source": {
+          "bytes": 15863,
+          "language": "javascript",
+          "member": "src/main.js",
+          "sha256": "306f6af0d8f18f5ba29c8b6c35d5a5e74b9621d04b050c0d592229870c441563"
+        },
+        "title": "GitHub activity",
+        "update": {
+          "changes": "New copies can run until stopped. An end date is optional. Copies already running keep their end dates. If the GitHub account is disconnected when the watch starts, the Fonso learns that the connection ended, not why. Release notices show the tag and the name, if any.",
+          "from_version": 8,
+          "rows": [
+            {
+              "after": "New version. The source view shows it.",
+              "before": null,
+              "change": "changed",
+              "label": "Script"
+            }
+          ]
+        },
+        "warnings": [
+          "plexus doesn't send its github_issue_changed event yet, so this automation won't run until it does.",
+          "plexus doesn't send its github_pr_changed event yet, so this automation won't run until it does.",
+          "plexus doesn't send its github_release_published event yet, so this automation won't run until it does."
+        ]
+      },
+      "name": "@cortexkit/flow-github-repo-events",
+      "status": "added",
+      "version": "9.0.0"
+    },
+    {
+      "flow": {
+        "can_change": [],
+        "can_read": [],
+        "explanation": "Wakes a Fonso when review feedback arrives on pull requests in one GitHub repository. It sends each inline review comment, with the pull request, file, line and comment text, and each review a person submits. A bot's review wakes the Fonso only when it requests changes. Feedback from the repository's own bot is skipped; to tell which bot that is, the watch reads the repository's GitHub app bindings from Service Connections. It reads only Service Connections events and those bindings, and writes nothing to GitHub or to any board.",
+        "extra": [
+          {
+            "label": "Notifies",
+            "value": "Wakes this Fonso"
+          },
+          {
+            "label": "Settings",
+            "value": "Repository: Text up to 200 bytes"
+          },
+          {
+            "label": "Can call",
+            "value": "plexus: events get; plexus: github read"
+          }
+        ],
+        "purpose": "Wake a Fonso for actionable pull request review feedback in one repository.",
+        "runs": "When plexus sends github pr review comment created or plexus sends github pr review submitted",
+        "source": {
+          "bytes": 4930,
+          "language": "javascript",
+          "member": "src/main.js",
+          "sha256": "d35787537833ed31dbf6199b0384a0d3055fd89113140221410550858dce3329"
+        },
+        "title": "Pull request review feedback",
+        "update": {
+          "changes": "New copies can run until stopped. An end date is optional. Copies already running keep their end dates.",
+          "from_version": 5,
+          "rows": []
+        },
+        "warnings": [
+          "plexus doesn't send its github_pr_review_comment_created event yet, so this automation won't run until it does.",
+          "plexus doesn't send its github_pr_review_submitted event yet, so this automation won't run until it does."
+        ]
+      },
+      "name": "@cortexkit/flow-review-findings",
+      "status": "added",
+      "version": "6.0.0"
+    }
+  ],
+  "ok": true
+}

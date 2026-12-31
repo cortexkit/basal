@@ -2514,9 +2514,11 @@ impl InstallFiler {
                     }
                 };
                 if let (Some(growth), Some(facts)) = (growth, params["facts"].as_array_mut()) {
-                    facts.extend(growth.iter().map(|change| {
-                        card_render::growth_fact(&change.kind, &change.item, &catalog)
-                    }));
+                    facts.extend(
+                        growth
+                            .iter()
+                            .map(|change| card_render::growth_fact(change, &catalog)),
+                    );
                 }
                 if !self
                     .rt

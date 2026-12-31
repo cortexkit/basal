@@ -2223,7 +2223,7 @@ fn ongoing_template_refuses_an_explicit_end_outside_jiff_range() {
 
 #[test]
 fn ongoing_template_update_needs_approval_and_does_not_change_the_running_copy() {
-    use crate::grant_growth::{GrantVersion, Growth, compare};
+    use crate::grant_growth::{GrantVersion, compare};
     use crate::templates::TemplateError;
     use serde_json::json;
 
@@ -2240,12 +2240,14 @@ fn ongoing_template_update_needs_approval_and_does_not_change_the_running_copy()
         kinds: None,
         policies: &policies,
     };
+    let changes = compare(grants(&old), grants(&new));
     assert_eq!(
-        compare(grants(&old), grants(&new)),
-        [Growth {
-            kind: "template_changed".into(),
-            item: "template".into(),
-        }]
+        json!(changes),
+        json!([{"kind":"template_changed","item":"template"}])
+    );
+    assert_eq!(
+        crate::card_render::template_growth_text(&changes[0]).as_deref(),
+        Some("New copies can run until you stop them. Before, they ended after 30 days at most."),
     );
 
     f.rt.register_approved_package_fixture("return true;", &dated)

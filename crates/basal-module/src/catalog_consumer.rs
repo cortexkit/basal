@@ -35,6 +35,8 @@ pub(crate) const INSTALL_MARKER_KEY: &str = "catalog.install";
 const MODULE_OFF: &str = "module_off";
 /// The name in `accepts` that asks for `text` in growth entries.
 const GROWTH_TEXT: &str = "flow.growth_text";
+/// Readers that only name `flow.growth_text` reject `text` on template entries.
+const TEMPLATE_TEXT: &str = "flow.template_text";
 
 #[derive(Debug, Serialize)]
 struct Refusal {
@@ -271,10 +273,10 @@ impl Module {
                 .is_some_and(|codes| codes.iter().any(|code| code == MODULE_OFF));
         // Entorhinal's older versions refuse a member they don't know, so this
         // text goes only to a caller that names it.
-        let growth_text = params
-            .get("accepts")
-            .and_then(Value::as_array)
-            .is_some_and(|names| names.iter().any(|name| name == GROWTH_TEXT));
+        let accepts = params.get("accepts").and_then(Value::as_array);
+        let accepts = |name| accepts.is_some_and(|names| names.iter().any(|value| value == name));
+        let growth_text = accepts(GROWTH_TEXT);
+        let template_text = growth_text && accepts(TEMPLATE_TEXT);
         #[derive(Deserialize)]
         struct Params {
             packages: Vec<Value>,
@@ -309,6 +311,7 @@ impl Module {
             compact_v2,
             skip_module_off,
             growth_text,
+            template_text,
         ) {
             Ok(reply) => Ok(reply),
             Err(Failure::Content(refusal)) => {
@@ -342,6 +345,7 @@ impl Module {
         compact_v2: bool,
         skip_module_off: bool,
         growth_text: bool,
+        template_text: bool,
     ) -> Result<Value, Failure> {
         let mut flows = Vec::new();
         let mut skipped = Vec::new();
@@ -516,21 +520,24 @@ impl Module {
                         flow_facts["asks"] = json!(false);
                     }
                     if let Some(update) = review.update {
-                        let texts: Vec<_> = update
-                            .growth
-                            .iter()
-                            .map(|entry| {
-                                card_render::growth_text(&entry.kind, &entry.item, &catalog)
-                                    .filter(|_| growth_text)
-                            })
-                            .collect();
-                        let mut update = json!(update);
-                        for (index, text) in texts.into_iter().enumerate() {
-                            if let Some(text) = text {
-                                update["growth"][index]["text"] = json!(text);
+                        let mut facts = json!(update);
+                        if growth_text {
+                            for (index, entry) in update.growth.iter().enumerate() {
+                                let text = match (entry.kind.as_str(), template_text) {
+                                    ("template_changed", true) => {
+                                        card_render::template_growth_text(entry)
+                                    }
+                                    ("template_changed", false) => None,
+                                    _ => {
+                                        card_render::growth_text(&entry.kind, &entry.item, &catalog)
+                                    }
+                                };
+                                if let Some(text) = text {
+                                    facts["growth"][index]["text"] = json!(text);
+                                }
                             }
                         }
-                        flow_facts["update"] = update;
+                        flow_facts["update"] = facts;
                     }
                     facts.insert(root.item_id.clone(), flow_facts);
                 }

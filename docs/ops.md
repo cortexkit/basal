@@ -177,6 +177,14 @@ wording, so show the exact `item` beside it. It is absent when the provider
 describes nothing or each copy chooses the module. Unknown names in `accepts`
 are ignored.
 
+A caller that lists both `"flow.growth_text"` and `"flow.template_text"` in
+`accepts` can also get `text` on `template_changed` entries, whose `item` is
+still `template` or `params`. This is Basal's own wording about what the new
+version may allow, for example "New copies can run until you stop them. Before,
+they ended after 365 days at most." It also has at most 200 characters. With
+`"flow.growth_text"` alone, template entries still contain only `kind` and
+`item`.
+
 The reply also includes `flows`, an array of compact review views. Each entry
 has the catalog `name` and `version`, and a `flow` object describing its grants
 and behavior. An oversized compact view is omitted from `flows` without

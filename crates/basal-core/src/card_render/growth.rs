@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use super::structure::clean;
 use super::words;
+use crate::grant_growth::TemplateChange;
 use crate::manifest::Claim;
 
 /// One line of the card for a [`Growth`](crate::grant_growth::Growth) entry. An
@@ -16,6 +17,93 @@ pub(super) fn sentence(kind: &str, item: &str, catalog: &[Value]) -> String {
         .or_else(|| plain(kind, item, catalog))
         .unwrap_or_else(|| format!("{}: {item}", kind.replace('_', " ")));
     clean(&words, false)
+}
+
+pub(super) fn template_sentence(changes: &[TemplateChange]) -> Option<String> {
+    let lines: Vec<_> = changes.iter().map(template_change).collect();
+    lines.first()?;
+    let text = lines.join(" ");
+    if text.chars().count() <= super::GROWTH_TEXT_MAX_CHARS {
+        return Some(text);
+    }
+    // Keep complete sentences when the entries sharing one kind and item do
+    // not all fit in the review's text field.
+    let tail = " Other template rules also changed.";
+    let mut kept = String::new();
+    for line in &lines {
+        let separator = if kept.is_empty() { "" } else { " " };
+        if kept.chars().count() + separator.len() + line.chars().count() + tail.len()
+            > super::GROWTH_TEXT_MAX_CHARS
+        {
+            break;
+        }
+        kept.push_str(separator);
+        kept.push_str(line);
+    }
+    Some(format!("{kept}{tail}").trim_start().to_owned())
+}
+
+fn template_change(change: &TemplateChange) -> String {
+    match change {
+        TemplateChange::CopiesPerAgent { before, after } => {
+            format!("A Fonso can have up to {after} copies, before {before}.")
+        }
+        TemplateChange::CopiesInAll {
+            before,
+            after: Some(after),
+        } => {
+            format!("Up to {after} copies can run in all, before {before}.")
+        }
+        TemplateChange::CopiesInAll {
+            before,
+            after: None,
+        } => {
+            format!(
+                "There is no longer a total limit on copies. Before, up to {before} could run in all."
+            )
+        }
+        TemplateChange::Lifetime {
+            before_ms,
+            after_ms,
+        } => {
+            let before = duration_words(*before_ms);
+            match after_ms {
+                Some(after) => format!(
+                    "New copies can run for up to {}. Before, they ended after {before} at most.",
+                    duration_words(*after)
+                ),
+                None => format!(
+                    "New copies can run until you stop them. Before, they ended after {before} at most."
+                ),
+            }
+        }
+        TemplateChange::DueDate(true) => {
+            "Board items that wait for it now show its time as their due date.".into()
+        }
+        TemplateChange::DueDate(false) => {
+            "Board items that wait for it no longer show its time as their due date.".into()
+        }
+        TemplateChange::Setting(title) => {
+            format!(
+                "The setting \"{}\" allows more than before.",
+                clean(title, false)
+            )
+        }
+        TemplateChange::Unclassified => {
+            "A template rule changed and may allow more than before.".into()
+        }
+    }
+}
+
+fn duration_words(ms: i64) -> String {
+    for (unit_ms, unit) in [(86_400_000, "day"), (3_600_000, "hour"), (60_000, "minute")] {
+        if ms % unit_ms == 0 {
+            let count = ms / unit_ms;
+            return format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
+        }
+    }
+    let seconds = ms / 1_000;
+    format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
 }
 
 /// A change to one operation, in its provider's own words.
