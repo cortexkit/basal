@@ -1,0 +1,100 @@
+{
+  "allowed_actions": [
+    "pause",
+    "uninstall"
+  ],
+  "audience": {
+    "id": "agent_phone_owner",
+    "kind": "agent"
+  },
+  "disabled": null,
+  "expires_at_ms": 1777597200000,
+  "flow_id": "remind-at_bf03e540e8593e4e",
+  "installs": [],
+  "kind": {
+    "id": "cortexkit--flow-remind-at",
+    "summary": "Send a reminder at a chosen time.",
+    "title": "Timed reminder"
+  },
+  "last_run": null,
+  "made_by": {
+    "agent_id": "agent_phone_owner",
+    "kind": "agent"
+  },
+  "manifest": {
+    "audience": {
+      "id": "$self",
+      "kind": "agent"
+    },
+    "explanation": "Exercises the declared trigger and grants for a test, without additional effects.",
+    "id": "remind-at",
+    "ops": [
+      {
+        "module": "mock",
+        "op": "echo"
+      },
+      {
+        "module": "mock",
+        "op": "send"
+      }
+    ],
+    "params": {
+      "at": {
+        "max_ahead": "1d",
+        "type": "timestamp"
+      },
+      "note": {
+        "max_bytes": 512,
+        "type": "string"
+      }
+    },
+    "purpose": "Send a reminder using the old package.",
+    "sinks": [
+      {
+        "agent": "$audience",
+        "digest_max": "piggyback"
+      }
+    ],
+    "template": {
+      "fire_is_due": true,
+      "max_lifetime": "1h",
+      "max_per_agent": 4
+    },
+    "title": "Old reminder",
+    "trigger": {
+      "schedule": {
+        "at": "$params.at",
+        "missed": "once"
+      }
+    },
+    "version": 1
+  },
+  "name": {
+    "parts": [
+      {
+        "text": "Send the old reminder"
+      }
+    ],
+    "text": "Send the old reminder"
+  },
+  "next_run_at_ms": 1777595400000,
+  "owner": "agent_phone_owner",
+  "params": {
+    "at": "2026-05-01T00:30:00Z",
+    "note": "Send the old reminder"
+  },
+  "purpose": "Send a reminder using the old package.",
+  "runs": [],
+  "state": "enabled",
+  "summary": "Send a reminder using the old package.",
+  "template": "remind-at",
+  "title": "Send the old reminder",
+  "trigger": "at 2026-05-01 00:30:00 UTC",
+  "version": 1,
+  "when": {
+    "repeats": false,
+    "schedule": {
+      "at": "2026-05-01T00:30:00Z"
+    }
+  }
+}

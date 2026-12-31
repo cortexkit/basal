@@ -45,7 +45,8 @@ fn check_samples(samples: [(&str, Value); 3]) {
             );
         }
     };
-    for (name, reply) in samples {
+    for (name, mut reply) in samples {
+        common::phone_vector_rows::strip_new_phone_fields(&mut reply);
         let bytes = serde_json::to_string_pretty(&reply).unwrap() + "\n";
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes.as_bytes())));
         check(name, bytes);

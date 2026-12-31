@@ -179,7 +179,8 @@ fn check_vectors(vectors: [(&str, Value); 6]) {
             (file.into(), digest.into())
         })
         .collect();
-    for (name, value) in vectors {
+    for (name, mut value) in vectors {
+        crate::phone_vector_rows::strip_new_phone_fields(&mut value);
         let actual = serde_json::to_string_pretty(&value).unwrap() + "\n";
         let digest = format!("{:x}", Sha256::digest(actual.as_bytes()));
         if write {

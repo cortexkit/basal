@@ -1,0 +1,70 @@
+{
+  "templates": [
+    {
+      "copies": 3,
+      "made_by": {
+        "agents": true
+      },
+      "name": "cortexkit--flow-remind-at",
+      "params": [
+        {
+          "max_ahead": "1d",
+          "name": "at",
+          "required": true,
+          "type": "timestamp"
+        },
+        {
+          "max_bytes": 512,
+          "name": "note",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "purpose": "Send a reminder at a chosen time. The owner picks the time.",
+      "requires": {
+        "modules": [
+          "mock"
+        ]
+      },
+      "summary": "Send a reminder at a chosen time.",
+      "title": "Timed reminder",
+      "version": 2
+    },
+    {
+      "copies": 1,
+      "made_by": {},
+      "name": "module-notes",
+      "params": [],
+      "purpose": "A test flow.",
+      "requires": {
+        "modules": [
+          "mock",
+          "plexus"
+        ]
+      },
+      "summary": "A test flow.",
+      "title": "File module notes",
+      "version": 1
+    },
+    {
+      "copies": 1,
+      "made_by": {
+        "personas": [
+          "alfonso"
+        ]
+      },
+      "name": "persona-board-notes",
+      "params": [],
+      "purpose": "A test flow.",
+      "requires": {
+        "modules": [
+          "mock",
+          "plexus"
+        ]
+      },
+      "summary": "A test flow.",
+      "title": "File board notes",
+      "version": 1
+    }
+  ]
+}

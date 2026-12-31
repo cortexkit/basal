@@ -10,7 +10,7 @@ async fn refusal(harness: &mut ModuleHarness, route: RouteHandle, params: Value)
     json!({"error": serde_json::from_slice::<Value>(&frame.body).unwrap()})
 }
 
-async fn vectors() -> BTreeMap<&'static str, Value> {
+async fn vectors() -> (BTreeMap<&'static str, Value>, Value) {
     let f = Fixture::new();
     add(&f, &MANY);
     let mut harness = f.harness().await;
@@ -45,6 +45,7 @@ async fn vectors() -> BTreeMap<&'static str, Value> {
     f.clock.set(T0 + 3_000);
     tokio::time::advance(WINDOW).await;
     values.insert("changes.json", next(&mut harness).await);
+    let changes_read = f.read(&Caller::OperatorApp, json!({}));
 
     f.clock.set(T0 + 6_000);
     f.module
@@ -100,18 +101,32 @@ async fn vectors() -> BTreeMap<&'static str, Value> {
         refusal(&mut harness, route, json!({"changes":true})).await,
     );
     harness.shutdown().await;
-    values
+    (values, changes_read)
 }
 
 #[tokio::test(start_paused = true)]
 async fn overview_watch_v2_vectors_match_real_handler_and_sha256sums() {
-    let values = vectors().await;
+    let (mut values, changes_read) = vectors().await;
     let changes = &values["changes.json"];
     assert_eq!(values["snapshot.json"]["frame"], "snapshot");
     assert_eq!(changes["frame"], "changes");
     assert_eq!(changes["base"], values["snapshot.json"]["digest"]);
     assert_eq!(changes["gone"], json!(["flow-b"]));
     assert_eq!(values["fallback-snapshot.json"]["frame"], "snapshot");
+
+    let changes = legacy_watch_changes(
+        changes.clone(),
+        &values["snapshot.json"]["body"],
+        &changes_read,
+    );
+    values.insert("changes.json", changes);
+    for name in ["snapshot.json", "fallback-snapshot.json"] {
+        let frame = values.get_mut(name).unwrap();
+        *frame = legacy_watch_snapshot(std::mem::take(frame));
+    }
+    crate::phone_vector_rows::strip_new_phone_fields(
+        values.get_mut("overview-only-removed.json").unwrap(),
+    );
 
     let files: BTreeMap<_, _> = values
         .iter()
@@ -157,7 +172,11 @@ async fn overview_watch_vectors_carry_run_causes_in_snapshots_and_changes() {
         "../../../test-vectors/flows-overview-watch-v2/snapshot.json"
     ))
     .unwrap();
-    assert_eq!(opened, recorded, "starting snapshot for the changes frame");
+    assert_eq!(
+        legacy_watch_snapshot(opened.clone()),
+        recorded,
+        "starting snapshot for the changes frame"
+    );
     let clock = &f.clock;
     clock.set(T0 + 1_000);
     f.module
@@ -254,6 +273,7 @@ async fn overview_watch_vectors_carry_run_causes_in_snapshots_and_changes() {
     );
     cause_samples::pin(
         "watch.json",
-        &json!({"snapshot":snapshot,"changes":changed,"error":watch["error"]}),
+        &json!({"snapshot":legacy_watch_snapshot(snapshot),
+             "changes":legacy_watch_changes(changed, &opened["body"], &read),"error":watch["error"]}),
     );
 }

@@ -131,9 +131,10 @@ impl OverviewChanges {
                 outbox_dirty.store(true, Ordering::Relaxed);
             }
             if database == "main"
-                && matches!(
-                    table,
-                    "flows"
+                && ((table == "package_owners" && action == Action::SQLITE_UPDATE)
+                    || matches!(
+                        table,
+                        "flows"
                         | "installs"
                         | "install_cards"
                         | "catalog_installs"
@@ -147,7 +148,7 @@ impl OverviewChanges {
                         | "run_history"
                         // Says why a moved flow doesn't run yet.
                         | "agent_move_pending"
-                )
+                    ))
             {
                 dirty.store(true, Ordering::Relaxed);
             }

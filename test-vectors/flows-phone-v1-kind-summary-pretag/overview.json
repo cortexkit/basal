@@ -1,0 +1,323 @@
+{
+  "as_of_ms": 1777593600000,
+  "flows": [
+    {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
+      "audience": {
+        "id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "cortexkit--flow-remind-at_236eba6a924b22bb",
+      "kind": {
+        "id": "cortexkit--flow-remind-at",
+        "summary": "Send a reminder at a chosen time.",
+        "title": "Timed reminder"
+      },
+      "last_run": null,
+      "made_by": {
+        "agent_id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "name": {
+        "parts": [
+          {
+            "text": "Email the team"
+          }
+        ],
+        "text": "Email the team"
+      },
+      "next_run_at_ms": 1777595400000,
+      "owner": "agent_phone_owner",
+      "params": {
+        "at": "2026-05-01T00:30:00Z",
+        "note": "Email the team"
+      },
+      "purpose": "Remind the owner at the time they chose.",
+      "state": "enabled",
+      "summary": "Remind the owner at the time they chose.",
+      "template": "cortexkit--flow-remind-at",
+      "title": "Email the team",
+      "trigger": "at 2026-05-01 00:30:00 UTC",
+      "version": 1,
+      "when": {
+        "repeats": false,
+        "schedule": {
+          "at": "2026-05-01T00:30:00Z"
+        }
+      }
+    },
+    {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
+      "audience": {
+        "id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "cortexkit--flow-remind-at_48e67e2818ea63df",
+      "kind": {
+        "id": "cortexkit--flow-remind-at",
+        "summary": "Send a reminder at a chosen time.",
+        "title": "Timed reminder"
+      },
+      "last_run": null,
+      "made_by": {
+        "agent_id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "name": {
+        "parts": [
+          {
+            "text": "Order filters"
+          }
+        ],
+        "text": "Order filters"
+      },
+      "next_run_at_ms": 1777595400000,
+      "owner": "agent_phone_owner",
+      "params": {
+        "at": "2026-05-01T00:30:00Z",
+        "note": "Order filters"
+      },
+      "purpose": "Remind the owner at the time they chose.",
+      "state": "enabled",
+      "summary": "Remind the owner at the time they chose.",
+      "template": "cortexkit--flow-remind-at",
+      "title": "Order filters",
+      "trigger": "at 2026-05-01 00:30:00 UTC",
+      "version": 1,
+      "when": {
+        "repeats": false,
+        "schedule": {
+          "at": "2026-05-01T00:30:00Z"
+        }
+      }
+    },
+    {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
+      "audience": {
+        "id": "agent_phone_target",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "cortexkit--flow-remind-at_b88339c255ded77d",
+      "kind": {
+        "id": "cortexkit--flow-remind-at",
+        "summary": "Send a reminder at a chosen time.",
+        "title": "Timed reminder"
+      },
+      "last_run": null,
+      "made_by": {
+        "agent_id": "agent_phone_target",
+        "kind": "agent"
+      },
+      "name": {
+        "parts": [
+          {
+            "text": "Check the report"
+          }
+        ],
+        "text": "Check the report"
+      },
+      "next_run_at_ms": 1777595400000,
+      "owner": "agent_phone_target",
+      "params": {
+        "at": "2026-05-01T00:30:00Z",
+        "note": "Check the report"
+      },
+      "purpose": "Remind the owner at the time they chose.",
+      "state": "enabled",
+      "summary": "Remind the owner at the time they chose.",
+      "template": "cortexkit--flow-remind-at",
+      "title": "Check the report",
+      "trigger": "at 2026-05-01 00:30:00 UTC",
+      "version": 1,
+      "when": {
+        "repeats": false,
+        "schedule": {
+          "at": "2026-05-01T00:30:00Z"
+        }
+      }
+    },
+    {
+      "allowed_actions": [
+        "pause"
+      ],
+      "audience": {
+        "id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "flow_id": "module-notes_88ff8d5c0b603ca1",
+      "kind": {
+        "id": "module-notes",
+        "summary": "A test flow.",
+        "title": "File module notes"
+      },
+      "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "magic-context"
+      },
+      "managed_by": {
+        "kind": "module",
+        "module": "magic-context"
+      },
+      "owner": "agent_phone_owner",
+      "params": {},
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "summary": "A test flow.",
+      "title": "File module notes",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    },
+    {
+      "allowed_actions": [
+        "pause"
+      ],
+      "audience": {
+        "id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "flow_id": "persona-board-notes_761c7041935da933",
+      "kind": {
+        "id": "persona-board-notes",
+        "summary": "A test flow.",
+        "title": "File board notes"
+      },
+      "last_run": null,
+      "made_by": {
+        "kind": "module",
+        "module": "prefrontal"
+      },
+      "managed_by": {
+        "kind": "persona",
+        "persona_id": "alfonso"
+      },
+      "owner": "agent_phone_owner",
+      "params": {},
+      "persona": {
+        "id": "alfonso",
+        "module": "prefrontal",
+        "off": false,
+        "package": "persona-board-notes",
+        "reason": null,
+        "source_kind": "module"
+      },
+      "purpose": "A test flow.",
+      "state": "enabled",
+      "summary": "A test flow.",
+      "title": "File board notes",
+      "trigger": "on plexus pull_request_review",
+      "version": 1,
+      "when": {
+        "events": [
+          {
+            "module": "plexus",
+            "name": "pull_request_review"
+          }
+        ],
+        "repeats": true
+      }
+    },
+    {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
+      "audience": null,
+      "disabled": null,
+      "flow_id": "phone-interval-notes",
+      "last_run": null,
+      "next_run_at_ms": 1777594500000,
+      "owner": "agent_phone_owner",
+      "purpose": "Summarize recent changes from every project and send the results to the owner without repeating entries from the previous report.",
+      "state": "enabled",
+      "summary": "Summarize recent changes from every project and send the results to the owner…",
+      "title": "Summarize project changes",
+      "trigger": "every 15 minutes",
+      "version": 1,
+      "when": {
+        "repeats": true,
+        "schedule": {
+          "interval": "15m"
+        }
+      }
+    },
+    {
+      "allowed_actions": [
+        "pause",
+        "uninstall"
+      ],
+      "audience": {
+        "id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "disabled": null,
+      "expires_at_ms": 1777597200000,
+      "flow_id": "remind-at_bf03e540e8593e4e",
+      "kind": {
+        "id": "cortexkit--flow-remind-at",
+        "summary": "Send a reminder at a chosen time.",
+        "title": "Timed reminder"
+      },
+      "last_run": null,
+      "made_by": {
+        "agent_id": "agent_phone_owner",
+        "kind": "agent"
+      },
+      "name": {
+        "parts": [
+          {
+            "text": "Send the old reminder"
+          }
+        ],
+        "text": "Send the old reminder"
+      },
+      "next_run_at_ms": 1777595400000,
+      "owner": "agent_phone_owner",
+      "params": {
+        "at": "2026-05-01T00:30:00Z",
+        "note": "Send the old reminder"
+      },
+      "purpose": "Send a reminder using the old package.",
+      "state": "enabled",
+      "summary": "Send a reminder using the old package.",
+      "template": "remind-at",
+      "title": "Send the old reminder",
+      "trigger": "at 2026-05-01 00:30:00 UTC",
+      "version": 1,
+      "when": {
+        "repeats": false,
+        "schedule": {
+          "at": "2026-05-01T00:30:00Z"
+        }
+      }
+    }
+  ],
+  "removed_count": 0,
+  "removed_next_cursor": null
+}

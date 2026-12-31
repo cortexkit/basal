@@ -12,7 +12,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::types::Null;
 use serde::Serialize;
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry as MapEntry};
 use std::time::Instant;
 
 fn read_failure(caller: &Caller, error: OpError) -> OpError {
@@ -56,6 +56,7 @@ fn log_slow_flow_read(
 
 struct Entry {
     value: Value,
+    package: Option<String>,
     /// The values the flow runs with, which word its name.
     bound_params: Value,
     manifest: Option<Manifest>,
@@ -297,10 +298,9 @@ impl Module {
         }
         let removed_next_cursor =
             (removed_page.len() > removed_limit).then(|| removed_page[removed_limit - 1].encode());
-        let mut flows = Vec::new();
-        for mut entry in entries {
+        for entry in &mut entries {
             self.decorate(
-                &mut entry,
+                entry,
                 &mut workspace_names,
                 &mut agent_names,
                 |id| match directory() {
@@ -309,14 +309,19 @@ impl Module {
                 },
                 &mut workspaces_ms,
             );
-            flows.push(entry.value);
         }
         // Filtering may need the live catalog. Look up history only after it
         // has picked the visible rows, with no catalog I/O in the store read.
         let last_runs_start = Instant::now();
-        self.rt
+        let flows = self
+            .rt
             .store()
-            .read(|c| last_runs(c, &mut flows))
+            .read(|c| {
+                add_kinds(c, &mut entries, now)?;
+                let mut flows: Vec<_> = entries.into_iter().map(|entry| entry.value).collect();
+                last_runs(c, &mut flows)?;
+                Ok(flows)
+            })
             .map_err(|e| read_failure(caller, self.core_error(e)))?;
         let last_runs_ms = last_runs_start.elapsed().as_millis() as u64;
         let total_ms = total_start.elapsed().as_millis() as u64;
@@ -435,6 +440,7 @@ impl Module {
                 let Some(mut entry) = entries(c, Rows::Flows(flow), &reconcile, now)?.pop() else {
                     return Ok(None);
                 };
+                add_kinds(c, std::slice::from_mut(&mut entry), now)?;
                 last_runs(c, std::slice::from_mut(&mut entry.value))?;
                 entry.value["manifest"] = entry.raw_manifest.clone();
                 let mut history = if let Some(card_id) = entry.catalog_approved_card.as_deref() {
@@ -595,6 +601,9 @@ impl Module {
         ) && let Some(hold) = self.rt.install_hold(flow, version as u32)
         {
             entry.value["install_hold"] = json!(hold);
+            if let Some(row) = entry.value.as_object_mut() {
+                row.remove("next_run_at_ms");
+            }
         }
         if let Some(Audience::Workspace { id }) =
             entry.manifest.as_ref().and_then(|m| m.audience.as_ref())
@@ -735,6 +744,95 @@ fn registered_family_title(
     .optional()?)
 }
 
+fn add_kinds(c: &rusqlite::Connection, entries: &mut [Entry], now: i64) -> basal_core::Result<()> {
+    // Current and removed rows share these caches; aliases can share the
+    // same approved wording even when the copies run different versions.
+    let mut successors = BTreeMap::new();
+    let mut ids = BTreeMap::new();
+    let mut approved = BTreeMap::new();
+    for entry in entries {
+        let Some(package) = &entry.package else {
+            continue;
+        };
+        let id = match ids.entry(package) {
+            MapEntry::Occupied(entry) => entry.into_mut(),
+            MapEntry::Vacant(entry) => entry.insert(kind_id(c, package, &mut successors)?),
+        };
+        let kind = match approved.entry(id.clone()) {
+            MapEntry::Occupied(entry) => entry.into_mut(),
+            MapEntry::Vacant(entry) => entry.insert(
+                kind_manifest(c, id, now)?
+                    .as_deref()
+                    .map(parse_json)
+                    .transpose()?
+                    .map(|manifest| kind_words(id, &manifest)),
+            ),
+        };
+        // Without shared package wording, use the manifest this row already shows.
+        entry.value["kind"] = kind
+            .clone()
+            .unwrap_or_else(|| kind_words(id, &entry.raw_manifest));
+    }
+    Ok(())
+}
+
+fn kind_manifest(
+    c: &rusqlite::Connection,
+    id: &str,
+    now: i64,
+) -> basal_core::Result<Option<String>> {
+    if let Some(manifest) = basal_core::display::approved_source(c, id, None)? {
+        return Ok(Some(manifest));
+    }
+    // Installation in the Catalog approves the wording, independently of
+    // copy approvals. If it was uninstalled, a live copy may still pin it.
+    Ok(c.prepare_cached(
+        "SELECT COALESCE(
+           (SELECT manifest FROM catalog_installs WHERE package=?1 AND installed=1 AND revoked_at IS NULL),
+           (SELECT ci.manifest FROM catalog_installs ci WHERE ci.package=?1 AND ci.revoked_at IS NULL
+             AND EXISTS (SELECT 1 FROM flows f LEFT JOIN template_instances t USING(flow_id)
+                 WHERE f.package=ci.package AND f.approved_version=ci.version AND f.removed=0
+                   AND (t.expires_at IS NULL OR t.expires_at>?2))
+            ORDER BY ci.version DESC LIMIT 1))",
+    )?
+    .query_row(rusqlite::params![id, now], |r| r.get(0))?)
+}
+
+fn kind_id(
+    c: &rusqlite::Connection,
+    package: &str,
+    successors: &mut BTreeMap<String, Option<String>>,
+) -> basal_core::Result<String> {
+    let mut id = package.to_owned();
+    for _ in 0..32 {
+        if !successors.contains_key(&id) {
+            let next = c
+                .prepare_cached("SELECT superseded_by FROM package_owners WHERE package=?1")?
+                .query_row([&id], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten();
+            successors.insert(id.clone(), next);
+        }
+        let Some(next) = &successors[&id] else {
+            return Ok(id);
+        };
+        id.clone_from(next);
+    }
+    // A chain that doesn't end may have a cycle. Keep the row's stored id.
+    Ok(package.to_owned())
+}
+
+fn kind_words(id: &str, manifest: &Value) -> Value {
+    let mut kind = json!({"id":id});
+    if let Some(title) = manifest["title"].as_str() {
+        kind["title"] = json!(title);
+    }
+    if let Some(summary) = manifest["purpose"].as_str().and_then(purpose_summary) {
+        kind["summary"] = json!(summary);
+    }
+    kind
+}
+
 #[derive(Default, Deserialize)]
 struct TemplateListing {
     #[serde(default, deserialize_with = "parameter_rows")]
@@ -862,6 +960,9 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
         let mut entry = json!({"name":name,"version":version,"title":manifest.title,
             "purpose":manifest.purpose,"params":listing.params,"copies":copies,"made_by":made_by,
             "requires":{"modules":modules}});
+        if let Some(summary) = purpose_summary(&manifest.purpose) {
+            entry["summary"] = json!(summary);
+        }
         if let Some(icon) = display_icon(&manifest) {
             entry["icon"] = json!(icon);
         }
@@ -1013,6 +1114,7 @@ fn entries(
     };
     let moved = basal_core::agent_move::waiting::reasons(c, flows.as_deref(), now)?;
     let gone = gone();
+    let not_held = basal_core::agent_move::not_held("f.flow_id");
     let reconcile_sql = { "0" };
     let action_facts = basal_core::flow_actions::columns();
     // An agent can also instantiate its own copies of the package. Only the
@@ -1053,10 +1155,11 @@ fn entries(
                      WHEN latest.state='declined' THEN latest.rejected_reason END,
                   fu.flow_id IS NOT NULL, local_card.install_id, latest.card_id, latest.install_id, a.install_id,
                   p.version IS NOT NULL,{action_facts},{BOUND_PARAMS} AS bound_params,
-                   {gone} AS gone,
+                    {gone} AS gone, schedule.next_due_ms,
                    COALESCE(local_card.state='pending' AND local_card.disposition IS NULL
                      AND local_card.sending=0 AND local_card.send_result='filed',0) AS card_waiting
           FROM flow_rows f
+           LEFT JOIN schedules schedule ON schedule.flow_id=f.flow_id AND schedule.state='active' AND {not_held}
            LEFT JOIN first_use fu ON fu.flow_id=f.flow_id
            LEFT JOIN catalog_copies cc ON cc.flow_id=f.flow_id AND cc.package=f.package AND cc.agent_id=f.owner
           LEFT JOIN catalog_installs ci ON ci.package=cc.package AND ci.version=cc.version
@@ -1127,6 +1230,11 @@ fn entries(
             }),
             "audience":null,"last_run":null,
         });
+        if state == "enabled" && moved.is_none()
+            && let Some(due) = r.get::<_, Option<i64>>("next_due_ms")?
+        {
+            value["next_run_at_ms"] = json!(due);
+        }
         if r.get::<_, bool>(38)? {
             value["projected"] = json!(true);
             // Nothing under this id can be acted on until its first approval.
@@ -1301,6 +1409,9 @@ fn entries(
                 pending.as_deref(),
             )?);
             value["purpose"] = json!(m.purpose);
+            if let Some(summary) = purpose_summary(&m.purpose) {
+                value["summary"] = json!(summary);
+            }
             value["trigger"] = json!(render_trigger(&m.trigger));
             value["when"] = trigger_when(&m.trigger);
             if let Some(ends) = m.ends() {
@@ -1336,6 +1447,7 @@ fn entries(
         }
         entries.push(Entry {
             value,
+            package,
             bound_params: bound.unwrap_or_default(),
             manifest,
             copy_display,
@@ -1485,6 +1597,51 @@ fn runs(limit: u32, log_runs: &[basal_core::RunSummary]) -> basal_core::Result<V
 
 /// The longest failure line `flow.list` shows, in characters, ellipsis included.
 const FAILURE_LINE_CHARS: usize = 200;
+
+const SUMMARY_CHARS: usize = 80;
+
+fn purpose_summary(purpose: &str) -> Option<String> {
+    let plain = purpose.replace(
+        |ch| matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}'),
+        "",
+    );
+    let mut line = one_line(&plain, usize::MAX);
+    if line.is_empty() {
+        return None;
+    }
+    let end = line.char_indices().find_map(|(i, ch)| {
+        if !matches!(ch, '.' | '!' | '?') {
+            return None;
+        }
+        let end = i + 1;
+        let rest = &line[end..];
+        // These abbreviations can introduce a capitalized example.
+        let word = line[..end].rsplit(' ').next().unwrap_or_default();
+        let abbreviation = ch == '.' && matches!(word, "e.g." | "i.e." | "E.g." | "I.e.");
+        (rest.is_empty()
+            || (!abbreviation
+                && rest
+                    .strip_prefix(' ')
+                    .and_then(|next| next.chars().next())
+                    .is_some_and(char::is_uppercase)))
+        .then_some(end)
+    });
+    if let Some(end) = end {
+        line.truncate(end);
+    }
+    if line.chars().count() > SUMMARY_CHARS {
+        let (end, _) = line.char_indices().nth(SUMMARY_CHARS - 1)?;
+        // If even the first word won't fit, cut it at a character boundary.
+        let word_end = if line.as_bytes()[end] == b' ' {
+            end
+        } else {
+            line[..end].rfind(' ').unwrap_or(end)
+        };
+        line.truncate(word_end);
+        line.push('…');
+    }
+    Some(line)
+}
 
 /// A run's stored error detail as `flow.list` shows it: flattened to one plain
 /// line like the phone's run list, then cut to [`FAILURE_LINE_CHARS`]
@@ -1652,6 +1809,58 @@ fn render_trigger(trigger: &Trigger) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_flows_summary_uses_first_sentence_and_word_boundaries() {
+        for (purpose, expected) in [
+            (
+                "Open e.g. README.md in v2.1. Check again.",
+                "Open e.g. README.md in v2.1.",
+            ),
+            ("Open config.json!\nÉdit it next.", "Open config.json!"),
+            ("Ready? yes. Next step.", "Ready? yes."),
+            (
+                "Use\tRea\u{202e}dme\u{0000}now.\x1b[31m\nAnother line.",
+                "Use Readme now.",
+            ),
+            (
+                "Uses an unpunctuated purpose",
+                "Uses an unpunctuated purpose",
+            ),
+        ] {
+            assert_eq!(
+                purpose_summary(purpose).as_deref(),
+                Some(expected),
+                "{purpose}"
+            );
+        }
+        assert_eq!(purpose_summary("\n\x1b[31m\u{202e}"), None);
+        assert_eq!(purpose_summary(&"é".repeat(80)), Some("é".repeat(80)));
+        assert_eq!(
+            purpose_summary(&"é".repeat(81)),
+            Some(format!("{}…", "é".repeat(79)))
+        );
+        assert_eq!(
+            purpose_summary(&format!("{} Next word", "é".repeat(79))),
+            Some(format!("{}…", "é".repeat(79)))
+        );
+    }
+
+    #[test]
+    fn phone_flows_kind_resolves_chains_and_bounds_cycles() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE package_owners(package TEXT PRIMARY KEY, superseded_by TEXT);
+             INSERT INTO package_owners VALUES ('old','middle'),('middle','current'),('one','two'),('two','one');",
+        )
+        .unwrap();
+        let mut successors = BTreeMap::new();
+        assert_eq!(kind_id(&c, "old", &mut successors).unwrap(), "current");
+        assert_eq!(kind_id(&c, "middle", &mut successors).unwrap(), "current");
+        assert_eq!(kind_id(&c, "one", &mut successors).unwrap(), "one");
+        assert_eq!(kind_words("current", &Value::Null), json!({"id":"current"}));
+    }
+
     fn render(value: Value) -> String {
         render_trigger(&serde_json::from_value(value).unwrap())
     }
