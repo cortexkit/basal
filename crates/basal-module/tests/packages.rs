@@ -707,6 +707,122 @@ fn restored_package_ensure_files_one_local_card_for_an_existing_version() {
 }
 
 #[test]
+fn restored_package_ensure_refiles_expired_card_only_after_a_day() {
+    use basal_core::cards::{Filing, FilingOrigin};
+    use basal_host::MockConsent;
+    use basal_host::consent::{InstallAnswer, InstallChoice, InstallKind};
+
+    const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+    let f = setup("restored-package-card-expiry");
+    let original = register(&f, 1);
+    let card = original["card_id"].as_str().unwrap();
+    assert_eq!(f.consent.raise_count(card), 1);
+    let copy = ensure(&f, 1, 1);
+    let flow = copy["flow_id"].as_str().unwrap();
+    f.module
+        .rt
+        .disable_flow(flow, &Actor::Agent(OWNER.into()), "paused")
+        .unwrap();
+    f.module
+        .rt
+        .store()
+        .write(|tx| {
+            // A restored version gets a fresh install ID for its local approval.
+            tx.execute_batch(
+                "UPDATE package_approvals SET state='pending',install_id='replacement-install',
+                 approval_ref=NULL,approval_kind=NULL,approval_rule='restore_pending';
+                 UPDATE package_cards SET provider=NULL;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let ensure = || {
+        f.module
+            .handle(
+                &Caller::Core,
+                "flow.instance.ensure",
+                json!({"package":"dark-wake", "version":1, "agent_id":OWNER, "generation":1}),
+            )
+            .unwrap_err()
+            .code
+    };
+    let settle = |choice| {
+        let (id, dedup, binding, attempt, hash): (String, Option<String>, String, u32, String) = f
+            .module
+            .rt
+            .store()
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT request_id,dedup_key,binding,attempt,lower(hex(code_hash))
+                     FROM package_cards WHERE package='dark-wake' AND version=1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap();
+        let answer = InstallAnswer {
+            kind: InstallKind::Package,
+            elicitation_id: id,
+            dedup_key: dedup,
+            subject: "dark-wake".into(),
+            version: 1,
+            code_hash: hash,
+            binding: serde_json::from_str(&binding).unwrap(),
+            attempt,
+            choice,
+            presence_verified: false,
+        };
+        assert!(
+            f.module
+                .rt
+                .answer_install_on(&MockConsent::path(), &answer)
+                .unwrap()
+        );
+    };
+
+    assert_eq!(ensure(), "version_pending");
+    assert_eq!(f.consent.raise_count(card), 2);
+    settle(InstallChoice::Expired);
+    let clock = &f.module.rt.config().clock;
+    let expired = clock.now_ms();
+    clock.set(expired + DAY_MS - 1);
+    assert_eq!(ensure(), "version_not_approved");
+    // An ensure that already saw a pending card before expiry cannot skip
+    // the wait by getting to reservation after the card settled.
+    assert!(matches!(
+        f.module.rt.begin_install_filing(
+            InstallKind::Package,
+            "dark-wake",
+            1,
+            MockConsent::PROVIDER,
+            &Value::Null,
+            FilingOrigin::RestoredPackageEnsure,
+        ),
+        Ok(Filing::Idle)
+    ));
+    assert_eq!(f.consent.raise_count(card), 2);
+
+    clock.set(expired + DAY_MS);
+    assert_eq!(ensure(), "version_pending");
+    assert_eq!(ensure(), "version_pending");
+    assert_eq!(f.consent.raise_count(card), 3);
+    settle(InstallChoice::Declined);
+    clock.set(expired + 2 * DAY_MS);
+    assert_eq!(ensure(), "version_not_approved");
+    assert_eq!(f.consent.raise_count(card), 3);
+    assert!(!f.module.rt.flow(flow).unwrap().unwrap().enabled);
+}
+
+#[test]
 fn package_gate_refiles_with_stable_identity_but_only_after_live_validation() {
     let f = setup("package-gate-refile");
     let mut m = manifest(1);
