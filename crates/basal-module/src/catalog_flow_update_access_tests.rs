@@ -2,9 +2,11 @@ use super::*;
 use std::collections::BTreeSet;
 
 const DIRECTORY: &str = "catalog-flow-update-access-v1.3";
+const LIFETIME_DIRECTORY: &str = "catalog-flow-update-access-v1.4-pretag";
 /// The refused notice update has no review text, so its sample stays here.
 const REFUSAL_DIRECTORY: &str = "catalog-flow-update-access-v1.1";
 const GROWTH_TEXT_DIRECTORY: &str = "catalog-flow-growth-text-v1.1";
+const TEMPLATE_TEXT_DIRECTORY: &str = "catalog-flow-template-text-v1-pretag2";
 const SCRIPT: &str = "return null;";
 const ROOTS_SAMPLE: &str = "roots.json";
 #[cfg(not(windows))]
@@ -49,7 +51,13 @@ fn record_update(name: &str, fixture: &Fixture, packages: &[Value]) {
             2
         );
     }
-    flow_vector_for(DIRECTORY, name, &reply);
+    let directory = if name == "spend-events-templates.json" {
+        vector_checksum(DIRECTORY, name);
+        LIFETIME_DIRECTORY
+    } else {
+        DIRECTORY
+    };
+    flow_vector_for(directory, name, &reply);
 }
 
 fn record_pair(name: &str, package: &str, fixture: &Fixture, before: Value, after: Value) {
@@ -458,6 +466,186 @@ fn new_operations_carry_their_providers_words_for_a_caller_that_reads_them() {
     flow_vector_for(GROWTH_TEXT_DIRECTORY, "with-text.json", &with);
 }
 
+fn ongoing_catalog_updates() -> (Fixture, Vec<Value>) {
+    macro_rules! previous {
+        ($file:literal) => {
+            include_str!(concat!("../tests/fixtures/lifetime-updates/", $file))
+        };
+    }
+    macro_rules! current {
+        ($name:literal, $file:literal) => {
+            include_str!(concat!("../../../templates/", $name, "/", $file))
+        };
+    }
+    let fixture = Fixture::new();
+    fixture.catalog.mock.set_flow_capable("plexus", true);
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for (name, from, to, previous, current, previous_script, current_script) in [
+        (
+            "github-ci-watch",
+            5,
+            6,
+            previous!("github-ci-watch.json"),
+            current!("github-ci-watch", "manifest.json"),
+            current!("github-ci-watch", "flow.js"),
+            current!("github-ci-watch", "flow.js"),
+        ),
+        (
+            "github-repo-events",
+            8,
+            9,
+            previous!("github-repo-events.json"),
+            current!("github-repo-events", "manifest.json"),
+            previous!("github-repo-events.js"),
+            current!("github-repo-events", "flow.js"),
+        ),
+        (
+            "review-findings",
+            5,
+            6,
+            previous!("review-findings.json"),
+            current!("review-findings", "manifest.json"),
+            current!("review-findings", "flow.js"),
+            current!("review-findings", "flow.js"),
+        ),
+    ] {
+        let name = format!("@cortexkit/flow-{name}");
+        let load = |manifest: &str, version| {
+            let mut manifest: Value = serde_json::from_str(manifest).unwrap();
+            assert_eq!(manifest["version"], version);
+            manifest["id"] = json!(wire::map_name(&name).unwrap());
+            for event in manifest["trigger"]["events"].as_array().unwrap() {
+                fixture.catalog.mock.set_event(
+                    "plexus",
+                    event["name"].as_str().unwrap(),
+                    event["version"].as_u64().unwrap() as u32,
+                    EventDecl {
+                        headers: event["match"]
+                            .as_object()
+                            .unwrap()
+                            .keys()
+                            .cloned()
+                            .collect(),
+                        origin: EventOrigin::External,
+                        body: EventBody::Inline,
+                    },
+                );
+            }
+            for op in manifest["ops"].as_array().unwrap() {
+                fixture.catalog.mock.set_op(
+                    "plexus",
+                    op["op"].as_str().unwrap(),
+                    OpDecl {
+                        kind: Some(OpKind::Query),
+                        cause_echo: false,
+                        shell_capable: false,
+                    },
+                );
+            }
+            manifest
+        };
+        before.push(fixture.version(
+            &name,
+            &format!("{from}.0.0"),
+            load(previous, from),
+            previous_script,
+        ));
+        after.push(fixture.version(
+            &name,
+            &format!("{to}.0.0"),
+            load(current, to),
+            current_script,
+        ));
+    }
+    install_versions(&fixture, before);
+    (fixture, after)
+}
+
+fn check_template_words(fixture: &Fixture, packages: &[Value], accepts: &[&str]) -> Value {
+    let mut params = check_params(packages);
+    params["review"] = json!("compact/v2");
+    params["accepts"] = json!(accepts);
+    let reply = fixture
+        .module
+        .handle(&caller(), "catalog_consumer.check", params)
+        .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        reply["card_facts"].as_object().unwrap().len(),
+        packages.len()
+    );
+    reply
+}
+
+#[test]
+fn catalog_flow_update_real_lifetime_updates_need_no_new_access() {
+    let (fixture, packages) = ongoing_catalog_updates();
+    let reply = check_template_words(&fixture, &packages, &["flow.growth_text"]);
+    for package in &packages {
+        let name = package["name"].as_str().unwrap();
+        let update = &reply["card_facts"][name]["update"];
+        assert_eq!(update["wider"], false, "{name}");
+        assert_eq!(update["growth"], json!([]), "{name}");
+    }
+    assert_eq!(check_template_words(&fixture, &packages, &[]), reply);
+    assert_eq!(
+        check_template_words(&fixture, &packages, &["flow.template_text"]),
+        reply
+    );
+}
+
+#[test]
+fn catalog_flow_update_template_text_examples() {
+    let fixture = Fixture::new();
+    let examples: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../test-vectors/catalog-flow-template-text-v1-pretag2/fixtures/examples.json"
+    ))
+    .unwrap();
+    let mut before = Vec::new();
+    let mut packages = Vec::new();
+    for example in &examples {
+        let name = example["name"].as_str().unwrap();
+        let title = example["title"].as_str().unwrap();
+        let make = |version, field: &str| {
+            grants(
+                version,
+                title,
+                "Run the example automation.",
+                example[field].clone(),
+            )
+        };
+        before.push(fixture.version(name, "1.0.0", make(1, "before"), SCRIPT));
+        packages.push(fixture.version(name, "2.0.0", make(2, "after"), SCRIPT));
+    }
+    install_versions(&fixture, before);
+    let without = check_template_words(&fixture, &packages, &["flow.growth_text"]);
+    flow_vector_for(TEMPLATE_TEXT_DIRECTORY, "growth-text-only.json", &without);
+    let mut reply = check_template_words(
+        &fixture,
+        &packages,
+        &["flow.growth_text", "flow.template_text"],
+    );
+    let growth = |name| reply["card_facts"][name]["update"]["growth"].clone();
+    let copies = json!({"kind":"template_changed","item":"template","text":"A Fonso can have up to 5 copies, before 2."});
+    let setting = json!({"kind":"template_changed","item":"params","text":"The setting \"Count\" allows more than before."});
+    assert_eq!(growth("@example/copy-limit"), json!([copies]));
+    assert_eq!(growth("@example/setting-limit"), json!([setting]));
+    assert_eq!(growth("@example/both-limits"), json!([setting, copies]));
+    assert_eq!(growth("@example/longer-running"), json!([]));
+    assert_eq!(
+        reply["card_facts"]["@example/longer-running"]["update"]["wider"],
+        false
+    );
+    flow_vector_for(TEMPLATE_TEXT_DIRECTORY, "with-template-text.json", &reply);
+    for facts in reply["card_facts"].as_object_mut().unwrap().values_mut() {
+        for growth in facts["update"]["growth"].as_array_mut().unwrap() {
+            growth.as_object_mut().unwrap().remove("text");
+        }
+    }
+    assert_eq!(reply, without);
+}
+
 #[test]
 fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
     let release = |text: &str, id: &str| {
@@ -465,7 +653,7 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
         flow["id"] = json!(wire::map_name(id).unwrap());
         flow
     };
-    for (package, version, setting, manifest, script, words) in [
+    for (package, version, setting, manifest, script, words, title) in [
         (
             "@cortexkit/flow-watch-file",
             7,
@@ -473,6 +661,7 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
             include_str!("../../../templates/watch-file/manifest.json"),
             include_str!("../../../templates/watch-file/flow.js"),
             "File: A file in one of your projects on this computer",
+            "File",
         ),
         (
             "@cortexkit/flow-watch-git",
@@ -481,6 +670,7 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
             include_str!("../../../templates/watch-git/manifest.json"),
             include_str!("../../../templates/watch-git/flow.js"),
             "Repository: A Git repository in one of your projects on this computer",
+            "Repository",
         ),
     ] {
         let after = release(manifest, package);
@@ -493,10 +683,8 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
             &fixture,
             vec![fixture.version(package, "5.0.1", before, script)],
         );
-        let reply = check_compact_v2(
-            &fixture,
-            &[fixture.version(package, "5.1.0", after, script)],
-        );
+        let packages = [fixture.version(package, "5.1.0", after, script)];
+        let reply = check_compact_v2(&fixture, &packages);
         assert_eq!(reply["ok"], true, "{reply}");
         let update = &reply["card_facts"][package]["update"];
         assert_eq!(update["wider"], true, "{reply}");
@@ -513,6 +701,17 @@ fn moving_a_watch_from_one_folder_to_all_projects_is_new_access() {
             "{flow:#}"
         );
         assert_eq!(flow["warnings"], json!([]));
+
+        let with_text = check_template_words(
+            &fixture,
+            &packages,
+            &["flow.growth_text", "flow.template_text"],
+        );
+        assert_eq!(
+            with_text["card_facts"][package]["update"]["growth"],
+            json!([{"item":"params","kind":"template_changed",
+                "text":format!("The setting \"{title}\" allows more than before.")}]),
+        );
     }
 }
 
@@ -637,6 +836,8 @@ fn assert_coverage() {
             root.join(DIRECTORY)
         } else if let Some(recording) = &recording {
             recording.clone()
+        } else if *name == "spend-events-templates.json" {
+            root.join(LIFETIME_DIRECTORY)
         } else {
             root.join(DIRECTORY)
         };
@@ -656,6 +857,22 @@ fn assert_coverage() {
             }
         }
     }
+    let template_examples: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/catalog-flow-template-text-v1-pretag2/growth-text-only.json"
+    ))
+    .unwrap();
+    for facts in template_examples["card_facts"]
+        .as_object()
+        .unwrap()
+        .values()
+    {
+        for entry in facts["update"]["growth"].as_array().unwrap() {
+            items.insert((
+                entry["kind"].as_str().unwrap().to_owned(),
+                entry["item"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
     for (kind, item) in [
         ("op_model_spend", "mock.get"),
         ("op_model_spend", "model_cost_usd"),
@@ -670,10 +887,10 @@ fn assert_coverage() {
             "missing {kind}: {item}"
         );
     }
-    // Read the literal kind passed at each emission site so a new kind cannot
-    // silently miss the vectors. A nonliteral kind also requires a test update.
+    // Read the literal kinds constructed by the comparison, both through
+    // GrowthSet and directly for template entries.
     let source = include_str!("../../basal-core/src/grant_growth.rs");
-    let emitted: BTreeSet<_> = source
+    let mut emitted: BTreeSet<_> = source
         .split("self.add(")
         .skip(1)
         .map(|site| {
@@ -684,6 +901,12 @@ fn assert_coverage() {
                 .0
         })
         .collect();
+    emitted.extend(
+        source
+            .split("kind: \"")
+            .skip(1)
+            .map(|site| site.split_once('"').unwrap().0),
+    );
     let recorded: BTreeSet<_> = items.iter().map(|(kind, _)| kind.as_str()).collect();
     assert!(recorded.is_subset(&emitted));
     assert_eq!(

@@ -637,6 +637,13 @@ mod tests {
                 card["facts"].as_array().unwrap().contains(&expected),
                 "{card}"
             );
+            assert!(
+                card["facts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|fact| { fact["label"] != "Permissions" })
+            );
 
             let (review, update) = catalog_install_compact_review(version, history(), &[]).unwrap();
             assert!(

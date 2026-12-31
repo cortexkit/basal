@@ -578,6 +578,10 @@ fn approval_wording_titles_only_templates_as_templates() {
 fn package_requests_match_handler_captures_with_template_titles() {
     const EXPLANATION: &str = "Checks the repository every 15 minutes and tells the agent what changed.\nIt reads nothing outside the repository.";
     const PACKAGE_SCRIPT: &str = "// package script bytes\n";
+    historical_capture_matches_sha256sums(
+        "package-v2.json",
+        include_str!("../../../../test-vectors/flow-install-card-v1/package-v2.json"),
+    );
     let mut v1 = json!({"format":1,"id":"explanations","version":1,"template":{},
         "purpose":"Check the repository every 15 minutes.","trigger":{"schedule":{"interval":"15m"}},
         "sinks":[{"agent":"$self","digest_max":"silent"}]});
@@ -613,7 +617,7 @@ fn package_requests_match_handler_captures_with_template_titles() {
             v2.to_string(),
             Some(legacy.as_str()),
             true,
-            include_str!("../../../../test-vectors/flow-install-card-v1/package-v2.json"),
+            include_str!("../../../../test-vectors/flow-install-card-v1.1-pretag/package-v2.json"),
         ),
     ] {
         let catalog = [provider(has_card_text)];
@@ -624,16 +628,29 @@ fn package_requests_match_handler_captures_with_template_titles() {
             script: PACKAGE_SCRIPT,
         });
         let rendered = package(&input).unwrap();
-        let expected = if prior.is_some() {
-            capture.replacen(
-                r#""title":"Flow update""#,
-                r#""title":"Template update""#,
-                1,
+        if prior.is_some()
+            && let Some(directory) = std::env::var_os("BASAL_RECORD_PACKAGE_UPDATE_CARD")
+        {
+            let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("package-v2.json"),
+                serde_json::to_string(&rendered).unwrap(),
             )
+            .unwrap();
+            continue;
+        }
+        let expected = if prior.is_some() {
+            capture.to_owned()
         } else {
-            capture.replacen(r#""title":"New flow""#, r#""title":"New template""#, 1)
+            package_capture_with_fonso_wording(capture.replacen(
+                r#""title":"New flow""#,
+                r#""title":"New template""#,
+                1,
+            ))
         };
-        let expected = package_capture_with_fonso_wording(expected);
         assert_eq!(rendered, serde_json::from_str::<Value>(&expected).unwrap());
         assert_eq!(serde_json::to_string(&rendered).unwrap(), expected);
     }

@@ -22,10 +22,10 @@ fn items(growth: &[Growth]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn assert_growth(prev: Value, next: Value, expected: &[(&str, &str)]) {
+fn growth_for(prev: Value, next: Value) -> Vec<Growth> {
     let policies = ToolPolicies::new();
     let kinds = OpKinds::new();
-    let grew = compare(
+    compare(
         GrantVersion {
             manifest: &manifest(prev),
             kinds: Some(&kinds),
@@ -36,8 +36,11 @@ fn assert_growth(prev: Value, next: Value, expected: &[(&str, &str)]) {
             kinds: Some(&kinds),
             policies: &policies,
         },
-    );
-    assert_eq!(items(&grew), expected);
+    )
+}
+
+fn assert_growth(prev: Value, next: Value, expected: &[(&str, &str)]) {
+    assert_eq!(items(&growth_for(prev, next)), expected);
 }
 
 #[test]
@@ -393,7 +396,7 @@ fn event_trigger_added_by_publisher_module() {
 }
 
 #[test]
-fn template_changed() {
+fn unknown_template_members_and_parameter_types_stay_growth() {
     assert_growth(
         json!({"params": {"root": {"kind": "string"}}, "template": {"agent": "a"}}),
         json!({"params": {}, "template": {"agent": "b"}}),
@@ -401,6 +404,230 @@ fn template_changed() {
             ("template_changed", "params"),
             ("template_changed", "template"),
         ],
+    );
+}
+
+#[test]
+fn narrower_and_equivalent_template_limits_do_not_grow() {
+    let before = json!({"template": {"max_per_agent": 20, "max_lifetime": "24h"}});
+    for template in [
+        json!({"max_per_agent": 10, "max_lifetime": "12h", "max_live": 20}),
+        json!({"max_per_agent": 20, "max_lifetime": "1d", "fire_is_due": false}),
+        json!({"max_per_agent": 20, "max_lifetime": "01d", "max_live": null}),
+    ] {
+        assert_growth(before.clone(), json!({"template": template}), &[]);
+    }
+    assert_growth(
+        json!({"template":{"max_per_agent":20,"max_lifetime":"until_stopped","max_live":50}}),
+        json!({"template":{"max_per_agent":20,"max_lifetime":"365d","max_live":20}}),
+        &[],
+    );
+}
+
+#[test]
+fn longer_template_lifetimes_do_not_grow() {
+    let before = json!({"template":{"max_per_agent":20,"max_lifetime":"365d"}});
+    for lifetime in ["730d", "until_stopped"] {
+        let mut after = before.clone();
+        after["template"]["max_lifetime"] = json!(lifetime);
+        assert_growth(before.clone(), after, &[]);
+    }
+    for (before, after) in [("?", "7d"), ("7d", "?"), ("?", "!")] {
+        assert_growth(
+            json!({"template":{"max_lifetime":before}}),
+            json!({"template":{"max_lifetime":after}}),
+            &[("template_changed", "template")],
+        );
+    }
+    assert_growth(
+        json!({"template":{"max_lifetime":"?"}}),
+        json!({"template":{"max_lifetime":"?"}}),
+        &[],
+    );
+}
+
+fn assert_template_text(before: Value, after: Value, item: &str, expected: &str) {
+    let changes = growth_for(before, after);
+    assert_eq!(
+        json!(changes),
+        json!([{"kind":"template_changed","item":item}]),
+    );
+    assert_eq!(
+        crate::card_render::template_growth_text(&changes[0]).as_deref(),
+        Some(expected),
+    );
+    assert_eq!(
+        crate::card_render::growth_fact(&changes[0], &[]),
+        json!({"label":"Permissions","value":expected}),
+    );
+}
+
+#[test]
+fn adding_or_removing_the_template_block_always_grows() {
+    let plain = json!({});
+    let template = json!({"template":{"max_per_agent":20,"max_lifetime":"365d"}});
+    assert_template_text(
+        template.clone(),
+        plain.clone(),
+        "template",
+        "It no longer runs as copies that Fonsos start themselves.",
+    );
+    assert_template_text(
+        plain,
+        template,
+        "template",
+        "Fonsos can now start copies of it themselves.",
+    );
+}
+
+#[test]
+fn wider_template_limits_name_exactly_what_changed() {
+    let before = json!({"template":{"max_per_agent":20,"max_lifetime":"365d","max_live":20}});
+    for (field, value, sentence) in [
+        (
+            "max_per_agent",
+            json!(100),
+            "A Fonso can have up to 100 copies, before 20.",
+        ),
+        (
+            "max_live",
+            json!(50),
+            "Up to 50 copies can run in all, before 20.",
+        ),
+        (
+            "max_live",
+            Value::Null,
+            "There is no longer a total limit on copies. Before, up to 20 could run in all.",
+        ),
+        (
+            "fire_is_due",
+            json!(true),
+            "Board items that wait for it now show its time as their due date.",
+        ),
+        (
+            "future_limit",
+            json!(true),
+            "A template rule changed and may allow more than before.",
+        ),
+        (
+            "max_lifetime",
+            json!("?"),
+            "A template rule changed and may allow more than before.",
+        ),
+    ] {
+        let mut after = before.clone();
+        after["template"][field] = value;
+        assert_template_text(before.clone(), after, "template", sentence);
+    }
+    let mut before = before;
+    let after = before.clone();
+    before["template"]["fire_is_due"] = json!(true);
+    assert_template_text(
+        before,
+        after,
+        "template",
+        "Board items that wait for it no longer show its time as their due date.",
+    );
+}
+
+#[test]
+fn parameter_bounds_compare_by_type_not_by_json_spelling() {
+    for (wider, narrower) in [
+        (
+            json!({"type":"path","under":["~/Work","~/Pictures"]}),
+            json!({"type":"path","under":["~/Work"]}),
+        ),
+        (
+            json!({"type":"repo","under":["~/Work","$projects"]}),
+            json!({"type":"repo","under":["$projects"]}),
+        ),
+        (
+            json!({"type":"url","hosts":["old.example","new.example"]}),
+            json!({"type":"url","hosts":["old.example"]}),
+        ),
+        (
+            json!({"type":"duration","min":"1m","max":"1d"}),
+            json!({"type":"duration","min":"120s","max":"24h"}),
+        ),
+        (
+            json!({"type":"integer","min":-10,"max":5}),
+            json!({"type":"integer","min":0,"max":5}),
+        ),
+        (
+            json!({"type":"integer","min":0,"max":10}),
+            json!({"type":"integer","min":0,"max":5}),
+        ),
+        (
+            json!({"type":"string","max_bytes":100}),
+            json!({"type":"string","max_bytes":50}),
+        ),
+        (
+            json!({"type":"enum","values":["z","b","a"]}),
+            json!({"type":"enum","values":["a","b"]}),
+        ),
+        (
+            json!({"type":"timestamp","max_ahead":"7d"}),
+            json!({"type":"timestamp","max_ahead":"24h"}),
+        ),
+        (
+            json!({"type":"cron","max_per_day":24}),
+            json!({"type":"cron","max_per_day":6}),
+        ),
+        (
+            json!({"type":"tz","values":["UTC","Europe/Paris"]}),
+            json!({"type":"tz","values":["UTC"]}),
+        ),
+        (json!({"type":"tz"}), json!({"type":"tz","values":["UTC"]})),
+    ] {
+        let setting = |mut declaration: Value| {
+            declaration["title"] = json!("Folder");
+            json!({"params":{"folder":declaration}})
+        };
+        let (wider, narrower) = (setting(wider), setting(narrower));
+        assert_growth(wider.clone(), narrower.clone(), &[]);
+        assert_template_text(
+            narrower,
+            wider,
+            "params",
+            "The setting \"Folder\" allows more than before.",
+        );
+    }
+    assert_growth(
+        json!({"params":{"mode":{"type":"enum","values":["a","b"],"title":"Mode","default":"a","labels":{"a":"A"}}}}),
+        json!({"params":{"mode":{"type":"enum","values":["b","a"],"title":"New name","default":"b","labels":{"a":"New A"}}}}),
+        &[],
+    );
+    assert_growth(
+        json!({"params":{"delay":{"type":"duration","min":"60s","max":"1d"}}}),
+        json!({"params":{"delay":{"type":"duration","min":"1m","max":"24h"}}}),
+        &[],
+    );
+}
+
+#[test]
+fn added_settings_and_bounds_we_cannot_prove_narrower_stay_growth() {
+    let none = json!({"params":{}});
+    let folder =
+        |root| json!({"params":{"folder":{"type":"path","under":[root],"title":"Folder"}}});
+    let child = folder("~/Work/Link");
+    let parent = folder("~/Work");
+    for (before, after) in [
+        (none.clone(), child.clone()),
+        (child.clone(), parent.clone()),
+        (parent, child.clone()),
+    ] {
+        assert_template_text(
+            before,
+            after,
+            "params",
+            "The setting \"Folder\" allows more than before.",
+        );
+    }
+    assert_growth(child, none, &[]);
+    assert_growth(
+        json!({"params":{"length":{"type":"string","max_bytes":5}}}),
+        json!({"params":{"length":{"type":"string","max_bytes":4,"future":true}}}),
+        &[("template_changed", "params")],
     );
 }
 
