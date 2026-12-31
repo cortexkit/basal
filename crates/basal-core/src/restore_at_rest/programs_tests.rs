@@ -842,7 +842,7 @@ fn released_receipt_rejects_old_and_unknown_shapes() {
         old,
         with_result(Value::Null),
         with_result(json!({"state": "unknown-review-state"})),
-        with_result(json!({"state": "no_review_needed", "pending": []})),
+        with_result(json!({"state": "no_review_needed", "pending": ["private-cause-text"]})),
         with_result(json!({"state": "reviewed", "review_id": REVIEW_ID, "choice": "keep_all_off"})),
         with_result(review(json!("private-choice-text"), json!([]))),
         with_result(review(json!("keep_all_off"), json!(["private-cause-text"]))),
