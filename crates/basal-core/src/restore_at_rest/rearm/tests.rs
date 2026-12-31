@@ -60,7 +60,7 @@ fn both_choices_end_only_the_due_lifetime_and_never_schedule_catch_up() {
                     BTreeSet::new()
                 };
                 let b = binding(tx)?;
-                apply(tx, &b, &selected)?;
+                apply(tx, &b, &selected, None)?;
                 let states = tx
                     .prepare(
                         "SELECT flow_id,state,removed,disabled_by FROM flows ORDER BY flow_id",
@@ -119,7 +119,7 @@ fn stale_selection_or_new_independent_pause_rolls_back_the_whole_set() {
                     [],
                 )?;
             }
-            apply(tx, &b, &BTreeSet::from(["cycle".into(), id.into()]))
+            apply(tx, &b, &BTreeSet::from(["cycle".into(), id.into()]), None)
         });
         assert!(matches!(result, Err(CoreError::Corrupt(_))));
         f.store()
@@ -159,7 +159,12 @@ fn a_separate_stop_prevents_the_entire_selection_from_starting() {
             .unwrap();
         let result = f.store().write(|tx| {
             let b = binding(tx)?;
-            apply(tx, &b, &BTreeSet::from(["cycle".into(), "later".into()]))
+            apply(
+                tx,
+                &b,
+                &BTreeSet::from(["cycle".into(), "later".into()]),
+                None,
+            )
         });
         assert!(
             matches!(result, Err(CoreError::Corrupt(ref s)) if s == "restore pause no longer matches")
@@ -196,7 +201,7 @@ fn release_cannot_inherit_a_live_schedule_or_an_old_planned_fire() {
                     [],
                 )?;
             }
-            apply(tx, &b, &BTreeSet::from(["cycle".into()]))
+            apply(tx, &b, &BTreeSet::from(["cycle".into()]), None)
         });
         assert!(
             matches!(result,Err(CoreError::Corrupt(ref reason)) if reason.contains("scheduled work"))
@@ -250,7 +255,7 @@ fn setting_the_clock_back_cannot_revive_a_missed_reminder_or_an_expired_watch() 
     f.store().set_clock(Clock::manual(12_000));
     f.store().write(|tx| {
         let b = binding(tx)?;
-        apply(tx, &b, &BTreeSet::from(["cycle".into()]))?;
+        apply(tx, &b, &BTreeSet::from(["cycle".into()]), None)?;
         assert_eq!(tx.query_row("SELECT count(*) FROM flows WHERE removed=1 AND flow_id IN ('watch','reminder')", [], |r| r.get::<_,i64>(0))?, 2);
         assert_eq!(table::load(tx, "cycle")?.unwrap().next_due.unwrap().as_millisecond(),120_012);
         Ok(())

@@ -1314,8 +1314,10 @@ the number of missed reminders:
 {"restore":{"run":"restore-run","review_id":"opaque-review-id","count":1,"missed":2}}
 ```
 
-When no review is pending, `{}` returns `{"restore":null}`. A named run
-that already released returns its saved receipt (see below). A page request
+When no review or restart is pending, `{}` returns `{"restore":null}`. After
+release but before Automations restarts, `{}` returns `restore_pending` with
+`retryable: true`. A named run that already released still returns its saved
+receipt (see below). A page request
 passes `{"run":"restore-run","review_id":"opaque-review-id","offset":0}`.
 The page repeats `restore` and adds `reminders` and `next_offset`:
 
@@ -1343,9 +1345,12 @@ held row's `restore` alongside its state and `allowed_actions`:
 {"run":"restore-run","review_id":"opaque-review-id","would_resume":false,"causes":[{"code":"restore_not_verified","group":"other"}]}
 ```
 
-Rows that would resume omit `causes`. The `restore` member is absent before a
-review has been computed, when its local inputs no longer match, and after
-release or restart. The list and details don't gather restore evidence from other modules:
+Rows that would resume omit `causes`. An unreadable schedule, manifest, or
+saved date is shown with unknown timing and `restore_not_verified`; that
+automation stays off and does not block the rest of the review. The `restore`
+member is absent before a review has been computed, when its local inputs no
+longer match, and after release or restart. The list and details don't gather
+restore evidence from other modules:
 call `flow.restore_status` to refresh it. An open `flow.overview_watch` is
 woken when a stored review appears, changes revision, or ends, not when the
 same review is read again. See `test-vectors/restore-rows-v1-pretag` for full
@@ -1362,14 +1367,23 @@ the app's operation permissions. Submit the exact run, review id and choice:
 
 `switch_back_on` resumes only the reviewed eligible automations; `keep_all_off`
 resumes none. A changed review refuses the choice with `restore_changed`; read
-the current review and show it to the operator again. If the restore service
+the current review and show it to the operator again. Destination checks have a
+deadline: an automation whose checks don't answer stays off, and the operator
+can still keep everything off. On the computer that made the backup, vault
+answers are reused for up to 60 seconds. If some answers were received but
+checks are still outstanding, `restore_pending` asks the app to retry rather
+than treat the outstanding keys as unconfirmed. A vault that doesn't answer
+and has no recent answers leaves keyed automations off. If the restore service
 cannot verify the run is finished and no restore is active, the op returns
 `restore_pending`. Both operations require object params and refuse duplicate
 keys in them.
 
-The durable receipt records the accepted choice. The module requests a restart
-after recording it. Sending the exact same request after restart returns the
-same receipt without applying the choice again:
+The durable receipt records the accepted choice, not whether the automations
+are running yet. Automations retries a failed restart request until the service
+schedules one or the module stops. This also applies when the backup needed
+no review. The Automations page still shows automations as off until restart.
+Sending the exact same request after restart returns the same receipt without
+applying the choice again:
 
 ```json
 {"restore":null,"released":true,"run":"restore-run","review_id":"opaque-review-id","choice":"switch_back_on"}

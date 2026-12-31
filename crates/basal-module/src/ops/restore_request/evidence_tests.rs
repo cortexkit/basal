@@ -175,10 +175,13 @@ async fn released_store_returns_only_the_matching_receipt_even_after_reopen() {
     async fn assert_local(fixture: &RestoreEvidenceFixture, review_id: &str, receipt: &Value) {
         let store = fixture.module().rt.store();
         let writes = store.write_transactions_for_test();
-        assert_eq!(
-            answer(request(fixture, STATUS, json!({}), no_checks).await),
-            json!({"restore": null})
-        );
+        let current = request(fixture, STATUS, json!({}), no_checks).await;
+        if fixture.module().automations_held() {
+            let error = assert_error(current, "restore_pending");
+            assert_eq!(error.detail, Some(json!({"retryable":true})));
+        } else {
+            assert_eq!(answer(current), json!({"restore": null}));
+        }
         assert_eq!(
             &answer(request(fixture, STATUS, json!({"run": RUN}), no_checks).await),
             receipt
@@ -280,7 +283,7 @@ async fn malformed_checker_batches_never_clear_a_read_or_submission() {
                             },
                         ));
                     }
-                    "failed" => return Err(()),
+                    "failed" => return Err(CoreError::Invalid("synthetic checker error".into())),
                     _ => unreachable!(),
                 }
                 Ok(answers)
@@ -327,21 +330,20 @@ async fn a_displaced_run_never_reaches_the_checker_or_residence() {
 }
 
 #[test]
-fn a_checker_batch_returned_after_its_deadline_is_discarded() {
+fn unavailable_checks_returned_after_the_deadline_do_not_discard_the_review() {
     let fixture = local_fixture(Some(RUN), &[FLOW]);
     let module = fixture.module();
     let snapshot = read_snapshot(module).unwrap().unwrap();
     let deadline = Instant::now() - Duration::from_secs(1);
     let mut checked = false;
-    assert_error(
-        gather(module, &snapshot, deadline, |snapshot, received| {
-            assert_eq!(received, deadline);
-            checked = true;
-            cleared(snapshot, received)
-        }),
-        "restore_pending",
-    );
+    let (_, review) = gather(module, &snapshot, deadline, |snapshot, received| {
+        assert_eq!(received, deadline);
+        checked = true;
+        unavailable(snapshot, received)
+    })
+    .unwrap();
     assert!(checked);
+    assert!(review.would_resume().is_empty());
 }
 
 #[tokio::test]

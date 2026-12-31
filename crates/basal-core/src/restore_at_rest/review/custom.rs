@@ -1,10 +1,11 @@
 //! On another computer only an independently valid local install rule can
 //! stand in for a new card. The backup proves what was installed, not consent.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use basal_host::{
     Catalog,
+    builtins::review_catalog_until,
     install_settings::{InstallSettings, WorkspaceAuthority},
 };
 
@@ -21,7 +22,7 @@ mod tests;
 
 struct Destination<'a> {
     store: &'a Store,
-    catalog: &'a dyn Catalog,
+    catalog: &'a Arc<dyn Catalog>,
     denylist: &'a ShellDenylist,
     settings: Option<&'a InstallSettings>,
     workspaces: &'a dyn WorkspaceAuthority,
@@ -43,7 +44,7 @@ impl Snapshot {
         }
         let destination = Destination {
             store: runtime.store(),
-            catalog: runtime.catalog(),
+            catalog: &runtime.shared.catalog,
             denylist: &runtime.config().shell_denylist,
             settings,
             workspaces,
@@ -69,7 +70,7 @@ impl Destination<'_> {
             replacement: match permission {
                 Permission::Cleared => Replacement::Cleared,
                 Permission::Refused => Replacement::Refused,
-                Permission::Unavailable => Replacement::Unavailable,
+                Permission::Unavailable | Permission::Unreadable => Replacement::Unavailable,
             },
         })
     }
@@ -105,18 +106,26 @@ impl Destination<'_> {
         let Some(settings) = self.settings else {
             return Ok(Permission::Unavailable);
         };
-        let validation = match install::validate_with_policies(
-            &manifest,
-            owner,
-            self.catalog,
-            self.denylist,
-            false,
-        ) {
-            Ok(validation) => validation,
-            Err(error) if install::catalog_validation_unavailable(&error) => {
+        let validation = {
+            let (manifest, owner) = (manifest.clone(), owner.clone());
+            let (catalog, denylist) = (Arc::clone(self.catalog), self.denylist.clone());
+            review_catalog_until(self.deadline, move || {
+                install::validate_with_policies(
+                    &manifest,
+                    &owner,
+                    catalog.as_ref(),
+                    &denylist,
+                    false,
+                )
+            })
+        };
+        let validation = match validation {
+            Some(Ok(validation)) => validation,
+            Some(Err(error)) if install::catalog_validation_unavailable(&error) => {
                 return Ok(Permission::Unavailable);
             }
-            Err(_) => return Ok(Permission::Refused),
+            Some(Err(_)) => return Ok(Permission::Refused),
+            None => return Ok(Permission::Unavailable),
         };
         let policy = PolicyIntake::read(&manifest, owner, Some(settings.clone()), self.workspaces);
         if policy.workspace_unread() || Instant::now() >= self.deadline {

@@ -361,6 +361,11 @@ impl RestoreEvidenceFixture {
         &self.0.module
     }
 
+    pub(crate) fn register_workspace(&self, workspace: &str, owner: &str) {
+        self.0.catalog.mock.add_workspace(workspace);
+        self.0.catalog.mock.add_agent(owner);
+    }
+
     pub(crate) fn reopen(self) -> Self {
         let Held {
             module,

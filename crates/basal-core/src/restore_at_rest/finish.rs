@@ -137,16 +137,17 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         moved::retire(tx)?;
         customs::finish(tx, summary.replacement_checks_pending, review.as_ref())?;
 
-        let (selected, catalog_pins) = match result {
+        let selected = match result {
             ReleaseResult::Reviewed {
                 choice: ReleaseChoice::SwitchBackOn,
                 ..
-            } => (
-                proven,
-                review.map(|review| review.catalog_pins).unwrap_or_default(),
-            ),
-            _ => (BTreeSet::new(), BTreeMap::new()),
+            } => proven,
+            _ => BTreeSet::new(),
         };
+        let empty_pins = BTreeMap::new();
+        let catalog_pins = review
+            .as_ref()
+            .map_or(&empty_pins, |review| &review.catalog_pins);
 
         detach::finish(tx, &selected, now)?;
         retire_catalog::apply(tx, &marker, &selected, now)?;
@@ -154,8 +155,8 @@ pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<
         marker.save_released(tx)?;
         queues::retire(tx, &binding)?;
         event_floor::record(tx, cutoff)?;
-        local_catalog::check_selected(tx, &selected, &catalog_pins)?;
-        rearm::apply(tx, &binding, &selected)?;
+        local_catalog::check_selected(tx, &selected, catalog_pins)?;
+        rearm::apply(tx, &binding, &selected, review.as_ref())?;
         if consume_replacement_veto(tx, &summary.run_id, now)? && !selected.is_empty() {
             return Err(CoreError::Corrupt(
                 "replacement veto conflicts with selected restored flows".into(),

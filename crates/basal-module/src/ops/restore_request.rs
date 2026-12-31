@@ -3,8 +3,9 @@
 use std::{sync::Arc, time::Instant};
 
 use basal_core::restore_at_rest::{ReleaseChoice, review::Snapshot};
-use basal_host::install_settings::EntorhinalWorkspaceAuthority;
+use basal_host::install_settings::ReviewWorkspaces;
 use serde::Deserialize;
+#[cfg(test)]
 use subc_client_rs::ModuleHandle;
 
 use super::{Caller, OpError, OpResult, invalid_params, phone_flows};
@@ -38,7 +39,7 @@ pub(crate) async fn handle(
     caller: &Caller,
     wire: &WireRequest,
     frame: &[u8],
-    service: &ModuleHandle,
+    service: &restore_service::Connection,
 ) -> OpResult {
     let checker = module.clone();
     handle_with_checks(
@@ -49,15 +50,15 @@ pub(crate) async fn handle(
         service,
         move |snapshot, deadline| {
             let settings = checker.install_settings.read();
-            snapshot
-                .restoration_checks(
-                    &checker.rt,
-                    checker.flow_transport.as_ref(),
-                    settings.as_ref(),
-                    &EntorhinalWorkspaceAuthority(checker.flow_transport.clone()),
-                    deadline,
-                )
-                .map_err(|_| ())
+            let transport = checker.flow_transport.as_ref();
+            snapshot.restoration_checks(
+                &checker.rt,
+                transport,
+                settings.as_ref(),
+                &ReviewWorkspaces::new(transport, deadline),
+                deadline,
+                &checker.restore_review.keys,
+            )
         },
     )
     .await
@@ -68,7 +69,7 @@ async fn handle_with_checks(
     caller: &Caller,
     wire: &WireRequest,
     frame: &[u8],
-    service: &ModuleHandle,
+    service: &restore_service::Connection,
     check: impl FnOnce(&Snapshot, Instant) -> evidence::CheckBatch + Send + 'static,
 ) -> OpResult {
     use evidence::Prepared;
@@ -81,7 +82,7 @@ async fn handle_with_checks(
             findings,
             review,
         } => {
-            restore_service::check_finished(service, &run)
+            restore_service::check_finished(service.handle(), &run)
                 .await
                 .map_err(|_| OpError::restore_pending())?;
             match request {

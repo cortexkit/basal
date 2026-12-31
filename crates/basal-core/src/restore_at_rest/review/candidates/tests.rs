@@ -877,7 +877,7 @@ fn one_shot_resolves_the_stored_instance_binding_and_compares_exact_milliseconds
 }
 
 #[test]
-fn corrupt_schedule_facts_abort_the_snapshot_even_when_the_automation_is_refused() {
+fn unreadable_timing_keeps_a_refused_candidate_in_the_snapshot() {
     let fixture = standing_fixture("template", |tx| {
         approve_package_manifest(tx, &manifest(r#"{"at":"$params.at"}"#))?;
         schedule(tx, "flow", &one_shot(25_000), None, true);
@@ -887,28 +887,24 @@ fn corrupt_schedule_facts_abort_the_snapshot_even_when_the_automation_is_refused
     store
         .write(|tx| {
             tx.execute_batch("UPDATE template_instances SET expiry_notified=1")?;
-            for (sql, error) in [
-                (
-                    r#"UPDATE schedules SET spec='{"at":["private-schedule-sentinel"]}'"#,
-                    "invalid restore candidate schedule",
-                ),
-                (
-                    r#"UPDATE schedules SET spec='{"interval":"private-interval-sentinel"}'"#,
-                    "invalid restore candidate schedule",
-                ),
-                (
-                    r#"UPDATE template_instances SET params='{"at":"private-binding-sentinel"}'"#,
-                    "invalid restore candidate one-shot binding",
-                ),
-                (
-                    r#"DROP TRIGGER package_versions_no_update;
-                       UPDATE package_versions SET manifest='{"trigger":"private-manifest-sentinel"}'"#,
-                    "invalid restore candidate approved schedule",
-                ),
+            for sql in [
+                r#"UPDATE schedules SET spec='{"at":["private-schedule-sentinel"]}'"#,
+                r#"UPDATE schedules SET spec='{"interval":"private-interval-sentinel"}'"#,
+                "UPDATE schedules SET next_due_ms=9223372036854775807",
+                "UPDATE template_instances SET expires_at=-9223372036854775808",
+                r#"UPDATE template_instances SET params='{"at":"private-binding-sentinel"}'"#,
+                r#"DROP TRIGGER package_versions_no_update;
+                   UPDATE package_versions SET manifest='{"trigger":"private-manifest-sentinel"}'"#,
+                "DROP TRIGGER package_versions_no_update; UPDATE package_versions SET manifest='{'",
             ] {
                 tx.execute_batch("SAVEPOINT invalid_timing")?;
                 tx.execute_batch(sql)?;
-                assert_eq!(read_writer(store, tx).unwrap_err(), CoreError::Corrupt(error.into()));
+                let snapshot = read_writer(store, tx)?.unwrap();
+                let [row] = snapshot.rows.as_slice() else {
+                    panic!("expected one held row")
+                };
+                assert!(row.time.unreadable, "{sql}");
+                assert!(!row.locally_eligible, "{sql}");
                 tx.execute_batch("ROLLBACK TO invalid_timing; RELEASE invalid_timing")?;
             }
             Ok(())

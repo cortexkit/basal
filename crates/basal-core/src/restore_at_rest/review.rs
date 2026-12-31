@@ -34,6 +34,7 @@ pub use composition::{
     read_snapshot, read_store, recompute,
 };
 pub use findings::{Finding, Join, Permission, Rejection, Replacement};
+pub use own_keys::OwnKeyCache;
 pub use residence::Checks;
 
 const MAX_PAGE_ROWS: usize = 100;
@@ -58,15 +59,16 @@ pub struct Review {
     review_id: String,
     held_flow_ids: BTreeSet<String>,
     would_resume: BTreeSet<String>,
-    confirmed_keys: Option<Box<ConfirmedKeys>>,
+    extra_facts: Option<Box<ExtraFacts>>,
     pub(super) catalog_pins: BTreeMap<String, (Kind, super::catalog::PackageIdentity)>,
     reasons: HashMap<String, Reason>,
     missed: Vec<Reminder>,
 }
 
 #[derive(Default)]
-struct ConfirmedKeys {
-    flows: BTreeSet<String>,
+struct ExtraFacts {
+    confirmed_keys: BTreeSet<String>,
+    unknown_times: BTreeSet<String>,
 }
 
 impl fmt::Debug for Review {
@@ -105,9 +107,9 @@ impl Review {
     /// Whether the copied installation's keys were confirmed, independently
     /// of whether the automation can resume.
     pub fn key_confirmed(&self, flow_id: &str) -> bool {
-        self.confirmed_keys
+        self.extra_facts
             .as_ref()
-            .is_some_and(|keys| keys.flows.contains(flow_id))
+            .is_some_and(|facts| facts.confirmed_keys.contains(flow_id))
     }
 
     #[cfg(test)]
@@ -215,7 +217,7 @@ impl Review {
             review_id: hash.finalize().to_hex().to_string(),
             held_flow_ids,
             would_resume,
-            confirmed_keys: None,
+            extra_facts: None,
             catalog_pins: BTreeMap::new(),
             reasons,
             missed,
@@ -229,6 +231,13 @@ impl Review {
     /// The held flows that would resume if this exact review were approved.
     pub fn would_resume(&self) -> &BTreeSet<String> {
         &self.would_resume
+    }
+
+    /// The saved data cannot establish when this automation would run or end.
+    pub fn timing_unknown(&self, flow_id: &str) -> bool {
+        self.extra_facts
+            .as_ref()
+            .is_some_and(|facts| facts.unknown_times.contains(flow_id))
     }
 
     pub fn status(&self) -> Value {

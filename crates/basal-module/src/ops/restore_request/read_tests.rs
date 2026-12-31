@@ -84,7 +84,7 @@ pub(super) async fn send(
         caller,
         &wire,
         frame.as_bytes(),
-        service,
+        &restore_service::Connection::new(service),
         check,
     )
     .await
@@ -264,9 +264,10 @@ async fn local_answers_send_no_controls_and_replay_still_requires_authority() {
         vec![],
         |_| {},
         async |service| {
-            assert_eq!(
-                request(&held, service, json!({}), no_checks).await.unwrap(),
-                json!({"restore":null})
+            assert_error(
+                request(&held, service, json!({}), no_checks).await,
+                "restore_pending",
+                &[],
             );
             assert_eq!(
                 request(&held, service, json!({"run":RUN}), no_checks)
@@ -619,7 +620,7 @@ async fn release_while_the_service_read_is_blocked_returns_the_current_local_ans
         })
         .await;
         match index {
-            0 => assert_eq!(result.unwrap(), json!({"restore":null})),
+            0 => assert_error(result, "restore_pending", &[]),
             1 => assert_eq!(result.unwrap(), receipt),
             2 => assert_error(result, "restore_changed", &[&review_id]),
             _ => unreachable!(),

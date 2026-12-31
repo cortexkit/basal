@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::BTreeMap,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     read_tests::{assert_error, finished},
-    submit_tests::{KEEP, receipt, saved, scheduled},
+    submit_tests::{KEEP, SWITCH, receipt, saved, scheduled},
     *,
 };
 use crate::{
@@ -61,7 +61,7 @@ fn seed(tx: &Transaction<'_>, flow: &str, keyed: bool, record: bool) -> basal_co
         tx.execute(
             "INSERT INTO install_cards(card_id,flow_id,version,code_hash,author,card,state,
                    decided_by,created_at,decided_at,install_id,statements)
-             VALUES ('copied-card',?1,1,?2,?3,'{}','approved','operator',1,2,?1,?4)",
+             VALUES ('copied-card-' || ?1,?1,1,?2,?3,'{}','approved','operator',1,2,?1,?4)",
             params![flow, hash.as_slice(), OWNER, statements.to_string()],
         )?;
     }
@@ -95,7 +95,7 @@ async fn request(
         &Caller::OperatorApp,
         &wire,
         frame.as_bytes(),
-        service,
+        &restore_service::Connection::new(service),
     )
     .await
 }
@@ -125,7 +125,9 @@ async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
             match (module, method) {
                 ("entorhinal", "agent.where_many") => Ok(home(params)),
                 ("claustrum", "secret.flow_install_status") => {
-                    vault_call(params, timeout, "keyed-000");
+                    let flow = params["flow_install_id"].as_str().unwrap().to_owned();
+                    assert!(flow.as_str() < "keyed-008");
+                    vault_call(params, timeout, &flow);
                     calls.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(timeout);
                     Err(WireError::TimedOut("no vault reply".into()))
@@ -167,7 +169,7 @@ async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
             .expect("review should return within its budget")
             .unwrap();
             assert_eq!(review["restore"]["count"], 150);
-            assert_eq!(status_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(status_calls.load(Ordering::Relaxed), 8);
             let id = review["restore"]["review_id"].as_str().unwrap();
             let kept = request(
                 &fixture,
@@ -180,7 +182,7 @@ async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
             .await
             .unwrap();
             assert_eq!(kept, receipt(id, KEEP));
-            assert_eq!(status_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(status_calls.load(Ordering::Relaxed), 16);
         },
     )
     .await;
@@ -189,42 +191,121 @@ async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
 }
 
 #[tokio::test]
-async fn changed_vault_facts_refuse_the_choice_without_writing_waits_or_cards() {
-    const FLOW: &str = "keyed-restore";
-    for (before, after, would_resume) in [
-        (("granted", RECORD), ("ended", RECORD), 1),
-        (("granted", "foreign-a"), ("granted", "foreign-b"), 0),
-    ] {
-        let replies = Arc::new(Mutex::new(VecDeque::from([before, before, after])));
-        let vault = replies.clone();
-        let fixture = RestoreEvidenceFixture::with_own_computer(
-            RUN,
-            Box::new(move |module, method, params, timeout| {
-                assert_lock_free();
-                match (module, method) {
-                    ("entorhinal", "agent.where_many") => Ok(home(params)),
-                    ("claustrum", "secret.flow_install_status") => {
-                        vault_call(params, timeout, FLOW);
-                        let (state, record) = vault.lock().unwrap().pop_front().unwrap();
-                        Ok(
-                            json!({"items":[{"name":"key","kind":"grant","state":state,"record_id":record}]}),
-                        )
+async fn late_workspace_checks_still_allow_keep_all_off_on_another_computer() {
+    let workspace_reads = Arc::new(AtomicUsize::new(0));
+    let reads = workspace_reads.clone();
+    let fixture = RestoreEvidenceFixture::with_setup(
+        Some(RUN),
+        &[],
+        Box::new(move |module, method, params, timeout| {
+            assert_eq!(module, "entorhinal");
+            assert_eq!(method, "agent.fleet_identity");
+            assert_eq!(params, json!({}));
+            assert!(!timeout.is_zero() && timeout <= Duration::from_secs(5));
+            reads.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(timeout + Duration::from_millis(10));
+            Ok(
+                json!({"agents":[{"agentId":OWNER,"workspace":{"id":"space"},
+                "role":"owner","project":{"id":"project"}}]}),
+            )
+        }),
+        |module| {
+            module
+                .rt
+                .store()
+                .write(|tx| {
+                    for flow in ["workspace-first", "workspace-second"] {
+                        seed(tx, flow, false, false)?;
+                        let mut text: Value = serde_json::from_str(&manifest(flow, false)).unwrap();
+                        text["audience"] = json!({"kind":"workspace","id":"space"});
+                        let text = text.to_string();
+                        let hash = ids::code_hash(SCRIPT, &text);
+                        tx.execute(
+                            "UPDATE installs SET manifest=?2,code_hash=?3 WHERE flow_id=?1",
+                            params![flow, text, hash.as_slice()],
+                        )?;
                     }
-                    _ => panic!("unexpected call {module}/{method}"),
-                }
-            }),
-            |module| {
-                module
-                    .rt
-                    .store()
-                    .write(|tx| seed(tx, FLOW, true, true))
-                    .unwrap()
-            },
-        );
+                    Ok(())
+                })
+                .unwrap();
+        },
+    );
+    fixture.register_workspace("space", OWNER);
+    fixture.module().install_settings.apply(Default::default());
+    let mut steps = finished(run_report(RUN, "finished"));
+    steps.extend(finished(run_report(RUN, "finished")));
+    steps.push(restart(scheduled()));
+    exercise_at(
+        None,
+        true,
+        true,
+        steps,
+        |_| {},
+        async |service| {
+            let shown = request(&fixture, service, "flow.restore_status", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(shown["restore"]["count"], 0);
+            let id = shown["restore"]["review_id"].as_str().unwrap();
+            let answer = request(
+                &fixture,
+                service,
+                "flow.restore_resume",
+                json!({
+                    "run":RUN,"review_id":id,"choice":KEEP,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer, receipt(id, KEEP));
+        },
+    )
+    .await;
+    assert_eq!(workspace_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(counts(fixture.module().rt.store()).0, 2);
+}
+
+#[tokio::test]
+async fn unreadable_rows_stay_off_without_blocking_status_pages_or_the_answer() {
+    for (own, choice) in [(true, SWITCH), (false, KEEP)] {
+        let transport = Box::new(|_: &str, method: &str, params, _: Duration| {
+            assert_eq!(method, "agent.where_many");
+            Ok(home(params))
+        });
+        let setup = |module: &crate::module::Module| {
+            module
+                .rt
+                .store()
+                .write(|tx| {
+                    for flow in ["okay", "unknown-manifest", "unknown-schedule"] {
+                        seed(tx, flow, false, false)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let fixture = if own {
+            RestoreEvidenceFixture::with_own_computer(RUN, transport, setup)
+        } else {
+            RestoreEvidenceFixture::with_setup(Some(RUN), &[], transport, setup)
+        };
         let store = fixture.module().rt.store();
-        let steps = (0..3)
+        store
+            .write(|tx| {
+                tx.execute_batch(
+                    r#"
+                INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,updated_at)
+                    VALUES('unknown-schedule',1,'{"interval":"obsolete unit"}','disabled',100,100);
+                UPDATE installs SET manifest='{' WHERE flow_id='unknown-manifest';
+            "#,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut steps: Vec<_> = (0..3)
             .flat_map(|_| finished(run_report(RUN, "finished")))
             .collect();
+        steps.push(restart(scheduled()));
         exercise_at(
             None,
             true,
@@ -235,27 +316,157 @@ async fn changed_vault_facts_refuse_the_choice_without_writing_waits_or_cards() 
                 let shown = request(&fixture, service, "flow.restore_status", json!({}))
                     .await
                     .unwrap();
-                assert_eq!(shown["restore"]["count"], would_resume);
-                let again = request(&fixture, service, "flow.restore_status", json!({}))
-                    .await
+                assert_eq!(shown["restore"]["count"], usize::from(own));
+                let id = shown["restore"]["review_id"].as_str().unwrap();
+                let page = request(
+                    &fixture,
+                    service,
+                    "flow.restore_status",
+                    json!({
+                        "run":RUN,"review_id":id,"offset":0,
+                    }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(shown["restore"], page["restore"]);
+                let overview = fixture
+                    .module()
+                    .handle(&Caller::OperatorApp, "flow.overview", json!({}))
                     .unwrap();
-                assert_eq!(shown, again);
-                let refused = request(
+                for name in ["unknown-manifest", "unknown-schedule"] {
+                    let row = overview["flows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|row| row["flow_id"] == name)
+                        .unwrap();
+                    assert!(row["when"].is_null());
+                    assert_eq!(row["restore"]["would_resume"], false);
+                    assert_eq!(row["restore"]["causes"][0]["code"], "restore_not_verified");
+                }
+                let answer = request(
                     &fixture,
                     service,
                     "flow.restore_resume",
                     json!({
-                        "run":RUN,"review_id":shown["restore"]["review_id"],"choice":KEEP,
+                        "run":RUN,"review_id":id,"choice":choice,
                     }),
                 )
-                .await;
-                assert_error(refused, "restore_changed", &[]);
+                .await
+                .unwrap();
+                assert_eq!(answer, receipt(id, choice));
             },
         )
         .await;
-        assert!(replies.lock().unwrap().is_empty());
-        assert!(matches!(store.restore_hold(), RestoreHold::Held(_)));
-        assert!(saved(store).is_none());
-        assert_eq!(counts(store), (1, 0, 1));
+        assert_eq!(counts(store).0, if own { 2 } else { 3 });
     }
+}
+
+#[tokio::test]
+async fn uneven_vault_makes_progress_without_changing_the_review_or_losing_approvals() {
+    let phase = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let fixture = RestoreEvidenceFixture::with_own_computer(
+        RUN,
+        Box::new({
+            let (phase, seen, peak) = (phase.clone(), seen.clone(), peak.clone());
+            let active = AtomicUsize::new(0);
+            move |module, method, params, timeout| {
+                assert_lock_free();
+                match (module, method) {
+                    ("entorhinal", "agent.where_many") => Ok(home(params)),
+                    ("claustrum", "secret.flow_install_status") => {
+                        let flow = params["flow_install_id"].as_str().unwrap().to_owned();
+                        let index: u64 = flow.strip_prefix("keyed-").unwrap().parse().unwrap();
+                        vault_call(params, timeout, &flow);
+                        *seen.lock().unwrap().entry(flow).or_default() += 1;
+                        peak.fetch_max(
+                            active.fetch_add(1, Ordering::Relaxed) + 1,
+                            Ordering::Relaxed,
+                        );
+                        let phase = phase.load(Ordering::Relaxed);
+                        let unavailable = phase == 0 && index != 1;
+                        std::thread::sleep(if unavailable {
+                            timeout
+                        } else {
+                            Duration::from_millis(5 + index % 17)
+                        });
+                        active.fetch_sub(1, Ordering::Relaxed);
+                        assert_ne!(phase, 2, "status and answer must reuse the cached reports");
+                        if unavailable {
+                            Err(WireError::TimedOut("no vault reply yet".into()))
+                        } else {
+                            Ok(
+                                json!({"items":[{"name":"key","kind":"grant","state":"granted","record_id":RECORD}]}),
+                            )
+                        }
+                    }
+                    _ => panic!("unexpected call {module}/{method}"),
+                }
+            }
+        }),
+        |module| {
+            module
+                .rt
+                .store()
+                .write(|tx| {
+                    for i in 0..200 {
+                        seed(tx, &format!("keyed-{i:03}"), true, true)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        },
+    );
+    let store = fixture.module().rt.store();
+    let mut steps: Vec<_> = (0..3)
+        .flat_map(|_| finished(run_report(RUN, "finished")))
+        .collect();
+    steps.push(restart(scheduled()));
+    exercise_at(
+        None,
+        true,
+        true,
+        steps,
+        |_| {},
+        async |service| {
+            assert_error(
+                request(&fixture, service, "flow.restore_status", json!({})).await,
+                "restore_pending",
+                &[],
+            );
+            assert_eq!(counts(store), (200, 0, 200));
+            assert!(saved(store).is_none());
+            assert!(!seen.lock().unwrap().contains_key("keyed-199"));
+
+            phase.store(1, Ordering::Relaxed);
+            let shown = request(&fixture, service, "flow.restore_status", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(shown["restore"]["count"], 200);
+            assert_eq!(seen.lock().unwrap()["keyed-001"], 1);
+            assert!((2..=8).contains(&peak.load(Ordering::Relaxed)));
+            phase.store(2, Ordering::Relaxed);
+            let again = request(&fixture, service, "flow.restore_status", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(shown, again);
+            let id = shown["restore"]["review_id"].as_str().unwrap();
+            let answer = request(
+                &fixture,
+                service,
+                "flow.restore_resume",
+                json!({
+                    "run":RUN,"review_id":id,"choice":SWITCH,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer, receipt(id, SWITCH));
+        },
+    )
+    .await;
+    assert_eq!(counts(store), (0, 0, 200));
+    assert!(matches!(store.restore_hold(), RestoreHold::Held(_)));
 }

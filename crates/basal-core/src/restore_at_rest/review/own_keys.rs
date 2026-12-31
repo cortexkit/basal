@@ -1,7 +1,12 @@
 //! Read-only evidence about the copied installation's keys. Standing and
 //! residence still decide whether the automation may run here.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
 
 use basal_host::{
     flow_grant::stored_record_id,
@@ -16,13 +21,15 @@ use serde_json::Value;
 use super::{
     Checks, Kind, Permission, Replacement, Snapshot, candidates::Candidate, digest::Framed,
 };
-use crate::{Manifest, Result, Store, ids, secret_install_wait::matches_declared_key};
+use crate::{CoreError, Manifest, Result, Store, ids, secret_install_wait::matches_declared_key};
 
 #[cfg(test)]
 mod tests;
 
 const REVIEW_RESERVE: Duration = Duration::from_secs(2);
 const CALL_LIMIT: Duration = Duration::from_secs(1);
+const CACHE_LIFETIME: Duration = Duration::from_secs(60);
+const BATCH_SIZE: usize = 8;
 const KEY_KINDS: [KeyKind; 3] = [KeyKind::Grant, KeyKind::Connect, KeyKind::Credential];
 
 struct Pending<'a> {
@@ -33,6 +40,16 @@ struct Pending<'a> {
     secrets: Vec<Secret>,
 }
 
+/// Short-lived vault answers for one module process. Hits never extend the
+/// lifetime, and the saved grant statements are checked again on every read.
+#[derive(Default)]
+pub struct OwnKeyCache(Mutex<HashMap<(String, [u8; 32]), Cached>>);
+
+struct Cached {
+    received_at: Instant,
+    status: Option<Status>,
+}
+
 impl Snapshot {
     /// Gather one check per held row on the computer that made the backup.
     /// Only ordinary keyed rows with a saved installation can ask the vault.
@@ -41,6 +58,7 @@ impl Snapshot {
         store: &Store,
         transport: &dyn Transport,
         deadline: Instant,
+        cache: &OwnKeyCache,
     ) -> Result<Vec<([u8; 32], Checks)>> {
         if self.replacement_checks_pending() {
             return Ok(Vec::new());
@@ -62,34 +80,107 @@ impl Snapshot {
 
         // Even when the vault is down, leave time to check residence and
         // combine the findings into a review.
-        let Some(cutoff) = deadline.checked_sub(REVIEW_RESERVE) else {
-            return Ok(checks);
-        };
-        if pending.is_empty() || Instant::now() >= cutoff {
+        let cutoff = deadline
+            .checked_sub(REVIEW_RESERVE)
+            .unwrap_or_else(Instant::now);
+        if pending.is_empty() {
             return Ok(checks);
         }
 
+        // A second status read must not start another batch on top of a
+        // running one. It can retry without waiting for the first caller.
+        let mut cached = match cache.0.try_lock() {
+            Ok(cached) => cached,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(key_checks_pending()),
+        };
         let statements = read_statements(store, &pending)?;
+        let mut jobs = Vec::new();
+        let mut has_answer = false;
+        let run = self.run_id();
+        let now = Instant::now();
+        cached.retain(|(id, _), entry| {
+            id == run && now.duration_since(entry.received_at) < CACHE_LIFETIME
+        });
         for (job, statements) in pending.into_iter().zip(statements) {
-            let now = Instant::now();
-            if now >= cutoff {
-                break;
-            }
-            let deadline = cutoff.min(now + CALL_LIMIT);
-            match flow_install_keys::read_for_review(transport, &job.identity, deadline) {
-                Ok(status) => checks[job.index].1 = answered(&job.secrets, statements, &status),
-                Err(error) if answered_with_error(&error) => {}
-                Err(_) => break,
+            let key = (run.to_owned(), rows[job.index].digest);
+            if let Some(entry) = cached.get(&key) {
+                has_answer = true;
+                apply(&mut checks, &job, statements, entry);
+            } else {
+                jobs.push((key, job, statements));
             }
         }
+        let mut jobs = jobs.into_iter();
+        let mut unanswered = false;
+        while jobs.len() != 0 && Instant::now() < cutoff {
+            let batch: Vec<_> = jobs.by_ref().take(BATCH_SIZE).collect();
+            let responses = thread::scope(|scope| {
+                let call = |job: &Pending<'_>| lookup(transport, job, cutoff);
+                if let [(_, job, _)] = batch.as_slice() {
+                    return vec![call(job)];
+                }
+                let calls: Vec<_> = batch
+                    .iter()
+                    .map(|(_, job, _)| scope.spawn(move || call(job)))
+                    .collect();
+                calls
+                    .into_iter()
+                    .map(|call| call.join().expect("vault status reader panicked"))
+                    .collect()
+            });
+            for ((key, job, statements), response) in batch.into_iter().zip(responses) {
+                if let Some(entry) = response {
+                    has_answer = true;
+                    apply(&mut checks, &job, statements, &entry);
+                    cached.insert(key, entry);
+                } else {
+                    unanswered = true;
+                }
+            }
+            if !has_answer || (unanswered && Instant::now() >= cutoff) {
+                break;
+            }
+        }
+        if has_answer && (unanswered || jobs.len() != 0) {
+            return Err(key_checks_pending());
+        }
         Ok(checks)
+    }
+}
+
+fn key_checks_pending() -> CoreError {
+    CoreError::Unavailable("restore key checks are still pending".into())
+}
+
+fn lookup(transport: &dyn Transport, job: &Pending<'_>, cutoff: Instant) -> Option<Cached> {
+    let deadline = cutoff.min(Instant::now() + CALL_LIMIT);
+    let status = match flow_install_keys::read_for_review(transport, &job.identity, deadline) {
+        Ok(status) => Some(status),
+        Err(error) if answered_with_error(&error) => None,
+        Err(_) => return None,
+    };
+    Some(Cached {
+        received_at: Instant::now(),
+        status,
+    })
+}
+
+fn apply(
+    checks: &mut [([u8; 32], Checks)],
+    job: &Pending<'_>,
+    statements: Option<String>,
+    entry: &Cached,
+) {
+    if let Some(status) = &entry.status {
+        checks[job.index].1 = answered(&job.secrets, statements, status);
     }
 }
 
 fn classify(index: usize, row: &Candidate) -> std::result::Result<Pending<'_>, Permission> {
     let version = row.approved_version.ok_or(Permission::Unavailable)?;
     let text = row.manifest.as_deref().ok_or(Permission::Unavailable)?;
-    let manifest = Manifest::parse_stored(text).map_err(|_| Permission::Refused)?;
+    let manifest = Manifest::parse_stored(text).map_err(|_| Permission::Unreadable)?;
     if row.kind == Kind::Ordinary && (manifest.id != row.flow_id || manifest.version != version) {
         return Err(Permission::Refused);
     }

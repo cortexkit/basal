@@ -302,7 +302,10 @@ pub(crate) fn error(code: &str) -> Reply {
 }
 
 pub(crate) async fn join_job(connection: &Connection) -> bool {
-    let running = basal_proto::util::lock(&connection.running).take();
+    let running = {
+        let mut jobs = basal_proto::util::lock(&connection.jobs);
+        jobs.restart.take().or_else(|| jobs.startup.take())
+    };
     if let Some((_stop, task)) = running {
         task.await.unwrap();
         true

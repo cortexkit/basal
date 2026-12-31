@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
 use basal_core::restore_at_rest::{FinishDecision, FinishOutcome, ReleaseChoice, review::Finding};
-use subc_client_rs::ModuleHandle;
 
 use super::{OpResult, evidence};
 use crate::{module::Module, restore_service};
 
 pub(super) async fn record(
     module: Arc<Module>,
-    service: ModuleHandle,
+    service: restore_service::Connection,
     run: String,
     review_id: String,
     choice: ReleaseChoice,
@@ -43,7 +42,7 @@ pub(super) async fn record(
             FinishOutcome::Recorded {
                 receipt: Some(receipt),
             } => {
-                let _ = restore_service::request_restart(&service).await;
+                let _ = service.start_restart().await;
                 Ok(receipt)
             }
             FinishOutcome::Repeat {

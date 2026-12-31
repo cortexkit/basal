@@ -17,6 +17,7 @@ pub enum Permission {
     Cleared = 1,
     Refused = 2,
     Unavailable = 3,
+    Unreadable = 4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,16 +177,29 @@ impl Validated<'_> {
             self.candidates.replacement_veto,
         )?;
         for (row, finding) in self.candidates.rows.iter().zip(self.ordered) {
+            let timing_unknown =
+                row.time.unreadable || finding.permission == Permission::Unreadable;
+            if timing_unknown {
+                review
+                    .extra_facts
+                    .get_or_insert_default()
+                    .unknown_times
+                    .insert(row.flow_id.clone());
+                review
+                    .reasons
+                    .insert(row.flow_id.clone(), Reason::NotVerified);
+            }
             if finding.key_confirmed {
                 review
-                    .confirmed_keys
+                    .extra_facts
                     .get_or_insert_default()
-                    .flows
+                    .confirmed_keys
                     .insert(row.flow_id.clone());
             }
-            // Only refine the default cause. The review already marked missed
-            // reminders, which take precedence over other facts.
-            if let Some(reason @ Reason::NotVerified) = review.reasons.get_mut(&row.flow_id) {
+            // A missed reminder takes precedence for rows whose timing is readable.
+            if !timing_unknown
+                && let Some(reason @ Reason::NotVerified) = review.reasons.get_mut(&row.flow_id)
+            {
                 *reason = refusal_reason(row, finding);
             }
             if review.would_resume.contains(&row.flow_id)

@@ -7,7 +7,7 @@ use basal_core::{
 use subc_client_rs::ModuleHandle;
 use tokio::{sync::oneshot, task::spawn_blocking};
 
-use super::{LocalFailure, check_finished, request_restart};
+use super::{LocalFailure, check_finished};
 use crate::module::Module;
 
 pub(super) async fn run(
@@ -70,13 +70,7 @@ async fn finish_empty(
             .map_err(|_| LocalFailure)?;
             match outcome {
                 Ok(Some(FinishOutcome::Recorded { .. })) => {
-                    // This process keeps its startup hold. If the restart does
-                    // not happen, the next ordinary startup sees the decision.
-                    tokio::select! {
-                        biased;
-                        _ = &mut stopped => {},
-                        _ = request_restart(handle) => {},
-                    }
+                    super::restart_until_scheduled(handle, &mut stopped, None).await;
                     return Ok(());
                 }
                 Ok(None | Some(FinishOutcome::Changed | FinishOutcome::Repeat { .. })) => {

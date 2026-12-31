@@ -152,13 +152,14 @@ impl Transport for Vault {
         }
         assert_eq!((module, op), ("claustrum", "secret.flow_install_status"));
         assert!(!timeout.is_zero() && timeout <= self.max_timeout);
-        let call = self
-            .calls
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected status call");
-        assert_eq!(params, call.identity);
+        let call = {
+            let mut calls = self.calls.lock().unwrap();
+            let index = calls
+                .iter()
+                .position(|call| call.identity == params)
+                .expect("unexpected status call");
+            calls.remove(index).unwrap()
+        };
         if self.wait_out_timeout {
             std::thread::sleep(timeout);
         }
@@ -185,9 +186,63 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 
+#[test]
+fn cached_answers_expire_even_after_a_repeat_read() {
+    let fixture = Fixture::new("own-key-cache-expiry");
+    let store = fixture.store();
+    store
+        .write(|tx| {
+            for flow in ["first", "second"] {
+                save(tx, flow, &["key"], Some(json!([grant("key")])))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    hold(store);
+    let snapshot = read_store(store).unwrap().unwrap();
+    let cache = OwnKeyCache::default();
+    let silence = |flow| script(flow, &["key"], Err(WireError::TimedOut("no reply".into())));
+    let vault = Vault::new([
+        script(
+            "first",
+            &["key"],
+            Ok(json!({"items":[item("key", "granted", RECORD)]})),
+        ),
+        silence("second"),
+    ]);
+    assert!(matches!(
+        snapshot.own_computer_checks(store, &vault, deadline(), &cache),
+        Err(CoreError::Unavailable(_))
+    ));
+    vault.assert_finished(2);
+    let received_at = cache.0.lock().unwrap().values().next().unwrap().received_at;
+
+    let vault = Vault::new([silence("second")]);
+    assert!(matches!(
+        snapshot.own_computer_checks(store, &vault, deadline(), &cache),
+        Err(CoreError::Unavailable(_))
+    ));
+    vault.assert_finished(1);
+    for entry in cache.0.lock().unwrap().values_mut() {
+        assert_eq!(entry.received_at, received_at);
+        entry.received_at -= CACHE_LIFETIME;
+    }
+
+    let vault = Vault::new([silence("first"), silence("second")]);
+    let checks = snapshot
+        .own_computer_checks(store, &vault, deadline(), &cache)
+        .unwrap();
+    vault.assert_finished(2);
+    assert!(
+        checks
+            .iter()
+            .all(|(_, check)| check.permission == Permission::Unavailable)
+    );
+}
+
 fn checks(store: &Store, snapshot: &Snapshot, vault: &Vault) -> BTreeMap<[u8; 32], Checks> {
     snapshot
-        .own_computer_checks(store, vault, deadline())
+        .own_computer_checks(store, vault, deadline(), &OwnKeyCache::default())
         .unwrap()
         .into_iter()
         .collect()
@@ -363,6 +418,7 @@ fn unreadable_or_mismatched_manifests_are_refused_without_status_calls() {
             match row.flow_id {
                 "absent" => Permission::Unavailable,
                 "keyless" => Permission::Cleared,
+                "unreadable" => Permission::Unreadable,
                 _ => Permission::Refused,
             }
         );
@@ -372,7 +428,7 @@ fn unreadable_or_mismatched_manifests_are_refused_without_status_calls() {
 }
 
 #[test]
-fn wire_errors_share_unavailable_facts_and_stop_only_after_a_call_without_a_reply() {
+fn wire_errors_share_unavailable_facts_without_masking_answered_rows() {
     let fixture = Fixture::new("own-key-wire");
     let store = fixture.store();
     store
@@ -402,15 +458,17 @@ fn wire_errors_share_unavailable_facts_and_stop_only_after_a_call_without_a_repl
 
     let mut unsupported = Vault::new([]);
     unsupported.provides = false;
-    run(&unsupported, 1, false);
+    run(&unsupported, 3, false);
     for error in [
         WireError::TimedOut("one".into()),
         WireError::NeverSent("two".into()),
         WireError::Unknown("three".into()),
     ] {
         run(
-            &Vault::new([script("first", &["key"], Err(error))]),
-            1,
+            &Vault::new(
+                ["first", "second", "third"].map(|flow| script(flow, &["key"], Err(error.clone()))),
+            ),
+            3,
             false,
         );
     }
@@ -432,23 +490,28 @@ fn wire_errors_share_unavailable_facts_and_stop_only_after_a_call_without_a_repl
         true,
     );
 
-    let mut almost_expired = Vault::new([script(
-        "first",
-        &["key"],
-        Err(WireError::TimedOut("cutoff".into())),
-    )]);
+    let mut almost_expired = Vault::new(
+        ["first", "second", "third"]
+            .map(|flow| script(flow, &["key"], Err(WireError::TimedOut("cutoff".into())))),
+    );
     almost_expired.max_timeout = Duration::from_millis(500);
     snapshot
         .own_computer_checks(
             store,
             &almost_expired,
             Instant::now() + REVIEW_RESERVE + almost_expired.max_timeout,
+            &OwnKeyCache::default(),
         )
         .unwrap();
-    almost_expired.assert_finished(1);
+    almost_expired.assert_finished(3);
     let expired = Vault::new([]);
     let result = snapshot
-        .own_computer_checks(store, &expired, Instant::now() + REVIEW_RESERVE)
+        .own_computer_checks(
+            store,
+            &expired,
+            Instant::now() + REVIEW_RESERVE,
+            &OwnKeyCache::default(),
+        )
         .unwrap();
     expired.assert_finished(0);
     assert_eq!(
@@ -461,7 +524,7 @@ fn wire_errors_share_unavailable_facts_and_stop_only_after_a_call_without_a_repl
 }
 
 #[test]
-fn a_silent_vault_is_asked_once_for_a_review_of_300_held_rows() {
+fn a_silent_vault_is_asked_only_for_the_first_batch_of_300_held_rows() {
     let fixture = Fixture::new("own-key-batch");
     let store = fixture.store();
     store
@@ -481,20 +544,22 @@ fn a_silent_vault_is_asked_once_for_a_review_of_300_held_rows() {
     hold(store);
     let snapshot = read_store(store).unwrap().unwrap();
     assert_eq!(snapshot.held_count(), 300);
-    let mut vault = Vault::new([script(
-        "keyed-000",
-        &["key"],
-        Err(WireError::TimedOut("no reply".into())),
-    )]);
+    let mut vault = Vault::new((0..BATCH_SIZE).map(|index| {
+        script(
+            &format!("keyed-{index:03}"),
+            &["key"],
+            Err(WireError::TimedOut("no reply".into())),
+        )
+    }));
     vault.wait_out_timeout = true;
 
     // Far away, so that a slow test computer can't be mistaken for a slow
-    // vault. The single call shows that the batch ends with the first silence.
+    // vault. Only one batch is requested when none of its calls gets a reply.
     let deadline = Instant::now() + Duration::from_secs(120);
     let batch = snapshot
-        .own_computer_checks(store, &vault, deadline)
+        .own_computer_checks(store, &vault, deadline, &OwnKeyCache::default())
         .unwrap();
-    vault.assert_finished(1);
+    vault.assert_finished(BATCH_SIZE);
     assert_eq!(batch.len(), 300);
     let mut by_digest: BTreeMap<_, _> = batch.into_iter().collect();
     let findings = snapshot.gather(&vault, deadline, |row| {
@@ -516,32 +581,39 @@ fn a_silent_vault_is_asked_once_for_a_review_of_300_held_rows() {
 }
 
 #[test]
-fn a_refusal_after_the_call_deadline_does_not_start_another_call() {
+fn refusals_after_the_call_deadline_do_not_start_another_batch() {
     let fixture = Fixture::new("own-key-late-refusal");
     let store = fixture.store();
     store
         .write(|tx| {
-            for flow in ["first", "second"] {
-                save(tx, flow, &["key"], Some(json!([grant("key")])))?;
+            for index in 0..=BATCH_SIZE {
+                save(
+                    tx,
+                    &format!("keyed-{index:03}"),
+                    &["key"],
+                    Some(json!([grant("key")])),
+                )?;
             }
             Ok(())
         })
         .unwrap();
     hold(store);
     let snapshot = read_store(store).unwrap().unwrap();
-    let mut vault = Vault::new([script(
-        "first",
-        &["key"],
-        Err(WireError::Refused {
-            code: "locked".into(),
-            message: String::new(),
-        }),
-    )]);
+    let mut vault = Vault::new((0..BATCH_SIZE).map(|index| {
+        script(
+            &format!("keyed-{index:03}"),
+            &["key"],
+            Err(WireError::Refused {
+                code: "locked".into(),
+                message: String::new(),
+            }),
+        )
+    }));
     vault.wait_out_timeout = true;
 
     let result = checks(store, &snapshot, &vault);
-    vault.assert_finished(1);
-    assert_eq!(result.len(), 2);
+    vault.assert_finished(BATCH_SIZE);
+    assert_eq!(result.len(), BATCH_SIZE + 1);
     assert!(
         result
             .values()

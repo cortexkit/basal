@@ -302,7 +302,23 @@ pub fn review_folders_until<T: Send + 'static>(
     deadline: std::time::Instant,
     read: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    let place = limit::Place::new("restored project folders", &[]);
+    review_until("restored project folders", deadline, read)
+}
+
+/// Bound the wait for catalog checks used by restored-install validation.
+pub fn review_catalog_until<T: Send + 'static>(
+    deadline: std::time::Instant,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    review_until("restored install validation", deadline, read)
+}
+
+fn review_until<T: Send + 'static>(
+    name: &str,
+    deadline: std::time::Instant,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let place = limit::Place::new(name, &[]);
     if std::time::Instant::now() >= deadline || !limit::HELPERS.answers(&place) {
         return None;
     }
