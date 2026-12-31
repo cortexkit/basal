@@ -84,6 +84,10 @@ impl StoreStamp {
 }
 
 pub(super) fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
+    open_readonly(path, true)
+}
+
+pub(super) fn open_readonly(path: &Path, immutable: bool) -> rusqlite::Result<Connection> {
     let mut uri = String::from("file:");
     let path = path
         .to_str()
@@ -96,7 +100,10 @@ pub(super) fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
             write!(uri, "%{byte:02X}").expect("writing to a String");
         }
     }
-    uri.push_str("?mode=ro&immutable=1");
+    uri.push_str("?mode=ro");
+    if immutable {
+        uri.push_str("&immutable=1");
+    }
     let conn = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,

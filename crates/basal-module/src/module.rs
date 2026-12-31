@@ -212,8 +212,8 @@ impl Module {
             .store_path
             .parent()
             .ok_or_else(|| StartupFailure::other("missing store folder".into()))?;
-        let guard = crate::restore_lock::RestoreLock::acquire(folder)
-            .map_err(|e| StartupFailure::other(format!("locking the store for startup: {e}")))?;
+        let guard = crate::restore_lock::RestoreLock::acquire_for_startup(folder)
+            .map_err(StartupFailure::locking_store)?;
         match guard.handoff_present() {
             Ok(false) => (),
             Ok(true) => return Err(StartupFailure::undo_pending()),
@@ -224,19 +224,19 @@ impl Module {
                 .without_quick_retry());
             }
         }
-        check_marker(&config.store_path)?;
+        let store_name = config
+            .store_path
+            .file_name()
+            .ok_or_else(|| StartupFailure::other("missing store file name".into()))?;
+        let store_path = guard.canonical_folder().join(store_name);
+        check_marker(&store_path)?;
         let mut check_failed = false;
         let mut confirming = false;
-        let store = Store::open_locked(
-            &config.store_path,
-            config.durability,
-            guard.into_file(),
-            || {
-                let result = check_schema(&config.store_path, &mut confirming);
-                check_failed = result.is_err();
-                result
-            },
-        )
+        let store = Store::open_locked(&store_path, config.durability, guard.into_file(), || {
+            let result = check_schema(&store_path, &mut confirming);
+            check_failed = result.is_err();
+            result
+        })
         .map_err(|error| {
             let failure = StartupFailure::from_core(
                 error,

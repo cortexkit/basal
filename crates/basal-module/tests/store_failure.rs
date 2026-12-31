@@ -350,12 +350,23 @@ async fn stop(handler: BasalHandler, mut wire: ModuleHarness) {
 #[tokio::test]
 async fn store_failure_checkpoint_replays_committed_wal() {
     let fixture = interrupted_checkpoint(true);
+    let canonical_store = fixture
+        .store
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("store.db");
+    let key = blake3::hash(canonical_store.as_os_str().as_encoded_bytes());
+    let scratch = std::env::temp_dir().join(format!("cortexkit-basal-integrity-{key}"));
+    assert!(!scratch.exists());
     let handler = handler(Duration::ZERO, Arc::default());
     let wire = start(&handler, &fixture.store).await;
     tokio::select! {
         _ = health(&handler, "ok") => (),
         failure = health(&handler, "failing") => panic!("recoverable WAL was refused: {failure}"),
     }
+    assert!(!scratch.exists(), "serving startup used an integrity copy");
     stop(handler, wire).await;
     let conn = rusqlite::Connection::open(&fixture.store).unwrap();
     let mut stmt = conn
@@ -642,6 +653,19 @@ async fn store_failure_lease_release_allows_another_attempt() {
     let wire = start(&handler, &fixture.store).await;
     failing(&handler, LEASE, "database_in_use").await;
     drop(lease);
+    health(&handler, "ok").await;
+    stop(handler, wire).await;
+}
+
+#[tokio::test]
+async fn store_failure_folder_lock_is_reported_as_database_in_use() {
+    let fixture = Fixture::new();
+    let lock =
+        basal_module::restore_lock::RestoreLock::acquire(fixture.store.parent().unwrap()).unwrap();
+    let handler = handler(Duration::ZERO, Arc::default());
+    let wire = start(&handler, &fixture.store).await;
+    failing(&handler, LEASE, "database_in_use").await;
+    drop(lock);
     health(&handler, "ok").await;
     stop(handler, wire).await;
 }

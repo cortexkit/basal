@@ -195,7 +195,7 @@ pub const OPERATIONS: &[(&str, ManagementOperationKind, &str)] = &[
     (
         "restore.here",
         ManagementOperationKind::Query,
-        "List the ids of current local automations that belong to no Fonso; unscoped local direct callers only.",
+        "List the ids of all current automations on this computer; unscoped local direct callers only.",
     ),
 ];
 

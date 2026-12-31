@@ -8,6 +8,7 @@ use basal_core::CoreError;
 use basal_core::error::StoreFault;
 use basal_core::schema::{CHAIN, NAMESPACE};
 use cortexkit_store::StoreError;
+use rusqlite::Connection;
 
 use crate::health_summary::{Unhealthy, health_summary};
 
@@ -32,6 +33,14 @@ impl StartupFailure {
             slow_retry: false,
             undo_pending: false,
             detail,
+        }
+    }
+
+    pub(crate) fn locking_store(error: io::Error) -> Self {
+        let kind = (error.kind() == io::ErrorKind::WouldBlock).then_some(StoreFault::LeaseHeld);
+        Self {
+            kind,
+            ..Self::other(format!("locking the store for startup: {error}"))
         }
     }
 
@@ -165,7 +174,7 @@ pub(crate) fn check_schema(path: &Path, confirming: &mut bool) -> Result<(), Cor
     if !before.has_database() {
         return Ok(());
     }
-    let read = |conn: &rusqlite::Connection| {
+    let read = |conn: &Connection| {
         let outcome = CHAIN.check(conn, NAMESPACE)?;
         if !outcome.can_serve() {
             return Err(CoreError::newer_store(outcome));
@@ -174,10 +183,9 @@ pub(crate) fn check_schema(path: &Path, confirming: &mut bool) -> Result<(), Cor
     };
     if before.has_wal() {
         // An interrupted checkpoint can mix old and new pages in the main
-        // file. Also, a schema change may be committed only in the WAL. Check
-        // the committed view on a copy before opening the original for writes.
+        // file, and a schema change may be committed only in the WAL.
         *confirming = true;
-        return readonly::inspect(path, &before, read);
+        return inspect_locked_wal(path, &before, read);
     }
     let result = readonly::open_immutable(path)
         .map_err(CoreError::from)
@@ -194,5 +202,33 @@ pub(crate) fn check_schema(path: &Path, confirming: &mut bool) -> Result<(), Cor
     {
         before.require_unchanged(path)?;
     }
+    result
+}
+
+/// Only serving startup holds both the folder lock and the store lease.
+fn inspect_locked_wal(
+    path: &Path,
+    before: &StoreStamp,
+    read: impl FnOnce(&Connection) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    before.require_unchanged(path)?;
+    let open = || -> Result<Connection, CoreError> {
+        let conn = readonly::open_readonly(path, false)?;
+        // SQLite opens the WAL lazily. Force that read here so a failure to
+        // access the shared-memory index can fall back to a private copy.
+        conn.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))?;
+        Ok(conn)
+    };
+    let result = match open() {
+        // This read-only connection can rebuild -shm, but cannot checkpoint
+        // or write to the database or WAL.
+        Ok(conn) => read(&conn),
+        Err(error) if error.is_database_damage() => Err(error),
+        Err(_) => {
+            before.require_unchanged(path)?;
+            return readonly::inspect(path, before, read);
+        }
+    };
+    before.require_unchanged(path)?;
     result
 }

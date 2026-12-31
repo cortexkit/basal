@@ -26,6 +26,67 @@ fn install(rt: &Runtime, id: &str, version: u32, author: &str) -> [u8; 32] {
     .code_hash
 }
 
+#[test]
+fn install_without_residence_listener_skips_membership_but_clears_the_epoch() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let f = runtime();
+    let store = f.rt.store();
+    let now = f.rt.config().clock.now_ms();
+    store
+        .write(|tx| {
+            residence_epoch::record(tx, AGENT, 1)?;
+            residence_epoch::record(tx, "untouched-fonso", 2)
+        })
+        .unwrap();
+    store
+        .with_writer_for_test(|conn| {
+            conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {
+                    table_name: "agent_move_flow_agents",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+        })
+        .unwrap();
+
+    let request = InstallRequest {
+        script: "return 1;".into(),
+        manifest: manifest("test-residence", 1).to_string(),
+        author: AGENT.into(),
+        loop_override: false,
+    };
+    let parsed = crate::Manifest::parse(&request.manifest).unwrap();
+    store
+        .write(|tx| {
+            let validation = crate::install::Validation {
+                warnings: Vec::new(),
+                tool_policies: Default::default(),
+                changes_elsewhere: false,
+            };
+            crate::install::record(tx, &parsed, &request, validation, now).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    store
+        .with_writer_for_test(|conn| conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>))
+        .unwrap();
+    store
+        .read(|conn| {
+            assert!(residence::is_member(conn, AGENT, now)?);
+            assert_eq!(residence_epoch::read(conn, AGENT)?, None);
+            assert_eq!(
+                residence_epoch::read(conn, "untouched-fonso")?
+                    .unwrap()
+                    .epoch,
+                2
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Change {
     SoleAuthor,

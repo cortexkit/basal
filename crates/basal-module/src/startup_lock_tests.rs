@@ -67,6 +67,58 @@ fn service_locks_before_open_and_through_the_last_store_handle() {
 }
 
 #[test]
+fn service_follows_link_but_restore_requires_real_folder() {
+    let root = private_tempdir();
+    let data = root.path().join("automation-data");
+    let alias = root.path().join("linked-data");
+    fs::create_dir(&data).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&data, &alias).unwrap();
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&alias)
+            .arg(&data)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink /J failed: {output:?}");
+    }
+
+    let config = config(&alias);
+    let prepare = || Module::prepare(&config, None, Arc::new(NoHooks));
+    let pending = root.path().join(".automation-data.undo.pending");
+    fs::write(&pending, b"unfinished record").unwrap();
+    assert_eq!(prepare().err().unwrap().detail, UNFINISHED_UNDO);
+    fs::remove_file(pending).unwrap();
+
+    let restoring = RestoreLock::acquire(&data).unwrap();
+    assert!(
+        prepare()
+            .err()
+            .unwrap()
+            .detail
+            .contains("locking the store")
+    );
+    drop(restoring);
+    let serving = prepare().unwrap();
+    assert!(data.join("store.db").is_file());
+    assert!(!root.path().join(".linked-data.restore.lock").exists());
+    assert_eq!(
+        RestoreLock::acquire(&alias).err().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        RestoreLock::acquire(&data).err().unwrap().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(serving);
+    drop(RestoreLock::acquire(&data).unwrap());
+    #[cfg(windows)]
+    fs::remove_dir(alias).unwrap();
+}
+
+#[test]
 fn service_refuses_pending_before_creating_an_absent_store() {
     let root = private_tempdir();
     let data = root.path().join("automation-data");

@@ -223,6 +223,20 @@ macro_rules! retained_work {
 // just on the final result. The unary plus makes SQLite start the history
 // lookup at the open obligations and look up their runs by run_id.
 macro_rules! work_ctes {
+    // At dispatch the live, admitted run itself retains this version and any
+    // Catalog copy install it pinned. No other work can add a matching route.
+    (dispatch, $live:literal, $history:literal) => {
+        concat!(
+            "work AS (
+                SELECT l.run_id,l.flow_id,l.flow_version AS version FROM live_runs l
+                WHERE l.run_id=?5 AND l.flow_id=?2 AND l.flow_version=?3 AND NOT ",
+            run_denied!("l.run_id"),
+            "), catalog_work AS (
+                SELECT w.flow_id,w.version,p.install_id FROM work w
+                JOIN catalog_run_installs p USING(run_id,flow_id)
+            )"
+        )
+    };
     // Serving rows don't need a work lookup. Empty relations keep the same
     // source joins without opening any run or obligation tables.
     (serving, $live:literal, $history:literal) => {
@@ -253,6 +267,9 @@ macro_rules! projected {
     };
     (kept, $current:expr, $required:literal) => {
         $required
+    };
+    (dispatch, $current:expr, $required:literal) => {
+        projected!(all, $current, $required)
     };
     (all, $current:expr, $required:literal) => {
         concat!("((", $current, ") OR ", $required, ")")
@@ -350,10 +367,19 @@ mod retirement;
 pub(crate) use retirement::live_versions;
 
 const SCOPE_ALL: &str = scope_facts!(all, scope_columns!(), every flow);
+macro_rules! scope_one_pin {
+    () => {
+        " AND c.version=?3 AND
+          ((?4 IS NULL AND c.source<>'catalog_copy') OR (c.source='catalog_copy' AND c.install_id=?4))"
+    };
+}
 const SCOPE_ONE: &str = concat!(
     scope_facts!(all, scope_columns!(), one flow),
-    " AND c.version=?3 AND
-      ((?4 IS NULL AND c.source<>'catalog_copy') OR (c.source='catalog_copy' AND c.install_id=?4))"
+    scope_one_pin!()
+);
+const SCOPE_DISPATCH: &str = concat!(
+    scope_facts!(dispatch, scope_columns!(), one flow),
+    scope_one_pin!()
 );
 pub(crate) const FLOW_ROUTES: &str =
     scope_facts!(all, "flow_id,version,install_id,source", one flow);
@@ -717,6 +743,35 @@ pub(crate) fn scope_one(
     Ok(conn
         .prepare_cached(SCOPE_ONE)?
         .query_row(params![now, flow, version, catalog_install], scope_row)
+        .optional()?)
+}
+
+pub(crate) fn has_catalog_template_pin(
+    conn: &Connection,
+    flow: &str,
+    version: u32,
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(concat!(
+            "SELECT EXISTS(SELECT 1",
+            template_rows!("flows f", " AND pin.version=?2"),
+            " WHERE f.flow_id=?1)"
+        ))?
+        .query_row(params![flow, version], |row| row.get(0))?)
+}
+
+/// A dispatch is authorized while its non-denied run is still live.
+pub(crate) fn scope_dispatch(
+    conn: &Connection,
+    now: i64,
+    flow: &str,
+    version: u32,
+    catalog_install: Option<&str>,
+    run: &str,
+) -> Result<Option<ScopeRow>> {
+    Ok(conn
+        .prepare_cached(SCOPE_DISPATCH)?
+        .query_row(params![now, flow, version, catalog_install, run], scope_row)
         .optional()?)
 }
 

@@ -55,7 +55,15 @@ impl RestoreLock {
     /// Contention returns [`ErrorKind::WouldBlock`]. Dropping the guard releases
     /// the lock without removing the file.
     pub fn acquire(data_folder: &Path) -> io::Result<Self> {
-        let folder = canonical_folder(data_folder)?;
+        Self::acquire_resolved(data_folder, false)
+    }
+
+    pub(crate) fn acquire_for_startup(data_folder: &Path) -> io::Result<Self> {
+        Self::acquire_resolved(data_folder, true)
+    }
+
+    fn acquire_resolved(data_folder: &Path, follow_link: bool) -> io::Result<Self> {
+        let folder = canonical_folder(data_folder, follow_link)?;
         let file = open_private(&sibling_path(&folder, ".restore.lock")?)?;
         Ok(Self {
             file: RestoreLockFile::try_lock(file)?,
@@ -78,7 +86,7 @@ fn parent_and_leaf(path: &Path) -> io::Result<(&Path, &OsStr)> {
         .ok_or_else(invalid_folder)
 }
 
-fn canonical_folder(data_folder: &Path) -> io::Result<PathBuf> {
+fn canonical_folder(data_folder: &Path, follow_link: bool) -> io::Result<PathBuf> {
     if !data_folder.is_absolute() {
         return Err(invalid_folder());
     }
@@ -98,6 +106,14 @@ fn canonical_folder(data_folder: &Path) -> io::Result<PathBuf> {
         Ok(metadata) if ordinary_directory(&metadata) => {
             // In particular, expand Windows 8.3 aliases before deriving the lock name.
             fs::canonicalize(&data_folder)
+        }
+        Ok(_) if follow_link => {
+            let target = fs::canonicalize(&data_folder)?;
+            if ordinary_directory(&fs::symlink_metadata(&target)?) {
+                Ok(target)
+            } else {
+                Err(invalid_folder())
+            }
         }
         Ok(_) => Err(invalid_folder()),
         Err(error) if error.kind() == ErrorKind::NotFound => {

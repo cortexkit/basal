@@ -685,7 +685,8 @@ impl Store {
                 }
             }
             let approvals = self.overview_changes.approvals_revision();
-            let residence = crate::agent_move::residence::changes::Write::enter();
+            let residence =
+                crate::agent_move::residence::changes::Write::enter(&self.residence_wake);
             let result = f(tx).and_then(|value| Ok((value, residence.finish(tx)?)));
             let dirty = self.overview_changes.take_dirty();
             let outbox_dirty = self.overview_changes.take_outbox_dirty();

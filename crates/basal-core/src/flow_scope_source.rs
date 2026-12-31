@@ -127,8 +127,11 @@ pub(super) fn catalog_dispatch(
     run: &str,
 ) -> Result<Option<Candidate>> {
     let install = catalog_run_install(conn, flow, run)?;
+    if install.is_none() && !standing::has_catalog_template_pin(conn, flow, version)? {
+        return Ok(None);
+    }
     Ok(
-        standing::scope_one(conn, now, flow, version, install.as_deref())?
+        standing::scope_dispatch(conn, now, flow, version, install.as_deref(), run)?
             .filter(|row| {
                 row.approved
                     && matches!(

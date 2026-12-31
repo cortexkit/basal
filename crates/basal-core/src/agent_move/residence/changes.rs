@@ -14,23 +14,34 @@ thread_local! {
 
 #[derive(Default)]
 struct Changes {
-    members_before: BTreeMap<String, (bool, i64)>,
+    has_listener: bool,
+    members_before: BTreeMap<String, Option<(bool, i64)>>,
     owed: BTreeSet<String>,
 }
 
 pub(crate) struct Write(Option<Changes>);
 
 impl Write {
-    pub(crate) fn enter() -> Self {
-        Self(IN_WRITE.replace(Some(Changes::default())))
+    pub(crate) fn enter(wake: &Wake) -> Self {
+        Self(IN_WRITE.replace(Some(Changes {
+            has_listener: wake.has_listener(),
+            ..Changes::default()
+        })))
     }
 
     pub(crate) fn finish(&self, tx: &Transaction) -> Result<BTreeSet<String>> {
         let changes = IN_WRITE.take().unwrap_or_default();
         let mut owed = changes.owed;
-        for (agent, (was_member, now)) in changes.members_before {
-            if !was_member && super::is_member(tx, &agent, now)? {
+        for (agent, before) in changes.members_before {
+            let reset_epoch = match before {
+                Some((was_member, now)) => !was_member && super::is_member(tx, &agent, now)?,
+                // A later reader must not infer a missed move using an epoch
+                // saved before the agent may have rejoined the store.
+                None => true,
+            };
+            if reset_epoch {
                 residence_epoch::delete(tx, &agent)?;
+                // A reader can register during the write, before its initial scan.
                 owed.insert(agent);
             }
         }
@@ -55,9 +66,12 @@ pub(crate) fn before(tx: &Transaction, agent: &str, now: i64) -> Result<()> {
         if let Some(write) = write
             && !write.members_before.contains_key(agent)
         {
-            write
-                .members_before
-                .insert(agent.to_owned(), (super::is_member(tx, agent, now)?, now));
+            let before = if write.has_listener {
+                Some((super::is_member(tx, agent, now)?, now))
+            } else {
+                None
+            };
+            write.members_before.insert(agent.to_owned(), before);
         }
         Ok(())
     })
@@ -79,6 +93,12 @@ pub struct Wake(Mutex<Option<Weak<Listener>>>);
 type Listener = dyn Fn(BTreeSet<String>) + Send + Sync;
 
 impl Wake {
+    fn has_listener(&self) -> bool {
+        basal_proto::util::lock(&self.0)
+            .as_ref()
+            .is_some_and(|listener| listener.strong_count() > 0)
+    }
+
     /// Only one reader owns the inbox. Register before its initial scan.
     pub fn register(&self, listener: &Arc<Listener>) -> bool {
         let mut current = basal_proto::util::lock(&self.0);

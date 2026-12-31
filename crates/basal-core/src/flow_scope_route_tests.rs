@@ -254,6 +254,64 @@ fn other_flows_add_no_step_to_the_queries_for_one() {
 }
 
 #[test]
+fn dispatch_steps_do_not_grow_with_other_flows_open_obligations() {
+    let mut c = connection();
+    c.execute_batch(EVERY_KIND).unwrap();
+    let cases = [
+        ("own-replaced", 1, None),
+        ("instance-pending", 2, None),
+        ("template-moved", 1, Some("moved-1")),
+        ("copy-card", 1, Some("card-a")),
+        ("copy-detached", 1, Some("detached-a")),
+    ];
+    let steps = Arc::new(AtomicU64::new(0));
+    let counted = steps.clone();
+    c.progress_handler(
+        1,
+        Some(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let measure = || {
+        cases.map(|(flow, version, install)| {
+            let run = format!("live-{flow}");
+            let query = || source::catalog_dispatch(&c, 10, flow, version, &run).unwrap();
+            let expected = install.map(|_| {
+                source::for_run(&c, 10, flow, version, &run)
+                    .unwrap()
+                    .unwrap()
+            });
+            assert_eq!(query(), expected, "{flow}");
+            assert_eq!(
+                expected
+                    .as_ref()
+                    .map(|candidate| candidate.install.as_str()),
+                install
+            );
+            steps.store(0, Ordering::Relaxed);
+            assert_eq!(query(), expected, "{flow}");
+            steps.load(Ordering::Relaxed)
+        })
+    };
+
+    let few = measure();
+    assert!(few.iter().all(|count| *count > 0));
+    c.execute_batch(OTHER_FLOWS).unwrap();
+    c.execute_batch(
+        "INSERT INTO run_history(run_id,flow_id,flow_version,snapshot_id,trigger_id,trigger_kind,trigger,admitted_at,admit_seq,ended_at,state,
+              result_size,call_counts,writes_sent,tokens_charged,cost_microusd,broken,activation_count,script_started,phase,deadline_exempt,history_lost,commit_seq)
+         SELECT 'closed-'||flow_id,flow_id,1,1,'t','manual','{}',0,1,1,'failed',0,'{}',1,0,0,0,1,1,'closed',0,0,1
+         FROM flows WHERE flow_id GLOB 'more-*';
+         INSERT INTO obligations(run_id,position,state,audit_at,detail,receipt_unknown,settled_at)
+         SELECT run_id,0,'open',0,'{}',0,NULL FROM run_history WHERE run_id GLOB 'closed-more-*';",
+    )
+    .unwrap();
+    assert_eq!(measure(), few);
+}
+
+#[test]
 fn standing_projections_keep_independent_current_and_required_flags() {
     use crate::standing::{self, SCOPE_KEPT, SCOPE_SERVING};
 

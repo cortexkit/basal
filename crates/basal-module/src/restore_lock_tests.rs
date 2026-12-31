@@ -223,7 +223,8 @@ fn refuses_linked_data_leaf_but_resolves_alias_of_trusted_parent() {
     let linked_parent = root.path().join("linked-parent");
     link_directory(&linked_parent, &parent);
     let alias = linked_parent.join("basal");
-    let lock_path = |path| sibling_path(&canonical_folder(path).unwrap(), ".restore.lock").unwrap();
+    let lock_path =
+        |path| sibling_path(&canonical_folder(path, false).unwrap(), ".restore.lock").unwrap();
     assert_eq!(lock_path(&alias), lock_path(&data));
     let _held = RestoreLock::acquire(&data).unwrap();
     assert_eq!(acquire_error(&alias).kind(), ErrorKind::WouldBlock);
