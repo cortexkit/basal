@@ -230,11 +230,12 @@ fn complete_manifest(
         .any(|pattern| pattern == "$self")
     {
         let owner: Option<String> = conn
-            .prepare_cached("SELECT owner FROM flows WHERE flow_id=?1 AND package IS NOT NULL")?
-            .query_row([flow], |row| row.get(0))
-            .optional()?;
-        if let Some(owner) = owner {
-            crate::authorize::resolve_self(Arc::make_mut(&mut manifest), &owner);
+            .prepare_cached("SELECT owner FROM flows WHERE flow_id=?1")?
+            .query_row([flow], |row| row.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+        if let Some(owner) = owner.as_deref().and_then(install::owner_agent) {
+            crate::authorize::resolve_self(Arc::make_mut(&mut manifest), owner);
         }
     }
     if manifest.params.is_some() {

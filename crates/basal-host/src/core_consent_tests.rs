@@ -1249,6 +1249,7 @@ fn a_removed_automation_card_uses_the_words_of_the_templates_manifests() {
         "github-repo-events",
         "review-findings",
         "remind-at",
+        "remind-every",
         "daily-check-in",
     ] {
         let path = format!(

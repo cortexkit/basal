@@ -58,6 +58,7 @@ pub enum InstallError {
         op: String,
         reason: String,
     },
+    /// There is no owning agent to bind `$self` to.
     SelfRequiresPackage,
     UnknownWorkspace(String),
     WorkspaceRegistryUnavailable(String),
@@ -247,9 +248,9 @@ impl std::fmt::Display for InstallError {
                     "The declaration of {module}.{op} could not be read: {reason}"
                 )?;
             }
-            Self::SelfRequiresPackage => {
-                f.write_str("$self is available only in package manifests")?
-            }
+            Self::SelfRequiresPackage => f.write_str(
+                "$self needs an owning Fonso; this automation was not installed for one.",
+            )?,
             Self::UnknownWorkspace(id) => write!(f, "There is no workspace {id}")?,
             Self::WorkspaceRegistryUnavailable(reason) => {
                 write!(f, "The workspaces could not be read: {reason}")?;
@@ -787,14 +788,22 @@ pub fn validate_with_policies(
     loop_override: bool,
 ) -> std::result::Result<Validation, InstallError> {
     manifest.check_ordinary().map_err(InstallError::Manifest)?;
-    if manifest.agents().iter().any(|(_, agent)| *agent == "$self")
-        || manifest
-            .event_match_patterns()
-            .any(|pattern| pattern == "$self")
-    {
-        return Err(InstallError::SelfRequiresPackage);
+    if manifest.uses_self() {
+        let owner = owner_agent(author).ok_or(InstallError::SelfRequiresPackage)?;
+        let mut effective = manifest.clone();
+        crate::authorize::resolve_self(&mut effective, owner);
+        return validate_inner(&effective, author, catalog, denylist, loop_override, false);
     }
     validate_inner(manifest, author, catalog, denylist, loop_override, false)
+}
+
+/// A recorded author or owner may be a non-agent installer.
+pub(crate) fn owner_agent(owner: &str) -> Option<&str> {
+    (!matches!(
+        owner,
+        crate::decisions::OPERATOR_ACTOR | crate::decisions::LOCAL_AUTHOR
+    ))
+    .then_some(owner)
 }
 
 fn op_for_install(
@@ -886,8 +895,7 @@ fn plugin_owner_is_fonso(manifest: &Manifest, author: &str, package: bool) -> bo
     ) {
         return false;
     }
-    package
-        || (author != crate::decisions::OPERATOR_ACTOR && author != crate::decisions::LOCAL_AUTHOR)
+    package || owner_agent(author).is_some()
 }
 
 fn module_choice_error(
@@ -1141,8 +1149,7 @@ pub(crate) fn validate_observed(
     }
     warnings.extend(protected_root_warnings(manifest));
     if !package {
-        let agent_owned =
-            author != crate::decisions::OPERATOR_ACTOR && author != "local:unverified";
+        let agent_owned = owner_agent(author).is_some();
         for (field, agent) in manifest.agents() {
             // A flow installed by an agent is agent-owned: every agent field
             // in its manifest must name that same agent, so it can act only

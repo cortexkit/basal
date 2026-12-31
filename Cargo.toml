@@ -44,7 +44,7 @@ cortexkit-test-support = "=0.1.21"
 # busy timeout, and versioned migrations. Pinned exactly, as astrocyte does.
 cortexkit-store = { version = "=0.5.15", features = ["sqlite"] }
 cortexkit-store-types = "0.2.4"
-cortexkit-role-tool-provider = "=0.15.49"
+cortexkit-role-tool-provider = "=0.15.50"
 cortexkit-role-tool-display = "=0.1.19"
 cortexkit-role-llm-runner = "=0.10.118"
 # The contract with the plugins that check tool calls, which codemode asks for
@@ -57,7 +57,7 @@ cortexkit-llm-tools = "=0.4.1"
 # Where CortexKit keeps its own data, state and settings on each OS, so no
 # project folder that overlaps them can bound a flow.
 cortexkit-paths = "=0.1.3"
-cortexkit-role-tool-provider-conformance = "=0.15.54"
+cortexkit-role-tool-provider-conformance = "=0.15.55"
 # The provider-owned resource-busy refusal is shared across the fleet.
 cortexkit-resource-busy = { git = "https://github.com/cortexkit/commons", rev = "c46f324133c5df6411703714e4c147f7cc8554a0" }
 # The driver cortexkit-store is built on. basal-core writes its own queries

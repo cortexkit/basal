@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const OWNER: &str = "agent_47120287c700722b";
-const TEMPLATES: [(&str, &str, &str); 5] = [
+const TEMPLATES: [(&str, &str, &str); 6] = [
     (
         "watch-file",
         include_str!("../../../templates/watch-file/manifest.json"),
@@ -45,6 +45,11 @@ const TEMPLATES: [(&str, &str, &str); 5] = [
         "remind-at",
         include_str!("../../../templates/remind-at/manifest.json"),
         include_str!("../../../templates/remind-at/flow.js"),
+    ),
+    (
+        "remind-every",
+        include_str!("../../../templates/remind-every/manifest.json"),
+        include_str!("../../../templates/remind-every/flow.js"),
     ),
     (
         "github-ci-watch",
@@ -345,6 +350,7 @@ impl Test {
         let version = match template {
             "watch-github" => 5,
             "remind-at" => 8,
+            "remind-every" => 1,
             "watch-file" => 7,
             "watch-git" => 8,
             "github-ci-watch" => 6,
@@ -747,6 +753,7 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         let expected_version = match name {
             "watch-github" => 5,
             "remind-at" => 8,
+            "remind-every" => 1,
             "github-ci-watch" => 6,
             "watch-git" => 8,
             _ => 7,
@@ -794,6 +801,13 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         if name == "github-ci-watch" {
             expected_template["max_lifetime"] = json!("until_stopped");
         }
+        if name == "remind-every" {
+            expected_template = json!({"max_per_agent":20,"max_lifetime":"until_stopped"});
+            assert_eq!(
+                m["trigger"]["schedule"],
+                json!({"cron":"$params.at","tz":"$params.zone","missed":"once"})
+            );
+        }
         if name == "remind-at" {
             expected_template["fire_is_due"] = json!(true);
         }
@@ -803,6 +817,8 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
             "remind-at" | "watch-file" | "watch-git" | "watch-github"
         ) {
             json!([{"agent":"$self","digest_max":"wake"},{"kind":"wait"}])
+        } else if name == "remind-every" {
+            json!([{"agent":"$audience","digest_max":"wake"}])
         } else {
             json!([{"agent":"$self","digest_max":"wake"}])
         };
@@ -810,7 +826,8 @@ fn published_templates_declare_exact_bounds_and_self_only_grants() {
         // The current watch-github, checked in its own module, has it too.
         let deadline = (name == "remind-at").then(|| json!("12h"));
         assert_eq!(m.get("deadline"), deadline.as_ref());
-        assert!(m.get("audience").is_none());
+        let audience = (name == "remind-every").then(|| json!({"kind":"agent","id":"$self"}));
+        assert_eq!(m.get("audience"), audience.as_ref());
         assert!(m.get("llm").is_none());
         assert!(m.get("net").is_none());
         if name == "watch-file" || name == "watch-git" {
@@ -1661,7 +1678,7 @@ fn reminder_past_invalid_or_over_ceiling_timestamp_is_refused_at_creation() {
 }
 
 #[test]
-fn all_five_templates_dry_run_successfully_in_capture_mode() {
+fn all_six_templates_dry_run_successfully_in_capture_mode() {
     let t = Test::new();
     let repo = repo(&t);
     t.dry(
@@ -1692,6 +1709,11 @@ fn all_five_templates_dry_run_successfully_in_capture_mode() {
     );
     assert_captured_wait_resolution(&github_dry, "met");
     assert_captured_wait_resolution(&reminder_dry, "met");
+    t.dry(
+        "remind-every",
+        json!({"at":"0 */4 * * *","note":"Preview repeated reminder","zone":"UTC"}),
+        json!({}),
+    );
     let dry = t.dry(
         "github-ci-watch",
         ci_params(),

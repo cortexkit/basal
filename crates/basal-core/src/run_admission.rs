@@ -60,9 +60,9 @@ impl RunInputs {
         // Catalog and package copies store their parameters outside
         // template_instances. Only template instances may bind a parameter
         // to an allowed file or repository root, so only they need path guards.
-        let (self_input, params_input, grant_guards, template_incarnation, end_instance) =
+        let (owner, params_input, grant_guards, template_incarnation, end_instance): (Option<String>, _, _, _, _) =
             tx.prepare_cached(&format!(
-                "SELECT CASE WHEN f.package IS NOT NULL THEN json_object('agent_id',f.owner) END,
+                "SELECT f.owner,
                  CASE WHEN t.flow_id IS NOT NULL OR json_type(?2,'$.params') IS NOT NULL THEN {BOUND_PARAMS} END,
                  CASE WHEN t.flow_id IS NOT NULL THEN t.grant_guards
                       WHEN json_type(?2,'$.params') IS NOT NULL AND {BOUND_PARAMS} IS NOT NULL THEN '[]' END,
@@ -73,12 +73,18 @@ impl RunInputs {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?;
         Ok(Self {
-            self_input: optional_json(self_input)?,
+            self_input: Self::owner_input(owner.as_deref()),
             params_input: optional_json(params_input)?,
             grant_guards: optional_json(grant_guards)?,
             template_incarnation,
             end_instance,
         })
+    }
+
+    pub(crate) fn owner_input(owner: Option<&str>) -> Value {
+        owner
+            .and_then(install::owner_agent)
+            .map_or(Value::Null, |agent| serde_json::json!({"agent_id": agent}))
     }
 }
 

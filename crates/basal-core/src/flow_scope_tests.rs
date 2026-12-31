@@ -1232,3 +1232,67 @@ fn undo_denial_prevents_publishing_a_head_or_authorizing_a_target_lease() {
         assert!(authorize(1).is_ok());
     }
 }
+
+#[test]
+fn own_flow_self_scope_records_the_owner_and_leases_only_to_it() {
+    use basal_host::{CallRequest, target_scope::TargetCall};
+    let fixture = TestRuntime::new();
+    let rt = &fixture.rt;
+    seed(
+        rt,
+        "own-target",
+        &json!({"audience":{"kind":"agent","id":"$self"},
+        "ops":[{"module":"plexus","op":"send","for_target":"delegate"}]})
+        .to_string(),
+        true,
+    );
+    rt.store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE installs SET author='ALF' WHERE flow_id='own-target'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let daemon = ScopeDaemon::new(rt);
+    let wire: Arc<dyn Transport> = daemon.clone();
+    rt.start_flow_scope_authority(&wire);
+    assert!(!ScopePublisher::default().reconcile(rt, wire.as_ref()));
+    assert_eq!(
+        daemon.sent.lock().unwrap()[0].records[0]
+            .attributes
+            .agent_id
+            .as_deref(),
+        Some("ALF")
+    );
+    let request = CallRequest {
+        flow_id: "own-target".into(),
+        flow_version: Some(1),
+        run_id: "run".into(),
+        position: 1,
+        kind: basal_proto::CallKind::OpFor {
+            module: "plexus".into(),
+            op: "send".into(),
+        },
+        args: basal_proto::JsonText::new("{}").unwrap(),
+        idempotency_key: "key".into(),
+        attempt: 1,
+    };
+    let session = daemon.flow_scope_session().unwrap();
+    let mut call = TargetCall {
+        agent: "SYNAPSE".into(),
+        version: 1,
+        expires_at_ms: rt.config.clock.now_ms() + 1_000,
+        args: json!({}),
+        replay: false,
+    };
+    assert!(
+        matches!(rt.authorize_target(wire.as_ref(), &request, &call, session, None), Err(error) if error.refusal_code() == Some("sink_target_not_in_audience"))
+    );
+    call.agent = "ALF".into();
+    assert!(
+        rt.authorize_target(wire.as_ref(), &request, &call, session, None)
+            .is_ok()
+    );
+}

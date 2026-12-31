@@ -27,7 +27,7 @@ use crate::{
 mod text;
 
 /// Any change of this text needs a higher [`VERSION`].
-pub const DESCRIPTION: &str = "Manage your own flows; installs need operator approval before running. Before you write one, read knowhow(id=\"tool-basal-flow-manage-v1\").\ninstall: read script_path and manifest_path from your files and submit the exact bytes for approval, with a capture dry run.\ndry_run: preview flow_id with optional version and window (for example 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you disabled it yourself.\nlist: show your flows, optionally filtered by flow_ids, and the templates you can instantiate with their params.\ninstantiate: start a ready-made flow from a template. params needs every param that has no default. Give expires_in (such as 2d) for a dated template. Omit it for an Until stopped template if you want no end, or when changing the params of an existing persona-managed copy. Reminder: template \"cortexkit--flow-remind-at\", params {\"at\":\"2026-11-26T16:30:00Z\",\"note\":\"…\"}, expires_in \"2d\". For other templates, see list. version defaults to the newest approved.\nend: end your template instance by flow_id.\nevents: discover declared events, optionally filtered by module.";
+pub const DESCRIPTION: &str = "Manage your flows. Before writing one, read knowhow(id=\"flows\").\ninstall: submit script_path and manifest_path with a capture dry run; approval may be needed.\ndry_run: preview flow_id with optional version and window (e.g. 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you stopped it.\nlist: show flows (optional flow_ids) and templates with their params.\ninstantiate: supply a template and params without defaults; version defaults to the newest approved. Give expires_in for a dated copy; omit it for no end or for persona settings. Reminder: template \"cortexkit--flow-remind-at\", params {\"at\":\"2026-11-26T16:30:00Z\",\"note\":\"…\"}, expires_in \"2d\". Repeated wake: template \"cortexkit--flow-remind-every\", params {\"at\":\"0 */4 * * *\",\"note\":\"…\"}; runs until you end it.\nend: end your template instance by flow_id.\nevents: discover declared events (optional module).";
 
 const FILE_READ_EXCERPT_BYTES: usize = 200;
 
@@ -48,23 +48,6 @@ fn escaped_excerpt(bytes: &[u8]) -> String {
         excerpt.push_str(TRUNCATION);
     }
     excerpt
-}
-
-/// A hint for a script that reads `self.agent_id` although the manifest has no
-/// `params`, so that `self` is null in every run. Such a script fails only once
-/// it has something to report: a dry run and all quiet runs succeed.
-fn missing_self(script: &str, manifest: &str) -> Option<String> {
-    let manifest: Value = serde_json::from_str(manifest).ok()?;
-    if !manifest["params"].is_null() || !script.contains("self.agent_id") {
-        return None;
-    }
-    let id = match manifest["audience"]["id"].as_str() {
-        Some(id) if manifest["audience"]["kind"] == "agent" => format!("\"{id}\""),
-        _ => "the recipient's agent id".into(),
-    };
-    Some(format!(
-        "Check the script: it reads self.agent_id, but self is null in an automation without params, and reading from it ends the run. Write {id} there instead."
-    ))
 }
 
 fn malformed_file_read_reply(reply: &Value) -> ErrorBody {
@@ -95,7 +78,7 @@ pub fn schema() -> Value {
 
 /// The version of this definition. Raise it with every change of
 /// [`DESCRIPTION`] or [`schema`]; [`crate::tool::VERSION`] says which number.
-pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 1, 0);
+pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 2, 0);
 
 pub fn catalog_tool() -> CatalogTool {
     let schema = schema();
@@ -514,7 +497,6 @@ impl Module {
             _ => return Err(crate::tool::invalid("action", "unknown flow action")),
         };
         let mut params = action_params(arguments, allowed)?;
-        let mut note = None;
         if action == "install" {
             let path = |field: &str| {
                 params
@@ -524,7 +506,6 @@ impl Module {
             };
             let script = self.read_flow_file(context, path("script_path")?, 1_048_576)?;
             let manifest = self.read_flow_file(context, path("manifest_path")?, 65_536)?;
-            note = missing_self(&script, &manifest);
             params = serde_json::from_value(json!({"script":script,"manifest":manifest}))
                 .expect("install arguments");
         }
@@ -547,12 +528,27 @@ impl Module {
             body.detail = error.detail;
             body
         })?;
-        let mut summary = text::summary(action, &result, &list_text, instance.persona_managed);
+        let now = self.rt.config().clock.now_ms();
+        let zone = basal_core::schedule::spec::system_zone();
+        let install = if action == "install" {
+            self.install_text(&result, now, &zone).map_err(storage)?
+        } else {
+            text::InstallText::default()
+        };
+        let mut summary = text::summary(
+            action,
+            &result,
+            &list_text,
+            instance.persona_managed,
+            &install,
+            now,
+            &zone,
+        );
         if instance.extended_for_catch_up {
-            summary.push_str(" The lifetime is longer than requested so the run can catch up if the computer is off at the scheduled time.");
+            summary.push_str(" The end allows time to catch up if the computer is off.");
         }
         if instance.setup_kept {
-            summary.push_str(" Its setup ran at the start and isn't repeated.");
+            summary.push_str(" Setup won't run again.");
         }
         if action == "instantiate" && result["paused"] == true {
             let flow = result["flow_id"].as_str().unwrap_or_default();
@@ -562,11 +558,55 @@ impl Module {
             summary.push(' ');
             summary.push_str(&words);
         }
-        if let Some(note) = note {
-            summary.push('\n');
-            summary.push_str(&note);
-        }
         reply(summary, result)
+    }
+
+    // Read the serving schedule after approval so retries report its current
+    // position rather than calculating a fresh interval from the retry time.
+    fn install_text(
+        &self,
+        result: &Value,
+        now: i64,
+        zone: &jiff::tz::TimeZone,
+    ) -> basal_core::Result<text::InstallText> {
+        use basal_core::{install, schedule::table};
+
+        let Some(id) = result["flow_id"].as_str() else {
+            return Ok(text::InstallText::default());
+        };
+        self.rt.store().read(|conn| {
+            let mut text = text::InstallText::default();
+            if result["state"] == "approved" {
+                let approved = install::approved(conn, id)?;
+                let current = approved.as_ref().filter(|a| Some(u64::from(a.version)) == result["version"].as_u64());
+                let enabled = install::flow(conn, id)?.is_some_and(|f| f.enabled);
+                if let Some(approved) = current.filter(|_| enabled) {
+                    let schedule = table::load(conn, id)?;
+                    let due = schedule.as_ref().and_then(|row| row.next_due);
+                    if let Some(at) = due.and_then(|at| text::local_time(at.as_millisecond(), now, zone)) {
+                        text.next = format!(" Next run: {at}.");
+                    }
+                    let manifest = basal_core::Manifest::parse_stored(&approved.manifest)
+                        .map_err(|error| basal_core::CoreError::Corrupt(error.to_string()))?;
+                    let events: Vec<_> = manifest.trigger.events.iter().flatten().map(|event| {
+                        format!("{}:{} v{} arrives", event.module, event.name, event.version)
+                    }).collect();
+                    if !events.is_empty() {
+                        text.next.push_str(&format!(" It runs when {}.", events.join(" or ")));
+                    } else if text.next.is_empty() {
+                        text.next.push_str(" No run scheduled.");
+                    }
+                } else {
+                    text.off = true;
+                }
+            } else if let Some(card) = result["card_id"].as_str() {
+                text.reason = conn.query_row(
+                    "SELECT json_extract(card,'$.policy_facts[0].value') FROM install_cards WHERE card_id=?1",
+                    [card], |row| row.get::<_, Option<String>>(0),
+                ).optional()?.flatten();
+            }
+            Ok(text)
+        })
     }
 }
 
@@ -620,18 +660,11 @@ mod tests {
     }
 
     #[test]
-    fn an_install_hints_at_a_script_that_has_no_self() {
-        let script = "await sink.digest(self.agent_id, {title: 'x', body: 'y'}, 'wake');";
-        let own = r#"{"audience":{"kind":"agent","id":"agent_1"}}"#;
-        let note = missing_self(script, own).unwrap();
-        assert!(note.contains(r#"Write "agent_1" there"#), "{note}");
-        let wide = r#"{"audience":{"kind":"workspace","id":"ws_1"}}"#;
-        let note = missing_self(script, wide).unwrap();
-        assert!(note.contains("the recipient's agent id"), "{note}");
-
-        let template = r#"{"params":{"self":{}},"audience":{"kind":"agent","id":"$self"}}"#;
-        assert_eq!(missing_self(script, template), None);
-        assert_eq!(missing_self("await sink.digest('agent_1', x);", own), None);
+    fn the_description_shows_a_repeated_wake_without_an_end_date() {
+        assert!(DESCRIPTION.contains(r#"knowhow(id="flows")"#));
+        assert!(DESCRIPTION.contains(
+            r#"template "cortexkit--flow-remind-every", params {"at":"0 */4 * * *","note":"…"}; runs until you end it."#
+        ));
     }
 
     fn head_context() -> Context {
@@ -817,6 +850,65 @@ mod tests {
     }
 
     #[test]
+    fn own_flow_install_reports_the_next_local_run_or_event() {
+        let dir = basal_testkit::harness::scratch("flow-install-next");
+        let module = start(&dir, Arc::new(Aft::default()), Clock::manual(0));
+        let zone = jiff::tz::db().get("America/New_York").unwrap();
+        let base: Value = serde_json::from_str(MANIFEST).unwrap();
+        for (id, trigger, next) in [
+            (
+                "interval",
+                json!({"schedule":{"interval":"1h"}}),
+                " Next run: today at 20:00.",
+            ),
+            (
+                "cron",
+                json!({"schedule":{"cron":"0 2 * * *","tz":"UTC"}}),
+                " Next run: today at 21:00.",
+            ),
+            (
+                "event",
+                base["trigger"].clone(),
+                " It runs when plexus:pull_request_review v1 arrives.",
+            ),
+        ] {
+            let mut manifest = base.clone();
+            manifest["id"] = json!(id);
+            manifest["trigger"] = trigger;
+            let installed = module
+                .rt
+                .install(&basal_core::InstallRequest {
+                    script: SCRIPT.into(),
+                    manifest: manifest.to_string(),
+                    author: "fixture-agent".into(),
+                    loop_override: false,
+                })
+                .unwrap();
+            module
+                .rt
+                .approve(id, 1, &installed.code_hash, "fixture")
+                .unwrap();
+            for new in [true, false] {
+                let result = json!({"flow_id":id,"version":1,"state":"approved","new":new});
+                let install = module.install_text(&result, 0, &zone).unwrap();
+                let words = if new { "is on" } else { "unchanged" };
+                let response = text::summary(
+                    "install",
+                    &result,
+                    &FlowListText::default(),
+                    false,
+                    &install,
+                    0,
+                    &zone,
+                );
+                assert_eq!(response, format!("{id} v1 {words}.{next}"));
+            }
+        }
+        drop(module);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn installing_the_approved_version_of_a_removed_flow_says_that_it_stays_removed() {
         const NOTE: &str = "The operator removed this automation, and this version stays removed. Install a new version to ask them for it again.";
         for approved_by in ["card", "policy"] {
@@ -865,7 +957,7 @@ mod tests {
             assert_eq!(result["note"], NOTE);
             assert_eq!(
                 first_line(&reply),
-                format!("Install requested for head-read-fixture v1. {NOTE}")
+                "head-read-fixture v1 stays removed. Install a new version to ask for approval again."
             );
             drop(module);
             std::fs::remove_dir_all(dir).unwrap();

@@ -204,7 +204,7 @@ Without a backup, Automations starts empty. Tell your Fonsos to set up again wha
 | `end` | Ends one that the Fonso started. |
 | `events` | Lists the events of this computer's modules that an automation can wait for, with their filters and, where declared, the form of their content. |
 
-**Ready-made automations.** Their names begin with `cortexkit--flow-`: `remind-at`, `watch-file`, `watch-git`, `watch-github`, `github-repo-events`, `review-findings` and `github-ci-watch`. A reminder is started like this:
+**Ready-made automations.** Their names begin with `cortexkit--flow-`: `remind-at`, `remind-every`, `watch-file`, `watch-git`, `watch-github`, `github-repo-events`, `review-findings` and `github-ci-watch`. A one-time reminder is started like this:
 
 ```json
 {
@@ -214,6 +214,8 @@ Without a backup, Automations starts empty. Tell your Fonsos to set up again wha
   "expires_in": "30d"
 }
 ```
+
+For a repeating reminder, use `cortexkit--flow-remind-every` and pass a five-field cron expression as `at`, such as `0 */4 * * *` for every four hours. Omit `expires_in` to keep it running until stopped.
 
 **The `codemode` tool.** A Fonso sends a short JavaScript program that calls the Fonso's own tools with `await tools.<name>(...)` and returns one result. A program has 30 minutes, of which 10 seconds may be processor time, 200 tool calls and $0.50 for model calls. If it asks you something, it waits for your answers, for 10 minutes altogether. After that, it goes on without the steps that you haven't approved. The first 50 KB of a result are shown at once, and the rest can be read afterwards, up to 1 MB. Of a larger result, nothing is kept.
 

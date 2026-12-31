@@ -233,6 +233,7 @@ pub fn automation_noun(template: &str) -> Option<&'static str> {
         "github-repo-events" => "GitHub activity watch",
         "review-findings" => "review feedback watch",
         "remind-at" => "reminder",
+        "remind-every" => "repeated reminder",
         "daily-check-in" => "daily check-in",
         _ => return None,
     })

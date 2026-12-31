@@ -270,6 +270,9 @@ fn event_conditions(event: &Value) -> Option<String> {
         .map(|(key, value)| {
             let key = safe_event_text(key);
             let pattern = value.as_str();
+            if pattern == Some("$self") {
+                return format!("{key} is this Fonso");
+            }
             let parameter = pattern.and_then(|pattern| pattern.strip_prefix("$params."));
             if parameter.is_some_and(|name| {
                 !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

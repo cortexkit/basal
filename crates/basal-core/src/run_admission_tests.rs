@@ -73,7 +73,7 @@ impl Fixture {
             "changed",
             1,
             basal_host::EventDecl {
-                headers: vec![],
+                headers: vec!["agent".into()],
                 origin: basal_host::EventOrigin::External,
                 body: basal_host::EventBody::Inline,
             },
@@ -450,6 +450,40 @@ fn undo_events_delivered_while_deferred_settle_as_duplicates_at_drain() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn own_flow_self_filters_events_and_binds_the_run_without_template_state() {
+    let f = Fixture::new("own-event-self");
+    let installed = f.rt.install(&crate::InstallRequest {
+        script: "return self.agent_id;".into(),
+        author: "SYNAPSE".into(),
+        loop_override: false,
+        manifest: json!({"id":"own-events","version":1,"purpose":"Check my event.",
+            "explanation":"An event addressed to this Fonso starts the flow.",
+            "trigger":{"events":[{"module":"source","name":"changed","version":1,"match":{"agent":"$self"}}]}}).to_string(),
+    }).unwrap();
+    f.rt.approve("own-events", 1, &installed.code_hash, "card")
+        .unwrap();
+    f.schema();
+    let path = f.path(Arc::new(NoHooks));
+    for (n, agent, expected) in [(1, "ALF", 0), (2, "SYNAPSE", 1)] {
+        let mut event = notice(n);
+        event.headers.insert("agent".into(), agent.into());
+        path.admit_events(&[event], &ctx(100), || Ok(())).unwrap();
+        assert_eq!(f.ids().len(), expected);
+    }
+    let run = f.ids().remove(0);
+    f.rt.store()
+        .read(|c| {
+            let live = sql::live(c, &run)?.unwrap();
+            assert_eq!(live.self_input, json!({"agent_id":"SYNAPSE"}));
+            assert_eq!(live.params_input, Value::Null);
+            assert!(live.template_incarnation.is_none());
+            assert!(!live.end_instance);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

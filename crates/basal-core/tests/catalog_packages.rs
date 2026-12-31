@@ -142,6 +142,13 @@ fn catalog_packages_match_basal_intake() {
 
     let packages = [
         ("remind-at", 8, "6.0.2", true, None),
+        (
+            "remind-every",
+            1,
+            "1.0.0",
+            true,
+            Some("2c1a0e6b342fb756e8db8a81ed0da0b990f03f7549377ee3504e05ce9535efea"),
+        ),
         ("watch-file", 7, "5.1.0", true, None),
         ("watch-git", 8, "5.2.0", true, None),
         ("watch-github", 9, "7.0.2", true, None),
@@ -184,7 +191,11 @@ fn catalog_packages_match_basal_intake() {
         let source = root.join("templates").join(flow_name);
         let has_changelog = matches!(
             flow_name,
-            "review-findings" | "github-repo-events" | "github-ci-watch" | "daily-check-in"
+            "review-findings"
+                | "github-repo-events"
+                | "github-ci-watch"
+                | "daily-check-in"
+                | "remind-every"
         );
         assert_eq!(
             fs::read_dir(&package).unwrap().count(),
@@ -783,5 +794,5 @@ fn an_installation_covers_every_shipped_flow_that_a_persona_can_switch_on() {
         }
     }
     let switchable = covered.iter().filter(|(_, switchable)| *switchable).count();
-    assert_eq!((covered.len(), switchable), (13, 5));
+    assert_eq!((covered.len(), switchable), (14, 5));
 }

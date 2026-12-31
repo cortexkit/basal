@@ -1,10 +1,17 @@
 ---
 name: Write and install a flow (basal)
-description: Automate a recurring or event-driven job as a basal flow instead of a bash loop, cron job or polling watcher; covers the manifest, the script, the flow tool, approval, schedules versus GitHub/CI event triggers, digest and status sinks, and templates.
+description: "Wake me every few hours: use a repeated or recurring reminder. Use a basal flow to schedule other jobs or watch for events instead of polling. Covers templates, manifests, scripts, approval and digest delivery."
 keywords: flow, flows, basal, automation, watcher, poll, polling, cron, schedule, recurring, event, trigger, plexus, github, ci, workflow, run, failure, notify, digest, status, replace_key, template, instantiate, remind, reminder, watch, install, manifest, dry run
 ---
 
 # Write and install a flow
+
+## Repeated reminders
+
+To be woken again and again, use the template, don't write an automation.
+For “wake me every 4 hours,” `flow(action="instantiate", template="cortexkit--flow-remind-every", params={"at":"0 */4 * * *","note":"Check in"})`
+wakes you every four hours in local time. It runs until you end it; an end
+date is optional. This template is available since 0.1.5.
 
 Use a flow whenever you would otherwise leave something running to watch or
 repeat: a bash loop, `sleep` polling, a cron job, a script that checks
@@ -22,7 +29,7 @@ Check first whether a **template** already does the job (end of this page).
 |---|---|---|
 | `install` | `script_path`, `manifest_path` | Submits a new version. Both files must be inside your project's folder; a temporary folder is refused, even if you can read it yourself. Re-installing identical files reuses the recorded version. |
 | `dry_run` | `flow_id`, `version?`, `window?` (e.g. `"6h"`) or `trigger` | Previews an installed version in capture mode. External calls are recorded but not sent; the script can stop when it needs a captured reply. Schedule replay covers 24 hours by default, up to 7 days and 10 fires. |
-| `list` | `flow_ids?` | Lists your flows and their state, approved and pending versions, and last run. |
+| `list` | `flow_ids?` | Lists your flows, their versions, why they're off or what last failed, and templates with their settings. |
 | `disable` | `flow_id`, `reason?` | Stops a flow. |
 | `enable` | `flow_id` | Resumes a flow you disabled, subject to any other disables. |
 | `instantiate` | `template`, `version?`, `params`, `expires_in?` (e.g. `"7d"`) | Start a copy. Default: newest approved version. Omit `expires_in` only for **Until stopped** or to edit a persona copy. |
@@ -35,8 +42,8 @@ module, event name and version before writing a trigger.
 
 - **Self install**: eligible for automatic approval, with a notice to the
   operator, when the manifest declares
-  `"audience": {"kind": "agent", "id": "agent_…"}` with **your own stable
-  agent id** (not your display name). Without an audience, even a flow whose
+  `"audience": {"kind": "agent", "id": "$self"}` or names your own stable
+  agent id (not your display name). Without an audience, even a flow whose
   only sink is you needs a card. Fixed recipients, secret grants, `fs`
   and `git` grants, `model_cost_usd` and any op that changes something also
   need a card. For automatic approval, each `net.fetch` host must be on the
@@ -48,7 +55,7 @@ With an audience, use `"agent": "$audience"` in digest and board lane grants,
 and `"$audience"` in `status` and `board_read` entries. `$audience` is
 manifest-only: in the script, pass the recipient's concrete agent id to
 `sink.digest`, `sink.digest.withdraw`, `sink.status` and `sink.board` methods.
-A placeholder passed as a recipient is refused with `sink_target_placeholder`.
+Passing `$audience` as a recipient is refused with `sink_target_placeholder`.
 Notice calls take no recipient argument; they require a notice grant and the
 author as the agent audience.
 
@@ -61,8 +68,7 @@ awake. This message doesn't wake you.
 
 ## Minimal working flow
 
-`manifest.json`: replace the synthetic `agent_0000000000000000` with your own
-stable agent id here and in the script.
+`manifest.json`:
 
 ```json
 {
@@ -72,7 +78,7 @@ stable agent id here and in the script.
   "purpose": "Remind me to post the standup summary at 09:30 on weekdays.",
   "explanation": "I forget the standup summary on busy mornings. This wakes me at 09:30 on weekdays so the team gets it on time.",
   "trigger": { "schedule": { "cron": "30 9 * * 1-5", "tz": "Europe/Madrid", "missed": "once" } },
-  "audience": { "kind": "agent", "id": "agent_0000000000000000" },
+  "audience": { "kind": "agent", "id": "$self" },
   "sinks": [ { "agent": "$audience", "digest_max": "wake" } ]
 }
 ```
@@ -80,14 +86,17 @@ stable agent id here and in the script.
 `flow.js` (the body of an async function, so `await` works at top level):
 
 ```js
-await sink.digest('agent_0000000000000000', {
+await sink.digest(self.agent_id, {
   title: 'Standup summary due',
   body: 'Post yesterday\'s summary in the team room.',
 }, 'wake');
 ```
 
-Write your agent id as text, as above. `self.agent_id` works only in copies of a
-template: in your own automation `self` is null, and reading from it ends the run.
+Since 0.1.5, `$self` in your manifest and `self.agent_id` in your script mean
+you, the Fonso that installed it. Template and package copies also have `self`.
+An automation with no owning Fonso has `self: null` and cannot use `$self`.
+The `audience` lets this example start without a card: it says that only you hear
+from it. Next to an audience, a sink names `$audience`, not `$self`.
 
 Then: `flow(action="install", script_path="flow.js", manifest_path="manifest.json")`,
 `flow(action="dry_run", flow_id="weekday-standup", version=1, window="7d")`,
@@ -117,7 +126,7 @@ and `flow(action="list")` to check approval.
   with an audience). Runs of one flow never overlap.
 - Without an audience, an agent-owned flow may name only its own agent in
   `sinks`, `status`, `board`, `board_read`, `claims` and `facts.targets`.
-  Write your stable agent id there, not your display name: a name can change.
+  Use `$self` or your stable agent id there, not your display name: a name can change.
   With an audience, `sinks`, `status`, `board` and `board_read` take
   `$audience`; packages and templates use `$self`.
   To deliver to others, request a workspace or global audience; claims and

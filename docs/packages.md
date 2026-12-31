@@ -24,7 +24,7 @@ A package manifest is a flow manifest ([`manifest.md`](manifest.md)) with three 
 
 - `id` is the package id. It must be at most 46 bytes, so that the instance flow id below fits the 63-byte flow id limit. `version` is the package version.
 - Every agent field names `$self` and nothing else: `sinks[].agent`, `status[]`, `claims[].agent` and `facts.targets[]`. `$self` stands for the agent an instance runs as. `$` is outside the agent-name alphabet, so `$self` can never be a real agent's name.
-- `flow.install` refuses a manifest that contains `$self`, with `self_requires_package`. A package reaches only its own agent. An ordinary flow that must reach other agents may request a workspace or global audience regardless of its author; global reach requires approval on core's card.
+- A package reaches only its own agent. Since 0.1.5, an ordinary flow with an owning Fonso may also use `$self`; an install without one is refused. An ordinary flow that must reach other agents may request a workspace or global audience regardless of its author; global reach requires approval on core's card.
 
 New package versions require `explanation` (1–1500 Unicode scalar values), shown
 as **What it does** on the approval card. They also require `changes` (1–600

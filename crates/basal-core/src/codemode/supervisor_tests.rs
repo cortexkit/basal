@@ -4519,6 +4519,42 @@ fn tagged_withdrawal_takes_back_held_and_unanswered_calls_in_parallel() {
 }
 
 #[test]
+fn tagged_withdrawal_retries_once_when_provider_refuses_reason() {
+    let f = Fixture::new();
+    let (call, _pull) = f.provider_held();
+    let supervisor = f.supervisor.clone();
+    let cancelled = spawn_bounded(move || {
+        supervisor
+            .cancel_with_started("r", Some("person_stopped"))
+            .unwrap()
+            .0
+            .unwrap()
+    });
+    let first = f.custody_attempt("tool.withdraw");
+    assert_eq!(first.input["reason"], "person_stopped");
+    let initial_timeout = first.timeout;
+    first
+        .reply
+        .send(Err(WireError::RefusedDetails {
+            code: "invalid_request".into(),
+            message: "unsupported reason".into(),
+            detail: json!({"field":"arguments.reason"}),
+        }))
+        .unwrap();
+    let repeat = f.custody_attempt("tool.withdraw");
+    assert_eq!(repeat.input["call_key"], call.key);
+    assert!(repeat.input.get("reason").is_none());
+    assert!(repeat.timeout <= initial_timeout);
+    repeat
+        .reply
+        .send(Ok(json!({"answer":"withdrawn"})))
+        .unwrap();
+    assert_eq!(cancelled.join("reason refusal")["status"], "cancelled");
+    assert_eq!(f.calls()[0].outcome, Outcome::Withdrawn);
+    assert!(f.custody_attempts.try_recv().is_err());
+}
+
+#[test]
 fn tagged_withdrawal_after_a_cut_repeats_before_scope_close() {
     let f = Fixture::new();
     let (call, _pull) = f.provider_held();

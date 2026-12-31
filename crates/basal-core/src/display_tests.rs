@@ -492,6 +492,20 @@ fn shipped_templates_name_their_copies() {
             Some("Remind MC at 2027-01-01 09:00Z"),
         ),
         (
+            "remind-every",
+            include_str!("../../../templates/remind-every/manifest.json"),
+            json!({"note": "Check the release rollout", "at": "0 */4 * * *", "zone": "UTC"}),
+            Some("MC"),
+            Some("Remind MC again and again: Check the release rollout"),
+        ),
+        (
+            "remind-every",
+            include_str!("../../../templates/remind-every/manifest.json"),
+            json!({"note": "", "at": "0 */4 * * *", "zone": "UTC"}),
+            Some("MC"),
+            Some("Remind MC again and again"),
+        ),
+        (
             "watch-file",
             include_str!("../../../templates/watch-file/manifest.json"),
             json!({"note": "Review the report", "path": "/srv/project/report.txt",

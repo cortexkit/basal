@@ -191,18 +191,38 @@ pub(super) fn withdraw(
     mut options: basal_host::transport::RunToolOptions,
     reason: Option<&str>,
 ) -> Withdrawal {
-    use cortexkit_role_tool_provider::withdraw::{CompletedResult, WithdrawAnswer};
-    let mut arguments = serde_json::to_value(&request).unwrap();
-    if let Some(reason) = reason {
-        arguments["reason"] = reason.into();
-    }
+    use cortexkit_role_tool_provider::withdraw::{
+        CompletedResult, WithdrawAnswer, refuses_the_reason,
+    };
+    let mut request = match reason {
+        Some(reason) => request.with_reason(reason),
+        None => request,
+    };
     let until = Instant::now() + Duration::from_secs(2);
     let mut backoff = Duration::from_millis(25);
     loop {
         options.reply_timeout = until.saturating_duration_since(Instant::now());
-        let reply =
-            transport.role_for_run(route, module, "tool.withdraw", arguments.clone(), &options);
+        let reply = transport.role_for_run(
+            route,
+            module,
+            "tool.withdraw",
+            serde_json::to_value(&request).unwrap(),
+            &options,
+        );
         match reply {
+            Err(WireError::RefusedDetails {
+                code,
+                message,
+                detail,
+            }) if request.reason.is_some()
+                && Instant::now() < until
+                && refuses_the_reason(
+                    &subc_protocol::ErrorBody::new(code.clone(), message.clone())
+                        .with_detail(detail.clone()),
+                ) =>
+            {
+                request.reason = None;
+            }
             Err(error) if transient(&error) && Instant::now() + backoff < until => {
                 thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_millis(200));

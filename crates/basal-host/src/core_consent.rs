@@ -794,6 +794,7 @@ fn setting_titles(template: &str) -> &'static [(&'static str, &'static str)] {
         ],
         "github-repo-events" | "review-findings" => &[("repo", "Repository")],
         "remind-at" => &[("at", "When"), NOTE],
+        "remind-every" => &[("at", "Times and days"), ("zone", "Time zone"), NOTE],
         "daily-check-in" => &[("at", "Daily time and days"), ("zone", "Time zone")],
         _ => &[],
     }

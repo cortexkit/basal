@@ -704,7 +704,7 @@ impl InstallFiler {
             }
             InstallError::SelfRequiresPackage => OpError::new(
                 "self_requires_package",
-                "$self is available only in package manifests",
+                e.to_string(),
             ),
             InstallError::PluginNeedsFonso { module, op } => OpError::new(
                 "plugin_needs_fonso",

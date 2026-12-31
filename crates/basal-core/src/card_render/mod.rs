@@ -591,7 +591,7 @@ fn prepare(
             .zip(history.approved.as_ref())
             .map(|((_, raw), version)| (raw, version.script)),
         catalog,
-        names,
+        names.map(|names| (names, flow.and_then(|flow| flow.author.agent_id()))),
     );
     if catalog_install
         && let (Some(comparison), Some((prior, _))) = (&mut presentation.comparison, &prior)

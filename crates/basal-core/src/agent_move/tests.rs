@@ -436,6 +436,44 @@ fn a_two_flow_agent_round_trips_with_kv_an_instance_and_history() {
 }
 
 #[test]
+fn own_flow_self_moves_as_original_bytes_with_its_agent() {
+    let source = migrated();
+    populate(&source);
+    let script = "return self.agent_id;";
+    let manifest = json!({"id":"f-beta","version":1,"purpose":"Wake me.",
+        "explanation":"Wake this agent.","trigger":{"schedule":{"interval":"1h"}},
+        "sinks":[{"agent":"$self","digest_max":"wake"}]})
+    .to_string();
+    let catalog = basal_host::MockCatalog::standard();
+    catalog.add_named_agent(AGENT, "Moved Fonso");
+    crate::install::validate(
+        &crate::Manifest::parse_ordinary(&manifest).unwrap(),
+        AGENT,
+        &catalog,
+        &crate::authorize::ShellDenylist::default(),
+        false,
+    )
+    .unwrap();
+    let code = hash(script, &manifest);
+    source
+        .execute(
+            "UPDATE installs SET script=?1,manifest=?2,code_hash=?3 WHERE flow_id='f-beta'",
+            rusqlite::params![script, manifest, code],
+        )
+        .unwrap();
+    let staged = staged_from(&source, CUT);
+    let mut receiver = receiver();
+    let t = tx(&mut receiver);
+    activate(&t, AGENT, CUT, &staged, 1000).unwrap().unwrap();
+    t.commit().unwrap();
+    let moved: (String, String, Vec<u8>, String, Option<String>) = receiver.query_row(
+        "SELECT i.script,i.manifest,i.code_hash,f.owner,f.package FROM installs i JOIN flows f USING(flow_id) WHERE f.flow_id='f-beta'",
+        [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+    ).unwrap();
+    assert_eq!(moved, (script.into(), manifest, code, AGENT.into(), None));
+}
+
+#[test]
 fn release_tombstones_the_agent_and_a_move_back_replaces_it() {
     let mut source = migrated();
     populate(&source);
