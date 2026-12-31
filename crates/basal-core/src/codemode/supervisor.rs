@@ -128,7 +128,10 @@ enum Event {
     Checked(Box<checked_calls::Done>),
     CustodyChanged,
     CatalogChanged,
-    Cancel(mpsc::SyncSender<Result<bool>>),
+    Cancel {
+        reason: Option<String>,
+        ack: mpsc::SyncSender<Result<bool>>,
+    },
     /// Basal is stopping. Answers whether this ended the run, if anyone asks.
     Restart(Option<mpsc::SyncSender<Result<bool>>>),
     Held {
@@ -146,9 +149,8 @@ enum Event {
 }
 
 /// Why a run is ended from outside its driver.
-#[derive(Clone, Copy)]
-enum Ending {
-    Cancelled,
+enum Ending<'a> {
+    Cancelled(Option<&'a str>),
     Restarting,
 }
 
@@ -798,18 +800,22 @@ impl Supervisor {
     /// Cancellation is serialized with answer recording by the run's driver.
     /// Its acknowledgement follows scope release and the terminal commit.
     pub fn cancel(&self, id: &str) -> Result<Option<Value>> {
-        self.cancel_with_started(id).map(|(result, _)| result)
+        self.cancel_with_started(id, None).map(|(result, _)| result)
     }
 
-    pub fn cancel_with_started(&self, id: &str) -> Result<(Option<Value>, bool)> {
-        self.end_run(id, Ending::Cancelled)
+    pub fn cancel_with_started(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<(Option<Value>, bool)> {
+        self.end_run(id, Ending::Cancelled(reason))
             .map(|(result, started, _)| (result, started))
     }
 
     /// Cancel a run and distinguish this cancellation from a run that ended
     /// before the driver handled it.
     pub fn cancel_run(&self, id: &str) -> Result<bool> {
-        let (result, _, cancelled) = self.end_run(id, Ending::Cancelled)?;
+        let (result, _, cancelled) = self.end_run(id, Ending::Cancelled(None))?;
         if result.is_some_and(|value| value["status"] == "running") {
             return Err(CoreError::Invalid(
                 "run is still active after cancel".into(),
@@ -825,7 +831,7 @@ impl Supervisor {
     }
 
     /// The run's result, whether a driver had it, and whether this ended it.
-    fn end_run(&self, id: &str, ending: Ending) -> Result<(Option<Value>, bool, bool)> {
+    fn end_run(&self, id: &str, ending: Ending<'_>) -> Result<(Option<Value>, bool, bool)> {
         if self
             .0
             .store
@@ -842,7 +848,7 @@ impl Supervisor {
             && run.status == Status::Running
         {
             let mut terminal = match ending {
-                Ending::Cancelled => terminal(Status::Cancelled, None, None),
+                Ending::Cancelled(_) => terminal(Status::Cancelled, None, None),
                 Ending::Restarting => restarted(),
             };
             terminal.output = run.output;
@@ -859,7 +865,10 @@ impl Supervisor {
         if let Some(sender) = sender {
             let (tx, rx) = mpsc::sync_channel(1);
             let event = match ending {
-                Ending::Cancelled => Event::Cancel(tx),
+                Ending::Cancelled(reason) => Event::Cancel {
+                    reason: reason.map(str::to_owned),
+                    ack: tx,
+                },
                 Ending::Restarting => Event::Restart(Some(tx)),
             };
             if sender.send(event).is_ok() {
@@ -1395,7 +1404,7 @@ impl Driver {
             Some(Event::Started(Err(error), _)) => {
                 self.end(failed("worker_lost", error.to_string()))?;
             }
-            Some(Event::Cancel(ack)) => self.cancel(ack)?,
+            Some(Event::Cancel { reason, ack }) => self.cancel(reason.as_deref(), ack)?,
             Some(Event::Restart(ack)) => self.restart(ack)?,
             Some(Event::Answer(answer)) => self.answer(answer)?,
             Some(Event::LateAnswer {
@@ -1831,22 +1840,66 @@ impl Driver {
         }
     }
 
-    /// Takes back every held call of a run that ends, and stores what became
-    /// of each and what it cost.
-    fn withdraw_held(&mut self) -> Result<()> {
+    /// Takes back held calls, plus unanswered calls when the caller supplied a
+    /// reason: a provider may have opened a card before sending its held reply.
+    fn withdraw_held(
+        &mut self,
+        reason: Option<&str>,
+        take_late_reason: bool,
+    ) -> Result<Vec<Event>> {
         if self.scope_lost {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let positions = self.held_positions.iter().copied().collect::<Vec<_>>();
-        for (position, answer) in self.withdraw(&positions)? {
+        let positions = if reason.is_some() {
+            self.tool_calls.keys().copied().collect::<Vec<_>>()
+        } else {
+            self.held_positions.iter().copied().collect()
+        };
+        let mut answers: BTreeMap<_, _> = self.withdraw(&positions, reason)?.into_iter().collect();
+        // The request can be cut while a withdrawal with a reason is on its
+        // way. Look again before closing the scope, but don't wait for it.
+        let queued: Vec<_> = if take_late_reason && !self.tool_calls.is_empty() {
+            self.events.try_iter().collect()
+        } else {
+            Vec::new()
+        };
+        if !queued
+            .iter()
+            .any(|event| matches!(event, Event::ScopeEnded(_)))
+            && let Some(reason) = queued.iter().find_map(|event| match event {
+                Event::Cancel { reason, .. } => reason.as_deref(),
+                _ => None,
+            })
+        {
+            let positions = self.tool_calls.keys().copied().collect::<Vec<_>>();
+            for (position, answer) in self.withdraw(&positions, Some(reason))? {
+                // A notification retry must not replace an outcome we already know.
+                if matches!(
+                    answers.get(&position),
+                    None | Some(held::Withdrawal::Unknown(_))
+                ) {
+                    answers.insert(position, answer);
+                }
+            }
+        }
+        for (position, answer) in answers {
             let Some(tool) = self.tool_calls.get(&position) else {
                 continue;
             };
             let (mapped, reported) = match answer {
-                held::Withdrawal::NotRun => (
-                    Mapped::never_ran("withdrawn", "provider confirmed the action never started"),
-                    None,
-                ),
+                held::Withdrawal::NotRun => {
+                    let mut mapped = Mapped::never_ran(
+                        "withdrawn",
+                        "the provider confirmed that the action never started",
+                    );
+                    if !self.held_positions.contains(&position) {
+                        // The journal reserves `withdrawn` for calls with a recorded hold.
+                        // Keep the proof in the code and release any cost reservation.
+                        mapped.outcome = Outcome::OutcomeUnknown;
+                        mapped.code = Some(held::NOT_STARTED.into());
+                    }
+                    (mapped, None)
+                }
                 held::Withdrawal::Completed(result) => {
                     let format = self.result_format(&tool.call);
                     let late = held::Late::Reply(held::decode(result, format.as_ref()));
@@ -1874,12 +1927,16 @@ impl Driver {
                 .store
                 .write(|tx| end.write(tx, &self.run.run_id, position))?;
         }
-        Ok(())
+        Ok(queued)
     }
 
     /// Asks the providers of these held calls to take them back, all at the
     /// same time.
-    fn withdraw(&self, positions: &[u64]) -> Result<Vec<(u64, held::Withdrawal)>> {
+    fn withdraw(
+        &self,
+        positions: &[u64],
+        reason: Option<&str>,
+    ) -> Result<Vec<(u64, held::Withdrawal)>> {
         let mut calls = Vec::new();
         for position in positions {
             if let Some(tool) = self.tool_calls.get(position) {
@@ -1905,6 +1962,7 @@ impl Driver {
                             &module,
                             request,
                             options,
+                            reason,
                         )
                     }),
                 ));
@@ -1943,7 +2001,7 @@ impl Driver {
         if positions.is_empty() {
             return Ok(());
         }
-        for (position, answer) in self.withdraw(&positions)? {
+        for (position, answer) in self.withdraw(&positions, None)? {
             if self.stopping {
                 break;
             }
@@ -2216,13 +2274,13 @@ impl Driver {
         self.deliver(call, mapped)
     }
 
-    fn cancel(&mut self, ack: mpsc::SyncSender<Result<bool>>) -> Result<()> {
+    fn cancel(&mut self, reason: Option<&str>, ack: mpsc::SyncSender<Result<bool>>) -> Result<()> {
         if self.wall()? {
             let _ = ack.send(Ok(false));
             return Ok(());
         }
         let finished = self.completion.is_some();
-        let result = self.end(terminal(Status::Cancelled, None, None));
+        let result = self.end_with_reason(terminal(Status::Cancelled, None, None), reason);
         let failed = result.is_err();
         let _ = ack.send(result.map(|()| !finished));
         if failed {
@@ -3286,6 +3344,11 @@ impl Driver {
     /// Ends the run as `terminal` says, or as completed if the program had
     /// already finished.
     fn end(&mut self, terminal: Terminal) -> Result<()> {
+        self.end_with_reason(terminal, None)
+    }
+
+    fn end_with_reason(&mut self, terminal: Terminal, reason: Option<&str>) -> Result<()> {
+        let take_late_reason = terminal.status == Status::Cancelled && reason.is_none();
         let mut terminal = self.completion.take().unwrap_or(terminal);
         self.revoke();
         if terminal.status == Status::BudgetExhausted(Budget::Wall) {
@@ -3320,7 +3383,7 @@ impl Driver {
         // Closing the scope can take long, so what is known goes to disk first.
         self.unsaved.person_wait_ms = Some(self.person_wait_ms);
         let saved = self.save();
-        self.withdraw_held()?;
+        let queued = self.withdraw_held(reason, take_late_reason)?;
         let ended = terminate(
             &self.shared,
             &self.run.run_id,
@@ -3328,6 +3391,9 @@ impl Driver {
             terminal,
             Some(&|tx| self.unsaved.write(tx, &self.run)),
         );
+        // Dropping a cancel acknowledgement makes its caller read the stored
+        // result, which must be terminal before it reads it.
+        drop(queued);
         self.unsaved = Unsaved::default();
         ended.and(saved)
     }
