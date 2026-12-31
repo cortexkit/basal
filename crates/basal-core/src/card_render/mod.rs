@@ -305,10 +305,17 @@ pub fn growth_text(kind: &str, item: &str, catalog: &[Value]) -> Option<String> 
     words::operation_text(catalog, module, op, GROWTH_TEXT_MAX_CHARS)
 }
 
-/// The fact on the card for a copy's update that names one new permission, given
-/// as the `kind` and `item` of the comparison with the approved version.
-pub fn growth_fact(kind: &str, item: &str, catalog: &[Value]) -> Value {
-    json!({"label":"Permissions","value":growth::sentence(kind, item, catalog)})
+/// Basal's words for a template change. Unlike operation text, this is a full
+/// sentence about the comparison, not a quotation from the provider.
+pub fn template_growth_text(change: &crate::persona::Growth) -> Option<String> {
+    growth::template_sentence(&change.template_details)
+}
+
+/// The fact on the card for a copy's update that names one new permission.
+pub fn growth_fact(change: &crate::persona::Growth, catalog: &[Value]) -> Value {
+    let value = template_growth_text(change)
+        .unwrap_or_else(|| growth::sentence(&change.kind, &change.item, catalog));
+    json!({"label":"Permissions","value":value})
 }
 
 /// Typed grant facts for the compact catalog install review. This reads the
@@ -632,6 +639,16 @@ fn prepare(
             .map(|id| labels.label(id));
         facts::delivery(&mut presentation.facts, agents);
     } else {
+        if !catalog_install && let Some((_, prior)) = &prior {
+            presentation.facts.extend(
+                crate::grant_growth::template_growth(prior.into(), (&raw).into())
+                    .filter_map(|change| template_growth_text(&change))
+                    .map(|value| Fact {
+                        label: "Permissions".into(),
+                        value,
+                    }),
+            );
+        }
         if reset {
             facts::reset(&mut presentation.facts, true);
         }

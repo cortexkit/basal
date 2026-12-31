@@ -221,9 +221,15 @@ impl Module {
             .store_path
             .parent()
             .ok_or_else(|| StartupFailure::other("missing store folder".into()))?;
-        let guard = crate::restore_lock::RestoreLock::acquire_for_startup(folder)
-            .map_err(StartupFailure::locking_store)?;
-        match guard.handoff_present() {
+        use crate::restore_lock::{LockAttempt, RestoreLock, handoff_present};
+
+        let lock =
+            RestoreLock::acquire_for_startup(folder).map_err(StartupFailure::locking_store)?;
+        let canonical = match &lock {
+            LockAttempt::Locked(guard) => guard.canonical_folder(),
+            LockAttempt::UnwritableParent { folder, .. } => folder,
+        };
+        match handoff_present(canonical) {
             Ok(false) => (),
             Ok(true) => return Err(StartupFailure::undo_pending()),
             Err(error) => {
@@ -233,19 +239,25 @@ impl Module {
                 .without_quick_retry());
             }
         }
-        // A restore command that was killed can leave a private copy of the
-        // database beside the data folder. This lock proves that no command
-        // still uses it.
-        crate::restore_command::clean_abandoned_scratch(&guard);
         let store_name = config
             .store_path
             .file_name()
             .ok_or_else(|| StartupFailure::other("missing store file name".into()))?;
-        let store_path = guard.canonical_folder().join(store_name);
+        let store_path = canonical.join(store_name);
+        let lock = match lock {
+            LockAttempt::Locked(guard) => {
+                // Only clean copies left beside the data folder when the lock
+                // proves no restore command still uses them.
+                crate::restore_command::clean_abandoned_scratch(&guard);
+                Some(guard.into_file())
+            }
+            LockAttempt::UnwritableParent { .. } => None,
+        };
+        let store_lease_only = lock.is_none();
         check_marker(&store_path)?;
         let mut check_failed = false;
         let mut confirming = false;
-        let store = Store::open_locked(&store_path, config.durability, guard.into_file(), || {
+        let store = Store::open_serving_checked(&store_path, config.durability, lock, || {
             let result = check_schema(&store_path, &mut confirming);
             check_failed = result.is_err();
             result
@@ -268,7 +280,13 @@ impl Module {
                 RestoreHold::Invalid(reason) => StartupFailure::invalid_restore(&reason),
                 _ => StartupFailure::core(error, "checking the store for a replacement pause"),
             })?;
-        Self::prepare_store(config, hooks, Arc::new(store))
+        let prepared = Self::prepare_store(config, hooks, Arc::new(store))?;
+        if store_lease_only {
+            tracing::warn!(
+                "Automations cannot write beside its data folder; starting with the store lease only. Restore is unavailable there."
+            );
+        }
+        Ok(prepared)
     }
 
     fn prepare_store(

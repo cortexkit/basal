@@ -149,16 +149,8 @@ impl LockedStep {
         // The first reply tells us where to lock. It may no longer be the
         // current step by the time we own that folder.
         let step = read(call).await?;
-        let lock = RestoreLock::acquire(step.data_folder()).map_err(|error| {
-            if super::error::is_full(error.kind()) {
-                return RestoreError::no_room(None);
-            }
-            RestoreError::new(if error.kind() == ErrorKind::WouldBlock {
-                RestoreErrorKind::InUse
-            } else {
-                RestoreErrorKind::LockUnavailable
-            })
-        })?;
+        let lock =
+            RestoreError::acquire_lock(step.data_folder(), RestoreErrorKind::LockUnavailable)?;
         if step.phase() != Phase::Undo {
             super::require_no_undo_handoff(&lock)?;
         }

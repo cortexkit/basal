@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use super::structure::clean;
 use super::words;
+use crate::grant_growth::TemplateChange;
 use crate::manifest::Claim;
 
 /// One line of the card for a [`Growth`](crate::grant_growth::Growth) entry. An
@@ -16,6 +17,71 @@ pub(super) fn sentence(kind: &str, item: &str, catalog: &[Value]) -> String {
         .or_else(|| plain(kind, item, catalog))
         .unwrap_or_else(|| format!("{}: {item}", kind.replace('_', " ")));
     clean(&words, false)
+}
+
+pub(super) fn template_sentence(changes: &[TemplateChange]) -> Option<String> {
+    let lines: Vec<_> = changes.iter().map(template_change).collect();
+    lines.first()?;
+    let text = lines.join(" ");
+    if text.chars().count() <= super::GROWTH_TEXT_MAX_CHARS {
+        return Some(text);
+    }
+    // Keep complete sentences when the entries sharing one kind and item do
+    // not all fit in the review's text field.
+    let tail = " Other template rules also changed.";
+    let mut kept = String::new();
+    for line in &lines {
+        let separator = if kept.is_empty() { "" } else { " " };
+        if kept.chars().count() + separator.len() + line.chars().count() + tail.len()
+            > super::GROWTH_TEXT_MAX_CHARS
+        {
+            break;
+        }
+        kept.push_str(separator);
+        kept.push_str(line);
+    }
+    Some(format!("{kept}{tail}").trim_start().to_owned())
+}
+
+fn template_change(change: &TemplateChange) -> String {
+    match change {
+        TemplateChange::CopiesPerAgent { before, after } => {
+            format!("A Fonso can have up to {after} copies, before {before}.")
+        }
+        TemplateChange::CopiesInAll {
+            before,
+            after: Some(after),
+        } => {
+            format!("Up to {after} copies can run in all, before {before}.")
+        }
+        TemplateChange::CopiesInAll {
+            before,
+            after: None,
+        } => {
+            format!(
+                "There is no longer a total limit on copies. Before, up to {before} could run in all."
+            )
+        }
+        TemplateChange::DueDate(true) => {
+            "Board items that wait for it now show its time as their due date.".into()
+        }
+        TemplateChange::DueDate(false) => {
+            "Board items that wait for it no longer show its time as their due date.".into()
+        }
+        TemplateChange::NoLongerCopied => {
+            "It no longer runs as copies that Fonsos start themselves.".into()
+        }
+        TemplateChange::CopiesAllowed => "Fonsos can now start copies of it themselves.".into(),
+        TemplateChange::Setting(title) => {
+            format!(
+                "The setting \"{}\" allows more than before.",
+                clean(title, false)
+            )
+        }
+        TemplateChange::Unclassified => {
+            "A template rule changed and may allow more than before.".into()
+        }
+    }
 }
 
 /// A change to one operation, in its provider's own words.

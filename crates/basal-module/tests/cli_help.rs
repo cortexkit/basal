@@ -196,7 +196,7 @@ fn causes_prints_exact_bytes_offline_without_creating_state() {
         serde_json::json!({
             "code": "restore_undo_pending",
             "group": "wait",
-            "about": "An earlier Undo must finish before another restore can start. Run Undo again.",
+            "about": "Undo isn't finished. Run the same Undo again.",
             "values": []
         })
     );

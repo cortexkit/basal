@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io::{self, ErrorKind};
+use std::path::Path;
 
 use basal_core::CoreError;
 use basal_core::error::StoreFault;
@@ -10,6 +11,7 @@ use cortexkit_restore::run::HereReply;
 use serde_json::Value;
 
 use crate::health_summary::Unhealthy;
+use crate::restore_lock::{LockAttempt, RestoreLock};
 
 const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
 const RESTORE_SWAP_FAILED: &str = "restore_swap_failed";
@@ -28,6 +30,7 @@ pub enum RestoreErrorKind {
     SwapRunUnknown,
     InUse,
     LockUnavailable,
+    LockParentUnwritable,
     NoDestination,
     FolderUnreadable,
     OtherModule,
@@ -111,6 +114,24 @@ impl RestoreError {
         Self(RestoreErrorKind::NoRoom, needs_bytes, None)
     }
 
+    pub(super) fn acquire_lock(
+        folder: &Path,
+        missing: RestoreErrorKind,
+    ) -> Result<RestoreLock, Self> {
+        match RestoreLock::acquire_for_command(folder) {
+            Ok(LockAttempt::Locked(lock)) => Ok(lock),
+            Ok(LockAttempt::UnwritableParent { .. }) => {
+                Err(Self::new(RestoreErrorKind::LockParentUnwritable))
+            }
+            Err(error) if is_full(error.kind()) => Err(Self::no_room(None)),
+            Err(error) => Err(Self::new(match error.kind() {
+                ErrorKind::WouldBlock => RestoreErrorKind::InUse,
+                ErrorKind::NotFound => missing,
+                _ => RestoreErrorKind::LockUnavailable,
+            })),
+        }
+    }
+
     pub(super) fn plan_changed(denied: NotInPlan) -> Self {
         Self(
             RestoreErrorKind::PlanChanged,
@@ -155,7 +176,9 @@ impl RestoreError {
             | RestoreErrorKind::UnknownUndoDirectory
             | RestoreErrorKind::UnknownUndoSpecialFile => codes::RUN_UNKNOWN,
             RestoreErrorKind::InUse => codes::IN_USE,
-            RestoreErrorKind::LockUnavailable => codes::HERE_UNREADABLE,
+            RestoreErrorKind::LockUnavailable | RestoreErrorKind::LockParentUnwritable => {
+                codes::HERE_UNREADABLE
+            }
             RestoreErrorKind::NoDestination => codes::NO_DESTINATION,
             RestoreErrorKind::FolderUnreadable => codes::FOLDER_UNREADABLE,
             RestoreErrorKind::OtherModule => codes::OTHER_MODULE,
@@ -189,6 +212,9 @@ impl RestoreError {
             }
             RestoreErrorKind::LockUnavailable => {
                 "Automations could not lock its data folder. The original data is unchanged."
+            }
+            RestoreErrorKind::LockParentUnwritable => {
+                "Automations can't write beside its data folder. Nothing further was moved."
             }
             RestoreErrorKind::NoDestination => {
                 "The restore service did not say where to put the copy. The original data is unchanged."

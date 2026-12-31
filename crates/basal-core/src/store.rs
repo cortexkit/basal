@@ -229,8 +229,19 @@ impl Store {
         lock: RestoreLockFile,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
+        Self::open_serving_checked(path, durability, Some(lock), check)
+    }
+
+    /// Open a serving store under its writer lease. The caller must supply
+    /// the sibling lock unless the parent prevents a restore from starting.
+    pub fn open_serving_checked(
+        path: &Path,
+        durability: Durability,
+        lock: Option<RestoreLockFile>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         let mut store = Self::open_after_check(path, durability, true, check)?;
-        store._restore_lock = Some(lock);
+        store._restore_lock = lock;
         Ok(store)
     }
 

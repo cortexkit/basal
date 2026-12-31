@@ -1533,7 +1533,6 @@ fn register_treats_retained_mutation_as_growth_over_unobserved_baselines() {
             grew.push(json!({"kind":"op_mutate","item":"mock.send"}));
         }
         if is_template {
-            grew.push(json!({"kind":"template_changed","item":"params"}));
             grew.push(json!({"kind":"template_changed","item":"template"}));
         }
         assert_eq!(

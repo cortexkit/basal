@@ -276,7 +276,7 @@ fn composed_checks_cover_each_kind_for_both_restore_locations() {
         let Join::Review(review) = snapshot.join(&findings).unwrap() else {
             panic!("expected a review")
         };
-        for (flow, (_, permission)) in expected {
+        for (flow, (kind, permission)) in expected {
             let row = review.row(flow).unwrap();
             assert_eq!(row["would_resume"], permission == Cleared, "{flow}");
             match permission {
@@ -286,7 +286,12 @@ fn composed_checks_cover_each_kind_for_both_restore_locations() {
                     "{flow}"
                 ),
                 Unavailable | Unreadable => {
-                    assert_eq!(row["causes"][0]["code"], "restore_not_verified", "{flow}")
+                    let code = match kind {
+                        Kind::CatalogCopy if !own => "restore_kind_stays_off",
+                        Kind::Packaged if !own => "restore_package_approval_required",
+                        _ => "restore_not_verified",
+                    };
+                    assert_eq!(row["causes"][0]["code"], code, "{flow}")
                 }
             }
         }
