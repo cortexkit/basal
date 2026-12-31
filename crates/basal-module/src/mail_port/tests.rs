@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+mod apple_recordings;
+
 const LOCAL: &str = "01010101010101010101010101010101";
 const FOREIGN: &str = "02020202020202020202020202020202";
 
