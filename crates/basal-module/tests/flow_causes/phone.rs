@@ -191,6 +191,7 @@ fn extra_vectors() -> BTreeMap<String, Value> {
         .rt
         .store()
         .write(|tx| {
+            tx.execute_batch("ALTER TABLE synthetic_unreadable RENAME TO package_approvals")?;
             // The legacy refusal carries its retirement detail through verbatim.
             tx.execute(
                 "UPDATE flows SET agent_retirement='42' WHERE flow_id='flow-malformed-retirement'",

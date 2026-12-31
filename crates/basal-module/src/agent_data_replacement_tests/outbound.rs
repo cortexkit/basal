@@ -88,6 +88,11 @@ fn restored_wait_reopens_its_prebackup_archive_and_travels_in_a_later_archive() 
         let held = Store::open_serving(&path, Durability::throwaway()).unwrap();
         restore_at_rest::finish(&held, inputs.run_id, FinishDecision::NoReview).unwrap();
     });
+    // The release takes over the pause, so only a person's Resume ends it.
+    let paused_at: i64 = source
+        .sql("SELECT CAST(disabled_at AS TEXT) FROM flows WHERE flow_id='f-key-pause'")[0]
+        .parse()
+        .unwrap();
     let assert_wait = |on: &Computer| {
         assert_eq!(
             on.sql("SELECT flow_id||':'||version FROM restored_customs WHERE install_id IS NULL"),
@@ -95,7 +100,7 @@ fn restored_wait_reopens_its_prebackup_archive_and_travels_in_a_later_archive() 
         );
         assert!(on.sql("SELECT card_id FROM install_cards").is_empty());
         assert!(on.sql("SELECT CAST(approved_version AS TEXT) FROM flows WHERE approved_version IS NOT NULL").is_empty());
-        assert_stop(on, "f-key-pause", "basal", "grant_lost", 73);
+        assert_stop(on, "f-key-pause", "operator:restore", "restored", paused_at);
     };
     assert_wait(&source);
     activate(&source, CUT, BACK);
@@ -110,7 +115,7 @@ fn restored_wait_reopens_its_prebackup_archive_and_travels_in_a_later_archive() 
         "f-key-pause",
         "operator:restore",
         "restored",
-        73,
+        paused_at,
     );
 
     activate(&receiver, AGAIN, REOPEN_AGAIN);
@@ -126,7 +131,13 @@ fn restored_wait_reopens_its_prebackup_archive_and_travels_in_a_later_archive() 
         .rt
         .approve("f-key-pause", 1, &hash, "receiver-card")
         .unwrap();
-    assert_stop(&receiver, "f-key-pause", "operator:restore", "restored", 73);
+    assert_stop(
+        &receiver,
+        "f-key-pause",
+        "operator:restore",
+        "restored",
+        paused_at,
+    );
     assert_eq!(receiver.sql("SELECT state FROM schedules"), ["disabled"]);
 
     let source = source.restart(&door);

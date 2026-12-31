@@ -1463,7 +1463,6 @@ fn entries(
             value["title"] = json!(flow_id);
             value["purpose"] = Value::Null;
             value["trigger"] = Value::Null;
-            value["when"] = Value::Null;
         }
         if let (Some(package), Some(bound)) = (&package, &bound)
             && let Some(title) = instance_title(package, bound)
