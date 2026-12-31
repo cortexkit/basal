@@ -48,9 +48,11 @@ pub(super) fn assert_deferred(rt: &Runtime) {
         rt.enable_flow_as(LOST, &operator),
         Err(InstallError::Store(CoreError::RestoreHomePending))
     ));
+    // The person's switch is saved, but it can't start a copy whose owner's
+    // home isn't confirmed.
     assert!(matches!(
         rt.switch_persona(PERSONA_PACKAGE, "control", true, "operator"),
-        Err(CoreError::RestoreHomePending)
+        Ok(Some((_, 0)))
     ));
     assert!(matches!(
         rt.ensure_catalog_instance(
@@ -102,7 +104,7 @@ pub(super) fn assert_deferred(rt: &Runtime) {
 
 pub(super) fn assert_still_off(rt: &Runtime) {
     assert!(!rt.flow(PERSONA_PACKAGE).unwrap().unwrap().enabled);
-    assert_eq!(count(rt, "SELECT count(*) FROM persona_off"), 1);
+    assert_eq!(count(rt, "SELECT count(*) FROM persona_off"), 0);
     assert_eq!(
         count(
             rt,
