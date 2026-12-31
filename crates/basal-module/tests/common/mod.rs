@@ -5,6 +5,7 @@
 
 pub mod attribution;
 pub mod automation_words;
+pub mod phone_vector_rows;
 pub mod pinned_cards;
 
 use std::path::PathBuf;

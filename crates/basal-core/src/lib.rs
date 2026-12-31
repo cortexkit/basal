@@ -130,6 +130,7 @@ pub mod state_epoch;
 pub mod store;
 mod stored_secret;
 pub mod template_events;
+pub mod template_menu;
 pub mod templates;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

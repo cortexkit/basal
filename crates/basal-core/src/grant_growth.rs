@@ -6,19 +6,34 @@ use std::path::Path;
 use basal_host::OpKind;
 use basal_host::secrets::{ApiTarget, LoginTarget, Secret, SecretGrant, Target};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::classify_cost::{ToolPolicies, ToolPolicy};
 use crate::manifest::{
     Audience, BoardGrant, Claim, DigestAction, DigestGrant, EventRef, FactsGrant, FetchGrant,
     FsGrant, GitGrant, Manifest, ModelCostCap, NetGrant, NoticeGrant, NoticeTag, OpRef, RoomGrant,
-    RoomTag, SinkGrant, TargetAuthority, Trigger, WaitGrant, duration_ms,
+    RoomTag, SinkGrant, TargetAuthority, TemplateLifetime, Trigger, WaitGrant, duration_ms,
 };
 use crate::persona::{OpKinds, OpObservation};
+use crate::templates::Parameter;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Growth {
     pub kind: String,
     pub item: String,
+    #[serde(skip)]
+    pub(crate) template_details: Vec<TemplateChange>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TemplateChange {
+    CopiesPerAgent { before: u32, after: u32 },
+    CopiesInAll { before: u32, after: Option<u32> },
+    DueDate(bool),
+    NoLongerCopied,
+    CopiesAllowed,
+    Setting(String),
+    Unclassified,
 }
 
 /// Each version supplies its own observations, not the current module catalog.
@@ -32,6 +47,9 @@ pub(crate) struct GrantVersion<'a> {
 pub(crate) fn compare(prev: GrantVersion<'_>, next: GrantVersion<'_>) -> Vec<Growth> {
     let mut growth = GrowthSet::default();
     growth.ops(&prev, &next);
+    growth
+        .0
+        .extend(template_growth(prev.manifest.into(), next.manifest.into()));
     let prev = Grants::from(prev.manifest);
     let next = Grants::from(next.manifest);
     growth.sinks(prev.sinks, next.sinks);
@@ -41,14 +59,12 @@ pub(crate) fn compare(prev: GrantVersion<'_>, next: GrantVersion<'_>) -> Vec<Gro
     growth.fetch(prev.net, next.net);
     growth.roots(prev.fs, next.fs, prev.git, next.git);
     growth.reach(&prev, &next);
-    growth.triggers_and_template(&prev, &next);
+    growth.triggers(prev.trigger, next.trigger);
     growth.0.into_iter().collect()
 }
 
 struct Grants<'a> {
     trigger: &'a Trigger,
-    params: &'a Option<BTreeMap<String, serde_json::Value>>,
-    template: &'a Option<serde_json::Value>,
     audience: Option<&'a Audience>,
     private_content_providers: &'a [String],
     max_targets: u32,
@@ -78,8 +94,8 @@ impl<'a> From<&'a Manifest> for Grants<'a> {
             explanation: _,
             changes: _,
             trigger,
-            params,
-            template,
+            params: _, // Compared together with the other template limits.
+            template: _,
             ends: _,
             display: _,
             template_grants: _,
@@ -105,8 +121,6 @@ impl<'a> From<&'a Manifest> for Grants<'a> {
         } = manifest;
         Self {
             trigger,
-            params,
-            template,
             audience: audience.as_ref(),
             private_content_providers,
             max_targets: *max_targets,
@@ -132,6 +146,7 @@ impl GrowthSet {
         self.0.insert(Growth {
             kind: kind.into(),
             item: item.into(),
+            template_details: Vec::new(),
         });
     }
 
@@ -392,17 +407,237 @@ impl GrowthSet {
         }
     }
 
-    fn triggers_and_template(&mut self, prev: &Grants<'_>, next: &Grants<'_>) {
-        let old_modules = trigger_modules(prev.trigger);
-        for module in trigger_modules(next.trigger).difference(&old_modules) {
+    fn triggers(&mut self, prev: &Trigger, next: &Trigger) {
+        let old_modules = trigger_modules(prev);
+        for module in trigger_modules(next).difference(&old_modules) {
             self.add("event_trigger_added", *module);
         }
-        if prev.params != next.params {
-            self.add("template_changed", "params");
+    }
+}
+
+pub(crate) struct TemplateGrants<'a> {
+    template: Option<&'a Value>,
+    params: BTreeMap<&'a str, &'a Value>,
+    unreadable_params: Option<&'a Value>,
+}
+
+impl<'a> From<&'a Manifest> for TemplateGrants<'a> {
+    fn from(manifest: &'a Manifest) -> Self {
+        Self {
+            template: manifest.template.as_ref(),
+            params: manifest
+                .params
+                .iter()
+                .flatten()
+                .map(|(name, value)| (name.as_str(), value))
+                .collect(),
+            unreadable_params: None,
         }
-        if prev.template != next.template {
-            self.add("template_changed", "template");
+    }
+}
+
+impl<'a> From<&'a Value> for TemplateGrants<'a> {
+    fn from(raw: &'a Value) -> Self {
+        // The card reads older manifests without reapplying admission rules.
+        let params = raw.get("params").filter(|value| !value.is_null());
+        Self {
+            template: raw.get("template").filter(|value| !value.is_null()),
+            params: params
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .map(|(name, value)| (name.as_str(), value))
+                .collect(),
+            unreadable_params: params.filter(|value| !value.is_object()),
         }
+    }
+}
+
+pub(crate) fn template_growth(
+    prev: TemplateGrants<'_>,
+    next: TemplateGrants<'_>,
+) -> impl Iterator<Item = Growth> {
+    let mut params = parameter_changes(&prev.params, &next.params);
+    if prev.unreadable_params != next.unreadable_params {
+        params.push(TemplateChange::Unclassified);
+    }
+    [
+        ("params", params),
+        ("template", template_changes(prev.template, next.template)),
+    ]
+    .into_iter()
+    .filter(|(_, details)| !details.is_empty())
+    .map(|(item, template_details)| Growth {
+        kind: "template_changed".into(),
+        item: item.into(),
+        template_details,
+    })
+}
+
+fn template_changes(prev: Option<&Value>, next: Option<&Value>) -> Vec<TemplateChange> {
+    if prev == next {
+        return Vec::new();
+    }
+    // With the block, only the copies that Fonsos start run. Adding or removing
+    // it changes who decides about a run, whatever its limits say.
+    match (prev.is_some(), next.is_some()) {
+        (true, false) => return vec![TemplateChange::NoLongerCopied],
+        (false, true) => return vec![TemplateChange::CopiesAllowed],
+        _ => {}
+    }
+    let (Some(prev), Some(next)) = (
+        prev.and_then(Value::as_object),
+        next.and_then(Value::as_object),
+    ) else {
+        return vec![TemplateChange::Unclassified];
+    };
+    prev.keys()
+        .chain(next.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|member| {
+            let (before, after) = (prev.get(member), next.get(member));
+            if before == after {
+                return None;
+            }
+            match member.as_str() {
+                "max_per_agent" => {
+                    let (before, after) = (copy_cap(before, 100), copy_cap(after, 100));
+                    match (before, after) {
+                        (Some(before), Some(after)) => (after > before)
+                            .then_some(TemplateChange::CopiesPerAgent { before, after }),
+                        _ => Some(TemplateChange::Unclassified),
+                    }
+                }
+                "max_lifetime" => lifetime_change(before, after),
+                "max_live" => live_cap_change(before, after),
+                "fire_is_due" => {
+                    let flag = |value: Option<&Value>| value.map_or(Some(false), Value::as_bool);
+                    match (flag(before), flag(after)) {
+                        (Some(before), Some(after)) => {
+                            (before != after).then_some(TemplateChange::DueDate(after))
+                        }
+                        _ => Some(TemplateChange::Unclassified),
+                    }
+                }
+                _ => Some(TemplateChange::Unclassified),
+            }
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn copy_cap(value: Option<&Value>, max: u32) -> Option<u32> {
+    u32::try_from(value?.as_u64()?)
+        .ok()
+        .filter(|n| (1..=max).contains(n))
+}
+
+fn live_cap_change(before: Option<&Value>, after: Option<&Value>) -> Option<TemplateChange> {
+    let cap = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => copy_cap(Some(value), 10_000).map(Some).ok_or(()),
+    };
+    match (cap(before), cap(after)) {
+        (Ok(Some(before)), Ok(after)) if after.is_none_or(|after| after > before) => {
+            Some(TemplateChange::CopiesInAll { before, after })
+        }
+        (Ok(_), Ok(_)) => None,
+        _ => Some(TemplateChange::Unclassified),
+    }
+}
+
+fn lifetime_change(before: Option<&Value>, after: Option<&Value>) -> Option<TemplateChange> {
+    let parse = |value: Option<&Value>| value?.as_str().and_then(TemplateLifetime::parse);
+    match (parse(before), parse(after)) {
+        (Some(_), Some(_)) => None,
+        _ => Some(TemplateChange::Unclassified),
+    }
+}
+
+fn parameter_changes(
+    prev: &BTreeMap<&str, &Value>,
+    next: &BTreeMap<&str, &Value>,
+) -> Vec<TemplateChange> {
+    prev.keys()
+        .chain(next.keys())
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|name| {
+            let (before, after) = (prev.get(name).copied(), next.get(name).copied());
+            if before == after {
+                return None;
+            }
+            let stays_within = match (before.and_then(parameter_bound), after) {
+                (Some(_), None) => true,
+                (Some(before), Some(after)) => {
+                    parameter_bound(after).is_some_and(|after| within(&before, &after))
+                }
+                _ => false,
+            };
+            if stays_within {
+                return None;
+            }
+            let title = after
+                .or(before)
+                .and_then(|value| crate::display::split_declaration(value).ok())
+                .and_then(|(_, words)| words.title)
+                .unwrap_or_else(|| name.to_owned());
+            Some(TemplateChange::Setting(title))
+        })
+        .collect()
+}
+
+fn parameter_bound(value: &Value) -> Option<Parameter> {
+    let (mut bounds, _) = crate::display::split_declaration(value).ok()?;
+    // A manifest's default is validated against its own bounds before approval.
+    // If those stay inside the old bounds, the default cannot admit a new value.
+    bounds.as_object_mut()?.remove("default");
+    serde_json::from_value(bounds).ok()
+}
+
+fn within(before: &Parameter, after: &Parameter) -> bool {
+    use Parameter::*;
+    match (before, after) {
+        // A newly spelled child can be a symlink outside the old folder. Only
+        // reuse the old literal bounds, without inspecting this computer.
+        (Path { under: old }, Path { under: new }) | (Repo { under: old }, Repo { under: new }) => {
+            !any_added(old, new)
+        }
+        (Url { hosts: old }, Url { hosts: new }) => new
+            .iter()
+            .all(|host| old.iter().any(|prior| host.eq_ignore_ascii_case(prior))),
+        (
+            Duration { min, max },
+            Duration {
+                min: new_min,
+                max: new_max,
+            },
+        ) => {
+            matches!((duration_ms(min), duration_ms(new_min)), (Some(old), Some(new)) if new >= old)
+                && matches!((duration_ms(max), duration_ms(new_max)), (Some(old), Some(new)) if new <= old)
+        }
+        (
+            Integer { min, max },
+            Integer {
+                min: new_min,
+                max: new_max,
+            },
+        ) => new_min >= min && new_max <= max,
+        (String { max_bytes }, String { max_bytes: new }) => new <= max_bytes,
+        (Enum { values: old }, Enum { values: new }) => !any_added(old, new),
+        (Timestamp { max_ahead: old }, Timestamp { max_ahead: new }) => {
+            matches!((duration_ms(old), duration_ms(new)), (Some(old), Some(new)) if new <= old)
+        }
+        (Cron { max_per_day }, Cron { max_per_day: new }) => new <= max_per_day,
+        (Tz { values: old }, Tz { values: new }) => match (old, new) {
+            (None, _) => true,
+            (Some(old), Some(new)) => !any_added(old, new),
+            (Some(_), None) => false,
+        },
+        _ => false,
     }
 }
 

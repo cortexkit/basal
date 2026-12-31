@@ -123,8 +123,13 @@ fn catalog_packages_match_basal_intake() {
     let rev = "0123456789abcdef0123456789abcdef01234567";
     generate_from_worktree(&root, rev, &out, None).unwrap();
     generate_from_worktree(&root, rev, &again, None).unwrap();
-    let patch = VersionOverride::parse("board-tidy=9.0.2").unwrap();
-    generate_from_worktree(&root, rev, &patched, Some(patch)).unwrap();
+    // A release note's first line must name the version that the package gets,
+    // so the package with another version has none.
+    let unnoted = scratch.0.join("unnoted");
+    copy_package_inputs(&unnoted);
+    fs::remove_file(unnoted.join("templates/board-tidy/CHANGELOG.md")).unwrap();
+    let patch = VersionOverride::parse("board-tidy=9.9.9").unwrap();
+    generate_from_worktree(&unnoted, rev, &patched, Some(patch)).unwrap();
 
     let rt = Runtime::new(
         Arc::new(Store::open(scratch.0.join("basal.db"), Durability::throwaway()).unwrap()),
@@ -137,45 +142,45 @@ fn catalog_packages_match_basal_intake() {
     .unwrap();
 
     let packages = [
-        ("remind-at", 8, "6.0.2", true, None),
+        ("remind-at", 9, "6.0.3", true, None),
         (
             "remind-every",
-            1,
-            "1.0.0",
+            2,
+            "1.0.1",
             true,
-            Some("2c1a0e6b342fb756e8db8a81ed0da0b990f03f7549377ee3504e05ce9535efea"),
+            Some("d9da64649cd1d3011cc0d811503ff5b14e1d46f39891359a265c0f0f6fb46a36"),
         ),
-        ("watch-file", 7, "5.1.0", true, None),
-        ("watch-git", 8, "5.2.0", true, None),
-        ("watch-github", 9, "7.0.2", true, None),
+        ("watch-file", 8, "5.1.1", true, None),
+        ("watch-git", 9, "5.2.1", true, None),
+        ("watch-github", 10, "7.0.3", true, None),
         (
             "review-findings",
-            6,
-            "2.1.0",
+            7,
+            "2.1.1",
             true,
-            Some("03417a0b9b7db579360d4ecbc1910de0e5e90fdb4a6a0b0233fa66b0e2e19e36"),
+            Some("dd0f061a227103888dc214a8003dc2c63161cc4182313b77e5cb877c3a9de2f5"),
         ),
         (
             "github-repo-events",
-            9,
-            "5.3.0",
+            10,
+            "5.3.1",
             true,
-            Some("171d35a41d7829081062f97faaf9e307be5073de39b8330f954edd0c2882d7fc"),
+            Some("9070d0598014b37d4224a129332b1c5febc5f72b1eb21d95255703e2d69f05cb"),
         ),
         (
             "github-ci-watch",
-            6,
-            "3.1.0",
+            7,
+            "3.1.1",
             true,
-            Some("0b5c4dd279c03bd6ee5163c6b16b76b5c5731ae8603210d71cc87f14b23c757a"),
+            Some("0cc28f4c4b749b47595dd03c7d4ab447da103b65a60bd7d0f68f5bd236c8c2f4"),
         ),
-        ("board-tidy", 13, "9.0.4", false, None),
+        ("board-tidy", 14, "9.0.5", false, None),
         (
             "daily-check-in",
-            5,
-            "2.1.0",
+            6,
+            "2.1.1",
             true,
-            Some("2dff781a901488d237062cbd87f8c20cfaa9c8a06b3ed89d46b938d818e1895f"),
+            Some("31992b0057b165eabe9535b1906cc17ea3d49e70262dc5b18af6a56488f8cf7d"),
         ),
     ];
     assert_eq!(fs::read_dir(&out).unwrap().count(), packages.len());
@@ -201,7 +206,7 @@ fn catalog_packages_match_basal_intake() {
         };
         let script = read("flow.js");
         let manifest = read("flow.json");
-        let mut ck: Value = serde_json::from_str(&read("ck.json")).unwrap();
+        let ck: Value = serde_json::from_str(&read("ck.json")).unwrap();
         let flow: Value = serde_json::from_str(&manifest).unwrap();
         let mut original: Value =
             serde_json::from_slice(&fs::read(source.join("manifest.json")).unwrap()).unwrap();
@@ -210,17 +215,23 @@ fn catalog_packages_match_basal_intake() {
         let id = map_name(&name).unwrap();
         assert_eq!(flow["version"], version, "{flow_name}");
         assert_eq!(ck["version"], catalog_version, "{flow_name}");
-        let semver = if flow_name == "board-tidy" {
-            "9.0.2".to_owned()
+        let is_patched = flow_name == "board-tidy";
+        let semver = if is_patched {
+            "9.9.9".to_owned()
         } else {
             catalog_version.to_owned()
         };
-        ck["version"] = json!(semver);
+        let mut expected = ck.clone();
+        expected["version"] = json!(semver);
+        if is_patched {
+            let files = expected["files"].as_array_mut().unwrap();
+            files.retain(|file| file["path"] != "CHANGELOG.md");
+        }
         let patched = patched.join(&dir);
         assert_eq!(
             serde_json::from_str::<Value>(&fs::read_to_string(patched.join("ck.json")).unwrap())
                 .unwrap(),
-            ck,
+            expected,
             "only board-tidy's catalog version may change: {flow_name}"
         );
         assert_eq!(
@@ -286,8 +297,11 @@ fn catalog_packages_match_basal_intake() {
         let mut files = Vec::new();
         if has_changelog {
             let note = fs::read(source.join("CHANGELOG.md")).unwrap();
-            for package in [&package, &again.join(&dir), &patched] {
+            for package in [&package, &again.join(&dir)] {
                 assert_eq!(fs::read(package.join("CHANGELOG.md")).unwrap(), note);
+            }
+            if !is_patched {
+                assert_eq!(fs::read(patched.join("CHANGELOG.md")).unwrap(), note);
             }
             files.push(
                 json!({"path": "CHANGELOG.md", "sha256": sha256(&note), "bytes": note.len()}),
@@ -387,8 +401,8 @@ fn catalog_packages_use_the_effective_version_for_release_notes() {
     let note = checkout.join(path);
     let patched = VersionOverride::parse("board-tidy=9.0.9").unwrap();
     for (heading, version_override, expected) in [
-        ("## 9.0.9", None, "9.0.4"),
-        ("## 9.0.4", Some(patched), "9.0.9"),
+        ("## 9.0.9", None, "9.0.5"),
+        ("## 9.0.5", Some(patched), "9.0.9"),
     ] {
         fs::write(&note, format!("{heading}\n- Improved notifications\n")).unwrap();
         let err = generate_from_worktree(&checkout, "0123", &out, version_override).unwrap_err();
@@ -399,7 +413,7 @@ fn catalog_packages_use_the_effective_version_for_release_notes() {
         assert!(!out.exists());
     }
 
-    let mut bytes = "## 9.0.9\n- Notifications in français\n## 9.0.4\n- Initial release: "
+    let mut bytes = "## 9.0.9\n- Notifications in français\n## 9.0.5\n- Initial release: "
         .as_bytes()
         .to_vec();
     bytes.resize(32_768, b'x');
@@ -421,15 +435,15 @@ fn catalog_packages_reject_bad_release_notes_before_writing() {
     let (checkout, out) = (scratch.0.join("checkout"), scratch.0.join("out"));
     copy_package_inputs(&checkout);
     let path = "templates/board-tidy/CHANGELOG.md";
-    let mut oversized = b"## 9.0.4\n- ".to_vec();
+    let mut oversized = b"## 9.0.5\n- ".to_vec();
     oversized.resize(32_769, b'x');
     let cases: &[(&[u8], &str)] = &[
         (&oversized, "exceeds 32768 bytes"),
-        (b"## 9.0.4\n- \xff\n", "not UTF-8"),
-        (b"## 9.0.4\n- Text\r\n", "contains a carriage return"),
-        (b"## 9.0.4 \n- Text\n", "first line must be `## 9.0.4`"),
-        (b"\n## 9.0.4\n- Text\n", "first line must be `## 9.0.4`"),
-        (b"", "first line must be `## 9.0.4`"),
+        (b"## 9.0.5\n- \xff\n", "not UTF-8"),
+        (b"## 9.0.5\n- Text\r\n", "contains a carriage return"),
+        (b"## 9.0.5 \n- Text\n", "first line must be `## 9.0.5`"),
+        (b"\n## 9.0.5\n- Text\n", "first line must be `## 9.0.5`"),
+        (b"", "first line must be `## 9.0.5`"),
     ];
     for (bytes, reason) in cases {
         fs::write(checkout.join(path), bytes).unwrap();
@@ -444,7 +458,10 @@ fn catalog_packages_reject_bad_release_notes_before_writing() {
 fn catalog_packages_read_release_notes_from_the_named_git_revision() {
     let scratch = Scratch(timestamp_scratch("catalog-packages", "git-notes"));
     let (checkout, out) = (scratch.0.join("checkout"), scratch.0.join("out"));
-    let inputs = copy_package_inputs(&checkout);
+    let mut inputs = copy_package_inputs(&checkout);
+    let unnoted = Path::new("templates/board-tidy/CHANGELOG.md");
+    inputs.retain(|input| input != unnoted);
+    fs::remove_file(checkout.join(unnoted)).unwrap();
     let home = scratch.0.join("home");
     fs::create_dir(&home).unwrap();
     let global_config = home.join("global.gitconfig");
@@ -608,7 +625,7 @@ fn memory_keeper_list_package_matches_basal_catalog_intake() {
 
     let item_id = "@cortexkit/flow-memory-keeper-list";
     let package = map_name(item_id).unwrap();
-    let version = 5;
+    let version = 6;
     let script = include_str!("../../../packages/flow-memory-keeper-list/flow.js").to_owned();
     let manifest =
         include_str!("../../../packages/flow-memory-keeper-list/manifest.json").to_owned();
@@ -616,7 +633,7 @@ fn memory_keeper_list_package_matches_basal_catalog_intake() {
     let prepared = rt
         .prepare_catalog_root(Root {
             item_id: item_id.into(),
-            catalog_semver: "2.1.0".into(),
+            catalog_semver: "2.1.1".into(),
             package: package.clone(),
             version,
             incarnation: String::new(),
@@ -629,7 +646,7 @@ fn memory_keeper_list_package_matches_basal_catalog_intake() {
     assert_eq!(review.code_hash, expected_hash);
     assert_eq!(
         hex(&review.code_hash),
-        "d9ed8352801d6c9f11538edaffd9309662ff6adff3a79f4549adcb0616ccba23"
+        "b296ea7d005a9646b878493e2631a85150eaa0e36a26a0c73d3c60d122b66786"
     );
     assert!(review.previous.is_none());
     assert!(review.update.is_none());

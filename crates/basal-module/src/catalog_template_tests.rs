@@ -153,7 +153,11 @@ fn catalog_template_name_creates_the_same_instance_as_the_basal_id() {
     assert_eq!(repeated["flow_id"], instance["flow_id"]);
     assert_eq!(repeated["new"], false);
 
-    let listed = flow_tool(&f, json!({"action":"list"})).unwrap();
+    let listed = flow_tool(
+        &f,
+        json!({"action":"list","flow_ids":[instance["flow_id"]]}),
+    )
+    .unwrap();
     assert_eq!(
         listed["structuredContent"]["flows"][0]["template"],
         TEMPLATE
@@ -162,7 +166,9 @@ fn catalog_template_name_creates_the_same_instance_as_the_basal_id() {
         listed["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains(&format!("template {TEMPLATE}"))
+            .contains(&format!(
+                "Made from {TEMPLATE} with params {{\"count\":1}}."
+            ))
     );
 }
 
@@ -308,9 +314,17 @@ fn an_ensured_copy_has_one_name_on_cards_in_the_apps_and_in_the_tool() {
         assert!(row.get("expires_at_ms").is_none());
         let listed = flow_tool(&f, json!({"action":"list"})).unwrap();
         let text = listed["content"][0]["text"].as_str().unwrap();
-        let shown = format!("{name} with params {{\"zone\":\"Europe/Madrid\"}}");
-        assert!(text.contains(&shown), "registered={registered}: {text}");
+        let shown = format!("Running well: {name}.\n");
+        assert!(text.starts_with(&shown), "registered={registered}: {text}");
+        let details = flow_tool(&f, json!({"action":"list","flow_ids":[flow]})).unwrap();
+        let text = details["content"][0]["text"].as_str().unwrap();
         let package = if registered { PACKAGE } else { ID };
+        let shown = format!("Made from {package} with params {{\"zone\":\"Europe/Madrid\"}}.");
+        assert!(
+            text.starts_with(&format!("{name} ({flow}): on, ")),
+            "{text}"
+        );
+        assert!(text.contains(&shown), "registered={registered}: {text}");
         let hint =
             format!("instantiate {package} without expires_in; omitted params use their defaults");
         assert!(text.contains(&hint), "registered={registered}: {text}");
@@ -686,10 +700,11 @@ fn catalog_templates_phone_vectors_use_installed_and_pinned_versions() {
         .unwrap();
     assert_eq!(details["manifest"], template_manifest(TEMPLATE, 1));
     assert_eq!(details["version"], 1);
-    for (name, value) in [
+    for (name, mut value) in [
         ("templates-catalog-template.json", list),
         ("details-catalog-template.json", details),
     ] {
+        crate::phone_vector_rows::strip_new_phone_fields(&mut value);
         record_vector(
             "flows-phone-v1",
             "BASAL_RECORD_CATALOG_TEMPLATE_PHONE_VECTORS",

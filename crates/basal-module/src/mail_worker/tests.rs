@@ -341,21 +341,21 @@ fn drop_joins_the_in_flight_call_without_starting_another() {
     assert!(f.fatal.get().is_none());
 }
 
-#[cfg(not(feature = "assigned-mail"))]
 #[test]
-fn default_serve_start_has_no_mail_worker_or_signals() {
+fn the_service_starts_the_worker_only_with_a_machine_id() {
     let f = Fixture::new(false);
-    f.peer.set_catalog(true, Some(1), 1);
-    let mut wakes = crate::events::ReaderWakes::default();
-    let worker = crate::serve::start_assigned_mail(
-        &f.rt,
-        &(f.peer.clone() as Arc<dyn Transport>),
-        Some(LOCAL),
-        &f.fatal,
-        &mut wakes,
-    );
-    assert!(worker.is_none());
-    assert!(wakes.mail.is_none());
-    assert!(lock(&f.peer.listeners).is_empty());
+    f.peer.set_catalog(false, None, 1);
+    for (machine_id, starts) in [(None, false), (Some(""), false), (Some(LOCAL), true)] {
+        let mut wakes = crate::events::ReaderWakes::default();
+        let worker = crate::serve::start_assigned_mail(
+            &f.rt,
+            &(f.peer.clone() as Arc<dyn Transport>),
+            machine_id,
+            &f.fatal,
+            &mut wakes,
+        );
+        assert_eq!(worker.is_some(), starts, "{machine_id:?}");
+        assert_eq!(wakes.mail.is_some(), starts, "{machine_id:?}");
+    }
     assert!(f.peer.take_calls().is_empty());
 }

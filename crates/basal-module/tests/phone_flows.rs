@@ -2,8 +2,11 @@
 #[allow(dead_code)] // Shared by integration tests and in-crate handler tests.
 mod cause_samples;
 mod common;
+use common::phone_vector_rows;
 #[path = "flow_causes/phone.rs"]
 mod flow_causes;
+#[path = "common/phone_kind_vectors.rs"]
+mod phone_kind_vectors;
 
 use basal_host::{CardDecision, transport::WireError};
 use basal_module::caller::Caller;
@@ -744,7 +747,9 @@ fn phone_pending_titles_and_all_install_decisions_are_truthful() {
     let mut legacy = filed.clone();
     cause_samples::legacy_details(&mut legacy);
     assert_eq!(legacy, pending);
-    cause_samples::pin("phone-card.json", &filed);
+    let mut sample = filed;
+    phone_vector_rows::strip_new_phone_fields(&mut sample);
+    cause_samples::pin("phone-card.json", &sample);
     f.module.rt.store().write(|tx| {
         tx.execute("UPDATE installs SET manifest=json_remove(manifest,'$.title') WHERE flow_id='flow-history'",[])?;
         Ok(())
@@ -1791,6 +1796,8 @@ fn held_vectors() -> BTreeMap<String, Value> {
             VALUES ('phone-hold-parent',1,?1,'parent-held-install','approved')", [hash.as_slice()])?;
         tx.execute("UPDATE flows SET package='phone-hold-parent' WHERE flow_id=?1",[flow])?;
         tx.execute("INSERT INTO instance_install_ids(flow_id,version,install_id) VALUES (?1,1,'held-instance-install')",[flow])?;
+        tx.execute("INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
+            VALUES (?1,1,'{\"interval\":\"15m\"}','active',?2,?3,?2)", params![flow,T0,T0+15*60_000])?;
         Ok(())
     }).unwrap();
     f.module.rt.set_test_flow_head_ready(flow, 1, true);
@@ -1803,14 +1810,12 @@ fn held_vectors() -> BTreeMap<String, Value> {
         }).unwrap();
         f.module.engine.run_until_idle(20).unwrap();
         assert_eq!(f.module.rt.run(run).unwrap().state, RunState::Pending);
-        values.insert(
-            format!("overview-{suffix}.json"),
-            op(&f, "flow.overview", json!({})),
-        );
-        values.insert(
-            format!("details-{suffix}.json"),
-            op(&f, "flow.details", json!({"flow_id":flow})),
-        );
+        let overview = op(&f, "flow.overview", json!({}));
+        let details = op(&f, "flow.details", json!({"flow_id":flow}));
+        assert!(overview["flows"][0].get("next_run_at_ms").is_none());
+        assert!(details.get("next_run_at_ms").is_none());
+        values.insert(format!("overview-{suffix}.json"), overview);
+        values.insert(format!("details-{suffix}.json"), details);
         f.clock.advance(1_000);
     }
     values
@@ -2045,6 +2050,7 @@ fn phone_resume_admits_an_overdue_reminder_on_the_next_tick() {
     assert_eq!(before["state"], "disabled");
     assert_eq!(before["allowed_actions"], json!(["resume", "uninstall"]));
     assert_eq!(before["runs"], json!([]));
+    assert!(before.get("next_run_at_ms").is_none());
     assert_eq!(next_fire(), Value::Null);
 
     let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2060,6 +2066,7 @@ fn phone_resume_admits_an_overdue_reminder_on_the_next_tick() {
     );
     assert!(woken.load(Ordering::SeqCst));
     assert_eq!(next_fire(), due.as_millisecond());
+    assert_eq!(app("flow.details")["next_run_at_ms"], due.as_millisecond());
     let report = scheduler.tick().unwrap();
     assert_eq!(
         report.new_runs().len(),
@@ -2075,6 +2082,7 @@ fn phone_resume_admits_an_overdue_reminder_on_the_next_tick() {
     assert_eq!(after["runs"].as_array().unwrap().len(), 1);
     assert_eq!(after["runs"][0]["trigger"], "schedule");
     assert_eq!(after["runs"][0]["admitted_at_ms"], resumed_at);
+    assert!(after.get("next_run_at_ms").is_none());
 
     let exchange = |method, result| json!({"request":{"method":method,"params":params},"response":{"result":result}});
     let scenario = json!({
@@ -2300,9 +2308,12 @@ fn managed_by_revoked_legacy_copies_are_stored_not_projected() {
         for row in [&overview["flows"][0], &detail] {
             assert_eq!(row["state"], "pending_approval");
             assert_eq!(row["managed_by"]["kind"], kind);
+            assert_eq!(row["kind"], json!({"id":"revoked-legacy"}));
             assert!(row.get("projected").is_none());
         }
         if kind == "module" {
+            let mut overview = overview;
+            phone_vector_rows::strip_new_phone_fields(&mut overview);
             let sample = json!({
                 "request":{"method":"flow.overview","params":{}},
                 "response":{"result":overview},

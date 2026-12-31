@@ -720,9 +720,6 @@ pub(super) fn start_assigned_mail(
     fatal: &crate::fatal::Fatal,
     wakes: &mut crate::events::ReaderWakes,
 ) -> Option<crate::mail_worker::Worker> {
-    if !cfg!(feature = "assigned-mail") {
-        return None;
-    }
     let Some(machine_id) = machine_id.filter(|id| !id.is_empty()) else {
         tracing::warn!(target: "mail", "assigned Mail notices need the daemon's machine ID");
         return None;

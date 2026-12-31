@@ -31,7 +31,7 @@ registered and approved, the agent creates an instance:
 ```json
 {
   "template": "github-repo-events",
-  "version": 9,
+  "version": 10,
   "params": { "repo": "owner/name" }
 }
 ```
@@ -63,7 +63,7 @@ is registered and approved, an agent creates an instance for its repository:
 ```json
 {
   "template": "review-findings",
-  "version": 6,
+  "version": 7,
   "params": { "repo": "owner/name" }
 }
 ```

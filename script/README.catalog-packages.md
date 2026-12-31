@@ -53,13 +53,13 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 
 | Basal id | Flow version | Catalog version | Basal code hash |
 | --- | ---: | ---: | --- |
-| `cortexkit--flow-remind-at` | 8 | 6.0.2 | `61f74b7ae283e4db92563b276480698c808ac4fbbeccc33e29fe518ecdc5f69e` |
-| `cortexkit--flow-remind-every` | 1 | 1.0.0 | `2c1a0e6b342fb756e8db8a81ed0da0b990f03f7549377ee3504e05ce9535efea` |
-| `cortexkit--flow-watch-file` | 7 | 5.1.0 | `37d17da2e7ac3b48724ef22e8abd6e68895a8ad19e8b93b712ce88a213f12eb8` |
-| `cortexkit--flow-watch-git` | 8 | 5.2.0 | `e48b5c5af26dae5f67ca1d96352b7692ee1d3541b70f03fe6a0d45d34eb9aaa9` |
-| `cortexkit--flow-watch-github` | 9 | 7.0.2 | `f3862cdee3242e082fe2200a30670e11861ebf440ff29ec83bcfe354ea26fe9b` |
-| `cortexkit--flow-review-findings` | 6 | 2.1.0 | `03417a0b9b7db579360d4ecbc1910de0e5e90fdb4a6a0b0233fa66b0e2e19e36` |
-| `cortexkit--flow-github-repo-events` | 9 | 5.3.0 | `171d35a41d7829081062f97faaf9e307be5073de39b8330f954edd0c2882d7fc` |
-| `cortexkit--flow-github-ci-watch` | 6 | 3.1.0 | `0b5c4dd279c03bd6ee5163c6b16b76b5c5731ae8603210d71cc87f14b23c757a` |
-| `cortexkit--flow-board-tidy` | 13 | 9.0.4 | `1266af7a5868b12a12685be78f96458944d7687af55eb85bd7fefebdbe3a1b62` |
-| `cortexkit--flow-daily-check-in` | 5 | 2.1.0 | `2dff781a901488d237062cbd87f8c20cfaa9c8a06b3ed89d46b938d818e1895f` |
+| `cortexkit--flow-remind-at` | 9 | 6.0.3 | `6fd643b007d808b0d1f712d801a8a9fe7954f7e6840fd1714f026ebf79778ed6` |
+| `cortexkit--flow-remind-every` | 2 | 1.0.1 | `d9da64649cd1d3011cc0d811503ff5b14e1d46f39891359a265c0f0f6fb46a36` |
+| `cortexkit--flow-watch-file` | 8 | 5.1.1 | `d8ea69b90664602b40d60c3309fe691a20f121c8e65ef00e29364b6b43bd68da` |
+| `cortexkit--flow-watch-git` | 9 | 5.2.1 | `5bfb220bdc0b0556283774f6ad46a0ec1264f7ed19e162c2b1b957ef0d8274d3` |
+| `cortexkit--flow-watch-github` | 10 | 7.0.3 | `5e65d7f32e03ab9f5ab0bde2fa81348fcaade0d89a098240722b66a532736e50` |
+| `cortexkit--flow-review-findings` | 7 | 2.1.1 | `dd0f061a227103888dc214a8003dc2c63161cc4182313b77e5cb877c3a9de2f5` |
+| `cortexkit--flow-github-repo-events` | 10 | 5.3.1 | `9070d0598014b37d4224a129332b1c5febc5f72b1eb21d95255703e2d69f05cb` |
+| `cortexkit--flow-github-ci-watch` | 7 | 3.1.1 | `0cc28f4c4b749b47595dd03c7d4ab447da103b65a60bd7d0f68f5bd236c8c2f4` |
+| `cortexkit--flow-board-tidy` | 14 | 9.0.5 | `1ab1720a87cdd7596c9e8d3ff3c47530475dfedfd94647ba4b9117ab4786b5bf` |
+| `cortexkit--flow-daily-check-in` | 6 | 2.1.1 | `31992b0057b165eabe9535b1906cc17ea3d49e70262dc5b18af6a56488f8cf7d` |

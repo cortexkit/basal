@@ -504,17 +504,20 @@ impl Module {
         } else {
             text::InstallText::default()
         };
-        let mut summary = text::summary(
-            action,
-            &result,
-            &list_text,
-            instance.persona_managed,
-            &install,
-            now,
-            &zone,
-        );
+        let mut summary = if action == "list" {
+            text::list(&result, &list_text, now, &zone)
+        } else {
+            text::summary(
+                action,
+                &result,
+                instance.persona_managed,
+                &install,
+                now,
+                &zone,
+            )
+        };
         if instance.extended_for_catch_up {
-            summary.push_str(" The end allows time to catch up if the computer is off.");
+            summary.push_str(" It ends later than you asked, so that a run missed while the computer was off can still happen.");
         }
         if instance.setup_kept {
             summary.push_str(" Setup won't run again.");
@@ -553,7 +556,7 @@ impl Module {
                     let schedule = table::load(conn, id)?;
                     let due = schedule.as_ref().and_then(|row| row.next_due);
                     if let Some(at) = due.and_then(|at| text::local_time(at.as_millisecond(), now, zone)) {
-                        text.next = format!(" Next run: {at}.");
+                        text.next = format!(" Next run: {at} ({}).", text::zone_name(zone));
                     }
                     let manifest = basal_core::Manifest::parse_stored(&approved.manifest)
                         .map_err(|error| basal_core::CoreError::Corrupt(error.to_string()))?;
@@ -596,6 +599,7 @@ mod tests {
         scope::{ScopeAttributes, ScopeStamp},
     };
 
+    mod listing;
     mod ongoing;
 
     // The description is where a Fonso learns a reminder's params before its
@@ -826,12 +830,12 @@ mod tests {
             (
                 "interval",
                 json!({"schedule":{"interval":"1h"}}),
-                " Next run: today at 20:00.",
+                " Next run: today at 20:00 (America/New_York).",
             ),
             (
                 "cron",
                 json!({"schedule":{"cron":"0 2 * * *","tz":"UTC"}}),
-                " Next run: today at 21:00.",
+                " Next run: today at 21:00 (America/New_York).",
             ),
             (
                 "event",
@@ -859,15 +863,7 @@ mod tests {
                 let result = json!({"flow_id":id,"version":1,"state":"approved","new":new});
                 let install = module.install_text(&result, 0, &zone).unwrap();
                 let words = if new { "is on" } else { "unchanged" };
-                let response = text::summary(
-                    "install",
-                    &result,
-                    &FlowListText::default(),
-                    false,
-                    &install,
-                    0,
-                    &zone,
-                );
+                let response = text::summary("install", &result, false, &install, 0, &zone);
                 assert_eq!(response, format!("{id} v1 {words}.{next}"));
             }
         }

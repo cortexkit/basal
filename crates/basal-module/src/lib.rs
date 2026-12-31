@@ -49,6 +49,9 @@ pub mod metrics;
 pub mod module;
 pub mod ops;
 mod overview_watch;
+#[cfg(test)]
+#[path = "../tests/common/phone_vector_rows.rs"]
+mod phone_vector_rows;
 pub mod pool;
 pub mod process;
 // Exercise evidence capture in ordinary unit tests without enabling a kill

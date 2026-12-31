@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = include_str!("../../../templates/daily-check-in/manifest.json");
 const SCRIPT: &str = include_str!("../../../templates/daily-check-in/flow.js");
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const SAMPLE: &str =
     include_str!("../../../test-vectors/board-reports-check-in-v1/reports-check-in.json");
 const SAMPLE_SHA256: &str = "6ffd6ac7960f45f08d10326af2b754f4287caabcf278e62269e8cee543d76f17";

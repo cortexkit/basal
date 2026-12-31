@@ -30,6 +30,28 @@ const T0: i64 = 1_777_593_600_000;
 const WINDOW: Duration = Duration::from_secs(3);
 const FLOW: &str = "flow-watch-synthetic";
 
+fn legacy_watch_digest(digest: &mut Value, body: &Value) {
+    let hash = |body| format!("{:x}", Sha256::digest(serde_json::to_vec(body).unwrap()));
+    assert_eq!(*digest, hash(body));
+    let mut legacy = body.clone();
+    crate::phone_vector_rows::strip_new_phone_fields(&mut legacy);
+    *digest = json!(hash(&legacy));
+}
+
+fn legacy_watch_snapshot(mut frame: Value) -> Value {
+    let body = frame["body"].clone();
+    legacy_watch_digest(&mut frame["digest"], &body);
+    crate::phone_vector_rows::strip_new_phone_fields(&mut frame["body"]);
+    frame
+}
+
+fn legacy_watch_changes(mut frame: Value, before: &Value, after: &Value) -> Value {
+    legacy_watch_digest(&mut frame["base"], before);
+    legacy_watch_digest(&mut frame["digest"], after);
+    crate::phone_vector_rows::strip_new_phone_fields(&mut frame);
+    frame
+}
+
 struct Fixture {
     module: Arc<Module>,
     registry: Arc<Registry>,
@@ -624,6 +646,109 @@ async fn overview_watch_idle_does_not_recompute() {
     harness.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn overview_watch_picks_up_kind_changes_and_adopts_due_times_with_the_run() {
+    let f = Fixture::new();
+    let rt = &f.module.rt;
+    let store = rt.store();
+    let first = T0 + 60_000;
+    let second = first + 60_000;
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE flows SET package='watch-old' WHERE flow_id=?1",
+                [FLOW],
+            )?;
+            tx.execute(
+                "INSERT INTO package_owners(package,owner) VALUES ('watch-old','operator')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,next_due_ms,updated_at)
+            VALUES (?1,1,'{\"interval\":\"1m\"}','active',?2,?3,?2)",
+                rusqlite::params![FLOW, T0, first],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut harness = f.harness().await;
+    let route = route(&mut harness, 1, Principal::Direct, "ckdesk", true).await;
+    let corr = request(&mut harness, route, METHOD, json!({})).await;
+    let opened = snapshot(&mut harness, corr).await;
+    assert_eq!(opened["body"]["flows"][0]["kind"]["id"], "watch-old");
+    assert_eq!(opened["body"]["flows"][0]["next_run_at_ms"], first);
+    f.registry.parked.notified().await;
+
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE package_owners SET superseded_by='watch-new' WHERE package='watch-old'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        tokio::time::timeout(WINDOW, f.registry.woken.notified())
+            .await
+            .is_ok()
+    );
+    tokio::time::advance(WINDOW).await;
+    let renamed = snapshot(&mut harness, corr).await;
+    assert_eq!(renamed["body"]["flows"][0]["kind"]["id"], "watch-new");
+    f.registry.parked.notified().await;
+
+    // The scheduler advances the due time before a separate run commit.
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE schedules SET next_due_ms=?2 WHERE flow_id=?1",
+                rusqlite::params![FLOW, second],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        f.read(&Caller::OperatorApp, json!({}))["flows"][0]["next_run_at_ms"],
+        second
+    );
+    assert!(
+        tokio::time::timeout(WINDOW, f.registry.woken.notified())
+            .await
+            .is_err()
+    );
+
+    rt.fixture_run(
+        "watch-scheduled",
+        FLOW,
+        1,
+        "return 1;",
+        "{}",
+        basal_core::run_records::State::new(first),
+    )
+    .unwrap();
+    rt.fixture_finish(
+        "watch-scheduled",
+        basal_core::RunState::Succeeded,
+        None,
+        None,
+    )
+    .unwrap();
+    let ran = snapshot(&mut harness, corr).await;
+    assert_eq!(ran["body"]["flows"][0]["next_run_at_ms"], second);
+    assert_eq!(ran["body"]["flows"][0]["last_run"]["outcome"], "succeeded");
+    cancel(&mut harness, route, corr).await;
+    assert_eq!(
+        harness
+            .observed_frames()
+            .iter()
+            .filter(|f| f.header.ty == FrameType::StreamData)
+            .count(),
+        3
+    );
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn overview_watch_past_the_limit_is_refused_and_cancel_and_route_close_free_slots() {
     let f = Fixture::new();
@@ -990,6 +1115,7 @@ async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
         )
         .unwrap();
     manifest["version"] = json!(2);
+    manifest["purpose"] = json!("Watch for new pull request reviews.");
     manifest["changes"] = json!("Change the copy wording after approval.");
     manifest["display"] = json!({"icon":"eye","name":["Watching {agent} ({limit})"]});
     // Register the pending version before subscribing. Only its later approval
@@ -1016,6 +1142,8 @@ async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     assert_eq!(opened["body"], read);
     let older = copy_row(&read);
     assert_eq!(older["version"], 1);
+    assert!(older["kind"].get("title").is_none());
+    assert_eq!(older["kind"]["summary"], "A test flow.");
     assert_eq!(older["name"]["text"], "Watch Synthetic agent (2)");
     assert_eq!(older["icon"], "bell");
     f.clock.set(T0 + 1);
@@ -1026,12 +1154,21 @@ async fn overview_watch_vectors_match_real_handler_and_sha256sums() {
     assert_eq!(changed["body"], changed_read);
     let newer = copy_row(&changed_read);
     assert_eq!(newer["version"], 1);
+    assert_eq!(
+        newer["kind"]["summary"],
+        "Watch for new pull request reviews."
+    );
     assert_eq!(newer["name"]["text"], "Watching Synthetic agent (2)");
     assert_eq!(newer["icon"], "eye");
     let end = cancel(&mut harness, route, corr).await;
+    let mut read = read;
+    let mut changed_read = changed_read;
+    crate::phone_vector_rows::strip_new_phone_fields(&mut read);
+    crate::phone_vector_rows::strip_new_phone_fields(&mut changed_read);
     let value = json!({
         "request":{"method":"flow.overview_watch","params":params},
-        "read":read,"snapshot":opened,"changedRead":changed_read,"changed":changed,
+        "read":read,"snapshot":legacy_watch_snapshot(opened),
+        "changedRead":changed_read,"changed":legacy_watch_snapshot(changed),
         "end":{"type":format!("{:?}",end.header.ty),"body":end.body},
     });
     harness.shutdown().await;

@@ -1,30 +1,17 @@
 use serde_json::{Value, json};
 
-use super::{FlowListText, InstallText};
+use super::InstallText;
 
 const HASH: &str = "c9731d419ce0771c0123456789abcdef0123456789abcdef0123456789abcdef0123";
 
 fn summary(action: &str, result: &Value) -> String {
-    render(
-        action,
-        result,
-        &FlowListText::default(),
-        false,
-        &InstallText::default(),
-    )
+    render(action, result, false, &InstallText::default())
 }
 
-fn render(
-    action: &str,
-    result: &Value,
-    list: &FlowListText,
-    persona: bool,
-    install: &InstallText,
-) -> String {
+fn render(action: &str, result: &Value, persona: bool, install: &InstallText) -> String {
     super::summary(
         action,
         result,
-        list,
         persona,
         install,
         0,
@@ -245,12 +232,12 @@ fn remaining_actions_have_plain_text_instead_of_json() {
         (
             "instantiate",
             json!({"flow_id":"watch/a","template":"watch","version":2,"new":true,"expires_at":0,"params":{"secret":"not printed"}}),
-            "watch/a is on. Ends today at 00:00.",
+            "watch/a is on. Ends today at 00:00 (UTC).",
         ),
         (
             "instantiate",
             json!({"flow_id":"watch/a","template":"watch","version":2,"new":false,"expires_at":0}),
-            "watch/a is on. Ends today at 00:00.",
+            "watch/a is on. Ends today at 00:00 (UTC).",
         ),
         (
             "end",
@@ -262,76 +249,19 @@ fn remaining_actions_have_plain_text_instead_of_json() {
             json!({"flow_id":"watch/a","ended":false}),
             "watch/a already ended.",
         ),
-        ("list", json!({"flows":[]}), "No flows."),
-        (
-            "list",
-            json!({"flows":[
-                {"flow_id":"watch","state":"enabled","approved_version":2,"last_run":{"run_id":"run-1","state":"failed","ended_at":0}},
-                {"flow_id":"pending","state":"pending","approved_version":null,"last_run":null}
-            ]}),
-            "watch v2: on; last run failed today at 00:00\npending: waiting for approval",
-        ),
-        (
-            "list",
-            json!({"flows":[
-                {"flow_id":"alerts","state":"enabled","approved_version":3,"last_run":{"run_id":"run-9","state":"failed","ended_at":0,"error_kind":"script","error":"HostError: target $audience is not in audience"}},
-                {"flow_id":"quiet","state":"enabled","approved_version":1,"last_run":{"run_id":"run-2","state":"succeeded","ended_at":0}}
-            ]}),
-            "alerts v3: on; last run failed today at 00:00: HostError: target $audience is not in audience\nquiet v1: on",
-        ),
-        (
-            "list",
-            json!({"flows":[{"flow_id":"alerts","state":"enabled","approved_version":4,
-                "needs_reconcile":true,"last_run":{"state":"cancelled","ended_at":0}}]}),
-            "alerts v4: on; a run needs the person's decision; last run was cancelled today at 00:00",
-        ),
     ] {
         assert_eq!(summary(action, &result), expected, "{action}");
     }
 }
 
 #[test]
-fn list_names_a_template_instance_and_its_params() {
-    let result = json!({"flows":[{"flow_id":"module-cpu-watch_692ccdc476a8e0ab","state":"enabled","approved_version":2,"last_run":null,"template":"module-cpu-watch","params":{"module":"thalamus-harness"}}]});
-    assert_eq!(
-        summary("list", &result),
-        "module-cpu-watch_692ccdc476a8e0ab v2: on; template module-cpu-watch with params {\"module\":\"thalamus-harness\"}"
-    );
-}
-
-#[test]
-fn a_copy_that_its_persona_brings_shows_its_values_and_how_to_change_them() {
-    let text = FlowListText {
-        settable: [(
-            "check-in-1".to_owned(),
-            crate::ops::SettableCopy {
-                template: "check-in".into(),
-                values: json!({"at":"0 9 * * 1-5"}),
-            },
-        )]
-        .into(),
-        ..FlowListText::default()
-    };
-    let result = json!({"flows":[{"flow_id":"check-in-1","state":"enabled","approved_version":4,"last_run":null}]});
-    assert_eq!(
-        render("list", &result, &text, false, &InstallText::default()),
-        "check-in-1 v4: on; template check-in with params {\"at\":\"0 9 * * 1-5\"}. To change settings, instantiate check-in without expires_in; omitted params use their defaults."
-    );
-
+fn setting_the_values_of_a_copy_that_its_persona_brings_is_an_update() {
     let mut set = json!({"flow_id":"check-in-1","template":"check-in","version":4,"new":false,
         "params":{"at":"30 7 * * 6","zone":"UTC"},"expires_at":null,"next_fire_at_ms":0});
-    let updated = |set: &Value| {
-        render(
-            "instantiate",
-            set,
-            &FlowListText::default(),
-            true,
-            &InstallText::default(),
-        )
-    };
+    let updated = |set: &Value| render("instantiate", set, true, &InstallText::default());
     assert_eq!(
         updated(&set),
-        "Updated check-in-1 (from your persona or an ability). Next run: today at 00:00."
+        "Updated check-in-1 (from your persona or an ability). Next run: today at 00:00 (UTC)."
     );
     set["next_fire_at_ms"] = Value::Null;
     assert_eq!(
@@ -342,56 +272,6 @@ fn a_copy_that_its_persona_brings_shows_its_values_and_how_to_change_them() {
         summary("instantiate", &set),
         "check-in-1 is on. Runs until stopped."
     );
-}
-
-#[test]
-fn list_shortens_long_template_params_and_flattens_newlines() {
-    let note = format!("remind\n{}", "é".repeat(493));
-    let result = json!({"flows":[{
-        "flow_id":"remind-at_live","state":"enabled","approved_version":1,
-        "last_run":null,"template":"remind-at",
-        "params":{"note":note,"at":"2099-01-01T00:00:00Z"}
-    }]});
-    assert_eq!(
-        summary("list", &result),
-        format!(
-            "remind-at_live v1: on; template remind-at with params {{\"at\":\"2099-01-01T00:00:00Z\",\"note\":\"remind {}…\"}}",
-            "é".repeat(73)
-        )
-    );
-}
-
-#[test]
-fn list_explains_why_an_enabled_flow_is_not_running() {
-    for (reason, display) in [
-        ("catalog_status_stale", "catalog status stale"),
-        ("ability_setup_pending", "ability setup pending"),
-        ("ability_permission_denied", "ability permission denied"),
-        ("future_reason", "future reason"),
-    ] {
-        let result = json!({"flows":[{"flow_id":"watch","state":"enabled","approved_version":2,"last_run":null,"install_hold":{"reason":reason}}]});
-        assert_eq!(
-            summary("list", &result),
-            format!("watch v2: on hold: {display}")
-        );
-    }
-}
-
-#[test]
-fn list_says_why_a_flow_that_came_with_a_move_waits() {
-    let why = "It came along when its Fonso moved here and doesn't run yet, because the person declined its approval card. If they want it after all, its Fonso has to install a new version of it.";
-    let text = FlowListText {
-        waiting: [("watch".to_owned(), why.to_owned())].into(),
-        ..FlowListText::default()
-    };
-    let list = |reason: &str| {
-        let result = json!({"flows":[{"flow_id":"watch","state":"unapproved","approved_version":null,"last_run":null,
-            "disabled":{"by":"owner","reason":reason,"at":1}}]});
-        render("list", &result, &text, false, &InstallText::default())
-    };
-    let line = list("too loud");
-    assert!(!line.contains("moved"), "the person's own stop: {line}");
-    assert_eq!(list(why), format!("watch: off: {why}"));
 }
 
 #[test]

@@ -277,7 +277,12 @@ async fn v1_and_v2_route_separately_and_dedupe_per_version() {
         "the same bare key admits once per version"
     );
     drop(messages);
-    let redelivery = pull(&consumer).await.unwrap();
+    // Each message becomes due by its own clock, so one pull may bring only one.
+    let mut redelivery = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while redelivery.len() < 2 && std::time::Instant::now() < deadline {
+        redelivery.extend(pull(&consumer).await.unwrap());
+    }
     assert_eq!(redelivery.len(), 2);
     assert!(redelivery.iter().all(|m| m.info().unwrap().delivered >= 2));
     let report = commit_batch(rt.clone(), &redelivery, true).await.unwrap();

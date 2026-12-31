@@ -27,7 +27,7 @@ global board-owner lookup: peers hear about overdue waits only through
 
 ## Optional end dates
 
-New copies of `daily-check-in` (version 5), `github-repo-events` (9),
+New copies of `daily-check-in` (from version 5), `github-repo-events` (9),
 `github-ci-watch` (6), `review-findings` (6) and `remind-every` (1) can run
 until stopped.
 Omit `expires_in` for that behavior or specify a duration to set an end date.
@@ -113,7 +113,7 @@ Example values:
 
 ## `watch-github`
 
-Template version **9** asks Plexus to watch the GitHub item when the instance is
+Template version **10** asks Plexus to watch the GitHub item when the instance is
 created. If Plexus already watches the repository for that kind of item, no new
 poll is needed. Otherwise Plexus can poll a public repository for up to 30 days.
 A successful setup is silent. If setup fails, the template wakes the creating
