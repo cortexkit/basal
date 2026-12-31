@@ -180,8 +180,8 @@ are ignored.
 A caller that lists both `"flow.growth_text"` and `"flow.template_text"` in
 `accepts` can also get `text` on `template_changed` entries, whose `item` is
 still `template` or `params`. This is Basal's own wording about what the new
-version may allow, for example "New copies can run until you stop them. Before,
-they ended after 365 days at most." It also has at most 200 characters. With
+version may allow, for example "A Fonso can have up to 100 copies, before 20."
+A longer running time for new copies is not growth. The text has at most 200 characters. With
 `"flow.growth_text"` alone, template entries still contain only `kind` and
 `item`.
 

@@ -424,6 +424,28 @@ fn narrower_and_equivalent_template_limits_do_not_grow() {
     );
 }
 
+#[test]
+fn longer_template_lifetimes_do_not_grow() {
+    let before = json!({"template":{"max_per_agent":20,"max_lifetime":"365d"}});
+    for lifetime in ["730d", "until_stopped"] {
+        let mut after = before.clone();
+        after["template"]["max_lifetime"] = json!(lifetime);
+        assert_growth(before.clone(), after, &[]);
+    }
+    for (before, after) in [("?", "7d"), ("7d", "?"), ("?", "!")] {
+        assert_growth(
+            json!({"template":{"max_lifetime":before}}),
+            json!({"template":{"max_lifetime":after}}),
+            &[("template_changed", "template")],
+        );
+    }
+    assert_growth(
+        json!({"template":{"max_lifetime":"?"}}),
+        json!({"template":{"max_lifetime":"?"}}),
+        &[],
+    );
+}
+
 fn assert_template_text(before: Value, after: Value, item: &str, expected: &str) {
     let changes = growth_for(before, after);
     assert_eq!(
@@ -448,16 +470,6 @@ fn wider_template_limits_name_exactly_what_changed() {
             "max_per_agent",
             json!(100),
             "A Fonso can have up to 100 copies, before 20.",
-        ),
-        (
-            "max_lifetime",
-            json!("730d"),
-            "New copies can run for up to 730 days. Before, they ended after 365 days at most.",
-        ),
-        (
-            "max_lifetime",
-            json!("until_stopped"),
-            "New copies can run until you stop them. Before, they ended after 365 days at most.",
         ),
         (
             "max_live",

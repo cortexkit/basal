@@ -27,18 +27,8 @@ pub struct Growth {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TemplateChange {
-    CopiesPerAgent {
-        before: u32,
-        after: u32,
-    },
-    CopiesInAll {
-        before: u32,
-        after: Option<u32>,
-    },
-    Lifetime {
-        before_ms: i64,
-        after_ms: Option<i64>,
-    },
+    CopiesPerAgent { before: u32, after: u32 },
+    CopiesInAll { before: u32, after: Option<u32> },
     DueDate(bool),
     Setting(String),
     Unclassified,
@@ -563,26 +553,11 @@ fn live_cap_change(before: Option<&Value>, after: Option<&Value>) -> Option<Temp
 }
 
 fn lifetime_change(before: Option<&Value>, after: Option<&Value>) -> Option<TemplateChange> {
-    use TemplateLifetime::{Dated, UntilStopped};
     let parse = |value: Option<&Value>| value?.as_str().and_then(TemplateLifetime::parse);
     match (parse(before), parse(after)) {
-        (Some(Dated(before_ms)), Some(after)) => longer_lifetime(before_ms, after),
-        (Some(UntilStopped), Some(_)) => None,
+        (Some(_), Some(_)) => None,
         _ => Some(TemplateChange::Unclassified),
     }
-}
-
-fn longer_lifetime(before_ms: i64, after: TemplateLifetime) -> Option<TemplateChange> {
-    let after_ms = match after {
-        TemplateLifetime::Dated(ms) => Some(ms),
-        TemplateLifetime::UntilStopped => None,
-    };
-    after_ms
-        .is_none_or(|ms| ms > before_ms)
-        .then_some(TemplateChange::Lifetime {
-            before_ms,
-            after_ms,
-        })
 }
 
 fn parameter_changes(

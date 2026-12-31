@@ -637,11 +637,12 @@ mod tests {
                 card["facts"].as_array().unwrap().contains(&expected),
                 "{card}"
             );
-            let permission = json!({"label":"Permissions","value":
-                "New copies can run until you stop them. Before, they ended after 7 days at most."});
-            assert_eq!(
-                card["facts"].as_array().unwrap().contains(&permission),
-                approved.is_some()
+            assert!(
+                card["facts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|fact| { fact["label"] != "Permissions" })
             );
 
             let (review, update) = catalog_install_compact_review(version, history(), &[]).unwrap();

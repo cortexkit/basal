@@ -2241,14 +2241,7 @@ fn ongoing_template_update_needs_approval_and_does_not_change_the_running_copy()
         policies: &policies,
     };
     let changes = compare(grants(&old), grants(&new));
-    assert_eq!(
-        json!(changes),
-        json!([{"kind":"template_changed","item":"template"}])
-    );
-    assert_eq!(
-        crate::card_render::template_growth_text(&changes[0]).as_deref(),
-        Some("New copies can run until you stop them. Before, they ended after 30 days at most."),
-    );
+    assert_eq!(json!(changes), json!([]));
 
     f.rt.register_approved_package_fixture("return true;", &dated)
         .unwrap();

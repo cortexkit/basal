@@ -62,21 +62,6 @@ fn template_change(change: &TemplateChange) -> String {
                 "There is no longer a total limit on copies. Before, up to {before} could run in all."
             )
         }
-        TemplateChange::Lifetime {
-            before_ms,
-            after_ms,
-        } => {
-            let before = duration_words(*before_ms);
-            match after_ms {
-                Some(after) => format!(
-                    "New copies can run for up to {}. Before, they ended after {before} at most.",
-                    duration_words(*after)
-                ),
-                None => format!(
-                    "New copies can run until you stop them. Before, they ended after {before} at most."
-                ),
-            }
-        }
         TemplateChange::DueDate(true) => {
             "Board items that wait for it now show its time as their due date.".into()
         }
@@ -93,17 +78,6 @@ fn template_change(change: &TemplateChange) -> String {
             "A template rule changed and may allow more than before.".into()
         }
     }
-}
-
-fn duration_words(ms: i64) -> String {
-    for (unit_ms, unit) in [(86_400_000, "day"), (3_600_000, "hour"), (60_000, "minute")] {
-        if ms % unit_ms == 0 {
-            let count = ms / unit_ms;
-            return format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
-        }
-    }
-    let seconds = ms / 1_000;
-    format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
 }
 
 /// A change to one operation, in its provider's own words.

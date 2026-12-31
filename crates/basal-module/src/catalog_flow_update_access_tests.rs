@@ -2,10 +2,11 @@ use super::*;
 use std::collections::BTreeSet;
 
 const DIRECTORY: &str = "catalog-flow-update-access-v1.3";
+const LIFETIME_DIRECTORY: &str = "catalog-flow-update-access-v1.4-pretag";
 /// The refused notice update has no review text, so its sample stays here.
 const REFUSAL_DIRECTORY: &str = "catalog-flow-update-access-v1.1";
 const GROWTH_TEXT_DIRECTORY: &str = "catalog-flow-growth-text-v1.1";
-const TEMPLATE_TEXT_DIRECTORY: &str = "catalog-flow-template-text-v1-pretag";
+const TEMPLATE_TEXT_DIRECTORY: &str = "catalog-flow-template-text-v1-pretag2";
 const SCRIPT: &str = "return null;";
 const ROOTS_SAMPLE: &str = "roots.json";
 #[cfg(not(windows))]
@@ -50,7 +51,13 @@ fn record_update(name: &str, fixture: &Fixture, packages: &[Value]) {
             2
         );
     }
-    flow_vector_for(DIRECTORY, name, &reply);
+    let directory = if name == "spend-events-templates.json" {
+        vector_checksum(DIRECTORY, name);
+        LIFETIME_DIRECTORY
+    } else {
+        DIRECTORY
+    };
+    flow_vector_for(directory, name, &reply);
 }
 
 fn record_pair(name: &str, package: &str, fixture: &Fixture, before: Value, after: Value) {
@@ -462,10 +469,7 @@ fn new_operations_carry_their_providers_words_for_a_caller_that_reads_them() {
 fn ongoing_catalog_updates() -> (Fixture, Vec<Value>) {
     macro_rules! previous {
         ($file:literal) => {
-            include_str!(concat!(
-                "../../../test-vectors/catalog-flow-template-text-v1-pretag/fixtures/",
-                $file
-            ))
+            include_str!(concat!("../tests/fixtures/lifetime-updates/", $file))
         };
     }
     macro_rules! current {
@@ -575,56 +579,71 @@ fn check_template_words(fixture: &Fixture, packages: &[Value], accepts: &[&str])
 }
 
 #[test]
-fn catalog_template_text_keeps_legacy_reply_bytes() {
+fn catalog_flow_update_real_lifetime_updates_need_no_new_access() {
     let (fixture, packages) = ongoing_catalog_updates();
     let reply = check_template_words(&fixture, &packages, &["flow.growth_text"]);
     for package in &packages {
         let name = package["name"].as_str().unwrap();
         let update = &reply["card_facts"][name]["update"];
-        assert_eq!(update["wider"], true, "{name}");
-        assert_eq!(
-            update["growth"],
-            json!([{"kind":"template_changed","item":"template"}]),
-            "{name}"
-        );
+        assert_eq!(update["wider"], false, "{name}");
+        assert_eq!(update["growth"], json!([]), "{name}");
     }
     assert_eq!(check_template_words(&fixture, &packages, &[]), reply);
     assert_eq!(
         check_template_words(&fixture, &packages, &["flow.template_text"]),
         reply
     );
-    flow_vector_for(TEMPLATE_TEXT_DIRECTORY, "growth-text-only.json", &reply);
 }
 
 #[test]
-fn catalog_template_text_opt_in_adds_the_exact_lifetime_sentence() {
-    let (fixture, packages) = ongoing_catalog_updates();
+fn catalog_flow_update_template_text_examples() {
+    let fixture = Fixture::new();
+    let examples: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../test-vectors/catalog-flow-template-text-v1-pretag2/fixtures/examples.json"
+    ))
+    .unwrap();
+    let mut before = Vec::new();
+    let mut packages = Vec::new();
+    for example in &examples {
+        let name = example["name"].as_str().unwrap();
+        let title = example["title"].as_str().unwrap();
+        let make = |version, field: &str| {
+            grants(
+                version,
+                title,
+                "Run the example automation.",
+                example[field].clone(),
+            )
+        };
+        before.push(fixture.version(name, "1.0.0", make(1, "before"), SCRIPT));
+        packages.push(fixture.version(name, "2.0.0", make(2, "after"), SCRIPT));
+    }
+    install_versions(&fixture, before);
+    let without = check_template_words(&fixture, &packages, &["flow.growth_text"]);
+    flow_vector_for(TEMPLATE_TEXT_DIRECTORY, "growth-text-only.json", &without);
     let mut reply = check_template_words(
         &fixture,
         &packages,
         &["flow.growth_text", "flow.template_text"],
     );
-    for package in &packages {
-        let name = package["name"].as_str().unwrap();
-        let growth = &reply["card_facts"][name]["update"]["growth"];
-        assert_eq!(
-            growth,
-            &json!([{"kind":"template_changed","item":"template",
-            "text":"New copies can run until you stop them. Before, they ended after 365 days at most."}]),
-            "{name}"
-        );
-    }
+    let growth = |name| reply["card_facts"][name]["update"]["growth"].clone();
+    let copies = json!({"kind":"template_changed","item":"template","text":"A Fonso can have up to 5 copies, before 2."});
+    let setting = json!({"kind":"template_changed","item":"params","text":"The setting \"Count\" allows more than before."});
+    assert_eq!(growth("@example/copy-limit"), json!([copies]));
+    assert_eq!(growth("@example/setting-limit"), json!([setting]));
+    assert_eq!(growth("@example/both-limits"), json!([setting, copies]));
+    assert_eq!(growth("@example/longer-running"), json!([]));
+    assert_eq!(
+        reply["card_facts"]["@example/longer-running"]["update"]["wider"],
+        false
+    );
     flow_vector_for(TEMPLATE_TEXT_DIRECTORY, "with-template-text.json", &reply);
     for facts in reply["card_facts"].as_object_mut().unwrap().values_mut() {
-        facts["update"]["growth"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("text");
+        for growth in facts["update"]["growth"].as_array_mut().unwrap() {
+            growth.as_object_mut().unwrap().remove("text");
+        }
     }
-    assert_eq!(
-        reply,
-        check_template_words(&fixture, &packages, &["flow.growth_text"])
-    );
+    assert_eq!(reply, without);
 }
 
 #[test]
@@ -817,6 +836,8 @@ fn assert_coverage() {
             root.join(DIRECTORY)
         } else if let Some(recording) = &recording {
             recording.clone()
+        } else if *name == "spend-events-templates.json" {
+            root.join(LIFETIME_DIRECTORY)
         } else {
             root.join(DIRECTORY)
         };
@@ -834,6 +855,22 @@ fn assert_coverage() {
                     entry["item"].as_str().unwrap().to_owned(),
                 ));
             }
+        }
+    }
+    let template_examples: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/catalog-flow-template-text-v1-pretag2/growth-text-only.json"
+    ))
+    .unwrap();
+    for facts in template_examples["card_facts"]
+        .as_object()
+        .unwrap()
+        .values()
+    {
+        for entry in facts["update"]["growth"].as_array().unwrap() {
+            items.insert((
+                entry["kind"].as_str().unwrap().to_owned(),
+                entry["item"].as_str().unwrap().to_owned(),
+            ));
         }
     }
     for (kind, item) in [
