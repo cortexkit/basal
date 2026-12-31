@@ -464,7 +464,7 @@ impl Codemode {
         if self.restart_expected.load(Ordering::Acquire) {
             self.supervisor.interrupt(id)
         } else {
-            self.supervisor.cancel(id).map(|_| ())
+            self.supervisor.cut(id)
         }
         .map_err(storage)
     }
