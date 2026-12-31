@@ -518,10 +518,10 @@ pub(super) fn summary(
                 if let Some(reason) = flow["over_reason"].as_str() {
                     line.push_str(&format!(". {reason}"));
                 }
-                if matches!(
+                if (flow["disabled"]["code"] == "restored" || matches!(
                     flow["disabled"]["causes"][0]["code"].as_str(),
                     Some("returned_without_data" | "agent_moved" | "agent_archived")
-                )
+                ))
                     && let Some(reason) = flow["disabled"]["reason"].as_str()
                 {
                     line.push_str(&format!(". {reason}"));

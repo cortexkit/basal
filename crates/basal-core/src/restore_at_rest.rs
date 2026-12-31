@@ -78,7 +78,8 @@ pub use programs::release::{PendingTask, confirm_pending_task, pending_tasks};
 pub(crate) use serving::validate_serving;
 pub use stopped::{Reminder, ReminderOutcome};
 
-pub(crate) const RESTORE_HOLD: &str = stopped::RESTORE_HOLD;
+/// Stored actor for automations held off when a backup is restored.
+pub const RESTORE_HOLD: &str = stopped::RESTORE_HOLD;
 const MARKER_KEY: &str = "restore.at_rest";
 const MARKER_VERSION: u32 = 1;
 

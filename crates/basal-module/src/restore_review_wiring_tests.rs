@@ -282,6 +282,13 @@ async fn restore_review_wiring_status_page_watch_and_release() {
             let (overview, details) = read_rows(&mut harness, app).await;
             let shown = row(&overview);
             assert_eq!(shown, row(&opened));
+            let disabled = json!({
+                "by":"restore",
+                "reason":"This automation was brought back from a backup and stays off until it's resumed.",
+                "code":"restored",
+            });
+            assert_eq!(shown["disabled"], disabled);
+            assert_eq!(details["disabled"], disabled);
             assert_eq!(
                 shown["restore"],
                 json!({

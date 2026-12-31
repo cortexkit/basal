@@ -3572,6 +3572,9 @@ impl Module {
                                 "reason": disabled_reason(&by, stored.as_deref(), moved.get(&flow_id).cloned(), replacement),
                                 "at": r.get::<_, Option<i64>>(5)?,
                             });
+                            if by == basal_core::restore_at_rest::RESTORE_HOLD {
+                                disabled["code"] = json!("restored");
+                            }
                             if matches!(replacement, basal_core::flow_actions::ReplacementPause::ReturnedWithoutData) {
                                 flow_causes::row(&mut disabled, Fact::ReturnedWithoutData);
                             }
@@ -3791,11 +3794,18 @@ impl Module {
                 // agent, or auto for the runtime's own saturation
                 // disable), and why: core can tell a flow stopped by its
                 // author from one stopped for it.
-                "disabled": f.disabled_by.as_deref().map(|by| json!({
-                    "by": disabled_kind(by),
-                    "actor": by,
-                    "reason": f.disabled_reason,
-                })),
+                "disabled": f.disabled_by.as_deref().map(|by| {
+                    let mut disabled = json!({
+                        "by": disabled_kind(by),
+                        "actor": by,
+                        "reason": f.disabled_reason,
+                    });
+                    if by == basal_core::restore_at_rest::RESTORE_HOLD {
+                        disabled["reason"] = json!(disabled_reason(by, f.disabled_reason.as_deref(), None, basal_core::flow_actions::ReplacementPause::Unrelated));
+                        disabled["code"] = json!("restored");
+                    }
+                    disabled
+                }),
             }));
         }
         let pool = self.pool.stats();
@@ -4264,10 +4274,12 @@ fn rfc3339(ms: i64) -> Result<String, OpError> {
 /// The kind of actor a recorded `disabled_by` names: `operator`, `auto`
 /// for the runtime's own disable, `core` when core no longer stands behind
 /// the flow's approved version (`basal_core::install::revoke`), `persona` for
-/// the persona switch, `move` for a flow that a move of its agent stopped, or
-/// `owner` for the agent that disabled its own flow.
+/// the persona switch, `move` for a flow that a move of its agent stopped,
+/// `restore` for a backup hold, or `owner` for the agent that stopped its flow.
 fn disabled_kind(by: &str) -> &str {
-    if by.starts_with(basal_core::install::OPERATOR_ACTOR_PREFIX) {
+    if by == basal_core::restore_at_rest::RESTORE_HOLD {
+        "restore"
+    } else if by.starts_with(basal_core::install::OPERATOR_ACTOR_PREFIX) {
         "operator"
     } else if by == basal_core::install::RUNTIME_ACTOR {
         "auto"
@@ -4297,6 +4309,9 @@ fn disabled_reason(
         }
         Ordinary => Some("paused".into()),
         ReturnedWithoutData => Some("This Fonso was on another computer and came back without the newer data. This automation may already have run there. Resume it if it should run here.".into()),
+        Unrelated if by == basal_core::restore_at_rest::RESTORE_HOLD => Some(
+            "This automation was brought back from a backup and stays off until it's resumed.".into(),
+        ),
         Unrelated => moved
             .filter(|_| by == basal_core::agent_move::MOVE_ACTOR)
             .or_else(|| stored.map(str::to_owned)),
@@ -4313,6 +4328,57 @@ struct InstalledVersion {
 
 #[cfg(test)]
 mod catalog_status_tests;
+
+#[cfg(test)]
+mod restore_pause_display_tests {
+    use super::{disabled_kind, disabled_reason};
+    use basal_core::flow_actions::ReplacementPause;
+
+    #[test]
+    fn restore_pause_display_distinguishes_actor_and_preserves_replacement_priority() {
+        let hold = basal_core::restore_at_rest::RESTORE_HOLD;
+        assert_eq!(disabled_kind(hold), "restore");
+        assert_eq!(disabled_kind("operator:local"), "operator");
+        assert_eq!(disabled_kind("operator:restore-other"), "operator");
+        assert_eq!(disabled_kind(basal_core::agent_move::MOVE_ACTOR), "move");
+        assert_eq!(
+            disabled_reason(hold, Some("restored"), None, ReplacementPause::Unrelated).as_deref(),
+            Some(
+                "This automation was brought back from a backup and stays off until it's resumed."
+            )
+        );
+        assert_eq!(
+            disabled_reason(
+                "operator:local",
+                Some("restored"),
+                None,
+                ReplacementPause::Unrelated
+            )
+            .as_deref(),
+            Some("restored")
+        );
+        assert_eq!(
+            disabled_reason(
+                hold,
+                Some("restored"),
+                None,
+                ReplacementPause::ComputerReplaced
+            )
+            .as_deref(),
+            Some("This automation paused because this computer was replaced.")
+        );
+        assert!(
+            disabled_reason(
+                hold,
+                Some("restored"),
+                None,
+                ReplacementPause::ReturnedWithoutData
+            )
+            .unwrap()
+            .contains("came back without the newer data")
+        );
+    }
+}
 
 #[cfg(test)]
 mod instance_read_projection_tests {

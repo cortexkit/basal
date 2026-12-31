@@ -645,6 +645,7 @@ pub(super) mod tests {
                 for (suffix, pause, removed) in [
                     ("enabled", None, false),
                     ("person", Some("agent-a"), false),
+                    ("operator", Some("operator:local"), false),
                     ("basal", Some("basal"), false),
                     ("restore-label", Some("operator:restore"), false),
                     ("removed", None, true),
@@ -682,8 +683,8 @@ pub(super) mod tests {
         }).unwrap();
         held.sort_unstable();
         let before = store.read(snapshot).unwrap();
-        assert_eq!(before["flows"].len(), 25);
-        assert_eq!(before["schedule_fires"].len(), 26);
+        assert_eq!(before["flows"].len(), 30);
+        assert_eq!(before["schedule_fires"].len(), 31);
         let injected = store.write::<()>(|tx| {
             stop_flows(tx, RESTORED_AT)?;
             assert_eq!(
@@ -702,7 +703,7 @@ pub(super) mod tests {
             StoppedWork {
                 held_flow_ids: held.clone(),
                 schedules_stopped: 10,
-                fires_cleared: 26,
+                fires_cleared: 31,
                 event_receipts_retired: 1,
             }
         );

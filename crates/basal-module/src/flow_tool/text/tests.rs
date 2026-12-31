@@ -372,6 +372,19 @@ fn lists_why_an_automation_returned_without_data_is_paused() {
 }
 
 #[test]
+fn lists_why_a_backup_restore_paused_an_automation() {
+    let reason = "This automation was brought back from a backup and stays off until it's resumed.";
+    let result = json!({"flows":[{
+        "flow_id":"restored","state":"disabled","approved_version":1,
+        "disabled":{"by":"restore","reason":reason,"code":"restored"}
+    }]});
+    assert_eq!(
+        summary("list", &result),
+        format!("restored: disabled; approved version 1; last run none. {reason}")
+    );
+}
+
+#[test]
 fn list_says_why_a_flow_that_came_with_a_move_waits() {
     let why = "It came along when its Fonso moved here and doesn't run yet, because the person declined its approval card. If they want it after all, its Fonso has to install a new version of it.";
     let text = FlowListText {

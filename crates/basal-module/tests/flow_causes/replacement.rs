@@ -21,6 +21,41 @@ fn flow_row<'a>(answer: &'a Value, flow: &str) -> &'a Value {
 }
 
 #[test]
+fn flow_causes_backup_restore_and_person_stops_are_distinct() {
+    let f = setup("phone-causes-restore");
+    for flow in ["backup", "person"] {
+        seed(&f, flow, None, OWNER);
+    }
+    f.module.rt.store().write(|tx| {
+        tx.execute("UPDATE flows SET state='disabled',disabled_by='operator:restore',disabled_reason='restored',disabled_at=?1 WHERE flow_id='backup'", [T0])?;
+        tx.execute("UPDATE flows SET state='disabled',disabled_by='operator:local',disabled_reason='Leave paused for now',disabled_at=?1 WHERE flow_id='person'", [T0])?;
+        Ok(())
+    }).unwrap();
+    let reason = "This automation was brought back from a backup and stays off until it's resumed.";
+    let overview = op(&f, "flow.overview", json!({}));
+    for (flow, by, why, code) in [
+        ("backup", "restore", reason, Some("restored")),
+        ("person", "operator", "Leave paused for now", None),
+    ] {
+        let disabled = &flow_row(&overview, flow)["disabled"];
+        assert_eq!(disabled["by"], by);
+        assert_eq!(disabled["reason"], why);
+        assert_eq!(disabled.get("code").and_then(Value::as_str), code);
+        assert_eq!(
+            op(&f, "flow.details", json!({"flow_id":flow}))["disabled"],
+            *disabled
+        );
+        for method in ["flow.list", "flow.health"] {
+            let reply = op(&f, method, json!({}));
+            let listed = &flow_row(&reply, flow)["disabled"];
+            assert_eq!(listed["by"], by);
+            assert_eq!(listed["reason"], why);
+            assert_eq!(listed.get("code").and_then(Value::as_str), code);
+        }
+    }
+}
+
+#[test]
 fn flow_causes_phone_replacement_vectors() {
     let f = setup("phone-causes-replacement");
     let store = f.module.rt.store();

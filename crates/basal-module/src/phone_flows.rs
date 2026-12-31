@@ -1157,6 +1157,9 @@ fn entries(
             if let (Some(moved), true) = (moved, move_stop) {
                 disabled["code"] = json!(moved.code);
             }
+            if by == basal_core::restore_at_rest::RESTORE_HOLD {
+                disabled["code"] = json!("restored");
+            }
             if !removed {
                 flow_causes::disabled(&mut disabled, &by, disabled_reason.as_deref(), moved, replacement);
             }

@@ -2,8 +2,9 @@
   "allowed_actions": [],
   "audience": null,
   "disabled": {
-    "by": "operator",
-    "reason": "restored"
+    "by": "restore",
+    "code": "restored",
+    "reason": "This automation was brought back from a backup and stays off until it's resumed."
   },
   "flow_id": "restore-review-sample",
   "installs": [
