@@ -504,15 +504,18 @@ impl Module {
         } else {
             text::InstallText::default()
         };
-        let mut summary = text::summary(
-            action,
-            &result,
-            &list_text,
-            instance.persona_managed,
-            &install,
-            now,
-            &zone,
-        );
+        let mut summary = if action == "list" {
+            text::list(&result, &list_text, now, &zone)
+        } else {
+            text::summary(
+                action,
+                &result,
+                instance.persona_managed,
+                &install,
+                now,
+                &zone,
+            )
+        };
         if instance.extended_for_catch_up {
             summary.push_str(" The end allows time to catch up if the computer is off.");
         }
@@ -596,6 +599,7 @@ mod tests {
         scope::{ScopeAttributes, ScopeStamp},
     };
 
+    mod listing;
     mod ongoing;
 
     // The description is where a Fonso learns a reminder's params before its
@@ -859,15 +863,7 @@ mod tests {
                 let result = json!({"flow_id":id,"version":1,"state":"approved","new":new});
                 let install = module.install_text(&result, 0, &zone).unwrap();
                 let words = if new { "is on" } else { "unchanged" };
-                let response = text::summary(
-                    "install",
-                    &result,
-                    &FlowListText::default(),
-                    false,
-                    &install,
-                    0,
-                    &zone,
-                );
+                let response = text::summary("install", &result, false, &install, 0, &zone);
                 assert_eq!(response, format!("{id} v1 {words}.{next}"));
             }
         }

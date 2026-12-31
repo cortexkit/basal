@@ -213,32 +213,30 @@ fn repeated_reminders_with_different_notes_run_and_list_side_by_side() {
             .unwrap(),
         ),
     };
-    let reply = f
-        .module
-        .handle_tool(
-            &context,
-            ToolCallRequest::new("flow", json!({"action":"list"})),
-            Duration::ZERO,
+    let list = |arguments: Value| {
+        let request = ToolCallRequest::new("flow", arguments);
+        let reply = f
+            .module
+            .handle_tool(&context, request, Duration::ZERO)
+            .unwrap();
+        reply["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        list(json!({"action":"list","flow_ids":["remind-every"]})),
+        format!(
+            "Repeated reminder (remind-every): Wake a Fonso again and again at the times it asked for, with its own note. \
+             Params: {SETTINGS}. expires_in: omit it for no end, or give a duration."
         )
-        .unwrap();
-    let listing = reply["content"][0]["text"].as_str().unwrap();
-    let template_row = format!(
-        "- remind-every: {SETTINGS}; Until stopped: omit expires_in for no end, or give a duration"
     );
-    assert!(
-        listing.lines().any(|line| line == template_row),
-        "{listing}"
-    );
+    let listing = list(json!({"action":"list","flow_ids":[first["flow_id"], second["flow_id"]]}));
     for (copy, note) in [
         (&first, "Check the rollout"),
         (&second, "Review the metrics"),
     ] {
         let id = copy["flow_id"].as_str().unwrap();
-        let named = format!("; Remind Release again and again: {note} with params ");
+        let named = format!("Remind Release again and again: {note} ({id}): on, next run ");
         assert!(
-            listing
-                .lines()
-                .any(|line| line.starts_with(id) && line.contains(&named)),
+            listing.lines().any(|line| line.starts_with(&named)),
             "{listing}"
         );
     }

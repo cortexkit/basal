@@ -199,12 +199,12 @@ Without a backup, Automations starts empty. Tell your Fonsos to set up again wha
 | `dry_run` | Tries an automation over a time window, such as `6h`, or with a sample event. Nothing is changed. |
 | `disable` | Pauses one of the Fonso's automations. |
 | `enable` | Resumes one that the Fonso paused itself. |
-| `list` | Lists the Fonso's automations, and the ready-made ones with their settings. |
+| `list` | Lists the Fonso's automations and the ready-made ones, in short. With ids in `flow_ids`, it tells everything about those. |
 | `instantiate` | Starts or extends a ready-made one. |
 | `end` | Ends one that the Fonso started. |
 | `events` | Lists the events of this computer's modules that an automation can wait for, with their filters and, where declared, the form of their content. |
 
-**Ready-made automations.** Their names begin with `cortexkit--flow-`: `remind-at`, `remind-every`, `watch-file`, `watch-git`, `watch-github`, `github-repo-events`, `review-findings` and `github-ci-watch`. A one-time reminder is started like this:
+**Ready-made automations.** Their names begin with `cortexkit--flow-`, which a Fonso may leave out: `remind-at`, `remind-every`, `watch-file`, `watch-git`, `watch-github`, `github-repo-events`, `review-findings` and `github-ci-watch`. A one-time reminder is started like this:
 
 ```json
 {

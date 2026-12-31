@@ -230,12 +230,16 @@ fn ongoing_tool_records_success_and_refusal_without_reexecuting_either() {
     assert!(!created.to_string().contains(&i64::MAX.to_string()));
     assert_eq!(call(&accepted).unwrap(), created);
 
-    let listed = call(&ToolCallRequest::new("flow", json!({"action":"list"}))).unwrap();
+    let described = call(&ToolCallRequest::new(
+        "flow",
+        json!({"action":"list","flow_ids":["watch"]}),
+    ))
+    .unwrap();
     assert!(
-        listed["content"][0]["text"]
+        described["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("Until stopped: omit expires_in")
+            .ends_with("expires_in: omit it for no end, or give a duration.")
     );
     let before = module.rt.pending_template_events(20).unwrap();
     assert_eq!(before.len(), 1);

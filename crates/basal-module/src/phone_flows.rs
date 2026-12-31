@@ -827,7 +827,10 @@ fn kind_words(id: &str, manifest: &Value) -> Value {
     if let Some(title) = manifest["title"].as_str() {
         kind["title"] = json!(title);
     }
-    if let Some(summary) = manifest["purpose"].as_str().and_then(purpose_summary) {
+    if let Some(summary) = manifest["purpose"]
+        .as_str()
+        .and_then(|purpose| purpose_summary(purpose, SUMMARY_CHARS))
+    {
         kind["summary"] = json!(summary);
     }
     kind
@@ -870,59 +873,44 @@ fn parameter_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Value>, 
     d.deserialize_map(Parameters)
 }
 
-/// The newest usable version of each template: its name, version, manifest
-/// text and number of live copies.
-fn available_templates(
+/// The templates that an agent named in `ids`, by full or short id, in the
+/// words of the `flow` tool: what each does, and what a call may give.
+pub(super) fn described_templates(
     c: &rusqlite::Connection,
-    now: i64,
-) -> basal_core::Result<Vec<(String, u32, String, i64)>> {
-    let mut statement = c.prepare(
-        "WITH newest AS (
-            SELECT a.package, MAX(a.version) AS version FROM package_approvals a
-            JOIN package_versions v USING(package,version)
-            WHERE a.state='approved' AND a.code_hash=v.code_hash
-              AND NOT EXISTS(SELECT 1 FROM package_owners o WHERE o.package=a.package AND o.superseded_by IS NOT NULL)
-            GROUP BY a.package
-         ), available AS (
-            SELECT package,version,manifest FROM newest JOIN package_versions USING(package,version)
-            UNION ALL
-            SELECT package,version,manifest FROM catalog_installs
-            WHERE installed=1 AND revoked_at IS NULL AND json_type(manifest,'$.params')='object'
-         ), live AS (
-            SELECT f.package, COUNT(*) AS copies FROM flows f
-            LEFT JOIN template_instances t USING(flow_id)
-            WHERE f.package IS NOT NULL AND f.removed=0 AND (t.expires_at IS NULL OR t.expires_at>?1)
-            GROUP BY f.package
-         )
-         SELECT package,version,manifest,COALESCE(live.copies,0) FROM available
-         LEFT JOIN live USING(package) ORDER BY package",
-    )?;
-    let rows = statement.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// One line for each template an agent can start, with the settings it takes.
-pub(super) fn startable_templates(
-    c: &rusqlite::Connection,
+    ids: &[String],
     now: i64,
 ) -> basal_core::Result<Vec<String>> {
+    let wanted = ids
+        .iter()
+        .map(|id| basal_core::template_menu::start_id(c, id))
+        .collect::<basal_core::Result<std::collections::BTreeSet<_>>>()?;
     let mut lines = Vec::new();
-    for (name, _, text, _) in available_templates(c, now)? {
-        let manifest =
-            Manifest::parse_stored(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        if !basal_core::templates::agent_instantiable(&manifest) {
+    for template in basal_core::template_menu::available(c, now)? {
+        if !wanted.contains(&template.package) {
             continue;
         }
-        let settings = basal_core::templates::parameter_list(&manifest)
-            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        let limit = basal_core::templates::policy(&manifest)
-            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        let lifetime = if limit.max_lifetime == "until_stopped" {
-            "Until stopped: omit expires_in for no end, or give a duration".into()
-        } else {
-            format!("give expires_in up to {}", limit.max_lifetime)
+        let Some(manifest) = template.startable()? else {
+            continue;
         };
-        lines.push(format!("{name}: {settings}; {lifetime}"));
+        let corrupt = |e: ManifestError| CoreError::Corrupt(e.to_string());
+        let mut line = match &manifest.title {
+            Some(title) => format!("{title} ({})", template.package),
+            None => template.package,
+        };
+        if let Some(purpose) = purpose_summary(&manifest.purpose, PURPOSE_CHARS) {
+            line.push_str(&format!(": {}", purpose.trim_end_matches('.')));
+        }
+        let settings = basal_core::templates::parameter_list(&manifest).map_err(corrupt)?;
+        if !settings.is_empty() {
+            line.push_str(&format!(". Params: {settings}"));
+        }
+        let limit = basal_core::templates::policy(&manifest).map_err(corrupt)?;
+        line.push_str(&if limit.max_lifetime == "until_stopped" {
+            ". expires_in: omit it for no end, or give a duration.".to_owned()
+        } else {
+            format!(". expires_in: up to {}.", limit.max_lifetime)
+        });
+        lines.push(line);
     }
     Ok(lines)
 }
@@ -932,7 +920,13 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
         "SELECT persona_id,title FROM package_personas WHERE package=?1 AND version=?2 ORDER BY persona_id",
     )?;
     let mut templates = Vec::new();
-    for (name, version, text, copies) in available_templates(c, now)? {
+    for template in basal_core::template_menu::available(c, now)? {
+        let (name, version, text, copies) = (
+            template.package,
+            template.version,
+            template.manifest,
+            template.copies,
+        );
         let manifest =
             Manifest::parse_stored(&text).map_err(|e| CoreError::Corrupt(e.to_string()))?;
         let listing: TemplateListing =
@@ -960,7 +954,7 @@ fn templates(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<Value
         let mut entry = json!({"name":name,"version":version,"title":manifest.title,
             "purpose":manifest.purpose,"params":listing.params,"copies":copies,"made_by":made_by,
             "requires":{"modules":modules}});
-        if let Some(summary) = purpose_summary(&manifest.purpose) {
+        if let Some(summary) = purpose_summary(&manifest.purpose, SUMMARY_CHARS) {
             entry["summary"] = json!(summary);
         }
         if let Some(icon) = display_icon(&manifest) {
@@ -1409,7 +1403,7 @@ fn entries(
                 pending.as_deref(),
             )?);
             value["purpose"] = json!(m.purpose);
-            if let Some(summary) = purpose_summary(&m.purpose) {
+            if let Some(summary) = purpose_summary(&m.purpose, SUMMARY_CHARS) {
                 value["summary"] = json!(summary);
             }
             value["trigger"] = json!(render_trigger(&m.trigger));
@@ -1598,9 +1592,14 @@ fn runs(limit: u32, log_runs: &[basal_core::RunSummary]) -> basal_core::Result<V
 /// The longest failure line `flow.list` shows, in characters, ellipsis included.
 const FAILURE_LINE_CHARS: usize = 200;
 
+/// The longest first sentence of a purpose, in characters, in the apps.
 const SUMMARY_CHARS: usize = 80;
+/// The same where the `flow` tool describes one template.
+const PURPOSE_CHARS: usize = 160;
 
-fn purpose_summary(purpose: &str) -> Option<String> {
+/// The first sentence of a manifest's purpose on one line of at most
+/// `max_chars` characters.
+fn purpose_summary(purpose: &str, max_chars: usize) -> Option<String> {
     let plain = purpose.replace(
         |ch| matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}'),
         "",
@@ -1629,8 +1628,14 @@ fn purpose_summary(purpose: &str) -> Option<String> {
     if let Some(end) = end {
         line.truncate(end);
     }
-    if line.chars().count() > SUMMARY_CHARS {
-        let (end, _) = line.char_indices().nth(SUMMARY_CHARS - 1)?;
+    Some(cut_at_word(line, max_chars))
+}
+
+/// Shortens `line` to at most `max_chars` characters, ellipsis included.
+fn cut_at_word(mut line: String, max_chars: usize) -> String {
+    if line.chars().count() > max_chars
+        && let Some((end, _)) = line.char_indices().nth(max_chars - 1)
+    {
         // If even the first word won't fit, cut it at a character boundary.
         let word_end = if line.as_bytes()[end] == b' ' {
             end
@@ -1640,7 +1645,13 @@ fn purpose_summary(purpose: &str) -> Option<String> {
         line.truncate(word_end);
         line.push('…');
     }
-    Some(line)
+    line
+}
+
+/// `text` on one line of at most `max_chars` characters. `None` if it is blank.
+pub(super) fn short_words(text: &str, max_chars: usize) -> Option<String> {
+    let line = one_line(text, usize::MAX);
+    (!line.is_empty()).then(|| cut_at_word(line, max_chars))
 }
 
 /// A run's stored error detail as `flow.list` shows it: flattened to one plain
@@ -1829,19 +1840,24 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                purpose_summary(purpose).as_deref(),
+                purpose_summary(purpose, SUMMARY_CHARS).as_deref(),
                 Some(expected),
                 "{purpose}"
             );
         }
-        assert_eq!(purpose_summary("\n\x1b[31m\u{202e}"), None);
-        assert_eq!(purpose_summary(&"é".repeat(80)), Some("é".repeat(80)));
+        let summary = |purpose: &str| purpose_summary(purpose, SUMMARY_CHARS);
+        assert_eq!(summary("\n\x1b[31m\u{202e}"), None);
+        assert_eq!(summary(&"é".repeat(80)), Some("é".repeat(80)));
         assert_eq!(
-            purpose_summary(&"é".repeat(81)),
+            purpose_summary(&"é".repeat(81), PURPOSE_CHARS),
+            Some("é".repeat(81))
+        );
+        assert_eq!(
+            summary(&"é".repeat(81)),
             Some(format!("{}…", "é".repeat(79)))
         );
         assert_eq!(
-            purpose_summary(&format!("{} Next word", "é".repeat(79))),
+            summary(&format!("{} Next word", "é".repeat(79))),
             Some(format!("{}…", "é".repeat(79)))
         );
     }
