@@ -60,21 +60,30 @@ pub(crate) fn check_original(
     location: OriginalLocation<'_>,
     expected: &Original,
 ) -> io::Result<()> {
+    check_original_snapshot(lock, location, expected, false).map_err(binding_io)
+}
+
+pub(in crate::restore_command) fn check_original_snapshot(
+    lock: &RestoreLock,
+    location: OriginalLocation<'_>,
+    expected: &Original,
+    check_integrity: bool,
+) -> Result<(), ConsumeError> {
     match expected {
-        Original::Absent {} => check_absent(&location.folder(lock)),
+        Original::Absent {} => check_absent(&location.folder(lock))?,
         Original::Empty { directory } => {
-            require(empty_identity(lock, &location.folder(lock))?.index == directory.index)
+            require(empty_identity(lock, &location.folder(lock))?.index == directory.index)?;
         }
         Original::Database { store_id, main } => {
             let mut files = open_store(&location.folder(lock))?;
             // The volume that mounted this filesystem can have a different number
             // after a restart. Compare its disk location now, and the saved file number.
             require(main_identity(lock, &files)?.index == main.index)?;
-            let actual =
-                snapshot_store_id(lock, &mut files, location.undo(), false).map_err(binding_io)?;
-            require(&actual == store_id)
+            let actual = snapshot_store_id(lock, &mut files, location.undo(), check_integrity)?;
+            require(&actual == store_id)?;
         }
     }
+    Ok(())
 }
 
 pub(in crate::restore_command) fn check_consume_original<'record>(

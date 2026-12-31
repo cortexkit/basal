@@ -324,6 +324,7 @@ pub(crate) fn newest_approved(conn: &Connection, package: &str) -> crate::Result
 // The rule on a pending row records why it needs local approval, not approval
 // provenance. A card or persona approval replaces it with its own rule.
 pub(crate) const RESTORE_APPROVAL_PENDING: &str = "restore_pending";
+const RESTORE_CARD_RETRY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// A flow `f` whose serving registered version has no matching approval.
 pub(crate) const FLOW_VERSION_UNAPPROVED: &str = "EXISTS (
@@ -345,19 +346,30 @@ pub(crate) fn restoring_approval(
     )?)
 }
 
-/// Check before the agent registry read and again under the store's write lock.
 pub(crate) fn version_refusal(
     conn: &Connection,
     package: &str,
     version: u32,
     allow_held: bool,
 ) -> crate::Result<Option<&'static str>> {
+    version_refusal_at(conn, package, version, allow_held, None)
+}
+
+/// Treat a restored version's expired card as pending for ensure after the wait.
+fn version_refusal_at(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    allow_held: bool,
+    ensure_now: Option<i64>,
+) -> crate::Result<Option<&'static str>> {
     let row = conn
         .query_row(
-            "SELECT a.state, a.catalog_held, a.code_hash=v.code_hash, c.state, c.rejected_reason \
+            "SELECT a.state, a.catalog_held, a.code_hash=v.code_hash, c.state, c.rejected_reason, \
+                    a.approval_rule IS ?3, c.decided_at \
          FROM package_versions v JOIN package_approvals a USING(package,version) \
          LEFT JOIN package_cards c USING(package,version) WHERE v.package=?1 AND v.version=?2",
-            params![package, version],
+            params![package, version, RESTORE_APPROVAL_PENDING],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -365,26 +377,41 @@ pub(crate) fn version_refusal(
                     r.get::<_, bool>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
                 ))
             },
         )
         .optional()?;
     Ok(match row {
         None => Some("not_found"),
-        Some((state, held, exact, card, reason)) => {
+        Some((state, held, exact, card, reason, restoring, decided_at)) => {
             let declined = card.as_deref() == Some("declined")
                 || (card.as_deref() == Some("rejected") && reason.is_none());
             let eligible = exact && (allow_held || !held);
+            let retry = restoring
+                && ensure_now
+                    .zip(decided_at)
+                    .is_some_and(|(now, at)| now.saturating_sub(at) >= RESTORE_CARD_RETRY_MS);
+            let waiting_to_retry = card.as_deref() == Some("expired") && !retry;
             match state.as_str() {
                 "revoked" => Some("version_revoked"),
                 "approved" if eligible => None,
-                "pending" if exact && !declined && card.as_deref() != Some("expired") => {
-                    Some("version_pending")
-                }
+                "pending" if exact && !declined && !waiting_to_retry => Some("version_pending"),
                 _ => Some("version_not_approved"),
             }
         }
     })
+}
+
+pub(crate) fn ensure_can_file_restore_card(
+    conn: &Connection,
+    package: &str,
+    version: u32,
+    now: i64,
+) -> crate::Result<bool> {
+    Ok(restoring_approval(conn, package, version)?
+        && version_refusal_at(conn, package, version, true, Some(now))? == Some("version_pending"))
 }
 
 pub(crate) fn approval_events(
@@ -1088,7 +1115,16 @@ impl Runtime {
         #[cfg(test)] before_commit: impl FnOnce(),
     ) -> Result<Value, PackageError> {
         let persona = persona_intake.map(|intake| intake.persona);
-        let version_refusal = |conn: &Connection| version_refusal(conn, package, version, true);
+        // Check before the agent registry read and again under the writer.
+        let version_refusal = |conn: &Connection| {
+            version_refusal_at(
+                conn,
+                package,
+                version,
+                true,
+                Some(self.config().clock.now_ms()),
+            )
+        };
         let preflight = |conn: &Connection| -> Result<_, PackageError> {
             check_instance_owner(conn, package, caller)?;
             crate::restore_at_rest::home_wait::refuse_owner(conn, agent)?;

@@ -2,7 +2,8 @@ use std::io::Read;
 
 use super::super::error::{ConsumeError, is_full};
 use super::super::inventory::undo_bindings::{
-    OriginalLocation, bind_original, capture_outgoing, check_original, live_outgoing,
+    OriginalLocation, bind_original, capture_outgoing, check_original, check_original_snapshot,
+    live_outgoing,
 };
 use super::super::stage::open_regular;
 use super::super::undo_handoff::{
@@ -157,7 +158,7 @@ pub(super) async fn undo_private(
         return promote_handoff(locked, call, observer).map(PrivateUndoOutcome::Ready);
     }
     let progress = exchange.check_layout(receipt.origin)?;
-    if progress.return_original && !exchange.entries.undoing {
+    if progress.return_original {
         exchange.bind_saved_original()?;
     }
     exchange.recheck(call, read).await?;
@@ -331,14 +332,7 @@ impl UndoExchange<'_> {
             OriginalLocation::Saved(self.undo),
             self.intent.original,
         )
-        .map_err(|error| match error {
-            ConsumeError::Store(StoreFault::Damaged) => {
-                RestoreError::new(RestoreErrorKind::EarlierDataDamaged)
-            }
-            ConsumeError::Store(StoreFault::Full) => RestoreError::no_room(None),
-            ConsumeError::Io(kind) => layout_error(kind.into()),
-            ConsumeError::Store(_) => swap_unknown(),
-        })
+        .map_err(saved_original_error)
     }
 
     async fn finish_first_handoff(
@@ -461,7 +455,14 @@ impl UndoExchange<'_> {
         } else {
             OriginalLocation::Destination
         };
-        check_original(self.locked.restore_lock(), location, expected).map_err(layout_error)
+        let lock = self.locked.restore_lock();
+        if progress.take && progress.return_original {
+            // The first check may predate the interruption. Do not remove the
+            // present database until the saved one passes again.
+            check_original_snapshot(lock, location, expected, true).map_err(saved_original_error)
+        } else {
+            check_original(lock, location, expected).map_err(layout_error)
+        }
     }
 
     fn check_outgoing(&self, record: &HandoffRecord) -> Result<(), RestoreError> {
@@ -858,6 +859,17 @@ fn layout_error(error: io::Error) -> RestoreError {
     match error.kind() {
         ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::NotFound => swap_unknown(),
         _ => undo_disk(error),
+    }
+}
+
+fn saved_original_error(error: ConsumeError) -> RestoreError {
+    match error {
+        ConsumeError::Store(StoreFault::Damaged) => {
+            RestoreError::new(RestoreErrorKind::EarlierDataDamaged)
+        }
+        ConsumeError::Store(StoreFault::Full) => RestoreError::no_room(None),
+        ConsumeError::Io(kind) => layout_error(kind.into()),
+        ConsumeError::Store(_) => swap_unknown(),
     }
 }
 

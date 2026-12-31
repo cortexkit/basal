@@ -1405,6 +1405,7 @@ impl Module {
                     &registered.code_hash,
                     registered.new,
                     registered.validated_for_card,
+                    FilingOrigin::Basal,
                 );
                 let Some(mut status) = registered.persona else {
                     return filing;
@@ -1505,8 +1506,14 @@ impl Module {
                 {
                     // Report the ordinary pending refusal until approval is
                     // durable. If filing failed, the next request can retry.
-                    let _ =
-                        self.file_package_card_inner(&p.package, p.version, &hash, false, false);
+                    let _ = self.file_package_card_inner(
+                        &p.package,
+                        p.version,
+                        &hash,
+                        false,
+                        false,
+                        FilingOrigin::RestoredPackageEnsure,
+                    );
                 }
                 return ensured;
             }
@@ -1939,7 +1946,7 @@ impl Module {
         if self.automations_held() {
             return Err(OpError::restore_pending());
         }
-        self.file_package_card_inner(id, version, hash, new, false)
+        self.file_package_card_inner(id, version, hash, new, false, FilingOrigin::Basal)
     }
 
     fn file_package_card_inner(
@@ -1949,13 +1956,14 @@ impl Module {
         hash: &[u8; 32],
         new: bool,
         validated_for_card: bool,
+        origin: FilingOrigin<'_>,
     ) -> OpResult {
         let filer = &self.install_filer;
         let _filing = basal_proto::util::lock(&filer.serial);
         self.rt
             .check_package_not_superseded(id)
             .map_err(|e| self.package_error(e))?;
-        let filing = filer.prepare_package_filing(id, version, || {
+        let filing = filer.prepare_package_filing(id, version, origin, || {
             if !validated_for_card {
                 self.rt
                     .validate_package_for_card(id, version)
@@ -2010,11 +2018,12 @@ impl Module {
         }
 
         let outcome = (|| {
-            let filing = filer.prepare_package_filing(package, version, || {
-                self.rt
-                    .validate_package_for_card(package, version)
-                    .map_err(|e| self.package_error(e))
-            })?;
+            let filing =
+                filer.prepare_package_filing(package, version, FilingOrigin::Basal, || {
+                    self.rt
+                        .validate_package_for_card(package, version)
+                        .map_err(|e| self.package_error(e))
+                })?;
             // Preparing a card may have waited on a provider while the package
             // gained a newer approval or the visited version left pending.
             match pending()? {
@@ -2810,6 +2819,7 @@ impl InstallFiler {
         &self,
         id: &str,
         version: u32,
+        origin: FilingOrigin<'_>,
         validate_new: impl FnOnce() -> Result<(), OpError>,
     ) -> Result<Filing, OpError> {
         let kind = InstallKind::Package;
@@ -2829,14 +2839,7 @@ impl InstallFiler {
             let stored = self.card_versions(kind, id, version)?;
             card_render::add_dynamic_tools(&mut catalog, &stored.manifest, self.catalog.as_ref());
             if new {
-                filing = self.begin_filing(
-                    kind,
-                    id,
-                    version,
-                    &provider,
-                    &Value::Null,
-                    FilingOrigin::Basal,
-                )?;
+                filing = self.begin_filing(kind, id, version, &provider, &Value::Null, origin)?;
             }
             if let Filing::Send(attempt) = &filing
                 && attempt.request.is_none()

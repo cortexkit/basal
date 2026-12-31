@@ -472,6 +472,7 @@ pub enum FilingOrigin<'a> {
     Basal,
     LocalRequest { author: &'a str },
     RestoredResume(&'a crate::restore_at_rest::ValidatedRestoredResume<'a>),
+    RestoredPackageEnsure,
 }
 
 pub(crate) fn table(kind: InstallKind) -> (&'static str, &'static str) {
@@ -1182,6 +1183,14 @@ impl Runtime {
             }
             if !matches!(current, Filing::New) {
                 return Ok(Ok(current));
+            }
+            // An open card can expire between ensure's refusal and reservation.
+            // Apply the wait even if ensure originally saw a pending card.
+            if matches!(origin, FilingOrigin::RestoredPackageEnsure)
+                && (kind != InstallKind::Package
+                    || !crate::packages::ensure_can_file_restore_card(tx, id, version, now)?)
+            {
+                return Ok(Ok(Filing::Idle));
             }
             // A move waits for open cards, so none may open once it has begun.
             let regrant = if kind == InstallKind::Flow {

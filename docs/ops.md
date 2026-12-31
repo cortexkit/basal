@@ -2543,6 +2543,16 @@ free disk space before retrying. For `store_unavailable` (`database_newer`), upd
 Automations, then run Undo again. For `store_damaged` (`database_damaged`), the
 earlier database needs repair before Undo can finish.
 
+Before a retry puts the saved database back, Undo checks it again if the data
+from the restore has not been moved away yet. If the saved database is damaged,
+Undo leaves both copies where they are.
+
+If the parent of the data folder isn't writable and has no restore lock file,
+Automations checks for unfinished Undo records and can start with just the
+database's writer lease. It logs that restore is unavailable there. Restore
+refuses before moving any data. An existing lock file that can't be opened
+still prevents startup.
+
 **If Automations cannot open its database,** it stays registered with health `failing`. Management calls, watches, and tool calls (including withdrawals) refuse with `store_damaged` for database damage and `store_unavailable` otherwise. Do not retry `store_damaged` until the database has been replaced. `agent-data/v1` keeps its own `unavailable` refusal. The refusal message matches the health summary. Temporary failures retry without a restart; damage or a database from a newer release waits until the database or its WAL changes. Basal does not repair or discard damaged files. Run `ck doctor` for diagnosis, then stop Basal, keep the damaged files, and restore a known-good SQLite backup before starting it again.
 
 **Do not back up or restore `run-log/`.** Restoring that directory by any tool is
@@ -2583,12 +2593,21 @@ second write, which can also overwrite a change made in between. Before you star
 basal on a restored store, consider what each automation has done since the
 backup.
 
-With `ck restore`, notices dated at or before the restore event boundary do
-not start restored automations. If the clock goes back, release, the next
-start, or Resume lowers a boundary in the future to the current time. Copied
-receipts still rule out known repeats. Automations does not reject a notice
-just because its publisher's clock is ahead: an unseen notice published on
-the wrong clock before the restore can get through once.
+With `ck restore`, notices dated at or before the restore event boundary usually
+do not start restored automations. If the clock goes back, release, startup,
+Resume, or the next matching dated notice can lower an event boundary in the
+future to the current time. When a notice triggers the correction, one older
+event may get through; later notices must pass the new boundary. A notice cannot
+change the boundary for reminders or run times. Copied receipts still rule out
+known repeats. Automations does not reject a notice just because its publisher's
+clock is ahead: an unseen notice published on the wrong clock before the restore
+can get through once.
+
+When a module asks for a copy of a restored package version that still needs
+local approval, Automations files a new card if the previous card expired at
+least 24 hours ago. Repeated requests reuse the open card and get
+`version_pending` until approval. A declined version does not get another card
+from these requests. Approving the version does not resume a restored copy.
 
 ### Runs that lost their log
 

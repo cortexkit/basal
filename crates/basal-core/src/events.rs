@@ -369,12 +369,19 @@ pub(crate) fn after_first_approval(
     notice: &Notice,
     first_approved: Option<i64>,
     now: i64,
+    live: bool,
 ) -> Result<bool> {
     let undated = notice.published_at_ms == 0;
-    // The local-clock exception applies only to first approval. It cannot
-    // make an undated notice or one at or below the restore floor eligible.
-    let after_restore = restore::floor(tx, &restore::key(flow))?
-        .is_none_or(|floor| !undated && notice.published_at_ms > floor);
+    let after_restore = match restore::floor(tx, &restore::key(flow))? {
+        Some(floor) if live && !undated && floor > now => {
+            // This notice exposed the bad clock. Later notices must pass the
+            // new floor; the usual receipt check still deduplicates this one.
+            crate::restore_at_rest::event_floor::correct_live(tx, flow, floor, now)?;
+            true
+        }
+        Some(floor) => !undated && notice.published_at_ms > floor,
+        None => true,
+    };
     // An approval time from before the clock was put back says nothing about
     // this event. One without a publishing time stays refused, as for any other
     // flow.

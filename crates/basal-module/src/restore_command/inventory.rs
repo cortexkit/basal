@@ -184,16 +184,7 @@ pub(super) fn lock_here(path: &Path) -> Result<RestoreLock, RestoreError> {
     }
     let data = path.parent().ok_or_else(unreadable)?;
     // An absent data folder can still be locked, but a missing parent cannot.
-    let lock = RestoreLock::acquire(data).map_err(|error| {
-        if is_full(error.kind()) {
-            return RestoreError::no_room(None);
-        }
-        RestoreError::new(match error.kind() {
-            ErrorKind::WouldBlock => RestoreErrorKind::InUse,
-            ErrorKind::NotFound => RestoreErrorKind::HereUnreadable,
-            _ => RestoreErrorKind::LockUnavailable,
-        })
-    })?;
+    let lock = RestoreError::acquire_lock(data, RestoreErrorKind::HereUnreadable)?;
     super::require_no_undo_handoff(&lock)?;
     Ok(lock)
 }
