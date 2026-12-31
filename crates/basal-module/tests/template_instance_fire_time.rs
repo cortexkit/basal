@@ -130,7 +130,7 @@ fn remind(f: &Fixture) -> Value {
         f,
         include_str!("../../../templates/remind-at/flow.js"),
         include_str!("../../../templates/remind-at/manifest.json"),
-        8,
+        9,
     )
 }
 
@@ -153,14 +153,14 @@ fn remind_v6(f: &Fixture) -> Value {
 fn fire_is_due_remind_at_reply_live_and_lifecycle_events() {
     let f = setup("fire-is-due-reminder");
     let first = remind(&f);
-    assert_eq!(first["version"], 8);
+    assert_eq!(first["version"], 9);
     assert_eq!(first["fire_is_due"], true);
     assert_eq!(live(&f)["fire_is_due"], true);
     assert_eq!(
         body(&f, id(&first), 1, "flow_instance_created")["fire_is_due"],
         true
     );
-    let renewed = create(&f, "remind-at", 8, first["params"].clone(), "30d");
+    let renewed = create(&f, "remind-at", 9, first["params"].clone(), "30d");
     assert_eq!(renewed["fire_is_due"], true);
     assert_eq!(
         body(&f, id(&first), 2, "flow_instance_extended")["fire_is_due"],
@@ -197,7 +197,7 @@ fn fire_is_due_watch_file_and_older_template_default_false() {
     let file_watch = create(
         &f,
         "watch-file",
-        7,
+        8,
         json!({
             "note":"Watch for the release", "path":f.dir.join("release.txt"),
             "condition":"exists", "text":"", "every":"5m"
@@ -674,7 +674,7 @@ fn next_fire_at_one_shot_consumed_or_revoked_is_null() {
                 .rt
                 .store()
                 .write(|tx| {
-                    basal_core::install::revoke(tx, id(&first), 8, "revoked", T0)?;
+                    basal_core::install::revoke(tx, id(&first), 9, "revoked", T0)?;
                     Ok(())
                 })
                 .unwrap();
@@ -682,12 +682,12 @@ fn next_fire_at_one_shot_consumed_or_revoked_is_null() {
             assert_eq!(live(&f)["next_fire_at_ms"], Value::Null);
             let renewal = f.module.handle(
                 &agent(OWNER), "flow.instantiate",
-                json!({"template":"remind-at","version":8,"params":first["params"],"expires_in":"2d"}),
+                json!({"template":"remind-at","version":9,"params":first["params"],"expires_in":"2d"}),
             );
             assert_eq!(renewal.unwrap_err().code, "version_revoked");
             assert_eq!(
                 live(&f),
-                json!({"flow_id":id(&first),"template":"remind-at","version":8,"agent_id":OWNER,
+                json!({"flow_id":id(&first),"template":"remind-at","version":9,"agent_id":OWNER,
                     "expires_at":first["expires_at"],"params":first["params"],"seq":T0,
                     "next_fire_at_ms":null,"fire_is_due":true})
             );

@@ -1103,11 +1103,15 @@ async fn flow_list_hides_ended_remind_at_instances() {
             .unwrap()
             .to_zoned(zone);
         assert!(
-            text.contains(&format!(" at {}.", next.strftime("%H:%M"))),
+            text.contains(&format!(" at {} (", next.strftime("%H:%M"))),
             "{text}"
         );
         assert!(text.contains(" Next run: "), "{text}");
-        assert_eq!(text.contains("time to catch up"), adjusted, "{text}");
+        assert_eq!(
+            text.contains("ends later than you asked"),
+            adjusted,
+            "{text}"
+        );
     }
     let ended_id = ended["structuredContent"]["flow_id"].as_str().unwrap();
     let pending_id = pending["structuredContent"]["flow_id"].as_str().unwrap();
@@ -1134,7 +1138,8 @@ async fn flow_list_hides_ended_remind_at_instances() {
     }
     let filtered = call(&route, json!({"action":"list","flow_ids":[pending_id]})).await;
     let filtered = filtered["content"][0]["text"].as_str().unwrap();
-    assert_eq!(filtered.lines().count(), 1, "{filtered}");
+    assert!(filtered.contains("\nTimes are in "), "{filtered}");
+    assert_eq!(filtered.lines().count(), 2, "{filtered}");
     assert!(
         filtered.contains(&format!("({pending_id}): on, next run ")),
         "{filtered}"
@@ -1145,7 +1150,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
     let list = call(&route, json!({"action":"list"})).await;
     let text = flows(&list);
     assert!(
-        text.starts_with(&format!("Yours:\n- {pending_id}: ")),
+        text.starts_with("Yours (times in ") && text.contains(&format!("):\n- {pending_id}: ")),
         "{text}"
     );
     assert!(text.ends_with("\nRunning well: head-flow."), "{text}");

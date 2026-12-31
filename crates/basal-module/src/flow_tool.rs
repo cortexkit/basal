@@ -548,7 +548,7 @@ impl Module {
             )
         };
         if instance.extended_for_catch_up {
-            summary.push_str(" The end allows time to catch up if the computer is off.");
+            summary.push_str(" It ends later than you asked, so that a run missed while the computer was off can still happen.");
         }
         if instance.setup_kept {
             summary.push_str(" Setup won't run again.");
@@ -587,7 +587,7 @@ impl Module {
                     let schedule = table::load(conn, id)?;
                     let due = schedule.as_ref().and_then(|row| row.next_due);
                     if let Some(at) = due.and_then(|at| text::local_time(at.as_millisecond(), now, zone)) {
-                        text.next = format!(" Next run: {at}.");
+                        text.next = format!(" Next run: {at} ({}).", text::zone_name(zone));
                     }
                     let manifest = basal_core::Manifest::parse_stored(&approved.manifest)
                         .map_err(|error| basal_core::CoreError::Corrupt(error.to_string()))?;
@@ -863,12 +863,12 @@ mod tests {
             (
                 "interval",
                 json!({"schedule":{"interval":"1h"}}),
-                " Next run: today at 20:00.",
+                " Next run: today at 20:00 (America/New_York).",
             ),
             (
                 "cron",
                 json!({"schedule":{"cron":"0 2 * * *","tz":"UTC"}}),
-                " Next run: today at 21:00.",
+                " Next run: today at 21:00 (America/New_York).",
             ),
             (
                 "event",

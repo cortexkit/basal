@@ -912,7 +912,7 @@ pub(super) fn described_templates(
             Some(title) => format!("{title} ({})", template.package),
             None => template.package,
         };
-        if let Some(purpose) = purpose_summary(&manifest.purpose, PURPOSE_CHARS) {
+        if let Some(purpose) = short_words(&manifest.purpose, PURPOSE_CHARS) {
             line.push_str(&format!(": {}", purpose.trim_end_matches('.')));
         }
         let settings = basal_core::templates::parameter_list(&manifest).map_err(corrupt)?;
@@ -1746,8 +1746,8 @@ const FAILURE_LINE_CHARS: usize = 200;
 
 /// The longest first sentence of a purpose, in characters, in the apps.
 const SUMMARY_CHARS: usize = 80;
-/// The same where the `flow` tool describes one template.
-const PURPOSE_CHARS: usize = 160;
+/// The longest whole purpose where the `flow` tool describes one template.
+const PURPOSE_CHARS: usize = 400;
 
 /// The first sentence of a manifest's purpose on one line of at most
 /// `max_chars` characters.

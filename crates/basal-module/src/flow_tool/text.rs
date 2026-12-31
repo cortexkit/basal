@@ -290,6 +290,11 @@ pub(super) struct InstallText {
     pub reason: Option<String>,
 }
 
+/// The zone of [`local_time`], for an agent that reckons in UTC.
+pub(super) fn zone_name(zone: &jiff::tz::TimeZone) -> &str {
+    zone.iana_name().unwrap_or("this computer's time zone")
+}
+
 pub(super) fn local_time(ms: i64, now: i64, zone: &jiff::tz::TimeZone) -> Option<String> {
     let at = jiff::Timestamp::from_millisecond(ms)
         .ok()?
@@ -399,11 +404,15 @@ pub(super) fn summary(
             } else {
                 format!("{id} is on.")
             };
+            // One mention of the zone is enough for both times.
+            let mut end_zone = String::new();
             if !paused && let Some(next) = next {
-                line.push_str(&format!(" Next run: {next}."));
+                line.push_str(&format!(" Next run: {next} ({}).", zone_name(zone)));
+            } else {
+                end_zone = format!(" ({})", zone_name(zone));
             }
             if let Some(expires) = expires {
-                line.push_str(&format!(" Ends {expires}."));
+                line.push_str(&format!(" Ends {expires}{end_zone}."));
             } else if !persona_managed && !paused {
                 line.push_str(" Runs until stopped.");
             }

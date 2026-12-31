@@ -238,7 +238,7 @@ The text uses plain language, not embedded JSON. Install replies identify the fl
 An agent pays for every word of the reply, so the text says only what it can act on:
 
 ```
-Yours:
+Yours (times in Europe/Madrid):
 - cortexkit--flow-remind-at_8df6a1b2c3d4e5f6: today at 21:30, "Order filters for the coffee machine…"
 - shipment-digest: failed today at 12:10: TypeError: no items
 - watch-orders: off: too many runs

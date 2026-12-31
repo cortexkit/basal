@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "review-findings",
-  "version": 6,
+  "version": 7,
   "title": "Pull request review feedback",
-  "purpose": "Wake a Fonso for actionable pull request review feedback in one repository.",
+  "purpose": "Wakes a Fonso when a pull request in a repository gets review feedback. A bot's review counts only if it comments on the code or asks for changes. Start it for a repository that the Fonso looks after.",
   "explanation": "Wakes a Fonso when review feedback arrives on pull requests in one GitHub repository. It sends each inline review comment, with the pull request, file, line and comment text, and each review a person submits. A bot's review wakes the Fonso only when it requests changes. Feedback from the repository's own bot is skipped; to tell which bot that is, the watch reads the repository's GitHub app bindings from Service Connections. It reads only Service Connections events and those bindings, and writes nothing to GitHub or to any board.",
-  "changes": "New copies can run until stopped. An end date is optional. Copies already running keep their end dates.",
+  "changes": "A clearer description. How it runs doesn't change.",
   "display": {
     "icon": "message-square-warning",
     "name": ["Review feedback on {repo} PRs"]

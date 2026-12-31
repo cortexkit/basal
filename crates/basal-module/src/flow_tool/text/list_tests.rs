@@ -91,7 +91,7 @@ fn only_what_the_agent_should_notice_has_a_line_of_its_own() {
     ]);
     assert_eq!(
         text(flows, &list_text),
-        "Yours:\n\
+        "Yours (times in UTC):\n\
          - once_1: today at 21:00, \"Order filters\"\n\
          - asks: a run needs the person's decision\n\
          - held: on hold: catalog status stale\n\
@@ -265,6 +265,7 @@ fn the_details_of_a_flow_leave_nothing_out() {
              digest: on, starts on events. Version 2. Last run failed today at 11:00 (run-9): script: TypeError: no items.\n\
              mine: off (you stopped it). Version 2. Last run succeeded today at 10:00 (run-2).\n\
              gone: ended (expired). Version 2. No run yet.\n\
+             Times are in UTC.\n\
              Watch (watch): Watch it."
         )
     );

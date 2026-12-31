@@ -435,7 +435,7 @@ impl Test {
             .handle(
                 &Caller::Core,
                 "flow.instance.ensure",
-                json!({"package": PACKAGE, "version": 5, "agent_id": ALFONSO_A, "generation": 1}),
+                json!({"package": PACKAGE, "version": 6, "agent_id": ALFONSO_A, "generation": 1}),
             )
             .unwrap()["flow_id"]
             .as_str()
@@ -992,8 +992,8 @@ fn memory_keeper_list_package_registration_requires_the_agent_header() {
     t.declare_event(&["event_key", "project_id", "agent"]);
     let registration = t.register().unwrap();
     assert_eq!(registration["package"], PACKAGE);
-    assert_eq!(registration["version"], 5);
-    let stored = t.f.module.rt.get_package(PACKAGE, 5).unwrap();
+    assert_eq!(registration["version"], 6);
+    let stored = t.f.module.rt.get_package(PACKAGE, 6).unwrap();
     assert_eq!(stored["manifest"], MANIFEST);
     assert_eq!(stored["script"], SCRIPT);
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();

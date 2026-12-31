@@ -1,11 +1,11 @@
 {
   "format": 1,
   "id": "daily-check-in",
-  "version": 5,
+  "version": 6,
   "title": "Daily check-in",
-  "purpose": "Give this Fonso one short check-in when something changes for its direct reports or on its own overdue list.",
+  "purpose": "Wakes a Fonso at most once a day with news of the Fonsos that report to it. It also names the Fonso's own overdue work. After the first time, it stays quiet when nothing changed.",
   "explanation": "Reads the boards and open questions of this Fonso's direct reports, and checks its own board for overdue work. The first check-in gives a summary; later check-ins wake only this Fonso when there is a change to report. It changes nothing on any board.",
-  "changes": "New copies can run until stopped. An end date is optional. Copies already running keep their end dates.",
+  "changes": "A clearer description. How it runs doesn't change.",
   "display": {
     "icon": "list-checks",
     "name": ["Daily check-in on {agent}'s reports"]
