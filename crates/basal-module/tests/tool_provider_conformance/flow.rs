@@ -1170,7 +1170,7 @@ async fn flow_list_hides_ended_remind_at_instances() {
     );
     let by_id = by_id["content"][0]["text"].as_str().unwrap();
     assert!(
-        by_id.starts_with(&format!("{ended_id} v1: ended (ended);")),
+        by_id.starts_with(&format!("{ended_id} v1: ended;")),
         "{by_id}"
     );
 
