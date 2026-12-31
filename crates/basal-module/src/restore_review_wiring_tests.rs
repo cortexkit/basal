@@ -368,6 +368,9 @@ async fn restore_review_wiring_status_page_watch_and_release() {
             let (overview, details) = read_rows(&mut harness, app).await;
             assert!(row(&overview).get("restore").is_none());
             assert!(details.get("restore").is_none());
+            assert_eq!(row(&overview)["state"], "disabled");
+            assert_eq!(details["state"], "disabled");
+            assert_eq!(row(&overview)["disabled"]["code"], "restored");
             assert_eq!(reads.load(Ordering::Relaxed), 5);
             harness.shutdown().await;
         },

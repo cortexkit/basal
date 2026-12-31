@@ -182,6 +182,32 @@ async fn both_choices_keep_the_committed_receipt_when_restart_is_refused_or_lost
 }
 
 #[tokio::test]
+async fn committed_review_retries_restart_without_resubmitting_the_choice() {
+    let fixture = fixture(Some(RUN), &[FLOW]);
+    let (review, _) = projection(&fixture);
+    let id = review.review_id();
+    let expected = receipt(id, KEEP);
+    let store = fixture.module().rt.store();
+    let writes = store.write_transactions_for_test();
+    let mut script = finished(run_report(RUN, "finished"));
+    script.extend([restart(error("restart_refused")), restart(scheduled())]);
+    exercise_at(None, true, true, script, |index| {
+        if index >= 2 {
+            assert_eq!(saved(store).as_ref(), Some(&expected));
+            assert_eq!(store.write_transactions_for_test(), writes + 1);
+        }
+    }, async |service| {
+        let connection = restore_service::Connection::new(service);
+        let frame = json!({"method":"flow.restore_resume", "params":{"run":RUN,"review_id":id,"choice":KEEP}}).to_string();
+        let wire = serde_json::from_str(&frame).unwrap();
+        assert_eq!(handle_with_checks(fixture.module().clone(), &Caller::OperatorApp, &wire,
+            frame.as_bytes(), &connection, checks).await.unwrap(), expected);
+        assert!(crate::restore_service::tests::join_job(&connection).await);
+        connection.stop().await;
+    }).await;
+}
+
+#[tokio::test]
 async fn unsupported_or_unproven_service_never_reaches_the_writer() {
     let fixture = fixture(Some(RUN), &[FLOW]);
     let store = fixture.module().rt.store();
@@ -284,7 +310,11 @@ async fn invalid_checker_batches_never_contact_the_service_or_record_a_decision(
                             assert!(snapshot.replacement_checks_pending());
                             batch[0].1.replacement = Replacement::NotRequired;
                         }
-                        "failed" => return Err(()),
+                        "failed" => {
+                            return Err(basal_core::CoreError::Invalid(
+                                "synthetic checker error".into(),
+                            ));
+                        }
                         _ => unreachable!(),
                     }
                     Ok(batch)

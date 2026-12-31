@@ -59,6 +59,7 @@ fn check(
     let catalog = MockCatalog::standard();
     catalog.add_agent("agent-a");
     catalog.add_workspace("space");
+    let catalog: Arc<dyn Catalog> = Arc::new(catalog);
     let destination = Destination {
         store,
         catalog: &catalog,

@@ -119,6 +119,9 @@ fn timing(hash: &mut Framed, facts: &time::Facts) {
     hash.group(facts.stored_schedule, schedule);
     hash.group(facts.approved_schedule, schedule);
     hash.flag(facts.upcoming);
+    if facts.unreadable {
+        hash.text(Some("unreadable"));
+    }
 }
 
 fn end(hash: &mut Framed, end: time::End) {

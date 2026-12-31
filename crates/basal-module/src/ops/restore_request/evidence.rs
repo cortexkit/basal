@@ -23,7 +23,7 @@ use crate::{module::Module, serve::WireRequest};
 mod tests;
 
 const BATCH_BUDGET: Duration = Duration::from_secs(5);
-pub(super) type CheckBatch = Result<Vec<([u8; 32], Checks)>, ()>;
+pub(super) type CheckBatch = Result<Vec<([u8; 32], Checks)>, CoreError>;
 
 pub(super) enum Prepared {
     Answer(Value),
@@ -79,6 +79,9 @@ pub(super) fn read_snapshot(module: &Module) -> Result<Option<Snapshot>, OpError
 
 pub(super) fn released(module: &Module, request: &Request) -> Result<Value, OpError> {
     let run = match request {
+        Request::Status {} if module.automations_held() => {
+            return Err(OpError::restore_pending().awaiting_restore_restart());
+        }
         Request::Status {} => return Ok(json!({"restore": null})),
         Request::Page { .. } => return Err(changed()),
         Request::Run { run } | Request::Submit { run, .. } => run,
@@ -107,12 +110,9 @@ fn gather(
     check: impl FnOnce(&Snapshot, Instant) -> CheckBatch,
 ) -> Result<(Vec<Finding>, Review), OpError> {
     let batch = check(snapshot, deadline);
-    if Instant::now() > deadline {
-        return Err(OpError::restore_pending());
-    }
 
     let mut by_digest = HashMap::new();
-    for (digest, checks) in batch.map_err(|()| internal())? {
+    for (digest, checks) in batch.map_err(|error| core_error(module, error))? {
         if by_digest.insert(digest, checks).is_some() {
             return Err(internal());
         }

@@ -89,12 +89,13 @@ fn composed_debug_and_errors_redact_private_text_but_the_reminder_page_keeps_its
             Ok(())
         })
         .unwrap();
-    let error = read_store(store).unwrap_err();
-    assert_eq!(
-        error,
-        CoreError::Corrupt("invalid restore candidate schedule".into())
-    );
-    assert_redacted(&format!("{error:?} {error}"));
+    let snapshot = read_store(store).unwrap().unwrap();
+    let review = joined(&snapshot);
+    assert!(review.timing_unknown("reminder"));
+    assert_redacted(&format!(
+        "{snapshot:?} {review:?} {}",
+        review.row("reminder").unwrap()
+    ));
 
     store.write(|tx| {
         tx.execute("UPDATE meta SET value=json_set(value, '$.version', ?1) WHERE key='restore.at_rest'", [NOTE])?;

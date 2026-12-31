@@ -1,4 +1,8 @@
-use std::{future::Future, sync::Weak, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 use basal_core::{
     Store,
@@ -14,10 +18,20 @@ mod no_review;
 
 const CAPABILITY: &str = "restore-run/v1";
 
+type Job = (oneshot::Sender<()>, tokio::task::JoinHandle<()>);
+
+#[derive(Default)]
+struct Jobs {
+    closed: bool,
+    startup: Option<Job>,
+    restart: Option<Job>,
+}
+
+#[derive(Clone)]
 pub(crate) struct Connection {
     handle: ModuleHandle,
     runtime: tokio::runtime::Handle,
-    running: std::sync::Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
+    jobs: Arc<Mutex<Jobs>>,
 }
 
 impl Connection {
@@ -25,7 +39,7 @@ impl Connection {
         Self {
             handle: handle.clone(),
             runtime: tokio::runtime::Handle::current(),
-            running: Default::default(),
+            jobs: Default::default(),
         }
     }
 
@@ -48,18 +62,74 @@ impl Connection {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let mut jobs = basal_proto::util::lock(&self.jobs);
+        if jobs.closed || jobs.startup.is_some() {
+            return;
+        }
         let (stop, stopped) = oneshot::channel();
         let task = self.runtime.spawn(job(stopped));
-        *basal_proto::util::lock(&self.running) = Some((stop, task));
+        jobs.startup = Some((stop, task));
+    }
+
+    /// Once the choice commits, the connection owns the restart, not the
+    /// receipt request. The caller can still wait for the first attempt.
+    pub(crate) fn start_restart(&self) -> oneshot::Receiver<()> {
+        let (first, attempted) = oneshot::channel();
+        let mut jobs = basal_proto::util::lock(&self.jobs);
+        if !jobs.closed && jobs.restart.is_none() {
+            let (stop, mut stopped) = oneshot::channel();
+            let handle = self.handle.clone();
+            let task = self.runtime.spawn(async move {
+                restart_until_scheduled(&handle, &mut stopped, Some(first)).await;
+            });
+            jobs.restart = Some((stop, task));
+        }
+        attempted
     }
 
     /// Cancel service waits, but join any local store operation before shutdown.
     pub(crate) async fn stop(&self) {
-        let running = basal_proto::util::lock(&self.running).take();
-        if let Some((stop, task)) = running {
-            let _ = stop.send(());
+        let running = {
+            let mut jobs = basal_proto::util::lock(&self.jobs);
+            jobs.closed = true;
+            [jobs.startup.take(), jobs.restart.take()]
+        };
+        let tasks = running.map(|job| {
+            job.map(|(stop, task)| {
+                let _ = stop.send(());
+                task
+            })
+        });
+        for task in tasks.into_iter().flatten() {
             task.await.expect("restore service task panicked");
         }
+    }
+}
+
+async fn restart_until_scheduled(
+    handle: &ModuleHandle,
+    stopped: &mut oneshot::Receiver<()>,
+    mut first: Option<oneshot::Sender<()>>,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let scheduled = tokio::select! {
+            biased;
+            _ = &mut *stopped => return,
+            result = request_restart(handle) => result.is_ok(),
+        };
+        if let Some(first) = first.take() {
+            let _ = first.send(());
+        }
+        if scheduled {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut *stopped => return,
+            _ = tokio::time::sleep(delay) => {},
+        }
+        delay = (delay * 2).min(Duration::from_secs(60));
     }
 }
 

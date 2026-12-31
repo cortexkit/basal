@@ -309,7 +309,7 @@ impl Fixture {
             &Caller::OperatorApp,
             &wire,
             frame.as_bytes(),
-            service,
+            &crate::restore_service::Connection::new(service),
         )
         .await
         .unwrap()

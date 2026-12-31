@@ -205,6 +205,9 @@ impl Catalog for CheckedCatalog {
     fn resolve_agents(&self, agents: &[&str]) -> Result<Vec<Option<String>>, WireError> {
         agents.iter().map(|agent| self.agent_id(agent)).collect()
     }
+    fn workspace_known(&self, id: &str) -> Result<bool, WireError> {
+        self.mock.workspace_known(id)
+    }
 }
 
 type DelayedRead = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);

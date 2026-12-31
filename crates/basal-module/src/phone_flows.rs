@@ -1022,8 +1022,24 @@ fn removed_reach(c: &rusqlite::Connection, now: i64) -> basal_core::Result<Vec<R
 
 fn add_restore_row(value: &mut Value, review: &basal_core::restore_at_rest::review::Review) {
     if let Some(restore) = value["flow_id"].as_str().and_then(|id| review.row(id)) {
+        if value["flow_id"]
+            .as_str()
+            .is_some_and(|id| review.timing_unknown(id))
+        {
+            value["trigger"] = Value::Null;
+            value["when"] = Value::Null;
+            value.as_object_mut().expect("flow row").remove("ends");
+            value
+                .as_object_mut()
+                .expect("flow row")
+                .remove("expires_at_ms");
+        }
         value["restore"] = restore;
     }
+}
+
+fn stored_text(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
+    value.as_str().ok().map(str::to_owned)
 }
 
 fn entries(
@@ -1122,7 +1138,7 @@ fn entries(
           LEFT JOIN package_versions p ON p.package=f.package AND p.version=f.approved_version
           LEFT JOIN template_instances t ON t.flow_id=f.flow_id
           LEFT JOIN catalog_installs ct ON ct.package=f.package AND ct.version=t.current_version
-             AND json_type(ct.manifest,'$.params')='object'
+              AND CASE WHEN json_valid(ct.manifest) THEN json_type(ct.manifest,'$.params')='object' END
           LEFT JOIN package_personas pp ON pp.package=f.package AND pp.version=f.approved_version
            AND pp.persona_id=COALESCE(f.persona_id, (SELECT CASE WHEN COUNT(*)=1 THEN MIN(pins.persona_id) END
                FROM package_personas pins WHERE pins.package=f.package AND pins.version=f.approved_version))
@@ -1144,15 +1160,20 @@ fn entries(
         let owner = author.filter(|a| a != "operator" && a != LOCAL_AUTHOR);
         let disabled_by: Option<String> = r.get(5)?;
         let disabled_reason: Option<String> = r.get(6)?;
+        let restore_paused = disabled_by.as_deref() == Some(basal_core::restore_at_rest::RESTORE_HOLD);
         let reconcile: bool = log_reconcile.contains(&flow_id);
         // The released apps look for the stored code to say that the flow waits for
         // the person's approval. They get it only where that is the reason.
         let moved = if restored { None } else { moved.get(&flow_id) };
         let waits = moved.filter(|reason| !reason.waits_for_approval());
         let state = if removed { "removed" } else if restored { "disabled" } else if approved.is_none() { "pending_approval" } else if state == "disabled" { "disabled" } else if reconcile { "needs_reconcile" } else { "enabled" };
+        let awaiting_restart = held && !removed && state == "enabled";
+        let state = if awaiting_restart { "disabled" } else { state };
         let package: Option<String> = r.get(10)?;
         let move_stop = disabled_by.as_deref() == Some(basal_core::agent_move::MOVE_ACTOR);
-        let disabled = if let Some(by) = disabled_by {
+        let disabled = if awaiting_restart {
+            json!({"by":"restore","code":"restored","reason":OpError::RESTORE_RESTART_PENDING})
+        } else if let Some(by) = disabled_by {
             let replacement = basal_core::flow_actions::replacement_pause(c, &flow_id, &by, disabled_reason.as_deref())?;
             let mut disabled = json!({
                 "by":disabled_kind(&by),
@@ -1291,7 +1312,15 @@ fn entries(
         } else {
             None
         };
-        Ok((value, r.get::<_,Option<String>>(7)?, package, r.get::<_,Option<String>>(11)?, r.get::<_,Option<i64>>(12)?,r.get::<_,Option<String>>(14)?,approved.is_some(),restored,r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?,r.get::<_,Option<String>>("bound_params")?))
+        let text = if restore_paused { stored_text(r.get_ref(7)?) } else { r.get(7)? };
+        let params = if restore_paused { stored_text(r.get_ref(11)?) } else { r.get(11)? };
+        let bound = if restore_paused { stored_text(r.get_ref("bound_params")?) } else { r.get("bound_params")? };
+        let expires_at = if restore_paused {
+            r.get_ref(12)?.as_i64().ok().filter(|&at| jiff::Timestamp::from_millisecond(at).is_ok())
+        } else {
+            r.get(12)?
+        };
+        Ok((value, text, package, params, expires_at,r.get::<_,Option<String>>(14)?,approved.is_some(),restored,r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?,bound,restore_paused))
     })?.collect::<basal_core::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
@@ -1312,6 +1341,7 @@ fn entries(
         waiting_attempt,
         registered,
         bound,
+        restore_paused,
     ) in rows
     {
         let flow_id = value["flow_id"].as_str().expect("flow id").to_owned();
@@ -1327,18 +1357,27 @@ fn entries(
             };
             attempt["connect_needed"] = needed;
         }
-        let raw_manifest = text
-            .as_deref()
-            .map(parse_json)
-            .transpose()?
-            .unwrap_or(Value::Null);
-        let mut manifest = text
+        let read_json = |text: Option<&str>| {
+            let value = text.map(parse_json).transpose();
+            if restore_paused {
+                Ok(value.unwrap_or_default())
+            } else {
+                value
+            }
+        };
+        let manifest = text
             .as_deref()
             .map(Manifest::parse_stored)
             .transpose()
-            .map_err(|e| CoreError::Corrupt(e.to_string()))?;
-        let params = params.as_deref().map(parse_json).transpose()?;
-        let bound = bound.as_deref().map(parse_json).transpose()?;
+            .map_err(|e| CoreError::Corrupt(e.to_string()));
+        let mut manifest = if restore_paused {
+            manifest.unwrap_or_default()
+        } else {
+            manifest?
+        };
+        let raw_manifest = read_json(text.as_deref())?.unwrap_or(Value::Null);
+        let params = read_json(params.as_deref())?;
+        let bound = read_json(bound.as_deref())?;
         let maker = maker.as_deref().map(parse_json).transpose()?;
         let copy_display = if let Some(package) = &package {
             value["params"] = bound.clone().unwrap_or_else(|| json!({}));
@@ -1348,7 +1387,11 @@ fn entries(
             }
             // Before its first approval a copy shows the version it asks for.
             let version = value["version"].as_u64().filter(|_| approved);
-            display_cache.get(c, package, version.map(|version| version as u32))?
+            if restore_paused && manifest.is_none() {
+                None
+            } else {
+                display_cache.get(c, package, version.map(|version| version as u32))?
+            }
         } else {
             None
         };
@@ -1418,6 +1461,7 @@ fn entries(
             value["title"] = json!(flow_id);
             value["purpose"] = Value::Null;
             value["trigger"] = Value::Null;
+            value["when"] = Value::Null;
         }
         if let (Some(package), Some(bound)) = (&package, &bound)
             && let Some(title) = instance_title(package, bound)

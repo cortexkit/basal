@@ -86,20 +86,27 @@ pub(super) fn read(
     flow_id: &str,
     package: Option<&str>,
     approved_version: Option<u32>,
+    unreadable_manifest: bool,
 ) -> Result<(Facts, Option<String>)> {
-    let current = serving::current_for_restore_review(tx, flow_id)
-        .map_err(|error| redact(error, "invalid restore candidate current approval"))?;
-    let (approval, manifest) = serving::approval_for_restore_review(tx, flow_id)
-        .map_err(|error| redact(error, "invalid restore candidate approved payload"))?
-        .map_or((None, None), |(source, approval)| {
-            let facts = Approval {
-                source,
-                version: approval.version,
-                hash: approval.code_hash,
-                payload_hash: ids::code_hash(&approval.script, &approval.manifest),
-            };
-            (Some(facts), Some(approval.manifest))
-        });
+    let (current, payload) = if unreadable_manifest {
+        (None, None)
+    } else {
+        (
+            serving::current_for_restore_review(tx, flow_id)
+                .map_err(|error| redact(error, "invalid restore candidate current approval"))?,
+            serving::approval_for_restore_review(tx, flow_id)
+                .map_err(|error| redact(error, "invalid restore candidate approved payload"))?,
+        )
+    };
+    let (approval, manifest) = payload.map_or((None, None), |(source, approval)| {
+        let facts = Approval {
+            source,
+            version: approval.version,
+            hash: approval.code_hash,
+            payload_hash: ids::code_hash(&approval.script, &approval.manifest),
+        };
+        (Some(facts), Some(approval.manifest))
+    });
     let package_approval = match package.zip(approved_version) {
         Some((package, version)) => read_package_approval(tx, package, version)?,
         None => None,

@@ -1193,11 +1193,7 @@ impl ModuleHandler for BasalHandler {
             };
             // The restore decoder needs the original params to reject duplicate keys.
             return match crate::ops::restore_request::handle(
-                module,
-                &caller,
-                &request,
-                &body,
-                service.handle(),
+                module, &caller, &request, &body, service,
             )
             .await
             {
@@ -2440,7 +2436,7 @@ mod startup_tests {
     }
 
     #[tokio::test]
-    async fn no_review_waits_for_service_and_catalog_then_survives_a_lost_restart_answer() {
+    async fn no_review_waits_for_service_and_catalog_then_retries_a_refused_restart() {
         use restore_peer::{RUN, Reply, error, get_active, get_run, restart, run_report};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2461,7 +2457,10 @@ mod startup_tests {
                 get_active(idle()),
                 get_run(run_report(RUN, "finished")),
                 get_active(idle()),
-                restart(Reply::Disconnect),
+                restart(error("restart_refused")),
+                restart(Reply::Response(
+                    json!({"op":"module.restart_self", "state":"scheduled"}),
+                )),
             ],
             |index| {
                 if index == 5 {
@@ -2485,7 +2484,7 @@ mod startup_tests {
                     restore_at_rest::review::read_store(store)
                         .unwrap()
                         .is_none(),
-                    index == 7
+                    index >= 7
                 );
                 if index == 4 {
                     // The held Catalog worker owns its handoff while this write is parked.

@@ -1,12 +1,12 @@
-use std::time::Instant;
+use std::{collections::BTreeSet, time::Instant};
 
 use basal_host::{
     install_settings::{InstallSettings, WorkspaceAuthority},
     transport::Transport,
 };
 
-use super::{Checks, Kind, Permission, Replacement, Snapshot};
-use crate::{Result, Runtime};
+use super::{Checks, Kind, OwnKeyCache, Permission, Replacement, Snapshot};
+use crate::{Manifest, Result, Runtime};
 
 impl Snapshot {
     /// Gather a permission and replacement check for every held candidate.
@@ -18,9 +18,10 @@ impl Snapshot {
         settings: Option<&InstallSettings>,
         workspaces: &dyn WorkspaceAuthority,
         deadline: Instant,
+        key_cache: &OwnKeyCache,
     ) -> Result<Vec<([u8; 32], Checks)>> {
         if !self.replacement_checks_pending() {
-            return self.own_computer_checks(runtime.store(), transport, deadline);
+            return self.own_computer_checks(runtime.store(), transport, deadline, key_cache);
         }
 
         let mut checks = self.replacement_custom_checks(runtime, settings, workspaces, deadline)?;
@@ -37,6 +38,22 @@ impl Snapshot {
                 },
             )),
         }));
+        let unreadable: BTreeSet<_> = self
+            .candidates
+            .rows
+            .iter()
+            .filter(|row| {
+                row.manifest
+                    .as_deref()
+                    .is_some_and(|text| Manifest::parse_stored(text).is_err())
+            })
+            .map(|row| row.digest)
+            .collect();
+        for (digest, check) in &mut checks {
+            if unreadable.contains(digest) {
+                check.permission = Permission::Unreadable;
+            }
+        }
         Ok(checks)
     }
 }

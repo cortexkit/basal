@@ -127,7 +127,7 @@ fn own_release_waits_only_for_held_ordinary_flows_with_unproven_saved_keys() {
             script(
                 "unavailable",
                 &["key"],
-                Err(WireError::TimedOut("no reply".into())),
+                Ok(json!({"error":{"code":"locked"}})),
             ),
         ]);
         let (shown, findings) = review(&held, &snapshot, &vault);
@@ -241,11 +241,7 @@ fn own_release_distinguishes_unconfirmed_keys_from_unconfirmed_residence() {
     let snapshot = read_store(&held).unwrap().unwrap();
     let mut vault = Vault::new([
         granted("no-home"),
-        script(
-            "no-key-answer",
-            &["key"],
-            Err(WireError::TimedOut("no reply".into())),
-        ),
+        script("no-key-answer", &["key"], Ok(json!({"items":[]}))),
     ]);
     vault.here = false;
     let (shown, findings) = review(&held, &snapshot, &vault);

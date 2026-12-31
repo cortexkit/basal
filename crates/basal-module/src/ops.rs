@@ -145,6 +145,14 @@ impl OpError {
         .with_detail(Some(json!({"retryable": true})))
     }
 
+    pub(crate) const RESTORE_RESTART_PENDING: &str =
+        "Automations is waiting to restart after a restore. Try again shortly.";
+
+    fn awaiting_restore_restart(mut self) -> Self {
+        self.message = Self::RESTORE_RESTART_PENDING.into();
+        self
+    }
+
     fn with_detail(mut self, detail: Option<Value>) -> Self {
         self.detail = detail;
         self

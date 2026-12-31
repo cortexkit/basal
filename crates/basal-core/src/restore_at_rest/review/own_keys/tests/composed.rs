@@ -142,7 +142,7 @@ fn config() -> Config {
 
 #[test]
 fn composed_checks_cover_each_kind_for_both_restore_locations() {
-    use Permission::{Cleared, Refused, Unavailable};
+    use Permission::{Cleared, Refused, Unavailable, Unreadable};
 
     for own in [true, false] {
         let inputs = Inputs {
@@ -212,6 +212,7 @@ fn composed_checks_cover_each_kind_for_both_restore_locations() {
                 Some(&InstallSettings::default()),
                 &NoWorkspace,
                 deadline,
+                &OwnKeyCache::default(),
             )
             .unwrap();
         let expected = [
@@ -243,7 +244,7 @@ fn composed_checks_cover_each_kind_for_both_restore_locations() {
                 UNREADABLE
                     .into_iter()
                     .filter(|_| own)
-                    .map(|(flow, kind)| (flow, (kind, Refused))),
+                    .map(|(flow, kind)| (flow, (kind, Unreadable))),
             )
             .collect();
         assert_eq!(batch.len(), expected.len());
@@ -261,7 +262,7 @@ fn composed_checks_cover_each_kind_for_both_restore_locations() {
                 match permission {
                     Cleared => Replacement::Cleared,
                     Refused => Replacement::Refused,
-                    Unavailable => Replacement::Unavailable,
+                    Unavailable | Unreadable => Replacement::Unavailable,
                 }
             };
             assert_eq!(check.replacement, replacement, "{}", row.flow_id);
@@ -284,7 +285,7 @@ fn composed_checks_cover_each_kind_for_both_restore_locations() {
                     row["causes"][0]["code"], "restore_permission_needed",
                     "{flow}"
                 ),
-                Unavailable => {
+                Unavailable | Unreadable => {
                     assert_eq!(row["causes"][0]["code"], "restore_not_verified", "{flow}")
                 }
             }

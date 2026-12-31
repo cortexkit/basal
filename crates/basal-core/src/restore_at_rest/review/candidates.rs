@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use rusqlite::{Row, Transaction, types::FromSql};
+use rusqlite::{
+    Row, Transaction,
+    types::{FromSql, ValueRef},
+};
 
 use crate::catalog_consumer::held::release::{
     ReleaseEvidence,
@@ -159,7 +162,11 @@ pub(super) fn read_bound(
                 EXISTS (SELECT 1 FROM template_instances t WHERE t.flow_id=f.flow_id)
                  AND EXISTS (SELECT 1 FROM catalog_installs i WHERE i.package=f.package),
                 f.params, c.version, c.serving_install_id, c.params, i.author, i.loop_override,
-                i.manifest
+                 i.manifest,
+                 (SELECT manifest FROM package_versions p
+                  WHERE p.package=f.package AND p.version=f.approved_version),
+                 (SELECT manifest FROM catalog_installs c
+                  WHERE c.package=f.package AND c.version=f.approved_version)
          FROM flows f LEFT JOIN catalog_copies c USING (flow_id)
          LEFT JOIN installs i ON f.package IS NULL AND i.flow_id=f.flow_id AND i.version=f.approved_version
          WHERE f.flow_id=?1",
@@ -239,10 +246,31 @@ fn candidate(
     } else {
         None
     };
-    let (standing, manifest) = standing::read(tx, flow_id, package.as_deref(), approved_version)?;
-    let (time, instance_settings) = times.read(tx, flow_id, manifest.as_deref())?;
+    let manifest_field = match kind {
+        Kind::Ordinary => 11,
+        Kind::Packaged => 12,
+        Kind::CatalogCopy | Kind::CatalogTemplate => 13,
+    };
+    let unreadable_manifest = match row.get_ref(manifest_field)? {
+        ValueRef::Null => false,
+        value => value.as_str().ok().is_none_or(|text| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).is_err()
+        }),
+    };
+    // Standing's Catalog query uses manifest JSON to recognize a template.
+    // Do not hand unreadable payloads to it, but still read the other facts.
+    let (standing, manifest) = standing::read(
+        tx,
+        flow_id,
+        package.as_deref(),
+        approved_version,
+        unreadable_manifest,
+    )?;
+    let (mut time, instance_settings) = times.read(tx, flow_id, manifest.as_deref())?;
+    time.unreadable |= unreadable_manifest;
     let manifest = if own_computer
         && kind == Kind::Ordinary
+        && !unreadable_manifest
         && manifest.is_none()
         && standing.current.as_ref().is_some_and(|pin| pin.denied)
     {

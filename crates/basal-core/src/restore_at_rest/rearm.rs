@@ -1,6 +1,6 @@
 //! Schedule changes inside the transaction that finishes a backup review.
 
-use super::{ReminderOutcome, binding::Binding, stopped::RESTORE_HOLD};
+use super::{ReminderOutcome, binding::Binding, review::Review, stopped::RESTORE_HOLD};
 use crate::{CoreError, Result, schedule::table};
 use rusqlite::{Transaction, params};
 use std::collections::BTreeSet;
@@ -15,6 +15,7 @@ pub(super) fn apply(
     tx: &Transaction<'_>,
     binding: &Binding,
     selected: &BTreeSet<String>,
+    review: Option<&Review>,
 ) -> Result<()> {
     let now = crate::clock::write_time()
         .ok_or_else(|| CoreError::Store("restoring schedules requires a store write".into()))?;
@@ -61,6 +62,9 @@ pub(super) fn apply(
     // the new computer will report the current set on its first live read.
     for end in binding.watermark.end_facts() {
         let id = &end.flow_id;
+        if review.is_some_and(|review| review.timing_unknown(id)) {
+            continue;
+        }
         let expired = end.end_ms.is_some_and(|at| at <= cutoff);
         if expired && selected.contains(id) {
             return Err(CoreError::Corrupt(

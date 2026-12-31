@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 use basal_core::restore_at_rest::review::{
-    self, CatalogEpoch, Finding, Recompute, Review, SnapshotRead,
+    self, CatalogEpoch, Finding, OwnKeyCache, Recompute, Review, SnapshotRead,
 };
 use basal_proto::util::lock;
 
@@ -11,7 +11,10 @@ use super::{OpError, evidence};
 use crate::module::Module;
 
 #[derive(Default)]
-pub(crate) struct RowReviewCache(Mutex<Option<Cached>>);
+pub(crate) struct RowReviewCache {
+    rows: Mutex<Option<Cached>>,
+    pub(super) keys: OwnKeyCache,
+}
 
 struct Cached {
     run: String,
@@ -35,7 +38,7 @@ impl Module {
     ) -> Result<Rechecked, OpError> {
         // Serialize the local recheck with publication and release so an older
         // snapshot cannot put a review back after it has ended.
-        let mut cached = lock(&self.restore_review.0);
+        let mut cached = lock(&self.restore_review.rows);
         let Some(snapshot) = evidence::read_snapshot(self)? else {
             return Ok(Rechecked::Released);
         };
@@ -60,7 +63,7 @@ impl Module {
     }
 
     pub(super) fn forget_restore_review(&self) {
-        if lock(&self.restore_review.0).take().is_some() {
+        if lock(&self.restore_review.rows).take().is_some() {
             self.rt.store().overview_changes().publish();
         }
     }
@@ -74,7 +77,7 @@ impl Module {
         if !project {
             return store.read(|conn| read(conn, None));
         }
-        let cached = lock(&self.restore_review.0);
+        let cached = lock(&self.restore_review.rows);
         let Some(saved) = cached.as_ref() else {
             drop(cached);
             return store.read(|conn| read(conn, None));
