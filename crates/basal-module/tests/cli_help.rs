@@ -126,6 +126,34 @@ fn restore_cannot_take_a_destination_or_undo_authority_from_a_folder() {
 }
 
 #[test]
+fn restore_here_regression_prints_shared_progress_before_the_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    fs::create_dir_all(data.join("cortexkit")).unwrap();
+    let out = command()
+        .args(["restore", "--here", "--json"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("LOCALAPPDATA", &data)
+        .env("XDG_DATA_HOME", &data)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[0],
+        serde_json::json!({"progress": {"done": 1, "what": "files"}})
+    );
+    assert_eq!(lines[1]["result"], "nothing");
+}
+
+#[test]
 fn causes_prints_exact_bytes_offline_without_creating_state() {
     let home = tempfile::tempdir().expect("create isolated home");
     let root = home.path();
@@ -168,7 +196,7 @@ fn causes_prints_exact_bytes_offline_without_creating_state() {
         serde_json::json!({
             "code": "restore_undo_pending",
             "group": "wait",
-            "about": "An earlier Undo must finish before another restore can start.",
+            "about": "An earlier Undo must finish before another restore can start. Run Undo again.",
             "values": []
         })
     );

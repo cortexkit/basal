@@ -511,10 +511,8 @@ async fn consume_accepts_only_the_bound_empty_wal_with_nonempty_shm() {
     fs::remove_file(journal).unwrap();
 
     let lock = RestoreLock::acquire(&run.data).unwrap();
-    assert!(
-        capture_outgoing(&lock, &run.undo, |_| panic!("capture must refuse the pair")).is_err()
-    );
-    assert!(bind_original(&lock, OriginalLocation::Destination, AtPlace::Database).is_err());
+    assert!(capture_outgoing(&lock, &run.undo, |_| Ok(effects())).is_ok());
+    assert!(bind_original(&lock, OriginalLocation::Destination, AtPlace::Database).is_ok());
     let lock = consume_ready(
         lock,
         Some(&expected),
@@ -533,16 +531,14 @@ async fn consume_accepts_only_the_bound_empty_wal_with_nonempty_shm() {
 }
 
 #[tokio::test]
-async fn consume_sidecar_exception_does_not_allow_pending_publication() {
+async fn an_index_without_its_log_does_not_allow_pending_publication() {
     let run = matrix_run(false);
     PlacementOrigin::Installed.cut(&run, false).await;
-    let wal = run.data.join(WAL);
     let shm = run.data.join(SHM);
     let error = attempt(
         &run,
         UNDONE_AT,
         |_| {
-            fs::write(&wal, b"").unwrap();
             fs::write(&shm, b"orphaned index").unwrap();
             Ok(effects())
         },
@@ -550,7 +546,7 @@ async fn consume_sidecar_exception_does_not_allow_pending_publication() {
     )
     .await
     .unwrap_err();
-    assert_refusal(error, RestoreErrorKind::SwapRunUnknown);
+    assert_refusal(error, RestoreErrorKind::HereUnreadable);
     assert_no_siblings(&run);
     assert!(!run.undo.join(UNDOING).exists());
     assert!(run.data.join(STORE_FILE).exists());

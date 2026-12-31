@@ -118,7 +118,10 @@ impl Stage {
         Ok(file)
     }
 
-    pub(super) fn discard(self, observer: &mut impl disk::Observe) -> io::Result<()> {
+    pub(in crate::restore_command) fn discard(
+        self,
+        observer: &mut impl disk::Observe,
+    ) -> io::Result<()> {
         for path in self.files {
             disk::observe(
                 observer,

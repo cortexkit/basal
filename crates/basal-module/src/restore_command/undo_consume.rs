@@ -52,7 +52,9 @@ pub(super) fn consume_ready(
             )?;
         }
     }
-    Ok(ready.retire_ready(observer)?)
+    ready.retire_ready(observer)?;
+    observer.worked();
+    Ok(())
 }
 
 fn consume_database(
@@ -63,6 +65,7 @@ fn consume_database(
     observer: &mut impl disk::Observe,
 ) -> Result<(), ConsumeError> {
     let store_id = check_consume_original(lock, record.original())?;
+    observer.worked();
     let path = lock.canonical_folder().join(STORE_FILE);
     let store = open_store(&path, durability, observer)?;
     if matches!(store.restore_hold(), RestoreHold::Invalid(_))
@@ -79,7 +82,10 @@ fn consume_database(
     );
     close_store(store, &path, observer)?;
     match applied? {
-        ApplyOutcome::Applied | ApplyOutcome::AlreadyApplied => Ok(()),
+        ApplyOutcome::Applied | ApplyOutcome::AlreadyApplied => {
+            observer.worked();
+            Ok(())
+        }
     }
 }
 
@@ -142,7 +148,8 @@ pub(super) fn fresh_stage_path(lock: &RestoreLock, exchange: &ExchangeId) -> io:
         .canonical_folder()
         .parent()
         .ok_or(ErrorKind::InvalidInput)?;
-    Ok(parent.join(format!(".basal-undo-stage-{}", exchange.as_str())))
+    let prefix = super::scratch::prefix("undo-stage", lock.canonical_folder());
+    Ok(parent.join(format!("{prefix}{}", exchange.as_str())))
 }
 
 fn build_stage(
@@ -159,13 +166,20 @@ fn build_stage(
     Stage::partial(lock, stage)?;
     let path = stage.join(STORE_FILE);
     let store = Arc::new(open_store(&path, durability, observer)?);
-    disk::observe(observer, disk::Operation::MigrateUndoStage, &path, || {
-        // Even an empty store needs the run tables: recording a removed grant
-        // checks which runs could still depend on it.
-        run_cutover::Migration::new(store.clone(), stage.join(RUN_LOG), Arc::new(NoHooks))
-            .run()
-            .map_err(|_| ErrorKind::InvalidData.into())
-    })?;
+    disk::observe_with(
+        observer,
+        disk::Operation::MigrateUndoStage,
+        &path,
+        // Even an empty store needs the run tables to check which runs
+        // could still depend on a removed grant.
+        || {
+            run_cutover::Migration::new(store.clone(), stage.join(RUN_LOG), Arc::new(NoHooks))
+                .run()
+                .map_err(ConsumeError::from)
+        },
+        ConsumeError::store_io,
+    )?;
+    observer.worked();
     let outcome = disk::observe_with(
         observer,
         disk::Operation::ApplyUndoEffects,
@@ -178,12 +192,23 @@ fn build_stage(
     if outcome != ApplyOutcome::Applied {
         return Err(ErrorKind::InvalidData.into());
     }
-    disk::observe(
+    observer.worked();
+    disk::observe_with(
         observer,
         disk::Operation::CheckpointUndoStage,
         &path,
-        || checkpoint(&path).map_err(|_| ErrorKind::InvalidData.into()),
+        || {
+            checkpoint(&path).map_err(|error| {
+                if error.kind() == super::RestoreErrorKind::NoRoom {
+                    ConsumeError::Store(StoreFault::Full)
+                } else {
+                    ErrorKind::InvalidData.into()
+                }
+            })
+        },
+        ConsumeError::store_io,
     )?;
+    observer.worked();
     Ok(Stage::complete(lock, stage)?.sync(observer)?)
 }
 

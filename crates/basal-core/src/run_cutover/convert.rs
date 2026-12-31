@@ -554,7 +554,15 @@ fn config(store: &Store, directory: &Path, meta: &sql::Meta) -> Result<run_log::
     })
 }
 fn log_error(error: run_log::Error) -> crate::CoreError {
-    crate::CoreError::Store(format!("run-log migration: {error}"))
+    let detail = format!("run-log migration: {error}");
+    if matches!(error, run_log::Error::StorageFull(_)) {
+        crate::CoreError::StoreFault {
+            kind: crate::error::StoreFault::Full,
+            detail,
+        }
+    } else {
+        crate::CoreError::Store(detail)
+    }
 }
 
 pub(super) fn live(store: &Arc<Store>, directory: &Path) -> Result<LiveImage> {
@@ -581,7 +589,7 @@ pub(super) fn live(store: &Arc<Store>, directory: &Path) -> Result<LiveImage> {
                 meta.gc_floor.synced_lsn = meta.log_hwm.lsn;
                 sql::write_meta(tx, &meta)
             })
-            .map_err(|e| run_log::Error::Registry(e.to_string()))
+            .map_err(run_log::Error::from)
     })
     .map_err(log_error)?;
     let base = log.synced_lsn();

@@ -344,7 +344,15 @@ fn insufficient_vacuum_space_refuses_without_changing_durability_or_leaving_dele
     let fixture = Fixture::new();
     let store = fixture.store();
     let before = store.pragmas().unwrap();
-    let error = pages::with_free_space(&store, 0).unwrap_err().to_string();
+    let error = pages::with_free_space(&store, 0).unwrap_err();
+    assert!(matches!(
+        error,
+        CoreError::StoreFault {
+            kind: crate::error::StoreFault::Full,
+            ..
+        }
+    ));
+    let error = error.to_string();
     assert!(
         error.contains("insufficient free space") && error.contains("2.5x"),
         "{error}"

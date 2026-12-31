@@ -71,6 +71,9 @@ fn finding<'a>(output: &'a CheckOutput, id: &str, severity: Severity) -> &'a Fin
     // Older versions of `ck doctor` display the summary as written.
     let expected = match id {
         "store.in_use" => "Automations' store is in use, so this check skipped it.",
+        "store.undo_pending" => {
+            "An unfinished Undo must complete before Automations can start. Run Undo again."
+        }
         "store.newer_than_program" => {
             "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release."
         }
@@ -129,6 +132,24 @@ fn doctor_worker_missing() {
         "fresh install has no store findings"
     );
     assert!(!f.data().exists(), "doctor created the data home");
+}
+
+#[test]
+fn doctor_restore_undo_regression_reports_pending_even_between_moves() {
+    let f = Fixture::new();
+    let parent = f.data().join("cortexkit");
+    fs::create_dir_all(&parent).unwrap();
+    let pending = parent.join(".basal.undo.pending");
+    fs::write(&pending, b"unfinished undo").unwrap();
+    let output = f.check(Mode::Quick);
+    let blocked = finding(&output, "store.undo_pending", Severity::Error);
+    assert_cause(blocked, Cause::new("restore_undo_pending", "wait"));
+    assert_eq!(fs::read(&pending).unwrap(), b"unfinished undo");
+    assert_eq!(
+        fs::read_dir(parent).unwrap().count(),
+        1,
+        "doctor must not create a lock or store"
+    );
 }
 
 #[test]

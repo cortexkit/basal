@@ -14,6 +14,12 @@ use crate::health_summary::Unhealthy;
 const RESTORE_STAGE_FAILED: &str = "restore_stage_failed";
 const RESTORE_SWAP_FAILED: &str = "restore_swap_failed";
 const RESTORE_UNDO_PENDING: &str = "restore_undo_pending";
+pub(super) const UNDO_PENDING_SENTENCE: &str =
+    "An earlier Undo must finish before another restore can start. Run Undo again.";
+
+pub(super) fn is_full(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
+}
 
 /// A restore-command refusal category. Contains no service or filesystem data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,10 +34,15 @@ pub enum RestoreErrorKind {
     OtherModule,
     UpdateRequired,
     NoRoom,
+    PlaceNeedsUndoSpace,
     StageFailed,
     SwapFailed,
     UndoPending,
     UndoStore(StoreFault),
+    EarlierDataDamaged,
+    UnknownUndoLink,
+    UnknownUndoDirectory,
+    UnknownUndoSpecialFile,
     HereUnreadable,
     Undelivered,
     PlanChanged,
@@ -65,7 +76,7 @@ impl From<CoreError> for ConsumeError {
 
 impl From<io::Error> for ConsumeError {
     fn from(error: io::Error) -> Self {
-        Self::Io(error.kind())
+        Self::store_io(error)
     }
 }
 
@@ -139,20 +150,25 @@ impl RestoreError {
 
     pub const fn code(&self) -> &'static str {
         match self.0 {
-            RestoreErrorKind::RunUnknown | RestoreErrorKind::SwapRunUnknown => codes::RUN_UNKNOWN,
+            RestoreErrorKind::RunUnknown
+            | RestoreErrorKind::SwapRunUnknown
+            | RestoreErrorKind::UnknownUndoLink
+            | RestoreErrorKind::UnknownUndoDirectory
+            | RestoreErrorKind::UnknownUndoSpecialFile => codes::RUN_UNKNOWN,
             RestoreErrorKind::InUse => codes::IN_USE,
             RestoreErrorKind::LockUnavailable => codes::HERE_UNREADABLE,
             RestoreErrorKind::NoDestination => codes::NO_DESTINATION,
             RestoreErrorKind::FolderUnreadable => codes::FOLDER_UNREADABLE,
             RestoreErrorKind::OtherModule => codes::OTHER_MODULE,
             RestoreErrorKind::UpdateRequired => codes::UPDATE_REQUIRED,
-            RestoreErrorKind::NoRoom => codes::NO_ROOM,
+            RestoreErrorKind::NoRoom | RestoreErrorKind::PlaceNeedsUndoSpace => codes::NO_ROOM,
             RestoreErrorKind::StageFailed => RESTORE_STAGE_FAILED,
             RestoreErrorKind::SwapFailed | RestoreErrorKind::UndoStore(StoreFault::LeaseHeld) => {
                 RESTORE_SWAP_FAILED
             }
             RestoreErrorKind::UndoPending => RESTORE_UNDO_PENDING,
-            RestoreErrorKind::UndoStore(StoreFault::Damaged) => "store_damaged",
+            RestoreErrorKind::UndoStore(StoreFault::Damaged)
+            | RestoreErrorKind::EarlierDataDamaged => "store_damaged",
             RestoreErrorKind::UndoStore(StoreFault::Newer(_)) => "store_unavailable",
             RestoreErrorKind::UndoStore(StoreFault::Full) => codes::NO_ROOM,
             RestoreErrorKind::HereUnreadable => codes::HERE_UNREADABLE,
@@ -187,17 +203,30 @@ impl RestoreError {
             RestoreErrorKind::NoRoom => {
                 "There is not enough space to prepare the copy. The original data is unchanged."
             }
+            RestoreErrorKind::PlaceNeedsUndoSpace => {
+                "There is not enough space to finish placing the copy. Free some space, then run Undo."
+            }
             RestoreErrorKind::StageFailed => {
                 "Could not prepare the copy. The original data is unchanged."
             }
             RestoreErrorKind::SwapFailed | RestoreErrorKind::UndoStore(StoreFault::LeaseHeld) => {
                 "Could not finish moving the restore data. Run undo; you can repeat undo if needed."
             }
-            RestoreErrorKind::UndoPending => {
-                "An earlier Undo must finish before another restore can start."
+            RestoreErrorKind::UndoPending => UNDO_PENDING_SENTENCE,
+            RestoreErrorKind::EarlierDataDamaged => {
+                "The earlier data is damaged. Nothing was changed."
+            }
+            RestoreErrorKind::UnknownUndoLink => {
+                "The undo folder contains an unexpected link. Nothing further was moved. Run Undo again once the folder has been checked."
+            }
+            RestoreErrorKind::UnknownUndoDirectory => {
+                "The undo folder contains an unexpected folder. Nothing further was moved. Run Undo again once the folder has been checked."
+            }
+            RestoreErrorKind::UnknownUndoSpecialFile => {
+                "The undo folder contains an unexpected entry that is not a regular file. Nothing further was moved. Run Undo again once the folder has been checked."
             }
             RestoreErrorKind::UndoStore(StoreFault::Damaged) => {
-                "The earlier data is damaged. The data from the restore is still in the undo folder."
+                "The earlier data is damaged. The data from the restore is still in the undo folder. Run Undo again once the damage has been repaired."
             }
             RestoreErrorKind::UndoStore(StoreFault::Newer(_)) => {
                 "The earlier data needs a newer version. Update Automations, then run Undo again."
@@ -221,12 +250,47 @@ impl RestoreError {
         }
     }
 
+    pub(super) fn undo_refusal(&self) -> Answer {
+        let sentence = match self.0 {
+            RestoreErrorKind::RunUnknown => {
+                "The restore service did not confirm the Undo step. Run Undo again."
+            }
+            RestoreErrorKind::SwapRunUnknown => {
+                "The Undo step could not be confirmed. Nothing further was moved. Run Undo again."
+            }
+            RestoreErrorKind::InUse => {
+                "The data is still in use. Run Undo again after the module has stopped."
+            }
+            RestoreErrorKind::LockUnavailable => {
+                "The data folder could not be locked. Check that the folder is accessible, then run Undo again."
+            }
+            RestoreErrorKind::NoDestination => {
+                "The restore service did not say where the data belongs. Run Undo again."
+            }
+            RestoreErrorKind::HereUnreadable => {
+                "The data from the restore can't be read, so nobody can tell what already ran. Any earlier data is still in the undo folder. Leave the data folder where it is."
+            }
+            RestoreErrorKind::NoRoom => {
+                return Self(
+                    RestoreErrorKind::UndoStore(StoreFault::Full),
+                    self.needs_bytes(),
+                    None,
+                )
+                .refusal();
+            }
+            _ => return self.refusal(),
+        };
+        Answer::refused(self.code(), sentence)
+    }
+
     pub fn refusal(&self) -> Answer {
         if let Some(PlanChange::Loss(denied)) = &self.2 {
             return denied.refusal();
         }
         match self.0 {
-            RestoreErrorKind::NoRoom => Answer::no_room(self.sentence(), self.needs_bytes(), None),
+            RestoreErrorKind::NoRoom | RestoreErrorKind::PlaceNeedsUndoSpace => {
+                Answer::no_room(self.sentence(), self.needs_bytes(), None)
+            }
             RestoreErrorKind::Undelivered => Answer::undelivered(
                 self.sentence(),
                 Some(WaitsFor::Module {
@@ -248,12 +312,24 @@ impl RestoreError {
                 }
                 .cause(),
             ),
+            RestoreErrorKind::EarlierDataDamaged => self.refusal_with_cause(
+                Unhealthy::StoreStart {
+                    kind: StoreFault::Damaged,
+                    untouched: true,
+                }
+                .cause(),
+            ),
             _ => Answer::refused(self.code(), self.sentence()),
         }
     }
 
     fn refusal_with_cause(&self, cause: Cause) -> Answer {
-        Answer::refused(self.code(), self.sentence()).with_causes(&Causes::from(cause))
+        let answer = if self.code() == codes::NO_ROOM {
+            Answer::no_room(self.sentence(), self.needs_bytes(), None)
+        } else {
+            Answer::refused(self.code(), self.sentence())
+        };
+        answer.with_causes(&Causes::from(cause))
     }
 }
 

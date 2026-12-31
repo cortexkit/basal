@@ -10,7 +10,7 @@ use basal_core::install_policy::IMPORTED_INSTALL_SETTINGS_KEY;
 use basal_core::restore_at_rest::{self, Counts, Inputs, PlacementIdentity, Summary};
 use basal_core::{CoreError, Store, exchanged_requests, run_cutover, schema};
 use cortexkit_restore::run::Phase;
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
 use super::handoff::{LEASE_FILE, STORE_FILE, VerifiedEntry, VerifiedHandoff};
@@ -93,12 +93,22 @@ pub fn stage_restore(
     restored_at_ms: i64,
     scratch: &Path,
 ) -> Result<StagedRestore, RestoreError> {
+    stage_restore_with_progress(locked, handoff, restored_at_ms, scratch, || {})
+}
+
+pub(super) fn stage_restore_with_progress(
+    locked: &LockedStep,
+    handoff: VerifiedHandoff,
+    restored_at_ms: i64,
+    scratch: &Path,
+    mut worked: impl FnMut(),
+) -> Result<StagedRestore, RestoreError> {
     let step = locked.checked_step();
     if handoff.checked_step() != step {
         return Err(stage_failed());
     }
     let inventory = InventoryScratch::create(
-        step.data_folder(),
+        locked.restore_lock().canonical_folder(),
         [step.handoff_folder(), step.undo_folder(), Some(scratch)]
             .into_iter()
             .flatten(),
@@ -106,7 +116,13 @@ pub fn stage_restore(
     let (_, _, local) =
         locked.read_place_snapshot(restored_at_ms, restored_at_ms, inventory.path())?;
     drop(inventory);
-    prepare_stage(handoff, restored_at_ms, scratch, local, |_| Ok(()))
+    worked();
+    let staged = prepare_stage(handoff, restored_at_ms, scratch, local, |_| {
+        worked();
+        Ok(())
+    })?;
+    worked();
+    Ok(staged)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,10 +169,16 @@ fn prepare_stage(
     verify_bytes(&writer_lease_path, handoff.writer_lease())?;
     preflight(&store_path)?;
 
-    // Core's store errors do not preserve a typed SQLite storage-full code.
-    let store = Store::open(&store_path, disk::sqlite_durability()).map_err(|_| stage_failed())?;
-    if !matches!(run_cutover::phase(&store), Ok(run_cutover::Phase::Done)) {
-        return Err(unreadable());
+    let store = Store::open(&store_path, disk::sqlite_durability()).map_err(core_write_error)?;
+    match run_cutover::phase(&store) {
+        Ok(run_cutover::Phase::Done) => {}
+        Err(CoreError::StoreFault {
+            kind: basal_core::error::StoreFault::Full,
+            ..
+        }) => {
+            return Err(RestoreError::no_room(None));
+        }
+        _ => return Err(unreadable()),
     }
     let summary = restore_at_rest::prepare(
         &store,
@@ -167,13 +189,13 @@ fn prepare_stage(
             read_at_ms: handoff.store_read_at_ms(),
         },
     )
-    .map_err(|_| stage_failed())?;
+    .map_err(core_write_error)?;
     store
         .write(|tx| {
             exchanged_requests::stage_place(tx, &local.requests, restored_at_ms)?;
             stage_install_settings(tx, &local.settings, step.this_computer())
         })
-        .map_err(|_| stage_failed())?;
+        .map_err(core_write_error)?;
     let placement_identity = store
         .read(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -182,7 +204,7 @@ fn prepare_stage(
             tx.commit()?;
             Ok(identity)
         })
-        .map_err(|_| stage_failed())?
+        .map_err(core_write_error)?
         .ok_or_else(stage_failed)?;
     observe(StageStep::Prepared)?;
     drop(store);
@@ -481,7 +503,7 @@ pub(super) fn checkpoint(path: &Path) -> Result<(), RestoreError> {
     // Store's drop closes its readers before the writer but its checkpoint is
     // best effort. Checkpoint again on a literal path and check close ourselves.
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|_| stage_failed())?;
+        .map_err(checkpoint_error)?;
     conn.execute_batch(disk::checkpoint_pragmas())
         .map_err(checkpoint_error)?;
     let busy: i64 = conn
@@ -568,7 +590,21 @@ fn check_prepared(
 }
 
 fn checkpoint_error(error: rusqlite::Error) -> RestoreError {
-    if error.sqlite_error_code() == Some(ErrorCode::DiskFull) {
+    if cortexkit_store::sqlite_error_is_storage_full(&error) {
+        RestoreError::no_room(None)
+    } else {
+        stage_failed()
+    }
+}
+
+fn core_write_error(error: CoreError) -> RestoreError {
+    if matches!(
+        error,
+        CoreError::StoreFault {
+            kind: basal_core::error::StoreFault::Full,
+            ..
+        }
+    ) {
         RestoreError::no_room(None)
     } else {
         stage_failed()
@@ -576,7 +612,7 @@ fn checkpoint_error(error: rusqlite::Error) -> RestoreError {
 }
 
 fn write_error(error: io::Error, needs_bytes: Option<u64>) -> RestoreError {
-    if error.kind() == io::ErrorKind::StorageFull {
+    if super::error::is_full(error.kind()) {
         RestoreError::no_room(needs_bytes)
     } else {
         stage_failed()

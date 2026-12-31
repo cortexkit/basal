@@ -8,9 +8,11 @@ use cortexkit_restore::call::{Call, CallKind};
 use cortexkit_store_types::module_store_path;
 
 use super::handoff::verify_handoff;
-use super::inventory::{InventoryScratch, here_before_plan_with};
+use super::inventory::{InventoryScratch, lock_here, read_local_inventory};
 use super::run::{CheckedStep, LockedStep, current_step};
-use super::stage::{preflight, stage_restore};
+use super::stage::{preflight, stage_restore_with_progress};
+use super::swap::disk::{Observe, ReportProgress};
+use super::swap::scratch::{PlaceStage, clean_abandoned};
 use super::{RestoreError, RestoreErrorKind, swap};
 
 /// Reads or places a restore while Automations is stopped. Placement requires
@@ -29,6 +31,24 @@ pub async fn undo(call: &Call) -> Answer {
     undo_with(call, &current_step, now_ms, &mut swap::disk::unobserved).await
 }
 
+/// Runs the restore command, calling `worked` after each completed step.
+/// The caller controls how often progress is written to the command output.
+pub async fn with_progress(call: &Call, worked: impl FnMut()) -> Answer {
+    let mut observer = ReportProgress(worked);
+    if call.is_undo() {
+        undo_with(call, &current_step, now_ms, &mut observer).await
+    } else {
+        execute(
+            call,
+            || PathBuf::from(module_store_path("basal")),
+            &current_step,
+            &mut observer,
+        )
+        .await
+        .unwrap_or_else(refusal)
+    }
+}
+
 pub(super) async fn undo_with(
     call: &Call,
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
@@ -37,9 +57,9 @@ pub(super) async fn undo_with(
 ) -> Answer {
     let locked = match LockedStep::acquire_with(call, read).await {
         Ok(locked) => locked,
-        // A previous attempt at undo may have moved part of the data.
-        Err(error) => return Answer::refused(error.code(), "Automations could not start undo."),
+        Err(error) => return error.undo_refusal(),
     };
+    clean_locked_scratch(&locked);
     match swap::undo_observed(&locked, call, read, now, observer).await {
         Ok(swap::UndoOutcome::Nothing) => {
             Answer::new(AnswerResult::Nothing, "There was nothing to undo.")
@@ -48,7 +68,7 @@ pub(super) async fn undo_with(
             AnswerResult::Undone,
             "Automations has its earlier data again. Undo did not reverse any actions taken since the restore. Check what ran before repeating a request.",
         ),
-        Err(error) => error.refusal(),
+        Err(error) => error.undo_refusal(),
     }
 }
 
@@ -57,7 +77,7 @@ pub(super) async fn check_or_place_with(
     store_path: impl FnOnce() -> PathBuf,
     read: impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
 ) -> Answer {
-    execute(call, store_path, &read)
+    execute(call, store_path, &read, &mut swap::disk::unobserved)
         .await
         .unwrap_or_else(refusal)
 }
@@ -66,38 +86,49 @@ async fn execute(
     call: &Call,
     store_path: impl FnOnce() -> PathBuf,
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+    observer: &mut impl Observe,
 ) -> Result<Answer, RestoreError> {
     match (call.run.as_deref(), &call.kind) {
         (None, CallKind::Here) => {
             let store = store_path();
-            let data = store.parent().ok_or_else(here_unreadable)?;
+            let lock = lock_here(&store)?;
+            let data = lock.canonical_folder();
+            clean_abandoned(&lock, &[]);
             let scratch = InventoryScratch::create(data, [])?;
-            Ok(here_answer(here_before_plan_with(
-                call,
-                now_ms()?,
-                scratch.path(),
-                || store,
-                |_| Ok(()),
-            )?))
+            let here =
+                read_local_inventory(data, None, None, now_ms()?, scratch.path(), |_| Ok(()))?;
+            observer.worked();
+            Ok(here_answer(here))
         }
         (Some(_), CallKind::Here) => {
             let locked = LockedStep::acquire_with(call, read).await?;
-            read_here(&locked, now_ms()?)
+            clean_locked_scratch(&locked);
+            let answer = read_here(&locked, now_ms()?)?;
+            observer.worked();
+            Ok(answer)
         }
         (Some(_), CallKind::Check { .. }) => {
             let locked = LockedStep::acquire_with(call, read).await?;
-            check(&locked, now_ms()?, locked.recheck_with(call, read)).await
+            clean_locked_scratch(&locked);
+            check(
+                &locked,
+                now_ms()?,
+                locked.recheck_with(call, read),
+                observer,
+            )
+            .await
         }
         (Some(_), CallKind::TakeOver { replace: false, .. }) => {
             let locked = LockedStep::acquire_with(call, read).await?;
-            place(&locked, call, now_ms()?, read).await
+            clean_locked_scratch(&locked);
+            place(&locked, call, now_ms()?, read, observer).await
         }
         _ => Err(run_unknown()),
     }
 }
 
 fn read_here(locked: &LockedStep, now: i64) -> Result<Answer, RestoreError> {
-    let scratch = inventory_scratch(locked.checked_step(), None)?;
+    let scratch = inventory_scratch(locked, None)?;
     Ok(here_answer(locked.local_inventory(now, scratch.path())?))
 }
 
@@ -111,14 +142,18 @@ async fn check(
     locked: &LockedStep,
     now: i64,
     recheck: impl Future<Output = Result<(), RestoreError>>,
+    observer: &mut impl Observe,
 ) -> Result<Answer, RestoreError> {
     let handoff = verify_handoff(locked.checked_step().clone())?;
+    observer.worked();
     let store = handoff.store();
     preflight(&store.folder().join(store.file_name()))?;
+    observer.worked();
     let here_now = {
-        let scratch = inventory_scratch(locked.checked_step(), None)?;
+        let scratch = inventory_scratch(locked, None)?;
         locked.local_inventory(now, scratch.path())?
     };
+    observer.worked();
 
     recheck.await?;
     let mut answer = Answer::new(AnswerResult::WouldPlace, "Checked the automation copy.");
@@ -133,14 +168,21 @@ async fn place(
     call: &Call,
     now: i64,
     read: &impl AsyncFn(&Call) -> Result<CheckedStep, RestoreError>,
+    observer: &mut impl Observe,
 ) -> Result<Answer, RestoreError> {
     let step = locked.checked_step();
     let undo = step.undo_folder().ok_or_else(run_unknown)?;
     let handoff = verify_handoff(step.clone())?;
-    let stage = swap::reserve_stage(locked, call)?;
-    let scratch = inventory_scratch(step, Some(&stage))?;
-    let staged = stage_restore(locked, handoff, now, &stage)?;
-    let counts = swap::place_with(locked, call, &staged, scratch.path(), read).await?;
+    observer.worked();
+    let stage = PlaceStage {
+        path: swap::reserve_stage(locked, call)?,
+        undo,
+    };
+    let scratch = inventory_scratch(locked, Some(&stage.path))?;
+    let staged =
+        stage_restore_with_progress(locked, handoff, now, &stage.path, || observer.worked())?;
+    let counts =
+        swap::place_observed(locked, call, &staged, scratch.path(), read, observer).await?;
     Ok(placed_answer(undo, &counts, staged.summary()))
 }
 
@@ -156,15 +198,25 @@ fn placed_answer(undo: &Path, counts: &Counts, summary: &Summary) -> Answer {
 }
 
 fn inventory_scratch(
-    step: &CheckedStep,
+    locked: &LockedStep,
     stage: Option<&Path>,
 ) -> Result<InventoryScratch, RestoreError> {
+    let step = locked.checked_step();
     InventoryScratch::create(
-        step.data_folder(),
+        locked.restore_lock().canonical_folder(),
         [step.handoff_folder(), step.undo_folder(), stage]
             .into_iter()
             .flatten(),
     )
+}
+
+fn clean_locked_scratch(locked: &LockedStep) {
+    let step = locked.checked_step();
+    let protected: Vec<_> = [step.handoff_folder(), step.undo_folder()]
+        .into_iter()
+        .flatten()
+        .collect();
+    clean_abandoned(locked.restore_lock(), &protected);
 }
 
 fn refusal(error: RestoreError) -> Answer {

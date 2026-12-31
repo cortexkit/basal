@@ -13,6 +13,7 @@ use cortexkit_restore::run::Phase;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::error::is_full;
 use super::handoff::{LEASE_FILE, STORE_FILE};
 use super::inventory::{AtPlace, file_location};
 use super::run::{CheckedStep, LockedStep, is_link_or_reparse};
@@ -23,6 +24,7 @@ use super::{RestoreError, RestoreErrorKind};
 
 #[path = "swap_disk.rs"]
 pub(super) mod disk;
+pub(super) mod scratch;
 #[path = "undo_consume.rs"]
 mod undo_consume;
 #[path = "swap_undo.rs"]
@@ -43,42 +45,21 @@ const RECORD_LIMIT: usize = 16 * 1024;
 /// folder. With an empty undo directory, old staging debris can be discarded.
 /// The caller must keep the same lock through staging and placement.
 pub fn reserve_stage(locked: &LockedStep, call: &Call) -> Result<PathBuf, RestoreError> {
-    let paths = PlacePaths::checked(locked.checked_step(), call)?;
+    let paths = PlacePaths::checked(locked, call)?;
     match subc_os::create_private_directory_exclusive(&paths.stage) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(before_disk(error)),
     }
-    disk::check_private_directory(&paths.stage).map_err(before_disk)?;
-
-    // Validate the entire directory before discarding anything. In particular,
-    // an unexpected entry never becomes permission to clean other entries.
-    let mut leftovers = Vec::new();
-    for entry in fs::read_dir(&paths.stage).map_err(before_disk)? {
-        let entry = entry.map_err(before_disk)?;
-        let name = entry.file_name();
-        if !matches!(
-            name.to_str(),
-            Some(STORE_FILE | LEASE_FILE | "store.db-wal" | "store.db-shm" | "store.db-journal")
-        ) {
-            return Err(stage_failed());
-        }
-        let metadata = fs::symlink_metadata(entry.path()).map_err(before_disk)?;
-        if !metadata.is_file() || is_link_or_reparse(&metadata) {
-            return Err(stage_failed());
-        }
-        leftovers.push(entry.path());
-    }
-    for file in leftovers {
-        fs::remove_file(file).map_err(before_disk)?;
-    }
+    scratch::clear_flat(&paths.stage, true).map_err(before_disk)?;
     Ok(paths.stage)
 }
 
 /// Places a staged pair from [`reserve_stage`] and returns its recorded counts.
 /// The caller supplies an empty private scratch for the local inventory. It must
 /// not discard the staged folder on error: the intent may already be visible.
-pub(super) async fn place_with(
+#[cfg(test)]
+async fn place_with(
     locked: &LockedStep,
     call: &Call,
     staged: &StagedRestore,
@@ -96,7 +77,7 @@ pub(super) async fn place_with(
     .await
 }
 
-async fn place_observed(
+pub(super) async fn place_observed(
     locked: &LockedStep,
     call: &Call,
     staged: &StagedRestore,
@@ -105,7 +86,7 @@ async fn place_observed(
     observer: &mut impl disk::Observe,
 ) -> Result<Counts, RestoreError> {
     let step = locked.checked_step();
-    let paths = PlacePaths::checked(step, call)?;
+    let paths = PlacePaths::checked(locked, call)?;
     if staged.verified_handoff().checked_step() != step
         || staged.scratch_folder().as_os_str() != paths.stage.as_os_str()
     {
@@ -118,6 +99,7 @@ async fn place_observed(
         staged.writer_lease_sha256(),
     )
     .map_err(before_disk)?;
+    observer.worked();
 
     check_empty_scratch(inventory_scratch).map_err(|_| here_unreadable())?;
     disk::check_private_directory(inventory_scratch).map_err(|_| here_unreadable())?;
@@ -144,6 +126,7 @@ async fn place_observed(
         return Err(RestoreError::requests_changed());
     }
     step.check_loss(&here)?;
+    observer.worked();
     let intent = Intent {
         version: RECORD_VERSION,
         run: run_identity(step),
@@ -165,25 +148,29 @@ async fn place_observed(
         write_record_temporary(paths.undo, INTENT, &bytes, observer).map_err(before_disk)?;
     // From the first publication attempt on, even a disk failure can mean
     // that a new name is visible. Never report that the old data is unchanged.
-    disk::publish(&temporary, &paths.undo.join(INTENT), observer).map_err(|_| swap_failed())?;
+    disk::publish(&temporary, &paths.undo.join(INTENT), observer).map_err(after_place_intent)?;
+    observer.worked();
 
     let ready = paths.undo.join(READY);
-    disk::move_directory(&paths.stage, &ready, observer).map_err(|_| swap_failed())?;
-    intent.check_pair(&ready).map_err(|_| swap_failed())?;
+    disk::move_directory(&paths.stage, &ready, observer).map_err(after_place_intent)?;
+    intent.check_pair(&ready).map_err(after_place_intent)?;
+    observer.worked();
     locked
         .recheck_with(call, read)
         .await
         .map_err(|_| swap_unknown())?;
-    if disk::directory_present(paths.data).map_err(|_| swap_failed())? != intent.original.present()
+    if disk::directory_present(paths.data).map_err(after_place_intent)? != intent.original.present()
     {
         return Err(swap_unknown());
     }
     if intent.original.present() {
         disk::move_directory(paths.data, &paths.undo.join(ORIGINAL), observer)
-            .map_err(|_| swap_failed())?;
+            .map_err(after_place_intent)?;
+        observer.worked();
     }
-    disk::move_directory(&ready, paths.data, observer).map_err(|_| swap_failed())?;
-    intent.check_pair(paths.data).map_err(|_| swap_failed())?;
+    disk::move_directory(&ready, paths.data, observer).map_err(after_place_intent)?;
+    intent.check_pair(paths.data).map_err(after_place_intent)?;
+    observer.worked();
 
     let receipt = record_bytes(&Installed {
         version: RECORD_VERSION,
@@ -195,8 +182,9 @@ async fn place_observed(
         .await
         .map_err(|_| swap_unknown())?;
     let temporary = write_record_temporary(paths.undo, INSTALLED, &receipt, observer)
-        .map_err(|_| swap_failed())?;
-    disk::publish(&temporary, &paths.undo.join(INSTALLED), observer).map_err(|_| swap_failed())?;
+        .map_err(after_place_intent)?;
+    disk::publish(&temporary, &paths.undo.join(INSTALLED), observer).map_err(after_place_intent)?;
+    observer.worked();
     Ok(intent.counts)
 }
 
@@ -208,7 +196,8 @@ struct PlacePaths<'a> {
 }
 
 impl<'a> PlacePaths<'a> {
-    fn checked(step: &'a CheckedStep, call: &Call) -> Result<Self, RestoreError> {
+    fn checked(locked: &'a LockedStep, call: &Call) -> Result<Self, RestoreError> {
+        let step = locked.checked_step();
         let handoff = step.handoff_folder().ok_or_else(run_unknown)?;
         let undo = step.undo_folder().ok_or_else(run_unknown)?;
         if step.phase() != Phase::Place
@@ -221,7 +210,8 @@ impl<'a> PlacePaths<'a> {
         require_empty_undo(undo)?;
 
         let data = step.data_folder();
-        let parent = data.parent().ok_or_else(stage_failed)?;
+        let canonical = locked.restore_lock().canonical_folder();
+        let parent = canonical.parent().ok_or_else(stage_failed)?;
         let key = identity(
             b"stage",
             &[
@@ -229,7 +219,8 @@ impl<'a> PlacePaths<'a> {
                 path_identity(data).as_bytes(),
             ],
         );
-        let stage = parent.join(format!(".basal-restore-stage-{key}"));
+        let prefix = scratch::prefix("restore-stage", canonical);
+        let stage = parent.join(format!("{prefix}{key}"));
         check_disjoint(&stage, [data, undo, handoff])?;
         Ok(Self {
             data,
@@ -361,10 +352,18 @@ fn sync_record_temporary(
 }
 
 fn before_disk(error: io::Error) -> RestoreError {
-    if error.kind() == ErrorKind::StorageFull {
+    if is_full(error.kind()) {
         RestoreError::no_room(None)
     } else {
         stage_failed()
+    }
+}
+
+fn after_place_intent(error: io::Error) -> RestoreError {
+    if is_full(error.kind()) {
+        RestoreError::new(RestoreErrorKind::PlaceNeedsUndoSpace)
+    } else {
+        swap_failed()
     }
 }
 
