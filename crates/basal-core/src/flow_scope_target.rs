@@ -125,6 +125,15 @@ impl Runtime {
                 let id = audience["id"].as_str().ok_or_else(|| {
                     source::refused("invalid_request", "invalid approval audience")
                 })?;
+                let id = if id == "$self" {
+                    candidate
+                        .owner
+                        .as_deref()
+                        .and_then(crate::install::owner_agent)
+                        .ok_or_else(not_member)?
+                } else {
+                    id
+                };
                 let agents = self
                     .catalog()
                     .resolve_agents(&[&call.agent, id])

@@ -109,7 +109,12 @@ impl Reach {
     fn of(manifest: Option<&Manifest>) -> Self {
         manifest.map_or_else(Self::default, |m| Self {
             audience: m.audience.clone(),
-            digests: m.digest_sinks().map(|sink| sink.agent.clone()).collect(),
+            // The owner already matches before digest recipients are looked up.
+            digests: m
+                .digest_sinks()
+                .filter(|sink| sink.agent != "$self")
+                .map(|sink| sink.agent.clone())
+                .collect(),
         })
     }
 }
@@ -1301,9 +1306,9 @@ fn entries(
             if let Some(ends) = m.ends() {
                 value["ends"] = json!(ends);
             }
-            // A template or persona manifest may address its own agent as
-            // `$self`. The stored manifest keeps the placeholder; the reader
-            // must see the instance's agent instead. That agent is the same
+            // An agent-owned manifest may address its own agent as `$self`.
+            // The stored manifest keeps the placeholder; the reader must see
+            // the flow's owner instead. That agent is the same
             // one the entry's `owner` names (the flows.owner column the row
             // query stored there), not a re-resolved alias. No other audience
             // kind carries a placeholder, so only the `$self` agent audience
@@ -1618,7 +1623,14 @@ fn render_trigger(trigger: &Trigger) -> String {
                 &event
                     .header_match
                     .iter()
-                    .map(|(key, value)| format!("{key} {value}"))
+                    .map(|(key, value)| {
+                        let label = if value == "$self" {
+                            "this Fonso"
+                        } else {
+                            value
+                        };
+                        format!("{key} {label}")
+                    })
                     .collect::<Vec<_>>()
                     .join(", "),
             );

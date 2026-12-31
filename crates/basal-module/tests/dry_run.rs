@@ -21,6 +21,105 @@ fn dry_run(f: &Fixture, caller: &Caller, params: Value) -> Result<Value, String>
         .map_err(|e| format!("{}: {}", e.code, e.message))
 }
 
+#[test]
+fn own_flow_self_wakes_only_its_owner_in_preview_and_on_schedule() {
+    let f = fixture("own-flow-self", Options::with_worker());
+    let script = r#"
+        const digest = {title: 'Check in', body: 'Time to check in.'};
+        try { await sink.digest(self.agent_id, digest, 'wake'); } catch (_) {}
+        try { await sink.digest('ALF', digest, 'wake'); } catch (_) {}
+        return self.agent_id;
+    "#;
+    for (id, written) in [("own-placeholder", "$self"), ("own-explicit", "SYNAPSE")] {
+        let mut manifest = schedule_manifest(id, json!({"interval":"1h"}));
+        manifest["sinks"] = json!([{"agent":written,"digest_max":"wake"}]);
+        let installed = install(&f, &agent("SYNAPSE"), script, &manifest);
+        let summary = dry_run(
+            &f,
+            &agent("SYNAPSE"),
+            json!({"flow_id":id,"version":1,"trigger":{"kind":"synthetic"}}),
+        )
+        .unwrap();
+        let preview = &summary["runs"][0];
+        assert_eq!(preview["result"], "SYNAPSE", "{preview}");
+        assert_eq!(preview["calls"][0]["action"], "captured", "{preview}");
+        assert_eq!(preview["calls"][1]["action"], "refused", "{preview}");
+        assert!(f.consent.decide(
+            installed["card_id"].as_str().unwrap(),
+            basal_host::CardDecision::Approve,
+            "operator"
+        ));
+        f.module
+            .rt
+            .store()
+            .read(|c| {
+                let approved = basal_core::install::approved(c, id)?.unwrap();
+                assert_eq!(approved.manifest, manifest.to_string());
+                assert_eq!(
+                    approved.code_hash,
+                    basal_core::ids::code_hash(script, &manifest.to_string())
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert!(f.mock.effects().is_empty(), "preview never delivers");
+    f.clock.advance(3_600_000);
+    assert_eq!(
+        f.module
+            .rt
+            .scheduler()
+            .unwrap()
+            .tick()
+            .unwrap()
+            .planned
+            .len(),
+        2
+    );
+    f.module.engine.run_until_idle(50).unwrap();
+    let effects = f.mock.effects();
+    assert_eq!(effects.len(), 2, "{effects:?}");
+    for effect in effects {
+        let args: Value = serde_json::from_str(&effect.args).unwrap();
+        assert_eq!(args["agent"], "SYNAPSE", "{args}");
+        assert_eq!(args["action"], "wake", "{args}");
+    }
+}
+
+#[test]
+fn own_flow_self_refuses_no_owner_foreign_grants_and_named_audience_sinks() {
+    let f = fixture("own-flow-refused", Options::default());
+    let mut manifest = events_manifest("own-refused");
+    manifest["sinks"] = json!([{"agent":"$self","digest_max":"wake"}]);
+    let refuse = |caller: &Caller, manifest: &Value| {
+        f.module
+            .handle(
+                caller,
+                "flow.install",
+                json!({"script":"return 1;","manifest":manifest.to_string()}),
+            )
+            .unwrap_err()
+    };
+    for caller in [Caller::Operator, Caller::Local] {
+        let error = refuse(&caller, &manifest);
+        assert_eq!(error.code, "self_requires_package");
+        assert!(error.message.contains("needs an owning Fonso"));
+    }
+    manifest["claims"] = json!([{"agent":"ALF","source_kind":"mail"}]);
+    assert_eq!(
+        refuse(&agent("SYNAPSE"), &manifest).code,
+        "foreign_agent_target"
+    );
+    manifest.as_object_mut().unwrap().remove("claims");
+    manifest["audience"] = json!({"kind":"agent","id":"$self"});
+    let error = refuse(&agent("SYNAPSE"), &manifest);
+    assert_eq!(error.code, "audience_sink_named");
+    assert!(
+        error.message.contains(r#"write "agent": "$audience""#),
+        "{error:?}"
+    );
+}
+
 /// A flow that only events start has no fires to replay. Its preview makes the
 /// same checks and gives the same reply as ever, but no scratch store.
 #[test]
