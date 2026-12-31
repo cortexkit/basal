@@ -96,6 +96,7 @@ type CoreClose = dyn Fn() -> std::result::Result<(), WireError> + Send + Sync;
 struct CustodyAttempt {
     name: String,
     input: Value,
+    timeout: Duration,
     reply: mpsc::SyncSender<std::result::Result<Value, WireError>>,
 }
 
@@ -142,7 +143,7 @@ impl Transport for FakeTransport {
         module: &str,
         name: &str,
         input: Value,
-        _: &basal_host::transport::RunToolOptions,
+        options: &basal_host::transport::RunToolOptions,
     ) -> std::result::Result<Value, WireError> {
         assert_eq!(run, "codemode:r");
         assert!(matches!(module, "notes" | "broca"), "{module}");
@@ -153,6 +154,7 @@ impl Transport for FakeTransport {
                 .send(CustodyAttempt {
                     name: name.into(),
                     input,
+                    timeout: options.reply_timeout,
                     reply,
                 })
                 .unwrap();
@@ -4321,6 +4323,7 @@ fn running_hold_spends_wall_time_and_ends_at_the_wall_deadline() {
     let (_, pull) = f.provider_held_with(running_held_reply(), 10_100);
     f.clock.set(20_100);
     let withdraw = f.custody_attempt("tool.withdraw");
+    assert!(withdraw.input.get("reason").is_none());
     withdraw
         .reply
         .send(Ok(json!({"answer":"withdrawn"})))
@@ -4365,6 +4368,136 @@ fn cancel_while_provider_held_withdraws_before_closing_scope() {
     );
 }
 
+#[test]
+fn tagged_withdrawal_takes_back_held_and_unanswered_calls_in_parallel() {
+    let f = Fixture::new();
+    let (held_call, _pull) = f.provider_held();
+    for position in 1..IN_FLIGHT as u64 {
+        f.issue(position, "read", json!({}));
+    }
+    let calls = (1..IN_FLIGHT).map(|_| f.attempt()).collect::<Vec<_>>();
+    let supervisor = f.supervisor.clone();
+    let cancelled = spawn_bounded(move || {
+        supervisor
+            .cancel_with_started("r", Some("future_stop_v2"))
+            .unwrap()
+            .0
+            .unwrap()
+    });
+    // Every withdrawal must be in flight before any provider answers, with
+    // its own short deadline, not a series of two-second waits.
+    let mut pending = BTreeMap::new();
+    for _ in 0..IN_FLIGHT {
+        let withdraw = f.custody_attempt("tool.withdraw");
+        assert_eq!(withdraw.input["reason"], "future_stop_v2");
+        assert!(withdraw.timeout <= Duration::from_secs(2));
+        let key = withdraw.input["call_key"].as_str().unwrap().to_owned();
+        assert!(pending.insert(key, withdraw.reply).is_none());
+    }
+    pending
+        .remove(&held_call.key)
+        .unwrap()
+        .send(Ok(json!({"answer":"withdrawn"})))
+        .unwrap();
+    for (position, answer) in [
+        (1, json!({"answer":"withdrawn"})),
+        (
+            2,
+            json!({"answer":"completed","result_retained":true,"result":{"content":[{"type":"text","text":"done"}]}}),
+        ),
+    ] {
+        pending
+            .remove(&store::call_key("r", position))
+            .unwrap()
+            .send(Ok(answer))
+            .unwrap();
+    }
+    for reply in pending.into_values() {
+        reply.send(Ok(json!({"answer":"unknown_call"}))).unwrap();
+    }
+    assert_eq!(cancelled.join("tagged cancellation")["status"], "cancelled");
+    let recorded = f.calls();
+    assert_eq!(recorded[0].outcome, Outcome::Withdrawn);
+    assert_eq!(recorded[1].outcome, Outcome::OutcomeUnknown);
+    assert_eq!(recorded[1].code.as_deref(), Some("not_started"));
+    assert_eq!(recorded[2].outcome, Outcome::Ok);
+    assert_eq!(recorded[3].outcome, Outcome::OutcomeUnknown);
+    assert_eq!(recorded[3].code.as_deref(), Some("no_outcome"));
+    drop(calls);
+}
+
+#[test]
+fn tagged_withdrawal_after_a_cut_repeats_before_scope_close() {
+    let f = Fixture::new();
+    let (call, _pull) = f.provider_held();
+    let supervisor = f.supervisor.clone();
+    let cut = spawn_bounded(move || supervisor.cancel("r").unwrap().unwrap());
+    let first = f.custody_attempt("tool.withdraw");
+    assert_eq!(first.input["call_key"], call.key);
+    assert!(first.input.get("reason").is_none());
+
+    let (ack, done) = mpsc::sync_channel(1);
+    f.supervisor.0.active.lock().unwrap()["r"]
+        .send(Event::Cancel {
+            reason: Some("person_stopped".into()),
+            ack,
+        })
+        .unwrap();
+    first.reply.send(Ok(json!({"answer":"withdrawn"}))).unwrap();
+    let repeat = f.custody_attempt("tool.withdraw");
+    assert_eq!(repeat.input["call_key"], call.key);
+    assert_eq!(repeat.input["reason"], "person_stopped");
+    assert!(
+        !f.host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "core_close")
+    );
+    assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    repeat
+        .reply
+        .send(Ok(json!({"answer":"unknown_call"})))
+        .unwrap();
+    assert_eq!(cut.join("request cut")["status"], "cancelled");
+    assert_eq!(f.calls()[0].outcome, Outcome::Withdrawn);
+    assert!(matches!(
+        done.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(f.custody_attempts.try_recv().is_err());
+}
+
+#[test]
+fn restart_with_a_held_call_sends_no_withdrawal() {
+    let f = Fixture::new();
+    let (_call, pull) = f.provider_held();
+    f.supervisor.stop_for_restart();
+    assert_eq!(f.terminal()["error"]["code"], "basal_restarted");
+    drop(pull);
+    f.supervisor.shutdown().unwrap();
+    assert_eq!(
+        f.host.custody_count.load(Ordering::SeqCst),
+        1,
+        "only the late-results read"
+    );
+}
+
+#[test]
+fn a_cut_alone_does_not_withdraw_an_unanswered_call() {
+    let f = Fixture::new();
+    f.standard();
+    f.issue(0, "read", json!({}));
+    let _call = f.attempt();
+    assert_eq!(
+        f.supervisor.cancel("r").unwrap().unwrap()["status"],
+        "cancelled"
+    );
+    assert_eq!(f.host.custody_count.load(Ordering::SeqCst), 0);
+    assert_eq!(f.calls()[0].outcome, Outcome::OutcomeUnknown);
+}
+
 /// The person's time is used up: the call ends as an error the program can
 /// catch, and the program goes on. What the error says depends on what the
 /// provider answers, because the person may have said yes at the last moment.
@@ -4387,10 +4520,9 @@ fn a_program_goes_on_when_no_person_answers() {
         f.clock.set(600_099);
         assert!(f.custody_attempts.try_recv().is_err(), "still time left");
         f.clock.set(600_100);
-        f.custody_attempt("tool.withdraw")
-            .reply
-            .send(Ok(answer))
-            .unwrap();
+        let withdraw = f.custody_attempt("tool.withdraw");
+        assert!(withdraw.input.get("reason").is_none());
+        withdraw.reply.send(Ok(answer)).unwrap();
         let delivery = f.delivery();
         assert_eq!(delivery.position, 0);
         assert_eq!(delivery.settlement, Settlement::Rejected);

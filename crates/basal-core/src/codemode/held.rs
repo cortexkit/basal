@@ -189,19 +189,19 @@ pub(super) fn withdraw(
     module: &str,
     request: cortexkit_role_tool_provider::withdraw::WithdrawArguments,
     mut options: basal_host::transport::RunToolOptions,
+    reason: Option<&str>,
 ) -> Withdrawal {
     use cortexkit_role_tool_provider::withdraw::{CompletedResult, WithdrawAnswer};
+    let mut arguments = serde_json::to_value(&request).unwrap();
+    if let Some(reason) = reason {
+        arguments["reason"] = reason.into();
+    }
     let until = Instant::now() + Duration::from_secs(2);
     let mut backoff = Duration::from_millis(25);
     loop {
         options.reply_timeout = until.saturating_duration_since(Instant::now());
-        let reply = transport.role_for_run(
-            route,
-            module,
-            "tool.withdraw",
-            serde_json::to_value(&request).unwrap(),
-            &options,
-        );
+        let reply =
+            transport.role_for_run(route, module, "tool.withdraw", arguments.clone(), &options);
         match reply {
             Err(error) if transient(&error) && Instant::now() + backoff < until => {
                 thread::sleep(backoff);

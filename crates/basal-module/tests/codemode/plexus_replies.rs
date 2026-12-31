@@ -339,6 +339,58 @@ fn withdrawal_only_promises_nothing_ran_before_the_provider_claim() {
     }
 }
 
+fn stop_withdrawal(reason: Value, expected_reason: Option<&str>, provider_reply: Value) {
+    let rig = rig("plexus-stop-withdrawal", false);
+    let mut provider = Provider::new(held_sample!("hold"));
+    provider.withdrawal = Some(provider_reply);
+    *rig.core.plexus_replay.lock().unwrap() = Some(provider);
+    let run = begin_hold(&rig, SAVE);
+    let request = ToolCallRequest::new("tool.withdraw", json!({"call_key":"held","reason":reason}));
+    let withdraw = || {
+        rig.fixture
+            .module
+            .handle_tool(&held_context(), request.clone(), Duration::ZERO)
+            .unwrap()
+    };
+    let first = withdraw();
+    assert_eq!(
+        first,
+        json!({"answer":"already_started","outcome":"unknown"})
+    );
+    assert_eq!(withdraw(), first);
+    replay(&rig, |provider| {
+        assert_eq!(provider.calls.len(), 1);
+        let mut expected = json!({
+            "call_key":provider.calls[0].1,
+            "scope":{"owner":"reserved:prefrontal","ref":run,"scope_epoch":19}
+        });
+        if let Some(reason) = expected_reason {
+            expected["reason"] = json!(reason);
+        }
+        assert_eq!(provider.withdrawals.as_slice(), &[expected]);
+    });
+    let cancelled = call(&rig, "held", SAVE, WAIT);
+    assert_eq!(cancelled["structuredContent"]["status"], "cancelled");
+    assert_eq!(
+        cancelled["structuredContent"]["calls"][0]["outcome"],
+        "withdrawn"
+    );
+}
+
+#[test]
+fn a_person_stop_withdrawal_reaches_the_provider_and_keeps_its_saved_answer() {
+    stop_withdrawal(
+        json!("person_stopped"),
+        Some("person_stopped"),
+        json!({"answer":"withdrawn"}),
+    );
+}
+
+#[test]
+fn a_malformed_stop_withdrawal_reason_is_ignored_without_a_refusal() {
+    stop_withdrawal(json!("Person Stopped"), None, json!({"answer":"withdrawn"}));
+}
+
 #[test]
 fn vendor_error_keeps_the_service_message_in_the_caught_error() {
     let vector: Value = serde_json::from_str(include_str!(
