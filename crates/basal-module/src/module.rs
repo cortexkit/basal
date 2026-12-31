@@ -120,12 +120,21 @@ impl Module {
 
     pub(crate) fn guard_flow_tool(&self) -> Result<(), subc_protocol::ErrorBody> {
         if self.automations_held() {
-            let refusal = crate::ops::OpError::restore_pending();
+            let refusal = self.held_restore_refusal();
             let mut error = subc_protocol::ErrorBody::new(refusal.code, refusal.message);
             error.detail = refusal.detail;
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) fn held_restore_refusal(&self) -> crate::ops::OpError {
+        let refusal = crate::ops::OpError::restore_pending();
+        if self.held_catalog_handoff.release_recorded() {
+            refusal.awaiting_restore_restart()
+        } else {
+            refusal
+        }
     }
 
     #[cfg(feature = "test-support")]

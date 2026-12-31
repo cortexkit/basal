@@ -15,7 +15,7 @@ use basal_core::{
 };
 use serde_json::{Value, json};
 
-use super::{Caller, OpError, Request};
+use super::{Caller, Choice, OpError, Request};
 use crate::{module::Module, serve::WireRequest};
 
 #[cfg(test)]
@@ -62,7 +62,21 @@ pub(super) async fn prepare(
         if snapshot.held_count() == 0 {
             return Err(super::not_ready(&Caller::Operator));
         }
-        let (findings, review) = gather(&module, &snapshot, Instant::now() + BATCH_BUDGET, check)?;
+        let (findings, review) = if let Request::Submit {
+            review_id,
+            choice: Choice::KeepAllOff,
+            ..
+        } = &request
+        {
+            // Nothing is being authorized to run, so reuse the evidence from
+            // the review the person saw. The writer also rechecks it locally.
+            let Some(rechecked) = module.saved_restore_findings(&snapshot, review_id)? else {
+                return released(&module, &request).map(Prepared::Answer);
+            };
+            rechecked
+        } else {
+            gather(&module, &snapshot, Instant::now() + BATCH_BUDGET, check)?
+        };
         Ok(Prepared::Held {
             request,
             run: run.to_owned(),

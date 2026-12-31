@@ -265,7 +265,7 @@ async fn malformed_checker_batches_never_clear_a_read_or_submission() {
         (STATUS, json!({})),
         (
             SUBMIT,
-            json!({"run": RUN, "review_id": REVIEW, "choice": "keep_all_off"}),
+            json!({"run": RUN, "review_id": REVIEW, "choice": "switch_back_on"}),
         ),
     ] {
         let before = lookups.load(Ordering::SeqCst);

@@ -324,6 +324,9 @@ fn check(conn: &Connection, target: &RestoredResumeTarget) -> ResumeResult<()> {
     agent_move::refuse_held_flow(conn, flow)?;
     let facts =
         FlowFacts::load(conn, flow)?.ok_or_else(|| InstallError::NoSuchFlow(flow.clone()))?;
+    if facts.restore_schedule_unreadable(conn, flow)? {
+        return Err(InstallError::RestoreScheduleUnreadable);
+    }
     if let Some(refusal) = facts.enable_refusal() {
         return Err(refusal.install(flow));
     }

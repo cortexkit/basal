@@ -254,7 +254,7 @@ impl Package {
 impl Module {
     /// Record a restore decision after the caller verifies completion with the
     /// restore service and, for a reviewed decision, authenticates the operator
-    /// and gathers fresh permission and replacement findings for the candidate flows.
+    /// and has findings from the current review for the candidate flows.
     pub(crate) fn finish_restore(
         &self,
         run: &str,
@@ -357,7 +357,7 @@ impl Module {
                 Err(OpError::new("catalog_unavailable", error.to_string()))
             }
             Err(Failure::Store(basal_core::CoreError::Unavailable(_))) if held => {
-                Err(OpError::restore_pending())
+                Err(self.held_restore_refusal())
             }
             Err(Failure::Store(error)) => {
                 Err(OpError::new("storage_unavailable", error.to_string()))
@@ -374,7 +374,7 @@ impl Module {
             {
                 Ok(())
             }
-            Ok(_) | Err(basal_core::CoreError::Unavailable(_)) => Err(OpError::restore_pending()),
+            Ok(_) | Err(basal_core::CoreError::Unavailable(_)) => Err(self.held_restore_refusal()),
             Err(error) => Err(OpError::new("storage_unavailable", error.to_string())),
         }
     }

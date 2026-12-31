@@ -1026,16 +1026,18 @@ fn add_restore_row(value: &mut Value, review: &basal_core::restore_at_rest::revi
             .as_str()
             .is_some_and(|id| review.timing_unknown(id))
         {
-            value["trigger"] = Value::Null;
-            value["when"] = Value::Null;
-            value.as_object_mut().expect("flow row").remove("ends");
-            value
-                .as_object_mut()
-                .expect("flow row")
-                .remove("expires_at_ms");
+            hide_restore_timing(value);
         }
         value["restore"] = restore;
     }
+}
+
+fn hide_restore_timing(value: &mut Value) {
+    value["trigger"] = Value::Null;
+    value["when"] = Value::Null;
+    let row = value.as_object_mut().expect("flow row");
+    row.remove("ends");
+    row.remove("expires_at_ms");
 }
 
 fn stored_text(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
@@ -1300,6 +1302,15 @@ fn entries(
             value["disabled"]["reason"] = json!(flow_causes::RESTORE_HOME_UNCONFIRMED);
             flow_causes::row(&mut value["disabled"], Fact::RestoreHomeUnconfirmed);
         }
+        let unreadable_schedule = !held && !removed && facts.restore_schedule_unreadable(c, &flow_id)?;
+        if unreadable_schedule {
+            value["disabled"] = json!({
+                "by":"restore", "code":"restored",
+                "reason":basal_core::flow_actions::RESTORE_SCHEDULE_UNREADABLE,
+            });
+            flow_causes::row(&mut value["disabled"], Fact::RestoreScheduleUnreadable);
+            actions.retain(|&action| action != basal_core::flow_actions::RESUME);
+        }
         value["allowed_actions"] = json!(actions);
         let persona_title: Option<String> = r.get(22)?;
         if let Some(id) = r.get::<_, Option<String>>(15)? {
@@ -1331,7 +1342,7 @@ fn entries(
         } else {
             r.get(12)?
         };
-        Ok((value, text, package, params, expires_at,r.get::<_,Option<String>>(14)?,approved.is_some(),restored,r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?,bound,restore_paused))
+        Ok((value, text, package, params, expires_at,r.get::<_,Option<String>>(14)?,approved.is_some(),restored,r.get::<_,Option<String>>(20)?,manager,r.get::<_,Option<String>>(26)?,removed,waiting_attempt,r.get::<_,bool>(43)?,bound,restore_paused,unreadable_schedule))
     })?.collect::<basal_core::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
     let mut display_cache = copy_display::ApprovedDisplays::default();
@@ -1353,6 +1364,7 @@ fn entries(
         registered,
         bound,
         restore_paused,
+        unreadable_schedule,
     ) in rows
     {
         let flow_id = value["flow_id"].as_str().expect("flow id").to_owned();
@@ -1478,6 +1490,9 @@ fn entries(
         {
             value["title"] = json!(title);
             value["name"] = json!(Name::plain(title));
+        }
+        if unreadable_schedule {
+            hide_restore_timing(&mut value);
         }
         entries.push(Entry {
             value,

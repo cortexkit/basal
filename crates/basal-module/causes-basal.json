@@ -312,6 +312,12 @@
       "values": []
     },
     {
+      "code": "restore_schedule_unreadable",
+      "group": "settings",
+      "about": "This automation's saved schedule can't be read, so it stays off. Remove it and set it up again.",
+      "values": []
+    },
+    {
       "code": "restore_stage_failed",
       "group": "disk",
       "about": "Automations could not prepare the backup copy for use. The original data is unchanged.",

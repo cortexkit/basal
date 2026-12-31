@@ -17,7 +17,7 @@ use super::{
         FLOW, REMINDER_DUE, assert_error, checks, finished, no_checks, projection, projection_with,
         reminder, request,
     },
-    submit_tests::{KEEP, SWITCH, receipt, saved, scheduled, submit},
+    submit_tests::{KEEP, SWITCH, receipt, save_for_submit, saved, scheduled, submit},
     *,
 };
 use crate::{
@@ -257,21 +257,19 @@ async fn simultaneous_conflicting_submits_record_only_one_choice_and_restart() {
 async fn conflicting_submits(first: &str, second: &str) {
     let fixture = eligible_fixture(|_| {});
     let store = fixture.module().rt.store();
-    let review = projection_with(&fixture, |_| cleared()).0;
+    let (review, findings) = projection_with(&fixture, |_| cleared());
+    save_for_submit(&fixture, &review, &findings);
     assert!(review.would_resume().contains(FLOW));
     let id = review.review_id();
     let expected = receipt(id, first);
     let (begin_second, start_second) = oneshot::channel();
-    let (ready, second_has_snapshot) = oneshot::channel();
-    let (open_checker, checker_permit) = mpsc::channel();
     let (open_writer, writer_permit) = mpsc::channel();
     store.on_next_write_for_test(move || {
-        open_checker.send(()).unwrap();
         writer_permit
             .recv_timeout(TIMEOUT)
             .expect("second submit did not reach the service");
     });
-    let mut at_first_active = Some((begin_second, second_has_snapshot));
+    let mut at_first_active = Some(begin_second);
     let mut at_second_active = Some(open_writer);
     let mut script = finished(run_report(RUN, "finished"));
     script.extend(finished(run_report(RUN, "finished")));
@@ -283,13 +281,9 @@ async fn conflicting_submits(first: &str, second: &str) {
         script,
         async |index| match index {
             1 => {
-                // Give both submissions a snapshot of the held review before the first can commit.
-                let (begin_second, second_has_snapshot) = at_first_active.take().unwrap();
-                begin_second.send(()).unwrap();
-                tokio::time::timeout(TIMEOUT, second_has_snapshot)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                // Start the competing request. The first writer waits until
+                // the second reaches the service with its own local recheck.
+                at_first_active.take().unwrap().send(()).unwrap();
             }
             3 => at_second_active.take().unwrap().send(()).unwrap(),
             4 => assert_eq!(saved(store).as_ref(), Some(&expected)),
@@ -300,14 +294,7 @@ async fn conflicting_submits(first: &str, second: &str) {
                 submit(&fixture, service, id, first, eligible_checks),
                 async {
                     start_second.await.unwrap();
-                    submit(&fixture, service, id, second, move |snapshot, deadline| {
-                        ready.send(()).unwrap();
-                        checker_permit
-                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                            .unwrap();
-                        eligible_checks(snapshot, deadline)
-                    })
-                    .await
+                    submit(&fixture, service, id, second, eligible_checks).await
                 },
             );
             assert_eq!(winner.unwrap(), expected);
@@ -353,7 +340,7 @@ async fn change_while_service_checks(
         },
         async |service| {
             let module = fixture.module().clone();
-            let result = submit(fixture, service, id, KEEP, move |snapshot, deadline| {
+            let result = submit(fixture, service, id, SWITCH, move |snapshot, deadline| {
                 // A separate store reader must finish while the checker is still waiting.
                 let (read, observed) = mpsc::channel();
                 let reader = std::thread::spawn(move || {

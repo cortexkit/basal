@@ -13,6 +13,7 @@ use crate::{Result, agent_move, persona_off, replacement_stop};
 pub const PAUSE: &str = "pause";
 pub const RESUME: &str = "resume";
 pub const UNINSTALL: &str = "uninstall";
+pub const RESTORE_SCHEDULE_UNREADABLE: &str = "This automation's saved schedule can't be read, so it stays off. Remove it and set it up again.";
 
 /// How to display the replacement labels on a flow's visible stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +197,21 @@ impl FlowFacts {
 
     pub fn restore_home_unconfirmed(&self) -> bool {
         self.restore_home_unconfirmed
+    }
+
+    /// Only a live row still paused by restore needs to read the saved
+    /// schedule. A flow with no schedule has nothing to check.
+    pub fn restore_schedule_unreadable(&self, conn: &Connection, flow_id: &str) -> Result<bool> {
+        if self.removed || self.enabled || self.disabled_by.as_deref() != Some(RESTORE_HOLD) {
+            return Ok(false);
+        }
+        match crate::schedule::table::load(conn, flow_id)
+            .and_then(|row| row.map(|row| row.compiled()).transpose())
+        {
+            Ok(_) => Ok(false),
+            Err(crate::CoreError::Corrupt(_)) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     /// Prefrontal keeps this copy in place, so only it can remove the copy.

@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use basal_host::catalog_snapshot::CatalogSnapshot;
+use basal_host::{catalog_snapshot::CatalogSnapshot, transport::WireError};
 use rusqlite::Transaction;
 use serde_json::json;
 
@@ -88,6 +88,7 @@ struct Vault {
     catalog_reads: AtomicUsize,
     max_timeout: Duration,
     wait_out_timeout: bool,
+    fast_flow: Option<&'static str>,
     here: bool,
 }
 
@@ -99,6 +100,7 @@ impl Vault {
             catalog_reads: AtomicUsize::new(0),
             max_timeout: Duration::from_secs(1),
             wait_out_timeout: false,
+            fast_flow: None,
             here: true,
         }
     }
@@ -160,7 +162,7 @@ impl Transport for Vault {
                 .expect("unexpected status call");
             calls.remove(index).unwrap()
         };
-        if self.wait_out_timeout {
+        if self.wait_out_timeout && params["flow_install_id"].as_str() != self.fast_flow {
             std::thread::sleep(timeout);
         }
         call.reply
@@ -210,23 +212,27 @@ fn cached_answers_expire_even_after_a_repeat_read() {
         ),
         silence("second"),
     ]);
-    assert!(matches!(
-        snapshot.own_computer_checks(store, &vault, deadline(), &cache),
-        Err(CoreError::Unavailable(_))
-    ));
+    let first = snapshot
+        .own_computer_checks(store, &vault, deadline(), &cache)
+        .unwrap();
+    assert_eq!(first.iter().filter(|(_, row)| row.key_confirmed).count(), 1);
     vault.assert_finished(2);
-    let received_at = cache.0.lock().unwrap().values().next().unwrap().received_at;
+    let completed_at = cache.0.lock().unwrap().as_ref().unwrap().completed_at;
 
-    let vault = Vault::new([silence("second")]);
-    assert!(matches!(
-        snapshot.own_computer_checks(store, &vault, deadline(), &cache),
-        Err(CoreError::Unavailable(_))
-    ));
-    vault.assert_finished(1);
-    for entry in cache.0.lock().unwrap().values_mut() {
-        assert_eq!(entry.received_at, received_at);
-        entry.received_at -= CACHE_LIFETIME;
-    }
+    let vault = Vault::new([]);
+    let repeat = snapshot
+        .own_computer_checks(store, &vault, deadline(), &cache)
+        .unwrap();
+    assert_eq!(
+        repeat.iter().filter(|(_, row)| row.key_confirmed).count(),
+        1
+    );
+    vault.assert_finished(0);
+    let mut entry = cache.0.lock().unwrap();
+    let saved = entry.as_mut().unwrap();
+    assert_eq!(saved.completed_at, completed_at);
+    saved.completed_at = completed_at.map(|at| at - CACHE_LIFETIME);
+    drop(entry);
 
     let vault = Vault::new([silence("first"), silence("second")]);
     let checks = snapshot
@@ -524,7 +530,7 @@ fn wire_errors_share_unavailable_facts_without_masking_answered_rows() {
 }
 
 #[test]
-fn a_silent_vault_is_asked_only_for_the_first_batch_of_300_held_rows() {
+fn a_large_review_keeps_early_answers_and_completes_at_the_chain_limit() {
     let fixture = Fixture::new("own-key-batch");
     let store = fixture.store();
     store
@@ -544,27 +550,51 @@ fn a_silent_vault_is_asked_only_for_the_first_batch_of_300_held_rows() {
     hold(store);
     let snapshot = read_store(store).unwrap().unwrap();
     assert_eq!(snapshot.held_count(), 300);
-    let mut vault = Vault::new((0..BATCH_SIZE).map(|index| {
+    let scripted = |index: usize| {
         script(
             &format!("keyed-{index:03}"),
             &["key"],
-            Err(WireError::TimedOut("no reply".into())),
+            if index == 0 {
+                Ok(json!({"items":[item("key", "granted", RECORD)]}))
+            } else {
+                Err(WireError::TimedOut("no reply".into()))
+            },
         )
-    }));
+    };
+    let mut vault = Vault::new((0..BATCH_SIZE).map(scripted));
     vault.wait_out_timeout = true;
+    // Let one answer arrive immediately while the other lookups use the rest
+    // of this read's budget.
+    vault.fast_flow = Some("keyed-000");
 
-    // Far away, so that a slow test computer can't be mistaken for a slow
-    // vault. Only one batch is requested when none of its calls gets a reply.
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let batch = snapshot
-        .own_computer_checks(store, &vault, deadline, &OwnKeyCache::default())
-        .unwrap();
+    let cache = OwnKeyCache::default();
+    let budget = REVIEW_RESERVE + Duration::from_millis(750);
+    assert!(matches!(
+        snapshot.own_computer_checks(store, &vault, Instant::now() + budget, &cache),
+        Err(CoreError::Unavailable(_))
+    ));
     vault.assert_finished(BATCH_SIZE);
+
+    cache.0.lock().unwrap().as_mut().unwrap().started_at -= Duration::from_secs(61);
+    let mut vault = Vault::new((BATCH_SIZE..2 * BATCH_SIZE).map(scripted));
+    vault.wait_out_timeout = true;
+    assert!(matches!(
+        snapshot.own_computer_checks(store, &vault, Instant::now() + budget, &cache),
+        Err(CoreError::Unavailable(_))
+    ));
+    vault.assert_finished(BATCH_SIZE);
+
+    cache.0.lock().unwrap().as_mut().unwrap().started_at -= Duration::from_secs(59);
+    let vault = Vault::new([]);
+    let batch = snapshot
+        .own_computer_checks(store, &vault, deadline(), &cache)
+        .unwrap();
+    vault.assert_finished(0);
     assert_eq!(batch.len(), 300);
     let mut by_digest: BTreeMap<_, _> = batch.into_iter().collect();
-    let findings = snapshot.gather(&vault, deadline, |row| {
+    let findings = snapshot.gather(&vault, deadline(), |row| {
         let check = by_digest.remove(&row.digest).unwrap();
-        if row.flow_id == "z-keyless" {
+        if matches!(row.flow_id, "z-keyless" | "keyed-000") {
             assert_eq!(check.permission, Permission::Cleared);
         } else {
             assert_eq!(check.permission, Permission::Unavailable);
@@ -576,8 +606,22 @@ fn a_silent_vault_is_asked_only_for_the_first_batch_of_300_held_rows() {
     let Join::Review(review) = snapshot.join(&findings).unwrap() else {
         panic!("review rejected")
     };
-    assert_eq!(review.would_resume().len(), 1);
+    assert_eq!(review.would_resume().len(), 2);
     assert!(review.would_resume().contains("z-keyless"));
+    assert!(review.would_resume().contains("keyed-000"));
+
+    // The projected review is immediately reusable even though the first
+    // vault answer is older than its lifetime outside a chain.
+    assert_eq!(
+        snapshot
+            .own_computer_checks(store, &vault, deadline(), &cache)
+            .unwrap()
+            .iter()
+            .filter(|(_, row)| row.key_confirmed)
+            .count(),
+        1
+    );
+    vault.assert_finished(0);
 }
 
 #[test]
@@ -611,14 +655,14 @@ fn refusals_after_the_call_deadline_do_not_start_another_batch() {
     }));
     vault.wait_out_timeout = true;
 
-    let result = checks(store, &snapshot, &vault);
-    vault.assert_finished(BATCH_SIZE);
-    assert_eq!(result.len(), BATCH_SIZE + 1);
-    assert!(
-        result
-            .values()
-            .all(|check| check.permission == Permission::Unavailable && !check.key_confirmed)
+    let result = snapshot.own_computer_checks(
+        store,
+        &vault,
+        Instant::now() + REVIEW_RESERVE + Duration::from_millis(750),
+        &OwnKeyCache::default(),
     );
+    vault.assert_finished(BATCH_SIZE);
+    assert!(matches!(result, Err(CoreError::Unavailable(_))));
 }
 
 #[test]

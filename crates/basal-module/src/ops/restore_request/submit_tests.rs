@@ -4,7 +4,7 @@ use basal_core::{
     RestoreHold, Store,
     restore_at_rest::{
         pending_tasks, released_receipt,
-        review::{self, Permission, Replacement},
+        review::{self, Finding, Permission, Replacement, Review},
     },
 };
 use serde_json::{Value, json};
@@ -28,6 +28,26 @@ use crate::{
 const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const KEEP: &str = "keep_all_off";
 pub(super) const SWITCH: &str = "switch_back_on";
+
+fn saved_projection(fixture: &RestoreEvidenceFixture) -> (Review, Vec<Finding>) {
+    let (review, findings) = projection(fixture);
+    save_for_submit(fixture, &review, &findings);
+    (review, findings)
+}
+
+pub(super) fn save_for_submit(
+    fixture: &RestoreEvidenceFixture,
+    review: &Review,
+    findings: &[Finding],
+) {
+    assert!(matches!(
+        fixture
+            .module()
+            .remember_restore_review(RUN, review.review_id(), findings)
+            .unwrap(),
+        super::rows::Rechecked::Current(_)
+    ));
+}
 
 pub(super) async fn submit(
     fixture: &RestoreEvidenceFixture,
@@ -95,7 +115,8 @@ async fn both_choices_keep_the_committed_receipt_when_restart_is_refused_or_lost
             },
             facts_digest: [17; 32],
         };
-        let (review, _) = projection_with(&fixture, |_| answer());
+        let (review, findings) = projection_with(&fixture, |_| answer());
+        save_for_submit(&fixture, &review, &findings);
         assert_eq!(review.would_resume().contains(FLOW), choice == SWITCH);
         let id = review.review_id();
         let expected = receipt(id, choice);
@@ -184,7 +205,7 @@ async fn both_choices_keep_the_committed_receipt_when_restart_is_refused_or_lost
 #[tokio::test]
 async fn committed_review_retries_restart_without_resubmitting_the_choice() {
     let fixture = fixture(Some(RUN), &[FLOW]);
-    let (review, _) = projection(&fixture);
+    let (review, _) = saved_projection(&fixture);
     let id = review.review_id();
     let expected = receipt(id, KEEP);
     let store = fixture.module().rt.store();
@@ -211,7 +232,7 @@ async fn committed_review_retries_restart_without_resubmitting_the_choice() {
 async fn unsupported_or_unproven_service_never_reaches_the_writer() {
     let fixture = fixture(Some(RUN), &[FLOW]);
     let store = fixture.module().rt.store();
-    let (review, _) = projection(&fixture);
+    let (review, _) = saved_projection(&fixture);
     let id = review.review_id();
     let writes = store.write_transactions_for_test();
     for (supports, script) in [
@@ -282,7 +303,7 @@ async fn invalid_checker_batches_never_contact_the_service_or_record_a_decision(
                 "not_required",
                 "failed",
             ] {
-                let result = submit(&fixture, service, id, KEEP, move |snapshot, deadline| {
+                let result = submit(&fixture, service, id, SWITCH, move |snapshot, deadline| {
                     let mut batch = checks(snapshot, deadline)?;
                     assert_eq!(batch.len(), 2);
                     match fault {
@@ -351,7 +372,7 @@ async fn stale_revision_and_freshly_changed_evidence_refuse_the_choice() {
                 "restore_changed",
                 &[id],
             );
-            let changed = submit(&fixture, service, id, KEEP, |snapshot, deadline| {
+            let changed = submit(&fixture, service, id, SWITCH, |snapshot, deadline| {
                 let mut batch = checks(snapshot, deadline)?;
                 batch[0].1.facts_digest = [19; 32];
                 Ok(batch)
@@ -369,7 +390,7 @@ async fn stale_revision_and_freshly_changed_evidence_refuse_the_choice() {
 async fn release_during_the_service_check_returns_repeat_without_restart() {
     let fixture = fixture(Some(RUN), &[FLOW]);
     let store = fixture.module().rt.store();
-    let (review, findings) = projection(&fixture);
+    let (review, findings) = saved_projection(&fixture);
     let id = review.review_id();
     let expected = receipt(id, KEEP);
     let writes = store.write_transactions_for_test();
@@ -400,7 +421,7 @@ async fn failed_finish_redacts_the_storage_cause_and_never_restarts() {
     let fixture = fixture(Some(RUN), &[FLOW]);
     let module = fixture.module();
     let store = module.rt.store();
-    let (review, _) = projection(&fixture);
+    let (review, _) = saved_projection(&fixture);
     let id = review.review_id();
     let private = "invented-private-storage-cause";
     store.write(|tx| {
@@ -483,7 +504,7 @@ async fn busy_handoff_refuses_a_conflicting_submit_without_retrying() {
 async fn dropping_submit_during_commit_still_requests_one_restart() {
     let fixture = fixture(Some(RUN), &[FLOW]);
     let store = fixture.module().rt.store();
-    let (review, _) = projection(&fixture);
+    let (review, _) = saved_projection(&fixture);
     let id = review.review_id();
     let expected = receipt(id, KEEP);
     let writes = store.write_transactions_for_test();

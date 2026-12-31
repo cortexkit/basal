@@ -477,6 +477,9 @@ async fn restore_review_wiring_omits_stale_rows_and_keeps_all_off() {
             assert!(row(&overview).get("restore").is_none());
             assert!(details.get("restore").is_none());
             assert_eq!(reads.load(Ordering::Relaxed), 2);
+            let stale = request(&mut harness, operator, RESUME, decision(id, "keep_all_off")).await;
+            refused(&mut harness, operator, stale, "restore_changed").await;
+            assert_eq!(reads.load(Ordering::Relaxed), 2);
 
             let updated = ok(&mut harness, operator, STATUS, json!({})).await;
             kept = review_id(&updated).to_owned();

@@ -217,6 +217,47 @@ fn lost_permissions_stay_paused_on_reviewed_and_empty_release() {
 }
 
 #[test]
+fn review_reads_ensured_copy_schedule_values() {
+    let f = TestRuntime::new();
+    let mut m: serde_json::Value = serde_json::from_str(&keyless_manifest(
+        "cadence",
+        r#"{"interval":"$params.period"}"#,
+    ))
+    .unwrap();
+    m["params"] = json!({"period":{"type":"duration","min":"1m","max":"1d","default":"1h"}});
+    m["template"] = json!({"max_per_agent":4,"max_lifetime":"1h"});
+    f.rt.register_approved_package_fixture("return 1;", &m.to_string())
+        .unwrap();
+    let ensured = f.rt.ensure_instance("cadence", 2, "ALF", 1).unwrap();
+    let id = ensured["flow_id"].as_str().unwrap();
+    assert_eq!(ensured["params"]["period"], "1h");
+    let store = f.rt.store();
+    assert!(
+        !store
+            .read(|conn| Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM template_instances WHERE flow_id=?1)",
+                [id],
+                |row| row.get::<_, bool>(0)
+            )?))
+            .unwrap()
+    );
+    assert!(
+        prepare(store, INPUTS)
+            .unwrap()
+            .held_flow_ids
+            .contains(&id.to_owned())
+    );
+    let f = f.reopen_serving();
+    f.rt.store().set_clock(Clock::manual(INPUTS.read_at_ms));
+    let (review, _) = current_review(f.rt.store());
+    assert!(
+        review.would_resume().contains(id),
+        "valid bound cadence excluded: {:?}",
+        review.row(id)
+    );
+}
+
+#[test]
 fn replacement_retires_registered_approval_without_opening_a_card() {
     for this_computer in [true, false] {
         let mut f = seeded("finish-registered-package", false);

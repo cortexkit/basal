@@ -12,7 +12,7 @@ use basal_host::{
     flow_grant::stored_record_id,
     flow_install_keys::{self, Identity, Key, Kind as KeyKind, State, Status},
     secrets::Secret,
-    transport::{Transport, WireError},
+    transport::Transport,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
@@ -29,6 +29,7 @@ mod tests;
 const REVIEW_RESERVE: Duration = Duration::from_secs(2);
 const CALL_LIMIT: Duration = Duration::from_secs(1);
 const CACHE_LIFETIME: Duration = Duration::from_secs(60);
+const CHAIN_LIMIT: Duration = Duration::from_secs(120);
 const BATCH_SIZE: usize = 8;
 const KEY_KINDS: [KeyKind; 3] = [KeyKind::Grant, KeyKind::Connect, KeyKind::Credential];
 
@@ -40,14 +41,19 @@ struct Pending<'a> {
     secrets: Vec<Secret>,
 }
 
-/// Short-lived vault answers for one module process. Hits never extend the
-/// lifetime, and the saved grant statements are checked again on every read.
+/// Keeps progress for one set of keyed candidates. Answers don't expire during
+/// a bounded chain of reads; once complete, the entire batch has one lifetime.
 #[derive(Default)]
-pub struct OwnKeyCache(Mutex<HashMap<(String, [u8; 32]), Cached>>);
+pub struct OwnKeyCache(Mutex<Option<Cached>>);
 
 struct Cached {
-    received_at: Instant,
-    status: Option<Status>,
+    run: String,
+    candidates: Vec<[u8; 32]>,
+    started_at: Instant,
+    completed_at: Option<Instant>,
+    // A missing entry has never been asked. None means the lookup did not
+    // produce usable evidence, so the automation must stay off.
+    asked: HashMap<[u8; 32], Option<Status>>,
 }
 
 impl Snapshot {
@@ -87,63 +93,58 @@ impl Snapshot {
             return Ok(checks);
         }
 
-        // A second status read must not start another batch on top of a
-        // running one. It can retry without waiting for the first caller.
-        let mut cached = match cache.0.try_lock() {
-            Ok(cached) => cached,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Err(key_checks_pending()),
-        };
-        let statements = read_statements(store, &pending)?;
-        let mut jobs = Vec::new();
-        let mut has_answer = false;
+        // A concurrent read waits for the bounded batch rather than asking
+        // the same rows again or returning a retry without making progress.
+        let mut cache = basal_proto::util::lock(&cache.0);
         let run = self.run_id();
+        let candidates: Vec<_> = pending.iter().map(|job| rows[job.index].digest).collect();
         let now = Instant::now();
-        cached.retain(|(id, _), entry| {
-            id == run && now.duration_since(entry.received_at) < CACHE_LIFETIME
-        });
-        for (job, statements) in pending.into_iter().zip(statements) {
-            let key = (run.to_owned(), rows[job.index].digest);
-            if let Some(entry) = cached.get(&key) {
-                has_answer = true;
-                apply(&mut checks, &job, statements, entry);
-            } else {
-                jobs.push((key, job, statements));
-            }
-        }
-        let mut jobs = jobs.into_iter();
-        let mut unanswered = false;
-        while jobs.len() != 0 && Instant::now() < cutoff {
-            let batch: Vec<_> = jobs.by_ref().take(BATCH_SIZE).collect();
-            let responses = thread::scope(|scope| {
-                let call = |job: &Pending<'_>| lookup(transport, job, cutoff);
-                if let [(_, job, _)] = batch.as_slice() {
-                    return vec![call(job)];
-                }
-                let calls: Vec<_> = batch
-                    .iter()
-                    .map(|(_, job, _)| scope.spawn(move || call(job)))
-                    .collect();
-                calls
-                    .into_iter()
-                    .map(|call| call.join().expect("vault status reader panicked"))
-                    .collect()
+        if cache.as_ref().is_none_or(|entry| {
+            entry.run != run
+                || entry.candidates != candidates
+                || entry
+                    .completed_at
+                    .is_some_and(|at| now.duration_since(at) >= CACHE_LIFETIME)
+        }) {
+            *cache = Some(Cached {
+                run: run.to_owned(),
+                candidates,
+                started_at: now,
+                completed_at: None,
+                asked: HashMap::new(),
             });
-            for ((key, job, statements), response) in batch.into_iter().zip(responses) {
-                if let Some(entry) = response {
-                    has_answer = true;
-                    apply(&mut checks, &job, statements, &entry);
-                    cached.insert(key, entry);
-                } else {
-                    unanswered = true;
-                }
-            }
-            if !has_answer || (unanswered && Instant::now() >= cutoff) {
-                break;
-            }
         }
-        if has_answer && (unanswered || jobs.len() != 0) {
-            return Err(key_checks_pending());
+        let entry = cache.as_mut().expect("inserted cache for this review");
+        if entry.completed_at.is_none() {
+            let chain_deadline = entry.started_at + CHAIN_LIMIT;
+            let cutoff = cutoff.min(chain_deadline);
+            let before = entry.asked.len();
+            let mut jobs = entry
+                .candidates
+                .iter()
+                .copied()
+                .zip(&pending)
+                .filter(|(digest, _)| !entry.asked.contains_key(digest))
+                .collect::<Vec<_>>()
+                .into_iter();
+            while jobs.len() != 0 && Instant::now() < cutoff {
+                let batch: Vec<_> = jobs.by_ref().take(BATCH_SIZE).collect();
+                entry.asked.extend(lookup_batch(transport, &batch, cutoff));
+            }
+            let now = Instant::now();
+            if jobs.len() != 0 && entry.asked.len() > before && now < chain_deadline {
+                return Err(key_checks_pending());
+            }
+            entry.completed_at = Some(now);
+        }
+
+        // Even when reusing vault answers, match them against today's saved
+        // grant statements for exactly these installations.
+        let statements = read_statements(store, &pending)?;
+        for ((digest, job), statements) in entry.candidates.iter().zip(pending).zip(statements) {
+            if let Some(Some(status)) = entry.asked.get(digest) {
+                checks[job.index].1 = answered(&job.secrets, statements, status);
+            }
         }
         Ok(checks)
     }
@@ -153,28 +154,31 @@ fn key_checks_pending() -> CoreError {
     CoreError::Unavailable("restore key checks are still pending".into())
 }
 
-fn lookup(transport: &dyn Transport, job: &Pending<'_>, cutoff: Instant) -> Option<Cached> {
-    let deadline = cutoff.min(Instant::now() + CALL_LIMIT);
-    let status = match flow_install_keys::read_for_review(transport, &job.identity, deadline) {
-        Ok(status) => Some(status),
-        Err(error) if answered_with_error(&error) => None,
-        Err(_) => return None,
+fn lookup_batch(
+    transport: &dyn Transport,
+    batch: &[([u8; 32], &Pending<'_>)],
+    cutoff: Instant,
+) -> Vec<([u8; 32], Option<Status>)> {
+    let call = |digest, job: &Pending<'_>| {
+        let deadline = cutoff.min(Instant::now() + CALL_LIMIT);
+        (
+            digest,
+            flow_install_keys::read_for_review(transport, &job.identity, deadline).ok(),
+        )
     };
-    Some(Cached {
-        received_at: Instant::now(),
-        status,
-    })
-}
-
-fn apply(
-    checks: &mut [([u8; 32], Checks)],
-    job: &Pending<'_>,
-    statements: Option<String>,
-    entry: &Cached,
-) {
-    if let Some(status) = &entry.status {
-        checks[job.index].1 = answered(&job.secrets, statements, status);
+    if let [(digest, job)] = batch {
+        return vec![call(*digest, job)];
     }
+    thread::scope(|scope| {
+        let calls: Vec<_> = batch
+            .iter()
+            .map(|&(digest, job)| scope.spawn(move || call(digest, job)))
+            .collect();
+        calls
+            .into_iter()
+            .map(|call| call.join().expect("vault status reader panicked"))
+            .collect()
+    })
 }
 
 fn classify(index: usize, row: &Candidate) -> std::result::Result<Pending<'_>, Permission> {
@@ -230,16 +234,6 @@ fn read_statements(store: &Store, jobs: &[Pending<'_>]) -> Result<Vec<Option<Str
             })
             .collect()
     })
-}
-
-fn answered_with_error(error: &WireError) -> bool {
-    // A provider can refuse one lookup without making the next one pointless.
-    // Missing capability is a local refusal, not a reply from the provider.
-    error.refusal_code() != Some(flow_install_keys::UNSUPPORTED)
-        && matches!(
-            error,
-            WireError::Refused { .. } | WireError::RefusedDetails { .. } | WireError::Unreadable(_)
-        )
 }
 
 fn local(permission: Permission) -> Checks {

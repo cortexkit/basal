@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 use basal_core::restore_at_rest::review::{
-    self, CatalogEpoch, Finding, OwnKeyCache, Recompute, Review, SnapshotRead,
+    self, CatalogEpoch, Finding, OwnKeyCache, Recompute, Review, Snapshot, SnapshotRead,
 };
 use basal_proto::util::lock;
 
@@ -30,6 +30,27 @@ pub(super) enum Rechecked {
 }
 
 impl Module {
+    pub(super) fn saved_restore_findings(
+        &self,
+        snapshot: &Snapshot,
+        id: &str,
+    ) -> Result<Option<(Vec<Finding>, Review)>, OpError> {
+        let cached = lock(&self.restore_review.rows);
+        let Some(saved) = cached
+            .as_ref()
+            .filter(|saved| saved.run == snapshot.run_id() && saved.id == id)
+        else {
+            return Ok(None);
+        };
+        match snapshot
+            .recheck(id, &saved.findings)
+            .map_err(|error| evidence::core_error(self, error))?
+        {
+            Recompute::Current(review) => Ok(Some((saved.findings.clone(), review))),
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn remember_restore_review(
         &self,
         run: &str,

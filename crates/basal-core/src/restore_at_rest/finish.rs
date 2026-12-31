@@ -67,7 +67,8 @@ impl fmt::Debug for FinishOutcome {
 ///
 /// For a held run, the caller must first confirm that the service completed
 /// that restore and no restore is active. For a reviewed decision, the caller
-/// must authenticate the operator and gather fresh findings outside locks.
+/// must authenticate the operator and supply the review's findings from outside
+/// the writer.
 pub fn finish(store: &Store, run: &str, decision: FinishDecision<'_>) -> Result<FinishOutcome> {
     store.write(|tx| {
         let epoch = CatalogEpoch::capture(store);

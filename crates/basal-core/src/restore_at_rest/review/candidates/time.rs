@@ -6,6 +6,7 @@ use rusqlite::{Row, Transaction};
 
 use crate::{
     CoreError, Result,
+    display::BOUND_PARAMS,
     schedule::{spec, table},
     templates,
 };
@@ -20,7 +21,7 @@ use crate::restore_at_rest::{
 use super::decode_field;
 
 const INVALID_MANIFEST: &str = "invalid restore candidate approved schedule";
-const INVALID_BINDING: &str = "invalid restore candidate one-shot binding";
+const INVALID_BINDING: &str = "invalid restore candidate schedule binding";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct End {
@@ -112,12 +113,12 @@ impl<'a> ReviewTimes<'a> {
             .and_then(|end| end.end_ms)
             .is_some_and(|end| end <= self.cutoff);
 
-        let mut statement = tx.prepare_cached(
-            "SELECT i.flow_id IS NOT NULL,i.incarnation,i.expires_at,i.expiry_notified,i.params,
-                    i.grant_guards
-             FROM flows f LEFT JOIN template_instances i USING(flow_id)
-             WHERE f.flow_id=?1",
-        )?;
+        let mut statement = tx.prepare_cached(&format!(
+            "SELECT t.flow_id IS NOT NULL,t.incarnation,t.expires_at,t.expiry_notified,t.params,
+                    t.grant_guards,{BOUND_PARAMS}
+             FROM flows f LEFT JOIN template_instances t USING(flow_id)
+             WHERE f.flow_id=?1"
+        ))?;
         let mut query = statement.query([flow_id])?;
         let row = query
             .next()?
@@ -138,7 +139,8 @@ impl<'a> ReviewTimes<'a> {
             Err(error) => return Err(error),
         };
         let approved_schedule = if let Some(text) = manifest {
-            approved_timing(text, settings.as_ref().map(|s| s.params.as_str()))
+            decode_field::<Option<String>>(row, 6, INVALID_BINDING)
+                .and_then(|params| approved_timing(text, params.as_deref()))
                 .ok()
                 .map(Some)
         } else {

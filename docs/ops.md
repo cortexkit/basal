@@ -1335,7 +1335,9 @@ the number of missed reminders:
 
 When no review or restart is pending, `{}` returns `{"restore":null}`. After
 release but before Automations restarts, `{}` returns `restore_pending` with
-`retryable: true`. A named run that already released still returns its saved
+`retryable: true`. The flow tool and held management operations say
+“Automations wait for a restart after the restore. Try again in a moment.”
+A named run that already released still returns its saved
 receipt (see below). A page request
 passes `{"run":"restore-run","review_id":"opaque-review-id","offset":0}`.
 The page repeats `restore` and adds `reminders` and `next_offset`:
@@ -1369,7 +1371,8 @@ held row's `restore` alongside its state and `allowed_actions`:
 
 Rows that would resume omit `causes`. An unreadable schedule, manifest, or
 saved date is shown with unknown timing and `restore_not_verified`; that
-automation stays off and does not block the rest of the review. The `restore`
+automation stays off and does not block the rest of the review. A copy's
+schedule is read using its effective settings, as when it runs. The `restore`
 member is absent before a review has been computed, when its local inputs no
 longer match, and after release or restart. The list and details don't gather
 restore evidence from other modules:
@@ -1377,6 +1380,11 @@ call `flow.restore_status` to refresh it. An open `flow.overview_watch` is
 woken when a stored review appears, changes revision, or ends, not when the
 same review is read again. See `test-vectors/restore-rows-v1-pretag` for full
 replies and `test-vectors/restore-review-v1-pretag3` for the other row causes.
+
+After restart, a restore-paused automation with an unreadable saved schedule
+shows neither the schedule nor Resume. Its pause and `flow.enable` give the
+`restore_schedule_unreadable` settings cause: “This automation's saved schedule
+can't be read, so it stays off. Remove it and set it up again.”
 
 ## flow.restore_resume
 
@@ -1388,17 +1396,20 @@ the app's operation permissions. Submit the exact run, review id and choice:
 ```
 
 `switch_back_on` resumes only the reviewed eligible automations; `keep_all_off`
-resumes none. A changed review refuses the choice with `restore_changed`; read
-the current review and show it to the operator again. Destination checks have a
-deadline: an automation whose checks don't answer stays off, and the operator
-can still keep everything off. On the computer that made the backup, vault
-answers are reused for up to 60 seconds. If some answers were received but
-checks are still outstanding, `restore_pending` asks the app to retry rather
-than treat the outstanding keys as unconfirmed. A vault that doesn't answer
-and has no recent answers leaves keyed automations off. If the restore service
-cannot verify the run is finished and no restore is active, the op returns
-`restore_pending`. Both operations require object params and refuse duplicate
-keys in them.
+resumes none and rechecks the saved review locally without asking its evidence
+providers again. A changed review refuses the choice with `restore_changed`;
+read the current review and show it to the operator again. On the computer
+that made the backup, a timed-out or refused vault lookup counts as asked.
+`restore_pending` asks the app to retry key checks only when the request asked
+at least one new row and more remain. Progress is kept for up to two minutes;
+then the review completes even if not all rows have been asked. Rows without
+confirmation stay off. Vault answers are reused for 60 seconds from completion
+of the batch, including for `switch_back_on`; after that, lookups start again.
+If the vault ends a saved key before restart, it still refuses the key when
+used and the ordinary failed-run notice applies, just as without a restore.
+If the restore service cannot verify the run is finished and no restore is
+active, the op returns `restore_pending`. Both operations require object
+params and refuse duplicate keys in them.
 
 A pause for a lost permission, a persona that was off, or a move that had
 replaced the automation becomes a restore pause. These automations stay off

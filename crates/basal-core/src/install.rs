@@ -197,6 +197,7 @@ pub enum InstallError {
     CatalogCheckPending,
     CatalogPinNotInstalled,
     RestoredApprovalRequired(RestoredCustomOrigin),
+    RestoreScheduleUnreadable,
     PackageApprovalRequired,
     RestoredVersionRemoved,
     /// An agent tried to enable a flow whose current disable it did not
@@ -377,6 +378,9 @@ impl std::fmt::Display for InstallError {
             )?,
             Self::RestoredApprovalRequired(origin) => {
                 return f.write_str(&crate::flow_actions::OwnerPause::Backup(*origin).message());
+            }
+            Self::RestoreScheduleUnreadable => {
+                return f.write_str(crate::flow_actions::RESTORE_SCHEDULE_UNREADABLE);
             }
             Self::RestoredVersionRemoved => {
                 f.write_str("the operator removed this saved version")?
@@ -3066,6 +3070,9 @@ fn enable_for(
         && (matches!(actor, Actor::Operator(_))
             || matches!(actor, Actor::Agent(agent) if record.owner.as_ref() == Some(agent)))
     {
+        if explicit_request && facts.restore_schedule_unreadable(tx, flow_id)? {
+            return Err(InstallError::RestoreScheduleUnreadable);
+        }
         crate::catalog_templates::refuse_flow_version(tx, flow_id)?;
     }
     if let Some(refusal) = facts.enable_refusal() {

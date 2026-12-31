@@ -146,9 +146,9 @@ impl OpError {
     }
 
     pub(crate) const RESTORE_RESTART_PENDING: &str =
-        "Automations is waiting to restart after a restore. Try again shortly.";
+        "Automations wait for a restart after the restore. Try again in a moment.";
 
-    fn awaiting_restore_restart(mut self) -> Self {
+    pub(crate) fn awaiting_restore_restart(mut self) -> Self {
         self.message = Self::RESTORE_RESTART_PENDING.into();
         self
     }
@@ -724,6 +724,7 @@ impl InstallFiler {
             InstallError::NotOwner { .. }
             | InstallError::NotYourDisable { .. }
             | InstallError::WaitsAfterMove { .. }
+            | InstallError::RestoreScheduleUnreadable
             | InstallError::RestoredApprovalRequired(_) => {
                 OpError::new("not_permitted", e.to_string())
             }
@@ -837,7 +838,7 @@ impl Module {
         }
         // Keep the ordinary refusal for methods with no declared operation.
         if crate::manifest::OPERATIONS.iter().any(|op| op.0 == method) {
-            Err(OpError::restore_pending())
+            Err(self.held_restore_refusal())
         } else {
             Err(unknown_management(method))
         }
@@ -902,6 +903,9 @@ impl Module {
             InstallError::PersonaOff(_) => (Fact::PersonaOff, Stage::BeforeChange),
             InstallError::ManagedByCore(_) => (Fact::ManagedCopy, Stage::BeforeChange),
             InstallError::AgentRetired { .. } => (Fact::AgentRetired, Stage::BeforeChange),
+            InstallError::RestoreScheduleUnreadable => {
+                (Fact::RestoreScheduleUnreadable, Stage::BeforeChange)
+            }
             _ => (Fact::ChangeUnknown, Stage::ChangeMayHaveHappened),
         };
         flow_causes::error(caller, self.install_error(error), fact, stage)
@@ -1937,7 +1941,7 @@ impl Module {
         new: bool,
     ) -> OpResult {
         if self.automations_held() {
-            return Err(OpError::restore_pending());
+            return Err(self.held_restore_refusal());
         }
         self.file_package_card_inner(id, version, hash, new, false)
     }

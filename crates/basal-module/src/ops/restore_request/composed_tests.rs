@@ -193,7 +193,6 @@ async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
                 ("entorhinal", "agent.where_many") => Ok(home(params)),
                 ("claustrum", "secret.flow_install_status") => {
                     let flow = params["flow_install_id"].as_str().unwrap().to_owned();
-                    assert!(flow.as_str() < "keyed-008");
                     vault_call(params, timeout, &flow);
                     calls.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(timeout);
@@ -207,7 +206,7 @@ async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
                 .rt
                 .store()
                 .write(|tx| {
-                    for i in 0..150 {
+                    for i in 0..8 {
                         seed(tx, &format!("keyed-{i:03}"), true, false)?;
                         seed(tx, &format!("keyless-{i:03}"), false, false)?;
                     }
@@ -217,7 +216,7 @@ async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
         },
     );
     let store = fixture.module().rt.store();
-    assert_eq!(counts(store), (300, 0, 0));
+    assert_eq!(counts(store), (16, 0, 0));
     let mut steps = finished(run_report(RUN, "finished"));
     steps.extend(finished(run_report(RUN, "finished")));
     steps.push(restart(scheduled()));
@@ -235,7 +234,7 @@ async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
             .await
             .expect("review should return within its budget")
             .unwrap();
-            assert_eq!(review["restore"]["count"], 150);
+            assert_eq!(review["restore"]["count"], 8);
             assert_eq!(status_calls.load(Ordering::Relaxed), 8);
             let id = review["restore"]["review_id"].as_str().unwrap();
             let kept = request(
@@ -249,11 +248,11 @@ async fn silent_vault_leaves_time_for_review_and_keep_all_off() {
             .await
             .unwrap();
             assert_eq!(kept, receipt(id, KEEP));
-            assert_eq!(status_calls.load(Ordering::Relaxed), 16);
+            assert_eq!(status_calls.load(Ordering::Relaxed), 8);
         },
     )
     .await;
-    assert_eq!(counts(store), (300, 150, 0));
+    assert_eq!(counts(store), (16, 8, 0));
     assert!(saved(store).is_some());
 }
 
@@ -328,7 +327,11 @@ async fn late_workspace_checks_still_allow_keep_all_off_on_another_computer() {
         },
     )
     .await;
-    assert_eq!(workspace_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        workspace_reads.load(Ordering::Relaxed),
+        1,
+        "Keep all off asked for fresh workspace evidence"
+    );
     assert_eq!(counts(fixture.module().rt.store()).0, 2);
 }
 
@@ -505,13 +508,15 @@ async fn uneven_vault_makes_progress_without_changing_the_review_or_losing_appro
             );
             assert_eq!(counts(store), (200, 0, 200));
             assert!(saved(store).is_none());
-            assert!(!seen.lock().unwrap().contains_key("keyed-199"));
+            let asked_first = seen.lock().unwrap().len();
+            assert!((2..200).contains(&asked_first));
 
             phase.store(1, Ordering::Relaxed);
             let shown = request(&fixture, service, "flow.restore_status", json!({}))
                 .await
                 .unwrap();
-            assert_eq!(shown["restore"]["count"], 200);
+            let eligible = 200 - asked_first + 1;
+            assert_eq!(shown["restore"]["count"], eligible);
             assert_eq!(seen.lock().unwrap()["keyed-001"], 1);
             assert!((2..=8).contains(&peak.load(Ordering::Relaxed)));
             phase.store(2, Ordering::Relaxed);
@@ -531,9 +536,245 @@ async fn uneven_vault_makes_progress_without_changing_the_review_or_losing_appro
             .await
             .unwrap();
             assert_eq!(answer, receipt(id, SWITCH));
+            assert_eq!(
+                counts(store),
+                ((200 - eligible) as i64, (200 - eligible) as i64, 200)
+            );
+            assert_eq!(seen.lock().unwrap().len(), 200);
+            assert!(seen.lock().unwrap().values().all(|&count| count == 1));
         },
     )
     .await;
-    assert_eq!(counts(store), (0, 0, 200));
     assert!(matches!(store.restore_hold(), RestoreHold::Held(_)));
+}
+
+#[tokio::test]
+async fn partial_vault_timeout_completes_the_review_and_leaves_the_row_off() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fixture = RestoreEvidenceFixture::with_own_computer(
+        RUN,
+        Box::new({
+            let calls = calls.clone();
+            move |module, method, params, timeout| match (module, method) {
+                ("entorhinal", "agent.where_many") => Ok(home(params)),
+                ("claustrum", "secret.flow_install_status") => {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let flow = params["flow_install_id"].as_str().unwrap();
+                    vault_call(params.clone(), timeout, flow);
+                    if flow == "unanswered-key" {
+                        Err(WireError::TimedOut("this key has no reply".into()))
+                    } else {
+                        Ok(
+                            json!({"items":[{"name":"key","kind":"grant","state":"granted","record_id":RECORD}]}),
+                        )
+                    }
+                }
+                _ => panic!("unexpected call {module}/{method}"),
+            }
+        }),
+        |module| {
+            module
+                .rt
+                .store()
+                .write(|tx| {
+                    seed(tx, "answered-key", true, true)?;
+                    seed(tx, "unanswered-key", true, true)
+                })
+                .unwrap();
+        },
+    );
+    let mut steps: Vec<_> = (0..3)
+        .flat_map(|_| finished(run_report(RUN, "finished")))
+        .collect();
+    steps.push(restart(scheduled()));
+    exercise_at(
+        None,
+        true,
+        true,
+        steps,
+        |_| {},
+        async |service| {
+            let first = request(&fixture, service, "flow.restore_status", json!({})).await;
+            let shown = first.expect("every row was asked; a timeout must not prevent the review");
+            assert_eq!(shown["restore"]["count"], 1);
+            assert_eq!(
+                request(&fixture, service, "flow.restore_status", json!({}))
+                    .await
+                    .unwrap(),
+                shown
+            );
+            let id = shown["restore"]["review_id"].as_str().unwrap();
+            let choice = request(
+                &fixture,
+                service,
+                "flow.restore_resume",
+                json!({
+                    "run":RUN,"review_id":id,"choice":SWITCH,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(choice, receipt(id, SWITCH));
+            let rt = &fixture.module().rt;
+            assert!(rt.flow("answered-key").unwrap().unwrap().enabled);
+            assert!(!rt.flow("unanswered-key").unwrap().unwrap().enabled);
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unreadable_restored_schedule_explains_the_pause_after_restart() {
+    let fixture = RestoreEvidenceFixture::with_own_computer(
+        RUN,
+        Box::new(|_, method, params, _| {
+            assert_eq!(method, "agent.where_many");
+            Ok(home(params))
+        }),
+        |module| {
+            module.rt.store().write(|tx| {
+                seed(tx, "readable", false, false)?;
+                seed(tx, "unreadable-schedule", false, false)?;
+                // This was already a disabled schedule, so placement doesn't
+                // need to compile it to stop its work.
+                tx.execute_batch(
+                    "INSERT INTO schedules(flow_id,version,spec,state,anchor_ms,updated_at)
+                     VALUES('unreadable-schedule',1,'{\"interval\":\"obsolete unit\"}','disabled',100,100);",
+                )?;
+                Ok(())
+            }).unwrap();
+        },
+    );
+    let mut steps = finished(run_report(RUN, "finished"));
+    steps.extend(finished(run_report(RUN, "finished")));
+    steps.push(restart(scheduled()));
+    exercise_at(
+        None,
+        true,
+        true,
+        steps,
+        |_| {},
+        async |service| {
+            let shown = request(&fixture, service, "flow.restore_status", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(shown["restore"]["count"], 1);
+            let id = shown["restore"]["review_id"].as_str().unwrap();
+            let choice = request(
+                &fixture,
+                service,
+                "flow.restore_resume",
+                json!({
+                    "run":RUN,"review_id":id,"choice":KEEP,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(choice, receipt(id, KEEP));
+        },
+    )
+    .await;
+
+    let fixture = fixture.reopen();
+    let module = fixture.module();
+    assert!(!module.automations_held());
+    let params = json!({"flow_id":"unreadable-schedule"});
+    let row = module
+        .handle(&Caller::OperatorApp, "flow.details", params.clone())
+        .unwrap();
+    let sentence = "This automation's saved schedule can't be read, so it stays off. Remove it and set it up again.";
+    assert_eq!(row["disabled"]["reason"], sentence);
+    assert_eq!(
+        row["disabled"]["causes"],
+        json!([{"code":"restore_schedule_unreadable","group":"settings"}])
+    );
+    assert!(row["when"].is_null());
+    assert!(row["trigger"].is_null());
+    assert_eq!(row["allowed_actions"], json!(["uninstall"]));
+    let refusal = module
+        .handle(&Caller::OperatorApp, "flow.enable", params)
+        .unwrap_err();
+    assert_eq!(refusal.message, sentence);
+    assert_eq!(
+        refusal.detail.unwrap()["causes"],
+        json!([{"code":"restore_schedule_unreadable","group":"settings","started":"no"}])
+    );
+}
+
+#[tokio::test]
+async fn flow_tool_reports_restart_not_review_after_recording_the_choice() {
+    let fixture = RestoreEvidenceFixture::with_own_computer(
+        RUN,
+        Box::new(|_, method, params, _| {
+            assert_eq!(method, "agent.where_many");
+            Ok(home(params))
+        }),
+        |module| {
+            module
+                .rt
+                .store()
+                .write(|tx| seed(tx, "flow", false, false))
+                .unwrap()
+        },
+    );
+    let module = fixture.module();
+    let context = crate::tool::Context {
+        principal: subc_protocol::Principal::Direct,
+        scope: None,
+        bind_identity: subc_protocol::BindIdentity::new("test-carrier", "test-session"),
+        call_mode: cortexkit_role_tool_provider::CallMode::Classic,
+        consumer_capabilities: None,
+    };
+    let invocation =
+        serde_json::from_value(json!({"name":"flow","arguments":{"action":"list"}})).unwrap();
+    let before = module.flow_tool(&context, &invocation).unwrap_err();
+    assert_eq!(
+        before.message,
+        "Automations is waiting for review after a restore. Try again after the review."
+    );
+
+    let mut steps = finished(run_report(RUN, "finished"));
+    steps.extend(finished(run_report(RUN, "finished")));
+    steps.push(restart(scheduled()));
+    exercise_at(
+        None,
+        true,
+        true,
+        steps,
+        |_| {},
+        async |service| {
+            let shown = request(&fixture, service, "flow.restore_status", json!({}))
+                .await
+                .unwrap();
+            let id = shown["restore"]["review_id"].as_str().unwrap();
+            let choice = request(
+                &fixture,
+                service,
+                "flow.restore_resume",
+                json!({
+                    "run":RUN,"review_id":id,"choice":KEEP,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(choice, receipt(id, KEEP));
+            let after = module.flow_tool(&context, &invocation).unwrap_err();
+            assert_eq!(after.code, before.code);
+            assert_eq!(after.detail, before.detail);
+            assert_eq!(
+                after.message,
+                "Automations wait for a restart after the restore. Try again in a moment."
+            );
+            let management = module
+                .handle(
+                    &Caller::OperatorApp,
+                    "flow.enable",
+                    json!({"flow_id":"flow"}),
+                )
+                .unwrap_err();
+            assert_eq!(management.message, after.message);
+        },
+    )
+    .await;
 }
