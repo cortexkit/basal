@@ -4554,47 +4554,58 @@ fn tagged_withdrawal_retries_once_when_provider_refuses_reason() {
     assert!(f.custody_attempts.try_recv().is_err());
 }
 
+/// The runner cuts its request and withdraws the call at the same time, and
+/// the cut can arrive first. The provider must still learn that a person stopped.
 #[test]
-fn tagged_withdrawal_after_a_cut_repeats_before_scope_close() {
+fn a_cut_waits_for_the_reason_before_it_takes_calls_back() {
     let f = Fixture::new();
     let (call, _pull) = f.provider_held();
     let supervisor = f.supervisor.clone();
-    let cut = spawn_bounded(move || supervisor.cancel("r").unwrap().unwrap());
-    let first = f.custody_attempt("tool.withdraw");
-    assert_eq!(first.input["call_key"], call.key);
-    assert!(first.input.get("reason").is_none());
-
-    let (ack, done) = mpsc::sync_channel(1);
-    f.supervisor.0.active.lock().unwrap()["r"]
-        .send(Event::Cancel {
-            reason: Some("person_stopped".into()),
-            ack,
-        })
-        .unwrap();
-    first.reply.send(Ok(json!({"answer":"withdrawn"}))).unwrap();
-    let repeat = f.custody_attempt("tool.withdraw");
-    assert_eq!(repeat.input["call_key"], call.key);
-    assert_eq!(repeat.input["reason"], "person_stopped");
+    let cut = spawn_bounded(move || supervisor.cut("r").unwrap());
+    // Let the cut arrive first; a cut that doesn't wait would withdraw now.
     assert!(
-        !f.host
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| e == "core_close")
+        f.custody_attempts
+            .recv_timeout(Duration::from_millis(100))
+            .is_err()
     );
-    assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    repeat
+    let supervisor = f.supervisor.clone();
+    let withdrawn = spawn_bounded(move || {
+        supervisor
+            .cancel_with_started("r", Some("person_stopped"))
+            .unwrap()
+    });
+    let withdraw = f.custody_attempt("tool.withdraw");
+    assert_eq!(withdraw.input["call_key"], call.key);
+    assert_eq!(withdraw.input["reason"], "person_stopped");
+    withdraw
         .reply
-        .send(Ok(json!({"answer":"unknown_call"})))
+        .send(Ok(json!({"answer":"withdrawn"})))
         .unwrap();
-    assert_eq!(cut.join("request cut")["status"], "cancelled");
+    cut.join("request cut");
+    assert_eq!(
+        withdrawn.join("tagged withdrawal").0.unwrap()["status"],
+        "cancelled"
+    );
     assert_eq!(f.calls()[0].outcome, Outcome::Withdrawn);
-    assert!(matches!(
-        done.recv_timeout(TIMEOUT),
-        Err(mpsc::RecvTimeoutError::Disconnected)
-    ));
     assert!(f.custody_attempts.try_recv().is_err());
+}
+
+#[test]
+fn a_cut_without_a_reason_takes_held_calls_back_without_one() {
+    let f = Fixture::new();
+    let (call, _pull) = f.provider_held();
+    let supervisor = f.supervisor.clone();
+    let cut = spawn_bounded(move || supervisor.cut("r").unwrap());
+    let withdraw = f.custody_attempt("tool.withdraw");
+    assert_eq!(withdraw.input["call_key"], call.key);
+    assert!(withdraw.input.get("reason").is_none());
+    withdraw
+        .reply
+        .send(Ok(json!({"answer":"withdrawn"})))
+        .unwrap();
+    cut.join("request cut");
+    assert_eq!(f.terminal()["status"], "cancelled");
+    assert_eq!(f.calls()[0].outcome, Outcome::Withdrawn);
 }
 
 #[test]

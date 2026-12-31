@@ -130,6 +130,8 @@ enum Event {
     CatalogChanged,
     Cancel {
         reason: Option<String>,
+        /// The caller's request was cut, which says nothing about why.
+        cut: bool,
         ack: mpsc::SyncSender<Result<bool>>,
     },
     /// Basal is stopping. Answers whether this ended the run, if anyone asks.
@@ -148,9 +150,14 @@ enum Event {
     Save(mpsc::SyncSender<()>),
 }
 
+/// How long the end of a cut request waits for the withdrawal that says why.
+/// The runner sends both together, and either can arrive first.
+const CUT_REASON_WAIT: Duration = Duration::from_secs(1);
+
 /// Why a run is ended from outside its driver.
 enum Ending<'a> {
     Cancelled(Option<&'a str>),
+    Cut,
     Restarting,
 }
 
@@ -803,6 +810,13 @@ impl Supervisor {
         self.cancel_with_started(id, None).map(|(result, _)| result)
     }
 
+    /// Ends a run whose caller's request was cut. A caller that has a reason
+    /// sends it as a withdrawal of its own at about the same time, so the run's
+    /// open calls are taken back only after a short wait for it.
+    pub fn cut(&self, id: &str) -> Result<()> {
+        self.end_run(id, Ending::Cut).map(|_| ())
+    }
+
     pub fn cancel_with_started(
         &self,
         id: &str,
@@ -848,7 +862,7 @@ impl Supervisor {
             && run.status == Status::Running
         {
             let mut terminal = match ending {
-                Ending::Cancelled(_) => terminal(Status::Cancelled, None, None),
+                Ending::Cancelled(_) | Ending::Cut => terminal(Status::Cancelled, None, None),
                 Ending::Restarting => restarted(),
             };
             terminal.output = run.output;
@@ -867,6 +881,12 @@ impl Supervisor {
             let event = match ending {
                 Ending::Cancelled(reason) => Event::Cancel {
                     reason: reason.map(str::to_owned),
+                    cut: false,
+                    ack: tx,
+                },
+                Ending::Cut => Event::Cancel {
+                    reason: None,
+                    cut: true,
                     ack: tx,
                 },
                 Ending::Restarting => Event::Restart(Some(tx)),
@@ -1404,7 +1424,9 @@ impl Driver {
             Some(Event::Started(Err(error), _)) => {
                 self.end(failed("worker_lost", error.to_string()))?;
             }
-            Some(Event::Cancel { reason, ack }) => self.cancel(reason.as_deref(), ack)?,
+            Some(Event::Cancel { reason, cut, ack }) => {
+                self.cancel(reason.as_deref(), cut, ack)?;
+            }
             Some(Event::Restart(ack)) => self.restart(ack)?,
             Some(Event::Answer(answer)) => self.answer(answer)?,
             Some(Event::LateAnswer {
@@ -1842,46 +1864,37 @@ impl Driver {
 
     /// Takes back held calls, plus unanswered calls when the caller supplied a
     /// reason: a provider may have opened a card before sending its held reply.
-    fn withdraw_held(
-        &mut self,
-        reason: Option<&str>,
-        take_late_reason: bool,
-    ) -> Result<Vec<Event>> {
+    /// Returns the events read while waiting for the reason of a cut request.
+    fn withdraw_held(&mut self, reason: Option<&str>, cut: bool) -> Result<Vec<Event>> {
         if self.scope_lost {
             return Ok(Vec::new());
         }
+        let mut queued = Vec::new();
+        let mut late_reason = None;
+        if cut && !self.tool_calls.is_empty() {
+            let until = Instant::now() + CUT_REASON_WAIT;
+            while late_reason.is_none()
+                && let Ok(event) = self
+                    .events
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                let scope_ended = matches!(event, Event::ScopeEnded(_));
+                if let Event::Cancel { reason, .. } = &event {
+                    late_reason.clone_from(reason);
+                }
+                queued.push(event);
+                if scope_ended {
+                    return Ok(queued);
+                }
+            }
+        }
+        let reason = reason.or(late_reason.as_deref());
         let positions = if reason.is_some() {
             self.tool_calls.keys().copied().collect::<Vec<_>>()
         } else {
             self.held_positions.iter().copied().collect()
         };
-        let mut answers: BTreeMap<_, _> = self.withdraw(&positions, reason)?.into_iter().collect();
-        // The request can be cut while a withdrawal with a reason is on its
-        // way. Look again before closing the scope, but don't wait for it.
-        let queued: Vec<_> = if take_late_reason && !self.tool_calls.is_empty() {
-            self.events.try_iter().collect()
-        } else {
-            Vec::new()
-        };
-        if !queued
-            .iter()
-            .any(|event| matches!(event, Event::ScopeEnded(_)))
-            && let Some(reason) = queued.iter().find_map(|event| match event {
-                Event::Cancel { reason, .. } => reason.as_deref(),
-                _ => None,
-            })
-        {
-            let positions = self.tool_calls.keys().copied().collect::<Vec<_>>();
-            for (position, answer) in self.withdraw(&positions, Some(reason))? {
-                // A notification retry must not replace an outcome we already know.
-                if matches!(
-                    answers.get(&position),
-                    None | Some(held::Withdrawal::Unknown(_))
-                ) {
-                    answers.insert(position, answer);
-                }
-            }
-        }
+        let answers = self.withdraw(&positions, reason)?;
         for (position, answer) in answers {
             let Some(tool) = self.tool_calls.get(&position) else {
                 continue;
@@ -2274,13 +2287,18 @@ impl Driver {
         self.deliver(call, mapped)
     }
 
-    fn cancel(&mut self, reason: Option<&str>, ack: mpsc::SyncSender<Result<bool>>) -> Result<()> {
+    fn cancel(
+        &mut self,
+        reason: Option<&str>,
+        cut: bool,
+        ack: mpsc::SyncSender<Result<bool>>,
+    ) -> Result<()> {
         if self.wall()? {
             let _ = ack.send(Ok(false));
             return Ok(());
         }
         let finished = self.completion.is_some();
-        let result = self.end_with_reason(terminal(Status::Cancelled, None, None), reason);
+        let result = self.end_with_reason(terminal(Status::Cancelled, None, None), reason, cut);
         let failed = result.is_err();
         let _ = ack.send(result.map(|()| !finished));
         if failed {
@@ -3344,11 +3362,15 @@ impl Driver {
     /// Ends the run as `terminal` says, or as completed if the program had
     /// already finished.
     fn end(&mut self, terminal: Terminal) -> Result<()> {
-        self.end_with_reason(terminal, None)
+        self.end_with_reason(terminal, None, false)
     }
 
-    fn end_with_reason(&mut self, terminal: Terminal, reason: Option<&str>) -> Result<()> {
-        let take_late_reason = terminal.status == Status::Cancelled && reason.is_none();
+    fn end_with_reason(
+        &mut self,
+        terminal: Terminal,
+        reason: Option<&str>,
+        cut: bool,
+    ) -> Result<()> {
         let mut terminal = self.completion.take().unwrap_or(terminal);
         self.revoke();
         if terminal.status == Status::BudgetExhausted(Budget::Wall) {
@@ -3383,7 +3405,7 @@ impl Driver {
         // Closing the scope can take long, so what is known goes to disk first.
         self.unsaved.person_wait_ms = Some(self.person_wait_ms);
         let saved = self.save();
-        let queued = self.withdraw_held(reason, take_late_reason)?;
+        let queued = self.withdraw_held(reason, cut)?;
         let ended = terminate(
             &self.shared,
             &self.run.run_id,
