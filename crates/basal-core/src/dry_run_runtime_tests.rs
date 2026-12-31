@@ -211,14 +211,36 @@ fn original_source_and_preview_bindings_are_present_at_admission() {
 
 #[test]
 fn ordinary_scheduled_preview_neither_creates_a_schedule_nor_binds_inputs() {
-    for (name, trigger) in [
-        ("empty-window", None),
-        ("scheduled", Some(json!({"kind":"schedule"}))),
-        ("synthetic", Some(json!({"kind":"synthetic"}))),
+    for (name, trigger, author, expected_self) in [
+        (
+            "empty-window",
+            None,
+            "SYNAPSE",
+            json!({"agent_id":"SYNAPSE"}),
+        ),
+        (
+            "scheduled",
+            Some(json!({"kind":"schedule"})),
+            "SYNAPSE",
+            json!({"agent_id":"SYNAPSE"}),
+        ),
+        (
+            "synthetic",
+            Some(json!({"kind":"synthetic"})),
+            "SYNAPSE",
+            json!({"agent_id":"SYNAPSE"}),
+        ),
+        (
+            "unowned",
+            Some(json!({"kind":"schedule"})),
+            crate::decisions::LOCAL_AUTHOR,
+            Value::Null,
+        ),
     ] {
         let f = Fixture::new(name);
         let rt = f.rt();
-        let request = scheduled();
+        let mut request = scheduled();
+        request.author = author.into();
         let manifest = Manifest::parse_stored(&request.manifest).unwrap();
         let prepared = rt
             .prepare_preview(&request, &manifest, validation(), None)
@@ -242,7 +264,7 @@ fn ordinary_scheduled_preview_neither_creates_a_schedule_nor_binds_inputs() {
                 .unwrap();
             assert_eq!(
                 (live.self_input, live.params_input, live.grant_guards),
-                (Value::Null, Value::Null, Value::Null)
+                (expected_self, Value::Null, Value::Null)
             );
         }
         assert_no_approval_effects(rt);
