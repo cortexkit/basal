@@ -1095,7 +1095,7 @@ mod tests {
         let (level, fields) = &events[0];
         assert_eq!(*level, tracing::Level::WARN);
         assert!(
-            fields.contains("file=\"crates/basal-core/src/store.rs\""),
+            fields.contains(&format!("file={:?};", relative_caller(file!()))),
             "{fields}"
         );
         assert!(fields.contains(&format!("line={line};")), "{fields}");
