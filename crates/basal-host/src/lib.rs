@@ -39,6 +39,7 @@ pub mod flow_scope;
 pub mod guarded;
 pub mod identity_watch;
 pub mod install_settings;
+pub mod mail_registry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 pub mod project_folders;

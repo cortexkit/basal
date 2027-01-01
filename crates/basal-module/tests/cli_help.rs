@@ -200,6 +200,23 @@ fn causes_prints_exact_bytes_offline_without_creating_state() {
             "values": []
         })
     );
+    assert_eq!(
+        list.phrases
+            .iter()
+            .map(|entry| (entry.code.as_str(), entry.r#as.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("template_copies_allowed", "sentence"),
+            ("template_copies_in_all", "sentence"),
+            ("template_copies_no_total_limit", "sentence"),
+            ("template_copies_per_fonso", "sentence"),
+            ("template_due_date_not_shown", "sentence"),
+            ("template_due_date_shown", "sentence"),
+            ("template_no_longer_copied", "sentence"),
+            ("template_rule_changed", "sentence"),
+            ("template_setting_wider", "sentence"),
+        ]
+    );
     assert!(out.stdout.ends_with(b"\n"), "cause list must end with LF");
     assert!(
         fs::read_dir(root)

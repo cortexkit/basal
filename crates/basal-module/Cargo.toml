@@ -1,6 +1,6 @@
 [package]
 name = "basal-module"
-version = "0.1.6"
+version = "0.1.7"
 description = "The supervised ck-basal module: subc manifest and serve, the worker pool, the loops, the flow ops and the dry run."
 edition.workspace = true
 license.workspace = true
@@ -37,7 +37,7 @@ futures-util.workspace = true
 cortexkit-bus-naming.workspace = true
 cortexkit-bus-trait.workspace = true
 cortexkit-bus-nats.workspace = true
-cortexkit-causes = "=0.1.3"
+cortexkit-causes.workspace = true
 cortexkit-lease = "=0.1.16"
 cortexkit-cli-output.workspace = true
 cortexkit-doctor = "=0.7.9"

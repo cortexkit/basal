@@ -632,6 +632,117 @@ async fn idle_reader_parks_and_outbox_commit_wakes_publisher() {
 }
 
 #[cfg(unix)]
+fn restart_server(server: &mut Server) {
+    let port = server.url.rsplit(':').next().unwrap();
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(server.dir.join("server.log"))
+        .unwrap();
+    server.child = std::process::Command::new("nats-server")
+        .args(["-js", "-a", "127.0.0.1", "-p", port, "-sd"])
+        .arg(server.dir.join("jetstream"))
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_hints_survive_a_broker_restart_without_becoming_flow_events() {
+    use basal_module::events::{MailBatch, MailSignals, MailWait, ReaderWakes};
+    use cortexkit_bus_naming::AccountNames;
+
+    let mut server = Server::start().await;
+    let names = AccountNames::derive("account").unwrap();
+    let bucket = names.module_bucket_name("entorhinal", "changes").unwrap();
+    let marker = async_nats::jetstream::new(server.bus.client())
+        .create_key_value(async_nats::jetstream::kv::Config {
+            bucket,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (rt, transport) = fixture(&server).await;
+    let signals = Arc::new(MailSignals::default());
+    let reader = Reader::start_with_wakes(
+        rt.clone(),
+        transport.clone(),
+        None,
+        ReaderWakes::default().with_mail(signals.clone()),
+    );
+    for pass in 0..2 {
+        if pass == 1 {
+            server.child.kill().unwrap();
+            server.child.wait().unwrap();
+            wait_health(&reader, |h| !h.connected).await;
+            signals.drain();
+            restart_server(&mut server);
+        }
+        wait_health(&reader, |h| h.connected).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut observed = std::collections::BTreeSet::new();
+            let mut refreshed = false;
+            // Hints published before the reader subscribes are lost. Require
+            // both sources to deliver, not just a refresh on reattachment.
+            while observed.len() != 2 || !refreshed {
+                for module in ["plexus", "cerebellum"] {
+                    server
+                        .bus
+                        .client()
+                        .publish(
+                            names
+                                .live_subject(module, "mail_matches_changed", 1)
+                                .unwrap(),
+                            format!(
+                                r#"{{"assignment_id":"a","revision":"{pass}","change_id":"c"}}"#
+                            )
+                            .into(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                match signals.drain() {
+                    Some(MailBatch::Refresh) => refreshed = true,
+                    Some(MailBatch::Hints(hints)) => {
+                        for hint in hints {
+                            assert_eq!(hint.revision, pass);
+                            assert_eq!(hint.assignment_id, "a");
+                            observed.insert(hint.module_id);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            assert_eq!(observed, ["cerebellum", "plexus"].into());
+            // Require successive invalidations so that a late initial snapshot
+            // alone cannot satisfy the check for changes to the registry key.
+            for generation in 1..=4 {
+                marker
+                    .put("mail", generation.to_string().into())
+                    .await
+                    .unwrap();
+                while signals.drain() != Some(MailBatch::Refresh) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .expect("Mail listeners did not attach");
+        assert_eq!(reader.health().admitted, 0);
+        assert_eq!(reader.health().malformed, 0);
+        assert_eq!(run_count(&rt), 0);
+    }
+    signals.stop();
+    assert_eq!(signals.wait(Duration::ZERO), MailWait::Stopped);
+    publish(&server, 1, 2).await;
+    wait_health(&reader, |h| h.admitted == 1).await;
+    drop(reader);
+    transport.assert_no_reader_provider_calls();
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnected_idle_reader_reconnects_and_publishes_committed_rows() {
     let mut server = Server::start().await;
@@ -680,18 +791,7 @@ async fn disconnected_idle_reader_reconnects_and_publishes_committed_rows() {
             )
         })
         .unwrap();
-    let port = server.url.rsplit(':').next().unwrap();
-    let log = std::fs::OpenOptions::new()
-        .append(true)
-        .open(server.dir.join("server.log"))
-        .unwrap();
-    server.child = std::process::Command::new("nats-server")
-        .args(["-js", "-a", "127.0.0.1", "-p", port, "-sd"])
-        .arg(server.dir.join("jetstream"))
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .unwrap();
+    restart_server(&mut server);
     wait_health(&reader, |h| h.connected && h.error.is_none()).await;
     let until = Instant::now() + Duration::from_secs(10);
     while !rt.pending_bus_events(32).unwrap().is_empty() {

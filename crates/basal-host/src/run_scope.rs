@@ -2141,6 +2141,55 @@ mod call_mode_tests {
         assert_eq!(resolved.catalog[0]["capabilities"], json!(["code.read/v1"]));
     }
 
+    /// The tool entries are the ones that the two mail services offer a Fonso
+    /// with an assigned address. Without an address their answers leave the tool
+    /// out, also when the run was admitted while there still was one.
+    #[test]
+    fn a_program_gets_an_assigned_mail_tool_only_while_an_address_is_assigned() {
+        for (module, other, recorded) in [
+            (
+                "cerebellum",
+                "ability_use",
+                include_str!("run_scope/mail_apple.json"),
+            ),
+            (
+                "plexus",
+                "web_search",
+                include_str!("run_scope/mail_gmail.json"),
+            ),
+        ] {
+            let mail: Value = serde_json::from_str(recorded).unwrap();
+            let name = mail["name"].as_str().unwrap();
+            let kept = tool(other, Some(json!(["classic", "codemode"])));
+            let mut daemon = daemon_with_tools(module, &[other, name]);
+            daemon["modules"][0]["roles"][0]["tools"][1]["schema"] = mail["input_schema"].clone();
+            let entries = [other, name].map(|op| CatalogEntry {
+                tool: op.into(),
+                module: module.into(),
+                op: op.into(),
+            });
+
+            let assigned =
+                Provider::answering_each([(module, Ok(answer(vec![kept.clone(), mail.clone()])))]);
+            let resolved = resolve(&assigned, &daemon, &entries);
+            assert_eq!(names(&resolved), [other, name]);
+            assert!(resolved.gaps.is_empty());
+            let served = &resolved.catalog[1];
+            for member in ["input_schema", "result_format", "capabilities"] {
+                assert_eq!(served[member], mail[member], "{name} {member}");
+            }
+
+            let unassigned = Provider::answering_each([(module, Ok(answer(vec![kept])))]);
+            let resolved = resolve(&unassigned, &daemon, &entries);
+            assert_eq!(names(&resolved), [other]);
+            assert_eq!(gap(&resolved).tools, [name]);
+            assert_eq!(
+                gap(&resolved).problem,
+                format!("its tool.catalog does not list {name}")
+            );
+        }
+    }
+
     #[test]
     fn an_unreadable_provider_is_dropped_while_another_provider_still_resolves() {
         // Run routes advertise tool-result/v1 and held-reply/v1, so even legacy

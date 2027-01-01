@@ -321,9 +321,19 @@ A caller that lists both `"flow.growth_text"` and `"flow.template_text"` in
 `accepts` can also get `text` on `template_changed` entries, whose `item` is
 still `template` or `params`. This is Basal's own wording about what the new
 version may allow, for example "A Fonso can have up to 100 copies, before 20."
-A longer running time for new copies is not growth. The text has at most 200 characters. With
-`"flow.growth_text"` alone, template entries still contain only `kind` and
-`item`.
+A longer running time for new copies is not growth. The text has at most 200
+characters. With `"flow.growth_text"` alone, template entries still contain only
+`kind` and `item`.
+
+A caller that also lists `"flow.template_words"` gets `words` beside that
+unchanged `text`. `words` is an ordered array of phrases for translation, one
+per template change. Each phrase names `"module": "basal"` and a code from
+`causes-basal.json`. An author's setting title is a `quote` value to show as
+written. The array can include changes omitted from the cut English text.
+If there are more than 32 changes in an entry, it contains the first 31 phrases
+followed by `template_rule_changed`. That code also stands in for a change
+whose setting title cannot be sent as a phrase value. Without all three names
+in `accepts`, there is no `words` member.
 
 The reply also includes `flows`, an array of compact review views. Each entry
 has the catalog `name` and `version`, and a `flow` object describing its grants

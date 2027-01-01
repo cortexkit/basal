@@ -63,4 +63,3 @@ cargo test -p basal-core --test catalog_packages --locked catalog_packages_match
 | `cortexkit--flow-github-ci-watch` | 7 | 3.1.1 | `0cc28f4c4b749b47595dd03c7d4ab447da103b65a60bd7d0f68f5bd236c8c2f4` |
 | `cortexkit--flow-board-tidy` | 14 | 9.0.5 | `1ab1720a87cdd7596c9e8d3ff3c47530475dfedfd94647ba4b9117ab4786b5bf` |
 | `cortexkit--flow-daily-check-in` | 6 | 2.1.1 | `31992b0057b165eabe9535b1906cc17ea3d49e70262dc5b18af6a56488f8cf7d` |
-| `cortexkit--flow-mail-address` | 1 | 1.0.0 | `3bddc8f0f79bddda00bfea0f93ae5a0d5205807d2989206b97cc29a5ee526c6c` |

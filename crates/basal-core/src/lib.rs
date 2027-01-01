@@ -84,6 +84,7 @@ pub mod install;
 pub mod install_policy;
 pub mod install_status;
 pub mod kv;
+pub mod mail_notices;
 pub mod maintenance;
 pub mod manifest;
 pub mod model;

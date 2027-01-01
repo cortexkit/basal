@@ -89,6 +89,7 @@ pub struct Module {
     pub(crate) held_catalog_handoff: Arc<crate::catalog_consumer::HeldHandoff>,
     pub(crate) catalog_worker: Mutex<Option<crate::catalog_consumer::Worker>>,
     pub(crate) catalog_use_worker: Mutex<Option<basal_core::catalog_use::Worker>>,
+    pub(crate) mail_worker: Mutex<Option<crate::mail_worker::Worker>>,
     pub(crate) catalog_findings: Arc<Mutex<crate::catalog_consumer::Findings>>,
     pub(crate) catalog_archives: crate::catalog_consumer::Archives,
     /// The `agent-data/v1` participant Entorhinal moves agents through.
@@ -538,6 +539,7 @@ impl Module {
             restore_review: Default::default(),
             catalog_worker: Mutex::new(None),
             catalog_use_worker: Mutex::new(None),
+            mail_worker: Mutex::new(None),
             catalog_findings: Arc::default(),
             catalog_archives: Default::default(),
             agent_data,
@@ -843,6 +845,10 @@ impl Module {
         let moved_flow_worker = basal_proto::util::lock(&self.moved_flow_worker).take();
         let catalog_use_worker = basal_proto::util::lock(&self.catalog_use_worker).take();
         let held_retention = basal_proto::util::lock(&self.held_retention).take();
+        let mail_worker = basal_proto::util::lock(&self.mail_worker).take();
+        if let Some(worker) = &mail_worker {
+            worker.stop();
+        }
         let engine = self.engine.clone();
         let pool = self.pool.clone();
         let codemode_pool = self.codemode_pool.clone();
@@ -861,6 +867,7 @@ impl Module {
             pool.stop();
             drop(event_reader);
             drop(held_retention);
+            drop(mail_worker);
             drop(catalog_worker);
             drop(catalog_use_worker);
             drop(catalog_card_worker);

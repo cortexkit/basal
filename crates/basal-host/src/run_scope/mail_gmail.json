@@ -1,0 +1,96 @@
+{
+  "capabilities": [
+    "mail.read/v1"
+  ],
+  "description": "Read the mail that the user assigned to you at one of their addresses in Gmail. You see only messages that match the rule the user set, each one by itself, never the rest of the mailbox or of a conversation. It can't send, answer, move or delete mail.",
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "oneOf": [
+      {
+        "not": {
+          "required": [
+            "message_ref"
+          ]
+        },
+        "properties": {
+          "action": {
+            "const": "list"
+          }
+        }
+      },
+      {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "batch_ref"
+              ]
+            },
+            {
+              "required": [
+                "cursor"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "action": {
+            "const": "open"
+          }
+        },
+        "required": [
+          "message_ref"
+        ]
+      }
+    ],
+    "properties": {
+      "action": {
+        "description": "`list` shows sender, subject and time, `open` the text of one message",
+        "enum": [
+          "list",
+          "open"
+        ]
+      },
+      "assignment_id": {
+        "description": "from the notice",
+        "minLength": 1,
+        "type": "string"
+      },
+      "batch_ref": {
+        "description": "with `list`: only the messages of this notice. Leave it out for the matching messages that are still available",
+        "minLength": 1,
+        "type": "string"
+      },
+      "cursor": {
+        "description": "with `list`: `next_cursor` of the previous page, with the same other fields",
+        "minLength": 1,
+        "type": "string"
+      },
+      "message_ref": {
+        "description": "with `open`: from the list",
+        "minLength": 1,
+        "type": "string"
+      },
+      "revision": {
+        "description": "from the notice; it changes when the user changes the rule",
+        "pattern": "^(0|[1-9][0-9]*)$",
+        "type": "string"
+      }
+    },
+    "required": [
+      "action",
+      "assignment_id",
+      "revision"
+    ],
+    "type": "object"
+  },
+  "modes": [
+    "classic",
+    "codemode"
+  ],
+  "name": "mail_gmail",
+  "result_format": "tool-result/v1",
+  "schema_digest": "b38fb169df0c33ae04385e38d4f9dc1b6ba7b40e0c17e7ef74fcec3c8d5fb2b3",
+  "semantics": 1
+}

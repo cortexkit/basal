@@ -45,6 +45,14 @@ const MODULE_OFF: &str = "module_off";
 const GROWTH_TEXT: &str = "flow.growth_text";
 /// Readers that only name `flow.growth_text` reject `text` on template entries.
 const TEMPLATE_TEXT: &str = "flow.template_text";
+/// Readers must also accept template text to get its translatable phrases.
+const TEMPLATE_WORDS: &str = "flow.template_words";
+
+enum TemplateWording {
+    None,
+    Text,
+    TextAndWords,
+}
 
 #[derive(Debug, Serialize)]
 struct Refusal {
@@ -297,7 +305,13 @@ impl Module {
         let accepts = params.get("accepts").and_then(Value::as_array);
         let accepts = |name| accepts.is_some_and(|names| names.iter().any(|value| value == name));
         let growth_text = accepts(GROWTH_TEXT);
-        let template_text = growth_text && accepts(TEMPLATE_TEXT);
+        let template_wording = if !growth_text || !accepts(TEMPLATE_TEXT) {
+            TemplateWording::None
+        } else if accepts(TEMPLATE_WORDS) {
+            TemplateWording::TextAndWords
+        } else {
+            TemplateWording::Text
+        };
         #[derive(Deserialize)]
         struct Params {
             packages: Vec<Value>,
@@ -332,7 +346,7 @@ impl Module {
             compact_v2,
             skip_module_off,
             growth_text,
-            template_text,
+            template_wording,
         );
         if held {
             // Prefetch and checks with no flows can finish without a Core review
@@ -389,7 +403,7 @@ impl Module {
         compact_v2: bool,
         skip_module_off: bool,
         growth_text: bool,
-        template_text: bool,
+        template_wording: TemplateWording,
     ) -> Result<Value, Failure> {
         let mut flows = Vec::new();
         let mut skipped = Vec::new();
@@ -567,17 +581,27 @@ impl Module {
                         let mut facts = json!(update);
                         if growth_text {
                             for (index, entry) in update.growth.iter().enumerate() {
-                                let text = match (entry.kind.as_str(), template_text) {
-                                    ("template_changed", true) => {
-                                        card_render::template_growth_text(entry)
+                                let growth = &mut facts["growth"][index];
+                                let text = if entry.kind == "template_changed" {
+                                    match template_wording {
+                                        TemplateWording::None => None,
+                                        TemplateWording::Text => {
+                                            card_render::template_growth_text(entry)
+                                        }
+                                        TemplateWording::TextAndWords => {
+                                            card_render::template_growth_text_and_words(entry).map(
+                                                |(text, phrases)| {
+                                                    growth["words"] = json!(phrases);
+                                                    text
+                                                },
+                                            )
+                                        }
                                     }
-                                    ("template_changed", false) => None,
-                                    _ => {
-                                        card_render::growth_text(&entry.kind, &entry.item, &catalog)
-                                    }
+                                } else {
+                                    card_render::growth_text(&entry.kind, &entry.item, &catalog)
                                 };
                                 if let Some(text) = text {
-                                    facts["growth"][index]["text"] = json!(text);
+                                    growth["text"] = json!(text);
                                 }
                             }
                         }
