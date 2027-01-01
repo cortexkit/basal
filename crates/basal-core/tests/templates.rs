@@ -454,7 +454,7 @@ fn scalar_values_keep_spelling_and_enforce_types_and_bounds() {
         ("note", json!("line\nline")),
         ("time", json!("2026-11-01T08:59:59Z")),
         ("time", json!("2026-11-01T10:00:01Z")),
-        ("time", json!("2026-11-01T10:00:00+01:00")),
+        ("time", json!("2026-11-01T10:00:00")),
         ("url", json!("http://example.com")),
         ("url", json!("https://other.com")),
     ] {
