@@ -806,6 +806,7 @@ mod tests {
 
     #[test]
     fn waiting_writes_warn_once_then_debug() {
+        // Wide margins: a slow test computer must not turn a waiter into a holder.
         let (store, root) = timing_store("wait");
         let logs = CapturedLogs::new();
         let last = Mutex::new(None);
@@ -813,13 +814,13 @@ mod tests {
             let (entered, ready) = std::sync::mpsc::channel();
             store.on_next_write_for_test(move || {
                 entered.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(600));
             });
             let holder = Arc::clone(&store);
             let thread = std::thread::spawn(move || holder.write(|_| Ok(())).unwrap());
             ready.recv().unwrap();
             store
-                .write_timed(|_| Ok(()), Duration::from_millis(20), &last)
+                .write_timed(|_| Ok(()), Duration::from_millis(200), &last)
                 .unwrap();
             thread.join().unwrap();
         }
@@ -828,9 +829,9 @@ mod tests {
         assert_eq!(events[0].0, tracing::Level::WARN);
         assert_eq!(events[1].0, tracing::Level::DEBUG);
         for (_, fields) in events.iter() {
-            assert!(field(fields, "before_ms") >= 20, "{fields}");
+            assert!(field(fields, "before_ms") >= 200, "{fields}");
             assert!(
-                field(fields, "closure_ms") + field(fields, "after_ms") < 20,
+                field(fields, "closure_ms") + field(fields, "after_ms") < 200,
                 "{fields}"
             );
         }
