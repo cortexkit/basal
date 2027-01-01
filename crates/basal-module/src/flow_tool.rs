@@ -21,7 +21,7 @@ use crate::{caller::Caller, module::Module, ops::FlowListText, tool::Context};
 mod text;
 
 /// Any change of this text needs a higher [`VERSION`].
-pub const DESCRIPTION: &str = "Manage your flows. Before writing one, read knowhow(id=\"flows\").\ninstall: submit script_path and manifest_path with a capture dry run; approval may be needed.\ndry_run: preview flow_id with optional version and window (e.g. 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you stopped it.\nlist: show flows (optional flow_ids) and templates with their params.\ninstantiate: supply a template and params without defaults; version defaults to the newest approved. Give expires_in for a dated copy; omit it for no end or for persona settings. Reminder: template \"cortexkit--flow-remind-at\", params {\"at\":\"2026-11-26T16:30:00Z\",\"note\":\"…\"}, expires_in \"2d\". Repeated wake: template \"cortexkit--flow-remind-every\", params {\"at\":\"0 */4 * * *\",\"note\":\"…\"}; runs until you end it.\nend: end your template instance by flow_id.\nevents: discover declared events (optional module).";
+pub const DESCRIPTION: &str = "Manage your flows. Before writing one, read knowhow(id=\"tool-basal-flow-manage-v1\").\ninstall: submit script_path and manifest_path with a capture dry run; approval may be needed.\ndry_run: preview flow_id with optional version and window (e.g. 6h) or a sample trigger; no live effects.\ndisable: stop flow_id, with an optional reason.\nenable: resume flow_id if you stopped it.\nlist: show flows (optional flow_ids) and templates with their params.\ninstantiate: supply a template and params without defaults; version defaults to the newest approved. Give expires_in for a dated copy; omit it for no end or for persona settings. Reminder: template \"cortexkit--flow-remind-at\", params {\"at\":\"2026-11-26T16:30:00Z\",\"note\":\"…\"}, expires_in \"2d\". Repeated wake: template \"cortexkit--flow-remind-every\", params {\"at\":\"0 */4 * * *\",\"note\":\"…\"}; runs until you end it.\nend: end your template instance by flow_id.\nevents: discover declared events (optional module).";
 
 const FILE_READ_EXCERPT_BYTES: usize = 200;
 
@@ -72,7 +72,7 @@ pub fn schema() -> Value {
 
 /// The version of this definition. Raise it with every change of
 /// [`DESCRIPTION`] or [`schema`]; [`crate::tool::VERSION`] says which number.
-pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 2, 0);
+pub(crate) const VERSION: ToolVersion = ToolVersion::new(1, 3, 0);
 
 pub fn catalog_tool() -> CatalogTool {
     let schema = schema();
@@ -630,9 +630,25 @@ mod tests {
         assert_eq!(escaped_excerpt(b"reply:\0\xff\n"), r"reply:\x00\xff\n");
     }
 
+    /// A new computer has only the guide that this module's own catalog serves,
+    /// whose id core makes from the tag: `<module>:<capability>/v<n>` becomes
+    /// `tool-<module>-<capability with dashes>-v<n>`. A skill in somebody's own
+    /// folder can have the same content under another id and hide a wrong one.
+    #[test]
+    fn the_description_names_the_guide_that_every_computer_has() {
+        let tool = catalog_tool();
+        let [tag] = tool.capabilities.as_slice() else {
+            panic!("one guide, one tag");
+        };
+        let id = format!("tool-{}", tag.replace([':', '.', '/'], "-"));
+        assert!(
+            DESCRIPTION.contains(&format!("read knowhow(id=\"{id}\")")),
+            "{id}"
+        );
+    }
+
     #[test]
     fn the_description_shows_a_repeated_wake_without_an_end_date() {
-        assert!(DESCRIPTION.contains(r#"knowhow(id="flows")"#));
         assert!(DESCRIPTION.contains(
             r#"template "cortexkit--flow-remind-every", params {"at":"0 */4 * * *","note":"…"}; runs until you end it."#
         ));

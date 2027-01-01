@@ -215,7 +215,7 @@ its time is up.
 
 | Template | Params | Use |
 |---|---|---|
-| `cortexkit--flow-remind-at` | `note`, `at` (RFC 3339 UTC, up to 365 d ahead) | One-shot reminder. It lives 7 days after its time so an offline computer can still deliver it. A shorter `expires_in` is raised to that; the reply has the real end. |
+| `cortexkit--flow-remind-at` | `note`, `at` (RFC 3339 with `Z` or an offset, up to 365 d ahead) | One-shot reminder. It lives 7 days after its time so an offline computer can still deliver it. A shorter `expires_in` is raised to that; the reply has the real end. |
 | `cortexkit--flow-watch-file` | `note`, `path` in a project on this computer, `condition` (`exists`, `contains`, `lacks`), `text`, `every` (`5m` to `1d`) | Wake once when a file matches. |
 | `cortexkit--flow-watch-git` | `note`, `repo` in a project on this computer, `condition` (`ref_exists`, `commit_matching`), `ref`, `pattern`, `every` (`5m` to `1d`) | Wake once when a ref exists or a commit after the watch began has the pattern in its subject. |
 | `cortexkit--flow-watch-github` | `note`, `repo`, `kind` (`pr`, `issue`, `release`), `number`, `state` (`merged`, `closed`, `any_change`) | Wake once for a matching PR, issue or release. For `kind: "release"`, pass `number: 1` and `state: "any_change"`: both are required but neither filters releases. Outside your projects, set `expires_in` to at most `30d`. |
@@ -228,11 +228,11 @@ its time is up.
 
 `board-tidy` comes with the persona. Don't start it with `instantiate`.
 
-Example (choose a future UTC time within the next day):
+Example (choose a future time within the next day):
 
 ```
 flow(action="instantiate", template="cortexkit--flow-remind-at",
-     params={"note": "Check the deploy rehearsal results.", "at": "<future UTC timestamp>"},
+     params={"note": "Check the deploy rehearsal results.", "at": "<future time with Z or +01:00>"},
      expires_in="2d")
 ```
 
