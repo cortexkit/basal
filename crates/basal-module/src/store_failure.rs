@@ -59,6 +59,16 @@ impl StartupFailure {
         self.untouched
     }
 
+    pub(super) fn after_open_attempt(mut self, path: &Path, before: &StoreStamp) -> Self {
+        if self.is_damaged()
+            && before.has_wal_without_database()
+            && before.require_unchanged(path).is_ok()
+        {
+            self.untouched = true;
+        }
+        self
+    }
+
     pub(super) fn quick_retry(&self) -> bool {
         !self.slow_retry && !self.wait_for_file_change()
     }
@@ -112,6 +122,11 @@ pub(crate) fn mark_damage(path: &Path) -> io::Result<()> {
 }
 
 pub(super) fn check_marker(path: &Path, stamp: &StoreStamp) -> Result<(), StartupFailure> {
+    // SQLite inspection cannot tell whether this WAL is safe to discard.
+    // Leave any marker in place and let the store decide whether to open.
+    if stamp.has_wal_without_database() {
+        return Ok(());
+    }
     let context = || format!("checking the store at {}", path.display());
     let marker_check = || -> Result<(), CoreError> {
         let marker = readonly::damage_marker(path);
@@ -139,7 +154,7 @@ pub(super) fn check_marker(path: &Path, stamp: &StoreStamp) -> Result<(), Startu
 
 pub(crate) fn check_schema(path: &Path, confirming: &mut bool) -> Result<(), CoreError> {
     let before = StoreStamp::read(path).map_err(StoreError::Io)?;
-    if !before.has_database() {
+    if !before.has_database() || before.has_wal_without_database() {
         return Ok(());
     }
     let read = |conn: &rusqlite::Connection| {

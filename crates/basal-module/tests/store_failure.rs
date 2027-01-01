@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -27,6 +28,7 @@ const LEASE: &str = "Another copy of Automations has its database open. This one
 const OTHER: &str = "Automations can't open its database, so automations don't run. It tries again every 30 seconds. Run `ck doctor`";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const CHILD_STORE: &str = "BASAL_DAMAGE_TEST_CHILD_STORE";
+const STORE_LEASE: &str = "a820ffc03d506451.lease";
 
 struct Fixture {
     home: TempDir,
@@ -108,6 +110,56 @@ fn interrupted_checkpoint(wal_covers_schema: bool) -> Fixture {
     fs::write(&fixture.store, db).unwrap();
     fs::write(fixture.store.with_file_name("store.db-wal"), wal).unwrap();
     fixture
+}
+
+fn wal_without_main(empty_main: bool) -> Fixture {
+    let fixture = Fixture::new();
+    let seed = tempfile::tempdir().unwrap();
+    let writer = rusqlite::Connection::open(seed.path().join("store.db")).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE sample (n INTEGER);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO sample VALUES (42);",
+        )
+        .unwrap();
+    let directory = fixture.store.parent().unwrap();
+    for name in ["store.db-wal", "store.db-shm"] {
+        fs::copy(seed.path().join(name), directory.join(name)).unwrap();
+    }
+    assert!(directory.join("store.db-wal").metadata().unwrap().len() > 32);
+    if empty_main {
+        fs::write(&fixture.store, b"").unwrap();
+    }
+    fs::create_dir(directory.join("run-log")).unwrap();
+    fs::write(directory.join("run-log/kept"), b"existing run data").unwrap();
+    fs::write(
+        directory.join("store.db-journal"),
+        b"existing rollback journal",
+    )
+    .unwrap();
+    fixture
+}
+
+fn store_directory_bytes(store: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn snapshot(root: &Path, dir: &Path, entries: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if path.is_dir() {
+                entries.insert(relative, None);
+                snapshot(root, &path, entries);
+            } else {
+                entries.insert(relative, Some(fs::read(path).unwrap()));
+            }
+        }
+    }
+    let directory = store.parent().unwrap();
+    let mut entries = BTreeMap::new();
+    snapshot(directory, directory, &mut entries);
+    entries
 }
 
 fn handler(quick: Duration, attempts: Arc<AtomicUsize>) -> BasalHandler {
@@ -308,6 +360,66 @@ async fn assert_damaged(fixture: &Fixture) -> (BasalHandler, ModuleHarness) {
 async fn stop(handler: BasalHandler, mut wire: ModuleHarness) {
     wire.shutdown().await;
     assert!(handler.drain().await, "the startup thread did not stop");
+}
+
+#[tokio::test]
+async fn store_failure_wal_without_main_never_opens_for_writing() {
+    for empty_main in [false, true] {
+        let fixture = wal_without_main(empty_main);
+        let before = store_directory_bytes(&fixture.store);
+        // Check a second start as well: there is now a damage marker beside the WAL.
+        for _ in 0..2 {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let handler = handler(Duration::from_secs(10), attempts.clone());
+            let mut wire = start(&handler, &fixture.store).await;
+            tokio::select! {
+                _ = failing(&handler, DAMAGED, "database_damaged") => (),
+                reply = health(&handler, "ok") => panic!("started with a WAL but no usable database (empty main: {empty_main}): {reply}"),
+            }
+            refusals(&mut wire, DAMAGED, "store_damaged").await;
+            fixture.check_doctor();
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                1,
+                "unchanged damage must not reopen"
+            );
+            stop(handler, wire).await;
+
+            let mut after = store_directory_bytes(&fixture.store);
+            // Only the writer lease and damage marker may be added or updated.
+            after.remove(Path::new(STORE_LEASE));
+            after.remove(Path::new(".basal-damage-marker"));
+            assert_eq!(after, before, "empty main: {empty_main}");
+        }
+    }
+}
+
+#[test]
+fn store_failure_doctor_reports_wal_without_main_before_start() {
+    for empty_main in [false, true] {
+        let fixture = wal_without_main(empty_main);
+        let before = store_directory_bytes(&fixture.store);
+        fixture.check_doctor();
+        assert_eq!(store_directory_bytes(&fixture.store), before);
+    }
+}
+
+#[tokio::test]
+async fn store_failure_missing_main_without_wal_data_starts_fresh() {
+    for wal in [None, Some(vec![]), Some(vec![0; 32])] {
+        let fixture = Fixture::new();
+        if let Some(wal) = wal {
+            fs::write(fixture.store.with_file_name("store.db-wal"), wal).unwrap();
+        }
+        let handler = handler(Duration::ZERO, Arc::default());
+        let wire = start(&handler, &fixture.store).await;
+        tokio::select! {
+            _ = health(&handler, "ok") => (),
+            failure = health(&handler, "failing") => panic!("fresh store was refused: {failure}"),
+        }
+        stop(handler, wire).await;
+        assert!(fixture.store.metadata().unwrap().len() > 0);
+    }
 }
 
 #[tokio::test]

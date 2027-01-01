@@ -791,7 +791,8 @@ fn start(path: PathBuf, machine_id: Option<String>, handler: &BasalHandler) {
                     )
                 })?;
                 store_failure::check_marker(&store_path, stamp)?;
-                let prepared = Module::prepare(&config, startup_hooks())?;
+                let prepared = Module::prepare(&config, startup_hooks())
+                    .map_err(|error| error.after_open_attempt(&store_path, stamp))?;
                 let dependencies = hosts();
                 let spawner: Arc<dyn Spawn> = Arc::new(ProcessSpawner::new(&config.pool));
                 Module::start_prepared(
