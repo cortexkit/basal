@@ -73,6 +73,16 @@ impl StoreStamp {
         self.wal.as_ref().is_some_and(|wal| wal.len != 0)
     }
 
+    pub(super) fn has_wal_without_database(&self) -> bool {
+        // Match cortexkit-store's is_log_without_database rule: SQLite can
+        // treat one byte as empty, and a WAL needs a header and at least one
+        // minimum-sized frame to hold data. The store still decides whether
+        // a writable open is allowed.
+        const MIN_WAL_LEN: u64 = 32 + 24 + 512;
+        self.database.as_ref().is_none_or(|db| db.len <= 1)
+            && self.wal.as_ref().is_some_and(|wal| wal.len >= MIN_WAL_LEN)
+    }
+
     pub(super) fn require_unchanged(&self, path: &Path) -> Result<(), CoreError> {
         if self != &Self::read(path).map_err(StoreError::Io)? {
             return Err(CoreError::Store(

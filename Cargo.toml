@@ -43,7 +43,7 @@ cortexkit-causes = "=0.1.3"
 cortexkit-test-support = "=0.1.21"
 # The fleet's storage mechanics: open with the single-writer lease, WAL and a
 # busy timeout, and versioned migrations. Pinned exactly, as astrocyte does.
-cortexkit-store = { version = "=0.5.15", features = ["sqlite"] }
+cortexkit-store = { version = "=0.5.16", features = ["sqlite"] }
 cortexkit-store-types = "0.2.4"
 cortexkit-role-tool-provider = "=0.15.50"
 cortexkit-role-tool-display = "=0.1.19"

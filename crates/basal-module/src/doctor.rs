@@ -21,7 +21,9 @@ use rusqlite::Connection;
 
 #[path = "store_failure/readonly.rs"]
 mod readonly;
-use readonly::{check_integrity, cleanup_leftovers, damage_marker, open_immutable, sidecar};
+use readonly::{
+    StoreStamp, check_integrity, cleanup_leftovers, damage_marker, open_immutable, sidecar,
+};
 
 const STORE_IN_USE: &str = "Automations' store is in use, so this check skipped it.";
 const STORE_NEWER: &str = "Automations' store was upgraded by a newer build, so this build can't start on it. Run `ck upgrade` to install the newest release.";
@@ -168,19 +170,24 @@ fn store_path() -> Result<Option<PathBuf>, CheckError> {
     let path = match fs::canonicalize(path) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let directory = home.join("cortexkit").join(MODULE_ID);
-            if present(fs::symlink_metadata(damage_marker(
-                &directory.join("store.db"),
-            )))?
-            .is_none()
-            {
-                return Ok(None);
-            }
-            let directory = fs::canonicalize(directory).map_err(|_| CheckError)?;
+            let directory = match fs::canonicalize(home.join("cortexkit").join(MODULE_ID)) {
+                Ok(directory) => directory,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(CheckError),
+            };
             if !directory.starts_with(root.map_err(|_| CheckError)?) {
                 return Err(CheckError);
             }
-            return Ok(Some(directory.join("store.db")));
+            let path = directory.join("store.db");
+            let marked = present(fs::symlink_metadata(damage_marker(&path)))?.is_some();
+            if marked
+                || StoreStamp::read(&path)
+                    .map_err(|_| CheckError)?
+                    .has_wal_without_database()
+            {
+                return Ok(Some(path));
+            }
+            return Ok(None);
         }
         Err(_) => return Err(CheckError),
     };
@@ -197,7 +204,12 @@ fn check_store(path: &Path, mode: Mode, findings: &mut Vec<Finding>) -> Result<(
         findings.push(store_corrupt(None)?);
         return Ok(());
     }
-    let before = readonly::StoreStamp::read(path).map_err(|_| CheckError)?;
+    let before = StoreStamp::read(path).map_err(|_| CheckError)?;
+    if before.has_wal_without_database() {
+        before.require_unchanged(path).map_err(|_| CheckError)?;
+        findings.push(store_corrupt(None)?);
+        return Ok(());
+    }
     let sidecars_present = in_use(path)?;
     // SQLite reserves user_version for clients, but Basal's startup reads the
     // migration ledger instead. A header value cannot tell which schema Basal uses.

@@ -913,7 +913,11 @@ fn start(registration: Registration, handler: &BasalHandler) {
             // Every attempt owns fresh adapters. Retaining a failed attempt's
             // bound Broca store would hold the old write lease across retries.
             let attempt = (|| {
-                let prepared = Module::prepare(&config, replacement.as_ref(), startup_hooks())?;
+                let prepared = Module::prepare(&config, replacement.as_ref(), startup_hooks())
+                    .map_err(|error| match &stamp {
+                        Ok(stamp) => error.after_open_attempt(&store_path, stamp),
+                        Err(_) => error,
+                    })?;
                 let dependencies = hosts();
                 let spawner: Arc<dyn Spawn> = Arc::new(ProcessSpawner::new(&config.pool));
                 let mut released = None;
