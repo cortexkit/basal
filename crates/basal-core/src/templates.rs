@@ -626,7 +626,16 @@ pub(crate) fn timestamp(text: &str) -> Option<jiff::Timestamp> {
         }
         suffix = &fraction[digits..];
     }
-    if !matches!(suffix, "Z" | "z" | "+00:00") {
+    let offset = suffix.as_bytes();
+    let numeric_offset = offset.len() == 6
+        && matches!(offset[0], b'+' | b'-')
+        && offset[1..3].iter().all(u8::is_ascii_digit)
+        && offset[3] == b':'
+        && offset[4..6].iter().all(u8::is_ascii_digit)
+        && &offset[1..3] <= b"23".as_slice()
+        && &offset[4..6] <= b"59".as_slice()
+        && suffix != "-00:00";
+    if !matches!(suffix, "Z" | "z") && !numeric_offset {
         return None;
     }
     text.parse().ok()
@@ -718,6 +727,8 @@ enum ParameterProblem<'a> {
     Unknown,
     Missing(&'a Parameter),
     OutOfBounds(&'a Parameter),
+    MissingTimeZone(&'a Parameter),
+    TimeOutOfBounds(&'a Parameter, &'a str),
     /// A usable path that is in no registered project.
     OutsideProjects(&'a Parameter, &'a [String]),
     /// The same, on a computer where no project has a folder yet.
@@ -758,7 +769,7 @@ fn describe_parameter(decl: &Parameter) -> String {
         Parameter::String { max_bytes } => format!("text, up to {max_bytes} bytes"),
         Parameter::Enum { values } => format!("text, one of {values:?}"),
         Parameter::Timestamp { max_ahead } => format!(
-            "UTC time like 2026-11-26T16:33:30Z, up to {} ahead",
+            "time like 2026-11-26T16:33:30Z or 2026-11-26T17:33:30+01:00, up to {} ahead",
             duration_words(max_ahead)
         ),
         Parameter::Cron { max_per_day } => {
@@ -848,6 +859,21 @@ fn parameter_refusal(
                 ),
                 None => format!("parameter `{name}` does not meet the bounds for {template}."),
             },
+        ),
+        ParameterProblem::MissingTimeZone(bound) => (
+            "param_out_of_bounds",
+            Some(bound),
+            format!(
+                "`{name}` needs a time zone: write 2027-01-03T08:15:00Z or 2027-01-03T09:15:00+01:00."
+            ),
+        ),
+        ParameterProblem::TimeOutOfBounds(bound, max_ahead) => (
+            "param_out_of_bounds",
+            Some(bound),
+            format!(
+                "`{name}` is out of bounds: it must be from now to {} ahead.",
+                duration_words(max_ahead)
+            ),
         ),
         ParameterProblem::OutsideProjects(bound, under) => (
             "param_out_of_bounds",
@@ -1043,7 +1069,22 @@ fn resolve_values(
         let canonical = canonical.ok_or_else(|| {
             refuse(
                 supplied
-                    .and_then(|value| outside_projects(decl, value, projects))
+                    .and_then(|value| match (decl, value.as_str()) {
+                        (Parameter::Timestamp { max_ahead }, Some(text)) => {
+                            if timestamp(text).is_some() {
+                                Some(ParameterProblem::TimeOutOfBounds(decl, max_ahead))
+                            } else if timestamp(&format!("{text}Z")).is_some()
+                                || (text.len() == 10
+                                    && timestamp(&format!("{text}T00:00:00Z")).is_some())
+                            {
+                                Some(ParameterProblem::MissingTimeZone(decl))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| supplied.and_then(|value| outside_projects(decl, value, projects)))
                     .unwrap_or(ParameterProblem::OutOfBounds(decl)),
             )
         })?;

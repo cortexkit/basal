@@ -334,7 +334,7 @@ fn the_short_id_of_a_template_works_wherever_its_full_id_does() {
     assert_eq!(full["structuredContent"]["new"], false);
 
     let described = "Reminder (cortexkit--flow-remind-at): Wakes a Fonso once at a set time with its own note. Use it to come back to something later. \
-                     Params: at (UTC time like 2026-11-26T16:33:30Z, up to 365 days ahead), note (text, up to 4096 bytes). expires_in: up to 365d.";
+                     Params: at (time like 2026-11-26T16:33:30Z or 2026-11-26T17:33:30+01:00, up to 365 days ahead), note (text, up to 4096 bytes). expires_in: up to 365d.";
     for id in ["remind-at", "cortexkit--flow-remind-at"] {
         assert_eq!(
             text(&module, json!({"action":"list","flow_ids":[id,"nothing"]})),
@@ -346,7 +346,7 @@ fn the_short_id_of_a_template_works_wherever_its_full_id_does() {
     assert_eq!(missing.code, "param_missing");
     assert!(
         missing.message.contains(
-            "at (UTC time like 2026-11-26T16:33:30Z, up to 365 days ahead), note (text, up to 4096 bytes)"
+            "at (time like 2026-11-26T16:33:30Z or 2026-11-26T17:33:30+01:00, up to 365 days ahead), note (text, up to 4096 bytes)"
         ),
         "{}",
         missing.message

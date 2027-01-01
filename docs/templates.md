@@ -97,7 +97,7 @@ A template manifest adds a `params` object, mapping a parameter name to its decl
 | `integer` | an integer in JavaScript's exact range, `-(2^53-1)` to `2^53-1` | `min` and `max`, both in that range. |
 | `string` | a string | `max_bytes`, from 1 to 4096. No control characters. |
 | `enum` | one of the listed strings | `values`: 1 to 32 strings. |
-| `timestamp` | RFC 3339 in UTC, with at most three fractional digits, such as `"2026-11-01T09:00:00Z"` | `max_ahead`: how far in the future it may be. Non-UTC offsets and finer precision are refused. Valid values normalize to UTC `Z`, with exactly `.mmm` when milliseconds are nonzero and no fraction otherwise. |
+| `timestamp` | RFC 3339 with `Z` or a numeric offset, with at most three fractional digits, such as `"2026-11-01T09:00:00Z"` or `"2026-11-01T10:00:00+01:00"` | `max_ahead`: how far in the future it may be. Finer precision and `-00:00` are refused. Valid values normalize to UTC `Z`, with exactly `.mmm` when milliseconds are nonzero and no fraction otherwise. |
 | `cron` | a [five-field cron pattern](manifest.md#trigger) that can fire on at least one date, such as `"0 9 * * 1-5"` | `max_per_day`: an integer from 1 to 24. Basal multiplies the number of matching hours by the number of matching minutes, ignoring date fields. The minute field must be a single number, so the pattern cannot fire more than once an hour. |
 | `tz` | an exactly spelled canonical IANA zone name, such as `"America/New_York"` | `values` (optional): a list of allowed zones. If omitted, any canonical zone is allowed. |
 

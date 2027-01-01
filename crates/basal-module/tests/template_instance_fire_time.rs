@@ -150,6 +150,22 @@ fn remind_v6(f: &Fixture) -> Value {
 }
 
 #[test]
+fn remind_at_offset_and_utc_reuse_the_same_copy() {
+    let f = setup("reminder-offset-same-copy");
+    let first = remind(&f);
+    let again = create(
+        &f,
+        "remind-at",
+        9,
+        json!({"at":"2026-05-01T03:00:00+02:00","note":"Review the release"}),
+        "1d",
+    );
+    assert_eq!(id(&first), id(&again));
+    assert_eq!(first["params"], again["params"]);
+    assert_eq!(again["params"]["at"], "2026-05-01T01:00:00Z");
+}
+
+#[test]
 fn fire_is_due_remind_at_reply_live_and_lifecycle_events() {
     let f = setup("fire-is-due-reminder");
     let first = remind(&f);
