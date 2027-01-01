@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use cortexkit_store::{SqliteStore, StoreError, open_sqlite};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
@@ -23,6 +23,89 @@ pub use restore_lock_file::RestoreLockFile;
 
 const STORE_OWNER_NAMESPACE: &str = "core";
 const DRY_RUN_OWNER_NAMESPACE: &str = "dry-run";
+const SLOW_STORE: Duration = Duration::from_secs(1);
+static LAST_WAIT_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn relative_caller(file: &'static str) -> &'static str {
+    if file.starts_with("crates/") || file.starts_with("crates\\") {
+        file
+    } else if let Some(pos) = file.find("/crates/").or_else(|| file.find("\\crates\\")) {
+        &file[pos + 1..]
+    } else {
+        "<unknown>"
+    }
+}
+
+struct StoreTiming {
+    started: Instant,
+    entered: Option<Duration>,
+    finished: Option<Duration>,
+}
+
+impl StoreTiming {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            entered: None,
+            finished: None,
+        }
+    }
+
+    fn enter(&mut self) {
+        self.entered = Some(self.started.elapsed());
+    }
+
+    fn finish(&mut self) {
+        self.finished = Some(self.started.elapsed());
+    }
+
+    fn report(
+        &self,
+        write: bool,
+        caller: &'static std::panic::Location<'static>,
+        threshold: Duration,
+        last_warning: &Mutex<Option<Instant>>,
+    ) {
+        let total = self.started.elapsed();
+        if total < threshold {
+            return;
+        }
+        // The library does not expose connection acquisition separately: this
+        // also includes opening the transaction and checking the lease epoch.
+        let entered = self.entered.unwrap_or(total);
+        let finished = self.finished.unwrap_or(entered);
+        let warn = total.saturating_sub(entered) >= threshold || {
+            let mut last = last_warning.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            if last.is_none_or(|time| now.duration_since(time) >= Duration::from_secs(60)) {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        let before_ms = entered.as_millis() as u64;
+        let closure_ms = (finished.as_millis() - entered.as_millis()) as u64;
+        let after_ms = (total.as_millis() - finished.as_millis()) as u64;
+        let total_ms = total.as_millis() as u64;
+        let file = relative_caller(caller.file());
+        let line = caller.line();
+        match (write, warn) {
+            (true, true) => {
+                tracing::warn!(target: "store", file, line, before_ms, closure_ms, after_ms, total_ms, "slow database write")
+            }
+            (true, false) => {
+                tracing::debug!(target: "store", file, line, before_ms, closure_ms, after_ms, total_ms, "slow database write")
+            }
+            (false, true) => {
+                tracing::warn!(target: "store", file, line, before_ms, closure_ms, total_ms, "slow database read")
+            }
+            (false, false) => {
+                tracing::debug!(target: "store", file, line, before_ms, closure_ms, total_ms, "slow database read")
+            }
+        }
+    }
+}
 
 fn descriptor(path: &Path, storage_namespace: &str) -> StorageDescriptor {
     StorageDescriptor {
@@ -552,10 +635,12 @@ impl Store {
         self.inner.epoch()
     }
 
+    #[track_caller]
     pub(crate) fn persisted_lease_epoch_on_writer(&self) -> Result<u64> {
         self.read(|conn| Ok(persisted_lease_epoch(conn)?))
     }
 
+    #[track_caller]
     pub(crate) fn persisted_lease_epoch(&self) -> Result<u64> {
         let _order =
             crate::run_store::lock_order::enter(crate::run_store::lock_order::Lock::Sqlite);
@@ -566,13 +651,22 @@ impl Store {
         // database read-only. Reopening a restored store creates a new pool along
         // with the writer. Each with_read starts and ends its own read transaction:
         // a committed replacement epoch is visible on the very next check.
-        self.inner
-            .with_read(|conn| {
-                #[cfg(any(test, feature = "test-support"))]
-                self.observe_burst_fence(started);
-                persisted_lease_epoch(conn)
-            })
-            .map_err(backend)
+        let mut timing = StoreTiming::new();
+        let out = self.inner.with_read(|conn| {
+            timing.enter();
+            #[cfg(any(test, feature = "test-support"))]
+            self.observe_burst_fence(started);
+            let result = persisted_lease_epoch(conn);
+            timing.finish();
+            result
+        });
+        timing.report(
+            false,
+            std::panic::Location::caller(),
+            SLOW_STORE,
+            &LAST_WAIT_WARNING,
+        );
+        out.map_err(backend)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -605,6 +699,7 @@ impl Store {
     }
 
     /// The durability pragmas as SQLite reports them.
+    #[track_caller]
     pub fn pragmas(&self) -> Result<Pragmas> {
         self.read(|c| {
             let synchronous: i64 = c.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
@@ -640,18 +735,41 @@ impl Store {
     }
 
     /// Runs `f` against the connection.
+    #[track_caller]
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.read_timed(f, SLOW_STORE, &LAST_WAIT_WARNING)
+    }
+
+    #[track_caller]
+    fn read_timed<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T>,
+        threshold: Duration,
+        last_warning: &Mutex<Option<Instant>>,
+    ) -> Result<T> {
         let _order =
             crate::run_store::lock_order::enter(crate::run_store::lock_order::Lock::Sqlite);
         self.check_cut()?;
+        let mut timing = StoreTiming::new();
         let mut failure = None;
-        let out = self.inner.with_conn(|c| match f(c) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) => {
-                failure = Some(e);
-                Ok(None)
-            }
+        let out = self.inner.with_conn(|c| {
+            timing.enter();
+            let result = match f(c) {
+                Ok(v) => Ok(Some(v)),
+                Err(e) => {
+                    failure = Some(e);
+                    Ok(None)
+                }
+            };
+            timing.finish();
+            result
         });
+        timing.report(
+            false,
+            std::panic::Location::caller(),
+            threshold,
+            last_warning,
+        );
         #[cfg(any(test, feature = "test-support"))]
         self.burst_reads.fetch_add(1, Ordering::Relaxed);
         match (out, failure) {
@@ -664,8 +782,9 @@ impl Store {
 
     /// Runs `f` in one immediate write transaction, fenced by the store
     /// lease's epoch. Any error from `f` rolls the whole transaction back.
+    #[track_caller]
     pub fn write<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
-        self.write_after_commit(f, |_| {})
+        self.write_timed(f, |_| {}, SLOW_STORE, &LAST_WAIT_WARNING)
     }
 
     pub fn residence_wake(&self) -> &crate::agent_move::residence::changes::Wake {
@@ -674,16 +793,30 @@ impl Store {
 
     // Keep an in-memory projection of a committed write current even if a
     // post-commit cut prevents the caller from acting on the result.
+    #[track_caller]
     pub(crate) fn write_after_commit<T>(
         &self,
         f: impl FnOnce(&Transaction) -> Result<T>,
         committed: impl FnOnce(&T),
     ) -> Result<T> {
+        self.write_timed(f, committed, SLOW_STORE, &LAST_WAIT_WARNING)
+    }
+
+    #[track_caller]
+    fn write_timed<T>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<T>,
+        committed: impl FnOnce(&T),
+        threshold: Duration,
+        last_warning: &Mutex<Option<Instant>>,
+    ) -> Result<T> {
         let _order =
             crate::run_store::lock_order::enter(crate::run_store::lock_order::Lock::Sqlite);
         self.check_cut()?;
+        let mut timing = StoreTiming::new();
         let mut failure = None;
         let out = self.inner.with_conn_fenced(|tx| {
+            timing.enter();
             #[cfg(any(test, feature = "test-support"))]
             self.write_transactions.fetch_add(1, Ordering::Relaxed);
             let _time = crate::clock::WriteTime::enter(self.configured_now_ms());
@@ -703,7 +836,7 @@ impl Store {
             let outbox_dirty = self.overview_changes.take_outbox_dirty();
             let scope_dirty = self.overview_changes.scope.take_dirty();
             let use_dirty = self.overview_changes.catalog_use.take_dirty();
-            match result {
+            let result = match result {
                 Ok(v) => Ok((v, dirty, outbox_dirty, scope_dirty, use_dirty)),
                 Err(e) => {
                     if self.overview_changes.approvals_revision() != approvals {
@@ -717,8 +850,16 @@ impl Store {
                     failure = Some(e);
                     Err(rusqlite::Error::InvalidQuery)
                 }
-            }
+            };
+            timing.finish();
+            result
         });
+        timing.report(
+            true,
+            std::panic::Location::caller(),
+            threshold,
+            last_warning,
+        );
         if let Some(e) = failure {
             return Err(e);
         }
@@ -906,6 +1047,149 @@ pub(crate) fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use basal_host::test_support::logs::CapturedLogs;
+    use std::sync::Arc;
+
+    fn timing_store(name: &str) -> (Arc<Store>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "basal-timing-{name}-{}-{}",
+            std::process::id(),
+            system_now_ms()
+        ));
+        let store = Store::open(root.join("store.db"), Durability::throwaway()).unwrap();
+        (Arc::new(store), root)
+    }
+
+    fn field(fields: &str, name: &str) -> u64 {
+        fields
+            .split(';')
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn slow_write_reports_caller_and_parts_and_fast_write_is_silent() {
+        let (store, root) = timing_store("slow");
+        let logs = CapturedLogs::new();
+        let limit = Duration::from_millis(10);
+        let last = Mutex::new(None);
+        let line = line!() + 2;
+        store
+            .write_timed(
+                |_| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(())
+                },
+                |_| {},
+                limit,
+                &last,
+            )
+            .unwrap();
+        store
+            .write_timed(|_| Ok(()), |_| {}, Duration::from_secs(60), &last)
+            .unwrap();
+        let events = logs.0.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let (level, fields) = &events[0];
+        assert_eq!(*level, tracing::Level::WARN);
+        assert!(
+            fields.contains("file=\"crates/basal-core/src/store.rs\""),
+            "{fields}"
+        );
+        assert!(fields.contains(&format!("line={line};")), "{fields}");
+        assert!(field(fields, "closure_ms") >= 10, "{fields}");
+        assert_eq!(
+            field(fields, "before_ms") + field(fields, "closure_ms") + field(fields, "after_ms"),
+            field(fields, "total_ms"),
+            "{fields}"
+        );
+        eprintln!("release caller fields: {fields}");
+        drop(events);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn waiting_writes_warn_once_then_debug() {
+        // Wide margins: a slow test computer must not turn a waiter into a holder.
+        let (store, root) = timing_store("wait");
+        let logs = CapturedLogs::new();
+        let last = Mutex::new(None);
+        for _ in 0..2 {
+            let (entered, ready) = std::sync::mpsc::channel();
+            store.on_next_write_for_test(move || {
+                entered.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(600));
+            });
+            let holder = Arc::clone(&store);
+            let thread = std::thread::spawn(move || holder.write(|_| Ok(())).unwrap());
+            ready.recv().unwrap();
+            store
+                .write_timed(|_| Ok(()), |_| {}, Duration::from_millis(200), &last)
+                .unwrap();
+            thread.join().unwrap();
+        }
+        let events = logs.0.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].0, tracing::Level::WARN);
+        assert_eq!(events[1].0, tracing::Level::DEBUG);
+        for (_, fields) in events.iter() {
+            assert!(field(fields, "before_ms") >= 200, "{fields}");
+            assert!(
+                field(fields, "closure_ms") + field(fields, "after_ms") < 200,
+                "{fields}"
+            );
+        }
+        drop(events);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slow_read_reports_and_fast_read_is_silent() {
+        let (store, root) = timing_store("read");
+        let logs = CapturedLogs::new();
+        let last = Mutex::new(None);
+        store
+            .read_timed(
+                |_| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(())
+                },
+                Duration::from_millis(10),
+                &last,
+            )
+            .unwrap();
+        store
+            .read_timed(|_| Ok(()), Duration::from_secs(60), &last)
+            .unwrap();
+        let events = logs.0.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, tracing::Level::WARN);
+        assert!(events[0].1.contains("slow database read"), "{events:?}");
+        assert!(field(&events[0].1, "closure_ms") >= 10);
+        drop(events);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn caller_paths_never_expose_workspace_parent() {
+        assert_eq!(
+            relative_caller("/private/home/project/crates/foo/src/lib.rs"),
+            "crates/foo/src/lib.rs"
+        );
+        assert_eq!(
+            relative_caller("C:\\private\\project\\crates\\foo\\src\\lib.rs"),
+            "crates\\foo\\src\\lib.rs"
+        );
+        assert_eq!(
+            relative_caller("/private/home/project/other.rs"),
+            "<unknown>"
+        );
+    }
 
     #[test]
     fn real_and_dry_run_store_owners_refuse_each_others_copies() {
