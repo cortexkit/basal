@@ -1611,7 +1611,7 @@ fn assert_reminder_param_refusal(
     assert_eq!(
         error.message,
         format!(
-            "{problem} remind-at takes: at (UTC time like 2026-11-26T16:33:30Z, up to 365 days ahead), note (text, up to 4096 bytes). All parameters are required."
+            "{problem} remind-at takes: at (time like 2026-11-26T16:33:30Z or 2026-11-26T17:33:30+01:00, up to 365 days ahead), note (text, up to 4096 bytes). All parameters are required."
         )
     );
     assert_eq!(

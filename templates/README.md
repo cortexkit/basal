@@ -181,7 +181,8 @@ Example values: `{"repo":"owner/project"}`.
 
 ## `remind-at`
 
-Requires `at`: an RFC 3339 UTC timestamp, at most three fractional digits,
+Requires `at`: an RFC 3339 timestamp with `Z` or a numeric offset (except
+`-00:00`), at most three fractional digits,
 no more than `365d` ahead. Past timestamps are refused at creation. The reminder
 can't be delivered any more once its lifetime is over, so basal lets it end no
 earlier than 7 days after the requested time, or as late as `365d` allows. A

@@ -611,6 +611,8 @@ fn timestamps_normalize_utc_milliseconds_and_reject_finer_precision() {
         "2026-11-01T09:00:00Z",
         "2026-11-01T09:00:00.000Z",
         "2026-11-01t09:00:00+00:00",
+        "2026-11-01T10:00:00+01:00",
+        "2026-11-01T05:00:00-04:00",
     ] {
         let params = validate_values(&m, &json!({"value":text}), now).unwrap();
         assert_eq!(params, json!({"value":"2026-11-01T09:00:00Z"}));
@@ -622,7 +624,9 @@ fn timestamps_normalize_utc_milliseconds_and_reject_finer_precision() {
     for text in [
         "2026-11-01T09:00:00.0000Z",
         "2026-11-01T09:00:00.1234Z",
-        "2026-11-01T10:00:00+01:00",
+        "2026-11-01T09:00:00-00:00",
+        "2026-11-01T09:00:00+24:00",
+        "2026-11-01T09:00:00+01:60",
     ] {
         assert_eq!(
             validate_values(&m, &json!({"value":text}), now)
@@ -643,6 +647,54 @@ fn timestamps_normalize_utc_milliseconds_and_reject_finer_precision() {
             &validate_values(&m, &json!({"value":"2026-11-01T09:00:00.000Z"}), now).unwrap()
         )
     );
+    assert_eq!(
+        instance_id(
+            "watch",
+            "agent_test",
+            &validate_values(&m, &json!({"value":"2026-11-01T09:00:00Z"}), now).unwrap()
+        ),
+        instance_id(
+            "watch",
+            "agent_test",
+            &validate_values(&m, &json!({"value":"2026-11-01T10:00:00+01:00"}), now).unwrap()
+        )
+    );
+}
+
+#[test]
+fn timestamp_zone_and_bounds_refusals() {
+    let m = parse(&with_parameter(
+        json!({"type":"timestamp","max_ahead":"1h"}),
+    ))
+    .unwrap();
+    let now = "2026-11-01T09:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    for text in ["2026-11-01T09:00:00", "2026-11-01"] {
+        let error = validate_values(&m, &json!({"value":text}), now).unwrap_err();
+        assert!(error.message.unwrap().contains(
+            "`value` needs a time zone: write 2027-01-03T08:15:00Z or 2027-01-03T09:15:00+01:00."
+        ));
+    }
+    for (utc, offset) in [
+        ("2026-11-01T09:00:00Z", "2026-11-01T10:00:00+01:00"),
+        ("2026-11-01T10:00:00Z", "2026-11-01T11:00:00+01:00"),
+    ] {
+        assert_eq!(
+            validate_values(&m, &json!({"value":utc}), now).unwrap(),
+            validate_values(&m, &json!({"value":offset}), now).unwrap()
+        );
+    }
+    for text in ["2026-11-01T08:59:59Z", "2026-11-01T11:00:01+01:00"] {
+        let error = validate_values(&m, &json!({"value":text}), now).unwrap_err();
+        assert!(
+            error
+                .message
+                .unwrap()
+                .contains("`value` is out of bounds: it must be from now to 1 hour ahead.")
+        );
+    }
 }
 
 #[test]

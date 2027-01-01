@@ -2123,7 +2123,7 @@ fn template_dry_run_at_fires_once_immediately_with_canonical_timestamp() {
     let reply = dry(
         &f,
         &agent(OWNER),
-        json!({"flow_id":"watch","params":{"at":"2026-05-01T01:00:00.000+00:00"},"window":"1h"}),
+        json!({"flow_id":"watch","params":{"at":"2026-05-01T03:00:00.000+02:00"},"window":"1h"}),
     )
     .unwrap();
     let runs = reply["summary"]["runs"].as_array().unwrap();
