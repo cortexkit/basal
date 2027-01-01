@@ -310,6 +310,9 @@ fn prepare_in_tx(
     catalog: catalog::Preparation,
 ) -> Result<Summary> {
     tx.execute("DELETE FROM local_install_ids", [])?;
+    // The source owns the accepted position. A null position resumes there
+    // without reusing the backup's batch or replaying old mail.
+    crate::mail_notices::clear_copied_in_tx(tx)?;
     let (earlier, released_floors) = match evidence {
         Evidence::Pristine => (None, None),
         Evidence::Held(binding) => (Some(binding), None),

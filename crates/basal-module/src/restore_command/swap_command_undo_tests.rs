@@ -67,6 +67,104 @@ fn assert_completed(run: &RunFixture, expected_time: i64) {
     assert_eq!(receipt, (1, expected_time));
 }
 
+#[tokio::test]
+async fn interrupted_place_drops_copied_mail_notices_and_undo_keeps_local_ones() {
+    for this_computer in [true, false] {
+        let fixture = backup(this_computer, |store| {
+            store
+                .write(|tx| {
+                    tx.execute_batch(
+                        "INSERT INTO meta(key,value) VALUES
+                         ('mail_notice:','empty assignment suffix'),
+                         ('mail_notice:one','copied position and batch'),
+                         ('mail_notice:two','copied budget'),
+                         ('mail_notice9','before the prefix'),
+                         ('mail_notice;','after the prefix'),
+                         ('mailXnotice:one','underscore is literal');",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        let run = &fixture.run;
+        let conn = Connection::open(seed_store(&run.data)).unwrap();
+        conn.execute(
+            "INSERT INTO meta(key,value) VALUES ('mail_notice:one','local position and batch')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        {
+            let held = lock(run).await;
+            let staged = try_stage(run, &held, NOW).unwrap();
+            let error = place_observed(
+                &held,
+                &run.call,
+                &staged,
+                &inventory(run),
+                &async |call| check_step(call, run.reply.clone()),
+                &mut |op, edge, path: &Path| {
+                    if (op, edge) == (Operation::SyncParent, Edge::After)
+                        && path == run.undo.join(INSTALLED)
+                    {
+                        return Err(ErrorKind::Interrupted.into());
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_refusal(error, RestoreErrorKind::SwapFailed);
+        }
+
+        // Check the installed database before any startup could clean it up.
+        let conn = Connection::open(run.data.join(STORE_FILE)).unwrap();
+        let rows = conn
+            .prepare(
+                "SELECT key,value FROM meta WHERE key IN
+                 ('mail_notice:', 'mail_notice:one', 'mail_notice:two',
+                  'mail_notice9', 'mail_notice;', 'mailXnotice:one') ORDER BY key",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("mailXnotice:one".into(), "underscore is literal".into()),
+                ("mail_notice9".into(), "before the prefix".into()),
+                ("mail_notice;".into(), "after the prefix".into()),
+            ],
+            "only the mail_notice: namespace should be removed at placement",
+        );
+        drop(conn);
+
+        let held = start_module(run, NOW);
+        assert!(!held.rt.uses_run_log());
+        drop(held);
+        assert_eq!(
+            command_undo(run, UNDONE, &mut disk::unobserved)
+                .await
+                .result,
+            AnswerResult::Undone
+        );
+        let conn = Connection::open(run.data.join(STORE_FILE)).unwrap();
+        let value: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='mail_notice:one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, "local position and batch");
+    }
+}
+
 mod undo_command_resumes_every_observed_cut_with_one_applied_exchange {
     use super::*;
 

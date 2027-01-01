@@ -3664,6 +3664,154 @@ mod startup_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    const MAIL_MACHINE: &str = "01010101010101010101010101010101";
+    const MAIL_ASSIGNMENT: &str = "restored-mail";
+
+    struct RestoreMailPeer {
+        catalog: Arc<basal_host::catalog_snapshot::CatalogSnapshot>,
+        requests: tokio::sync::mpsc::UnboundedSender<(String, Value)>,
+    }
+
+    impl Transport for RestoreMailPeer {
+        fn cached_catalog_snapshot(
+            &self,
+        ) -> Option<Arc<basal_host::catalog_snapshot::CatalogSnapshot>> {
+            Some(self.catalog.clone())
+        }
+
+        fn catalog(&self) -> Result<Value, WireError> {
+            Ok(json!({"modules":[]}))
+        }
+
+        fn management(&self, _: &str, _: &str, _: Value) -> Result<Value, WireError> {
+            Err(WireError::NeverSent("restore mail peer".into()))
+        }
+
+        fn management_with_timeout(
+            &self,
+            module: &str,
+            method: &str,
+            params: Value,
+            _: Duration,
+        ) -> Result<Value, WireError> {
+            if method.starts_with("mail.") || method.starts_with("mail_notice.") {
+                self.requests.send((method.into(), params)).unwrap();
+            }
+            match (module, method) {
+                ("entorhinal", "mail.active") => Ok(json!({"assignments":[{
+                    "assignment_id":MAIL_ASSIGNMENT, "agent_id":"owner", "source":"gmail",
+                    "computer_id":MAIL_MACHINE, "module_id":"plexus",
+                    "address":"mail@example.test", "revision":"7"
+                }], "residence_revision":"12", "log_position":"42", "sync_state":"current"})),
+                ("plexus", "mail.next_batch") => {
+                    Ok(json!({"outcome":"nothing", "position":"source-position", "more":false}))
+                }
+                _ => Err(WireError::NeverSent(format!(
+                    "no stand-in for {module}.{method}"
+                ))),
+            }
+        }
+
+        fn tool(&self, _: &str, _: &str, _: Value, _: &str) -> Result<Value, WireError> {
+            Err(WireError::NeverSent("restore mail peer".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn held_startup_keeps_mail_silent_until_ordinary_start_with_null_position() {
+        use basal_core::mail_notices::{AssignmentIdentity, Record, Records, Source};
+        use basal_host::catalog_snapshot::CatalogSnapshot;
+        use basal_host::core_identity::CORE_MODULE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = startup_config(dir.path().join("store.db"));
+        let store = backup_store(&config, dir.path());
+        let mut copied = Record::live(
+            AssignmentIdentity {
+                assignment_id: MAIL_ASSIGNMENT.into(),
+                agent_id: "owner".into(),
+                source: Source::Gmail,
+                computer_id: MAIL_MACHINE.into(),
+                module_id: "plexus".into(),
+            },
+            7.into(),
+        );
+        copied.state.work_mut().unwrap().safe_position = Some("copied-position".into());
+        let mut records = Records::default();
+        records.load(&store).unwrap();
+        records
+            .commit(&store, copied, config.runtime.clock.now_ms())
+            .unwrap();
+        prepare_restore(&store);
+        drop(store);
+
+        let (requests, mut traffic) = tokio::sync::mpsc::unbounded_channel();
+        let catalog = CatalogSnapshot::from_value(json!({"modules":[
+            {"module_id":"entorhinal", "state":"running", "capabilities":{
+                "provides":[crate::mail_port::REGISTRY_CAPABILITY]}},
+            {"module_id":"plexus", "state":"running", "capabilities":{"provides":["mail-source/v1"]}},
+            {"module_id":CORE_MODULE, "state":"running", "spawn":1, "capabilities":{
+                "provides":[crate::mail_inbox::INBOX_CAPABILITY]}}
+        ]}))
+        .unwrap();
+        let peer = Arc::new(RestoreMailPeer { catalog, requests });
+        let start = || {
+            let probe = Arc::new(StartupProbe::default());
+            let handler = BasalHandler::new(
+                Box::new(startup_config),
+                Box::new({
+                    let probe = probe.clone();
+                    let peer = peer.clone();
+                    move || Hosts {
+                        transport: peer.clone(),
+                        ..probe.hosts()
+                    }
+                }),
+            )
+            .with_event_reader(probe);
+            handler.start_registration(Registration {
+                path: config.store_path.clone(),
+                machine: Some(MAIL_MACHINE.into()),
+                replacement: None,
+            });
+            lock(&handler.startup).take().unwrap().join().unwrap();
+            handler
+        };
+
+        let handler = start();
+        let held = restore_module(&handler);
+        assert!(lock(&held.event_reader).is_some());
+        assert!(lock(&held.mail_worker).is_none());
+        assert_eq!(
+            restore_at_rest::finish(
+                held.rt.store(),
+                "startup-restore",
+                restore_at_rest::FinishDecision::NoReview,
+            )
+            .unwrap(),
+            restore_at_rest::FinishOutcome::Recorded { receipt: None },
+        );
+        drop(held);
+        handler.shutdown().await;
+        assert_eq!(
+            traffic.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        );
+
+        let handler = start();
+        assert!(lock(&restore_module(&handler).mail_worker).is_some());
+        let (registry, (method, request)) = tokio::time::timeout(Duration::from_secs(5), async {
+            (traffic.recv().await.unwrap(), traffic.recv().await.unwrap())
+        })
+        .await
+        .expect("ordinary startup should consult the registry and local mail source");
+        assert_eq!(registry, ("mail.active".into(), json!({})));
+        assert_eq!(method, "mail.next_batch");
+        assert_eq!(request["assignment_id"], MAIL_ASSIGNMENT);
+        assert_eq!(request.get("accepted_position"), Some(&Value::Null));
+        handler.shutdown().await;
+    }
+
     #[test]
     fn held_startup_release_then_ordinary_start_ends_a_lost_run() {
         let dir = basal_testkit::harness::scratch("ordinary-start-after-release");

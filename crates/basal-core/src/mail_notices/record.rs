@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::policy::{BatchTime, Debit, MAX_DEBITS, batch_id, prune_debits};
@@ -14,6 +14,14 @@ const KEY_PREFIX: &str = "mail_notice:";
 const KEY_END: &str = "mail_notice;";
 const FORMAT_VERSION: u32 = 1;
 pub const MAX_RECORD_BYTES: usize = 16 * 1024;
+
+pub(crate) fn clear_copied_in_tx(tx: &Transaction<'_>) -> crate::Result<()> {
+    tx.execute(
+        "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
+        [KEY_PREFIX, KEY_END],
+    )?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

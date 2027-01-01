@@ -23,6 +23,7 @@ pub use policy::{
     Age, Backoff, BatchTime, Deadline, Debit, MAX_DEBITS, NOTICE_INTERVAL_MS, age, batch_id,
     eligible_at_ms, prune_debits, record_acceptance, submit_fingerprint,
 };
+pub(crate) use record::clear_copied_in_tx;
 pub use record::{
     CachedRow, MAX_RECORD_BYTES, PendingBatch, Phase, Record, RecordError, Records, RowState, Work,
 };
