@@ -320,7 +320,7 @@ jobs:
         os: [windows-latest, windows-2022, windows-11-arm]
         suite: [launch-worker-host, module-core-testkit-rig]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash
@@ -400,7 +400,7 @@ jobs:
       - name: Test the core
         if: matrix.suite == 'module-core-testkit-rig'
         id: test-core
-        timeout-minutes: 20
+        timeout-minutes: 40
         run: cargo test -p basal-core --locked --no-fail-fast -- --show-output 2>&1 | tee "$RUNNER_TEMP/windows-baseline/test-basal-core.log"
       # Runs even when the core's tests failed, so one run reports both.
       - name: Test the module

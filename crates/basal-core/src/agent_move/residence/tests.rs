@@ -154,6 +154,29 @@ fn departure_uses_the_fresh_holder_and_epoch_without_stopping_or_touching_copies
 }
 
 #[test]
+fn a_fonso_that_only_rested_here_goes_on_without_a_resume() {
+    for cut in [None, Some(CUT)] {
+        let mut conn = fixture();
+        apply_row(&mut conn, facts(Location::Here(7), None, cut), 100);
+        apply_row(&mut conn, facts(Location::Elsewhere(7), None, cut), 200);
+        assert!(agent_move::flow_held(&conn, ALPHA).unwrap());
+        assert_eq!(
+            apply_row(&mut conn, facts(Location::Here(7), None, cut), 300),
+            Applied::HoldEnded
+        );
+        assert!(!agent_move::flow_held(&conn, ALPHA).unwrap());
+        assert!(!paused(&conn, ALPHA));
+        assert_eq!(disabled(&conn, ALPHA), (None, None, None));
+        // The queued event waited and can still be delivered.
+        assert_eq!(agent_move::queued_events(&conn, AGENT).unwrap(), 1);
+        // A real absence still waits for the person.
+        apply_row(&mut conn, facts(Location::Elsewhere(8), None, cut), 400);
+        apply_row(&mut conn, facts(Location::Here(9), None, cut), 500);
+        assert!(paused(&conn, ALPHA));
+    }
+}
+
+#[test]
 fn no_hold_only_pauses_for_a_missed_round_trip() {
     for (old, new, cut, pauses) in [
         (50, 3, None, false),

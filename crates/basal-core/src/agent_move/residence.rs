@@ -293,7 +293,12 @@ fn here(
     };
     let refresh_cut = !residence && super::local(tx, agent)? != Local::Advanced;
     tx.execute("DELETE FROM agent_move_holds WHERE agent_id=?1", [agent])?;
-    if !(residence && marked && cut_id.is_none() && matches!(delta, Some(1 | 2))) {
+    // Every change of a Fonso's home raises the epoch. The same one means that no
+    // other computer had it meanwhile: it only rested here, for example while this
+    // computer was out of the account. Its copies here are the newest, so they go on.
+    let rested = residence && delta == Some(0);
+    let aborted_move = residence && marked && cut_id.is_none() && matches!(delta, Some(1 | 2));
+    if !(rested || aborted_move) {
         receipt::restore(tx, agent, cut, now)?;
         pause(tx, agent, now)?;
     }
