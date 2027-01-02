@@ -442,6 +442,11 @@ def release_manifest(revision):
     # would lose newer work, so only incompatible steps should raise it.
     manifest["stores"] = {"store.db": store_schema()}
     manifest["requires_core"] = core_floor()
+    # How `ck restore` brings Automations back: it stops the service and calls
+    # its `restore` command, after Fonsos and Projects because the restored
+    # automations belong to Fonsos. The command copies the backup's files, so
+    # they need their room twice meanwhile.
+    manifest["restore"] = {"how": "command", "after": ["entorhinal"], "copies": True}
     return json.dumps(manifest, indent=2) + "\n"
 
 

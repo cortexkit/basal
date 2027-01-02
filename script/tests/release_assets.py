@@ -637,6 +637,7 @@ exec cat -- "$4"
             "binaries": {"ck-basal": {"reports": REVISION}, "ck-basal-worker": {"reports": None}},
             "stores": {"store.db": assets.store_schema()},
             "requires_core": "1.2.3",
+            "restore": {"how": "command", "after": ["entorhinal"], "copies": True},
         })
         expected = {f"{binary}-{target}.zip{suffix}"
                     for binary in BINARIES for target in TARGETS for suffix in ("", ".sha256")}
