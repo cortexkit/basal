@@ -79,8 +79,6 @@ If the same Fonso sets up the same kind of watch again for that file, repository
 
 **Your keys.** An automation never sees a key. When it reads a website with one of your keys, Automations adds the key to that one request and forgets it. If the website sends the key back, Automations takes it out before the automation sees the answer.
 
-**After undoing an update.** If undo restores an older copy of your automations, the vault can still list a key permission for an automation that disappeared. A new installation cannot use that permission, even with the same name and version. Restoring the original installation from a backup could make the permission usable again.
-
 **What stays on your computer.** Your automations, your approvals and short records of the runs. Records of runs are deleted after 90 days, and those of a Fonso's own programs after 24 hours.
 
 **When it isn't clear whether something happened.** If the connection breaks while an automation changes something, Automations doesn't simply try again, because it could happen twice. You get a card and decide.

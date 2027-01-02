@@ -1,8 +1,8 @@
-use super::super::{
-    self as agent_move, Cut,
+use super::*;
+use crate::agent_move::{
+    self, Cut,
     tests::{AGENT, migrated, populate},
 };
-use super::*;
 use crate::replacement_stop::{self, RETURN_ACTOR, RETURN_REASON};
 
 const ALPHA: &str = "f-alpha";
